@@ -1,7 +1,5 @@
 # Oak
 
-**Branch freely.**
-
 This repository is the open-source heart of [Oak](https://oakvcs.com): the
 reusable version-control library and the `oak` command-line client, developed
 together as a Cargo workspace.
