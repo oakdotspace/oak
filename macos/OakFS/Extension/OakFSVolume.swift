@@ -143,7 +143,7 @@ extension OakFSVolume: FSVolume.Operations {
                     name: FSFileName(string: e.name),
                     itemType: kind.fsItemType,
                     itemID: FSItem.Identifier(rawValue: e.ino) ?? .invalid,
-                    nextCookie: FSDirectoryCookie(rawValue: Int(index)),
+                    nextCookie: FSDirectoryCookie(rawValue: index),
                     attributes: nil)
                 if !packed { break } // packer buffer full; FSKit will call again
             }
@@ -253,13 +253,57 @@ extension OakFSVolume: FSVolume.Operations {
             replyHandler(nil, error)
         }
     }
+
+    // No write-back cache in the extension — writes go straight to the daemon
+    // overlay — so there's nothing to flush.
+    func synchronize(flags: FSSyncFlags, replyHandler: @escaping (Error?) -> Void) {
+        replyHandler(nil)
+    }
+
+    // FSKit is done with this item; drop our inode-cache entry.
+    func reclaimItem(_ item: FSItem, replyHandler: @escaping (Error?) -> Void) {
+        if let oakItem = item as? OakFSItem {
+            lock.lock(); items[oakItem.ino] = nil; lock.unlock()
+        }
+        replyHandler(nil)
+    }
+
+    // The daemon protocol (protocol.rs) has no readlink/symlink/link ops yet, so
+    // symbolic and hard links can't be created or resolved through the mount.
+    // Report "not supported" rather than fail opaquely — regular files and
+    // directories work fully. (Adding these is a daemon-side follow-up.)
+    func readSymbolicLink(
+        _ item: FSItem,
+        replyHandler: @escaping (FSFileName?, Error?) -> Void
+    ) {
+        replyHandler(nil, fs_errorForPOSIXError(ENOTSUP))
+    }
+
+    func createSymbolicLink(
+        named name: FSFileName,
+        inDirectory directory: FSItem,
+        attributes: FSItem.SetAttributesRequest,
+        linkContents contents: FSFileName,
+        replyHandler: @escaping (FSItem?, FSFileName?, Error?) -> Void
+    ) {
+        replyHandler(nil, nil, fs_errorForPOSIXError(ENOTSUP))
+    }
+
+    func createLink(
+        to item: FSItem,
+        named name: FSFileName,
+        inDirectory directory: FSItem,
+        replyHandler: @escaping (FSFileName?, Error?) -> Void
+    ) {
+        replyHandler(nil, fs_errorForPOSIXError(ENOTSUP))
+    }
 }
 
 // MARK: - FSVolume.ReadWriteOperations
 extension OakFSVolume: FSVolume.ReadWriteOperations {
     func read(
         from item: FSItem,
-        offset: off_t,
+        at offset: off_t,
         length: Int,
         into buffer: FSMutableFileDataBuffer,
         replyHandler: @escaping (Int, Error?) -> Void
@@ -285,7 +329,7 @@ extension OakFSVolume: FSVolume.ReadWriteOperations {
     func write(
         contents data: Data,
         to item: FSItem,
-        offset: off_t,
+        at offset: off_t,
         replyHandler: @escaping (Int, Error?) -> Void
     ) {
         guard let oakItem = item as? OakFSItem else {
@@ -300,4 +344,15 @@ extension OakFSVolume: FSVolume.ReadWriteOperations {
             replyHandler(0, error)
         }
     }
+}
+
+// MARK: - FSVolume.PathConfOperations
+// `FSVolume.Operations` refines this, so the volume must supply these limits.
+extension OakFSVolume: FSVolume.PathConfOperations {
+    // oak doesn't expose hard links (see supportsHardLinks = false above).
+    var maximumLinkCount: Int { 1 }
+    var maximumNameLength: Int { 255 }
+    var restrictsOwnershipChanges: Bool { false }
+    // Over-long names are rejected with ENAMETOOLONG rather than truncated.
+    var truncatesLongNames: Bool { false }
 }

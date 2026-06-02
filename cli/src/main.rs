@@ -490,6 +490,21 @@ enum MountCommands {
     /// space's `.claude/settings.json`; not meant to be run by hand.
     #[command(hide = true)]
     WorktreeRemove,
+
+    /// macOS FSKit XPC broker. Run on demand by the `com.oak.mount` LaunchAgent;
+    /// vends the mach service the sandboxed OakFS extension connects to. Not for
+    /// manual use.
+    #[command(name = "__fskit-broker", hide = true)]
+    FskitBroker,
+
+    /// Spike helper: ping the `com.oak.mount` broker and print its echo. Not for
+    /// manual use.
+    #[command(name = "__fskit-broker-ping", hide = true)]
+    FskitBrokerPing {
+        /// Text to echo through the broker.
+        #[arg(default_value = "hello-oak-xpc")]
+        text: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1177,6 +1192,24 @@ fn main() {
                     commands::mount::worktree::worktree_create(&remote, &spec)
                 }
                 Some(MountCommands::WorktreeRemove) => commands::mount::worktree::worktree_remove(),
+                #[cfg(all(target_os = "macos", feature = "mount"))]
+                Some(MountCommands::FskitBroker) => commands::mount::fskit::broker::run(),
+                #[cfg(not(all(target_os = "macos", feature = "mount")))]
+                Some(MountCommands::FskitBroker) => {
+                    eprintln!("__fskit-broker is only available on macOS with the mount feature");
+                    std::process::exit(1);
+                }
+                #[cfg(all(target_os = "macos", feature = "mount"))]
+                Some(MountCommands::FskitBrokerPing { text }) => {
+                    commands::mount::fskit::broker::ping(&text).map_err(oak_core::OakError::Server)
+                }
+                #[cfg(not(all(target_os = "macos", feature = "mount")))]
+                Some(MountCommands::FskitBrokerPing { .. }) => {
+                    eprintln!(
+                        "__fskit-broker-ping is only available on macOS with the mount feature"
+                    );
+                    std::process::exit(1);
+                }
                 None => {
                     // Shorthand path. `spec` is required; `branch` is optional
                     // and defaults to the repo's head branch (preferring

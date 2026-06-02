@@ -15,7 +15,14 @@ import FSKit
 import Foundation
 import os
 
+/// `@main` entry point for the FSKit app extension. On macOS the module is a
+/// `UnaryFileSystemExtension` (macOS 15.4+) that vends the file-system object —
+/// `@main` lives here, not on `FSUnaryFileSystem` (which has no `static main`).
 @main
+struct OakFSModule: UnaryFileSystemExtension {
+    var fileSystem = OakFSUnaryFileSystem()
+}
+
 final class OakFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
     private let log = Logger(subsystem: "com.oak.mount.fskit", category: "module")
 
@@ -66,13 +73,13 @@ final class OakFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations
 }
 
 /// Tiny helper to parse `key=value,key2=value2` style mount options out of the
-/// FSKit task options. (FSKit hands options as an array of strings; the exact
-/// accessor name varies by SDK — adjust `rawOptions` accordingly.)
+/// FSKit task options. `FSTaskOptions.taskOptions` hands them over as an array
+/// of strings.
 private struct MountOptions {
     private var map: [String: String] = [:]
 
     init(taskOptions: FSTaskOptions) {
-        for token in taskOptions.rawOptions {
+        for token in taskOptions.taskOptions {
             for pair in token.split(separator: ",") {
                 let kv = pair.split(separator: "=", maxSplits: 1)
                 if kv.count == 2 {

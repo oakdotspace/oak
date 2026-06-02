@@ -15,14 +15,14 @@
 
 name: OakFS
 options:
-  bundleIdPrefix: com.oak.mount
+  bundleIdPrefix: com.oakvcs
   deploymentTarget:
     macOS: "26.0"
   createIntermediateGroups: true
 
 settings:
   base:
-    DEVELOPMENT_TEAM: "" # ← your Apple Team ID
+    DEVELOPMENT_TEAM: "452XFR864N" # ← your Apple Team ID
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
@@ -40,7 +40,7 @@ targets:
       path: HostApp/HostApp.entitlements
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.oak.mount.OakFS
+        PRODUCT_BUNDLE_IDENTIFIER: com.oakvcs
         PRODUCT_NAME: "Oak Mounter"
     dependencies:
       - target: OakFSExtension
@@ -53,11 +53,21 @@ targets:
       - path: Extension
     info:
       path: Extension/Info.plist
+      properties:
+        # Declares this app-extension as an FSKit file-system module. Without
+        # EXAppExtensionAttributes/EXExtensionPointIdentifier, macOS never treats
+        # it as a file system and it won't appear under File System Extensions.
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: com.apple.fskit.fsmodule
+        # `oak mount` shells out to `/sbin/mount -F -t OakFS`; this is that name.
+        FSShortName: OakFS
+        # Synthetic (path-URL) volume, not a block device.
+        FSSupportsBlockResources: false
     entitlements:
       path: Extension/OakFS.entitlements
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.oak.mount.OakFS.Extension
+        PRODUCT_BUNDLE_IDENTIFIER: com.oakvcs.mount
         PRODUCT_MODULE_NAME: OakFSExtension
         # FSKit is a system framework on macOS 26+.
     dependencies:

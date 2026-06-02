@@ -35,6 +35,8 @@ use oak_core::{OakError, Result};
 
 use super::core::MountCore;
 
+#[cfg(all(target_os = "macos", feature = "mount"))]
+pub mod broker;
 pub mod ipc;
 pub mod protocol;
 pub mod server;
@@ -68,6 +70,14 @@ impl FskitMount {
         let ipc = ipc::IpcServer::start(&sock, server)
             .map_err(|e| OakError::Io(std::io::Error::other(format!("fskit ipc: {e}"))))?;
 
+        // The sandboxed extension can't open our socket; it reaches us through
+        // the `com.oak.mount` XPC broker, vended by a launchd agent. Make sure
+        // that agent is installed and points at *this* oak binary.
+        if let Err(e) = ensure_broker_launchagent() {
+            drop(ipc);
+            return Err(e);
+        }
+
         if let Err(e) = run_mount(mount_point, state_dir, &mount_id, &sock) {
             // Mounting failed — wind the server back down so we don't leak the
             // socket/thread, then surface the (actionable) error.
@@ -87,6 +97,64 @@ impl FskitMount {
         self.ipc.shutdown();
         res
     }
+}
+
+/// Ensure the `com.oak.mount` LaunchAgent exists and points at the current
+/// `oak` binary, then make sure launchd has it loaded. The agent is on-demand:
+/// launchd starts `oak mount __fskit-broker` only when the sandboxed extension
+/// looks up the `com.oak.mount` mach service. Idempotent; rewrites + reloads
+/// only when the embedded oak path changed (e.g. after an upgrade).
+fn ensure_broker_launchagent() -> Result<()> {
+    let exe = std::env::current_exe().map_err(OakError::Io)?;
+    let home = dirs::home_dir()
+        .ok_or_else(|| OakError::Server("cannot locate home directory".to_string()))?;
+    let agents = home.join("Library").join("LaunchAgents");
+    std::fs::create_dir_all(&agents).map_err(OakError::Io)?;
+    let plist_path = agents.join("com.oak.mount.plist");
+
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.oak.mount</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>mount</string>
+        <string>__fskit-broker</string>
+    </array>
+    <key>MachServices</key>
+    <dict><key>com.oak.mount</key><true/></dict>
+</dict>
+</plist>
+"#,
+        exe = exe.display()
+    );
+
+    let needs_reload = match std::fs::read_to_string(&plist_path) {
+        Ok(existing) => existing != plist,
+        Err(_) => true,
+    };
+    if needs_reload {
+        std::fs::write(&plist_path, &plist).map_err(OakError::Io)?;
+    }
+
+    // Load (or reload) into the GUI domain. `bootstrap` is a no-op-ish error if
+    // already loaded, so on a reload we bootout first; both are best-effort.
+    let uid = unsafe { libc::getuid() };
+    let domain = format!("gui/{uid}");
+    if needs_reload {
+        let _ = Command::new("launchctl")
+            .args(["bootout", &format!("{domain}/com.oak.mount")])
+            .output();
+    }
+    let _ = Command::new("launchctl")
+        .arg("bootstrap")
+        .arg(&domain)
+        .arg(&plist_path)
+        .output();
+    Ok(())
 }
 
 /// Invoke `/sbin/mount` to bring up the synthetic `OakFS` volume.

@@ -95,6 +95,14 @@ gix = { workspace = true, features = ["max-performance-safe"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.15", optional = true, default-features = false }
 
+# macOS FSKit XPC broker (`oak __fskit-broker`) vends the `com.oak.mount` mach
+# service the sandboxed OakFS extension connects to. XPC's C API is block-based,
+# so we hand Rust closures to xpc_connection_set_event_handler via block2; the
+# xpc_* / dispatch_* symbols themselves are declared as raw FFI (they live in
+# libSystem, no crate needed).
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+
 # Microsoft's Rust bindings for the Win32 ProjFS API. Pulled in only on
 # Windows; the `windows-core` types (PCWSTR, HRESULT, GUID) come along.
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -113,7 +121,7 @@ default = []
 # `mount` enables the platform-appropriate backend. Cargo's feature unifier
 # only activates the optional dep that matches the current target, so this
 # stays a single feature flag the user has to set.
-mount = ["dep:fuser", "dep:windows", "dep:windows-core"]
+mount = ["dep:fuser", "dep:windows", "dep:windows-core", "dep:block2"]
 
 [dev-dependencies]
 tempfile.workspace = true

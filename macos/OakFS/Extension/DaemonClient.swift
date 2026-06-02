@@ -1,29 +1,33 @@
-// DaemonClient.swift — the channel from the FSKit extension to the `oak`
-// daemon that owns the filesystem logic.
+// DaemonClient.swift — the channel from the sandboxed FSKit extension to the
+// `oak` daemon that owns the filesystem logic.
 //
-// TRANSPORT STATUS
-// ----------------
-// This implements the framed JSON protocol over a **Unix domain socket**,
-// matching cli/src/commands/mount/fskit/ipc.rs byte-for-byte. That is the
-// bring-up / development path: run the extension with App Sandbox disabled
-// (see OakFS.entitlements) and it talks to the daemon's socket directly.
-//
-// For a SHIPPING (sandboxed) extension the sandbox forbids opening a unix
-// socket. Production must carry the same Op/Reply frames over an **XPC mach
-// service** instead — register the service name `com.oak.mount.<id>` (the
-// `oak_id` mount option) in `volumeDidMount`, connect via NSXPCConnection /
-// xpc_connection_create_mach_service, and forward frames. The request/reply
-// contract is identical; only `send(_:)`'s transport changes. This is the
-// last piece of the migration and needs the fskit entitlement to test.
+// TRANSPORT
+// ---------
+// FSKit extensions are App-Sandboxed, so they cannot open the daemon's unix
+// socket directly. Instead the extension connects to a single launchd-vended
+// XPC mach service, **com.oak.mount** (whitelisted in OakFS.entitlements), and
+// includes the per-mount daemon socket path in each request. The broker
+// (`oak mount __fskit-broker`, started on demand by the com.oak.mount
+// LaunchAgent) forwards the framed `Op`/`Reply` bytes to that socket. The wire
+// contract (Wire.swift / protocol.rs) is unchanged; only the byte transport is
+// XPC instead of a direct socket.
 
 import Foundation
+import XPC
+
+/// The mach service the broker vends. Must match the LaunchAgent MachServices
+/// key, the Rust broker, and the mach-lookup entitlement.
+private let kMachService = "com.oak.mount"
 
 /// Thread-safe request/reply client. One in-flight request at a time per
 /// connection; FSKit may call us concurrently, so we serialize on a queue.
 final class DaemonClient {
+    /// The per-mount daemon socket path (the `oak_socket` mount option). The
+    /// broker connects to it on our behalf; the sandbox stops us doing so
+    /// directly.
     private let socketPath: String
     private let queue = DispatchQueue(label: "com.oak.mount.daemonclient")
-    private var fd: Int32 = -1
+    private var connection: xpc_connection_t?
 
     init(socketPath: String) {
         self.socketPath = socketPath
@@ -31,94 +35,56 @@ final class DaemonClient {
 
     deinit { close() }
 
-    private func ensureConnected() throws {
-        if fd >= 0 { return }
-        let s = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard s >= 0 else { throw DaemonError.io("socket() failed: \(errno)") }
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = socketPath.utf8CString
-        guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
-            Darwin.close(s)
-            throw DaemonError.io("socket path too long")
+    private func connect() -> xpc_connection_t {
+        if let c = connection { return c }
+        let conn = xpc_connection_create_mach_service(kMachService, nil, 0)
+        xpc_connection_set_event_handler(conn) { _ in
+            // Connection-level events (interrupted/invalidated). Per-request
+            // errors are handled inline below; nothing to do here.
         }
-        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dst in
-                _ = strcpy(dst, pathBytes)
-            }
-        }
-        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(s, $0, len)
-            }
-        }
-        guard rc == 0 else {
-            Darwin.close(s)
-            throw DaemonError.io("connect(\(socketPath)) failed: \(errno)")
-        }
-        fd = s
+        xpc_connection_resume(conn)
+        connection = conn
+        return conn
     }
 
     func close() {
         queue.sync {
-            if fd >= 0 { Darwin.close(fd); fd = -1 }
+            if let c = connection {
+                xpc_connection_cancel(c)
+                connection = nil
+            }
         }
     }
 
-    /// Send one operation and await the reply.
+    /// Send one operation and await the reply. Synchronous round trip over XPC.
     func send(_ op: Op) throws -> Reply {
         try queue.sync {
-            try ensureConnected()
+            let conn = connect()
             let payload = try JSONEncoder().encode(op)
-            try writeFrame(payload)
-            let respBytes = try readFrame()
-            return try JSONDecoder().decode(Reply.self, from: respBytes)
-        }
-    }
 
-    // ---- framing (mirror of ipc.rs) -------------------------------------
-
-    private func writeFrame(_ payload: Data) throws {
-        var len = UInt32(payload.count).bigEndian
-        var header = Data(bytes: &len, count: 4)
-        header.append(payload)
-        try writeAll(header)
-    }
-
-    private func readFrame() throws -> Data {
-        let header = try readExactly(4)
-        let len = header.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
-        return try readExactly(Int(len))
-    }
-
-    private func writeAll(_ data: Data) throws {
-        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            var off = 0
-            let base = raw.baseAddress!
-            while off < data.count {
-                let n = Darwin.write(fd, base + off, data.count - off)
-                if n <= 0 { throw DaemonError.io("write failed: \(errno)") }
-                off += n
+            let msg = xpc_dictionary_create(nil, nil, 0)
+            socketPath.withCString { xpc_dictionary_set_string(msg, "socket", $0) }
+            // Op JSON is never empty, so baseAddress is always non-nil.
+            payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                xpc_dictionary_set_data(msg, "frame", raw.baseAddress!, raw.count)
             }
-        }
-    }
 
-    private func readExactly(_ count: Int) throws -> Data {
-        var buf = Data(count: count)
-        if count == 0 { return buf }
-        try buf.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
-            var off = 0
-            let base = raw.baseAddress!
-            while off < count {
-                let n = Darwin.read(fd, base + off, count - off)
-                if n == 0 { throw DaemonError.io("daemon closed connection") }
-                if n < 0 { throw DaemonError.io("read failed: \(errno)") }
-                off += n
+            let reply = xpc_connection_send_message_with_reply_sync(conn, msg)
+            guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY else {
+                throw DaemonError.io("broker did not reply (service unavailable?)")
             }
+            guard let frameVal = xpc_dictionary_get_value(reply, "frame"),
+                xpc_get_type(frameVal) == XPC_TYPE_DATA
+            else {
+                throw DaemonError.io("broker reply had no frame")
+            }
+            let len = xpc_data_get_length(frameVal)
+            let data: Data = {
+                guard len > 0, let ptr = xpc_data_get_bytes_ptr(frameVal) else { return Data() }
+                return Data(bytes: ptr, count: len)
+            }()
+            return try JSONDecoder().decode(Reply.self, from: data)
         }
-        return buf
     }
 }
 
