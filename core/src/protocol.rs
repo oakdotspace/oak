@@ -233,9 +233,9 @@ pub struct PullQuery {
     /// Shallow-clone depth. When set (and no `branch_name` is given — i.e. the
     /// clone case), the server returns only the most recent `depth` commits on
     /// the default branch instead of the full reachable history. `oak clone`
-    /// sends `depth=1` by default; `oak clone --full` omits it to fetch
-    /// everything. Ignored on branch-scoped pulls. A value of `0` is treated
-    /// as "no limit" (same as unset).
+    /// fetches the full history by default (no `depth`); `oak clone --shallow`
+    /// sends `depth=1`. Ignored on branch-scoped pulls. A value of `0` is
+    /// treated as "no limit" (same as unset).
     pub depth: Option<u32>,
 }
 

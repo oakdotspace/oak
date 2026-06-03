@@ -237,11 +237,17 @@ enum Commands {
         #[arg(long, value_name = "SLUG")]
         project: Option<String>,
 
-        /// Download the full commit history. By default `oak clone` is a
-        /// shallow clone — it fetches only the most recent commit on the
-        /// default branch (like `git clone --depth=1`), which is much faster
-        /// and is all you need for most work. Pass `--full` to get everything.
+        /// Clone only the most recent commit on the default branch (like
+        /// `git clone --depth=1`) instead of the entire history. The working
+        /// tree is identical either way — only the locally-stored history
+        /// differs — so this is purely a download-speed/disk optimization. By
+        /// default `oak clone` downloads the full commit history.
         #[arg(long)]
+        shallow: bool,
+
+        /// Deprecated no-op: full history is now the default. Accepted so
+        /// existing `oak clone --full` invocations keep working.
+        #[arg(long, hide = true, conflicts_with = "shallow")]
         full: bool,
     },
 
@@ -404,6 +410,44 @@ enum Commands {
         /// project's `path_prefix` appear in the mount.
         #[arg(long, value_name = "SLUG")]
         project: Option<String>,
+    },
+
+    /// Manage Oak spaces: directories where an agent mounts a repo once per
+    /// task. Each subdirectory of a space is a separate `oak mount` of the
+    /// same repo on its own virtual branch — like a git worktree, but without
+    /// a full clone behind each one (mounts hydrate content lazily).
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    Space {
+        #[command(subcommand)]
+        action: SpaceCommands,
+    },
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[derive(Subcommand)]
+enum SpaceCommands {
+    /// Scaffold a new Oak space for a repo. Creates the space directory
+    /// (default `./<repo>`) with an `AGENTS.md` explaining how to run tasks,
+    /// a `CLAUDE.md` pointer, and a `.claude/settings.json` that wires Claude
+    /// Code's worktree hooks to `oak mount`.
+    New {
+        /// Repository spec in `owner/repo` form (e.g. `oak/oak`).
+        spec: String,
+
+        /// Directory to create the space in. Defaults to `./<repo>`.
+        dest: Option<PathBuf>,
+    },
+
+    /// Tear down finished mounts in a space — those whose working tree is
+    /// clean (committed + pushed). Dirty mounts are left alone unless
+    /// `--force` is given. Operates on the current directory by default.
+    Clean {
+        /// Space directory to clean. Defaults to the current directory.
+        dest: Option<PathBuf>,
+
+        /// Also tear down mounts with uncommitted changes, discarding them.
+        #[arg(short, long)]
+        force: bool,
     },
 }
 
@@ -919,7 +963,10 @@ fn main() {
             dest,
             team,
             project,
-            full,
+            shallow,
+            // `--full` is a deprecated no-op now that full history is the
+            // default; accepted only so old invocations keep parsing.
+            full: _,
         } => match name {
             None => {
                 if dest.is_some() || team.is_some() || project.is_some() {
@@ -927,7 +974,7 @@ fn main() {
                         "Destination and --team/--project flags are ignored when using the interactive clone picker",
                     );
                 }
-                rt.block_on(commands::repo::clone_interactive(&remote, &cwd, full))
+                rt.block_on(commands::repo::clone_interactive(&remote, &cwd, shallow))
             }
             Some(name) => {
                 // If `name` looks like a git remote URL, hand off to the git
@@ -959,7 +1006,7 @@ fn main() {
                         &full_dest,
                         team.as_deref(),
                         project.as_deref(),
-                        full,
+                        shallow,
                     ))
                 }
             }
@@ -1196,6 +1243,16 @@ fn main() {
                 }
             }
         }
+
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        Commands::Space { action } => match action {
+            SpaceCommands::New { spec, dest } => {
+                commands::spaces::new(&spec, dest.as_deref(), &cwd)
+            }
+            SpaceCommands::Clean { dest, force } => {
+                commands::spaces::clean(dest.as_deref(), &cwd, force)
+            }
+        },
     };
 
     if let Err(e) = result {
@@ -1216,7 +1273,7 @@ fn print_help() {
     let version = env!("CARGO_PKG_VERSION");
 
     // Banner + the public tagline, verbatim, in brand green.
-    println!("{BRIGHT_GREEN}{BOLD}↟ Oak{RESET} Version control. {DIM}(v{version}){RESET}\n");
+    println!("{BRIGHT_GREEN}{BOLD}↟ Oak{RESET} version control. {DIM}(v{version}){RESET}\n");
     println!(
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[flags] [args]{RESET}\n"
     );
@@ -1300,6 +1357,12 @@ fn print_help() {
         print_sub("push DEST", "Push the virtual branch to the remote");
         print_sub("forget DEST", "Forget a mount's local state");
         print_sub("end DEST", "Unmount, forget, and remove the dir");
+        print_cmd(
+            "space",
+            "new SPEC [DIR]",
+            "Scaffold an agent space (one mount per task)",
+        );
+        print_sub("clean [DIR] [-f]", "Tear down finished mounts in a space");
     }
 
     print_group("More");
@@ -1345,32 +1408,39 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    /// Extract the `Clone` variant's `full` flag from a parsed arg vector.
-    fn parse_clone_full(args: &[&str]) -> bool {
+    /// Extract the `Clone` variant's `shallow` flag from a parsed arg vector.
+    fn parse_clone_shallow(args: &[&str]) -> bool {
         match Cli::try_parse_from(args)
             .expect("args should parse")
             .command
         {
-            Commands::Clone { full, .. } => full,
+            Commands::Clone { shallow, .. } => shallow,
             _ => panic!("expected the Clone subcommand"),
         }
     }
 
     #[test]
-    fn clone_is_shallow_by_default() {
-        // The new default: `oak clone <repo>` performs a shallow clone, so
-        // `full` is false unless the user opts in.
-        assert!(!parse_clone_full(&["oak", "clone", "oak/oak"]));
-        assert!(!parse_clone_full(&["oak", "clone"]));
+    fn clone_is_full_by_default() {
+        // The default: `oak clone <repo>` downloads the full history, so
+        // `shallow` is false unless the user opts in.
+        assert!(!parse_clone_shallow(&["oak", "clone", "oak/oak"]));
+        assert!(!parse_clone_shallow(&["oak", "clone"]));
     }
 
     #[test]
-    fn clone_full_flag_opts_into_full_history() {
-        assert!(parse_clone_full(&["oak", "clone", "oak/oak", "--full"]));
+    fn clone_shallow_flag_opts_into_shallow_history() {
+        assert!(parse_clone_shallow(&["oak", "clone", "oak/oak", "--shallow"]));
         // Order-independent and composes with other flags.
-        assert!(parse_clone_full(&["oak", "clone", "--full", "oak/oak"]));
-        assert!(parse_clone_full(&[
-            "oak", "clone", "oak/oak", "dest", "--full"
+        assert!(parse_clone_shallow(&["oak", "clone", "--shallow", "oak/oak"]));
+        assert!(parse_clone_shallow(&[
+            "oak", "clone", "oak/oak", "dest", "--shallow"
         ]));
+    }
+
+    #[test]
+    fn clone_full_flag_is_an_accepted_no_op() {
+        // `--full` is retained as a hidden no-op (full is now the default), so
+        // old invocations still parse and stay non-shallow.
+        assert!(!parse_clone_shallow(&["oak", "clone", "oak/oak", "--full"]));
     }
 }

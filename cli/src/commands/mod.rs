@@ -172,6 +172,8 @@ pub mod reset;
 pub mod restore;
 pub mod serve;
 pub mod site;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub mod spaces;
 pub mod status;
 pub mod switch;
 pub mod sync;

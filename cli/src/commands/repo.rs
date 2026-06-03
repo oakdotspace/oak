@@ -197,7 +197,7 @@ struct CloneChoice {
 }
 
 /// Interactive clone picker used by `oak clone` with no repo argument.
-pub async fn clone_interactive(remote: &str, cwd: &Path, full: bool) -> Result<()> {
+pub async fn clone_interactive(remote: &str, cwd: &Path, shallow: bool) -> Result<()> {
     let choices = fetch_clone_choices(remote).await?;
     if choices.is_empty() {
         output::info("No repositories or projects found.");
@@ -255,7 +255,7 @@ pub async fn clone_interactive(remote: &str, cwd: &Path, full: bool) -> Result<(
     };
 
     let spec = format!("{}/{}", choice.owner, choice.repo);
-    clone_repo(remote, &spec, &dest, None, choice.project.as_deref(), full).await
+    clone_repo(remote, &spec, &dest, None, choice.project.as_deref(), shallow).await
 }
 
 async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
@@ -379,7 +379,7 @@ pub async fn clone_repo(
     dest: &Path,
     team: Option<&str>,
     project: Option<&str>,
-    full: bool,
+    shallow: bool,
 ) -> Result<()> {
     if team.is_some() && project.is_some() {
         return Err(OakError::Server(
@@ -421,14 +421,14 @@ pub async fn clone_repo(
         ));
     }
 
-    get_single_repo(remote, owner, name, dest, team, project, subpath, full).await
+    get_single_repo(remote, owner, name, dest, team, project, subpath, shallow).await
 }
 
 /// Clone a single repo from the server.
 ///
-/// `full` selects between a shallow clone (the default — only the most recent
-/// commit on the default branch, like `git clone --depth=1`) and a full clone
-/// that downloads the entire history. Shallow is the fast path: the head
+/// `shallow` selects between a full clone (the default — the entire history)
+/// and a shallow clone that fetches only the most recent commit on the default
+/// branch, like `git clone --depth=1`. Shallow is the fast path: the head
 /// commit's manifest is a complete snapshot, so the working tree is identical
 /// either way — only the locally-stored history differs.
 #[allow(clippy::too_many_arguments)]
@@ -440,7 +440,7 @@ async fn get_single_repo(
     team: Option<&str>,
     project: Option<&str>,
     path_prefix: Option<&str>,
-    full: bool,
+    shallow: bool,
 ) -> Result<()> {
     let client = reqwest::Client::new();
 
@@ -498,10 +498,10 @@ async fn get_single_repo(
         if let Some(pfx) = path_prefix {
             params.push(format!("prefix={}", urlencoding::encode(pfx)));
         }
-        // Shallow clone by default: ask the server for just the most recent
-        // commit on the default branch. `--full` omits the param to fetch the
-        // entire history.
-        if !full {
+        // Full clone by default: omit `depth` so the server returns the entire
+        // history. `--shallow` asks for just the most recent commit on the
+        // default branch.
+        if shallow {
             params.push("depth=1".to_string());
         }
         if params.is_empty() {
@@ -662,8 +662,8 @@ async fn get_single_repo(
             output::colors::RESET,
         ));
     }
-    if !full {
-        output::item("Shallow clone (recent history only) — re-run with `oak clone --full` for the complete history");
+    if shallow {
+        output::item("Shallow clone (recent history only) — re-run without `--shallow` for the complete history");
     }
 
     Ok(())
