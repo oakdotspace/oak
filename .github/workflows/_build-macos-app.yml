@@ -90,14 +90,56 @@ jobs:
           MACOS_EXT_PROFILE_BASE64: ${{ secrets.MACOS_EXT_PROFILE_BASE64 }}
         run: |
           set -euo pipefail
-          DEST="$HOME/Library/MobileDevice/Provisioning Profiles"
-          mkdir -p "$DEST"
-          if [ -n "${MACOS_HOST_PROFILE_BASE64:-}" ]; then
+
+          # The signed OakFS build needs BOTH profiles: the restricted FSKit
+          # entitlement (com.apple.developer.fskit.fsmodule) only comes from real
+          # provisioning profiles. Without them xcodebuild fails late with the
+          # cryptic "No profile for team ... matching 'Mount Profile'". The cert
+          # gate alone can't catch a half-configured repo (cert set, profiles
+          # not), so fail HERE with an actionable message instead.
+          missing=""
+          [ -n "${MACOS_HOST_PROFILE_BASE64:-}" ] || missing="$missing MACOS_HOST_PROFILE_BASE64"
+          [ -n "${MACOS_EXT_PROFILE_BASE64:-}" ]  || missing="$missing MACOS_EXT_PROFILE_BASE64"
+          if [ -n "$missing" ]; then
+            echo "::error::Signing cert is set but provisioning-profile secret(s) are missing:$missing. The OakFS FSKit extension can't be signed without them — add the secret(s) (base64 of each .provisionprofile), or unset MACOS_CERT_P12_BASE64 to skip the signed app entirely."
+            exit 1
+          fi
+
+          # Install into both locations Xcode may read (the classic path and the
+          # Xcode 16+ UserData path). Filenames are arbitrary — Xcode matches a
+          # profile by the Name embedded in it, not the filename.
+          for DEST in \
+            "$HOME/Library/MobileDevice/Provisioning Profiles" \
+            "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$DEST"
             echo "$MACOS_HOST_PROFILE_BASE64" | base64 --decode > "$DEST/mount.provisionprofile"
-          fi
-          if [ -n "${MACOS_EXT_PROFILE_BASE64:-}" ]; then
-            echo "$MACOS_EXT_PROFILE_BASE64" | base64 --decode > "$DEST/oakfsext.provisionprofile"
-          fi
+            echo "$MACOS_EXT_PROFILE_BASE64"  | base64 --decode > "$DEST/oakfsext.provisionprofile"
+          done
+
+          # Verify the installed profiles carry the Names project.yml's
+          # PROVISIONING_PROFILE_SPECIFIER expects, for the right team. The most
+          # common misconfiguration is a secret holding the WRONG profile (e.g.
+          # an auto-generated one whose Name isn't "Mount Profile") — that decodes
+          # fine but still won't match, so check it explicitly here.
+          want_team=$(grep -m1 'DEVELOPMENT_TEAM' macos/OakFS/project.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          DEST="$HOME/Library/MobileDevice/Provisioning Profiles"
+          found=""
+          for f in "$DEST/mount.provisionprofile" "$DEST/oakfsext.provisionprofile"; do
+            plist=$(security cms -D -i "$f")
+            name=$(printf '%s' "$plist" | plutil -extract Name raw -)
+            team=$(printf '%s' "$plist" | plutil -extract TeamIdentifier.0 raw -)
+            uuid=$(printf '%s' "$plist" | plutil -extract UUID raw -)
+            exp=$(printf '%s' "$plist" | plutil -extract ExpirationDate raw -)
+            echo "Installed $(basename "$f"): Name='$name' Team=$team UUID=$uuid Expires=$exp"
+            found="$found|$team/$name"
+          done
+          for spec in "$want_team/Mount Profile" "$want_team/OakFSExtension"; do
+            case "$found" in
+              *"$spec"*) ;;
+              *) echo "::error::No installed profile matches the project.yml specifier '$spec'. Decoded profiles were:$found. Re-export the correct '$spec' profile from the Apple Developer portal and update the matching secret." ; exit 1 ;;
+            esac
+          done
+          echo "Both provisioning profiles present and correctly named for team $want_team."
 
       - name: Build signed app
         if: ${{ steps.gate.outputs.ready == 'true' }}

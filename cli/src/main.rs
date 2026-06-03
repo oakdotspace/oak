@@ -211,7 +211,6 @@ enum Commands {
 
     /// Clone a repository from the server. With no repository argument,
     /// opens an interactive repo/project picker.
-    #[command(visible_alias = "get")]
     Clone {
         /// Remote server URL
         #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
@@ -318,24 +317,6 @@ enum Commands {
         remote: String,
     },
 
-    /// Print a compact repo-status segment for your shell prompt.
-    ///
-    /// Renders one line like `● my-feature +2 ~1 -1` summarizing the current
-    /// branch and working-tree changes — meant to be embedded in your prompt
-    /// (`oak login` offers to wire this up). Prints nothing outside an Oak
-    /// repo and never errors, so it's safe to run on every prompt render.
-    Prompt {
-        /// Target shell, so color escapes are wrapped to not count toward the
-        /// prompt width (`bash` uses readline markers, `zsh` uses `%{ %}`).
-        /// Omit to print raw ANSI for previewing in a terminal.
-        #[arg(long, value_name = "SHELL")]
-        shell: Option<String>,
-
-        /// Disable color output (also honors NO_COLOR / OAK_NO_COLOR).
-        #[arg(long)]
-        no_color: bool,
-    },
-
     /// Open the project in the web browser
     Open,
 
@@ -358,12 +339,6 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-
-    /// Open a SQLite shell to the repository database (read-write).
-    ///
-    /// Arbitrary writes can corrupt this repository — only proceed if you
-    /// know what you're doing.
-    Query,
 
     /// Mount remote repositories as virtual filesystems, in the background.
     ///
@@ -782,13 +757,8 @@ fn main() {
     let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
 
     // `oak upgrade` already does its own version check; skip the daily notice
-    // for it to avoid a redundant prompt. `oak prompt` renders into PS1 on
-    // every keystroke-return, so it must emit nothing but the segment itself —
-    // a stray "new version available" line would corrupt the prompt.
-    let skip_version_notice = matches!(
-        cli.command,
-        Commands::Upgrade { .. } | Commands::Prompt { .. }
-    );
+    // for it to avoid a redundant prompt.
+    let skip_version_notice = matches!(cli.command, Commands::Upgrade { .. });
     // The `WorktreeCreate` hook must emit nothing on stdout but the worktree
     // path, and `WorktreeRemove` runs at session teardown — a stray "new
     // version available" line would corrupt the hook output, so suppress the
@@ -1124,12 +1094,6 @@ fn main() {
 
         Commands::Login { remote } => commands::login::run(&remote),
 
-        Commands::Prompt { shell, no_color } => {
-            // Note: no `mount_dest_for_cwd` routing here — `prompt::run` does
-            // its own mount detection and falls back to regular-repo status.
-            commands::prompt::run(&cwd, shell.as_deref(), no_color)
-        }
-
         Commands::Open => commands::open::run(&cwd),
 
         Commands::Tree => commands::tree::run(&cwd),
@@ -1139,8 +1103,6 @@ fn main() {
             plan,
             dry_run,
         } => commands::histedit::run(&cwd, from.as_deref(), plan.as_deref(), dry_run),
-
-        Commands::Query => commands::query::run(&cwd),
 
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         Commands::Mount {
@@ -1218,22 +1180,17 @@ fn main() {
                             team.as_deref(),
                             project.as_deref(),
                         )),
-                        Some(spec) if !spec.contains('/') => rt.block_on(
-                            commands::mount::mount_all(
+                        Some(spec) if !spec.contains('/') => {
+                            rt.block_on(commands::mount::mount_all(
                                 &remote,
                                 Some(&spec),
                                 team.as_deref(),
                                 project.as_deref(),
-                            ),
-                        ),
+                            ))
+                        }
                         Some(spec) => {
-                            let abs_dest = dest.map(|d| {
-                                if d.is_absolute() {
-                                    d
-                                } else {
-                                    cwd.join(d)
-                                }
-                            });
+                            let abs_dest =
+                                dest.map(|d| if d.is_absolute() { d } else { cwd.join(d) });
                             rt.block_on(commands::mount::mount_one(
                                 &remote,
                                 &spec,
@@ -1277,7 +1234,7 @@ fn print_help() {
     let version = env!("CARGO_PKG_VERSION");
 
     // Banner + the public tagline, verbatim, in brand green.
-    println!("{BRIGHT_GREEN}{BOLD}↟ Oak{RESET} version control. {DIM}(v{version}){RESET}\n");
+    println!("{BRIGHT_GREEN}{BOLD}↟ Oak{RESET} version control system. {DIM}(v{version}){RESET}\n");
     println!(
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[flags] [args]{RESET}\n"
     );
@@ -1293,11 +1250,7 @@ fn print_help() {
     // `println!()`s between groups.
     print_group("Start a repo");
     print_cmd("init", "[PATH]", "Initialize a repository");
-    print_cmd(
-        "clone",
-        "[OWNER/NAME]",
-        "Clone a repo, or pick one (alias: get)",
-    );
+    print_cmd("clone", "[OWNER/NAME]", "Clone a repo, or pick one");
 
     print_group("Snapshot changes");
     print_cmd("status", "", "Show working tree status");
@@ -1370,15 +1323,9 @@ fn print_help() {
     }
 
     print_group("More");
-    print_cmd(
-        "prompt",
-        "[--shell SH]",
-        "Status segment for your shell prompt",
-    );
     print_cmd("export", "DEST", "Replay history into a fresh git repo");
     print_cmd("archive", "[-o OUTPUT]", "Create a zip archive");
     print_cmd("open", "", "Open the project in a browser");
-    print_cmd("query", "", "Open a SQLite shell to the repo db");
     print_cmd("upgrade", "[-f] [--canary]", "Upgrade the Oak CLI");
 
     println!("\nRun {GREEN}oak <command> --help{RESET} for details on any command.\n");
@@ -1433,11 +1380,25 @@ mod tests {
 
     #[test]
     fn clone_shallow_flag_opts_into_shallow_history() {
-        assert!(parse_clone_shallow(&["oak", "clone", "oak/oak", "--shallow"]));
-        // Order-independent and composes with other flags.
-        assert!(parse_clone_shallow(&["oak", "clone", "--shallow", "oak/oak"]));
         assert!(parse_clone_shallow(&[
-            "oak", "clone", "oak/oak", "dest", "--shallow"
+            "oak",
+            "clone",
+            "oak/oak",
+            "--shallow"
+        ]));
+        // Order-independent and composes with other flags.
+        assert!(parse_clone_shallow(&[
+            "oak",
+            "clone",
+            "--shallow",
+            "oak/oak"
+        ]));
+        assert!(parse_clone_shallow(&[
+            "oak",
+            "clone",
+            "oak/oak",
+            "dest",
+            "--shallow"
         ]));
     }
 

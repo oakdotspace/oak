@@ -50,10 +50,7 @@ pub fn spawn_detached(
 
     let exe = std::env::current_exe().map_err(OakError::Io)?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("mount")
-        .arg("__serve")
-        .arg("--remote")
-        .arg(remote);
+    cmd.arg("mount").arg("__serve").arg("--remote").arg(remote);
     if let Some(t) = team {
         cmd.arg("--team").arg(t);
     }

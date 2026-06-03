@@ -39,7 +39,10 @@ const SYSTEM_METADATA_NAMES: &[&str] = &[
 /// `.fseventsd/fseventsd-uuid` is caught by the `.fseventsd` directory entry.
 pub fn is_system_metadata_path(path: &str) -> bool {
     path.split('/').filter(|c| !c.is_empty()).any(|comp| {
-        comp.starts_with("._") || SYSTEM_METADATA_NAMES.iter().any(|n| n.eq_ignore_ascii_case(comp))
+        comp.starts_with("._")
+            || SYSTEM_METADATA_NAMES
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(comp))
     })
 }
 
@@ -389,7 +392,7 @@ mod tests {
         // Windows junk
         assert!(is_system_metadata_path("Thumbs.db"));
         assert!(is_system_metadata_path("a/b/desktop.ini")); // case-insensitive
-        // Normal files pass through
+                                                             // Normal files pass through
         assert!(!is_system_metadata_path("src/main.rs"));
         assert!(!is_system_metadata_path("README.md"));
         assert!(!is_system_metadata_path("Documents/notes.txt"));

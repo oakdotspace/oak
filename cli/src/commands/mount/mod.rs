@@ -815,24 +815,6 @@ pub fn status(dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Lightweight status for `oak prompt`: the virtual-branch name plus change
-/// counts read straight from the overlay metadata — no working-tree scan, so
-/// it's cheap enough to run on every prompt render. Returns
-/// `(branch, added, modified, deleted, renamed)`. `added` is always 0: the
-/// overlay folds created and modified files into one `dirty` map, so both
-/// count as modified here.
-pub fn prompt_counts(dest: &Path) -> Result<(String, usize, usize, usize, usize)> {
-    let (cfg, state_dir) = config_for_dest(dest)?;
-    let overlay = load_overlay_meta(&state_dir)?;
-    Ok((
-        cfg.virtual_branch,
-        0,
-        overlay.dirty.len(),
-        overlay.deletions.len(),
-        overlay.renames.len(),
-    ))
-}
-
 // ---------------------------------------------------------------------------
 // `oak commit` inside a mount
 // ---------------------------------------------------------------------------

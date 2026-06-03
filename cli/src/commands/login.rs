@@ -47,10 +47,6 @@ pub fn run(remote: &str) -> Result<()> {
     })?;
 
     output::success(&format!("Logged in as '{username}' on {remote}"));
-
-    // Offer to wire a live `oak prompt` status segment into the user's shell
-    // prompt. Interactive-only and best-effort — never fails the login.
-    crate::commands::prompt::offer_shell_integration();
     Ok(())
 }
 

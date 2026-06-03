@@ -255,7 +255,15 @@ pub async fn clone_interactive(remote: &str, cwd: &Path, shallow: bool) -> Resul
     };
 
     let spec = format!("{}/{}", choice.owner, choice.repo);
-    clone_repo(remote, &spec, &dest, None, choice.project.as_deref(), shallow).await
+    clone_repo(
+        remote,
+        &spec,
+        &dest,
+        None,
+        choice.project.as_deref(),
+        shallow,
+    )
+    .await
 }
 
 async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
