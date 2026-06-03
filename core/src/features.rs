@@ -17,6 +17,12 @@
 /// as the DB key and in URLs — don't rename it without a migration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Feature {
+    /// **Server product surface removed.** The hosted /releases page,
+    /// per-repo release pages + JSON API, and the repo Releases tab were
+    /// deleted from `oak-web`, so nothing on the server gates on this
+    /// anymore and it no longer shows on /root (see [`Feature::shown_on_root`]).
+    /// The variant is kept because the CLI still gates its `oak release`
+    /// subcommand on it via [`feature_enabled_in_cli`].
     Releases,
     /// New-account creation. **Inverted polarity vs. the other flags**:
     /// seeded as `on` so signups are open by default. Flip to `off` from
@@ -53,16 +59,14 @@ pub enum Feature {
     /// as `off` — there's no meaningful "admin preview" of a site-wide
     /// access gate.
     SiteAccess,
-    /// Per-user custom profile page served at `<username>.oak.space` —
-    /// the GitHub-Pages-style personal site. Gates the Settings → Profile
-    /// Page tab, the toggle POST at `/settings/profile-page`, the
-    /// "<u>.oak.space" link on `/profile/<u>`, the "Set up
-    /// <u>.oak.space" prompt on the home hero, and the subdomain serving
-    /// path in `oak-web::sites`. Seeded as `admin` so it's hidden from
-    /// regular users until flipped `on` from /root. Existing users who
-    /// already enabled their page keep the row in the DB; when the flag
-    /// is off (or admin-only) the public-facing subdomain stops
-    /// resolving for non-admin viewers.
+    /// **Server product surface removed — inert stub.** This used to gate
+    /// the per-user custom profile page served at `<username>.oak.space`
+    /// (the GitHub-Pages-style personal site): the Settings → Profile Page
+    /// toggle, the subdomain serving path in `oak-web::sites`, and the
+    /// `<u>.oak.space` links. All of that was deleted from `oak-web`, so the
+    /// variant has no remaining consumers and is hidden from /root (see
+    /// [`Feature::shown_on_root`]). Kept only so the external enum stays
+    /// stable; safe to drop in a future breaking release.
     ProfilePage,
 }
 
@@ -79,13 +83,24 @@ impl Feature {
     }
 
     /// Features that surface in the regular feature-flags table on /root.
+    ///
     /// `SiteAccess` is excluded — it's the site-wide kill switch and
     /// renders in its own dedicated section with a binary toggle, since
     /// the tri-state on/admin/off semantics (and especially the "off =
     /// hidden from admins too" pill copy) don't read intuitively for an
     /// inverted-polarity gate on the entire product UI.
+    ///
+    /// `Releases` and `ProfilePage` are excluded because their product
+    /// surfaces were removed from the server: there are no handlers left to
+    /// gate, so showing a toggle on /root would be a dead control. The
+    /// variants themselves are kept for back-compat — `Releases` still gates
+    /// the CLI `oak release` subcommand via `feature_enabled_in_cli`, and
+    /// `ProfilePage` is an inert stub with no remaining consumers.
     pub fn shown_on_root(self) -> bool {
-        !matches!(self, Feature::SiteAccess)
+        !matches!(
+            self,
+            Feature::SiteAccess | Feature::Releases | Feature::ProfilePage
+        )
     }
 
     pub fn label(self) -> &'static str {
