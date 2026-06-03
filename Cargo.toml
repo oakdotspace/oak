@@ -19,6 +19,13 @@ authors = ["Oak Contributors"]
 license = "Apache-2.0"
 
 [workspace.dependencies]
+# The sibling core crate, depended on by the CLI. `version` keeps the CLI
+# publishable (crates.io resolves `oakvcs-core` by version); `path` makes local
+# workspace builds resolve to ./core directly, so no `[patch.crates-io]` is
+# needed. This version must track `[workspace.package].version` above on every
+# release — the publish-crates workflow bumps both in lockstep.
+oak-core = { package = "oakvcs-core", version = "0.95.0", path = "core" }
+
 # Core dependencies
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }

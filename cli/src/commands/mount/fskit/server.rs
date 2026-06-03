@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use super::protocol::{kind_to_u8, AttrWire, DirEntryWire, Op, Reply};
+use super::protocol::{kind_to_u8, AttrWire, DirEntryWire, Op, Reply, PROTOCOL_VERSION};
 use crate::commands::mount::core::{MountCore, NodeAttr, ReadSource};
 
 pub struct MountServer {
@@ -24,6 +24,25 @@ impl MountServer {
     /// to an errno reply.
     pub fn handle(&self, op: Op) -> Reply {
         match op {
+            Op::Hello { protocol_version } => {
+                // The extension is announcing its wire-protocol version. We only
+                // report ours back; the extension decides whether the pair is
+                // compatible and refuses the mount if not (it owns the user-facing
+                // UI). Log loudly on a mismatch so `oak --verbose` / OAK_LOG shows
+                // the skew from the daemon side too.
+                if protocol_version != PROTOCOL_VERSION {
+                    tracing::warn!(
+                        extension = protocol_version,
+                        daemon = PROTOCOL_VERSION,
+                        "fskit: wire-protocol mismatch — the Oak Mounter app and the \
+                         oak CLI are different versions; the extension will refuse the \
+                         mount. Update both to the same Oak release."
+                    );
+                }
+                Reply::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                }
+            }
             Op::Getattr { ino } => {
                 self.core.reconcile_if_external_change();
                 match self.core.attr(ino) {
@@ -229,6 +248,21 @@ mod tests {
         )
         .unwrap();
         (MountServer::new(Arc::new(core)), rt, dir)
+    }
+
+    #[test]
+    fn hello_reports_daemon_protocol_version() {
+        let (srv, _rt, _dir) = server_with(&[]);
+        // The daemon reports its own version regardless of what the extension
+        // sent (here a bogus future version); the extension does the comparing.
+        assert_eq!(
+            srv.handle(Op::Hello {
+                protocol_version: 9999
+            }),
+            Reply::Hello {
+                protocol_version: PROTOCOL_VERSION
+            }
+        );
     }
 
     #[test]

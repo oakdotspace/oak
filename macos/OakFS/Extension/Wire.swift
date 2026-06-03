@@ -11,6 +11,14 @@
 
 import Foundation
 
+/// Version of the daemon wire protocol this extension speaks. Must match
+/// `PROTOCOL_VERSION` in cli/src/commands/mount/fskit/protocol.rs. The extension
+/// announces it via `Op.hello` at mount time (see `DaemonClient.handshake`) and
+/// refuses to mount if the daemon reports a different one — an `Oak Mounter` app
+/// and `oak` CLI from different releases would otherwise trade misinterpreted
+/// frames. Bump in lockstep with the Rust `PROTOCOL_VERSION`.
+let kOakProtocolVersion: UInt32 = 1
+
 enum WireKind: UInt8 {
     case dir = 0
     case file = 1
@@ -19,6 +27,7 @@ enum WireKind: UInt8 {
 
 /// One VFS operation forwarded to the daemon. Mirrors Rust `enum Op`.
 enum Op: Encodable {
+    case hello(protocolVersion: UInt32)
     case lookup(parent: UInt64, name: String)
     case getattr(ino: UInt64)
     case readdir(ino: UInt64)
@@ -35,6 +44,8 @@ enum Op: Encodable {
         // serde externally-tagged: { "Variant": { fields… } }
         var c = encoder.container(keyedBy: GenericKey.self)
         switch self {
+        case let .hello(protocolVersion):
+            try c.encode(HelloP(protocol_version: protocolVersion), forKey: .init("Hello"))
         case let .lookup(parent, name):
             try c.encode(LookupP(parent: parent, name: name), forKey: .init("Lookup"))
         case let .getattr(ino):
@@ -62,6 +73,7 @@ enum Op: Encodable {
         }
     }
 
+    private struct HelloP: Encodable { let protocol_version: UInt32 }
     private struct LookupP: Encodable { let parent: UInt64; let name: String }
     private struct InoP: Encodable { let ino: UInt64 }
     private struct ReadP: Encodable { let ino: UInt64; let offset: Int64; let size: UInt32 }
@@ -86,8 +98,12 @@ struct DirEntryWire: Decodable {
     let name: String
 }
 
+/// Payload of `Reply::Hello { protocol_version }`.
+private struct HelloReply: Decodable { let protocol_version: UInt32 }
+
 /// The daemon's reply. Mirrors Rust `enum Reply`.
 enum Reply: Decodable {
+    case hello(protocolVersion: UInt32)
     case attr(AttrWire)
     case entries([DirEntryWire])
     case data(Data)
@@ -104,6 +120,7 @@ enum Reply: Decodable {
         let c = try decoder.container(keyedBy: GenericKey.self)
         if let k = c.allKeys.first {
             switch k.stringValue {
+            case "Hello": self = .hello(protocolVersion: try c.decode(HelloReply.self, forKey: k).protocol_version)
             case "Attr": self = .attr(try c.decode(AttrWire.self, forKey: k))
             case "Entries": self = .entries(try c.decode([DirEntryWire].self, forKey: k))
             case "Data": self = .data(Data(try c.decode([UInt8].self, forKey: k)))

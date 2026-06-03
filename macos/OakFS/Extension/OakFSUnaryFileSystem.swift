@@ -83,6 +83,29 @@ final class OakFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations
         let volumeName = (friendlyName?.isEmpty == false) ? friendlyName! : "oak-\(mountID)"
 
         let client = DaemonClient(socketPath: socket)
+
+        // Refuse to mount if the daemon speaks a different wire protocol than
+        // this extension: an `Oak Mounter` app and `oak` CLI from different
+        // releases would otherwise trade misinterpreted frames. The mount fails
+        // cleanly; the fix is to update both to the same Oak release.
+        do {
+            try client.handshake()
+        } catch let DaemonError.protocolMismatch(mounter, daemon) {
+            let daemonStr = daemon.map { "v\($0)" } ?? "older (pre-handshake)"
+            log.error(
+                "loadResource: wire-protocol mismatch — Oak Mounter speaks v\(mounter, privacy: .public), oak daemon speaks \(daemonStr, privacy: .public). Update both Oak Mounter and the oak CLI to the same release.")
+            client.close()
+            stateDir.stopAccessingSecurityScopedResource()
+            replyHandler(nil, fs_errorForPOSIXError(EPROTONOSUPPORT))
+            return
+        } catch {
+            log.error("loadResource: daemon handshake failed: \(error.localizedDescription, privacy: .public)")
+            client.close()
+            stateDir.stopAccessingSecurityScopedResource()
+            replyHandler(nil, fs_errorForPOSIXError(EIO))
+            return
+        }
+
         let volume = OakFSVolume(daemon: client, volumeName: volumeName, fileSystem: self)
 
         // Transition the container out of `notReady`. FSKit checks

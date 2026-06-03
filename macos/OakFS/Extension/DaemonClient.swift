@@ -56,6 +56,24 @@ final class DaemonClient {
         }
     }
 
+    /// Verify the daemon speaks our wire protocol before serving any VFS op.
+    /// Sends `Op.hello` and checks the daemon's reported version against
+    /// `kOakProtocolVersion`. Throws `DaemonError.protocolMismatch` on any
+    /// disagreement — including a daemon too old to understand `Hello`, which
+    /// fails to decode the request and answers with an errno rather than
+    /// `.hello`; that non-`.hello` reply is exactly the skew we want to catch.
+    /// Call once at mount time: a mismatched `Oak Mounter` app and `oak` CLI
+    /// would otherwise misinterpret each other's frames.
+    func handshake() throws {
+        let reply = try send(.hello(protocolVersion: kOakProtocolVersion))
+        guard case let .hello(daemonVersion) = reply else {
+            throw DaemonError.protocolMismatch(mounter: kOakProtocolVersion, daemon: nil)
+        }
+        if daemonVersion != kOakProtocolVersion {
+            throw DaemonError.protocolMismatch(mounter: kOakProtocolVersion, daemon: daemonVersion)
+        }
+    }
+
     /// Send one operation and await the reply. Synchronous round trip over XPC.
     func send(_ op: Op) throws -> Reply {
         try queue.sync {
@@ -90,4 +108,7 @@ final class DaemonClient {
 
 enum DaemonError: Error {
     case io(String)
+    /// The daemon speaks a different wire-protocol version than this extension
+    /// (`daemon == nil` means it's too old to even understand the handshake).
+    case protocolMismatch(mounter: UInt32, daemon: UInt32?)
 }

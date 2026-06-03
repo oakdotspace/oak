@@ -15,6 +15,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::mount::core::EntryKind;
 
+/// Version of this wire protocol. The Swift extension carries its own copy
+/// (`kOakProtocolVersion` in `macos/OakFS/Extension/Wire.swift`); the two
+/// perform an [`Op::Hello`] handshake at mount time (see
+/// `DaemonClient.handshake`) so a mismatched `Oak Mounter` app and `oak` CLI —
+/// which upgrade independently — fail the mount cleanly instead of exchanging
+/// misinterpreted frames. Bump this on any incompatible change to [`Op`] or
+/// [`Reply`], and bump `kOakProtocolVersion` in lockstep.
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// File-type tag on the wire. Mirrors [`EntryKind`].
 pub const KIND_DIR: u8 = 0;
 pub const KIND_FILE: u8 = 1;
@@ -33,6 +42,13 @@ pub fn kind_to_u8(k: EntryKind) -> u8 {
 /// daemon rejects non-UTF-8 with `EINVAL`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Op {
+    /// Version handshake, sent once by the extension before any VFS op. Carries
+    /// the extension's [`PROTOCOL_VERSION`]; the daemon answers with
+    /// [`Reply::Hello`] reporting its own, so the extension can refuse a
+    /// mismatched pair.
+    Hello {
+        protocol_version: u32,
+    },
     Lookup {
         parent: u64,
         name: String,
@@ -104,6 +120,10 @@ pub struct DirEntryWire {
 /// The daemon's answer to an [`Op`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Reply {
+    /// Answer to [`Op::Hello`]: the daemon's [`PROTOCOL_VERSION`].
+    Hello {
+        protocol_version: u32,
+    },
     Attr(AttrWire),
     Entries(Vec<DirEntryWire>),
     Data(Vec<u8>),
@@ -120,6 +140,9 @@ mod tests {
     #[test]
     fn op_roundtrips_through_json() {
         let ops = vec![
+            Op::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            },
             Op::Lookup {
                 parent: 1,
                 name: "foo.txt".into(),
@@ -151,6 +174,9 @@ mod tests {
     #[test]
     fn reply_roundtrips_through_json() {
         let replies = vec![
+            Reply::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            },
             Reply::Attr(AttrWire {
                 ino: 3,
                 size: 12,

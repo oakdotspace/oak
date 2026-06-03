@@ -1233,8 +1233,10 @@ fn print_help() {
 
     let version = env!("CARGO_PKG_VERSION");
 
-    // Banner + the public tagline, verbatim, in brand green.
-    println!("{BRIGHT_GREEN}{BOLD}↟ Oak{RESET} version control system. {DIM}(v{version}){RESET}\n");
+    // Bordered banner in brand green, with the version tucked under it.
+    println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟{RESET}");
+    println!("{BRIGHT_GREEN}{BOLD}↟ Oak version control ↟{RESET}");
+    println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟{RESET} {DIM}(v{version}){RESET}\n");
     println!(
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[flags] [args]{RESET}\n"
     );
