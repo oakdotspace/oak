@@ -114,15 +114,17 @@ pub async fn push_async(
     force: bool,
     api_key: Option<&str>,
 ) -> Result<()> {
+    let repo_path = format!("{owner}/{repo_name}");
     push_async_with_endpoint(
         repo,
         work_tree,
         remote,
-        &format!("{owner}/{repo_name}"),
+        &repo_path,
         branch_name,
         force,
         api_key,
         None,
+        Some(&repo_path),
     )
     .await
 }
@@ -202,6 +204,10 @@ const BOOTSTRAP_BATCH_SIZE: usize = 500;
 /// (oldest-first, per `get_commits_since` ordering). Used by the bootstrap
 /// loop to batch a 80k-commit git import into many small fast-forward
 /// pushes; `None` means "send everything pending" (the normal case).
+///
+/// `repo_path_for_web` is `Some("owner/repo")` only for repo-shaped web UI
+/// routes. Non-repo API endpoints should pass `None` so the CLI does not
+/// pretend every push endpoint maps to `/<owner>/<repo>/branches/<branch>`.
 #[allow(clippy::too_many_arguments)]
 async fn push_async_with_endpoint(
     repo: &SqliteRepository,
@@ -212,6 +218,7 @@ async fn push_async_with_endpoint(
     force: bool,
     api_key: Option<&str>,
     max_commits: Option<usize>,
+    repo_path_for_web: Option<&str>,
 ) -> Result<()> {
     let client = reqwest::Client::new();
 
@@ -350,6 +357,7 @@ async fn push_async_with_endpoint(
                             force,
                             api_key,
                             Some(BOOTSTRAP_BATCH_SIZE),
+                            repo_path_for_web,
                         ))
                         .await?;
 
@@ -976,7 +984,12 @@ async fn push_async_with_endpoint(
         .map_err(|e| OakError::Http(e.to_string()))?;
 
     if push_resp.success {
-        output::success("Push complete");
+        if let (Some(repo_path), Some(branch)) = (repo_path_for_web, branch_name) {
+            let url = super::branch_web_url(remote, repo_path, branch);
+            output::success(&format!("Push complete: {url}"));
+        } else {
+            output::success("Push complete");
+        }
     } else {
         return Err(OakError::ConflictDetected);
     }

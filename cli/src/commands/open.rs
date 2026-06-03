@@ -15,7 +15,8 @@ pub fn run(path: &Path) -> Result<()> {
                 .or_else(|| std::env::var("OAK_REMOTE").ok())
                 .unwrap_or_else(|| "https://oakvcs.com".to_string());
 
-            let base = format!("{}/{}/{}", remote_url.trim_end_matches('/'), owner, name);
+            let repo_path = format!("{owner}/{name}");
+            let repo_url = crate::commands::repo_web_url(&remote_url, &repo_path);
             // Only deep-link to the branch page when the current branch is
             // actually viewable on the server. Two cases would otherwise 404:
             //   * a closed branch (just merged onto main), and
@@ -25,9 +26,9 @@ pub fn run(path: &Path) -> Result<()> {
             // back to the repo home.
             match repo.get_current_branch_name().ok().flatten() {
                 Some(branch) if !branch.is_empty() && branch_is_viewable(&repo, &branch) => {
-                    format!("{}/branches/{}", base, urlencoding::encode(&branch))
+                    crate::commands::branch_web_url(&remote_url, &repo_path, &branch)
                 }
-                _ => base,
+                _ => repo_url,
             }
         }
         Err(OakError::RepoNotFound) => "https://oakvcs.com".to_string(),

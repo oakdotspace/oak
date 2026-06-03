@@ -141,6 +141,45 @@ pub fn read_repo_identity(repo: &dyn Repository) -> Result<(String, String)> {
     Ok((owner, name))
 }
 
+/// Web UI URLs share the configured remote origin with API URLs; the API lives
+/// under `/api`, while user-facing repo pages live at `/<owner>/<repo>`.
+pub fn repo_web_url(remote: &str, repo_path: &str) -> String {
+    format!(
+        "{}/{}",
+        remote.trim_end_matches('/'),
+        repo_path.trim_matches('/')
+    )
+}
+
+pub fn branch_web_url(remote: &str, repo_path: &str, branch: &str) -> String {
+    format!(
+        "{}/branches/{}",
+        repo_web_url(remote, repo_path),
+        urlencoding::encode(branch)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{branch_web_url, repo_web_url};
+
+    #[test]
+    fn repo_web_url_trims_slashes() {
+        assert_eq!(
+            repo_web_url("https://oakvcs.com/", "/acme/website/"),
+            "https://oakvcs.com/acme/website"
+        );
+    }
+
+    #[test]
+    fn branch_web_url_encodes_branch_name() {
+        assert_eq!(
+            branch_web_url("https://oakvcs.com/", "/acme/website/", "feature/foo bar"),
+            "https://oakvcs.com/acme/website/branches/feature%2Ffoo%20bar"
+        );
+    }
+}
+
 pub mod archive;
 pub mod blob_fetch;
 pub mod branch;
