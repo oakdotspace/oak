@@ -1,29 +1,31 @@
 name: Release
 
-# Build, sign, and publish the `oak` CLI to GitHub Releases.
+# Build, sign, and publish a STABLE, tagged `oak` release to GitHub Releases —
+# the CLI for all four platforms plus the signed macOS "Oak Mounter" app.
 #
-# Manually triggered (workflow_dispatch). Three jobs:
-#   macos   — build + Developer-ID-sign darwin-arm64 / darwin-x86_64
-#   linux   — cargo-zigbuild linux-x86_64 / linux-arm64, glibc 2.31
-#   release — minisign every binary, then publish them as GitHub Release assets
+# Manually triggered (workflow_dispatch). Jobs:
+#   cli     — build + Developer-ID-sign the four CLI binaries (reusable _build-cli)
+#   app     — build the signed OakFS app .zip (reusable _build-macos-app)
+#   release — minisign every CLI binary, then publish a vX.Y.Z GitHub Release
+#             (marked --latest) carrying the binaries, the .app zip, and SHA256SUMS
 #
-# `oak mount` is always built in (no feature flag). The macOS backend is FSKit
-# (no libfuse), the Linux backend is fuser without libfuse (execs fusermount3 at
-# runtime). Each OS is built on its own native runner because fuser's
-# libfuse-free build only works on a Linux host — it does not cross-compile.
+# This tagged release is what `oak upgrade` (and the daily version check) resolve
+# via GitHub's /releases/latest redirect. The matching rolling pre-release channel
+# is canary.yml (`oak upgrade --canary`); because that one is a *pre-release*,
+# /releases/latest skips it and stable users never see it.
 #
-# Distribution is GitHub Releases (`github.com/<this repo>`); `oak upgrade` and
-# the daily version check resolve the latest release from there and verify each
-# download against the minisign RELEASE_PUBKEY baked into the CLI. The signing
+# Distribution is GitHub Releases (`github.com/<this repo>`); each download is
+# verified against the minisign RELEASE_PUBKEY baked into the CLI. The signing
 # key lives only in CI secrets (off the distribution channel), so a compromised
-# release can't be forged. See the root Makefile for the build/sign targets this
-# wraps and cli/src/commands/upgrade.rs for the verify side.
+# release can't be forged. See the root Makefile for the build/sign targets and
+# cli/src/commands/upgrade.rs for the verify side.
 #
 # Required secrets (see the PR description for setup):
 #   MINISIGN_SECKEY, MINISIGN_PASSWORD            — release signing
 #   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD,
 #   MACOS_KEYCHAIN_PASSWORD                        — Developer ID codesigning
 #   MACOS_SIGN_IDENTITY (optional)                 — override cert SHA-1
+#   MACOS_HOST_PROFILE_BASE64, MACOS_EXT_PROFILE_BASE64  — OakFS app provisioning
 # Publishing uses the built-in GITHUB_TOKEN — no OAK_ADMIN_API_KEY needed.
 
 on:
@@ -50,103 +52,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  macos:
-    runs-on: macos-latest
-    env:
-      # Lifted to job scope so the import step's `if:` can test it.
-      MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-    steps:
-      - uses: actions/checkout@v4
+  cli:
+    uses: ./.github/workflows/_build-cli.yml
+    secrets: inherit
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.94"
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - uses: Swatinem/rust-cache@v2
-
-      # Import the Developer ID Application cert into an ephemeral keychain so
-      # the Makefile's codesign step finds the identity. Skipped (binaries left
-      # ad-hoc signed, which the Makefile warns about but tolerates) when the
-      # cert secret isn't configured.
-      - name: Import Developer ID certificate
-        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
-        env:
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
-        run: |
-          set -euo pipefail
-          KEYCHAIN="$RUNNER_TEMP/oak-signing.keychain-db"
-          CERT="$RUNNER_TEMP/cert.p12"
-          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT"
-          security create-keychain -p "$MACOS_KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$MACOS_KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$CERT" -k "$KEYCHAIN" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$MACOS_KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          # Prepend the signing keychain to the search list so codesign sees it.
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | sed 's/"//g')
-          rm -f "$CERT"
-
-      - name: Build + sign macOS binaries
-        env:
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-        run: |
-          set -euo pipefail
-          if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
-            make build-release-macos SIGN_IDENTITY="$MACOS_SIGN_IDENTITY"
-          else
-            make build-release-macos
-          fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: oak-darwin
-          if-no-files-found: error
-          path: |
-            target/releases/oak-darwin-arm64
-            target/releases/oak-darwin-x86_64
-
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.94"
-          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
-
-      - uses: Swatinem/rust-cache@v2
-
-      # Zig is the cross-linker cargo-zigbuild drives; it's what lets us pin the
-      # glibc floor (2.31) and cross to arm64 from an x86_64 runner.
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.13.0
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-zigbuild
-
-      # The Linux fuser backend never links libfuse (it execs fusermount3 at
-      # runtime), so the binary runs without fuse3 installed; only `oak mount`
-      # itself needs it. Built on a native Linux runner because that libfuse-free
-      # build does not cross-compile.
-      - name: Build Linux binaries (glibc 2.31)
-        run: make build-release-linux
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: oak-linux
-          if-no-files-found: error
-          path: |
-            target/releases/oak-linux-x86_64
-            target/releases/oak-linux-arm64
+  app:
+    uses: ./.github/workflows/_build-macos-app.yml
+    with:
+      artifact-name: oak-mounter-app
+    secrets: inherit
 
   release:
     runs-on: ubuntu-latest
-    needs: [macos, linux]
+    needs: [cli, app]
     steps:
       - uses: actions/checkout@v4
 
@@ -208,6 +126,7 @@ jobs:
           if-no-files-found: error
           path: |
             target/releases/oak-*
+            target/releases/OakMounter.zip
             target/releases/SHA256SUMS
 
       - name: Publish GitHub Release
@@ -216,6 +135,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ steps.version.outputs.version }}
+          APP_BUILT: ${{ needs.app.outputs.built }}
         run: |
           set -euo pipefail
           cd target/releases
@@ -225,6 +145,13 @@ jobs:
             oak-linux-x86_64.minisig oak-linux-arm64.minisig
             SHA256SUMS
           )
+          # The signed OakFS app rides along when the app job produced it (it
+          # self-skips if the macOS signing/profile secrets aren't configured).
+          if [ "${APP_BUILT:-false}" = "true" ] && [ -f OakMounter.zip ]; then
+            ASSETS+=(OakMounter.zip)
+          else
+            echo "::warning::OakFS app not attached (app build was skipped — check macOS signing/profile secrets)."
+          fi
           if gh release view "$VERSION" >/dev/null 2>&1; then
             echo "Release $VERSION already exists — clobbering assets."
             gh release upload "$VERSION" "${ASSETS[@]}" --clobber

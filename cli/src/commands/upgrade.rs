@@ -47,6 +47,15 @@ fn release_repo() -> String {
     env::var("OAK_RELEASE_REPO").unwrap_or_else(|_| RELEASE_REPO.to_string())
 }
 
+/// Fixed tag of the rolling canary pre-release. Unlike a stable `vX.Y.Z` tag,
+/// this single tag is force-moved to the tip of the `oak` branch on every push
+/// (see `.github/workflows/canary.yml`), so its assets always hold the latest
+/// canary build. It is published as a GitHub *pre-release*, which is why the
+/// stable path's `/releases/latest` redirect never resolves to it — stable
+/// users only ever see tagged releases. `oak upgrade --canary` opts in by
+/// addressing this tag directly.
+const CANARY_TAG: &str = "canary";
+
 /// Pull the release tag (e.g. `v0.95.0`) out of the `Location` URL that GitHub's
 /// `/releases/latest` redirect points at
 /// (`https://github.com/<repo>/releases/tag/v0.95.0`). Returns `None` if the URL
@@ -140,15 +149,139 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     latest_v > current_v
 }
 
+/// Download the `oak-<platform>` binary for `tag` and its `.minisig`, verify the
+/// signature against [`RELEASE_PUBKEY`], and return the verified bytes.
+///
+/// With the binary and its signature both served from GitHub, this is the
+/// integrity AND authenticity check: the signing key lives off the distribution
+/// channel (it never touches GitHub), so a valid signature is what proves the
+/// bytes are a genuine Oak release. Fails closed — a missing or bad signature
+/// aborts. Used by both the stable and canary paths (the only difference between
+/// them is which `tag` they address).
+async fn download_and_verify(
+    client: &reqwest::Client,
+    tag: &str,
+    platform: &str,
+) -> Result<Vec<u8>> {
+    let repo = release_repo();
+    let binary_url = format!("https://github.com/{repo}/releases/download/{tag}/oak-{platform}");
+
+    // Asset downloads follow redirects (GitHub serves release assets via a
+    // redirect to its object store).
+    output::info("Downloading new version...");
+    let download_resp = client
+        .get(&binary_url)
+        .header("user-agent", format!("oak-cli/{VERSION}"))
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+
+    if !download_resp.status().is_success() {
+        return Err(OakError::Server(format!(
+            "Failed to download release {tag} for platform {platform} (HTTP {})",
+            download_resp.status()
+        )));
+    }
+
+    let binary_data = download_resp
+        .bytes()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+
+    output::info("Verifying signature...");
+    let sig_resp = client
+        .get(format!("{binary_url}.minisig"))
+        .header("user-agent", format!("oak-cli/{VERSION}"))
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+
+    if !sig_resp.status().is_success() {
+        return Err(OakError::Server(format!(
+            "Release {tag} for {platform} has no signature — refusing to upgrade."
+        )));
+    }
+
+    let signature = sig_resp
+        .text()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+
+    verify_release_signature(RELEASE_PUBKEY, &signature, &binary_data)?;
+    output::success("Signature verified!");
+
+    Ok(binary_data.to_vec())
+}
+
+/// Atomically swap `binary_data` into place of the currently running executable,
+/// keeping a `.old` backup until the rename succeeds (and restoring it on
+/// failure). The bytes must already be signature-verified.
+fn install_in_place(binary_data: &[u8]) -> Result<()> {
+    let current_exe = env::current_exe().map_err(OakError::Io)?;
+    let backup_path = current_exe.with_extension("old");
+    let temp_path = current_exe.with_extension("new");
+
+    output::info("Installing new version...");
+    fs::write(&temp_path, binary_data)?;
+
+    // Make it executable (unix only)
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(&temp_path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&temp_path, perms)?;
+    }
+
+    // Backup current binary
+    if current_exe.exists() {
+        fs::rename(&current_exe, &backup_path)?;
+    }
+
+    // Move new binary into place
+    if let Err(e) = fs::rename(&temp_path, &current_exe) {
+        // Try to restore backup
+        if backup_path.exists() {
+            let _ = fs::rename(&backup_path, &current_exe);
+        }
+        return Err(OakError::Io(e));
+    }
+
+    // Remove backup
+    let _ = fs::remove_file(&backup_path);
+    Ok(())
+}
+
+/// Prompt for confirmation unless `force`. Returns `true` to proceed.
+fn confirm_upgrade(force: bool) -> Result<bool> {
+    if force {
+        return Ok(true);
+    }
+    let confirm = Confirm::new()
+        .with_prompt("Do you want to upgrade?")
+        .default(true)
+        .interact()
+        .map_err(|e| OakError::Server(e.to_string()))?;
+    if !confirm {
+        output::info("Upgrade cancelled.");
+    }
+    Ok(confirm)
+}
+
 /// Run the upgrade command. Releases are pulled from GitHub Releases (see
 /// [`RELEASE_REPO`]); the downloaded binary is verified against its `.minisig`
-/// before being swapped into place.
-pub async fn run(force: bool) -> Result<()> {
+/// before being swapped into place. With `canary`, tracks the rolling
+/// [`CANARY_TAG`] pre-release instead of the latest stable release.
+pub async fn run(force: bool, canary: bool) -> Result<()> {
     let platform = detect_platform()?;
     let current_version = format!("v{VERSION}");
 
     output::info(&format!("Current version: {current_version}"));
     output::info(&format!("Platform: {platform}"));
+
+    if canary {
+        return run_canary(platform, force).await;
+    }
+
     output::info("Checking for updates...");
 
     // Latest-version lookup needs redirects DISABLED so we can read the
@@ -179,119 +312,54 @@ pub async fn run(force: bool) -> Result<()> {
         "A new version is available: {current_version} -> {latest_version}"
     ));
 
-    // Confirm upgrade
-    if !force {
-        let confirm = Confirm::new()
-            .with_prompt("Do you want to upgrade?")
-            .default(true)
-            .interact()
-            .map_err(|e| OakError::Server(e.to_string()))?;
-
-        if !confirm {
-            output::info("Upgrade cancelled.");
-            return Ok(());
-        }
+    if !confirm_upgrade(force)? {
+        return Ok(());
     }
 
-    let repo = release_repo();
-    let binary_url =
-        format!("https://github.com/{repo}/releases/download/{latest_version}/oak-{platform}");
-
-    // Asset downloads follow redirects (GitHub serves release assets via a
-    // redirect to its object store).
     let client = reqwest::Client::new();
-
-    // Download the new binary
-    output::info("Downloading new version...");
-    let download_resp = client
-        .get(&binary_url)
-        .header("user-agent", format!("oak-cli/{VERSION}"))
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    if !download_resp.status().is_success() {
-        return Err(OakError::Server(format!(
-            "Failed to download release {latest_version} for platform {platform} (HTTP {})",
-            download_resp.status()
-        )));
-    }
-
-    let binary_data = download_resp
-        .bytes()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    // Verify the minisign signature over the downloaded binary. With the binary
-    // and its signature both served from GitHub, this is the integrity AND
-    // authenticity check: the signing key lives off the distribution channel (it
-    // never touches GitHub), so a valid signature is what proves the bytes are a
-    // genuine Oak release. Fail closed — a missing or bad signature aborts.
-    output::info("Verifying signature...");
-    let sig_resp = client
-        .get(format!("{binary_url}.minisig"))
-        .header("user-agent", format!("oak-cli/{VERSION}"))
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    if !sig_resp.status().is_success() {
-        return Err(OakError::Server(format!(
-            "Release {latest_version} for {platform} has no signature — refusing to upgrade."
-        )));
-    }
-
-    let signature = sig_resp
-        .text()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    verify_release_signature(RELEASE_PUBKEY, &signature, &binary_data)?;
-    output::success("Signature verified!");
-
-    // Get current executable path
-    let current_exe = env::current_exe().map_err(OakError::Io)?;
-
-    // Create a backup path
-    let backup_path = current_exe.with_extension("old");
-
-    // Write to a temporary file first
-    let temp_path = current_exe.with_extension("new");
-
-    output::info("Installing new version...");
-
-    // Write the new binary
-    fs::write(&temp_path, &binary_data)?;
-
-    // Make it executable (unix only)
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&temp_path)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&temp_path, perms)?;
-    }
-
-    // Backup current binary
-    if current_exe.exists() {
-        fs::rename(&current_exe, &backup_path)?;
-    }
-
-    // Move new binary into place
-    if let Err(e) = fs::rename(&temp_path, &current_exe) {
-        // Try to restore backup
-        if backup_path.exists() {
-            let _ = fs::rename(&backup_path, &current_exe);
-        }
-        return Err(OakError::Io(e));
-    }
-
-    // Remove backup
-    let _ = fs::remove_file(&backup_path);
+    let binary_data = download_and_verify(&client, &latest_version, platform).await?;
+    install_in_place(&binary_data)?;
 
     println!();
     output::success(&format!(
         "Successfully upgraded oak from {current_version} to {latest_version}!"
     ));
+
+    Ok(())
+}
+
+/// Canary path: address the fixed [`CANARY_TAG`] pre-release directly (its
+/// `/releases/latest` exclusion is exactly why stable users never see it). The
+/// tag is rolling, so there's no `vX.Y.Z` to compare — instead we fetch the
+/// current canary binary and short-circuit only if its bytes are identical to
+/// the running executable.
+async fn run_canary(platform: &str, force: bool) -> Result<()> {
+    output::info("Channel: canary (rolling pre-release, tracks the tip of the oak branch)");
+
+    let client = reqwest::Client::new();
+    let binary_data = download_and_verify(&client, CANARY_TAG, platform).await?;
+
+    // No semver to compare against a rolling tag — compare the bytes instead so
+    // a re-run that's already on the current canary is a clean no-op.
+    let current_exe = env::current_exe().map_err(OakError::Io)?;
+    if let Ok(existing) = fs::read(&current_exe) {
+        if existing.as_slice() == binary_data.as_slice() {
+            output::success("Already running the latest canary build.");
+            return Ok(());
+        }
+    }
+
+    println!();
+    output::info("A newer canary build is available.");
+
+    if !confirm_upgrade(force)? {
+        return Ok(());
+    }
+
+    install_in_place(&binary_data)?;
+
+    println!();
+    output::success("Successfully upgraded oak to the latest canary build!");
 
     Ok(())
 }
