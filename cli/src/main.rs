@@ -355,33 +355,42 @@ enum Commands {
     /// know what you're doing.
     Query,
 
-    /// Mount a remote repository as a virtual filesystem.
+    /// Mount remote repositories as virtual filesystems, in the background.
     ///
     /// Files are downloaded lazily on access — useful for very large repos
     /// where a full clone is impractical. Writes happen on a virtual branch
-    /// named `<dest-slug>--<id8>` (derived from the mount directory's
-    /// leaf name) that lives only locally until you push it.
+    /// that lives only locally until you push it. Each mount runs as a
+    /// detached background daemon, so the command returns once the mount is
+    /// live and hands your terminal back.
     ///
-    /// macOS requires macFUSE (https://osxfuse.github.io) or fuse-t.
+    /// Forms:
+    ///   oak mount                  mount every repo you can see under
+    ///                              ~/oaktree/<owner>/<repo>
+    ///   oak mount <owner>          mount every repo in that org under ~/oaktree
+    ///   oak mount <owner>/<repo>   mount that repo at ./<repo>
+    ///   oak mount <owner>/<repo> <dest>   mount that repo at <dest>
     ///
-    /// Shorthand: `oak mount <repo> [branch]` — creates/reuses an agent
-    /// space at `./<repo>` (or `./<repo>-<branch>` if needed), then mounts
-    /// the named branch (or the repo's default head branch when omitted)
-    /// inside that space.
+    /// Inside a mount, the normal commands (`oak status`, `oak commit`,
+    /// `oak push`, …) operate on the virtual branch. Use `oak mount list` to
+    /// see active mounts and `oak mount end` to tear them down.
+    ///
+    /// macOS uses Apple FSKit (no kernel extension); it needs macOS 26+ and
+    /// the signed "Oak Mounter" app installed and enabled. Linux uses FUSE via
+    /// the `fusermount3` helper from the `fuse3` package.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     Mount {
         #[command(subcommand)]
         action: Option<MountCommands>,
 
-        /// Repository spec in `organization/repo` form. Used by the shorthand
-        /// invocation `oak mount <repo> [branch]` when no subcommand is given.
+        /// What to mount: `<owner>` (every repo in the org) or
+        /// `<owner>/<repo>` (one repo). Omit to mount every repo you can see.
         spec: Option<String>,
 
-        /// Branch to mount (used with the shorthand invocation). Defaults to
-        /// the repo's head branch (preferring `main`, then `master`).
-        branch: Option<String>,
+        /// Destination directory for a single `<owner>/<repo>` mount.
+        /// Defaults to `./<repo>`.
+        dest: Option<PathBuf>,
 
-        /// Optional remote URL for the shorthand invocation.
+        /// Remote server URL.
         #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
         remote: String,
 
@@ -401,9 +410,26 @@ enum Commands {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Subcommand)]
 enum MountCommands {
-    /// Mount a remote repository at <dest>. Runs in the foreground until
-    /// interrupted (Ctrl-C). Lazily downloads files as they are read.
-    Start {
+    /// List active mounts
+    List,
+
+    /// Unmount, drop local state, and remove the mount directory. With no
+    /// DEST, tears down every mount under ~/oaktree.
+    End {
+        /// Mount destination directory. Omit to end every mount under ~/oaktree.
+        dest: Option<PathBuf>,
+
+        /// Discard any uncommitted overlay changes. Without this, `end`
+        /// refuses to operate on a mount with dirty files so you don't
+        /// silently lose work.
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Internal: run the blocking foreground server for one mount. Spawned
+    /// detached by `oak mount`; not meant to be run by hand.
+    #[command(name = "__serve", hide = true)]
+    Serve {
         /// Remote server URL
         #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
         remote: String,
@@ -426,44 +452,6 @@ enum MountCommands {
         /// Scope the mount to a single project.
         #[arg(long, value_name = "SLUG")]
         project: Option<String>,
-    },
-
-    /// List active mounts
-    List,
-
-    /// Show status for a mount, or summarize mounts under cwd when DEST is omitted
-    Status {
-        /// Mount destination directory. Omit to summarize active mounts under cwd.
-        dest: Option<PathBuf>,
-
-        /// Print nothing when every mount under cwd is clean. Useful from hooks.
-        #[arg(long)]
-        quiet: bool,
-    },
-
-    /// Push the virtual branch (and dependencies) to the remote
-    Push {
-        /// Mount destination directory
-        dest: PathBuf,
-    },
-
-    /// Forget a mount's local state (only safe when nothing is mounted there)
-    Forget {
-        /// Mount destination directory
-        dest: PathBuf,
-    },
-
-    /// Unmount, forget local state, and remove the mount directory in one
-    /// step. The "I'm done with this task" command.
-    End {
-        /// Mount destination directory
-        dest: PathBuf,
-
-        /// Discard any uncommitted overlay changes. Without this, `end`
-        /// refuses to operate on a mount with dirty files so you don't
-        /// silently lose work.
-        #[arg(short, long)]
-        force: bool,
     },
 
     /// Claude Code `WorktreeCreate` hook: mount <spec> at the worktree path
@@ -1107,17 +1095,25 @@ fn main() {
         Commands::Mount {
             action,
             spec,
-            branch,
+            dest,
             remote,
             team,
             project,
         } => {
-            // Two shapes are accepted:
-            //   1. `oak mount <subcommand>` — long-form, dispatched via `action`.
-            //   2. `oak mount <spec> <branch>` — agent-space shorthand. Creates
-            //      or reuses `./<repo-leaf>`, then mounts into a child dir.
             match action {
-                Some(MountCommands::Start {
+                Some(MountCommands::List) => commands::mount::list(),
+                Some(MountCommands::End { dest, force }) => match dest {
+                    Some(dest) => {
+                        let abs_dest = if dest.is_absolute() {
+                            dest
+                        } else {
+                            cwd.join(dest)
+                        };
+                        commands::mount::end(&abs_dest, force)
+                    }
+                    None => commands::mount::end_all(force),
+                },
+                Some(MountCommands::Serve {
                     remote,
                     spec,
                     dest,
@@ -1130,7 +1126,7 @@ fn main() {
                     } else {
                         cwd.join(dest)
                     };
-                    rt.block_on(commands::mount::start(
+                    rt.block_on(commands::mount::serve(
                         &remote,
                         &spec,
                         &abs_dest,
@@ -1138,43 +1134,6 @@ fn main() {
                         team.as_deref(),
                         project.as_deref(),
                     ))
-                }
-                Some(MountCommands::List) => commands::mount::list(),
-                Some(MountCommands::Status { dest, quiet }) => {
-                    if let Some(dest) = dest {
-                        let abs_dest = if dest.is_absolute() {
-                            dest
-                        } else {
-                            cwd.join(dest)
-                        };
-                        commands::mount::status(&abs_dest)
-                    } else {
-                        commands::spaces::status(&cwd, quiet)
-                    }
-                }
-                Some(MountCommands::Push { dest }) => {
-                    let abs_dest = if dest.is_absolute() {
-                        dest
-                    } else {
-                        cwd.join(dest)
-                    };
-                    rt.block_on(commands::mount::push(&abs_dest))
-                }
-                Some(MountCommands::Forget { dest }) => {
-                    let abs_dest = if dest.is_absolute() {
-                        dest
-                    } else {
-                        cwd.join(dest)
-                    };
-                    commands::mount::forget(&abs_dest)
-                }
-                Some(MountCommands::End { dest, force }) => {
-                    let abs_dest = if dest.is_absolute() {
-                        dest
-                    } else {
-                        cwd.join(dest)
-                    };
-                    commands::mount::end(&abs_dest, force)
                 }
                 Some(MountCommands::WorktreeCreate { remote, spec }) => {
                     commands::mount::worktree::worktree_create(&remote, &spec)
@@ -1197,24 +1156,43 @@ fn main() {
                     std::process::exit(1);
                 }
                 None => {
-                    // Shorthand path. `spec` is required; `branch` is optional
-                    // and defaults to the repo's head branch (preferring
-                    // `main`, then `master`).
-                    let Some(spec) = spec else {
-                        eprintln!(
-                            "error: `oak mount` needs a subcommand or `<spec> [branch]` shorthand"
-                        );
-                        eprintln!("hint: try `oak mount --help`");
-                        std::process::exit(2);
-                    };
-                    rt.block_on(commands::mount::shorthand_mount(
-                        &remote,
-                        &spec,
-                        branch.as_deref(),
-                        team.as_deref(),
-                        project.as_deref(),
-                        &cwd,
-                    ))
+                    // No subcommand: the spec decides what to mount.
+                    //   (none)        → every repo, under ~/oaktree
+                    //   <owner>       → every repo in that org, under ~/oaktree
+                    //   <owner>/<repo> [dest] → one repo at <dest> (or ./<repo>)
+                    match spec {
+                        None => rt.block_on(commands::mount::mount_all(
+                            &remote,
+                            None,
+                            team.as_deref(),
+                            project.as_deref(),
+                        )),
+                        Some(spec) if !spec.contains('/') => rt.block_on(
+                            commands::mount::mount_all(
+                                &remote,
+                                Some(&spec),
+                                team.as_deref(),
+                                project.as_deref(),
+                            ),
+                        ),
+                        Some(spec) => {
+                            let abs_dest = dest.map(|d| {
+                                if d.is_absolute() {
+                                    d
+                                } else {
+                                    cwd.join(d)
+                                }
+                            });
+                            rt.block_on(commands::mount::mount_one(
+                                &remote,
+                                &spec,
+                                abs_dest,
+                                team.as_deref(),
+                                project.as_deref(),
+                                &cwd,
+                            ))
+                        }
+                    }
                 }
             }
         }

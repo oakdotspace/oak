@@ -3,9 +3,14 @@ name: Release
 # Build, sign, and publish the `oak` CLI to GitHub Releases.
 #
 # Manually triggered (workflow_dispatch). Three jobs:
-#   macos   — build + Developer-ID-sign darwin-arm64 / darwin-x86_64 (mount-free)
-#   linux   — cargo-zigbuild linux-x86_64 / linux-arm64, MOUNT-ENABLED, glibc 2.31
+#   macos   — build + Developer-ID-sign darwin-arm64 / darwin-x86_64
+#   linux   — cargo-zigbuild linux-x86_64 / linux-arm64, glibc 2.31
 #   release — minisign every binary, then publish them as GitHub Release assets
+#
+# `oak mount` is always built in (no feature flag). The macOS backend is FSKit
+# (no libfuse), the Linux backend is fuser without libfuse (execs fusermount3 at
+# runtime). Each OS is built on its own native runner because fuser's
+# libfuse-free build only works on a Linux host — it does not cross-compile.
 #
 # Distribution is GitHub Releases (`github.com/<this repo>`); `oak upgrade` and
 # the daily version check resolve the latest release from there and verify each
@@ -124,11 +129,12 @@ jobs:
         with:
           tool: cargo-zigbuild
 
-      # LINUX_MOUNT=1 → mount-enabled. The Linux fuser backend never links
-      # libfuse (it execs fusermount3 at runtime), so the binary runs without
-      # fuse3 installed; only `oak mount` itself needs it.
-      - name: Build Linux binaries (mount-enabled, glibc 2.31)
-        run: make build-release-linux LINUX_MOUNT=1
+      # The Linux fuser backend never links libfuse (it execs fusermount3 at
+      # runtime), so the binary runs without fuse3 installed; only `oak mount`
+      # itself needs it. Built on a native Linux runner because that libfuse-free
+      # build does not cross-compile.
+      - name: Build Linux binaries (glibc 2.31)
+        run: make build-release-linux
 
       - uses: actions/upload-artifact@v4
         with:

@@ -116,11 +116,10 @@ ci:
 	$(CARGO) nextest run --workspace
 
 # ----------------------------------------------------------------------------
-# Release binaries (mount-free, cross-compiled from one host)
+# Release binaries
 # ----------------------------------------------------------------------------
 
-# Build the distributed release binaries for all four platform/arch targets
-# from a single host (no Docker, no remote runners):
+# Build the distributed release binaries for all four platform/arch targets:
 #
 #   darwin-arm64    Apple Silicon         native `cargo build --target` + codesign
 #   darwin-x86_64   Intel Macs            native `cargo build --target` + codesign
@@ -129,28 +128,24 @@ ci:
 #
 # The two macOS arches build with the plain Apple toolchain — the macOS SDK
 # cross-compiles between its own arches, so no zig is needed there — and are
-# then Developer-ID signed (see SIGN_IDENTITY). The two Linux targets use
-# cargo-zigbuild (Zig's bundled clang as the cross-linker). reqwest is on
-# rustls + webpki-roots (no OpenSSL) and every unix-only path in src/ is
-# #[cfg(unix)]-gated, which is what lets Linux cross-compile cleanly from a Mac.
+# then Developer-ID signed (see SIGN_IDENTITY). The two Linux arches build with
+# cargo-zigbuild (Zig's bundled clang as the cross-linker), arm64 cross-built
+# from an x86_64 host.
 #
-# These are the MOUNT-FREE binaries — the same ones Oak distributes. The mount
-# feature does not cross-compile (fuser's build.rs gates its backend on the
-# *host* OS), so the mount-enabled linux binary is built natively on a Linux
-# host (see build-release-linux-mount) and overwrites its artifact before upload.
-#
-# build-release-all is the single-host (one Mac) entry point. The GitHub Actions
-# release workflow instead calls the per-OS targets below directly, so each
-# platform builds on its own native runner — that's what lets the Linux binaries
-# be built mount-enabled (LINUX_MOUNT=1), which does not cross-compile from macOS.
+# NOT a single-host target: the Linux mount backend (fuser, always built)
+# refuses to compile from a non-Linux host — its build.rs panics with "Building
+# without libfuse is only supported on Linux" — so the darwin and linux halves
+# must each run on their own native host. build-release-macos must run on macOS;
+# build-release-linux must run on Linux. The GitHub Actions release workflow
+# (.github/workflows/release.yml) does exactly this, one job per OS.
 build-release-all: build-release-macos build-release-linux sign-release
 	@echo "Release binaries built in target/releases/"
 	@ls -la target/releases/
 
 # macOS half of the release: build + Developer-ID-sign the two darwin arches.
 # Runs on macOS only (the Apple SDK cross-compiles between its own arches, so no
-# zig is needed here). Mount-free — a mount-enabled mac binary hard-links
-# libfuse.2.dylib and won't launch without macFUSE.
+# zig is needed here). The macOS `oak mount` backend is Apple FSKit — no
+# libfuse, no kernel extension — so these binaries are self-contained.
 build-release-macos:
 	@[ "$$(uname -s)" = "Darwin" ] || { echo "Error: build-release-macos must run on macOS."; exit 1; }
 	@echo "Building macOS release binaries..."
@@ -181,54 +176,39 @@ build-release-macos:
 # Linux half of the release: cargo-zigbuild both linux arches (no Docker),
 # pinned to glibc $(GLIBC_VER) for broad distro compatibility. reqwest is on
 # rustls + webpki-roots (no OpenSSL) and every unix-only path is #[cfg(unix)]-
-# gated, which is what lets Linux cross-compile cleanly.
+# gated.
 #
-# LINUX_MOUNT=1 builds the mount-enabled CLI. On Linux the fuser backend is
-# default-features = false: it never link-time-depends on libfuse and execs the
-# `fusermount3` setuid helper at runtime, so the binary still RUNS without fuse3
-# installed (only `oak mount` itself needs it). Because --features can't be
-# passed at a virtual-workspace root, the mount build targets -p oakvcs-cli.
-# Run this on a Linux host (zigbuild's host=linux makes the fusermount3 backend
-# compile for both linux targets, including the arm64 cross).
+# MUST run on a Linux host. The Linux `oak mount` backend (fuser, always built)
+# is default-features = false: it never link-time-depends on libfuse and execs
+# the `fusermount3` setuid helper at runtime, so the shipped binary still RUNS
+# without fuse3 installed (only `oak mount` itself needs it). But fuser's
+# build.rs only supports that libfuse-free build on a Linux host, so it cannot
+# cross-compile from macOS. From a Linux host zigbuild still builds both arches
+# (arm64 is a zig cross-link); fuser compiles for both because the host is Linux.
 build-release-linux:
+	@if [ "$$(uname -s)" != "Linux" ]; then echo "Error: build-release-linux must run on a Linux host (the mount backend, fuser, cannot cross-compile from $$(uname -s))."; exit 1; fi
 	@command -v cargo-zigbuild >/dev/null || { echo "Error: cargo-zigbuild not found. Install with: cargo install cargo-zigbuild"; exit 1; }
 	@command -v zig >/dev/null || { echo "Error: zig not found. Install with: brew install zig (or your distro's package)"; exit 1; }
+	@command -v fusermount3 >/dev/null || echo "Warning: fusermount3 not found on this build host. The binary still builds (pure-rust backend, no link-time libfuse), but 'oak mount' needs the 'fuse3' package at runtime."
 	@mkdir -p target/releases
 	@for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do \
 		rustup target list --installed 2>/dev/null | grep -qx "$$t" || { echo "Error: rust target $$t not installed. Install with: rustup target add $$t"; exit 1; }; \
 	done
-	@if [ "$(LINUX_MOUNT)" = "1" ]; then echo "Linux binaries: MOUNT-ENABLED (oak mount available; needs fuse3 at runtime)."; else echo "Linux binaries: mount-free."; fi
 	# `ulimit -n` shell-builtin must be on the same line as each zigbuild:
-	# Zig's linker opens many rlibs in parallel and blows past macOS's default
-	# 256 fd limit with ProcessFdQuotaExceeded.
+	# Zig's linker opens many rlibs in parallel and blows past the default
+	# fd limit with ProcessFdQuotaExceeded.
 	@echo "Building linux-x86_64 (glibc $(GLIBC_VER))..."
-	ulimit -n 65536 && $(CARGO) zigbuild --release $(ZIG_BUILD_ARGS) --target x86_64-unknown-linux-gnu.$(GLIBC_VER)
+	ulimit -n 65536 && $(CARGO) zigbuild --release --package oakvcs-cli --target x86_64-unknown-linux-gnu.$(GLIBC_VER)
 	cp target/x86_64-unknown-linux-gnu/release/oak target/releases/oak-linux-x86_64
 	@echo "Building linux-arm64 (glibc $(GLIBC_VER))..."
-	ulimit -n 65536 && $(CARGO) zigbuild --release $(ZIG_BUILD_ARGS) --target aarch64-unknown-linux-gnu.$(GLIBC_VER)
+	ulimit -n 65536 && $(CARGO) zigbuild --release --package oakvcs-cli --target aarch64-unknown-linux-gnu.$(GLIBC_VER)
 	cp target/aarch64-unknown-linux-gnu/release/oak target/releases/oak-linux-arm64
-
-# Build the mount-enabled linux-x86_64 binary. MUST run on a Linux host
-# (native build) — the mount feature does not cross-compile from macOS. The
-# linux fuser backend uses default-features = false (see Cargo.toml), so the
-# binary does NOT link libfuse: it mounts by exec'ing the `fusermount3` setuid
-# helper at runtime. The host running `oak mount` therefore needs the `fuse3`
-# package installed and access to /dev/fuse. Writes the same
-# target/releases/oak-linux-x86_64 path that upload-release reads.
-build-release-linux-mount:
-	@if [ "$$(uname -s)" != "Linux" ]; then echo "Error: build-release-linux-mount must run on a Linux host (mount cannot cross-compile from $$(uname -s))."; exit 1; fi
-	@command -v fusermount3 >/dev/null || echo "Warning: fusermount3 not found on this build host. The binary will still build (pure-rust backend, no link-time libfuse), but 'oak mount' needs the 'fuse3' package at runtime."
-	@mkdir -p target/releases
-	$(CARGO) build --release --package oakvcs-cli --features mount
-	cp target/release/oak target/releases/oak-linux-x86_64
-	@echo "Mount-enabled linux-x86_64 binary written to target/releases/oak-linux-x86_64"
-	@echo "Verify it does not hard-link libfuse:  ldd target/releases/oak-linux-x86_64 | grep -i fuse  (expect no output)"
+	@echo "Verify the binaries do not hard-link libfuse:  ldd target/releases/oak-linux-x86_64 | grep -i fuse  (expect no output)"
 
 # minisign-sign every release binary in target/releases/, writing a
 # <binary>.minisig sidecar next to each. Run automatically at the end of
-# build-release-all; also runnable standalone to re-sign (e.g. after building
-# the mount-enabled linux binary natively). No-op with a warning when
-# MINISIGN_SECKEY is unset.
+# build-release-all; also runnable standalone to re-sign. No-op with a warning
+# when MINISIGN_SECKEY is unset.
 sign-release:
 	@if [ -z "$(MINISIGN_SECKEY)" ]; then \
 		echo "Warning: MINISIGN_SECKEY not set — release binaries are UNSIGNED. 'oak upgrade' will refuse them. Set MINISIGN_SECKEY=<path-to-.key> to sign."; \

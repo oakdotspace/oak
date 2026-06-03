@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use oak_core::{Blob, FileChange, FileMode, Hash, Manifest, ManifestEntry, OakError, Result};
@@ -31,6 +31,7 @@ pub mod fuse_fs;
 pub mod projfs_fs;
 pub mod pull;
 pub mod remote;
+pub mod spawn;
 pub mod state;
 pub mod worktree;
 
@@ -92,7 +93,7 @@ fn dest_slug(dest: &Path) -> String {
 pub(super) fn config_for_dest(dest: &Path) -> Result<(MountConfig, std::path::PathBuf)> {
     let id = lookup_id_for(dest)?.ok_or_else(|| {
         OakError::Server(format!(
-            "no mount registered for '{}'. Run `oak mount start <organization>/<repo> <dest>` first.",
+            "no mount registered for '{}'. Run `oak mount <organization>/<repo>` first.",
             dest.display()
         ))
     })?;
@@ -318,107 +319,111 @@ pub fn diff(dest: &Path) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// `oak mount <spec> <branch>` — agent-space shorthand
+// `oak mount [<owner>[/<repo> [<dest>]]]` — user-facing entry points
+//
+// Each of these spawns the mount as a detached background daemon (see
+// `spawn.rs`) and returns once it's a live mountpoint, handing the terminal
+// back. The blocking server itself is `serve()` below, run only via the hidden
+// `__serve` subcommand the detached child invokes.
 // ---------------------------------------------------------------------------
 
-/// Resolve a space directory for the shorthand `oak mount <spec> <branch>`.
-///
-/// Default is `<cwd>/<repo-leaf>`. Empty directories and already-scaffolded
-/// Oak spaces are reusable. If that path is unrelated and non-empty we fall
-/// back to `<cwd>/<repo-leaf>-<branch>` to avoid silently taking over
-/// unrelated work.
-pub fn shorthand_space(cwd: &Path, repo_leaf: &str, branch: &str) -> Result<std::path::PathBuf> {
-    fn is_empty_dir(path: &Path) -> bool {
-        if !path.exists() {
-            return true;
-        }
-        match fs::read_dir(path) {
-            Ok(mut iter) => iter.next().is_none(),
-            Err(_) => false,
-        }
-    }
-    fn is_existing_space(path: &Path) -> bool {
-        path.is_dir() && path.join("CLAUDE.md").exists() && path.join(".claude").is_dir()
-    }
-
-    let primary = cwd.join(repo_leaf);
-    if is_empty_dir(&primary) || is_existing_space(&primary) {
-        return Ok(primary);
-    }
-    let branch_slug = branch_path_slug(branch);
-    let suffixed = cwd.join(format!("{repo_leaf}-{branch_slug}"));
-    if is_empty_dir(&suffixed) || is_existing_space(&suffixed) {
-        return Ok(suffixed);
-    }
-    Err(OakError::Server(format!(
-        "default space directories '{}' and '{}' are both occupied; pass an explicit dest via `oak mount start`",
-        primary.display(),
-        suffixed.display()
-    )))
+/// The well-known directory under which `oak mount` (no `owner/repo`) lays out
+/// repos, one mountpoint per repo at `~/oaktree/<owner>/<repo>`.
+fn oaktree_root() -> Result<PathBuf> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| OakError::Server("could not determine home directory".into()))?;
+    Ok(home.join("oaktree"))
 }
 
-fn branch_path_slug(branch: &str) -> String {
-    branch
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' => '-',
-            _ => c,
-        })
-        .collect()
-}
-
-pub async fn shorthand_mount(
+/// `oak mount <owner>/<repo> [<dest>]` — mount a single repo at `dest`
+/// (defaulting to `<cwd>/<repo>`) as a background daemon.
+pub async fn mount_one(
     remote: &str,
     spec: &str,
-    branch: Option<&str>,
+    dest: Option<PathBuf>,
     team: Option<&str>,
     project: Option<&str>,
     cwd: &Path,
 ) -> Result<()> {
-    let (owner, repo_leaf) = super::parse_owner_repo(spec)?;
-    // When no branch is given, resolve the repo's default head branch up
-    // front so we can label the dest path with it (matching the explicit
-    // form) and pass a concrete branch name to `start`.
-    let resolved_branch = match branch {
-        Some(b) => b.to_string(),
-        None => {
-            let token = token_for(remote);
-            output::info(&format!(
-                "Resolving default branch for '{}/{}' on {}...",
-                owner, repo_leaf, remote
-            ));
-            let (name, _) =
-                remote::resolve_branch_head(remote, &owner, &repo_leaf, None, token.as_deref())
-                    .await?;
-            name
+    let (_, repo_leaf) = super::parse_owner_repo(spec)?;
+    let dest = dest.unwrap_or_else(|| cwd.join(&repo_leaf));
+    if lookup_id_for(&dest)?.is_some() {
+        output::info(&format!("Already mounted at {}", dest.display()));
+        return Ok(());
+    }
+    output::info(&format!("Mounting {spec} at {}...", dest.display()));
+    spawn::spawn_detached(remote, spec, &dest, team, project)?;
+    output::success(&format!("Mounted {spec} at {}", dest.display()));
+    Ok(())
+}
+
+/// `oak mount` / `oak mount <owner>` — mount every repo the user can see (or
+/// every repo in `owner`'s org when given) under `~/oaktree/<owner>/<repo>`,
+/// each as its own background daemon.
+pub async fn mount_all(
+    remote: &str,
+    owner: Option<&str>,
+    team: Option<&str>,
+    project: Option<&str>,
+) -> Result<()> {
+    let token = token_for(remote);
+    output::info(&format!("Listing repositories on {remote}..."));
+    let mut repos = remote::list_repos(remote, token.as_deref()).await?;
+    if let Some(owner) = owner {
+        repos.retain(|(o, _)| o == owner);
+        if repos.is_empty() {
+            return Err(OakError::Server(format!(
+                "no repositories found for '{owner}' on {remote}"
+            )));
         }
-    };
-    let space = shorthand_space(cwd, &repo_leaf, &resolved_branch)?;
-    let wrote = super::spaces::ensure(&owner, &repo_leaf, &space)?;
-    if wrote.is_empty() {
-        output::info(&format!("Using Oak space at {}", space.display()));
-    } else {
-        output::success(&format!(
-            "Set up Oak space for {}/{} at {}",
-            owner,
-            repo_leaf,
-            space.display()
-        ));
-        for path in wrote {
-            output::item(&format!("wrote {}", path.display()));
+    }
+    if repos.is_empty() {
+        output::info("No repositories to mount.");
+        return Ok(());
+    }
+
+    let root = oaktree_root()?;
+    output::info(&format!(
+        "Mounting {} repo(s) under {}...",
+        repos.len(),
+        root.display()
+    ));
+
+    let mut mounted = 0usize;
+    let mut skipped = 0usize;
+    let mut failed: Vec<(String, String)> = Vec::new();
+    for (o, repo) in &repos {
+        let dest = root.join(o).join(repo);
+        let spec = format!("{o}/{repo}");
+        if lookup_id_for(&dest)?.is_some() {
+            skipped += 1;
+            continue;
+        }
+        match spawn::spawn_detached(remote, &spec, &dest, team, project) {
+            Ok(()) => {
+                mounted += 1;
+                output::item(&format!("{spec} -> {}", dest.display()));
+            }
+            Err(e) => failed.push((spec, e.to_string())),
         }
     }
 
-    let dest = space.join(branch_path_slug(&resolved_branch));
-    output::info(&format!("Mounting at {}", dest.display()));
-    start(remote, spec, &dest, Some(&resolved_branch), team, project).await
+    output::success(&format!(
+        "Mounted {mounted}, skipped {skipped} (already mounted), failed {}.",
+        failed.len()
+    ));
+    for (spec, err) in &failed {
+        output::warning(&format!("{spec}: {err}"));
+    }
+    output::info(&format!("Explore your repos under {}", root.display()));
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// `oak mount start`
+// `oak mount __serve` — the blocking foreground server (spawned detached)
 // ---------------------------------------------------------------------------
 
-pub async fn start(
+pub async fn serve(
     remote: &str,
     spec: &str,
     dest: &Path,
@@ -1038,39 +1043,9 @@ pub async fn desc(dest: &Path, description: &str) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// `oak mount forget`
-// ---------------------------------------------------------------------------
-
-pub fn forget(dest: &Path) -> Result<()> {
-    let id = lookup_id_for(dest)?
-        .ok_or_else(|| OakError::Server(format!("no mount registered for '{}'", dest.display())))?;
-    let state_dir = state_dir_for(&id)?;
-
-    // Sanity: refuse if there are dirty changes — the user asked the system
-    // to forget a mount that still has uncommitted work.
-    let overlay = load_overlay_meta(&state_dir).unwrap_or_default();
-    if !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty() {
-        return Err(OakError::Server(format!(
-            "mount has uncommitted changes; commit or discard them before `oak mount forget`. \
-             State at {}",
-            state_dir.display()
-        )));
-    }
-
-    if state_dir.exists() {
-        fs::remove_dir_all(&state_dir)?;
-    }
-    unregister_mount(dest)?;
-    output::success(&format!("Forgot mount '{}'", dest.display()));
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// `oak mount end` — unmount + forget + remove dest dir in one shot.
-//
-// The "I'm done with this task" command. Designed for branch-per-task
-// agent workflows where each task lives in its own mount subdir and the
-// final cleanup should leave nothing behind.
+// `oak mount end` — unmount, drop local state, and remove the dest dir in one
+// shot. Designed for branch-per-task agent workflows where each task lives in
+// its own mount subdir and the final cleanup should leave nothing behind.
 // ---------------------------------------------------------------------------
 
 pub fn end(dest: &Path, force: bool) -> Result<()> {
@@ -1130,6 +1105,46 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
     }
 
     output::success(&format!("Ended mount '{}'", dest.display()));
+    Ok(())
+}
+
+/// `oak mount end` with no dest — tear down every mount under `~/oaktree`.
+/// The counterpart to a bare `oak mount`: one call cleans up the whole tree.
+pub fn end_all(force: bool) -> Result<()> {
+    let root = oaktree_root()?;
+    // The index stores canonical, absolute paths; canonicalize the root the
+    // same way so the prefix test matches.
+    let root_key = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let mut targets: Vec<PathBuf> = load_index()?
+        .mounts
+        .keys()
+        .map(PathBuf::from)
+        .filter(|p| p.starts_with(&root_key))
+        .collect();
+    targets.sort();
+
+    if targets.is_empty() {
+        output::info(&format!("No mounts under {}.", root.display()));
+        return Ok(());
+    }
+
+    output::info(&format!(
+        "Ending {} mount(s) under {}...",
+        targets.len(),
+        root.display()
+    ));
+    let mut ended = 0usize;
+    let mut failed = 0usize;
+    for dest in &targets {
+        match end(dest, force) {
+            Ok(()) => ended += 1,
+            Err(e) => {
+                failed += 1;
+                output::warning(&format!("{}: {e}", dest.display()));
+            }
+        }
+    }
+    output::success(&format!("Ended {ended}, failed {failed}."));
     Ok(())
 }
 
@@ -1217,71 +1232,6 @@ fn platform_unmount(_dest: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use oak_core::Hash;
-    use tempfile::TempDir;
-
-    #[test]
-    fn shorthand_space_uses_repo_leaf_when_free() {
-        let tmp = TempDir::new().unwrap();
-        let dest = shorthand_space(tmp.path(), "myrepo", "main").unwrap();
-        assert_eq!(dest, tmp.path().join("myrepo"));
-    }
-
-    #[test]
-    fn shorthand_space_falls_back_when_repo_leaf_taken() {
-        let tmp = TempDir::new().unwrap();
-        // Make `<cwd>/myrepo` a non-empty dir.
-        let primary = tmp.path().join("myrepo");
-        std::fs::create_dir_all(&primary).unwrap();
-        std::fs::write(primary.join("placeholder"), b"x").unwrap();
-
-        let dest = shorthand_space(tmp.path(), "myrepo", "main").unwrap();
-        assert_eq!(dest, tmp.path().join("myrepo-main"));
-    }
-
-    #[test]
-    fn shorthand_space_accepts_existing_empty_dir() {
-        let tmp = TempDir::new().unwrap();
-        let primary = tmp.path().join("myrepo");
-        std::fs::create_dir_all(&primary).unwrap();
-        let dest = shorthand_space(tmp.path(), "myrepo", "main").unwrap();
-        assert_eq!(dest, primary);
-    }
-
-    #[test]
-    fn shorthand_space_accepts_existing_agent_space() {
-        let tmp = TempDir::new().unwrap();
-        let primary = tmp.path().join("myrepo");
-        std::fs::create_dir_all(primary.join(".claude")).unwrap();
-        std::fs::write(primary.join("CLAUDE.md"), b"user edits").unwrap();
-
-        let dest = shorthand_space(tmp.path(), "myrepo", "main").unwrap();
-        assert_eq!(dest, primary);
-    }
-
-    #[test]
-    fn shorthand_space_sanitizes_branch_slashes() {
-        let tmp = TempDir::new().unwrap();
-        // Block primary so we exercise the branch-suffix path.
-        let primary = tmp.path().join("myrepo");
-        std::fs::create_dir_all(&primary).unwrap();
-        std::fs::write(primary.join("placeholder"), b"x").unwrap();
-
-        let dest = shorthand_space(tmp.path(), "myrepo", "feature/x").unwrap();
-        // `/` is replaced with `-` so the leaf stays flat.
-        assert_eq!(dest, tmp.path().join("myrepo-feature-x"));
-    }
-
-    #[test]
-    fn shorthand_space_errors_when_both_taken() {
-        let tmp = TempDir::new().unwrap();
-        for leaf in &["myrepo", "myrepo-main"] {
-            let p = tmp.path().join(leaf);
-            std::fs::create_dir_all(&p).unwrap();
-            std::fs::write(p.join("placeholder"), b"x").unwrap();
-        }
-        let err = shorthand_space(tmp.path(), "myrepo", "main").unwrap_err();
-        assert!(err.to_string().contains("both occupied"), "{}", err);
-    }
 
     fn entry(path: &str, blob: &str, mode: FileMode) -> ManifestEntry {
         ManifestEntry {

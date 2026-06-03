@@ -172,7 +172,6 @@ pub mod reset;
 pub mod restore;
 pub mod serve;
 pub mod site;
-pub mod spaces;
 pub mod status;
 pub mod switch;
 pub mod sync;

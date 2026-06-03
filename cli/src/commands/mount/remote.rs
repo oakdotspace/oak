@@ -32,6 +32,60 @@ struct BranchListResp {
     branches: Vec<BranchInfo>,
 }
 
+#[derive(Deserialize)]
+struct RepoListEntry {
+    name: String,
+    #[serde(default)]
+    owner: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RepoListResp {
+    repos: Vec<RepoListEntry>,
+}
+
+/// List the repositories the authenticated user can see on `remote_url`,
+/// as `(owner, repo)` pairs. Used by `oak mount` / `oak mount <owner>` to
+/// fan out one mount per repo. Mirrors the `oak clone` picker's repo fetch;
+/// an entry with no explicit owner falls back to the logged-in username.
+pub async fn list_repos(remote_url: &str, token: Option<&str>) -> Result<Vec<(String, String)>> {
+    let client = reqwest::Client::new();
+    let resp = auth(
+        client
+            .get(format!("{remote_url}/api/repos"))
+            .query(&[("sort", "updated")]),
+        token,
+    )
+    .send()
+    .await
+    .map_err(|e| OakError::Http(e.to_string()))?;
+
+    if !resp.status().is_success() {
+        let err_text = resp.text().await.unwrap_or_default();
+        return Err(OakError::Server(err_text));
+    }
+
+    let list: RepoListResp = resp
+        .json()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+
+    let fallback_owner = crate::commands::credentials::get_username_for_server(remote_url);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for repo in list.repos {
+        let owner = repo
+            .owner
+            .filter(|o| !o.is_empty())
+            .or_else(|| fallback_owner.clone());
+        let Some(owner) = owner else { continue };
+        let pair = (owner, repo.name);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    Ok(out)
+}
+
 fn auth(builder: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
     if let Some(t) = token {
         builder.header("authorization", format!("Bearer {t}"))

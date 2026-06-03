@@ -40,7 +40,7 @@ Requires a Rust toolchain (see [`rust-toolchain.toml`](rust-toolchain.toml)).
 
 ```bash
 cargo install --path .             # build and install the `oak` binary to ~/.cargo/bin
-make install                       # same, but with the `mount` feature on macOS/Linux
+make install                       # same, via the workspace Makefile
 ```
 
 Or just build it without installing:
@@ -50,15 +50,11 @@ cargo build --release              # release binary at target/release/oak
 cargo test                         # run the test suite
 ```
 
-### Lazy mounts (`--features mount`)
+### Lazy mounts
 
 `oak mount` exposes a remote repository as a virtual filesystem, hydrating
-files on demand. It is **off by default** and enabled with the `mount`
-feature, which selects a platform-native backend at compile time:
-
-```bash
-cargo install --path . --features mount
-```
+files on demand. It is **always built in** — there is no feature flag — and
+selects a platform-native backend at compile time:
 
 - **macOS** — [FSKit](https://developer.apple.com/documentation/fskit). **No
   kernel extension** — no macFUSE, no `libfuse`. Requires macOS 26+ and the
@@ -67,7 +63,8 @@ cargo install --path . --features mount
   Extensions → File System Extensions. Build it with `make macos-app` (see
   `macos/OakFS/README.md`).
 - **Linux** — FUSE via the `fusermount3` helper from the `fuse3` package
-  (no `libfuse` link). Needs `/dev/fuse`.
+  (no `libfuse` link). Needs `/dev/fuse`. The release binaries are built on a
+  native Linux host (the libfuse-free `fuser` build does not cross-compile).
 
 ## Default server
 
