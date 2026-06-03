@@ -1,10 +1,10 @@
 name: CI
 
 # Format, lint, and test the oak workspace (oakvcs-core + oakvcs-cli) on every
-# push to main and every pull request. Mirrors `make ci`.
+# push to oak and every pull request. Mirrors `make ci`.
 on:
   push:
-    branches: [main]
+    branches: [oak]
   pull_request:
 
 env:

@@ -24,7 +24,7 @@ name: macOS App (OakFS)
 
 on:
   push:
-    branches: [main]
+    branches: [oak]
     paths:
       - "macos/**"
       - ".github/workflows/macos-app.yml"
