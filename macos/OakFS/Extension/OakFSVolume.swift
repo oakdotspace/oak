@@ -15,7 +15,6 @@ private let ROOT_INO: UInt64 = 1
 
 final class OakFSVolume: FSVolume {
     private let daemon: DaemonClient
-    private let mountID: String
     private let log = Logger(subsystem: "com.oakvcs.mount.fskit", category: "volume")
     // The owning unary file system, so volume activation can drive the shared
     // container state (`ready` ⇄ `active`). Weak: FSKit owns the volume and the
@@ -26,12 +25,11 @@ final class OakFSVolume: FSVolume {
     private let lock = NSLock()
     private var items: [UInt64: OakFSItem] = [:]
 
-    init(daemon: DaemonClient, mountID: String, fileSystem: OakFSUnaryFileSystem) {
+    init(daemon: DaemonClient, volumeName: String, fileSystem: OakFSUnaryFileSystem) {
         self.daemon = daemon
-        self.mountID = mountID
         self.fileSystem = fileSystem
         let volumeID = FSVolume.Identifier(uuid: UUID())
-        super.init(volumeID: volumeID, volumeName: FSFileName(string: "oak-\(mountID)"))
+        super.init(volumeID: volumeID, volumeName: FSFileName(string: volumeName))
         let root = OakFSItem(ino: ROOT_INO, name: FSFileName(string: ""))
         items[ROOT_INO] = root
     }

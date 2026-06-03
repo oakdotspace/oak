@@ -579,6 +579,18 @@ pub async fn serve(
     save_config(&state_dir, &cfg)?;
     register_mount(dest, &id)?;
 
+    // Friendly volume label for Finder. The macOS FSKit extension reads this
+    // file from the (security-scoped) state dir and uses it as the volume name,
+    // falling back to the opaque `oak-<id>` when it's absent. Use the mount
+    // dir's leaf — the folder the user opened — so the volume reads as e.g.
+    // `oak` instead of `oak-1c53987…`.
+    let volname = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| name.clone());
+    let _ = fs::write(state_dir.join("volname"), volname);
+
     // Load the head commit + its manifest. We need the commit's timestamp
     // (not just the manifest) so the FUSE layer can report a stable mtime
     // for clean files — otherwise editors like vim see mtime drift between

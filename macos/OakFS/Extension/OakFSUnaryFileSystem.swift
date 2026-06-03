@@ -74,8 +74,16 @@ final class OakFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations
         let socket = stateDir.appendingPathComponent("fskit.sock").path
         log.info("loadResource: oak mount \(mountID, privacy: .public) via \(socket, privacy: .public)")
 
+        // Volume label shown in Finder. `oak mount` writes a `volname` file
+        // (the mount dir's leaf, e.g. the repo name) into the state dir; fall
+        // back to the opaque `oak-<id>` if it's missing.
+        let volnameURL = stateDir.appendingPathComponent("volname")
+        let friendlyName = (try? String(contentsOf: volnameURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let volumeName = (friendlyName?.isEmpty == false) ? friendlyName! : "oak-\(mountID)"
+
         let client = DaemonClient(socketPath: socket)
-        let volume = OakFSVolume(daemon: client, mountID: mountID, fileSystem: self)
+        let volume = OakFSVolume(daemon: client, volumeName: volumeName, fileSystem: self)
 
         // Transition the container out of `notReady`. FSKit checks
         // `containerStatus` immediately after loadResource returns; while it's
