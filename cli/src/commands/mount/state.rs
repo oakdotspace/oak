@@ -261,11 +261,23 @@ pub fn load_overlay_meta(state_dir: &Path) -> Result<OverlayMeta> {
         return Ok(OverlayMeta::default());
     }
     let txt = fs::read_to_string(&path)?;
-    serde_json::from_str(&txt).map_err(|e| {
+    let mut meta: OverlayMeta = serde_json::from_str(&txt).map_err(|e| {
         OakError::Io(std::io::Error::other(format!(
             "invalid overlay metadata: {e}"
         )))
-    })
+    })?;
+    // Drop OS-generated metadata (.fseventsd, .DS_Store, …) that the mount may
+    // have recorded before reaching `is_system_metadata_path`, or that an older
+    // build persisted. The OS recreates these on demand, so it's safe to forget
+    // them rather than surface them in status / commit / push.
+    meta.dirty
+        .retain(|p, _| !oak_core::is_system_metadata_path(p));
+    meta.deletions
+        .retain(|p| !oak_core::is_system_metadata_path(p));
+    meta.renames.retain(|old, new| {
+        !oak_core::is_system_metadata_path(old) && !oak_core::is_system_metadata_path(new)
+    });
+    Ok(meta)
 }
 
 pub fn save_overlay_meta(state_dir: &Path, meta: &OverlayMeta) -> Result<()> {

@@ -368,10 +368,7 @@ enum Commands {
     /// space at `./<repo>` (or `./<repo>-<branch>` if needed), then mounts
     /// the named branch (or the repo's default head branch when omitted)
     /// inside that space.
-    #[cfg(all(
-        feature = "mount",
-        any(target_os = "macos", target_os = "linux", target_os = "windows")
-    ))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     Mount {
         #[command(subcommand)]
         action: Option<MountCommands>,
@@ -401,10 +398,7 @@ enum Commands {
     },
 }
 
-#[cfg(all(
-    feature = "mount",
-    any(target_os = "macos", target_os = "linux", target_os = "windows")
-))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Subcommand)]
 enum MountCommands {
     /// Mount a remote repository at <dest>. Runs in the foreground until
@@ -763,10 +757,7 @@ fn main() {
     // path, and `WorktreeRemove` runs at session teardown — a stray "new
     // version available" line would corrupt the hook output, so suppress the
     // daily notice for both.
-    #[cfg(all(
-        feature = "mount",
-        any(target_os = "macos", target_os = "linux", target_os = "windows")
-    ))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let skip_version_notice = skip_version_notice
         || matches!(
             cli.command,
@@ -1112,10 +1103,7 @@ fn main() {
 
         Commands::Query => commands::query::run(&cwd),
 
-        #[cfg(all(
-            feature = "mount",
-            any(target_os = "macos", target_os = "linux", target_os = "windows")
-        ))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         Commands::Mount {
             action,
             spec,
@@ -1192,22 +1180,20 @@ fn main() {
                     commands::mount::worktree::worktree_create(&remote, &spec)
                 }
                 Some(MountCommands::WorktreeRemove) => commands::mount::worktree::worktree_remove(),
-                #[cfg(all(target_os = "macos", feature = "mount"))]
+                #[cfg(target_os = "macos")]
                 Some(MountCommands::FskitBroker) => commands::mount::fskit::broker::run(),
-                #[cfg(not(all(target_os = "macos", feature = "mount")))]
+                #[cfg(not(target_os = "macos"))]
                 Some(MountCommands::FskitBroker) => {
-                    eprintln!("__fskit-broker is only available on macOS with the mount feature");
+                    eprintln!("__fskit-broker is only available on macOS");
                     std::process::exit(1);
                 }
-                #[cfg(all(target_os = "macos", feature = "mount"))]
+                #[cfg(target_os = "macos")]
                 Some(MountCommands::FskitBrokerPing { text }) => {
                     commands::mount::fskit::broker::ping(&text).map_err(oak_core::OakError::Server)
                 }
-                #[cfg(not(all(target_os = "macos", feature = "mount")))]
+                #[cfg(not(target_os = "macos"))]
                 Some(MountCommands::FskitBrokerPing { .. }) => {
-                    eprintln!(
-                        "__fskit-broker-ping is only available on macOS with the mount feature"
-                    );
+                    eprintln!("__fskit-broker-ping is only available on macOS");
                     std::process::exit(1);
                 }
                 None => {
@@ -1321,15 +1307,10 @@ fn print_help() {
     );
     print_cmd("fetch", "[-r URL]", "Refresh the local copy of main");
 
-    // Mount (only built when compiled with --features mount)
-    #[cfg(all(
-        feature = "mount",
-        any(target_os = "macos", target_os = "linux", target_os = "windows")
-    ))]
+    // Mount (built on macOS, Linux, and Windows)
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
-        println!(
-            "\n{WHITE}{BOLD}Mount{RESET}  {DIM}(virtual filesystem; build with --features mount){RESET}"
-        );
+        println!("\n{WHITE}{BOLD}Mount{RESET}  {DIM}(virtual filesystem){RESET}");
         print_cmd(
             "mount",
             "OWNER/REPO [BRANCH]",

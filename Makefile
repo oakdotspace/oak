@@ -13,17 +13,6 @@ CARGO ?= $(shell if command -v cargo >/dev/null 2>&1; then command -v cargo; eli
 # for newer hosts.
 GLIBC_VER ?= 2.31
 
-# Set LINUX_MOUNT=1 to build the mount-enabled Linux binaries (see
-# build-release-linux). --features can't be passed at a virtual-workspace root,
-# so the mount build scopes to -p oakvcs-cli; the mount-free build builds the
-# whole workspace as before.
-LINUX_MOUNT ?=
-ifeq ($(LINUX_MOUNT),1)
-ZIG_BUILD_ARGS := --package oakvcs-cli --features mount
-else
-ZIG_BUILD_ARGS :=
-endif
-
 # macOS code signing. SHA-1 hash of the "Developer ID Application" cert used to
 # sign the darwin binaries (a hash, not the name, because two valid Developer
 # ID certs share that name and signing-by-name is ambiguous). Signing is
@@ -65,7 +54,7 @@ VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/["
 
 .PHONY: build install test fmt lint check ci macos-app \
         build-release-all build-release-macos build-release-linux \
-        build-release-linux-mount sign-release notarize-mac \
+        sign-release notarize-mac \
         upload-release release-all
 
 # ----------------------------------------------------------------------------
@@ -75,17 +64,11 @@ VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/["
 build:
 	$(CARGO) build --release
 
-# Install the `oak` binary to ~/.cargo/bin. Enables the `oak mount` subcommand
-# (FSKit on macOS, fuser on Linux; a no-op elsewhere). On macOS, mounting also
-# needs the OakFS extension installed — see `make macos-app`.
+# Install the `oak` binary to ~/.cargo/bin. The `oak mount` subcommand is
+# always built in (FSKit on macOS, fuser on Linux, ProjFS on Windows). On
+# macOS, mounting also needs the OakFS extension installed — see `make macos-app`.
 install:
-ifeq ($(shell uname),Darwin)
-	$(CARGO) install --path cli --locked --features mount
-else ifeq ($(shell uname),Linux)
-	$(CARGO) install --path cli --locked --features mount
-else
 	$(CARGO) install --path cli --locked
-endif
 
 test:
 	$(CARGO) test

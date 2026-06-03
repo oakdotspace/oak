@@ -58,7 +58,7 @@
 //! real Windows host. Treat this code as carefully written but
 //! unvalidated against a live system on first land.
 
-#![cfg(all(feature = "mount", target_os = "windows"))]
+#![cfg(target_os = "windows")]
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};

@@ -3,6 +3,46 @@ use std::path::Path;
 
 use crate::error::Result;
 
+/// OS-generated metadata files and directories that should never be tracked.
+/// These appear on their own — a file manager browsing a directory drops a
+/// `.DS_Store`; a mounted volume gets `.fseventsd`/`.Spotlight-V100` written by
+/// the OS's volume-bookkeeping daemons; Windows leaves `Thumbs.db`/`desktop.ini`.
+/// Versioning them is never what the user wants, so Oak ignores them everywhere,
+/// the same way it ignores `.git/`.
+const SYSTEM_METADATA_NAMES: &[&str] = &[
+    // macOS
+    ".DS_Store",
+    ".AppleDouble",
+    ".LSOverride",
+    ".DocumentRevisions-V100",
+    ".fseventsd",
+    ".Spotlight-V100",
+    ".TemporaryItems",
+    ".Trashes",
+    ".VolumeIcon.icns",
+    ".com.apple.timemachine.donotpresent",
+    ".AppleDB",
+    ".AppleDesktop",
+    ".apdisk",
+    // Windows
+    "Thumbs.db",
+    "ehthumbs.db",
+    "Desktop.ini",
+    "$RECYCLE.BIN",
+    // Linux file managers
+    ".directory",
+];
+
+/// True if `path` (a `/`-separated relative path) is, or lives under, an
+/// OS-generated metadata file or directory — including AppleDouble resource-fork
+/// files (`._*`). Matching any path *component* means a write to
+/// `.fseventsd/fseventsd-uuid` is caught by the `.fseventsd` directory entry.
+pub fn is_system_metadata_path(path: &str) -> bool {
+    path.split('/').filter(|c| !c.is_empty()).any(|comp| {
+        comp.starts_with("._") || SYSTEM_METADATA_NAMES.iter().any(|n| n.eq_ignore_ascii_case(comp))
+    })
+}
+
 /// Handles ignore patterns for the repository
 pub struct IgnorePatterns {
     gitignore: Option<Gitignore>,
@@ -118,6 +158,12 @@ impl IgnorePatterns {
             .map(|f| f == ".oak-branch")
             .unwrap_or(false)
         {
+            return true;
+        }
+
+        // OS-generated metadata (.DS_Store, .fseventsd, Thumbs.db, …) is never
+        // tracked, regardless of any .oakignore/.gitignore.
+        if is_system_metadata_path(&path_str) {
             return true;
         }
 
@@ -325,6 +371,38 @@ mod tests {
         // Built-in ignores still work
         assert!(patterns.is_ignored(Path::new(".oak/oak.db"), false));
         assert!(patterns.is_ignored(Path::new(".git"), true));
+    }
+
+    #[test]
+    fn test_system_metadata_path() {
+        // macOS volume bookkeeping (the original `oak mount` report)
+        assert!(is_system_metadata_path(".fseventsd"));
+        assert!(is_system_metadata_path(".fseventsd/fseventsd-uuid"));
+        assert!(is_system_metadata_path(".Spotlight-V100/Store-V2/x"));
+        assert!(is_system_metadata_path(".Trashes/501"));
+        // .DS_Store anywhere in the tree
+        assert!(is_system_metadata_path(".DS_Store"));
+        assert!(is_system_metadata_path("src/.DS_Store"));
+        // AppleDouble resource forks
+        assert!(is_system_metadata_path("._foo"));
+        assert!(is_system_metadata_path("dir/._image.png"));
+        // Windows junk
+        assert!(is_system_metadata_path("Thumbs.db"));
+        assert!(is_system_metadata_path("a/b/desktop.ini")); // case-insensitive
+        // Normal files pass through
+        assert!(!is_system_metadata_path("src/main.rs"));
+        assert!(!is_system_metadata_path("README.md"));
+        assert!(!is_system_metadata_path("Documents/notes.txt"));
+    }
+
+    #[test]
+    fn test_is_ignored_covers_system_metadata() {
+        let temp = TempDir::new().unwrap();
+        let patterns = IgnorePatterns::empty(temp.path());
+        assert!(patterns.is_ignored(Path::new(".fseventsd"), true));
+        assert!(patterns.is_ignored(Path::new(".fseventsd/fseventsd-uuid"), false));
+        assert!(patterns.is_ignored(Path::new("src/.DS_Store"), false));
+        assert!(!patterns.is_ignored(Path::new("src/main.rs"), false));
     }
 
     #[test]

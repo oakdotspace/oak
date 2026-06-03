@@ -15,7 +15,7 @@ use crate::output;
 
 // Backend-neutral mount engine. Owns the inode tree, overlay, blob hydration,
 // and reconciliation. Each platform backend below is a thin adapter over it.
-#[cfg(all(feature = "mount", any(target_os = "macos", target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod core;
 
 // Platform-specific virtual filesystem backends, all over the same
@@ -23,11 +23,11 @@ pub mod core;
 //   - Linux   → fuser (`fusermount3` helper; no libfuse linked).
 //   - macOS   → FSKit extension + daemon IPC (no kernel extension).
 //   - Windows → ProjFS.
-#[cfg(all(feature = "mount", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub mod fskit;
-#[cfg(all(feature = "mount", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub mod fuse_fs;
-#[cfg(all(feature = "mount", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub mod projfs_fs;
 pub mod pull;
 pub mod remote;
@@ -47,7 +47,6 @@ pub(super) fn token_for(remote: &str) -> Option<String> {
 }
 
 /// Generate the short id used in the virtual branch name.
-#[cfg(feature = "mount")]
 fn short_id(id: &str) -> &str {
     let end = id.len().min(8);
     &id[..end]
@@ -63,7 +62,6 @@ fn short_id(id: &str) -> &str {
 /// Lowercases, replaces non-`[a-z0-9-_]` runs with a single `-`,
 /// strips leading/trailing dashes. Falls back to `"mount"` if the
 /// resulting slug is empty (e.g. dest is `/`, `.`, or all-symbol).
-#[cfg(feature = "mount")]
 fn dest_slug(dest: &Path) -> String {
     let leaf = dest
         .file_name()
@@ -369,7 +367,6 @@ fn branch_path_slug(branch: &str) -> String {
         .collect()
 }
 
-#[cfg(feature = "mount")]
 pub async fn shorthand_mount(
     remote: &str,
     spec: &str,
@@ -421,7 +418,6 @@ pub async fn shorthand_mount(
 // `oak mount start`
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "mount")]
 pub async fn start(
     remote: &str,
     spec: &str,

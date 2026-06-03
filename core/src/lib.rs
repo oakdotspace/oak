@@ -28,7 +28,7 @@ pub use diff::{DiffLine, FileDiff, FileStatus, Hunk};
 pub use engine::{detect_engine, GameEngine};
 pub use error::{OakError, Result};
 pub use hash::{hash_bytes, hash_string, Hash, HashKind};
-pub use ignore::IgnorePatterns;
+pub use ignore::{is_system_metadata_path, IgnorePatterns};
 pub use merge::{
     three_way_merge_manifests, three_way_merge_text, MergeConflict, MergeOutcome, TextMerge,
 };

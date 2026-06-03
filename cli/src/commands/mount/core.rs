@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oak_core::{path_in_any_prefix, FileMode, Hash, Manifest, OakError, Result};
+use oak_core::{
+    is_system_metadata_path, path_in_any_prefix, FileMode, Hash, Manifest, OakError, Result,
+};
 use oak_core::{Repository, SqliteRepository};
 use tokio::runtime::Handle;
 
@@ -553,18 +555,23 @@ impl MountCore {
                 _ => FileMode::Regular,
             }
         };
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.overlay.dirty.insert(
-                path.clone(),
-                DirtyEntry {
-                    overlay_file: overlay_name,
-                    mode: mode_str(mode).into(),
-                    in_place: false,
-                },
-            );
+        // The overlay file on disk is enough for reads/writes within this
+        // session (see `read_source`); recording OS metadata in the tracked set
+        // would only leak it into status / commit, so we skip that here.
+        if !is_system_metadata_path(&path) {
+            {
+                let mut inner = self.inner.lock().unwrap();
+                inner.overlay.dirty.insert(
+                    path.clone(),
+                    DirtyEntry {
+                        overlay_file: overlay_name,
+                        mode: mode_str(mode).into(),
+                        in_place: false,
+                    },
+                );
+            }
+            self.persist_overlay().map_err(io_err)?;
         }
-        self.persist_overlay().map_err(io_err)?;
         Ok(overlay_path)
     }
 
@@ -658,18 +665,24 @@ impl MountCore {
             }
             // If this path was previously deleted, undelete it.
             inner.overlay.deletions.retain(|d| d != &new_path);
-            inner.overlay.dirty.insert(
-                new_path.clone(),
-                DirtyEntry {
-                    overlay_file: overlay_name,
-                    mode: mode_str(file_mode).into(),
-                    in_place: false,
-                },
-            );
+            // OS metadata (.fseventsd/*, .DS_Store, …) stays usable via its
+            // on-disk overlay file but is never recorded as a tracked change.
+            if !is_system_metadata_path(&new_path) {
+                inner.overlay.dirty.insert(
+                    new_path.clone(),
+                    DirtyEntry {
+                        overlay_file: overlay_name,
+                        mode: mode_str(file_mode).into(),
+                        in_place: false,
+                    },
+                );
+            }
             ino
         };
-        if let Err(e) = self.persist_overlay() {
-            tracing::warn!(?e, "create: persist overlay-meta");
+        if !is_system_metadata_path(&new_path) {
+            if let Err(e) = self.persist_overlay() {
+                tracing::warn!(?e, "create: persist overlay-meta");
+            }
         }
 
         let inner = self.inner.lock().unwrap();
@@ -1471,6 +1484,61 @@ mod tests {
         assert_eq!(n, 11);
         assert_eq!(core.read_full(attr.ino).unwrap().unwrap(), b"hello world");
         assert_eq!(core.attr(attr.ino).unwrap().size, 11);
+    }
+
+    #[test]
+    fn os_metadata_is_usable_but_untracked() {
+        // Reproduces macOS writing `.fseventsd/fseventsd-uuid` into a fresh
+        // mount: the file must work in-session but never appear in status.
+        let (core, _cache, _rt, dir) = build_core(&[("foo.txt", b"BASE\n")]);
+        let fsd = core
+            .mkdir(ROOT_INODE, OsStr::new(".fseventsd"))
+            .expect("mkdir");
+        let attr = core
+            .create(fsd.ino, OsStr::new("fseventsd-uuid"), false)
+            .expect("create");
+        let n = core.write(attr.ino, 0, b"ABCD-1234").expect("write");
+        assert_eq!(n, 9);
+        // Reads still resolve from the overlay file on disk.
+        assert_eq!(core.read_full(attr.ino).unwrap().unwrap(), b"ABCD-1234");
+        // ...but nothing is recorded as a tracked change.
+        {
+            let inner = core.inner.lock().unwrap();
+            assert!(inner.overlay.dirty.is_empty(), "in-memory overlay clean");
+        }
+        let meta = state::load_overlay_meta(dir.path()).unwrap();
+        assert!(meta.dirty.is_empty(), "persisted overlay clean");
+    }
+
+    #[test]
+    fn load_overlay_meta_strips_legacy_os_metadata() {
+        // An overlay persisted by an older build (before the create-time guard)
+        // is cleaned on load so stale junk never resurfaces in status.
+        let dir = TempDir::new().unwrap();
+        let mut meta = OverlayMeta::default();
+        meta.dirty.insert(
+            ".fseventsd/fseventsd-uuid".into(),
+            DirtyEntry {
+                overlay_file: "x".into(),
+                mode: "regular".into(),
+                in_place: false,
+            },
+        );
+        meta.dirty.insert(
+            "src/main.rs".into(),
+            DirtyEntry {
+                overlay_file: "y".into(),
+                mode: "regular".into(),
+                in_place: false,
+            },
+        );
+        meta.deletions.push(".DS_Store".into());
+        state::save_overlay_meta(dir.path(), &meta).unwrap();
+
+        let loaded = state::load_overlay_meta(dir.path()).unwrap();
+        assert_eq!(loaded.dirty.len(), 1);
+        assert!(loaded.dirty.contains_key("src/main.rs"));
+        assert!(loaded.deletions.is_empty());
     }
 
     #[test]

@@ -36,7 +36,7 @@ use oak_core::{OakError, Result};
 use super::core::MountCore;
 use crate::output;
 
-#[cfg(all(target_os = "macos", feature = "mount"))]
+#[cfg(target_os = "macos")]
 pub mod broker;
 pub mod ipc;
 pub mod protocol;

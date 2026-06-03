@@ -20,7 +20,7 @@
 //! an unsandboxed Rust client (`oak __fskit-broker-ping`) — no Swift/notarization
 //! needed. The oak_id→socket forwarding is layered on next.
 
-#![cfg(all(target_os = "macos", feature = "mount"))]
+#![cfg(target_os = "macos")]
 
 use std::ffi::{c_char, c_void, CString};
 
