@@ -23,7 +23,12 @@ options:
 settings:
   base:
     DEVELOPMENT_TEAM: "452XFR864N" # ← your Apple Team ID
-    CODE_SIGN_STYLE: Automatic
+    # Manual signing with Developer ID + explicit provisioning profiles (set
+    # per-target below). Automatic/CLI signing strips the restricted
+    # com.apple.developer.fskit.fsmodule entitlement and embeds no profile, so
+    # the extension won't load — these settings match what works in the Xcode IDE.
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "Developer ID Application"
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
@@ -40,14 +45,20 @@ targets:
       path: HostApp/HostApp.entitlements
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.oakvcs
+        PRODUCT_BUNDLE_IDENTIFIER: com.oakvcs.mount
         PRODUCT_NAME: "Oak Mounter"
+        PROVISIONING_PROFILE_SPECIFIER: "Mount Profile"
     dependencies:
       - target: OakFSExtension
         embed: true # embed the .appex into the app's Contents/Extensions
 
   OakFSExtension:
-    type: app-extension
+    # FSKit modules are ExtensionKit extensions (EXAppExtensionAttributes), not
+    # legacy NSExtension app-extensions. This product type makes Xcode embed the
+    # .appex into the host app's Contents/Extensions/ (not Contents/PlugIns/) and
+    # apply the com.apple.developer.fskit.fsmodule provisioning profile — both
+    # required for macOS to discover and load it as a file system.
+    type: extensionkit-extension
     platform: macOS
     sources:
       - path: Extension
@@ -57,18 +68,75 @@ targets:
         # Declares this app-extension as an FSKit file-system module. Without
         # EXAppExtensionAttributes/EXExtensionPointIdentifier, macOS never treats
         # it as a file system and it won't appear under File System Extensions.
+        #
+        # CRITICAL: every FSKit key (FSShortName, FSSupports*, FSActivateOptionSyntax,
+        # …) must live *inside* EXAppExtensionAttributes, NOT at the Info.plist top
+        # level. FSKit reads FSShortName from within this dict; if it's hoisted to
+        # the top level the module still registers with pluginkit (because
+        # EXExtensionPointIdentifier is found) but `installedExtensionWithShortName`
+        # matches nothing, so `/sbin/mount -t OakFS` fails with "Unable to invoke
+        # task" / "No extension with fsShortName found". Apple's PassthroughFS
+        # sample nests them all here — match that layout exactly.
         EXAppExtensionAttributes:
           EXExtensionPointIdentifier: com.apple.fskit.fsmodule
-        # `oak mount` shells out to `/sbin/mount -F -t OakFS`; this is that name.
-        FSShortName: OakFS
-        # Synthetic (path-URL) volume, not a block device.
-        FSSupportsBlockResources: false
+          # FSActivateOptionSyntax declares the getopt syntax for the options that
+          # FSKit forwards to loadResource. `oak mount` passes the daemon socket and
+          # mount id via `-o oak_id=…,oak_socket=…` (see cli .../fskit/mod.rs); `o:`
+          # marks `-o` as taking an argument so those reach FSTaskOptions.taskOptions.
+          # Apple's PassthroughFS sample declares `u:g:m:o:`.
+          FSActivateOptionSyntax:
+            shortOptions: "o:"
+          # `oak mount` shells out to `/sbin/mount -F -t OakFS`; this is that name.
+          FSShortName: OakFS
+          # Synthetic (path-URL) volume, not a block device.
+          FSSupportsBlockResources: false
+          # oak mounts a synthetic FSPathURLResource (the mount state dir passed as
+          # the <resource> argument to `/sbin/mount -F`), not a /dev block device.
+          # FSKit only hands the extension a path-URL resource when this is set, so
+          # without it the mount is rejected. The PassthroughFS sample sets it too.
+          FSSupportsPathURLs: true
+          # The <resource> (mount state dir) is delivered to the sandboxed extension
+          # as a security-scoped URL; PassthroughFS requires this too.
+          FSRequiresSecurityScopedPathURLResources: true
     entitlements:
       path: Extension/OakFS.entitlements
+      # NOTE: xcodegen *manages* this file — every `xcodegen generate` (which
+      # `make macos-app` runs) overwrites it from these properties. So the
+      # entitlements must live here, not just in the .entitlements file, or they
+      # silently vanish on the next generate (which is why the restricted FSKit
+      # entitlement never shipped before).
+      properties:
+        # FSKit file-system modules must run in the App Sandbox, like Apple's
+        # PassthroughFS sample.
+        com.apple.security.app-sandbox: true
+        # The restricted entitlement that marks this app-extension as an FSKit
+        # file-system module. Must be granted to the team's provisioning profile.
+        com.apple.developer.fskit.fsmodule: true
+        # oak-specific (the passthrough sample has no equivalent because it does
+        # direct POSIX I/O): the sandboxed extension reaches the `oak` daemon via
+        # the launchd-vended `com.oakvcs.mount` XPC mach service. The sandbox
+        # blocks mach lookups by default, so the broker name needs an explicit
+        # exception — see DaemonClient.swift.
+        com.apple.security.temporary-exception.mach-lookup.global-name:
+          - com.oakvcs.mount
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.oakvcs.mount
+        PRODUCT_BUNDLE_IDENTIFIER: com.oakvcs.mount.Extension
         PRODUCT_MODULE_NAME: OakFSExtension
+        PROVISIONING_PROFILE_SPECIFIER: "OakFSExtension"
         # FSKit is a system framework on macOS 26+.
     dependencies:
       - sdk: FSKit.framework
+
+schemes:
+  # `make macos-app` builds `-scheme OakMounter`. xcodegen does not create
+  # schemes unless declared, so define one that builds the host app (which embeds
+  # the extension) and archives in Release.
+  OakMounter:
+    build:
+      targets:
+        OakMounter: all
+    run:
+      config: Debug
+    archive:
+      config: Release

@@ -41,17 +41,23 @@ impl MountServer {
             Op::Readdir { ino } => {
                 self.core.reconcile_if_external_change();
                 match self.core.readdir(ino) {
-                    Ok(entries) => Reply::Entries(
-                        entries
-                            .into_iter()
-                            .map(|e| DirEntryWire {
-                                ino: e.ino,
-                                kind: kind_to_u8(e.kind),
-                                name: e.name.to_string_lossy().into_owned(),
-                            })
-                            .collect(),
-                    ),
-                    Err(errno) => Reply::Errno(errno),
+                    Ok(entries) => {
+                        tracing::debug!(ino, count = entries.len(), "fskit: readdir");
+                        Reply::Entries(
+                            entries
+                                .into_iter()
+                                .map(|e| DirEntryWire {
+                                    ino: e.ino,
+                                    kind: kind_to_u8(e.kind),
+                                    name: e.name.to_string_lossy().into_owned(),
+                                })
+                                .collect(),
+                        )
+                    }
+                    Err(errno) => {
+                        tracing::debug!(ino, errno, "fskit: readdir error");
+                        Reply::Errno(errno)
+                    }
                 }
             }
             Op::Read { ino, offset, size } => {

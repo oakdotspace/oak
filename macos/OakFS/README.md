@@ -71,10 +71,10 @@ socket** (byte-identical to `ipc.rs`). The App Sandbox blocks unix sockets, so:
   directly and the whole stack works end to end. Use this to validate the
   FSKit ↔ daemon round-trips on-device.
 - **Shipping:** the sandbox must be ON. Move the transport to an **XPC mach
-  service** — the daemon registers `com.oak.mount.<id>` and the extension
+  service** — the daemon registers `com.oakvcs.mount.<id>` and the extension
   connects with `NSXPCConnection` / `xpc_connection_create_mach_service`,
   carrying the same `Op`/`Reply` frames. The entitlement template already
-  whitelists the `com.oak.mount` mach-lookup name. This is the one remaining
+  whitelists the `com.oakvcs.mount` mach-lookup name. This is the one remaining
   integration step (the daemon's XPC listener is not yet wired; today it
   listens on the unix socket).
 

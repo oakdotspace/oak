@@ -2,7 +2,7 @@
 //!
 //! macOS requires FSKit extensions to be App-Sandboxed, and the sandbox forbids
 //! opening the daemon's Unix socket directly. The extension instead connects to
-//! a single launchd-vended mach service, **`com.oak.mount`** (the exact name
+//! a single launchd-vended mach service, **`com.oakvcs.mount`** (the exact name
 //! whitelisted in `Extension/OakFS.entitlements`), and includes the per-mount
 //! `oak_id` in each request. This broker — run on demand by launchd as
 //! `oak __fskit-broker` — receives those XPC requests and forwards the framed
@@ -13,10 +13,10 @@
 //! Why a broker (not a per-mount mach service): launchd only routes
 //! `mach-lookup` to a name declared in a LaunchAgent's `MachServices`; a
 //! transient `oak mount` process can't register one. One on-demand LaunchAgent
-//! owning `com.oak.mount`, routing by `oak_id`, solves it.
+//! owning `com.oakvcs.mount`, routing by `oak_id`, solves it.
 //!
 //! NOTE (spike): this first cut is an **echo** listener used to prove launchd
-//! vends `com.oak.mount` and the XPC listener round-trips bytes, validated with
+//! vends `com.oakvcs.mount` and the XPC listener round-trips bytes, validated with
 //! an unsandboxed Rust client (`oak __fskit-broker-ping`) — no Swift/notarization
 //! needed. The oak_id→socket forwarding is layered on next.
 
@@ -28,7 +28,7 @@ use block2::RcBlock;
 
 /// The mach service name. Must match the LaunchAgent `MachServices` key, the
 /// extension's `mach-lookup` entitlement, and the Swift client connect string.
-pub const MACH_SERVICE: &str = "com.oak.mount";
+pub const MACH_SERVICE: &str = "com.oakvcs.mount";
 
 #[allow(non_camel_case_types)]
 type xpc_object_t = *mut c_void;
@@ -201,9 +201,9 @@ fn handle_message(msg: xpc_object_t) {
     }
 }
 
-/// Run the broker: vend `com.oak.mount` and serve requests until killed.
+/// Run the broker: vend `com.oakvcs.mount` and serve requests until killed.
 /// launchd hands us the listener receive right because the LaunchAgent declares
-/// `com.oak.mount` in `MachServices`.
+/// `com.oakvcs.mount` in `MachServices`.
 pub fn run() -> ! {
     let name = CString::new(MACH_SERVICE).unwrap();
     let listener = unsafe {
@@ -240,7 +240,7 @@ pub fn run() -> ! {
     }
 }
 
-/// Test client (`oak __fskit-broker-ping <text>`): look up `com.oak.mount`,
+/// Test client (`oak __fskit-broker-ping <text>`): look up `com.oakvcs.mount`,
 /// send `{ oak_id, frame }`, print the echoed reply. Unsandboxed, so it needs
 /// no entitlement — proves launchd vends the service and the round-trip works.
 pub fn ping(text: &str) -> Result<(), String> {

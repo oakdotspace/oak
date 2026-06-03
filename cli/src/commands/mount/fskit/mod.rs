@@ -34,6 +34,7 @@ use std::sync::Arc;
 use oak_core::{OakError, Result};
 
 use super::core::MountCore;
+use crate::output;
 
 #[cfg(all(target_os = "macos", feature = "mount"))]
 pub mod broker;
@@ -71,7 +72,7 @@ impl FskitMount {
             .map_err(|e| OakError::Io(std::io::Error::other(format!("fskit ipc: {e}"))))?;
 
         // The sandboxed extension can't open our socket; it reaches us through
-        // the `com.oak.mount` XPC broker, vended by a launchd agent. Make sure
+        // the `com.oakvcs.mount` XPC broker, vended by a launchd agent. Make sure
         // that agent is installed and points at *this* oak binary.
         if let Err(e) = ensure_broker_launchagent() {
             drop(ipc);
@@ -99,10 +100,10 @@ impl FskitMount {
     }
 }
 
-/// Ensure the `com.oak.mount` LaunchAgent exists and points at the current
+/// Ensure the `com.oakvcs.mount` LaunchAgent exists and points at the current
 /// `oak` binary, then make sure launchd has it loaded. The agent is on-demand:
 /// launchd starts `oak mount __fskit-broker` only when the sandboxed extension
-/// looks up the `com.oak.mount` mach service. Idempotent; rewrites + reloads
+/// looks up the `com.oakvcs.mount` mach service. Idempotent; rewrites + reloads
 /// only when the embedded oak path changed (e.g. after an upgrade).
 fn ensure_broker_launchagent() -> Result<()> {
     let exe = std::env::current_exe().map_err(OakError::Io)?;
@@ -110,14 +111,14 @@ fn ensure_broker_launchagent() -> Result<()> {
         .ok_or_else(|| OakError::Server("cannot locate home directory".to_string()))?;
     let agents = home.join("Library").join("LaunchAgents");
     std::fs::create_dir_all(&agents).map_err(OakError::Io)?;
-    let plist_path = agents.join("com.oak.mount.plist");
+    let plist_path = agents.join("com.oakvcs.mount.plist");
 
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key><string>com.oak.mount</string>
+    <key>Label</key><string>com.oakvcs.mount</string>
     <key>ProgramArguments</key>
     <array>
         <string>{exe}</string>
@@ -125,7 +126,7 @@ fn ensure_broker_launchagent() -> Result<()> {
         <string>__fskit-broker</string>
     </array>
     <key>MachServices</key>
-    <dict><key>com.oak.mount</key><true/></dict>
+    <dict><key>com.oakvcs.mount</key><true/></dict>
 </dict>
 </plist>
 "#,
@@ -144,16 +145,56 @@ fn ensure_broker_launchagent() -> Result<()> {
     // already loaded, so on a reload we bootout first; both are best-effort.
     let uid = unsafe { libc::getuid() };
     let domain = format!("gui/{uid}");
+
+    // One-time migration: machines that ran the pre-rename build still have the
+    // old `com.oak.mount` agent loaded and its plist on disk. Boot it out and
+    // delete the file so the stale service can't shadow the new one. Best-effort;
+    // a no-op once the old agent is gone.
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("{domain}/com.oak.mount")])
+        .output();
+    let _ = std::fs::remove_file(agents.join("com.oak.mount.plist"));
+
     if needs_reload {
         let _ = Command::new("launchctl")
-            .args(["bootout", &format!("{domain}/com.oak.mount")])
+            .args(["bootout", &format!("{domain}/com.oakvcs.mount")])
             .output();
     }
-    let _ = Command::new("launchctl")
+    output::vlog(&format!(
+        "fskit: bootstrapping broker launchagent {} into {domain} (needs_reload={needs_reload})",
+        plist_path.display()
+    ));
+    let bootstrap = Command::new("launchctl")
         .arg("bootstrap")
         .arg(&domain)
         .arg(&plist_path)
         .output();
+    match &bootstrap {
+        Ok(out) => {
+            // `bootstrap` errors with "service already loaded" (status 5) when the
+            // agent is already up — not fatal, hence best-effort. But a *different*
+            // failure here means the extension can never reach this daemon, which
+            // surfaces later as a cryptic "/sbin/mount: Unable to invoke task".
+            let code = out.status.code();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::debug!(
+                ?code,
+                stdout = %String::from_utf8_lossy(&out.stdout).trim(),
+                stderr = %stderr.trim(),
+                "fskit: launchctl bootstrap result"
+            );
+            if !out.status.success() {
+                output::vlog(&format!(
+                    "fskit: launchctl bootstrap exited {code:?}: {}",
+                    stderr.trim()
+                ));
+            }
+        }
+        Err(e) => {
+            tracing::warn!(?e, "fskit: launchctl bootstrap failed to run");
+            output::vlog(&format!("fskit: launchctl bootstrap failed to run: {e}"));
+        }
+    }
     Ok(())
 }
 
@@ -169,37 +210,105 @@ fn ensure_broker_launchagent() -> Result<()> {
 /// `<resource>` argument is the mount state dir, which the extension receives
 /// as a security-scoped URL.
 fn run_mount(mount_point: &Path, state_dir: &Path, mount_id: &str, sock: &Path) -> Result<()> {
-    let opts = format!("nobrowse,oak_id={},oak_socket={}", mount_id, sock.display());
+    // Running as root is a dead end on macOS: FSKit extensions are registered
+    // per-user, so `/sbin/mount` as root can't invoke the user's OakFS task
+    // ("Unable to invoke task"), and the broker LaunchAgent can't bootstrap into
+    // root's nonexistent `gui/0` domain. Fail early with the actual fix instead
+    // of letting both steps fail cryptically.
+    let euid = unsafe { libc::geteuid() };
+    output::vlog(&format!("fskit: running /sbin/mount as euid={euid}"));
+    if euid == 0 {
+        return Err(OakError::Server(
+            "Don't run `oak mount` with sudo. FSKit mounts run as your user — \
+             macOS can't invoke the per-user OakFS extension from root. \
+             Re-run without sudo."
+                .to_string(),
+        ));
+    }
+
+    // Only standard flags go through `-o`: mount(8) silently drops unknown
+    // `-o key=value` sub-options, so they never reach the FSKit task
+    // (`FSTaskOptions.taskOptions` arrives empty). The extension instead derives
+    // the mount id and daemon socket from the *resource* path (the state dir we
+    // pass below) — id = its basename, socket = `<state_dir>/fskit.sock`, which
+    // is exactly `sock`. See macos/OakFS/Extension/OakFSUnaryFileSystem.swift.
+    let opts = "nobrowse";
+
+    // Log the exact command so a failure can be reproduced by hand. `oak --verbose`
+    // (or OAK_VERBOSE=1) prints this to stderr; OAK_LOG=debug captures it via tracing.
+    let cmdline = format!(
+        "/sbin/mount -F -t {FS_SHORT_NAME} -o {opts} {} {}",
+        state_dir.display(),
+        mount_point.display()
+    );
+    output::vlog(&format!("fskit: invoking {cmdline}"));
+    tracing::debug!(%cmdline, %mount_id, sock = %sock.display(), "fskit: running /sbin/mount (extension derives socket from resource path)");
+
     let output = Command::new("/sbin/mount")
         .arg("-F") // synthetic / FSKit-resource mount, not DiskArbitration
         .args(["-t", FS_SHORT_NAME])
-        .args(["-o", &opts])
-        .arg(state_dir) // resource (security-scoped path URL)
+        .args(["-o", opts])
+        .arg(state_dir) // resource (security-scoped path URL) — carries id + socket
         .arg(mount_point)
         .output()
         .map_err(|e| OakError::Io(std::io::Error::other(format!("running /sbin/mount: {e}"))))?;
 
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let code = output.status.code();
+    tracing::debug!(
+        success = output.status.success(),
+        ?code,
+        stdout = %stdout.trim(),
+        stderr = %stderr.trim(),
+        "fskit: /sbin/mount returned"
+    );
+
     if output.status.success() {
+        output::vlog("fskit: /sbin/mount succeeded");
         return Ok(());
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // The most common failure is the extension not being installed/enabled,
-    // which surfaces as an unknown filesystem type. Give the user the fix.
-    if stderr.contains("unknown")
-        || stderr.contains("not supported")
-        || stderr.contains(FS_SHORT_NAME)
-    {
+    output::vlog(&format!(
+        "fskit: /sbin/mount exited {code:?}\n  stdout: {}\n  stderr: {}",
+        stdout.trim(),
+        stderr.trim()
+    ));
+
+    // When FSKit *recognizes* the module but it's toggled off, mount prints
+    // "Module <id> is disabled!" — the clean, unambiguous "go enable it" case.
+    // (If instead you see "No extension with fsShortName" / a bare "Unable to
+    // invoke task" with the module NOT recognized, the extension's Info.plist is
+    // malformed — every FSKit key must be nested inside EXAppExtensionAttributes;
+    // see macos/OakFS/project.yml.)
+    if stderr.contains("is disabled") {
         return Err(OakError::Server(format!(
-            "Could not mount: the OakFS file-system extension isn't enabled.\n\
-             Install and open \"Oak Mounter\", then enable OakFS in System Settings →\n\
-             General → Login Items & Extensions → File System Extensions.\n\
+            "Could not mount: the OakFS file-system extension is installed but disabled.\n\
+             Enable it in System Settings → General → Login Items & Extensions →\n\
+             File System Extensions (toggle OakFS on), then retry.\n\
              (mount said: {})",
             stderr.trim()
         )));
     }
+    // Other extension-discovery failures: not installed, not registered, or a
+    // malformed Info.plist. Point at the same place plus the diagnostic command.
+    if stderr.contains("unknown")
+        || stderr.contains("not supported")
+        || stderr.contains("Unable to invoke task")
+        || stderr.contains("Operation not permitted")
+        || stderr.contains(FS_SHORT_NAME)
+    {
+        return Err(OakError::Server(format!(
+            "Could not mount: the OakFS file-system extension isn't available.\n\
+             Open \"Oak Mounter\" once to register it, then enable OakFS in System\n\
+             Settings → General → Login Items & Extensions → File System Extensions.\n\
+             Verify it's registered with: pluginkit -m -i com.oakvcs.mount.Extension\n\
+             (mount exited {code:?}: {})",
+            stderr.trim()
+        )));
+    }
     Err(OakError::Server(format!(
-        "/sbin/mount failed: {}",
+        "/sbin/mount failed (exit {code:?}): {}",
         stderr.trim()
     )))
 }

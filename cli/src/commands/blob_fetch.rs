@@ -31,6 +31,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+/// Process-wide HTTP client. A `reqwest::Client` owns a connection pool with
+/// keep-alive; creating a fresh one per fetch (as this module used to) forced a
+/// new TLS handshake to the remote on every cold blob read — the dominant cost
+/// of `oak mount` lazy hydration. Sharing one client lets sequential reads reuse
+/// the warmed TLS connection. Cheap to clone (it's `Arc` inside).
+fn shared_client() -> reqwest::Client {
+    use std::sync::OnceLock;
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new).clone()
+}
+
 const MAX_CONCURRENT_CHUNK_DOWNLOADS: usize = 8;
 
 #[derive(Serialize)]
@@ -167,7 +178,7 @@ pub async fn ensure_commits_local(
     missing.sort();
     missing.dedup();
 
-    let client = reqwest::Client::new();
+    let client = shared_client();
     let url = format!("{remote_url}/api/{owner}/{repo_name}/commits/info");
     let resp = with_auth(
         client
@@ -306,7 +317,7 @@ pub async fn ensure_blobs_local(
     missing.sort();
     missing.dedup();
 
-    let client = reqwest::Client::new();
+    let client = shared_client();
 
     // Step 1: fetch blob metadata for the missing set.
     let info_url = format!("{remote_url}/api/{owner}/{repo_name}/blobs/info");

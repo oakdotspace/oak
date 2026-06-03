@@ -29,7 +29,7 @@ macOS 26 host — see Risks):**
    end-to-end (start with App Sandbox **off** so the unix-socket transport in
    `DaemonClient.swift` works).
 3. Move the extension↔daemon transport from the unix socket to an **XPC mach
-   service** (`com.oak.mount.<id>`) so it works with the sandbox **on** — the
+   service** (`com.oakvcs.mount.<id>`) so it works with the sandbox **on** — the
    `Op`/`Reply` frames are unchanged; only `DaemonClient.send` and a new
    daemon-side XPC listener change.
 
@@ -90,7 +90,7 @@ control plane.
         │  • commit / push / pull / desc                                       │
         │  • shells out to /sbin/mount and umount (allowed: not sandboxed)     │
         │                                                                      │
-        │   exposes an XPC service:  com.oak.mount.<mount-id>                   │
+        │   exposes an XPC service:  com.oakvcs.mount.<mount-id>                │
         └───────────────▲──────────────────────────────────────────────────────┘
                         │  XPC (lookup/getattr/readdir/read/write/create/…)
         ┌───────────────┴──────────────────────────────────────────────────────┐
@@ -166,7 +166,7 @@ Refactor so `fuse_fs.rs` no longer *owns* the logic, only adapts it to fuser.
   - Bridge to XPC via a small Swift/ObjC shim compiled into the daemon, OR
   - Use a Rust XPC crate; evaluate maturity. If none is solid, write a minimal
     ObjC `NSXPCListener` shim and call `MountCore` through a C FFI (`cbindgen`).
-- Service name `com.oak.mount.<mount-id>`; registered when `oak mount start`
+- Service name `com.oakvcs.mount.<mount-id>`; registered when `oak mount start`
   brings the volume up, torn down on unmount.
 - Keep all network/cache/overlay work on the daemon side of this boundary.
 

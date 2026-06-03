@@ -2,12 +2,14 @@
 //
 // NOTE ON FSKit API SURFACE
 // -------------------------
-// FSKit's Swift API changed across macOS 15.x betas and again for the
-// macOS 26 synthetic-resource (FSPathURLResource) support. The exact
-// signatures of FSVolume.Operations / FSUnaryFileSystemOperations should be
-// reconciled against the SDK you build with (`xcrun --sdk macosx
-// --show-sdk-path` → FSKit.framework headers / the Swift interface). The
-// oak-specific logic — mapping each operation to a `DaemonClient` call and
+// FSKit's Swift API changed across macOS 15.x betas. The conformances here are
+// reconciled against the macOS 26.1 SDK (FSKit.framework/Headers/FSVolume.h),
+// which is what this target builds with. One deliberate divergence from Apple's
+// PassthroughFS sample: that sample (an older beta) declares `renameItem` under
+// `FSVolume.RenameOperations`, but in 26.1 `renameItem` belongs to
+// `FSVolume.Operations` and `RenameOperations` only carries `setVolumeName` —
+// so OakFSVolume keeps `renameItem` in its `FSVolume.Operations` conformance.
+// The oak-specific logic — mapping each operation to a `DaemonClient` call and
 // translating the reply — is what matters here and is stable regardless.
 
 import FSKit

@@ -491,13 +491,13 @@ enum MountCommands {
     #[command(hide = true)]
     WorktreeRemove,
 
-    /// macOS FSKit XPC broker. Run on demand by the `com.oak.mount` LaunchAgent;
+    /// macOS FSKit XPC broker. Run on demand by the `com.oakvcs.mount` LaunchAgent;
     /// vends the mach service the sandboxed OakFS extension connects to. Not for
     /// manual use.
     #[command(name = "__fskit-broker", hide = true)]
     FskitBroker,
 
-    /// Spike helper: ping the `com.oak.mount` broker and print its echo. Not for
+    /// Spike helper: ping the `com.oakvcs.mount` broker and print its echo. Not for
     /// manual use.
     #[command(name = "__fskit-broker-ping", hide = true)]
     FskitBrokerPing {

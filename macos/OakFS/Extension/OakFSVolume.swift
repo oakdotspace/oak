@@ -3,9 +3,9 @@
 // itself; the daemon owns the inode tree, overlay, and reconciliation.
 //
 // See the API-surface note in OakFSItem.swift — the FSVolume.Operations /
-// ReadWriteOperations method signatures must be reconciled with the macOS 26
-// FSKit SDK. The body of each method (the daemon round-trip + reply mapping)
-// is the stable, oak-specific part.
+// ReadWriteOperations conformances are reconciled against the macOS 26.1 FSKit
+// SDK. The body of each method (the daemon round-trip + reply mapping) is the
+// stable, oak-specific part.
 
 import FSKit
 import Foundation
@@ -16,15 +16,20 @@ private let ROOT_INO: UInt64 = 1
 final class OakFSVolume: FSVolume {
     private let daemon: DaemonClient
     private let mountID: String
-    private let log = Logger(subsystem: "com.oak.mount.fskit", category: "volume")
+    private let log = Logger(subsystem: "com.oakvcs.mount.fskit", category: "volume")
+    // The owning unary file system, so volume activation can drive the shared
+    // container state (`ready` ⇄ `active`). Weak: FSKit owns the volume and the
+    // file system outlives it.
+    private weak var fileSystem: OakFSUnaryFileSystem?
 
     // Inode → item cache so FSKit gets stable FSItem identities.
     private let lock = NSLock()
     private var items: [UInt64: OakFSItem] = [:]
 
-    init(daemon: DaemonClient, mountID: String) {
+    init(daemon: DaemonClient, mountID: String, fileSystem: OakFSUnaryFileSystem) {
         self.daemon = daemon
         self.mountID = mountID
+        self.fileSystem = fileSystem
         let volumeID = FSVolume.Identifier(uuid: UUID())
         super.init(volumeID: volumeID, volumeName: FSFileName(string: "oak-\(mountID)"))
         let root = OakFSItem(ino: ROOT_INO, name: FSFileName(string: ""))
@@ -65,10 +70,14 @@ extension OakFSVolume: FSVolume.Operations {
     }
 
     func activate(options: FSTaskOptions, replyHandler: @escaping (FSItem?, Error?) -> Void) {
+        // The single volume is now live → drive the shared container to `active`
+        // (loadResource left it at `ready`). See FSFileSystemBase.containerStatus.
+        fileSystem?.containerStatus = .active
         replyHandler(items[ROOT_INO], nil)
     }
 
     func deactivate(options: FSDeactivateOptions, replyHandler: @escaping (Error?) -> Void) {
+        fileSystem?.containerStatus = .ready
         daemon.close()
         replyHandler(nil)
     }
@@ -139,13 +148,31 @@ extension OakFSVolume: FSVolume.Operations {
                 let e = entries[Int(index)]
                 let kind = WireKind(rawValue: e.kind) ?? .file
                 index += 1
+                // When FSKit asks for an attributed enumeration (`attributes`
+                // non-nil, e.g. readdirattr), every entry MUST be packed *with*
+                // its attributes — passing nil makes packEntry fail ("No
+                // attributes found") and the listing comes back empty. Fetch the
+                // entry's attributes from the daemon in that case. (The daemon
+                // resolves these from its in-memory tree, so this is cheap.)
+                var entryAttrs: FSItem.Attributes?
+                if attributes != nil {
+                    let a = FSItem.Attributes()
+                    if case let .attr(wire) = try daemon.send(.getattr(ino: e.ino)) {
+                        wire.apply(to: a)
+                    }
+                    entryAttrs = a
+                }
                 let packed = packer.packEntry(
                     name: FSFileName(string: e.name),
                     itemType: kind.fsItemType,
                     itemID: FSItem.Identifier(rawValue: e.ino) ?? .invalid,
                     nextCookie: FSDirectoryCookie(rawValue: index),
-                    attributes: nil)
-                if !packed { break } // packer buffer full; FSKit will call again
+                    attributes: entryAttrs)
+                if !packed {
+                    // Buffer full → rewind so the next call re-emits this entry.
+                    index -= 1
+                    break
+                }
             }
             replyHandler(verifier, nil)
         } catch {

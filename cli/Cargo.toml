@@ -95,7 +95,7 @@ gix = { workspace = true, features = ["max-performance-safe"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.15", optional = true, default-features = false }
 
-# macOS FSKit XPC broker (`oak __fskit-broker`) vends the `com.oak.mount` mach
+# macOS FSKit XPC broker (`oak __fskit-broker`) vends the `com.oakvcs.mount` mach
 # service the sandboxed OakFS extension connects to. XPC's C API is block-based,
 # so we hand Rust closures to xpc_connection_set_event_handler via block2; the
 # xpc_* / dispatch_* symbols themselves are declared as raw FFI (they live in

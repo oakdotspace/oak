@@ -5,9 +5,9 @@
 // ---------
 // FSKit extensions are App-Sandboxed, so they cannot open the daemon's unix
 // socket directly. Instead the extension connects to a single launchd-vended
-// XPC mach service, **com.oak.mount** (whitelisted in OakFS.entitlements), and
+// XPC mach service, **com.oakvcs.mount** (whitelisted in OakFS.entitlements), and
 // includes the per-mount daemon socket path in each request. The broker
-// (`oak mount __fskit-broker`, started on demand by the com.oak.mount
+// (`oak mount __fskit-broker`, started on demand by the com.oakvcs.mount
 // LaunchAgent) forwards the framed `Op`/`Reply` bytes to that socket. The wire
 // contract (Wire.swift / protocol.rs) is unchanged; only the byte transport is
 // XPC instead of a direct socket.
@@ -17,7 +17,7 @@ import XPC
 
 /// The mach service the broker vends. Must match the LaunchAgent MachServices
 /// key, the Rust broker, and the mach-lookup entitlement.
-private let kMachService = "com.oak.mount"
+private let kMachService = "com.oakvcs.mount"
 
 /// Thread-safe request/reply client. One in-flight request at a time per
 /// connection; FSKit may call us concurrently, so we serialize on a queue.
@@ -26,7 +26,7 @@ final class DaemonClient {
     /// broker connects to it on our behalf; the sandbox stops us doing so
     /// directly.
     private let socketPath: String
-    private let queue = DispatchQueue(label: "com.oak.mount.daemonclient")
+    private let queue = DispatchQueue(label: "com.oakvcs.mount.daemonclient")
     private var connection: xpc_connection_t?
 
     init(socketPath: String) {

@@ -7,8 +7,8 @@
 // path through the `mount -o` options (`oak_id`, `oak_socket`); we read them
 // here to find the `oak` daemon.
 //
-// See the API-surface note in OakFSItem.swift — reconcile signatures with the
-// macOS 26 FSKit SDK.
+// See the API-surface note in OakFSItem.swift — the conformances here are
+// reconciled against the macOS 26.1 FSKit SDK.
 
 import ExtensionFoundation
 import FSKit
@@ -24,7 +24,7 @@ struct OakFSModule: UnaryFileSystemExtension {
 }
 
 final class OakFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
-    private let log = Logger(subsystem: "com.oak.mount.fskit", category: "module")
+    private let log = Logger(subsystem: "com.oakvcs.mount.fskit", category: "module")
 
     override init() {
         super.init()
@@ -48,18 +48,44 @@ final class OakFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations
         options: FSTaskOptions,
         replyHandler: @escaping (FSVolume?, Error?) -> Void
     ) {
-        // Pull `oak_id` / `oak_socket` out of the mount options.
-        let opts = MountOptions(taskOptions: options)
-        guard let socket = opts["oak_socket"] else {
-            log.error("loadResource: missing oak_socket mount option")
+        // We deliberately do NOT read the daemon socket from `-o` mount options:
+        // mount(8) silently drops unknown `-o key=value` pairs, so they never
+        // reach FSKit (`options.taskOptions` arrives empty). Instead we derive
+        // everything from the resource path URL, which IS forwarded: `oak mount`
+        // passes the per-mount state dir (`~/.oak/mounts/<id>`) as the resource,
+        // and the daemon listens on `<state_dir>/fskit.sock` (see
+        // cli/.../fskit/mod.rs: socket_path / state_dir_for). The mount id is the
+        // state dir's final path component.
+        log.info("loadResource: taskOptions=[\(options.taskOptions.joined(separator: " ⎮ "), privacy: .public)]")
+
+        guard let pathResource = resource as? FSPathURLResource else {
+            log.error("loadResource: resource is not an FSPathURLResource")
             replyHandler(nil, fs_errorForPOSIXError(EINVAL))
             return
         }
-        let mountID = opts["oak_id"] ?? "unknown"
+        let stateDir = pathResource.url
+        // The state dir lives in `~/.oak`, outside the extension's sandbox
+        // container; FSKit hands it over as a security-scoped URL
+        // (FSRequiresSecurityScopedPathURLResources). Claim access so we can
+        // reach the unix socket inside it; released in unloadResource.
+        _ = stateDir.startAccessingSecurityScopedResource()
+
+        let mountID = stateDir.lastPathComponent
+        let socket = stateDir.appendingPathComponent("fskit.sock").path
         log.info("loadResource: oak mount \(mountID, privacy: .public) via \(socket, privacy: .public)")
 
         let client = DaemonClient(socketPath: socket)
-        let volume = OakFSVolume(daemon: client, mountID: mountID)
+        let volume = OakFSVolume(daemon: client, mountID: mountID, fileSystem: self)
+
+        // Transition the container out of `notReady`. FSKit checks
+        // `containerStatus` immediately after loadResource returns; while it's
+        // `notReady` the mount fails with "unexpected container state … Code=35"
+        // (EAGAIN). loadResource must move it to `.ready` (NOT `.active` — that's
+        // also "unexpected" here and surfaces as EPROTONOSUPPORT). The
+        // `ready → active` step happens when the single volume activates (see
+        // OakFSVolume.activate and the FSFileSystemBase.containerStatus diagram).
+        containerStatus = .ready
+
         replyHandler(volume, nil)
     }
 
@@ -68,26 +94,10 @@ final class OakFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations
         options: FSTaskOptions,
         replyHandler: @escaping (Error?) -> Void
     ) {
+        if let pathResource = resource as? FSPathURLResource {
+            pathResource.url.stopAccessingSecurityScopedResource()
+        }
+        containerStatus = .notReady(status: fs_errorForPOSIXError(EAGAIN))
         replyHandler(nil)
     }
-}
-
-/// Tiny helper to parse `key=value,key2=value2` style mount options out of the
-/// FSKit task options. `FSTaskOptions.taskOptions` hands them over as an array
-/// of strings.
-private struct MountOptions {
-    private var map: [String: String] = [:]
-
-    init(taskOptions: FSTaskOptions) {
-        for token in taskOptions.taskOptions {
-            for pair in token.split(separator: ",") {
-                let kv = pair.split(separator: "=", maxSplits: 1)
-                if kv.count == 2 {
-                    map[String(kv[0])] = String(kv[1])
-                }
-            }
-        }
-    }
-
-    subscript(_ key: String) -> String? { map[key] }
 }
