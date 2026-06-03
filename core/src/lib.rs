@@ -54,7 +54,7 @@ pub use sqlite::{BulkImporter, SqliteRepository};
 pub use traits::{Repository, StatCacheEntry};
 
 use chrono::{DateTime, Utc};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Files larger than this threshold are transferred separately during
 /// push/pull for better performance and memory efficiency.
@@ -201,11 +201,24 @@ impl Manifest {
         // Rename detection: exact blob hash matches only. Rename-with-edit
         // is recovered later by detect_renames_by_content, which has access
         // to blob content.
-        let mut matched_added: HashSet<&str> = HashSet::new();
+        // Preserve the old first-match behavior without scanning every add
+        // for every delete.
+        let mut added_by_hash: HashMap<&Hash, VecDeque<usize>> = HashMap::new();
+        for (idx, (_, add_entry)) in added.iter().enumerate() {
+            added_by_hash
+                .entry(&add_entry.blob_hash)
+                .or_default()
+                .push_back(idx);
+        }
+
+        let mut matched_added = vec![false; added.len()];
         for (del_path, del_entry) in &deleted {
-            let mut found = false;
-            for (add_path, add_entry) in &added {
-                if !matched_added.contains(add_path) && del_entry.blob_hash == add_entry.blob_hash {
+            match added_by_hash
+                .get_mut(&del_entry.blob_hash)
+                .and_then(VecDeque::pop_front)
+            {
+                Some(add_idx) => {
+                    let (add_path, add_entry) = added[add_idx];
                     changes.push(FileChange {
                         path: add_path.to_string(),
                         change_type: ChangeType::Renamed,
@@ -215,26 +228,24 @@ impl Manifest {
                         old_mode: Some(del_entry.mode),
                         new_mode: Some(add_entry.mode),
                     });
-                    matched_added.insert(add_path);
-                    found = true;
-                    break;
+                    matched_added[add_idx] = true;
                 }
-            }
-            if !found {
-                changes.push(FileChange {
-                    path: del_path.to_string(),
-                    change_type: ChangeType::Deleted,
-                    old_blob_hash: Some(del_entry.blob_hash.clone()),
-                    new_blob_hash: None,
-                    old_path: None,
-                    old_mode: Some(del_entry.mode),
-                    new_mode: None,
-                });
+                None => {
+                    changes.push(FileChange {
+                        path: del_path.to_string(),
+                        change_type: ChangeType::Deleted,
+                        old_blob_hash: Some(del_entry.blob_hash.clone()),
+                        new_blob_hash: None,
+                        old_path: None,
+                        old_mode: Some(del_entry.mode),
+                        new_mode: None,
+                    });
+                }
             }
         }
 
-        for (add_path, add_entry) in &added {
-            if !matched_added.contains(add_path) {
+        for (idx, (add_path, add_entry)) in added.iter().enumerate() {
+            if !matched_added[idx] {
                 changes.push(FileChange {
                     path: add_path.to_string(),
                     change_type: ChangeType::Added,
@@ -1036,6 +1047,61 @@ mod tests {
         assert_eq!(changes.len(), 2);
         assert!(changes.iter().any(|c| c.change_type == ChangeType::Deleted));
         assert!(changes.iter().any(|c| c.change_type == ChangeType::Added));
+    }
+
+    #[test]
+    fn test_manifest_diff_exact_renames_with_duplicate_hashes() {
+        let shared = hash_string("same content");
+        let old = Manifest::new(vec![
+            ManifestEntry {
+                path: "old/a.txt".to_string(),
+                blob_hash: shared.clone(),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "old/b.txt".to_string(),
+                blob_hash: shared.clone(),
+                mode: FileMode::Executable,
+            },
+            ManifestEntry {
+                path: "old/deleted.txt".to_string(),
+                blob_hash: hash_string("deleted"),
+                mode: FileMode::Regular,
+            },
+        ]);
+        let new = Manifest::new(vec![
+            ManifestEntry {
+                path: "new/a.txt".to_string(),
+                blob_hash: shared.clone(),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "new/b.txt".to_string(),
+                blob_hash: shared,
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "new/added.txt".to_string(),
+                blob_hash: hash_string("added"),
+                mode: FileMode::Regular,
+            },
+        ]);
+
+        let changes = old.diff(&new);
+        assert_eq!(changes.len(), 4);
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|c| c.change_type == ChangeType::Renamed)
+                .count(),
+            2
+        );
+        assert!(changes
+            .iter()
+            .any(|c| c.path == "old/deleted.txt" && c.change_type == ChangeType::Deleted));
+        assert!(changes
+            .iter()
+            .any(|c| c.path == "new/added.txt" && c.change_type == ChangeType::Added));
     }
 
     #[test]
