@@ -12,8 +12,37 @@ use tokio::task::JoinSet;
 
 use crate::output;
 
-/// Maximum number of concurrent chunk downloads.
-const MAX_CONCURRENT_TRANSFERS: usize = 8;
+/// Default number of concurrent chunk downloads.
+///
+/// Symmetric to uploads: each chunk is a separate GET whose throughput is
+/// per-connection limited, and the default `reqwest::Client` would multiplex
+/// every concurrent GET onto a single HTTP/2 connection whose ~64 KB
+/// flow-control window caps aggregate throughput. A repo with thousands of
+/// small files clones as thousands of tiny per-chunk GETs, so concurrency
+/// matters. Override with `OAK_DOWNLOAD_CONCURRENCY`.
+const DEFAULT_CONCURRENT_DOWNLOADS: usize = 32;
+
+/// Resolve the chunk-download concurrency, honoring `OAK_DOWNLOAD_CONCURRENCY`.
+pub(crate) fn max_concurrent_downloads() -> usize {
+    std::env::var("OAK_DOWNLOAD_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_CONCURRENT_DOWNLOADS)
+}
+
+/// HTTP/1.1 client dedicated to concurrent chunk downloads, so each download
+/// gets its own pooled connection (and its own flow-control window) instead of
+/// being multiplexed onto one throttled HTTP/2 connection — the download
+/// counterpart of the upload client in `push.rs`.
+pub(crate) fn download_client(concurrency: usize) -> reqwest::Client {
+    reqwest::Client::builder()
+        .http1_only()
+        .pool_max_idle_per_host(concurrency)
+        .tcp_nodelay(true)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 /// Commit the bulk-import transaction roughly every this many bytes of
 /// chunk/blob content, so a large clone doesn't hold its entire dataset in
@@ -136,7 +165,12 @@ pub async fn fetch_and_store_blobs(
                 .progress_chars("━╸─"),
         );
 
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFERS));
+        let concurrency = max_concurrent_downloads();
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        // Dedicated HTTP/1.1 client so concurrent chunk GETs each get their own
+        // connection instead of being multiplexed (and throttled) onto one
+        // shared HTTP/2 connection — see `download_client`.
+        let dl_client = download_client(concurrency);
         let mut join_set: JoinSet<Result<(Hash, Vec<u8>, u64)>> = JoinSet::new();
         let chunk_count = dl_result.chunks.len();
 
@@ -153,7 +187,7 @@ pub async fn fetch_and_store_blobs(
                     bytes_since_flush = 0;
                 }
             } else if let Some(download_url) = chunk_info.download_url {
-                let client = client.clone();
+                let client = dl_client.clone();
                 let pb = pb.clone();
                 let sem = semaphore.clone();
                 let hash = chunk_info.hash;

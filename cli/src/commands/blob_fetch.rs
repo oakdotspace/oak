@@ -42,7 +42,7 @@ fn shared_client() -> reqwest::Client {
     CLIENT.get_or_init(reqwest::Client::new).clone()
 }
 
-const MAX_CONCURRENT_CHUNK_DOWNLOADS: usize = 8;
+use super::pull::{download_client, max_concurrent_downloads};
 
 #[derive(Serialize)]
 struct BlobInfoRequest<'a> {
@@ -398,7 +398,11 @@ pub async fn ensure_blobs_local(
             .await
             .map_err(|e| OakError::Http(e.to_string()))?;
 
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CHUNK_DOWNLOADS));
+        let concurrency = max_concurrent_downloads();
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        // Dedicated HTTP/1.1 client so concurrent chunk GETs each get their own
+        // connection rather than sharing one throttled HTTP/2 connection.
+        let dl_client = download_client(concurrency);
         let mut tasks: JoinSet<Result<(String, Vec<u8>)>> = JoinSet::new();
 
         for chunk in dl.chunks {
@@ -406,7 +410,7 @@ pub async fn ensure_blobs_local(
                 // Inline content — store immediately, no task needed.
                 repo.store_chunk(&Hash(chunk.hash), &content)?;
             } else if let Some(url) = chunk.download_url {
-                let client = client.clone();
+                let client = dl_client.clone();
                 let sem = semaphore.clone();
                 let hash = chunk.hash;
                 tasks.spawn(async move {
