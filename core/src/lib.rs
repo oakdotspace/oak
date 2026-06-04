@@ -7,7 +7,6 @@ pub mod features;
 pub mod hash;
 pub mod ignore;
 pub mod merge;
-pub mod project;
 /// Wire protocol DTOs for the push/pull/clone sync protocol (shared by the
 /// CLI client, the hosted server, and `oak serve`). Not gated behind
 /// `local-repo` — server-side consumers need it with `default-features = false`.
@@ -31,10 +30,6 @@ pub use hash::{hash_bytes, hash_string, Hash, HashKind};
 pub use ignore::{is_system_metadata_path, IgnorePatterns};
 pub use merge::{
     three_way_merge_manifests, three_way_merge_text, MergeConflict, MergeOutcome, TextMerge,
-};
-pub use project::{
-    dir_in_any_prefix, filter_entries_by_prefixes, filter_manifest_by_prefixes, path_in_any_prefix,
-    path_in_prefix, split_manifest_by_prefixes,
 };
 pub use tree::{
     build_tree, collect_tree_objects, diff_trees, flatten_tree, normalize_path, resolve_path,
@@ -704,21 +699,6 @@ pub enum MetadataKey {
     CurrentBranch,
     ApiKey,
     LastRenameId,
-    /// Slug of the team the local repo is scoped to. When set, the union
-    /// of the team's projects' `path_prefix` values constrains pulls,
-    /// commits, and working-tree materialization. Unset / empty means
-    /// "whole repo".
-    ActiveTeam,
-    /// Slug of the project the local repo is scoped to. When set, that
-    /// single project's `path_prefix` constrains all operations the same
-    /// way `ActiveTeam` does.
-    ActiveProject,
-    /// Newline-joined path prefixes resolved from `ActiveTeam` /
-    /// `ActiveProject` at clone / mount time. Empty / unset means no
-    /// scope (whole repo). Cached locally so commit / restore / switch /
-    /// pull don't need a network round-trip to know what the active
-    /// scope covers.
-    ActivePrefixes,
 }
 
 impl MetadataKey {
@@ -731,9 +711,6 @@ impl MetadataKey {
             MetadataKey::CurrentBranch => "current_branch",
             MetadataKey::ApiKey => "api_key",
             MetadataKey::LastRenameId => "last_rename_id",
-            MetadataKey::ActiveTeam => "active_team",
-            MetadataKey::ActiveProject => "active_project",
-            MetadataKey::ActivePrefixes => "active_prefixes",
         }
     }
 }

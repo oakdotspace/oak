@@ -275,21 +275,12 @@ pub fn update_working_dir(
 ) -> Result<()> {
     let ignore = IgnorePatterns::new(root)?;
 
-    // Active scope (if any) restricts which entries are written and which
-    // out-of-tree files are considered "untracked". Without this filter,
-    // switch would delete every out-of-scope file the user just chose to
-    // exclude via --team / --project.
-    let prefixes = super::project::active_prefixes(repo)?;
-
     // Restore files from manifest, collecting a fresh stat-cache row for each
     // file we write so the cache reflects this branch's content rather than a
     // stale row from the branch we switched away from — without this, the next
     // scan can trust that stale row and record a foreign blob.
     let mut cache_upserts = Vec::new();
     for entry in &manifest.entries {
-        if !prefixes.is_empty() && !oak_core::path_in_any_prefix(&prefixes, &entry.path) {
-            continue;
-        }
         let file_path = root.join(&entry.path);
         if let Some(parent) = file_path.parent() {
             fs::create_dir_all(parent)?;
@@ -309,34 +300,22 @@ pub fn update_working_dir(
         }
     }
 
-    // Files counted as "tracked" for the delete pass are the in-scope subset;
-    // out-of-scope manifest entries don't have on-disk representations under
-    // a project scope, so excluding them here is correct.
-    let head_files: HashSet<&str> = manifest
-        .entries
-        .iter()
-        .filter(|e| prefixes.is_empty() || oak_core::path_in_any_prefix(&prefixes, &e.path))
-        .map(|e| e.path.as_str())
-        .collect();
-    delete_untracked(root, root, &ignore, &head_files, &prefixes)?;
+    let head_files: HashSet<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+    delete_untracked(root, root, &ignore, &head_files)?;
     clean_empty_dirs(root, &ignore)?;
 
-    // Mirror the materialized tree into the stat cache (scope-aware: only
-    // in-scope rows are pruned, since out-of-scope files were left untouched).
-    crate::commands::commit::refresh_stat_cache_after_materialize(repo, cache_upserts, &prefixes)?;
+    // Mirror the materialized tree into the stat cache.
+    crate::commands::commit::refresh_stat_cache_after_materialize(repo, cache_upserts)?;
 
     Ok(())
 }
 
-/// Delete files not in the manifest. When a project scope is active, files
-/// outside the scope are left alone — the switch operation is filtering,
-/// not pruning.
+/// Delete files not in the manifest.
 fn delete_untracked(
     dir: &Path,
     root: &Path,
     ignore: &IgnorePatterns,
     head_files: &HashSet<&str>,
-    prefixes: &[String],
 ) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -348,20 +327,8 @@ fn delete_untracked(
         if ignore.is_ignored(relative, path.is_dir()) {
             continue;
         }
-        // Out-of-scope files are not part of the scoped working tree; we
-        // don't own the right to delete them.
-        if !prefixes.is_empty() {
-            let rel_str = relative.to_string_lossy().replace('\\', "/");
-            if path.is_dir() {
-                if !oak_core::dir_in_any_prefix(prefixes, &rel_str) {
-                    continue;
-                }
-            } else if !oak_core::path_in_any_prefix(prefixes, &rel_str) {
-                continue;
-            }
-        }
         if path.is_dir() {
-            delete_untracked(&path, root, ignore, head_files, prefixes)?;
+            delete_untracked(&path, root, ignore, head_files)?;
         } else if path.is_file() {
             let rel_str = relative.to_string_lossy();
             if !head_files.contains(rel_str.as_ref()) {

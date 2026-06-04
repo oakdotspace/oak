@@ -281,7 +281,6 @@ async fn create_repo(
             owner: Some(owner),
             emoji: None,
             updated_at: None,
-            projects: Vec::new(),
         }))
     })
     .await
@@ -307,7 +306,6 @@ async fn get_repo(
             owner: Some(owner),
             emoji: None,
             updated_at: None,
-            projects: Vec::new(),
         }))
     })
     .await
@@ -633,7 +631,6 @@ async fn pull(
             blobs,
             trees,
             renames: Vec::new(),
-            path_prefixes: Vec::new(),
         }))
     })
     .await

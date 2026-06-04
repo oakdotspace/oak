@@ -320,10 +320,10 @@ pub fn reset_to_manifest(
     delete_untracked(root, root, ignore, &head_files)?;
     clean_empty_dirs(root, ignore)?;
 
-    // `reset_to_manifest` rewrites the whole tree (no scope), so the cache
-    // should now equal the manifest: keep the rows we wrote and drop any
-    // left over for paths no longer present.
-    crate::commands::commit::refresh_stat_cache_after_materialize(repo, cache_upserts, &[])?;
+    // `reset_to_manifest` rewrites the whole tree, so the cache should now
+    // equal the manifest: keep the rows we wrote and drop any left over for
+    // paths no longer present.
+    crate::commands::commit::refresh_stat_cache_after_materialize(repo, cache_upserts)?;
 
     Ok(())
 }

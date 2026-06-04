@@ -102,9 +102,6 @@ fn build_mount(dest: &Path) -> std::path::PathBuf {
         base_branch: "main".into(),
         base_commit: base_commit_hash.as_str().to_string(),
         virtual_branch,
-        team: None,
-        project: None,
-        path_prefixes: Vec::new(),
     };
     mount::state::save_config(&state_dir, &cfg).unwrap();
     mount::state::register_mount(dest, &id).unwrap();
@@ -238,7 +235,7 @@ fn forget_refuses_when_dirty() {
     overlay.deletions.push("README.md".into());
     mount::state::save_overlay_meta(&state_dir, &overlay).unwrap();
 
-    let err = mount::forget(dest).expect_err("forget should reject dirty mount");
+    let err = mount::end(dest, false).expect_err("end should reject dirty mount");
     let msg = err.to_string();
     assert!(
         msg.contains("uncommitted") || msg.contains("dirty"),
@@ -254,7 +251,7 @@ fn forget_clears_clean_mount() {
     let dest = temp_mnt.path();
     let state_dir = build_mount(dest);
 
-    mount::forget(dest).expect("forget on clean mount should succeed");
+    mount::end(dest, false).expect("end on clean mount should succeed");
     assert!(!state_dir.exists(), "state dir should be removed");
     assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
 }
@@ -342,23 +339,4 @@ fn log_after_commit_includes_new_commit() {
         !commits.is_empty(),
         "should have a commit on virtual branch"
     );
-}
-
-#[test]
-fn shorthand_space_picks_repo_leaf() {
-    let tmp = TempDir::new().unwrap();
-    let dest = mount::shorthand_space(tmp.path(), "myrepo", "main").unwrap();
-    assert_eq!(dest, tmp.path().join("myrepo"));
-}
-
-#[test]
-fn shorthand_space_falls_back_when_repo_leaf_busy() {
-    let tmp = TempDir::new().unwrap();
-    // Make the primary destination a non-empty dir.
-    let primary = tmp.path().join("myrepo");
-    fs::create_dir_all(&primary).unwrap();
-    fs::write(primary.join("placeholder"), b"x").unwrap();
-
-    let dest = mount::shorthand_space(tmp.path(), "myrepo", "main").unwrap();
-    assert_eq!(dest, tmp.path().join("myrepo-main"));
 }

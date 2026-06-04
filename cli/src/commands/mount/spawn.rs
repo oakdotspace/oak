@@ -30,13 +30,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// Idempotent: if a mount is already registered at `dest`, this is a no-op.
 /// On failure (the server exits early or never comes up) the half-created
 /// mount is cleaned up and the server's log is surfaced in the error.
-pub fn spawn_detached(
-    remote: &str,
-    spec: &str,
-    dest: &Path,
-    team: Option<&str>,
-    project: Option<&str>,
-) -> Result<()> {
+pub fn spawn_detached(remote: &str, spec: &str, dest: &Path) -> Result<()> {
     // Idempotent: if a mount is already registered here, we're done.
     if lookup_id_for(dest)?.is_some() {
         return Ok(());
@@ -51,12 +45,6 @@ pub fn spawn_detached(
     let exe = std::env::current_exe().map_err(OakError::Io)?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("mount").arg("__serve").arg("--remote").arg(remote);
-    if let Some(t) = team {
-        cmd.arg("--team").arg(t);
-    }
-    if let Some(p) = project {
-        cmd.arg("--project").arg(p);
-    }
     cmd.arg(spec)
         .arg(dest)
         .stdin(std::process::Stdio::null())

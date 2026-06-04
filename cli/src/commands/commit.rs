@@ -4,15 +4,13 @@ use std::path::{Path, PathBuf};
 
 use dialoguer::Confirm;
 use oak_core::{
-    detect_renames_by_content, dir_in_any_prefix, path_in_any_prefix, split_manifest_by_prefixes,
-    BranchStatus, ChangeType, FileChange, FileMode, Hash, IgnorePatterns, Manifest, ManifestEntry,
-    MetadataKey, OakError, RenameConfig, Result,
+    detect_renames_by_content, BranchStatus, ChangeType, FileChange, FileMode, Hash,
+    IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig, Result,
 };
 use oak_core::{Repository, StatCacheEntry};
 use rayon::prelude::*;
 
 use super::hooks;
-use super::project as scope;
 use super::push;
 
 use crate::output;
@@ -31,31 +29,16 @@ pub fn get_author() -> String {
 /// `ManifestEntry::blob_hash` is whatever the backend considers canonical (BLAKE3
 /// for sqlite, git OID for the git backend).
 ///
-/// When a project scope is active (non-empty `prefixes`), directories outside
-/// every prefix are pruned and any stray in-tree files outside the scope are
-/// skipped. This keeps the resulting entry list disjoint from the parent
-/// commit's out-of-scope entries so the caller can merge the two halves
-/// cleanly.
+/// Scan the working tree, trusting the working-tree stat cache for files whose
+/// `(mtime, ctime, size)` are unchanged. This is the fast path used by
+/// `oak status`, `oak diff`, and ordinary `oak commit`.
 pub fn scan_working_dir(
-    root: &Path,
-    _work_tree: &Path,
-    repo: &dyn Repository,
-    ignore: &IgnorePatterns,
-) -> Result<Vec<ManifestEntry>> {
-    scan_working_dir_with_scope(root, _work_tree, repo, ignore, &[])
-}
-
-/// Scan honoring an active project scope, trusting the working-tree stat
-/// cache for files whose `(mtime, ctime, size)` are unchanged. This is the
-/// fast path used by `oak status`, `oak diff`, and ordinary `oak commit`.
-pub fn scan_working_dir_with_scope(
     root: &Path,
     work_tree: &Path,
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
-    prefixes: &[String],
 ) -> Result<Vec<ManifestEntry>> {
-    scan_working_dir_inner(root, work_tree, repo, ignore, prefixes, true)
+    scan_working_dir_inner(root, work_tree, repo, ignore, true)
 }
 
 /// Scan WITHOUT trusting the stat cache: every file is re-read and re-hashed,
@@ -73,7 +56,7 @@ pub fn scan_working_dir_no_cache(
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
 ) -> Result<Vec<ManifestEntry>> {
-    scan_working_dir_inner(root, work_tree, repo, ignore, &[], false)
+    scan_working_dir_inner(root, work_tree, repo, ignore, false)
 }
 
 /// Shared implementation. `use_cache` gates only whether an unchanged
@@ -85,7 +68,6 @@ fn scan_working_dir_inner(
     _work_tree: &Path,
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
-    prefixes: &[String],
     use_cache: bool,
 ) -> Result<Vec<ManifestEntry>> {
     // One file the walk found: enough metadata to consult the stat cache
@@ -110,7 +92,6 @@ fn scan_working_dir_inner(
         dir: &Path,
         root: &Path,
         ignore: &IgnorePatterns,
-        prefixes: &[String],
         files: &mut Vec<WalkedFile>,
     ) -> Result<()> {
         for entry in fs::read_dir(dir)? {
@@ -123,23 +104,8 @@ fn scan_working_dir_inner(
                 continue;
             }
 
-            let rel_str = relative_path.to_string_lossy();
-            // Apply the scope filter as a second filter. Directories use
-            // `dir_in_any_prefix` (descend if any prefix is inside or below
-            // the dir); files use `path_in_any_prefix` (definitive).
-            if !prefixes.is_empty() {
-                let normalized = rel_str.replace('\\', "/");
-                if path.is_dir() {
-                    if !dir_in_any_prefix(prefixes, &normalized) {
-                        continue;
-                    }
-                } else if !path_in_any_prefix(prefixes, &normalized) {
-                    continue;
-                }
-            }
-
             if path.is_dir() {
-                walk_dir(&path, root, ignore, prefixes, files)?;
+                walk_dir(&path, root, ignore, files)?;
             } else if path.is_file() {
                 let md = fs::metadata(&path)?;
                 // Stat for the cache: size + mtime + ctime. ctime is the
@@ -183,7 +149,7 @@ fn scan_working_dir_inner(
     }
 
     let mut files = Vec::new();
-    walk_dir(root, root, ignore, prefixes, &mut files)?;
+    walk_dir(root, root, ignore, &mut files)?;
 
     // Load the working-tree stat cache once. A file whose (mtime, ctime, size)
     // all match a cached row reuses that row's blob hash — no read, no re-hash.
@@ -258,14 +224,11 @@ fn scan_working_dir_inner(
         }
     }
 
-    // Phase 3: persist cache changes. Prune rows for files that no longer exist,
-    // but under an active scope only prune in-scope paths — we never walked the
-    // out-of-scope ones, so they aren't "missing", just unseen.
+    // Phase 3: persist cache changes. Prune rows for files that no longer exist.
     let seen: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     let removed: Vec<String> = cache
         .keys()
         .filter(|k| !seen.contains(k.as_str()))
-        .filter(|k| prefixes.is_empty() || path_in_any_prefix(prefixes, k))
         .cloned()
         .collect();
     repo.update_stat_cache(&upserts, &removed)?;
@@ -332,25 +295,22 @@ pub(crate) fn stat_cache_upsert(
 
 /// Refresh the stat cache after a materialization wrote `upserts` to the
 /// working tree, dropping rows for paths no longer present so the cache stays
-/// a faithful mirror of the on-disk tree. Under an active scope (`prefixes`)
-/// only in-scope rows are pruned — out-of-scope files were never touched.
-/// Mirrors [`scan_working_dir`]'s phase-3 pruning.
+/// a faithful mirror of the on-disk tree. Mirrors [`scan_working_dir`]'s
+/// phase-3 pruning.
 ///
 /// Pass one upsert per file the materializer actually wrote; any cached path
-/// not in `upserts` and in scope is treated as vanished and pruned. Callers
-/// that only *add* files without deleting (the conflict write-out) should
-/// instead upsert directly with an empty `removed` set.
+/// not in `upserts` is treated as vanished and pruned. Callers that only *add*
+/// files without deleting (the conflict write-out) should instead upsert
+/// directly with an empty `removed` set.
 pub(crate) fn refresh_stat_cache_after_materialize(
     repo: &dyn Repository,
     upserts: Vec<(String, StatCacheEntry)>,
-    prefixes: &[String],
 ) -> Result<()> {
     let upserted: HashSet<&str> = upserts.iter().map(|(p, _)| p.as_str()).collect();
     let removed: Vec<String> = repo
         .load_stat_cache()?
         .into_keys()
         .filter(|k| !upserted.contains(k.as_str()))
-        .filter(|k| prefixes.is_empty() || path_in_any_prefix(prefixes, k))
         .collect();
     repo.update_stat_cache(&upserts, &removed)
 }
@@ -424,20 +384,8 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
 
     let ignore = IgnorePatterns::new(&work_tree)?;
 
-    // Resolve the active scope (if any). When set, the working-tree scan
-    // only produces entries inside the scope; the parent's out-of-scope
-    // entries are merged back in below before storing the new manifest.
-    let prefixes = scope::active_prefixes(repo.as_ref())?;
-    if !prefixes.is_empty() {
-        output::vlog(&format!(
-            "commit: active scope ({} prefix(es))",
-            prefixes.len()
-        ));
-    }
-
-    // Scan working directory (filtered by active scope if any)
-    let entries =
-        scan_working_dir_with_scope(&work_tree, &work_tree, repo.as_ref(), &ignore, &prefixes)?;
+    // Scan working directory
+    let entries = scan_working_dir(&work_tree, &work_tree, repo.as_ref(), &ignore)?;
     output::vlog(&format!(
         "commit: scanned working dir ({} entries)",
         entries.len()
@@ -464,25 +412,12 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         Manifest::empty()
     };
 
-    // Build the diff manifest: when a scope is active, restrict diffing to
-    // in-scope entries. Out-of-scope entries are preserved verbatim from
-    // the parent commit, so a partial-scope commit can never delete or
-    // modify anything the user can't see.
-    let (diff_old, preserved_out_of_scope) = if !prefixes.is_empty() {
-        let (inside, outside) = split_manifest_by_prefixes(&old_manifest, &prefixes);
-        let in_scope: Vec<ManifestEntry> = inside.into_iter().cloned().collect();
-        let out_of_scope: Vec<ManifestEntry> = outside.into_iter().cloned().collect();
-        (Manifest::new(in_scope), out_of_scope)
-    } else {
-        (old_manifest.clone(), Vec::new())
-    };
-
     let new_manifest = Manifest::new(entries);
 
     // Compute file changes. The manifest-level diff catches exact-hash
     // renames (pure moves with no edit); content-similarity below promotes
     // any rename-with-edit pairs in the same pass.
-    let mut changes = diff_old.diff(&new_manifest);
+    let mut changes = old_manifest.diff(&new_manifest);
     detect_renames_by_content(
         &mut changes,
         |h| Ok(repo.get_blob(h)?.map(|b| b.content)),
@@ -492,19 +427,6 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         "commit: diffed manifest ({} changes)",
         changes.len()
     ));
-
-    // Defensive: if a scope is active, no recorded change may name an
-    // out-of-scope path. The `scan_working_dir_with_scope` call already
-    // prunes working-tree entries; this catches edge cases (e.g. a
-    // rename whose target falls outside the scope).
-    if !prefixes.is_empty() {
-        let touched: Vec<&str> = changes
-            .iter()
-            .map(|c| c.path.as_str())
-            .chain(changes.iter().filter_map(|c| c.old_path.as_deref()))
-            .collect();
-        scope::reject_out_of_scope(&prefixes, touched.into_iter())?;
-    }
 
     // Check if there are any changes
     if changes.is_empty() {
@@ -520,15 +442,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // tree OID for git). Pulling out the entries for `put_manifest` lets the git
     // backend rebuild a nested tree; the diff above used a pre-built `new_manifest`
     // for change detection only.
-    //
-    // When a scope is active, append the parent's out-of-scope entries so
-    // the stored manifest reflects the full repo state, not just the in-
-    // scope subset.
-    let mut entries_to_store = new_manifest.entries.clone();
-    if !preserved_out_of_scope.is_empty() {
-        entries_to_store.extend(preserved_out_of_scope.iter().cloned());
-    }
-    let manifest_hash = repo.put_manifest(entries_to_store)?;
+    let manifest_hash = repo.put_manifest(new_manifest.entries.clone())?;
     output::vlog("commit: stored manifest");
 
     let files: Vec<FileChange> = changes
@@ -736,12 +650,8 @@ pub fn compute_changes(
 ) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
     let ignore = IgnorePatterns::new(work_tree)?;
 
-    // Active scope (if any) — same filtering rule as commit so status/diff
-    // reflect exactly what the next commit would record.
-    let prefixes = scope::active_prefixes(repo)?;
-
     // Scan working directory
-    let entries = scan_working_dir_with_scope(work_tree, work_tree, repo, &ignore, &prefixes)?;
+    let entries = scan_working_dir(work_tree, work_tree, repo, &ignore)?;
 
     // Determine the current head: prefer DB branch, fall back to legacy head.
     // For a branch with no commits of its own, walk parent_branch so status
@@ -766,19 +676,11 @@ pub fn compute_changes(
         Manifest::empty()
     };
 
-    // When a scope is active, the diff baseline is the parent manifest
-    // restricted to in-scope entries (matches how commit will store it).
-    let diff_old = if prefixes.is_empty() {
-        old_manifest
-    } else {
-        oak_core::filter_manifest_by_prefixes(&old_manifest, &prefixes)
-    };
-
     let new_manifest = Manifest::new(entries);
 
     // Compute file changes. Same two-pass logic as commit: exact-hash
     // renames here, then content-similarity to catch rename-with-edit.
-    let mut changes = diff_old.diff(&new_manifest);
+    let mut changes = old_manifest.diff(&new_manifest);
     detect_renames_by_content(
         &mut changes,
         |h| Ok(repo.get_blob(h)?.map(|b| b.content)),

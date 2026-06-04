@@ -8,8 +8,6 @@ use oak_core::{
 use oak_core::{Repository, SqliteRepository};
 use serde::Deserialize;
 
-use super::project as scope;
-
 use dialoguer::{Confirm, FuzzySelect, Input, Select};
 
 use crate::output;
@@ -26,17 +24,6 @@ struct RepoInfo {
     head: Option<String>,
     owner: Option<String>,
     updated_at: Option<String>,
-    #[serde(default)]
-    projects: Vec<ProjectInfo>,
-}
-
-#[derive(Deserialize)]
-struct ProjectInfo {
-    slug: String,
-    name: String,
-    description: Option<String>,
-    path_prefix: String,
-    visibility: String,
 }
 
 #[derive(Deserialize)]
@@ -50,12 +37,6 @@ struct PullResponse {
     blobs: Vec<BlobData>,
     #[serde(default)]
     trees: Vec<TreeData>,
-    /// When the server filtered the response by team/project, the
-    /// resolved path prefixes are echoed here so the client can
-    /// materialize and persist the scope locally. Empty / absent =
-    /// whole-repo response.
-    #[serde(default)]
-    path_prefixes: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -190,8 +171,6 @@ pub async fn list(remote: &str, sort: &str) -> Result<()> {
 struct CloneChoice {
     owner: String,
     repo: String,
-    project: Option<String>,
-    path_prefix: String,
     label: String,
     detail: String,
 }
@@ -200,7 +179,7 @@ struct CloneChoice {
 pub async fn clone_interactive(remote: &str, cwd: &Path, shallow: bool) -> Result<()> {
     let choices = fetch_clone_choices(remote).await?;
     if choices.is_empty() {
-        output::info("No repositories or projects found.");
+        output::info("No repositories found.");
         return Ok(());
     }
 
@@ -215,18 +194,14 @@ pub async fn clone_interactive(remote: &str, cwd: &Path, shallow: bool) -> Resul
         })
         .collect();
     let idx = FuzzySelect::new()
-        .with_prompt("Search repos and projects")
+        .with_prompt("Search repos")
         .items(&labels)
         .default(0)
         .interact()
         .map_err(|e| OakError::Server(e.to_string()))?;
     let choice = &choices[idx];
 
-    let default_leaf = match choice.project.as_deref() {
-        Some(project) if choice.path_prefix != "/" => format!("{}-{project}", choice.repo),
-        _ => choice.repo.clone(),
-    };
-    let default_dest = cwd.join(&default_leaf);
+    let default_dest = cwd.join(&choice.repo);
     let dest_actions = [
         format!("Use {}", default_dest.display()),
         "Enter a different destination".to_string(),
@@ -255,15 +230,7 @@ pub async fn clone_interactive(remote: &str, cwd: &Path, shallow: bool) -> Resul
     };
 
     let spec = format!("{}/{}", choice.owner, choice.repo);
-    clone_repo(
-        remote,
-        &spec,
-        &dest,
-        None,
-        choice.project.as_deref(),
-        shallow,
-    )
-    .await
+    clone_repo(remote, &spec, &dest, shallow).await
 }
 
 async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
@@ -299,39 +266,18 @@ async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
         if owner.is_empty() {
             continue;
         }
-        for project in repo.projects {
-            let whole_repo = project.path_prefix == "/";
-            let label = if whole_repo {
-                format!("{}/{}  (whole repo)", owner, repo.name)
-            } else {
-                format!("{}/{} / {}", owner, repo.name, project.slug)
-            };
-            let mut details = Vec::new();
-            if !whole_repo {
-                details.push(project.path_prefix.clone());
-            }
-            if project.name != project.slug && !project.name.is_empty() {
-                details.push(project.name.clone());
-            }
-            if let Some(desc) = project.description.as_deref().filter(|d| !d.is_empty()) {
-                details.push(desc.to_string());
-            } else if let Some(desc) = repo.description.as_deref().filter(|d| !d.is_empty()) {
-                details.push(desc.to_string());
-            }
-            details.push(project.visibility.clone());
-            choices.push(CloneChoice {
-                owner: owner.clone(),
-                repo: repo.name.clone(),
-                project: if whole_repo {
-                    None
-                } else {
-                    Some(project.slug.clone())
-                },
-                path_prefix: project.path_prefix,
-                label,
-                detail: details.join(" - "),
-            });
-        }
+        let detail = repo
+            .description
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        choices.push(CloneChoice {
+            owner: owner.clone(),
+            repo: repo.name.clone(),
+            label: format!("{}/{}", owner, repo.name),
+            detail,
+        });
     }
     Ok(choices)
 }
@@ -381,19 +327,7 @@ pub async fn create(remote: &str, spec: &str, description: Option<&str>) -> Resu
 /// `name` — in which case the logged-in user's username (from credentials for
 /// `remote`) is used as the owner, so `oak clone foo` works for repos in your
 /// personal organization.
-pub async fn clone_repo(
-    remote: &str,
-    spec: &str,
-    dest: &Path,
-    team: Option<&str>,
-    project: Option<&str>,
-    shallow: bool,
-) -> Result<()> {
-    if team.is_some() && project.is_some() {
-        return Err(OakError::Server(
-            "--team and --project are mutually exclusive".to_string(),
-        ));
-    }
+pub async fn clone_repo(remote: &str, spec: &str, dest: &Path, shallow: bool) -> Result<()> {
     let spec = spec.trim();
     let resolved = if spec.contains('/') {
         spec.to_string()
@@ -412,7 +346,8 @@ pub async fn clone_repo(
         }
     };
 
-    // Split into owner / name / optional-subpath (e.g. "acme/mono/packages/api").
+    // Split into owner / name. A third `/path` segment used to scope the clone
+    // to a subtree; path-scoping is gone, so reject it with a clear error.
     let mut parts = resolved.splitn(3, '/');
     let owner = parts.next().unwrap_or("").trim();
     let name = parts.next().unwrap_or("").trim();
@@ -420,16 +355,16 @@ pub async fn clone_repo(
 
     if owner.is_empty() || name.is_empty() {
         return Err(OakError::Server(format!(
-            "Invalid spec '{spec}': expected owner/repo or owner/repo/path"
+            "Invalid spec '{spec}': expected owner/repo"
         )));
     }
-    if (team.is_some() || project.is_some()) && subpath.is_some() {
-        return Err(OakError::Server(
-            "path prefix in spec is mutually exclusive with --team / --project".to_string(),
-        ));
+    if subpath.is_some() {
+        return Err(OakError::Server(format!(
+            "Invalid spec '{spec}': path-scoped clones are no longer supported — clone the whole repo with owner/repo"
+        )));
     }
 
-    get_single_repo(remote, owner, name, dest, team, project, subpath, shallow).await
+    get_single_repo(remote, owner, name, dest, shallow).await
 }
 
 /// Clone a single repo from the server.
@@ -439,15 +374,11 @@ pub async fn clone_repo(
 /// branch, like `git clone --depth=1`. Shallow is the fast path: the head
 /// commit's manifest is a complete snapshot, so the working tree is identical
 /// either way — only the locally-stored history differs.
-#[allow(clippy::too_many_arguments)]
 async fn get_single_repo(
     remote: &str,
     owner: &str,
     name: &str,
     dest: &Path,
-    team: Option<&str>,
-    project: Option<&str>,
-    path_prefix: Option<&str>,
     shallow: bool,
 ) -> Result<()> {
     let client = reqwest::Client::new();
@@ -491,32 +422,13 @@ async fn get_single_repo(
         // can authenticate without rediscovering it.
         repo.set_metadata(MetadataKey::ApiKey, t)?;
     }
-    // When cloning with --team / --project / a path prefix, ask the server
-    // to filter the response so we don't transfer blob content for paths
-    // outside the scope. The server still emits every tree object so future
-    // commit-under-scope operations can preserve out-of-scope entries.
-    let pull_url = {
-        let mut params: Vec<String> = Vec::new();
-        if let Some(t) = team {
-            params.push(format!("team={t}"));
-        }
-        if let Some(p) = project {
-            params.push(format!("project={p}"));
-        }
-        if let Some(pfx) = path_prefix {
-            params.push(format!("prefix={}", urlencoding::encode(pfx)));
-        }
-        // Full clone by default: omit `depth` so the server returns the entire
-        // history. `--shallow` asks for just the most recent commit on the
-        // default branch.
-        if shallow {
-            params.push("depth=1".to_string());
-        }
-        if params.is_empty() {
-            format!("{remote}/api/{owner}/{name}/pull")
-        } else {
-            format!("{remote}/api/{owner}/{name}/pull?{}", params.join("&"))
-        }
+    // Full clone by default: omit `depth` so the server returns the entire
+    // history. `--shallow` asks for just the most recent commit on the
+    // default branch.
+    let pull_url = if shallow {
+        format!("{remote}/api/{owner}/{name}/pull?depth=1")
+    } else {
+        format!("{remote}/api/{owner}/{name}/pull")
     };
     let mut req = client.get(pull_url);
     if let Some(ref t) = token {
@@ -599,13 +511,6 @@ async fn get_single_repo(
         .map_err(|e| OakError::Http(format!("Failed to parse server response: {e}")))?;
     drop(body_buf);
 
-    // Persist the active scope metadata so subsequent commands respect
-    // the filter. Saving on the live repo handle (not yet committed via
-    // `store_pull_response`) is fine — the metadata table doesn't have
-    // FKs that conflict with the bulk import.
-    let scope_prefixes = pull_resp.path_prefixes.clone();
-    scope::set_active_scope(&repo, team, project, &scope_prefixes)?;
-
     // Fetch blob bytes (chunks → R2) and write `blobs` + `blob_chunks`
     // rows. Shared with `oak pull` via `pull::fetch_and_store_blobs`.
     // FK enforcement is off for the whole import (see `FkGuard` in
@@ -644,23 +549,17 @@ async fn get_single_repo(
     // happened to be picked by `store_pull_response`'s scan.
     if let Some(head) = repo.get_branch_head(&chosen_branch)? {
         repo.set_head(&head)?;
-        write_working_directory(&repo, &head, &repo_dir, &scope_prefixes).inspect_err(|_| {
+        write_working_directory(&repo, &head, &repo_dir).inspect_err(|_| {
             cleanup();
         })?;
     }
 
-    let scope_label = match (team, project) {
-        (Some(t), _) => format!(" (team '{t}')"),
-        (None, Some(p)) => format!(" (project '{p}')"),
-        (None, None) => String::new(),
-    };
     output::success(&format!(
-        "Cloned '{}/{}' with {} commit(s) into {}{}",
+        "Cloned '{}/{}' with {} commit(s) into {}",
         owner,
         name,
         commit_count,
         repo_dir.display(),
-        scope_label,
     ));
     if let Some(active) = repo.get_current_branch_name()? {
         output::item(&format!(
@@ -903,25 +802,11 @@ async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) 
 
 /// Materialize the commit at `head`'s manifest into the working tree at
 /// `repo_dir`. Used by `clone_repo` after the personal branch is chosen.
-///
-/// `prefixes` (when non-empty) restricts which manifest entries are
-/// written. Storage (blobs, trees, manifests, commits) is unfiltered —
-/// the local repo always holds the full graph the server shipped, so
-/// future scope changes don't require re-cloning.
-fn write_working_directory(
-    repo: &SqliteRepository,
-    head: &Hash,
-    repo_dir: &Path,
-    prefixes: &[String],
-) -> Result<()> {
+fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path) -> Result<()> {
     let commit = repo.get_commit(head)?.unwrap();
     let manifest = repo.get_manifest(&commit.manifest_hash)?.unwrap();
 
-    let entries_to_write: Vec<&ManifestEntry> = if prefixes.is_empty() {
-        manifest.entries.iter().collect()
-    } else {
-        oak_core::filter_entries_by_prefixes(manifest.entries.iter(), prefixes)
-    };
+    let entries_to_write: Vec<&ManifestEntry> = manifest.entries.iter().collect();
 
     let write_pb = indicatif::ProgressBar::new(entries_to_write.len() as u64);
     write_pb.set_style(

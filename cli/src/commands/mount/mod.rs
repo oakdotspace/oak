@@ -330,14 +330,7 @@ fn oaktree_root() -> Result<PathBuf> {
 
 /// `oak mount <owner>/<repo> [<dest>]` — mount a single repo at `dest`
 /// (defaulting to `<cwd>/<repo>`) as a background daemon.
-pub async fn mount_one(
-    remote: &str,
-    spec: &str,
-    dest: Option<PathBuf>,
-    team: Option<&str>,
-    project: Option<&str>,
-    cwd: &Path,
-) -> Result<()> {
+pub async fn mount_one(remote: &str, spec: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     let (_, repo_leaf) = super::parse_owner_repo(spec)?;
     let dest = dest.unwrap_or_else(|| cwd.join(&repo_leaf));
     if lookup_id_for(&dest)?.is_some() {
@@ -345,7 +338,7 @@ pub async fn mount_one(
         return Ok(());
     }
     output::info(&format!("Mounting {spec} at {}...", dest.display()));
-    spawn::spawn_detached(remote, spec, &dest, team, project)?;
+    spawn::spawn_detached(remote, spec, &dest)?;
     output::success(&format!("Mounted {spec} at {}", dest.display()));
     Ok(())
 }
@@ -353,12 +346,7 @@ pub async fn mount_one(
 /// `oak mount` / `oak mount <owner>` — mount every repo the user can see (or
 /// every repo in `owner`'s org when given) under `~/oaktree/<owner>/<repo>`,
 /// each as its own background daemon.
-pub async fn mount_all(
-    remote: &str,
-    owner: Option<&str>,
-    team: Option<&str>,
-    project: Option<&str>,
-) -> Result<()> {
+pub async fn mount_all(remote: &str, owner: Option<&str>) -> Result<()> {
     let token = token_for(remote);
     output::info(&format!("Listing repositories on {remote}..."));
     let mut repos = remote::list_repos(remote, token.as_deref()).await?;
@@ -392,7 +380,7 @@ pub async fn mount_all(
             skipped += 1;
             continue;
         }
-        match spawn::spawn_detached(remote, &spec, &dest, team, project) {
+        match spawn::spawn_detached(remote, &spec, &dest) {
             Ok(()) => {
                 mounted += 1;
                 output::item(&format!("{spec} -> {}", dest.display()));
@@ -416,23 +404,10 @@ pub async fn mount_all(
 // `oak mount __serve` — the blocking foreground server (spawned detached)
 // ---------------------------------------------------------------------------
 
-pub async fn serve(
-    remote: &str,
-    spec: &str,
-    dest: &Path,
-    branch: Option<&str>,
-    team: Option<&str>,
-    project: Option<&str>,
-) -> Result<()> {
+pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) -> Result<()> {
     use oak_core::{Branch, BranchStatus, MetadataKey};
     use state::{register_mount, save_config};
     use std::sync::Arc;
-
-    if team.is_some() && project.is_some() {
-        return Err(OakError::Server(
-            "--team and --project are mutually exclusive".to_string(),
-        ));
-    }
 
     let (owner, name) = super::parse_owner_repo(spec)?;
     let token = token_for(remote);
@@ -546,15 +521,6 @@ pub async fn serve(
     cache.set_current_branch(&virtual_branch)?;
     cache.set_head(&head_hash)?;
 
-    // Resolve the team/project scope to a list of path_prefixes by asking
-    // the server. Empty list = whole-repo mount.
-    let prefixes = if team.is_some() || project.is_some() {
-        remote::resolve_scope_prefixes(remote, &owner, &name, team, project, token.as_deref())
-            .await?
-    } else {
-        Vec::new()
-    };
-
     // Save mount config + register.
     let cfg = MountConfig {
         id: id.clone(),
@@ -565,9 +531,6 @@ pub async fn serve(
         base_branch: base_branch.clone(),
         base_commit: base_commit.clone(),
         virtual_branch: virtual_branch.clone(),
-        team: team.map(|s| s.to_string()),
-        project: project.map(|s| s.to_string()),
-        path_prefixes: prefixes.clone(),
     };
     save_config(&state_dir, &cfg)?;
     register_mount(dest, &id)?;
@@ -596,15 +559,9 @@ pub async fn serve(
         .get_manifest(&head_commit_obj.manifest_hash)?
         .ok_or_else(|| OakError::Server("manifest missing after fetch".into()))?;
 
-    // With a project scope active, skip stat requests for out-of-scope
-    // paths. On a large monorepo plus a narrow scope this is the
-    // difference between O(repo) and O(scope) HTTP work at mount time.
     let unique_hashes: Vec<String> = {
         let mut set = std::collections::HashSet::new();
         for e in &manifest.entries {
-            if !prefixes.is_empty() && !oak_core::path_in_any_prefix(&prefixes, &e.path) {
-                continue;
-            }
             set.insert(e.blob_hash.as_str().to_string());
         }
         set.into_iter().collect()
@@ -644,7 +601,6 @@ pub async fn serve(
         token,
         tokio::runtime::Handle::current(),
         state_dir.clone(),
-        &prefixes,
         base_mtime,
     )?;
 
@@ -703,7 +659,6 @@ pub async fn serve(
             token,
             rt_handle,
             state_dir.clone(),
-            prefixes.clone(),
         ) {
             Ok(p) => p,
             Err(e) => {

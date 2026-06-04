@@ -331,12 +331,6 @@ pub async fn fetch_current_branch(path: &Path, remote_url: &str, force: bool) ->
 
     let (owner, repo_name) = super::read_repo_identity(&repo)?;
 
-    // If the repo is scoped to a team or project, ask the server to filter
-    // the pull response so we don't download blob content for out-of-scope
-    // paths.
-    let team = super::project::active_team(&repo)?;
-    let project = super::project::active_project(&repo)?;
-
     pull_async(
         &repo,
         remote_url,
@@ -346,20 +340,12 @@ pub async fn fetch_current_branch(path: &Path, remote_url: &str, force: bool) ->
         force,
         &work_tree,
         api_key.as_deref(),
-        team.as_deref(),
-        project.as_deref(),
     )
     .await
 }
 
 /// Async pull implementation.
 /// `endpoint_pull_path` is e.g. "repos/my-repo/pull".
-///
-/// `team` / `project`: when set, the server filters its response to omit
-/// blob content for paths outside the team's or project's `path_prefix`
-/// values. Older servers ignore the params and return the full graph; the
-/// client still re-filters at materialization time, so the response is
-/// correct either way — just larger on the wire.
 #[allow(clippy::too_many_arguments)]
 pub async fn pull_async(
     repo: &SqliteRepository,
@@ -370,8 +356,6 @@ pub async fn pull_async(
     force: bool,
     work_tree: &Path,
     api_key: Option<&str>,
-    team: Option<&str>,
-    project: Option<&str>,
 ) -> Result<()> {
     let client = reqwest::Client::new();
 
@@ -387,12 +371,6 @@ pub async fn pull_async(
     }
     if let Some(name) = branch_name {
         params.push(format!("branch_name={name}"));
-    }
-    if let Some(team_slug) = team {
-        params.push(format!("team={team_slug}"));
-    }
-    if let Some(project_slug) = project {
-        params.push(format!("project={project_slug}"));
     }
 
     // Tell the server which rename events we've already applied so it
@@ -647,8 +625,7 @@ pub async fn pull_async(
     Ok(())
 }
 
-/// Update working directory to match the given commit, filtered by the
-/// active scope (if any).
+/// Update working directory to match the given commit.
 fn update_working_dir(path: &Path, repo: &SqliteRepository, head: &Hash) -> Result<()> {
     let commit = repo
         .get_commit(head)?
@@ -657,8 +634,6 @@ fn update_working_dir(path: &Path, repo: &SqliteRepository, head: &Hash) -> Resu
     let manifest = repo
         .get_manifest(&commit.manifest_hash)?
         .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))?;
-
-    let prefixes = super::project::active_prefixes(repo)?;
 
     let allow_partial = std::env::var("OAK_ALLOW_PARTIAL_CLONE")
         .ok()
@@ -672,9 +647,6 @@ fn update_working_dir(path: &Path, repo: &SqliteRepository, head: &Hash) -> Resu
     let mut cache_upserts = Vec::new();
 
     for entry in &manifest.entries {
-        if !prefixes.is_empty() && !oak_core::path_in_any_prefix(&prefixes, &entry.path) {
-            continue;
-        }
         let file_path = path.join(&entry.path);
 
         if let Some(parent) = file_path.parent() {

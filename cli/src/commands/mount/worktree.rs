@@ -75,7 +75,7 @@ fn abs(p: &Path) -> PathBuf {
 pub fn worktree_create(remote: &str, spec: &str) -> Result<()> {
     let input: WorktreeCreateInput = read_stdin_json()?;
     let dest = abs(&input.worktree_path);
-    spawn_detached(remote, spec, &dest, None, None)?;
+    spawn_detached(remote, spec, &dest)?;
     println!("{}", dest.display());
     Ok(())
 }

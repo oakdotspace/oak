@@ -660,9 +660,6 @@ mod tests {
             base_branch: "main".into(),
             base_commit: "x".into(),
             virtual_branch: "feat--abcd1234".into(),
-            team: None,
-            project: None,
-            path_prefixes: Vec::new(),
         }
     }
 

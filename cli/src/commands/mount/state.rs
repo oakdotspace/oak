@@ -48,18 +48,6 @@ pub struct MountConfig {
     /// Virtual branch name (`<dest-slug>--<id8>`); only exists in the
     /// mount-local SQLite cache until pushed.
     pub virtual_branch: String,
-    /// Active team slug (the `--team` flag at mount time). `None` if the
-    /// mount isn't team-scoped. Resolved into `path_prefixes` below.
-    #[serde(default)]
-    pub team: Option<String>,
-    /// Active project slug (the `--project` flag at mount time). `None`
-    /// if the mount isn't project-scoped.
-    #[serde(default)]
-    pub project: Option<String>,
-    /// Path prefixes that bound the mount's working tree, resolved from
-    /// the team / project scope. Empty = whole-repo mount.
-    #[serde(default)]
-    pub path_prefixes: Vec<String>,
 }
 
 /// Registry index mapping mount-point absolute path → mount id.
@@ -368,9 +356,6 @@ mod tests {
             base_branch: "main".to_string(),
             base_commit: "deadbeef".to_string(),
             virtual_branch: "main--mount-abc12345".to_string(),
-            team: None,
-            project: None,
-            path_prefixes: Vec::new(),
         };
         save_config(dir.path(), &cfg).unwrap();
         let loaded = load_config(dir.path()).unwrap();
@@ -378,31 +363,6 @@ mod tests {
         assert_eq!(loaded.mount_point, cfg.mount_point);
         assert_eq!(loaded.remote_url, cfg.remote_url);
         assert_eq!(loaded.virtual_branch, cfg.virtual_branch);
-        assert!(loaded.team.is_none());
-        assert!(loaded.project.is_none());
-        assert!(loaded.path_prefixes.is_empty());
-    }
-
-    #[test]
-    fn config_roundtrip_with_scope() {
-        let dir = TempDir::new().unwrap();
-        let cfg = MountConfig {
-            id: "abc123".into(),
-            mount_point: PathBuf::from("/tmp/mnt"),
-            remote_url: "https://oakvcs.com".into(),
-            owner: "ws".into(),
-            repo: "myrepo".into(),
-            base_branch: "main".into(),
-            base_commit: "deadbeef".into(),
-            virtual_branch: "main--mount-abc12345".into(),
-            team: None,
-            project: Some("payments".into()),
-            path_prefixes: vec!["/payments/".to_string()],
-        };
-        save_config(dir.path(), &cfg).unwrap();
-        let loaded = load_config(dir.path()).unwrap();
-        assert_eq!(loaded.project.as_deref(), Some("payments"));
-        assert_eq!(loaded.path_prefixes, vec!["/payments/".to_string()]);
     }
 
     #[test]

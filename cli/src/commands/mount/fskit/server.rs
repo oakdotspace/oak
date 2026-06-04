@@ -221,9 +221,6 @@ mod tests {
             base_branch: "main".into(),
             base_commit: head.as_str().to_string(),
             virtual_branch: "vb".into(),
-            team: None,
-            project: None,
-            path_prefixes: Vec::new(),
         };
         let mut sizes = HashMap::new();
         for e in &manifest.entries {
@@ -243,7 +240,6 @@ mod tests {
             None,
             rt.handle().clone(),
             state_dir,
-            &[],
             SystemTime::now(),
         )
         .unwrap();

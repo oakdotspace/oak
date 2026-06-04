@@ -211,7 +211,7 @@ enum Commands {
     },
 
     /// Clone a repository from the server. With no repository argument,
-    /// opens an interactive repo/project picker.
+    /// opens an interactive repo picker.
     Clone {
         /// Remote server URL
         #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
@@ -225,17 +225,6 @@ enum Commands {
         /// Destination directory. Defaults to the repo name in the current
         /// directory (git-style — `oak clone oak/foo` clones into `./foo`).
         dest: Option<PathBuf>,
-
-        /// Scope the clone to a team's projects. Only paths under the union
-        /// of the team's project `path_prefix` values are fetched and
-        /// materialized. Mutually exclusive with `--project`.
-        #[arg(long, value_name = "SLUG", conflicts_with = "project")]
-        team: Option<String>,
-
-        /// Scope the clone to a single project. Only paths under the
-        /// project's `path_prefix` are fetched and materialized.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
 
         /// Clone only the most recent commit on the default branch (like
         /// `git clone --depth=1`) instead of the entire history. The working
@@ -370,17 +359,6 @@ enum Commands {
         /// Remote server URL.
         #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
         remote: String,
-
-        /// Scope the mount to a team's projects. Only paths under the
-        /// union of the team's project `path_prefix` values appear in the
-        /// mount. Mutually exclusive with `--project`.
-        #[arg(long, value_name = "SLUG", conflicts_with = "project")]
-        team: Option<String>,
-
-        /// Scope the mount to a single project. Only paths under the
-        /// project's `path_prefix` appear in the mount.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
     },
 
     /// Manage Oak spaces: directories where an agent mounts a repo once per
@@ -458,15 +436,6 @@ enum MountCommands {
         /// Branch to mount (defaults to the repo's default branch)
         #[arg(short, long)]
         branch: Option<String>,
-
-        /// Scope the mount to a team's projects. Mutually exclusive with
-        /// `--project`.
-        #[arg(long, value_name = "SLUG", conflicts_with = "project")]
-        team: Option<String>,
-
-        /// Scope the mount to a single project.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
     },
 
     /// Claude Code `WorktreeCreate` hook: mount <spec> at the worktree path
@@ -900,17 +869,15 @@ fn main() {
             remote,
             name,
             dest,
-            team,
-            project,
             shallow,
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
             full: _,
         } => match name {
             None => {
-                if dest.is_some() || team.is_some() || project.is_some() {
+                if dest.is_some() {
                     output::warning(
-                        "Destination and --team/--project flags are ignored when using the interactive clone picker",
+                        "Destination is ignored when using the interactive clone picker",
                     );
                 }
                 rt.block_on(commands::repo::clone_interactive(&remote, &cwd, shallow))
@@ -918,12 +885,7 @@ fn main() {
             Some(name) => {
                 // If `name` looks like a git remote URL, hand off to the git
                 // converter instead of treating it as an oak `owner/repo` spec.
-                // Team/project filtering is meaningless for the git path
-                // (no Oak project metadata in a git repo) so it's ignored there.
                 if commands::git_clone::looks_like_git_url(&name) {
-                    if team.is_some() || project.is_some() {
-                        output::warning("--team / --project are ignored when cloning a git URL");
-                    }
                     commands::git_clone::run(&name, dest, &cwd)
                 } else {
                     // If no destination is given, derive it from the repo name (the
@@ -940,12 +902,7 @@ fn main() {
                         cwd.join(dest)
                     };
                     rt.block_on(commands::repo::clone_repo(
-                        &remote,
-                        &name,
-                        &full_dest,
-                        team.as_deref(),
-                        project.as_deref(),
-                        shallow,
+                        &remote, &name, &full_dest, shallow,
                     ))
                 }
             }
@@ -1065,8 +1022,6 @@ fn main() {
             spec,
             dest,
             remote,
-            team,
-            project,
         } => {
             match action {
                 Some(MountCommands::List) => commands::mount::list(),
@@ -1086,8 +1041,6 @@ fn main() {
                     spec,
                     dest,
                     branch,
-                    team,
-                    project,
                 }) => {
                     let abs_dest = if dest.is_absolute() {
                         dest
@@ -1099,8 +1052,6 @@ fn main() {
                         &spec,
                         &abs_dest,
                         branch.as_deref(),
-                        team.as_deref(),
-                        project.as_deref(),
                     ))
                 }
                 Some(MountCommands::WorktreeCreate { remote, spec }) => {
@@ -1129,31 +1080,14 @@ fn main() {
                     //   <owner>       → every repo in that org, under ~/oaktree
                     //   <owner>/<repo> [dest] → one repo at <dest> (or ./<repo>)
                     match spec {
-                        None => rt.block_on(commands::mount::mount_all(
-                            &remote,
-                            None,
-                            team.as_deref(),
-                            project.as_deref(),
-                        )),
+                        None => rt.block_on(commands::mount::mount_all(&remote, None)),
                         Some(spec) if !spec.contains('/') => {
-                            rt.block_on(commands::mount::mount_all(
-                                &remote,
-                                Some(&spec),
-                                team.as_deref(),
-                                project.as_deref(),
-                            ))
+                            rt.block_on(commands::mount::mount_all(&remote, Some(&spec)))
                         }
                         Some(spec) => {
                             let abs_dest =
                                 dest.map(|d| if d.is_absolute() { d } else { cwd.join(d) });
-                            rt.block_on(commands::mount::mount_one(
-                                &remote,
-                                &spec,
-                                abs_dest,
-                                team.as_deref(),
-                                project.as_deref(),
-                                &cwd,
-                            ))
+                            rt.block_on(commands::mount::mount_one(&remote, &spec, abs_dest, &cwd))
                         }
                     }
                 }

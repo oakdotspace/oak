@@ -56,17 +56,6 @@ pub fn run(
         .get_manifest(&commit.manifest_hash)?
         .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))?;
 
-    // When a project scope is active, narrow the manifest so restore only
-    // considers (and only ever writes/deletes) in-scope paths. Out-of-
-    // scope files are not part of the working tree under that scope and
-    // shouldn't be touched.
-    let prefixes = super::project::active_prefixes(&repo)?;
-    let manifest = if prefixes.is_empty() {
-        manifest
-    } else {
-        oak_core::filter_manifest_by_prefixes(&manifest, &prefixes)
-    };
-
     let ignore = IgnorePatterns::new(root)?;
 
     // If no paths given, restore everything (like git restore .)

@@ -45,18 +45,6 @@ pub struct RepoResponse {
     pub owner: Option<String>,
     pub emoji: Option<String>,
     pub updated_at: Option<String>,
-    #[serde(default)]
-    pub projects: Vec<ProjectResponse>,
-}
-
-/// Project info included in the repository picker response.
-#[derive(Serialize, Deserialize)]
-pub struct ProjectResponse {
-    pub slug: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub path_prefix: String,
-    pub visibility: String,
 }
 
 /// List of repositories response.
@@ -214,22 +202,6 @@ pub struct PullQuery {
     /// any renames performed by other clones since its last pull.
     #[serde(default)]
     pub since_rename_id: i64,
-    /// Slug of a team to filter the response by. When set, the server
-    /// resolves the team's projects' `path_prefix` values for this repo
-    /// and only emits blob content / chunk refs for paths under any of
-    /// them. Tree objects are always emitted in full so the client can
-    /// preserve out-of-scope manifest entries during commit-under-scope.
-    /// Older clients omit this field and continue to receive the full
-    /// graph. Mutually exclusive with `project`. (Org-less servers ignore it.)
-    pub team: Option<String>,
-    /// Slug of a project to filter the response by. Behaves like `team`
-    /// but binds to one project's `path_prefix`.
-    pub project: Option<String>,
-    /// Raw path prefix filter (e.g. `src/api`). Leading slash is optional.
-    /// Used by `oak clone owner/repo/path` to scope a clone to a subtree
-    /// without requiring a named project. Mutually exclusive with `team`
-    /// and `project`.
-    pub prefix: Option<String>,
     /// Shallow-clone depth. When set (and no `branch_name` is given — i.e. the
     /// clone case), the server returns only the most recent `depth` commits on
     /// the default branch instead of the full reachable history. `oak clone`
@@ -275,12 +247,6 @@ pub struct PullResponse {
     /// list when missing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renames: Vec<BranchRenameData>,
-    /// Path prefixes the response was filtered to (from `?team=` or
-    /// `?project=`). Empty for unscoped pulls; clients use this list to
-    /// materialize the working tree and persist the local scope so future
-    /// commits/pulls reapply the same filter. Older servers omit this field.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub path_prefixes: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

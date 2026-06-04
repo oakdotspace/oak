@@ -199,61 +199,6 @@ pub async fn fetch_commit_into_cache(
     .await
 }
 
-/// Resolve a team or project slug to the list of `path_prefix` values
-/// that bound it for this repo. Used by `oak mount --team/--project` to
-/// learn the prefix set before the FUSE / ProjFS tree is built.
-///
-/// Returns an empty list when neither `team` nor `project` is set
-/// (whole-repo mount).
-pub async fn resolve_scope_prefixes(
-    remote_url: &str,
-    owner: &str,
-    repo: &str,
-    team: Option<&str>,
-    project: Option<&str>,
-    token: Option<&str>,
-) -> Result<Vec<String>> {
-    if team.is_none() && project.is_none() {
-        return Ok(Vec::new());
-    }
-
-    let client = reqwest::Client::new();
-    let mut params: Vec<String> = Vec::new();
-    if let Some(t) = team {
-        params.push(format!("team={t}"));
-    }
-    if let Some(p) = project {
-        params.push(format!("project={p}"));
-    }
-    let url = format!("{remote_url}/api/{owner}/{repo}/scope?{}", params.join("&"));
-    let resp = auth(client.get(&url), token)
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-    if resp.status().as_u16() == 404 {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(body));
-    }
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(format!(
-            "scope resolution failed ({status}): {body}"
-        )));
-    }
-
-    #[derive(Deserialize)]
-    struct ScopeResp {
-        path_prefixes: Vec<String>,
-    }
-
-    let body: ScopeResp = resp
-        .json()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-    Ok(body.path_prefixes)
-}
-
 /// Pre-fetch the *sizes* of every blob referenced by a manifest. The blob
 /// sizes are returned by `/blobs/info` along with chunk metadata; we just
 /// pull the size out so the FUSE layer can serve `getattr` without fetching

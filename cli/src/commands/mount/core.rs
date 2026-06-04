@@ -21,9 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oak_core::{
-    is_system_metadata_path, path_in_any_prefix, FileMode, Hash, Manifest, OakError, Result,
-};
+use oak_core::{is_system_metadata_path, FileMode, Hash, Manifest, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 use tokio::runtime::Handle;
 
@@ -223,7 +221,6 @@ impl MountCore {
         token: Option<String>,
         rt: Handle,
         state_dir: PathBuf,
-        prefixes: &[String],
         base_mtime: SystemTime,
     ) -> Result<Self> {
         let overlay_dir = state::overlay_dir(&state_dir);
@@ -259,12 +256,6 @@ impl MountCore {
                 .get(&entry.path)
                 .cloned()
                 .unwrap_or_else(|| entry.path.clone());
-            // Apply the project-scope filter (if any) before inserting. We
-            // test the post-rename display path so a rename out of scope hides
-            // the file, and a rename into scope exposes it.
-            if !prefixes.is_empty() && !path_in_any_prefix(prefixes, &display_path) {
-                continue;
-            }
             let size = sizes.get(entry.blob_hash.as_str()).copied().unwrap_or(0);
             let kind = NodeKind::File {
                 base_blob: Some(entry.blob_hash.clone()),
@@ -946,7 +937,6 @@ impl MountCore {
         let deleted: HashSet<String> = inner.overlay.deletions.iter().cloned().collect();
         let dirty: HashSet<String> = inner.overlay.dirty.keys().cloned().collect();
 
-        let prefixes = &self.cfg.path_prefixes;
         let mut want: HashMap<String, (Hash, FileMode)> = HashMap::new();
         for entry in &manifest.entries {
             if deleted.contains(&entry.path) {
@@ -956,9 +946,6 @@ impl MountCore {
                 .get(&entry.path)
                 .cloned()
                 .unwrap_or_else(|| entry.path.clone());
-            if !prefixes.is_empty() && !path_in_any_prefix(prefixes, &display) {
-                continue;
-            }
             want.insert(display, (entry.blob_hash.clone(), entry.mode));
         }
 
@@ -1273,9 +1260,6 @@ mod tests {
             base_branch: "main".into(),
             base_commit: head_of(&cache).as_str().to_string(),
             virtual_branch: "vb".into(),
-            team: None,
-            project: None,
-            path_prefixes: Vec::new(),
         };
         let mut sizes = HashMap::new();
         for e in &manifest.entries {
@@ -1296,7 +1280,6 @@ mod tests {
             None,
             rt.handle().clone(),
             state_dir,
-            &[],
             SystemTime::now(),
         )
         .unwrap();

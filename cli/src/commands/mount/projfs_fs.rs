@@ -66,7 +66,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use oak_core::{path_in_any_prefix, FileMode, Manifest, ManifestEntry, OakError, Result};
+use oak_core::{FileMode, Manifest, ManifestEntry, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 use tokio::runtime::Handle;
 use windows::core::{GUID, HRESULT, PCWSTR};
@@ -118,11 +118,6 @@ struct ProjFsState {
     rt: Handle,
     /// API token for remote blob fetches.
     token: Option<String>,
-    /// Optional project-scope filter — when non-empty, paths outside any
-    /// prefix are not surfaced to the user during enumeration and produce
-    /// ERROR_FILE_NOT_FOUND on direct lookup.
-    #[allow(dead_code)] // checked via `inner.files`/`inner.dirs` populated under the filter
-    prefixes: Vec<String>,
     /// Tree built from the manifest, indexed for fast lookup. Both fields
     /// guarded by the same lock so directory enumeration sees a consistent
     /// snapshot.
@@ -216,10 +211,9 @@ impl ProjFsMount {
         token: Option<String>,
         rt: Handle,
         state_dir: PathBuf,
-        prefixes: Vec<String>,
     ) -> Result<Self> {
-        // Build the in-memory tree from the manifest, applying the scope.
-        let mut inner = build_inner(manifest, sizes, &prefixes)?;
+        // Build the in-memory tree from the manifest.
+        let mut inner = build_inner(manifest, sizes)?;
         // Reload any prior overlay so a re-mount of the same dest after a
         // crash sees pending edits the user hadn't committed yet.
         if let Ok(prev) = state::load_overlay_meta(&state_dir) {
@@ -231,7 +225,6 @@ impl ProjFsMount {
             state_dir,
             rt,
             token,
-            prefixes,
             inner: Mutex::new(inner),
         });
         let state_ptr = Box::into_raw(state);
@@ -354,22 +347,13 @@ impl Drop for ProjFsMount {
 // Building the in-memory tree from a manifest
 // ===========================================================================
 
-fn build_inner(
-    manifest: &Manifest,
-    sizes: &HashMap<String, u64>,
-    prefixes: &[String],
-) -> Result<InnerState> {
+fn build_inner(manifest: &Manifest, sizes: &HashMap<String, u64>) -> Result<InnerState> {
     let mut dirs = std::collections::HashSet::new();
     dirs.insert(String::new()); // root
     let mut files = HashMap::new();
     let mut children: HashMap<String, Vec<ChildEntry>> = HashMap::new();
 
     for entry in &manifest.entries {
-        // Scope filter: skip whole entries whose path is out of scope.
-        if !prefixes.is_empty() && !path_in_any_prefix(prefixes, &entry.path) {
-            continue;
-        }
-
         let size = sizes.get(entry.blob_hash.as_str()).copied().unwrap_or(0);
         files.insert(
             entry.path.clone(),
