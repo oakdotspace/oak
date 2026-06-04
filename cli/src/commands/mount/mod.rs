@@ -292,8 +292,7 @@ pub fn diff(dest: &Path, print: bool) -> Result<()> {
     // caller asked for the plain printed diff. Falls back to printing when
     // stdout is not a TTY (e.g. piped) so tooling still sees the same text.
     if !print && std::io::stdout().is_terminal() {
-        let entries =
-            super::diff::build_entries(&cache, &cfg.mount_point, &head_files, &changes)?;
+        let entries = super::diff::build_entries(&cache, &cfg.mount_point, &head_files, &changes)?;
         return super::diff::run_tui_entries(entries, &cfg.virtual_branch);
     }
 

@@ -663,7 +663,10 @@ fn handle_key(app: &mut App, ev: KeyEvent) {
             _ => {}
         },
         Focus::Diff => match key {
-            KeyCode::Char('q') | KeyCode::Esc | KeyCode::Left | KeyCode::Char('h')
+            KeyCode::Char('q')
+            | KeyCode::Esc
+            | KeyCode::Left
+            | KeyCode::Char('h')
             | KeyCode::Tab => app.focus = Focus::Tree,
             KeyCode::Up | KeyCode::Char('k') => app.scroll_diff(-1),
             KeyCode::Down | KeyCode::Char('j') => app.scroll_diff(1),
