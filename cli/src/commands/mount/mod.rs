@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -226,22 +227,6 @@ pub fn log(dest: &Path, limit: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-/// `oak hash` inside a mount: print the current head of the virtual branch.
-pub fn hash(dest: &Path) -> Result<()> {
-    let (cfg, state_dir) = config_for_dest(dest)?;
-    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
-    match cache.get_branch_head(&cfg.virtual_branch)? {
-        Some(h) => {
-            println!("{}", h.as_str());
-            Ok(())
-        }
-        None => {
-            output::info("Virtual branch has no head yet.");
-            Ok(())
-        }
-    }
-}
-
 /// `oak diff` inside a mount: render per-file unified hunks of the active
 /// commit (the overlay) against the virtual-branch head, in the exact same
 /// format as the regular `oak diff` so tools and agents can parse both the
@@ -253,7 +238,7 @@ pub fn hash(dest: &Path) -> Result<()> {
 /// [`super::diff::render_change`]: the pre-image comes from the local cache
 /// (the parent manifest's blobs) and the post-image is read back through the
 /// live mount point, where the FUSE layer serves current overlay content.
-pub fn diff(dest: &Path) -> Result<()> {
+pub fn diff(dest: &Path, print: bool) -> Result<()> {
     let (cfg, state_dir) = config_for_dest(dest)?;
     let overlay = load_overlay_meta(&state_dir)?;
 
@@ -302,6 +287,15 @@ pub fn diff(dest: &Path) -> Result<()> {
         .iter()
         .map(|e| (e.path.as_str(), e))
         .collect();
+
+    // Interactive file-tree browser when attached to a terminal, unless the
+    // caller asked for the plain printed diff. Falls back to printing when
+    // stdout is not a TTY (e.g. piped) so tooling still sees the same text.
+    if !print && std::io::stdout().is_terminal() {
+        let entries =
+            super::diff::build_entries(&cache, &cfg.mount_point, &head_files, &changes)?;
+        return super::diff::run_tui_entries(entries, &cfg.virtual_branch);
+    }
 
     let mut formatted = String::new();
     for change in &changes {

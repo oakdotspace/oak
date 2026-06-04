@@ -111,11 +111,12 @@ enum Commands {
         force: bool,
     },
 
-    /// Show changes between working directory and HEAD
-    Diff,
-
-    /// Print the current HEAD commit hash
-    Hash,
+    /// Browse changes between working directory and HEAD
+    Diff {
+        /// Print the diff to stdout instead of opening the interactive browser
+        #[arg(long)]
+        print: bool,
+    },
 
     /// Show the status of the working directory
     Status,
@@ -825,19 +826,13 @@ fn main() {
             force,
         } => commands::restore::run(&cwd, &paths, source.as_deref(), force),
 
-        Commands::Diff => {
+        Commands::Diff { print } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                commands::mount::diff(&dest)
-            } else {
+                commands::mount::diff(&dest, print)
+            } else if print {
                 commands::diff::run(&cwd)
-            }
-        }
-
-        Commands::Hash => {
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                commands::mount::hash(&dest)
             } else {
-                commands::hash::run(&cwd)
+                commands::diff::run_tui(&cwd)
             }
         }
 
@@ -1193,10 +1188,11 @@ fn print_help() {
 
     let version = env!("CARGO_PKG_VERSION");
 
-    // Bordered banner in brand green, with the version tucked under it.
+    // Bordered banner in brand green, with the version on the next line.
     println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET}");
     println!("{BRIGHT_GREEN}{BOLD}↟ Oak VCS ↟{RESET}");
-    println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET} {DIM}(v{version}){RESET}\n");
+    println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET}");
+    println!("{DIM}v{version}{RESET}\n");
     println!(
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[flags] [args]{RESET}\n"
     );
@@ -1216,7 +1212,7 @@ fn print_help() {
 
     print_group("Snapshot changes");
     print_cmd("status", "", "Show working tree status");
-    print_cmd("diff", "", "Show working-tree changes vs HEAD");
+    print_cmd("diff", "[--print]", "Browse working-tree changes vs HEAD");
     print_cmd("commit", "", "Record a snapshot on the current branch");
     print_cmd(
         "restore",
@@ -1227,7 +1223,6 @@ fn print_help() {
 
     print_group("History");
     print_cmd("log", "[-n N] [-v]", "Show commit history");
-    print_cmd("hash", "", "Print current HEAD commit hash");
 
     print_group("Branches");
     print_cmd(

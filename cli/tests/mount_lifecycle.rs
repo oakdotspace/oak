@@ -290,17 +290,17 @@ fn mount_dest_for_returns_none_outside_mount() {
 }
 
 #[test]
-fn hash_prints_virtual_branch_head_when_clean() {
+fn log_and_diff_succeed_when_clean() {
     let temp_mnt = TempDir::new().unwrap();
     let dest = temp_mnt.path();
     let _state_dir = build_mount(dest);
 
-    // Hash should succeed on a clean mount; we don't capture stdout here,
-    // but the surface contract is "doesn't error". Subsequent log/diff
-    // also exercise the same cache-open path.
-    mount::hash(dest).expect("hash on a clean mount should succeed");
+    // log/diff should succeed on a clean mount; we don't capture stdout here,
+    // but the surface contract is "doesn't error". They exercise the same
+    // cache-open path. `print = true` keeps diff on its plain-text path rather
+    // than trying to open the interactive browser.
     mount::log(dest, Some(10)).expect("log on a clean mount should succeed");
-    mount::diff(dest).expect("diff on a clean mount should succeed");
+    mount::diff(dest, true).expect("diff on a clean mount should succeed");
 }
 
 #[test]

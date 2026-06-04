@@ -1092,31 +1092,6 @@ fn test_switch_nonexistent_fails() {
 }
 
 // ============================================================
-// Hash command tests
-// ============================================================
-
-#[test]
-fn test_hash_shows_head() {
-    let temp = TempDir::new().unwrap();
-    init_repo(temp.path());
-
-    write_file(temp.path(), "file.txt", "content");
-    oak_cli::commands::commit::run(temp.path()).unwrap();
-
-    // hash command should succeed (prints to stdout)
-    oak_cli::commands::hash::run(temp.path()).unwrap();
-}
-
-#[test]
-fn test_hash_no_commits_fails() {
-    let temp = TempDir::new().unwrap();
-    init_repo(temp.path());
-
-    let result = oak_cli::commands::hash::run(temp.path());
-    assert!(result.is_err(), "hash should fail with no commits");
-}
-
-// ============================================================
 // Archive command tests
 // ============================================================
 

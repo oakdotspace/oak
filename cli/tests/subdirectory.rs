@@ -128,7 +128,7 @@ fn commit_from_subdirectory() {
 }
 
 #[test]
-fn status_log_hash_diff_from_subdirectory() {
+fn status_log_diff_from_subdirectory() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
     write_file(temp.path(), "a.txt", "hello");
@@ -139,7 +139,6 @@ fn status_log_hash_diff_from_subdirectory() {
     // None of these should fail (or panic) when invoked from a subdirectory.
     oak_cli::commands::status::run(&nested).unwrap();
     oak_cli::commands::log::run(&nested, None, false).unwrap();
-    oak_cli::commands::hash::run(&nested).unwrap();
     oak_cli::commands::diff::run(&nested).unwrap();
 }
 
