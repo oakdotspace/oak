@@ -44,6 +44,57 @@ pub(crate) fn download_client(concurrency: usize) -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Below this size a chunk is fetched via the CDN Worker's batch endpoint
+/// rather than its own GET. Matches the upload-side small/large split
+/// (`push.rs`) and the FastCDC minimum, so genuine CDC chunks (always larger)
+/// keep their own cache-fronted GET while the many tiny self-chunk blobs batch.
+pub(crate) const SMALL_CHUNK_THRESHOLD: u64 = 256 * 1024;
+
+/// Chunks per batch-download request. Stays under the Worker's `MAX_BATCH`
+/// (each cold chunk is one R2 subrequest) while bounding response memory.
+pub(crate) const BATCH_DOWNLOAD_SIZE: usize = 64;
+
+/// A decoded chunk batch: `(hash, bytes)` pairs.
+pub(crate) type ChunkBatch = Vec<(String, Vec<u8>)>;
+
+/// Decode the length-framed body returned by the CDN Worker's batch endpoint:
+/// `[u32 BE hash_len][hash utf8][u32 BE data_len][data]` per entry. Mirror of
+/// the server/Worker encoder; tolerant of a partial trailing frame only by
+/// erroring rather than panicking.
+pub(crate) fn decode_chunk_batch(body: &[u8]) -> Result<ChunkBatch> {
+    fn read_u32(body: &[u8], pos: usize) -> Result<usize> {
+        let end = pos
+            .checked_add(4)
+            .filter(|&e| e <= body.len())
+            .ok_or_else(|| OakError::Server("truncated chunk batch (length prefix)".into()))?;
+        Ok(u32::from_be_bytes(body[pos..end].try_into().unwrap()) as usize)
+    }
+
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let hash_len = read_u32(body, pos)?;
+        pos += 4;
+        let hash_end = pos
+            .checked_add(hash_len)
+            .filter(|&e| e <= body.len())
+            .ok_or_else(|| OakError::Server("truncated chunk batch (hash)".into()))?;
+        let hash = String::from_utf8(body[pos..hash_end].to_vec())
+            .map_err(|_| OakError::Server("invalid hash in chunk batch".into()))?;
+        pos = hash_end;
+
+        let data_len = read_u32(body, pos)?;
+        pos += 4;
+        let data_end = pos
+            .checked_add(data_len)
+            .filter(|&e| e <= body.len())
+            .ok_or_else(|| OakError::Server("truncated chunk batch (data)".into()))?;
+        out.push((hash, body[pos..data_end].to_vec()));
+        pos = data_end;
+    }
+    Ok(out)
+}
+
 /// Commit the bulk-import transaction roughly every this many bytes of
 /// chunk/blob content, so a large clone doesn't hold its entire dataset in
 /// the WAL before the first commit. Flushing is cheap under
@@ -173,6 +224,24 @@ pub async fn fetch_and_store_blobs(
         let dl_client = download_client(concurrency);
         let mut join_set: JoinSet<Result<(Hash, Vec<u8>, u64)>> = JoinSet::new();
         let chunk_count = dl_result.chunks.len();
+        let inline_count = dl_result
+            .chunks
+            .iter()
+            .filter(|c| c.content.is_some())
+            .count();
+
+        // When the server advertises a batch endpoint (chunk CDN configured),
+        // route small chunks through it: one request per `BATCH_DOWNLOAD_SIZE`
+        // chunks instead of one cold ~per-request-latency GET each. Large CDC
+        // chunks keep their own cache-fronted GET (the RTT amortizes over MBs).
+        let batch_url = dl_result.batch_url.clone();
+        let all_missing_sizes = Arc::new(all_missing_sizes);
+        let mut batch_hashes: Vec<String> = Vec::new();
+
+        output::vlog(&format!(
+            "pull: downloading {chunk_count} chunk(s) ({inline_count} inline), concurrency={concurrency}, batch_endpoint={}",
+            batch_url.is_some()
+        ));
 
         for chunk_info in dl_result.chunks {
             let chunk_size = *all_missing_sizes.get(&chunk_info.hash).unwrap_or(&0) as u64;
@@ -186,6 +255,8 @@ pub async fn fetch_and_store_blobs(
                     bulk.flush()?;
                     bytes_since_flush = 0;
                 }
+            } else if batch_url.is_some() && chunk_size < SMALL_CHUNK_THRESHOLD {
+                batch_hashes.push(chunk_info.hash);
             } else if let Some(download_url) = chunk_info.download_url {
                 let client = dl_client.clone();
                 let pb = pb.clone();
@@ -198,6 +269,7 @@ pub async fn fetch_and_store_blobs(
                         .await
                         .map_err(|e| OakError::Http(e.to_string()))?;
 
+                    let t_chunk = std::time::Instant::now();
                     let chunk_resp = client
                         .get(&download_url)
                         .send()
@@ -211,10 +283,28 @@ pub async fn fetch_and_store_blobs(
                         )));
                     }
 
+                    // The CDN sets cf-cache-status (HIT/MISS/…) — surfacing it
+                    // tells us whether a slow clone is paying cold edge→R2
+                    // fetches per chunk (the case the batch endpoint fixes).
+                    let cache_status = chunk_resp
+                        .headers()
+                        .get("cf-cache-status")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("-")
+                        .to_string();
                     let chunk_content = chunk_resp
                         .bytes()
                         .await
                         .map_err(|e| OakError::Http(e.to_string()))?;
+                    let dt = t_chunk.elapsed().as_secs_f64();
+                    output::vlog(&format!(
+                        "pull: chunk {} ({} B) cf-cache={} in {:.3}s ({:.0} KiB/s)",
+                        &hash[..hash.len().min(8)],
+                        chunk_content.len(),
+                        cache_status,
+                        dt,
+                        (chunk_content.len() as f64 / 1024.0) / dt.max(0.001),
+                    ));
                     pb.inc(chunk_size);
                     Ok((Hash(hash), chunk_content.to_vec(), chunk_size))
                 });
@@ -227,12 +317,11 @@ pub async fn fetch_and_store_blobs(
             }
         }
 
+        // Drain the per-chunk GETs (large / fallback chunks).
         let mut raw_results = Vec::new();
         while let Some(result) = join_set.join_next().await {
             raw_results.push(result);
         }
-        pb.finish_and_clear();
-
         for result in raw_results {
             let (chunk_hash, chunk_data, _) =
                 result.map_err(|e| OakError::Http(format!("Download task panicked: {e}")))??;
@@ -244,6 +333,80 @@ pub async fn fetch_and_store_blobs(
             }
         }
 
+        // Fetch the small chunks in bulk through the CDN Worker batch endpoint.
+        if let Some(batch_url) = batch_url {
+            if !batch_hashes.is_empty() {
+                output::vlog(&format!(
+                    "pull: batching {} small chunk(s), {} per request",
+                    batch_hashes.len(),
+                    BATCH_DOWNLOAD_SIZE
+                ));
+                // A few concurrent bulk requests; each already carries up to
+                // BATCH_DOWNLOAD_SIZE chunks, so modest fan-out saturates.
+                let batch_sem = Arc::new(Semaphore::new(concurrency.min(8)));
+                let mut batch_set: JoinSet<Result<ChunkBatch>> = JoinSet::new();
+                for group in batch_hashes.chunks(BATCH_DOWNLOAD_SIZE) {
+                    let group: Vec<String> = group.to_vec();
+                    let client = dl_client.clone();
+                    let pb = pb.clone();
+                    let sem = batch_sem.clone();
+                    let url = batch_url.clone();
+                    let sizes = all_missing_sizes.clone();
+                    batch_set.spawn(async move {
+                        let _permit = sem
+                            .acquire_owned()
+                            .await
+                            .map_err(|e| OakError::Http(e.to_string()))?;
+                        let group_bytes: u64 = group
+                            .iter()
+                            .map(|h| *sizes.get(h).unwrap_or(&0) as u64)
+                            .sum();
+                        // The batch URL already carries the capability token in
+                        // `?t=`; the Worker authorizes on that, no API key.
+                        let t = std::time::Instant::now();
+                        let resp = client
+                            .post(&url)
+                            .json(&serde_json::json!({ "hashes": group }))
+                            .send()
+                            .await
+                            .map_err(|e| OakError::Http(e.to_string()))?;
+                        if !resp.status().is_success() {
+                            let err = resp.text().await.unwrap_or_default();
+                            return Err(OakError::Server(format!(
+                                "Failed to download chunk batch: {err}"
+                            )));
+                        }
+                        let body = resp
+                            .bytes()
+                            .await
+                            .map_err(|e| OakError::Http(e.to_string()))?;
+                        let decoded = decode_chunk_batch(&body)?;
+                        output::vlog(&format!(
+                            "pull: batch of {} chunk(s) -> {} returned in {:.3}s",
+                            group.len(),
+                            decoded.len(),
+                            t.elapsed().as_secs_f64(),
+                        ));
+                        pb.inc(group_bytes);
+                        Ok(decoded)
+                    });
+                }
+                while let Some(res) = batch_set.join_next().await {
+                    let decoded =
+                        res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
+                    for (hash, data) in decoded {
+                        bytes_since_flush += data.len() as u64;
+                        repo.store_chunk(&Hash(hash), &data)?;
+                        if bytes_since_flush >= BULK_FLUSH_BYTES {
+                            bulk.flush()?;
+                            bytes_since_flush = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        pb.finish_and_clear();
         output::success(&format!("Downloaded {chunk_count} chunk(s)"));
     }
 
@@ -737,4 +900,50 @@ fn update_working_dir(path: &Path, repo: &SqliteRepository, head: &Hash) -> Resu
     repo.update_stat_cache(&cache_upserts, &[])?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod chunk_batch_decode_tests {
+    use super::decode_chunk_batch;
+
+    /// Build a frame the way the CDN Worker (and server) do:
+    /// `[u32 BE hash_len][hash][u32 BE data_len][data]` per entry.
+    fn frame(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for (hash, data) in entries {
+            buf.extend_from_slice(&(hash.len() as u32).to_be_bytes());
+            buf.extend_from_slice(hash.as_bytes());
+            buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            buf.extend_from_slice(data);
+        }
+        buf
+    }
+
+    #[test]
+    fn decodes_multiple_entries() {
+        let entries: &[(&str, &[u8])] = &[
+            ("aaaa", b"hello"),
+            ("bbbb", b""),
+            ("cccc", &[0u8, 1, 2, 255]),
+        ];
+        let decoded = decode_chunk_batch(&frame(entries)).expect("valid frame decodes");
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0], ("aaaa".to_string(), b"hello".to_vec()));
+        assert_eq!(decoded[1], ("bbbb".to_string(), Vec::<u8>::new()));
+        assert_eq!(decoded[2], ("cccc".to_string(), vec![0, 1, 2, 255]));
+    }
+
+    #[test]
+    fn empty_body_decodes_to_empty() {
+        assert!(decode_chunk_batch(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn truncated_frames_error_not_panic() {
+        let mut body = frame(&[("aaaa", b"hello")]);
+        body.truncate(body.len() - 2);
+        assert!(decode_chunk_batch(&body).is_err());
+        assert!(decode_chunk_batch(&[0, 0, 0, 8]).is_err());
+        assert!(decode_chunk_batch(&[0, 0]).is_err());
+    }
 }

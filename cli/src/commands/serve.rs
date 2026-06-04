@@ -716,7 +716,11 @@ async fn download_chunks(
                 });
             }
         }
-        Ok(Json(ChunkDownloadResponse { chunks }))
+        // `oak serve` has no chunk CDN — clients use the inline content above.
+        Ok(Json(ChunkDownloadResponse {
+            chunks,
+            batch_url: None,
+        }))
     })
     .await
 }

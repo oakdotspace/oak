@@ -340,6 +340,13 @@ pub struct ChunkDownloadInfo {
 #[derive(Serialize, Deserialize)]
 pub struct ChunkDownloadResponse {
     pub chunks: Vec<ChunkDownloadInfo>,
+    /// Batch-download endpoint (CDN Worker) carrying a capability token, set
+    /// only when the chunk CDN is configured. Clients may POST a
+    /// `{ "hashes": [...] }` body here to fetch many small chunks in one
+    /// length-framed response instead of one GET per chunk. `None` → fall back
+    /// to per-chunk `download_url`/`content`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
