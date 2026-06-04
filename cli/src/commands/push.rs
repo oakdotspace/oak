@@ -10,8 +10,57 @@ use tokio::task::JoinSet;
 
 use crate::output;
 
-/// Maximum number of concurrent chunk uploads.
-const MAX_CONCURRENT_TRANSFERS: usize = 8;
+/// Default number of concurrent chunk uploads.
+///
+/// Each upload to R2 runs on its own connection and tends to be throttled
+/// per-connection (bandwidth-delay-product limited over a high-RTT path), so
+/// aggregate throughput scales roughly linearly with concurrency until the
+/// link's real ceiling — a single 1 MB-chunk stream leaves a fast uplink idle.
+/// Override with `OAK_UPLOAD_CONCURRENCY` for very fast or very slow links.
+const DEFAULT_CONCURRENT_TRANSFERS: usize = 32;
+
+/// Resolve the chunk-upload concurrency, honoring `OAK_UPLOAD_CONCURRENCY`.
+fn max_concurrent_transfers() -> usize {
+    std::env::var("OAK_UPLOAD_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_CONCURRENT_TRANSFERS)
+}
+
+/// HTTP client dedicated to chunk uploads.
+///
+/// The default `reqwest::Client` negotiates HTTP/2 with R2/Cloudflare, which
+/// multiplexes *every* concurrent upload over a single TCP connection. h2's
+/// flow-control window (~64 KB) then caps aggregate throughput at
+/// `window / RTT` no matter how many tasks we spawn — the bug that pinned
+/// uploads to ~1.5 MiB/s. Forcing HTTP/1.1 gives each concurrent upload its
+/// own pooled connection (each with its own window), so throughput scales with
+/// `OAK_UPLOAD_CONCURRENCY` up to the real link ceiling. We keep up to
+/// `concurrency` connections warm for reuse across the batch.
+fn upload_client(concurrency: usize) -> reqwest::Client {
+    reqwest::Client::builder()
+        .http1_only()
+        .pool_max_idle_per_host(concurrency)
+        .tcp_nodelay(true)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Encode chunks into the length-framed body the server's `/chunks/batch`
+/// endpoint expects: `[u32 BE hash_len][hash][u32 BE data_len][data]` per
+/// entry. Binary framing avoids the ~5x inflation of JSON number arrays.
+fn encode_chunk_batch(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let cap: usize = entries.iter().map(|(h, d)| 8 + h.len() + d.len()).sum();
+    let mut buf = Vec::with_capacity(cap);
+    for (hash, data) in entries {
+        buf.extend_from_slice(&(hash.len() as u32).to_be_bytes());
+        buf.extend_from_slice(hash.as_bytes());
+        buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        buf.extend_from_slice(data);
+    }
+    buf
+}
 
 // Wire protocol types live in `oak_core::protocol` (the single source of truth
 // shared by the CLI, the hosted server, and `oak serve`). They're aliased back
@@ -755,11 +804,6 @@ async fn push_async_with_endpoint(
                 .filter_map(|info| unique_chunks.get(&info.hash).map(|d| d.len() as u64))
                 .sum();
 
-            output::vlog(&format!(
-                "push: uploading {total} chunk(s), {total_bytes} bytes (concurrency={MAX_CONCURRENT_TRANSFERS})"
-            ));
-            let t_upload = std::time::Instant::now();
-
             let pb = indicatif::ProgressBar::new(total_bytes);
             pb.set_style(
                 indicatif::ProgressStyle::default_bar()
@@ -770,82 +814,126 @@ async fn push_async_with_endpoint(
                     .progress_chars("━╸─"),
             );
 
-            // Upload chunks concurrently (up to MAX_CONCURRENT_TRANSFERS at a time)
-            let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFERS));
-            let mut join_set: JoinSet<Result<Option<(String, u64)>>> = JoinSet::new();
+            // Partition missing chunks by size. Tiny objects (below the FastCDC
+            // floor) are the killer: a push that spills thousands of small blobs
+            // into the chunk pipeline would do one presigned PUT each, paying a
+            // fixed ~0.5s round-trip per object regardless of payload. Those ship
+            // in bulk to the server's /chunks/batch endpoint instead — a handful
+            // of large requests, with R2 writes fanned out server-side. Genuinely
+            // large CDC chunks keep the presigned-direct-to-R2 path, where the
+            // per-request RTT amortizes over megabytes.
+            const SMALL_CHUNK_THRESHOLD: usize = 256 * 1024; // == FastCDC MIN_CHUNK_SIZE
+            const BATCH_MAX_BYTES: usize = 12 * 1024 * 1024; // per bulk request, under CF's 100MB body cap
+            const BATCH_CONCURRENCY: usize = 6;
 
-            // Clone borrowed values into owned types for task ownership
+            let mut small: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut large: Vec<(String, Option<String>, Vec<u8>)> = Vec::new();
+            for info in check_result.missing {
+                if let Some(data) = unique_chunks.remove(&info.hash) {
+                    if data.len() < SMALL_CHUNK_THRESHOLD {
+                        small.push((info.hash, data));
+                    } else {
+                        large.push((info.hash, info.upload_url, data));
+                    }
+                }
+            }
+
+            let concurrency = max_concurrent_transfers();
+            output::vlog(&format!(
+                "push: uploading {} large chunk(s) (presigned, concurrency={concurrency}) + {} small chunk(s) (batched, concurrency={BATCH_CONCURRENCY})",
+                large.len(),
+                small.len(),
+            ));
+            let t_upload = std::time::Instant::now();
+
+            // Shared HTTP/1.1 client: each concurrent upload gets its own
+            // connection instead of being multiplexed (and flow-control
+            // throttled) onto one shared HTTP/2 connection — see `upload_client`.
+            let upload_client = upload_client(concurrency.max(BATCH_CONCURRENCY));
             let remote_owned = remote.to_string();
             let endpoint_owned = endpoint_path.to_string();
             let api_key_owned = api_key.map(|s| s.to_string());
 
-            for info in check_result.missing {
-                if let Some(data) = unique_chunks.remove(&info.hash) {
-                    let client = client.clone();
-                    let pb = pb.clone();
-                    let sem = semaphore.clone();
-                    let remote = remote_owned.clone();
-                    let endpoint = endpoint_owned.clone();
-                    let api_key = api_key_owned.clone();
-                    let hash = info.hash;
-                    let upload_url = info.upload_url;
+            // --- Large chunks: presigned-direct-to-R2 (server-proxied fallback) ---
+            let semaphore = Arc::new(Semaphore::new(concurrency));
+            let mut join_set: JoinSet<Result<Option<(String, u64)>>> = JoinSet::new();
+            for (hash, upload_url, data) in large {
+                let client = upload_client.clone();
+                let pb = pb.clone();
+                let sem = semaphore.clone();
+                let remote = remote_owned.clone();
+                let endpoint = endpoint_owned.clone();
+                let api_key = api_key_owned.clone();
 
-                    join_set.spawn(async move {
-                        let _permit = sem
-                            .acquire_owned()
+                join_set.spawn(async move {
+                    let _permit = sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| OakError::Http(e.to_string()))?;
+                    let data_len = data.len() as u64;
+                    let t_chunk = std::time::Instant::now();
+
+                    if let Some(url) = upload_url {
+                        // Upload directly to R2 via presigned URL
+                        let resp = client
+                            .put(&url)
+                            .header("content-type", "application/octet-stream")
+                            .body(data)
+                            .send()
                             .await
                             .map_err(|e| OakError::Http(e.to_string()))?;
-                        let data_len = data.len() as u64;
-
-                        if let Some(url) = upload_url {
-                            // Upload directly to R2 via presigned URL
-                            let resp = client
-                                .put(&url)
-                                .header("content-type", "application/octet-stream")
-                                .body(data)
-                                .send()
-                                .await
-                                .map_err(|e| OakError::Http(e.to_string()))?;
-                            if !resp.status().is_success() {
-                                let err = resp.text().await.unwrap_or_default();
-                                return Err(OakError::Server(format!(
-                                    "Failed to upload chunk to R2: {err}"
-                                )));
-                            }
-                            pb.inc(data_len);
-                            Ok(Some((hash, data_len)))
-                        } else {
-                            // No R2 — upload through the server
-                            let mut builder = client
-                                .put(format!("{remote}/api/{endpoint}/chunks/{hash}"))
-                                .header("content-type", "application/octet-stream")
-                                .body(data);
-                            if let Some(ref key) = api_key {
-                                builder = builder.header("authorization", format!("Bearer {key}"));
-                            }
-                            let resp = builder
-                                .send()
-                                .await
-                                .map_err(|e| OakError::Http(e.to_string()))?;
-                            if !resp.status().is_success() {
-                                let err = resp.text().await.unwrap_or_default();
-                                return Err(OakError::Server(format!(
-                                    "Failed to upload chunk: {err}"
-                                )));
-                            }
-                            pb.inc(data_len);
-                            Ok(None)
+                        if !resp.status().is_success() {
+                            let err = resp.text().await.unwrap_or_default();
+                            return Err(OakError::Server(format!(
+                                "Failed to upload chunk to R2: {err}"
+                            )));
                         }
-                    });
-                }
+                        let dt = t_chunk.elapsed().as_secs_f64();
+                        output::vlog(&format!(
+                            "push: chunk {} ({} B) -> R2 in {:.3}s ({:.0} KiB/s)",
+                            &hash[..hash.len().min(8)],
+                            data_len,
+                            dt,
+                            (data_len as f64 / 1024.0) / dt.max(0.001),
+                        ));
+                        pb.inc(data_len);
+                        Ok(Some((hash, data_len)))
+                    } else {
+                        // No R2 — upload through the server
+                        let mut builder = client
+                            .put(format!("{remote}/api/{endpoint}/chunks/{hash}"))
+                            .header("content-type", "application/octet-stream")
+                            .body(data);
+                        if let Some(ref key) = api_key {
+                            builder = builder.header("authorization", format!("Bearer {key}"));
+                        }
+                        let resp = builder
+                            .send()
+                            .await
+                            .map_err(|e| OakError::Http(e.to_string()))?;
+                        if !resp.status().is_success() {
+                            let err = resp.text().await.unwrap_or_default();
+                            return Err(OakError::Server(format!("Failed to upload chunk: {err}")));
+                        }
+                        let dt = t_chunk.elapsed().as_secs_f64();
+                        output::vlog(&format!(
+                            "push: chunk {} ({} B) -> server in {:.3}s ({:.0} KiB/s)",
+                            &hash[..hash.len().min(8)],
+                            data_len,
+                            dt,
+                            (data_len as f64 / 1024.0) / dt.max(0.001),
+                        ));
+                        pb.inc(data_len);
+                        Ok(None)
+                    }
+                });
             }
 
-            // Collect all results, then check for errors
+            // Collect large-chunk results, then check for errors
             let mut raw_results = Vec::new();
             while let Some(result) = join_set.join_next().await {
                 raw_results.push(result);
             }
-            pb.finish_and_clear();
 
             let mut r2_uploaded: Vec<(String, u64)> = Vec::new();
             for result in raw_results {
@@ -856,13 +944,88 @@ async fn push_async_with_endpoint(
                 }
             }
 
+            // --- Small chunks: bulk batches through the server ---
+            if !small.is_empty() {
+                // Pack into batches under BATCH_MAX_BYTES (8 bytes of framing
+                // overhead per entry: two u32 length prefixes).
+                let mut batches: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
+                let mut cur: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut cur_bytes = 0usize;
+                for (hash, data) in small {
+                    let entry_bytes = 8 + hash.len() + data.len();
+                    if cur_bytes + entry_bytes > BATCH_MAX_BYTES && !cur.is_empty() {
+                        batches.push(std::mem::take(&mut cur));
+                        cur_bytes = 0;
+                    }
+                    cur_bytes += entry_bytes;
+                    cur.push((hash, data));
+                }
+                if !cur.is_empty() {
+                    batches.push(cur);
+                }
+
+                output::vlog(&format!("push: {} small-chunk batch(es)", batches.len()));
+                let batch_sem = Arc::new(Semaphore::new(BATCH_CONCURRENCY));
+                let mut batch_set: JoinSet<Result<()>> = JoinSet::new();
+                for batch in batches {
+                    let client = upload_client.clone();
+                    let pb = pb.clone();
+                    let sem = batch_sem.clone();
+                    let remote = remote_owned.clone();
+                    let endpoint = endpoint_owned.clone();
+                    let api_key = api_key_owned.clone();
+
+                    batch_set.spawn(async move {
+                        let _permit = sem
+                            .acquire_owned()
+                            .await
+                            .map_err(|e| OakError::Http(e.to_string()))?;
+                        let batch_bytes: u64 = batch.iter().map(|(_, d)| d.len() as u64).sum();
+                        let body = encode_chunk_batch(&batch);
+                        let t = std::time::Instant::now();
+                        let mut builder = client
+                            .post(format!("{remote}/api/{endpoint}/chunks/batch"))
+                            .header("content-type", "application/octet-stream")
+                            .body(body);
+                        if let Some(ref key) = api_key {
+                            builder = builder.header("authorization", format!("Bearer {key}"));
+                        }
+                        let resp = builder
+                            .send()
+                            .await
+                            .map_err(|e| OakError::Http(e.to_string()))?;
+                        if !resp.status().is_success() {
+                            let err = resp.text().await.unwrap_or_default();
+                            return Err(OakError::Server(format!(
+                                "Failed to upload chunk batch: {err}"
+                            )));
+                        }
+                        output::vlog(&format!(
+                            "push: batch of {} chunk(s) ({} B) -> server in {:.3}s",
+                            batch.len(),
+                            batch_bytes,
+                            t.elapsed().as_secs_f64(),
+                        ));
+                        pb.inc(batch_bytes);
+                        Ok(())
+                    });
+                }
+                while let Some(res) = batch_set.join_next().await {
+                    res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
+                }
+            }
+
+            pb.finish_and_clear();
+
             output::vlog(&format!(
                 "push: chunk uploads done in {:.3}s",
                 t_upload.elapsed().as_secs_f64()
             ));
             output::success(&format!("Uploaded {total} chunk(s)"));
 
-            // Confirm R2 uploads with the server so it records metadata
+            // Confirm presigned (large) R2 uploads so the server records their
+            // metadata. Batched chunks are already recorded server-side by
+            // /chunks/batch, so they're not in `r2_uploaded`.
             if !r2_uploaded.is_empty() {
                 let entries: Vec<serde_json::Value> = r2_uploaded
                     .iter()
