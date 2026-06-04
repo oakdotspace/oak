@@ -136,6 +136,24 @@ pub trait Repository: Send + Sync {
     fn get_branch_head(&self, name: &str) -> Result<Option<Hash>>;
     fn set_branch_head(&self, name: &str, hash: &Hash) -> Result<()>;
 
+    /// Atomically close a remotely-merged branch, create the fresh current
+    /// branch, and point branch/HEAD metadata at `main_head`.
+    ///
+    /// Default impl calls individual methods (not atomic across calls). SQLite
+    /// overrides with a true single-transaction impl.
+    fn reconcile_remote_merge_branch_state(
+        &self,
+        closed_branch: &str,
+        new_branch: &Branch,
+        main_head: &Hash,
+    ) -> Result<()> {
+        self.update_branch_status(closed_branch, BranchStatus::Closed)?;
+        self.store_branch(new_branch)?;
+        self.set_branch_head(&new_branch.name, main_head)?;
+        self.set_head(main_head)?;
+        self.set_current_branch(&new_branch.name)
+    }
+
     // Commit operations
     fn store_commit(&self, commit: &Commit) -> Result<()>;
     fn get_commit(&self, hash: &Hash) -> Result<Option<Commit>>;
@@ -143,6 +161,18 @@ pub trait Repository: Send + Sync {
     fn get_commits_for_branch(&self, branch_name: &str) -> Result<Vec<Commit>>;
     fn get_commits_since(&self, branch_name: &str, since: Option<&Hash>) -> Result<Vec<Commit>>;
     fn get_all_commits(&self) -> Result<Vec<Commit>>;
+
+    /// Fast negative check for "does any local commit claim this commit as its
+    /// merge parent?" SQLite backs this with an index on
+    /// `commits.merge_parent_hash`; the default implementation is only for
+    /// backends without a native query path.
+    fn merge_child_exists(&self, branch_head: &Hash) -> Result<bool> {
+        Ok(self
+            .get_all_commits()?
+            .iter()
+            .any(|c| c.merge_parent_hash.as_ref() == Some(branch_head)))
+    }
+
     /// Number of commits authored directly on `branch_name` — rows whose
     /// `branch_name` column equals this branch. In Oak's branch-per-session
     /// model a feature branch is seeded at its parent's head with none of its

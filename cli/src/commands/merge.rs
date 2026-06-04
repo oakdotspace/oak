@@ -830,6 +830,195 @@ pub(crate) async fn merge_to_main_via_server(
     Ok(())
 }
 
+pub(crate) struct RemoteMergeReconcile {
+    pub closed_branch: String,
+    pub new_branch: String,
+    pub reset_worktree: bool,
+}
+
+pub(crate) fn print_remote_merge_reconcile(reconciled: &RemoteMergeReconcile) {
+    output::item(&format!(
+        "branch '{}' was already merged on main; switched to new branch '{}{}{}'",
+        reconciled.closed_branch,
+        output::colors::BOLD,
+        reconciled.new_branch,
+        output::colors::RESET,
+    ));
+    if reconciled.reset_worktree {
+        output::info("Updated working tree to latest main.");
+    } else {
+        output::warning("Preserved uncommitted changes on the new branch.");
+    }
+}
+
+pub(crate) struct RemoteMergeReconcilePlan {
+    branch_name: String,
+    branch_head: Hash,
+    main_head: Hash,
+}
+
+pub(crate) enum RemoteMergeReconcileScope<'a> {
+    CurrentBranch,
+    Pull {
+        branch_open_at_start: Option<&'a str>,
+    },
+}
+
+/// Mirror the local post-merge state when another client already squash-merged
+/// the current branch onto `main`.
+///
+/// `oak fetch` / `oak status` can learn that fact after local `main` history is
+/// refreshed: the squash commit on `main` carries the merged branch tip in
+/// `merge_parent_hash`. When we see that ancestry locally, perform the same
+/// branch transition as `oak merge`: close the old branch, create a fresh
+/// branch parented onto `main`, point it at main's current head, and switch to
+/// it. Clean worktrees are reset to main; dirty worktrees are left untouched so
+/// uncommitted edits move onto the fresh branch instead of being discarded.
+pub(crate) fn apply_remote_merge_reconcile(
+    repo: &dyn Repository,
+    root: &Path,
+    working_tree_clean: bool,
+    plan: RemoteMergeReconcilePlan,
+) -> Result<Option<RemoteMergeReconcile>> {
+    let Some(current_branch) = repo.get_current_branch_name()? else {
+        return Ok(None);
+    };
+    if current_branch != plan.branch_name {
+        return Ok(None);
+    }
+    if repo.get_branch_head(&plan.branch_name)? != Some(plan.branch_head.clone()) {
+        return Ok(None);
+    }
+    if repo.get_branch_head("main")? != Some(plan.main_head.clone()) {
+        return Ok(None);
+    }
+
+    let main_manifest = if working_tree_clean {
+        let Some(main_commit) = repo.get_commit(&plan.main_head)? else {
+            return Ok(None);
+        };
+        let Some(main_manifest) = repo.get_manifest(&main_commit.manifest_hash)? else {
+            return Ok(None);
+        };
+        Some(main_manifest)
+    } else {
+        None
+    };
+
+    let branch_name = plan.branch_name;
+    let main_head = plan.main_head;
+
+    let new_branch_name = next_open_personal_branch_name(repo)?;
+    let new_br = oak_core::Branch::new(new_branch_name.clone(), None, Some("main".to_string()));
+    repo.reconcile_remote_merge_branch_state(&branch_name, &new_br, &main_head)?;
+
+    if let Some(main_manifest) = main_manifest {
+        let ignore = IgnorePatterns::new(root)?;
+        crate::commands::reset::reset_to_manifest(root, repo, &main_manifest, &ignore)?;
+    }
+
+    Ok(Some(RemoteMergeReconcile {
+        closed_branch: branch_name,
+        new_branch: new_branch_name,
+        reset_worktree: working_tree_clean,
+    }))
+}
+
+pub(crate) fn plan_remote_merge_reconcile(
+    repo: &dyn Repository,
+    scope: RemoteMergeReconcileScope<'_>,
+) -> Result<Option<RemoteMergeReconcilePlan>> {
+    let allow_closed_for_branch = match scope {
+        RemoteMergeReconcileScope::CurrentBranch => None,
+        RemoteMergeReconcileScope::Pull {
+            branch_open_at_start,
+        } => match branch_open_at_start {
+            Some(branch_name) => Some(branch_name),
+            None => return Ok(None),
+        },
+    };
+
+    let Some(branch_name) = repo.get_current_branch_name()? else {
+        return Ok(None);
+    };
+    if branch_name.is_empty() || branch_name == "main" {
+        return Ok(None);
+    }
+
+    let Some(branch) = repo.get_branch(&branch_name)? else {
+        return Ok(None);
+    };
+    if branch.parent_branch.as_deref() != Some("main") {
+        return Ok(None);
+    }
+    if let Some(expected_branch) = allow_closed_for_branch {
+        if branch_name != expected_branch {
+            return Ok(None);
+        }
+    }
+    // Normal reconciliation is an Open -> Closed transition. `oak pull` is the
+    // exception: it may fetch server metadata that marks the current branch
+    // closed before main is refreshed, so pull passes the exact branch that was
+    // open when the command began. Closed branches from any other path remain a
+    // no-op to avoid manual-close and switch-back rotations.
+    if branch.status == BranchStatus::Closed && allow_closed_for_branch.is_none() {
+        return Ok(None);
+    }
+
+    let Some(branch_head) = repo.get_branch_head(&branch_name)? else {
+        return Ok(None);
+    };
+    if !repo.merge_child_exists(&branch_head)? {
+        return Ok(None);
+    }
+
+    let Some(main_head) = repo.get_branch_head("main")? else {
+        return Ok(None);
+    };
+
+    let merged_into_main = main_history_contains_merge_parent(repo, &main_head, &branch_head)?;
+    if !merged_into_main {
+        return Ok(None);
+    }
+
+    Ok(Some(RemoteMergeReconcilePlan {
+        branch_name,
+        branch_head,
+        main_head,
+    }))
+}
+
+fn main_history_contains_merge_parent(
+    repo: &dyn Repository,
+    main_head: &Hash,
+    merged_branch_head: &Hash,
+) -> Result<bool> {
+    const MAX_MAIN_WALK: usize = 100_000;
+
+    let mut seen = HashSet::new();
+    let mut current = Some(main_head.clone());
+    let mut walked = 0usize;
+    while let Some(hash) = current {
+        if walked >= MAX_MAIN_WALK || !seen.insert(hash.clone()) {
+            break;
+        }
+        walked += 1;
+
+        let Some(commit) = repo.get_commit(&hash)? else {
+            break;
+        };
+        if commit.merge_parent_hash.as_ref() == Some(merged_branch_head) {
+            return Ok(true);
+        }
+        // Walk the first-parent `main` chain only. `merge_parent_hash` points
+        // at merged feature branches; following it would leave main history and
+        // turn unrelated feature ancestry into merge proof.
+        current = commit.parent_hash;
+    }
+
+    Ok(false)
+}
+
 /// Reconstruct `main`'s new HEAD locally from a merge response, without
 /// any network round-trips, when we already have everything we need.
 ///
@@ -891,7 +1080,7 @@ fn try_ingest_merged_main(repo: &dyn Repository, merged: &MergeResponse) -> Resu
 /// existing branch row. Tries the author-derived default first, then
 /// appends `-2`, `-3`, ... If everything up to `-99` is taken (vanishingly
 /// unlikely), falls back to a timestamp suffix.
-fn next_open_personal_branch_name(repo: &dyn Repository) -> Result<String> {
+pub(crate) fn next_open_personal_branch_name(repo: &dyn Repository) -> Result<String> {
     let base = super::init::default_local_branch_name();
     if repo.get_branch(&base)?.is_none() {
         return Ok(base);
@@ -908,6 +1097,429 @@ fn next_open_personal_branch_name(repo: &dyn Repository) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn manifest_entry(repo: &dyn Repository, path: &str, content: &str) -> (ManifestEntry, Hash) {
+        let blob_hash = repo.put_blob(content.as_bytes().to_vec()).unwrap();
+        (
+            ManifestEntry {
+                path: path.to_string(),
+                blob_hash: blob_hash.clone(),
+                mode: oak_core::FileMode::Regular,
+            },
+            blob_hash,
+        )
+    }
+
+    #[test]
+    fn reconciles_current_branch_when_main_contains_remote_squash_merge() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (base_entry, base_blob) = manifest_entry(&repo, "README.md", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "README.md".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(base_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &base_head).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("feature").unwrap();
+
+        let (feature_entry, feature_blob) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest = Manifest::new(vec![base_entry, feature_entry]);
+        let feature_manifest_hash = repo.put_manifest(feature_manifest.entries.clone()).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base_head.clone()),
+                None,
+                feature_manifest_hash.clone(),
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "feature.txt".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(feature_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+        repo.set_head(&feature_head).unwrap();
+
+        let ignore = IgnorePatterns::new(&root).unwrap();
+        crate::commands::reset::reset_to_manifest(&root, &repo, &feature_manifest, &ignore)
+            .unwrap();
+
+        let main_after_web_merge = repo
+            .put_commit(
+                "main".to_string(),
+                Some(base_head),
+                Some(feature_head),
+                feature_manifest_hash,
+                "<remote>".to_string(),
+                Some("merged feature".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.set_branch_head("main", &main_after_web_merge).unwrap();
+
+        assert_eq!(
+            crate::commands::commit::unmerged_commit_count(&repo, "feature").unwrap(),
+            1,
+            "the old status path reports stale unmerged work"
+        );
+
+        let plan = plan_remote_merge_reconcile(&repo, RemoteMergeReconcileScope::CurrentBranch)
+            .unwrap()
+            .expect("current branch should reconcile after remote merge");
+        let reconciled = apply_remote_merge_reconcile(&repo, &root, true, plan)
+            .unwrap()
+            .expect("planned reconciliation should rotate branches");
+
+        assert_eq!(reconciled.closed_branch, "feature");
+        assert!(reconciled.reset_worktree);
+        assert_eq!(
+            repo.get_branch("feature").unwrap().unwrap().status,
+            BranchStatus::Closed
+        );
+
+        let current = repo.get_current_branch_name().unwrap().unwrap();
+        assert_eq!(current, reconciled.new_branch);
+        assert_ne!(current, "feature");
+        assert_eq!(
+            repo.get_branch(&current)
+                .unwrap()
+                .unwrap()
+                .parent_branch
+                .as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            repo.get_branch_head(&current).unwrap(),
+            Some(main_after_web_merge.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(main_after_web_merge));
+
+        let (changes, _, branch_name) = crate::commands::commit::compute_changes(&repo, &root)
+            .expect("status computation should still work");
+        assert!(changes.is_empty());
+        assert_eq!(branch_name.as_deref(), Some(current.as_str()));
+    }
+
+    #[test]
+    fn closed_current_branch_without_main_merge_proof_does_not_reconcile() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (base_entry, base_blob) = manifest_entry(&repo, "README.md", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "README.md".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(base_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+
+        let mut feature =
+            oak_core::Branch::new("feature".to_string(), None, Some("main".to_string()));
+        feature.status = BranchStatus::Closed;
+        repo.store_branch(&feature).unwrap();
+        repo.set_current_branch("feature").unwrap();
+
+        let (feature_entry, feature_blob) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![base_entry, feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(main_head.clone()),
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "feature.txt".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(feature_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+        repo.set_head(&feature_head).unwrap();
+
+        assert!(
+            plan_remote_merge_reconcile(&repo, RemoteMergeReconcileScope::CurrentBranch)
+                .unwrap()
+                .is_none(),
+            "closed branch alone is not enough proof of a web merge"
+        );
+        assert_eq!(
+            repo.get_current_branch_name().unwrap().as_deref(),
+            Some("feature")
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(feature_head));
+        assert_eq!(
+            repo.get_branch("feature").unwrap().unwrap().status,
+            BranchStatus::Closed
+        );
+    }
+
+    #[test]
+    fn closed_current_branch_with_main_merge_proof_does_not_reconcile_again() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (base_entry, base_blob) = manifest_entry(&repo, "README.md", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "README.md".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(base_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &base_head).unwrap();
+
+        let mut feature =
+            oak_core::Branch::new("feature".to_string(), None, Some("main".to_string()));
+        feature.status = BranchStatus::Closed;
+        repo.store_branch(&feature).unwrap();
+        repo.set_current_branch("feature").unwrap();
+
+        let (feature_entry, feature_blob) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest = Manifest::new(vec![base_entry, feature_entry]);
+        let feature_manifest_hash = repo.put_manifest(feature_manifest.entries.clone()).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base_head.clone()),
+                None,
+                feature_manifest_hash.clone(),
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "feature.txt".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(feature_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+        repo.set_head(&feature_head).unwrap();
+
+        let main_after_web_merge = repo
+            .put_commit(
+                "main".to_string(),
+                Some(base_head),
+                Some(feature_head.clone()),
+                feature_manifest_hash,
+                "<remote>".to_string(),
+                Some("merged feature".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.set_branch_head("main", &main_after_web_merge).unwrap();
+
+        assert!(
+            plan_remote_merge_reconcile(&repo, RemoteMergeReconcileScope::CurrentBranch)
+                .unwrap()
+                .is_none(),
+            "switching back to a closed merged branch should not mint another branch"
+        );
+        assert_eq!(
+            repo.get_current_branch_name().unwrap().as_deref(),
+            Some("feature")
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(feature_head));
+        assert_eq!(
+            repo.get_branch("feature").unwrap().unwrap().status,
+            BranchStatus::Closed
+        );
+    }
+
+    #[test]
+    fn closed_current_branch_with_main_merge_proof_reconciles_when_open_at_pull_start() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (base_entry, base_blob) = manifest_entry(&repo, "README.md", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "README.md".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(base_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &base_head).unwrap();
+
+        let mut feature =
+            oak_core::Branch::new("feature".to_string(), None, Some("main".to_string()));
+        feature.status = BranchStatus::Closed;
+        repo.store_branch(&feature).unwrap();
+        repo.set_current_branch("feature").unwrap();
+
+        let (feature_entry, feature_blob) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest = Manifest::new(vec![base_entry, feature_entry]);
+        let feature_manifest_hash = repo.put_manifest(feature_manifest.entries.clone()).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base_head.clone()),
+                None,
+                feature_manifest_hash.clone(),
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "feature.txt".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(feature_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+        repo.set_head(&feature_head).unwrap();
+
+        let main_after_web_merge = repo
+            .put_commit(
+                "main".to_string(),
+                Some(base_head),
+                Some(feature_head.clone()),
+                feature_manifest_hash,
+                "<remote>".to_string(),
+                Some("merged feature".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.set_branch_head("main", &main_after_web_merge).unwrap();
+
+        let plan = plan_remote_merge_reconcile(
+            &repo,
+            RemoteMergeReconcileScope::Pull {
+                branch_open_at_start: Some("feature"),
+            },
+        )
+        .unwrap()
+        .expect("pull should reconcile a branch that was open before server marked it closed");
+        let reconciled = apply_remote_merge_reconcile(&repo, &root, true, plan)
+            .unwrap()
+            .expect("planned pull reconciliation should rotate branches");
+
+        assert_eq!(reconciled.closed_branch, "feature");
+        assert!(reconciled.reset_worktree);
+        assert_eq!(
+            repo.get_branch("feature").unwrap().unwrap().status,
+            BranchStatus::Closed
+        );
+        let current = repo.get_current_branch_name().unwrap().unwrap();
+        assert_eq!(current, reconciled.new_branch);
+        assert_eq!(
+            repo.get_branch_head(&current).unwrap(),
+            Some(main_after_web_merge.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(main_after_web_merge));
+    }
 
     /// The old `create_conflict_content` wrapped the entire file in one set
     /// of markers, so even a one-line divergence produced a ~50-line

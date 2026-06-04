@@ -12,8 +12,11 @@ use crate::output;
 /// parent branch's HEAD commit, manifest, and any missing blobs into
 /// local storage so subsequent offline operations (status, diff, log,
 /// merge previews) see the current server state. The user's current
-/// branch and working tree are left untouched — useful when you want
-/// "what's new on main?" without applying it.
+/// branch and working tree are left untouched unless the refreshed main
+/// history proves the current branch was already squash-merged on the
+/// server. In that case we mirror `oak merge` locally: close the merged
+/// branch, switch to a fresh branch parented onto main, and reset the
+/// worktree only when it is clean.
 ///
 /// `main` is the only branch fetched today because it's the only branch
 /// that lives server-only and gets out of sync with the local DB. Other
@@ -27,10 +30,31 @@ pub async fn run(path: &Path) -> Result<()> {
     let before = repo.get_branch_head("main").ok().flatten();
     let after = super::sync::fetch_parent_from_server(&repo, "main").await?;
 
-    match (before, after) {
+    match (before.as_ref(), after.as_ref()) {
         (Some(b), Some(a)) if b == a => output::info("Already up to date"),
         (_, Some(a)) => output::success(&format!("Fetched main → {}", a.short())),
         (_, None) => output::info("Remote has no commits on main yet"),
+    }
+
+    let plan = if after.is_some() {
+        super::merge::plan_remote_merge_reconcile(
+            &repo,
+            super::merge::RemoteMergeReconcileScope::CurrentBranch,
+        )?
+    } else {
+        None
+    };
+
+    if let Some(plan) = plan {
+        let (changes, _, _) = super::commit::compute_changes(&repo, &ctx.work_tree)?;
+        if let Some(reconciled) = super::merge::apply_remote_merge_reconcile(
+            &repo,
+            &ctx.work_tree,
+            changes.is_empty(),
+            plan,
+        )? {
+            super::merge::print_remote_merge_reconcile(&reconciled);
+        }
     }
     Ok(())
 }

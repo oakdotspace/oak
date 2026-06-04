@@ -4,7 +4,6 @@ use std::path::Path;
 use dialoguer::Confirm;
 use oak_core::{BranchStatus, OakError, Result};
 
-use crate::commands::commit::get_status;
 use crate::output;
 
 /// Show the status of the working directory
@@ -12,12 +11,52 @@ pub fn run(path: &Path) -> Result<()> {
     // When there's no repository here, don't bubble up the raw `RepoNotFound`
     // (or a confusing IO error from scanning the wrong tree) — explain what's
     // going on and offer to create a repo right here.
-    if let Err(OakError::RepoNotFound) = crate::resolve::resolve(path) {
-        return not_a_repo(path);
+    let ctx = match crate::resolve::resolve(path) {
+        Ok(ctx) => ctx,
+        Err(OakError::RepoNotFound) => return not_a_repo(path),
+        Err(e) => return Err(e),
+    };
+    let repo = ctx.open()?;
+
+    if let Some(plan) = crate::commands::merge::plan_remote_merge_reconcile(
+        repo.as_ref(),
+        crate::commands::merge::RemoteMergeReconcileScope::CurrentBranch,
+    )? {
+        match crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir) {
+            Ok(_lock) => {
+                let (changes, _, _) =
+                    crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+                if let Some(reconciled) = crate::commands::merge::apply_remote_merge_reconcile(
+                    repo.as_ref(),
+                    &ctx.work_tree,
+                    changes.is_empty(),
+                    plan,
+                )? {
+                    crate::commands::merge::print_remote_merge_reconcile(&reconciled);
+                    output::blank();
+                }
+            }
+            Err(OakError::RepoLocked) => {
+                // `oak status` should remain inspectable while another Oak
+                // process owns the workdir. Skip the repair for this run and
+                // print the current state below.
+            }
+            Err(e) => return Err(e),
+        }
     }
 
-    let (changes, head, branch_name) = get_status(path)?;
+    let (changes, head, branch_name) =
+        crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
 
+    print_status(repo.as_ref(), changes, head, branch_name)
+}
+
+fn print_status(
+    repo: &dyn oak_core::Repository,
+    changes: Vec<oak_core::FileChange>,
+    head: Option<oak_core::Hash>,
+    branch_name: Option<String>,
+) -> Result<()> {
     // Committed-but-not-merged work on this branch, surfaced after the Head
     // line below. Computed inside the branch block (where the repo is open and
     // the parent name is known) and printed afterwards so it reads Head →
@@ -33,44 +72,38 @@ pub fn run(path: &Path) -> Result<()> {
             output::colors::RESET,
         ));
 
-        if let Ok(ctx) = crate::resolve::resolve(path) {
-            if let Ok(repo) = ctx.open() {
-                if let Ok(Some(branch)) = repo.get_branch(name) {
-                    let status_color = match branch.status {
-                        BranchStatus::Open => output::colors::GREEN,
-                        BranchStatus::Closed => output::colors::DIM,
-                    };
-                    output::print_line(&format!(
-                        "Status: {}{}{}",
-                        status_color,
-                        branch.status,
-                        output::colors::RESET,
-                    ));
-                    if let Some(desc) = branch.description.as_deref() {
-                        output::print_line(&format!("Description: {desc}"));
-                    }
-                    if let Some(parent) = branch.parent_branch.as_deref() {
-                        output::print_line(&format!("Parent: {parent}"));
-                    }
-                    output::print_line(&format!(
-                        "Created: {}",
-                        branch.created_at.format("%Y-%m-%d %H:%M:%S UTC")
-                    ));
+        if let Ok(Some(branch)) = repo.get_branch(name) {
+            let status_color = match branch.status {
+                BranchStatus::Open => output::colors::GREEN,
+                BranchStatus::Closed => output::colors::DIM,
+            };
+            output::print_line(&format!(
+                "Status: {}{}{}",
+                status_color,
+                branch.status,
+                output::colors::RESET,
+            ));
+            if let Some(desc) = branch.description.as_deref() {
+                output::print_line(&format!("Description: {desc}"));
+            }
+            if let Some(parent) = branch.parent_branch.as_deref() {
+                output::print_line(&format!("Parent: {parent}"));
+            }
+            output::print_line(&format!(
+                "Created: {}",
+                branch.created_at.format("%Y-%m-%d %H:%M:%S UTC")
+            ));
 
-                    // Commits authored here that haven't been squash-merged
-                    // into the parent yet. Quiet when there's nothing pending,
-                    // like the "working directory clean" path below.
-                    if let Ok(n) =
-                        crate::commands::commit::unmerged_commit_count(repo.as_ref(), name)
-                    {
-                        if n > 0 {
-                            let target = branch.parent_branch.as_deref().unwrap_or("its parent");
-                            unmerged_note = Some(format!(
-                                "{n} commit{} not yet merged into {target}",
-                                if n == 1 { "" } else { "s" },
-                            ));
-                        }
-                    }
+            // Commits authored here that haven't been squash-merged
+            // into the parent yet. Quiet when there's nothing pending,
+            // like the "working directory clean" path below.
+            if let Ok(n) = crate::commands::commit::unmerged_commit_count(repo, name) {
+                if n > 0 {
+                    let target = branch.parent_branch.as_deref().unwrap_or("its parent");
+                    unmerged_note = Some(format!(
+                        "{n} commit{} not yet merged into {target}",
+                        if n == 1 { "" } else { "s" },
+                    ));
                 }
             }
         }
@@ -193,4 +226,30 @@ fn summarize_dir(path: &Path) -> (usize, usize) {
         }
     }
     (files, dirs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oak_core::Repository;
+    use std::fs;
+
+    #[test]
+    fn status_does_not_take_workdir_lock_when_no_remote_merge_reconcile_is_needed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        let oak_dir = root.join(".oak");
+        fs::create_dir_all(&oak_dir).unwrap();
+
+        let repo = oak_core::SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_current_branch("main").unwrap();
+
+        fs::write(oak_dir.join("wdlock"), std::process::id().to_string()).unwrap();
+
+        run(&root).expect("status should stay lock-free unless reconciliation can apply");
+
+        fs::remove_file(oak_dir.join("wdlock")).unwrap();
+    }
 }

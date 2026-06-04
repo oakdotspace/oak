@@ -485,17 +485,45 @@ pub async fn run(
         return super::sync::sync_abort(path);
     }
 
+    let branch_open_at_pull_start = current_open_branch_name(path)?;
+
     // Phase 2: fetch current branch
     fetch_current_branch(path, remote_url, force).await?;
 
     // Phase 3: sync parent into current branch. The branch may have no
     // parent (e.g. detached or a freshly-init'd repo with no remote yet);
     // surface those as success — there's nothing to sync.
-    match super::sync::sync_from_parent(path).await {
-        Ok(()) => Ok(()),
-        Err(OakError::BranchNotFound(msg)) if msg.contains("no parent to sync from") => Ok(()),
-        Err(OakError::NoCommits) => Ok(()),
-        Err(e) => Err(e),
+    match super::sync::sync_from_parent_for_pull(path, branch_open_at_pull_start.as_deref()).await {
+        Ok(Some(reconciled)) => {
+            super::merge::print_remote_merge_reconcile(&reconciled);
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(OakError::BranchNotFound(msg)) if msg.contains("no parent to sync from") => {
+            return Ok(());
+        }
+        Err(OakError::NoCommits) => {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    }
+
+    Ok(())
+}
+
+fn current_open_branch_name(path: &Path) -> Result<Option<String>> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let Some(branch_name) = repo.get_current_branch_name()? else {
+        return Ok(None);
+    };
+    let Some(branch) = repo.get_branch(&branch_name)? else {
+        return Ok(None);
+    };
+    if branch.status == BranchStatus::Open {
+        Ok(Some(branch_name))
+    } else {
+        Ok(None)
     }
 }
 

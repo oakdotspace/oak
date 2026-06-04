@@ -18,6 +18,8 @@ const MIGRATION_0002_RELAX_COMMITS_PARENT_HASH_FK: &str =
 const MIGRATION_0003_STAT_CACHE: &str = include_str!("migrations/sqlite/0003_stat_cache.sql");
 const MIGRATION_0004_STAT_CACHE_CTIME: &str =
     include_str!("migrations/sqlite/0004_stat_cache_ctime.sql");
+const MIGRATION_0005_MERGE_PARENT_INDEX: &str =
+    include_str!("migrations/sqlite/0005_merge_parent_index.sql");
 
 /// SQLite-backed repository for local storage
 pub struct SqliteRepository {
@@ -61,6 +63,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0004_stat_cache_ctime",
         sql: MIGRATION_0004_STAT_CACHE_CTIME,
+        required: true,
+    },
+    Migration {
+        version: "0005_merge_parent_index",
+        sql: MIGRATION_0005_MERGE_PARENT_INDEX,
         required: true,
     },
 ];
@@ -960,6 +967,53 @@ impl Repository for SqliteRepository {
         Ok(())
     }
 
+    fn reconcile_remote_merge_branch_state(
+        &self,
+        closed_branch: &str,
+        new_branch: &Branch,
+        main_head: &Hash,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+
+        tx.execute(
+            "UPDATE branches SET status = ?1 WHERE name = ?2",
+            params![BranchStatus::Closed.as_str(), closed_branch],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO branches (name, description, parent_branch, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                new_branch.name,
+                new_branch.description,
+                new_branch.parent_branch,
+                new_branch.status.as_str(),
+                new_branch.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO branch_heads (branch_name, head_hash) VALUES (?1, ?2)",
+            params![new_branch.name, main_head.as_str()],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
+            params![MetadataKey::Head.as_str(), main_head.as_str()],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
+            params![MetadataKey::CurrentBranch.as_str(), new_branch.name],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+
+        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     // --- Commit operations ---
 
     fn store_commit(&self, commit: &Commit) -> Result<()> {
@@ -1135,6 +1189,18 @@ impl Repository for SqliteRepository {
             )
             .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(count as usize)
+    }
+
+    fn merge_child_exists(&self, branch_head: &Hash) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM commits WHERE merge_parent_hash = ?1)",
+                params![branch_head.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(exists)
     }
 
     fn get_commits_since(&self, branch_name: &str, since: Option<&Hash>) -> Result<Vec<Commit>> {
@@ -1882,6 +1948,40 @@ mod tests {
             repo.count_commits_for_branch("feature").unwrap(),
             repo.get_commits_for_branch("feature").unwrap().len()
         );
+    }
+
+    #[test]
+    fn test_merge_child_exists() {
+        let repo = SqliteRepository::in_memory().unwrap();
+
+        let manifest = Manifest::empty();
+        repo.store_manifest(&manifest).unwrap();
+
+        let feature = Commit::new(
+            "feature".to_string(),
+            None,
+            None,
+            manifest.hash.clone(),
+            "author".to_string(),
+            None,
+            vec![],
+        );
+        repo.store_commit(&feature).unwrap();
+
+        assert!(!repo.merge_child_exists(&feature.hash).unwrap());
+
+        let main_merge = Commit::new(
+            "main".to_string(),
+            None,
+            Some(feature.hash.clone()),
+            manifest.hash.clone(),
+            "author".to_string(),
+            Some("merged feature".to_string()),
+            vec![],
+        );
+        repo.store_commit(&main_merge).unwrap();
+
+        assert!(repo.merge_child_exists(&feature.hash).unwrap());
     }
 
     #[test]

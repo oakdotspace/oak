@@ -21,7 +21,18 @@ use crate::output;
 /// This is the second half of `oak pull` (the first half fetches the
 /// current branch from the server). Standalone `oak sync` was removed —
 /// the orchestrator in `pull::run` is the only caller.
+///
+/// Returns `Some` when refreshing `main` proves the current branch was already
+/// squash-merged remotely and local branch rotation completed instead of
+/// creating a sync commit on the old branch.
 pub async fn sync_from_parent(path: &Path) -> Result<()> {
+    sync_from_parent_for_pull(path, None).await.map(|_| ())
+}
+
+pub(crate) async fn sync_from_parent_for_pull(
+    path: &Path,
+    branch_open_at_pull_start: Option<&str>,
+) -> Result<Option<super::merge::RemoteMergeReconcile>> {
     let ctx = crate::resolve::resolve(path)?;
     let root = &ctx.work_tree;
 
@@ -86,7 +97,24 @@ pub async fn sync_from_parent(path: &Path) -> Result<()> {
     // the working tree.
     if parent_head.is_none() {
         output::info("Parent branch has no commits yet — nothing to sync.");
-        return Ok(());
+        return Ok(None);
+    }
+
+    if parent_name == "main" {
+        if let Some(plan) = super::merge::plan_remote_merge_reconcile(
+            &repo,
+            super::merge::RemoteMergeReconcileScope::Pull {
+                branch_open_at_start: branch_open_at_pull_start,
+            },
+        )? {
+            let _lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+            let (changes, _, _) = super::commit::compute_changes(&repo, root)?;
+            if let Some(reconciled) =
+                super::merge::apply_remote_merge_reconcile(&repo, root, changes.is_empty(), plan)?
+            {
+                return Ok(Some(reconciled));
+            }
+        }
     }
 
     let parent_commit = if let Some(ref ph) = parent_head {
@@ -301,7 +329,7 @@ pub async fn sync_from_parent(path: &Path) -> Result<()> {
     // time).
     if merged_manifest.hash == branch_manifest.hash {
         output::info("Already up to date with parent.");
-        return Ok(());
+        return Ok(None);
     }
 
     complete_sync(
@@ -314,7 +342,7 @@ pub async fn sync_from_parent(path: &Path) -> Result<()> {
         &merged_manifest,
     )?;
 
-    Ok(())
+    Ok(None)
 }
 
 /// Complete the sync: create commit on the current branch, update head.
