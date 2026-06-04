@@ -1,6 +1,6 @@
 //! Integration tests for local Oak operations
 //!
-//! These tests verify init, commit, log, branch, tag, merge, status,
+//! These tests verify init, commit, log, branch, merge, status,
 //! diff, reset, and ignore functionality without requiring a server.
 
 use std::fs;
@@ -190,49 +190,6 @@ fn test_branch_workflow() {
 
     // Show branch
     oak_cli::commands::branch::show_branch(temp.path(), "feature").unwrap();
-}
-
-#[test]
-fn test_tag_workflow() {
-    let temp = TempDir::new().unwrap();
-    init_repo(temp.path());
-
-    write_file(temp.path(), "file.txt", "content");
-    oak_cli::commands::commit::run(temp.path()).unwrap();
-
-    // Create tag
-    oak_cli::commands::tag::create(temp.path(), "v1.0", None).unwrap();
-
-    // List tags
-    oak_cli::commands::tag::list(temp.path()).unwrap();
-
-    let repo = open_repo(temp.path());
-    let tags = repo.list_tags().unwrap();
-    assert_eq!(tags.len(), 1);
-    assert_eq!(tags[0].name, "v1.0");
-
-    // Delete tag
-    oak_cli::commands::tag::delete(temp.path(), "v1.0").unwrap();
-    let tags = repo.list_tags().unwrap();
-    assert!(tags.is_empty());
-}
-
-#[test]
-fn test_tag_with_specific_commit() {
-    let temp = TempDir::new().unwrap();
-    init_repo(temp.path());
-
-    write_file(temp.path(), "file.txt", "v1");
-    oak_cli::commands::commit::run(temp.path()).unwrap();
-
-    let repo = open_repo(temp.path());
-    let commits = repo.get_commits_for_branch(DEFAULT_BRANCH).unwrap();
-    let hash = commits[0].hash.to_string();
-
-    oak_cli::commands::tag::create(temp.path(), "v1.0", Some(&hash)).unwrap();
-
-    let tags = repo.list_tags().unwrap();
-    assert_eq!(tags[0].commit_hash.to_string(), hash);
 }
 
 #[test]

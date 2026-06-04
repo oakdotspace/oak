@@ -214,7 +214,5 @@ pub mod spaces;
 pub mod status;
 pub mod switch;
 pub mod sync;
-pub mod tag;
-pub mod tree;
 pub mod upgrade;
 pub mod version_check;

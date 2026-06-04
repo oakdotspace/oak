@@ -298,12 +298,6 @@ enum Commands {
         canary: bool,
     },
 
-    /// Tag management commands
-    Tag {
-        #[command(subcommand)]
-        action: TagCommands,
-    },
-
     /// Manage GitHub-style releases on the server (notes + downloadable artifacts)
     Release {
         #[command(subcommand)]
@@ -319,9 +313,6 @@ enum Commands {
 
     /// Open the project in the web browser
     Open,
-
-    /// Show a visual tree of branches based on their parent links
-    Tree,
 
     /// Reorder a branch's commits and split them into independent branches.
     ///
@@ -562,27 +553,6 @@ enum SiteCommands {
         /// Remote server URL
         #[arg(long, env = "OAK_REMOTE")]
         remote: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum TagCommands {
-    /// Create a tag pointing to HEAD or a specific commit
-    Create {
-        /// Tag name
-        name: String,
-
-        /// Commit hash (defaults to HEAD)
-        commit: Option<String>,
-    },
-
-    /// List all tags
-    List,
-
-    /// Delete a tag
-    Delete {
-        /// Tag name
-        name: String,
     },
 }
 
@@ -1031,14 +1001,6 @@ fn main() {
 
         Commands::Upgrade { force, canary } => rt.block_on(commands::upgrade::run(force, canary)),
 
-        Commands::Tag { action } => match action {
-            TagCommands::Create { name, commit } => {
-                commands::tag::create(&cwd, &name, commit.as_deref())
-            }
-            TagCommands::List => commands::tag::list(&cwd),
-            TagCommands::Delete { name } => commands::tag::delete(&cwd, &name),
-        },
-
         Commands::Release { action } => {
             if let Err(e) = require_cli_feature(oak_core::features::Feature::Releases) {
                 output::error(&e);
@@ -1095,8 +1057,6 @@ fn main() {
         Commands::Login { remote } => commands::login::run(&remote),
 
         Commands::Open => commands::open::run(&cwd),
-
-        Commands::Tree => commands::tree::run(&cwd),
 
         Commands::Histedit {
             from,
@@ -1234,9 +1194,9 @@ fn print_help() {
     let version = env!("CARGO_PKG_VERSION");
 
     // Bordered banner in brand green, with the version tucked under it.
-    println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟{RESET}");
-    println!("{BRIGHT_GREEN}{BOLD}↟ Oak version control ↟{RESET}");
-    println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟↟{RESET} {DIM}(v{version}){RESET}\n");
+    println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET}");
+    println!("{BRIGHT_GREEN}{BOLD}↟ Oak VCS ↟{RESET}");
+    println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET} {DIM}(v{version}){RESET}\n");
     println!(
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[flags] [args]{RESET}\n"
     );
@@ -1268,7 +1228,6 @@ fn print_help() {
     print_group("History");
     print_cmd("log", "[-n N] [-v]", "Show commit history");
     print_cmd("hash", "", "Print current HEAD commit hash");
-    print_cmd("tree", "", "Show a visual tree of branches");
 
     print_group("Branches");
     print_cmd(
@@ -1283,10 +1242,6 @@ fn print_help() {
         "[--continue|--abort]",
         "Merge current branch into its parent",
     );
-    print_cmd("tag", "create NAME [COMMIT]", "Create a tag");
-    print_sub("list", "List all tags");
-    print_sub("delete NAME", "Delete a tag");
-
     print_group("Sync with the server");
     print_cmd("login", "[-r URL]", "Log in to an Oak server");
     print_cmd(

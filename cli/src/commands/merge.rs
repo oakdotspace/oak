@@ -737,7 +737,7 @@ pub(crate) async fn merge_to_main_via_server(
     output::detail("message", &merged.message);
 
     // The server closed the branch as part of the merge — mirror that
-    // locally so `oak tree` and `oak switch` match server state.
+    // locally so `oak switch` matches server state.
     if let Err(e) = repo.update_branch_status(branch_name, BranchStatus::Closed) {
         output::warning(&format!(
             "Local branch state not updated (merge still succeeded on server): {e}"
