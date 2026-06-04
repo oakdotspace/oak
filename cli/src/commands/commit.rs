@@ -594,7 +594,7 @@ fn offer_push_to_new_repo(work_tree: &Path) -> Result<()> {
 /// falls back to the legacy get_head() for backward compatibility.
 /// Resolve the effective head for a branch: its own head if present,
 /// otherwise walk parent_branch until one has a head. Guards against cycles.
-fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Result<Option<Hash>> {
+pub(crate) fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Result<Option<Hash>> {
     let mut seen = std::collections::HashSet::new();
     let mut current = name.to_string();
     loop {

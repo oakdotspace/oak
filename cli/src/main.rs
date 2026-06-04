@@ -121,6 +121,9 @@ enum Commands {
     /// Show the status of the working directory
     Status,
 
+    /// Print the current HEAD commit hash (bare, for scripting/piping)
+    Hash,
+
     /// Show commit history
     Log {
         /// Maximum number of commits to show
@@ -813,6 +816,14 @@ fn main() {
             }
         }
 
+        Commands::Hash => {
+            if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                commands::mount::hash(&dest)
+            } else {
+                commands::hash::run(&cwd)
+            }
+        }
+
         Commands::Log { limit, verbose } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 commands::mount::log(&dest, limit)
@@ -1157,6 +1168,7 @@ fn print_help() {
 
     print_group("History");
     print_cmd("log", "[-n N] [-v]", "Show commit history");
+    print_cmd("hash", "", "Print the current HEAD commit hash");
 
     print_group("Branches");
     print_cmd(

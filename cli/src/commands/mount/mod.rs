@@ -227,6 +227,24 @@ pub fn log(dest: &Path, limit: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+/// `oak hash` inside a mount: print the virtual-branch head commit hash.
+///
+/// This is the latest *finalized* commit on the virtual branch — the active
+/// (uncommitted) overlay commit has no hash until `oak commit` materializes it,
+/// so a dirty overlay doesn't change the output. Bare stdout line, matching the
+/// non-mount `oak hash` so callers can pipe it identically.
+pub fn hash(dest: &Path) -> Result<()> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    match cache.get_branch_head(&cfg.virtual_branch)? {
+        Some(h) => {
+            println!("{}", h.as_str());
+            Ok(())
+        }
+        None => Err(OakError::NoCommits),
+    }
+}
+
 /// `oak diff` inside a mount: render per-file unified hunks of the active
 /// commit (the overlay) against the virtual-branch head, in the exact same
 /// format as the regular `oak diff` so tools and agents can parse both the
