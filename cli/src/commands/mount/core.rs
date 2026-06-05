@@ -518,6 +518,57 @@ impl MountCore {
         Ok(ReadSource::Fetch(blob_hash))
     }
 
+    /// Fire-and-forget background prefetch of every uncached file blob directly
+    /// under `ino`. A `readdir` is a strong signal the caller is about to
+    /// `stat`/open those files (editors and Finder do exactly this), so we
+    /// batch-hydrate the whole directory in one round-trip instead of paying a
+    /// separate cold fetch per file. The subsequent reads then hit the local
+    /// cache. Best-effort: errors are logged, never surfaced.
+    pub fn prefetch_dir_children(&self, ino: u64) {
+        let hashes: Vec<Hash> = {
+            let inner = self.inner.lock().unwrap();
+            let Some(node) = inner.nodes.get(&ino) else {
+                return;
+            };
+            if !matches!(node.kind, NodeKind::Directory) {
+                return;
+            }
+            node.children
+                .values()
+                .filter_map(|child_ino| inner.nodes.get(child_ino))
+                .filter_map(|child| match &child.kind {
+                    NodeKind::File {
+                        base_blob: Some(h), ..
+                    } => Some(h.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Skip blobs already present locally — no point dispatching a fetch.
+        let missing: Vec<Hash> = hashes
+            .into_iter()
+            .filter(|h| !self.cache.has_blob(h).unwrap_or(false))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let ctx = self.fetch_ctx();
+        self.rt.spawn(async move {
+            if let Err(e) = crate::commands::blob_fetch::ensure_blobs_local(
+                ctx.cache.as_ref(),
+                &ctx.remote,
+                &ctx.owner,
+                &ctx.repo,
+                ctx.token.as_deref(),
+                &missing,
+            )
+            .await
+            {
+                tracing::debug!(?e, ino, "fskit: directory prefetch failed");
+            }
+        });
+    }
+
     // ---- write / create / mutate ----------------------------------------
 
     /// Materialize a file into the overlay if it isn't already there. The

@@ -25,6 +25,8 @@ const MIGRATION_0006_DROP_REDUNDANT_TREE_ENTRIES_INDEX: &str =
     include_str!("migrations/sqlite/0006_drop_redundant_tree_entries_index.sql");
 const MIGRATION_0007_BLOBS_CODEC: &str = include_str!("migrations/sqlite/0007_blobs_codec.sql");
 const MIGRATION_0008_TREES_CONTENT: &str = include_str!("migrations/sqlite/0008_trees_content.sql");
+const MIGRATION_0009_RELAX_BLOB_CHUNKS_FK: &str =
+    include_str!("migrations/sqlite/0009_relax_blob_chunks_fk.sql");
 
 /// SQLite-backed repository for local storage
 pub struct SqliteRepository {
@@ -88,6 +90,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0008_trees_content",
         sql: MIGRATION_0008_TREES_CONTENT,
+        required: true,
+    },
+    Migration {
+        version: "0009_relax_blob_chunks_fk",
+        sql: MIGRATION_0009_RELAX_BLOB_CHUNKS_FK,
         required: true,
     },
 ];

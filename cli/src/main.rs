@@ -1220,15 +1220,11 @@ fn print_help() {
         println!("\n{WHITE}{BOLD}Mount{RESET}  {DIM}(virtual filesystem){RESET}");
         print_cmd(
             "mount",
-            "OWNER/REPO [BRANCH]",
-            "Set up an agent space and mount a branch",
+            "OWNER/REPO [DEST]",
+            "Mount a repo as a lazy virtual filesystem",
         );
-        print_sub("start SPEC DEST", "Mount with an explicit dest path");
         print_sub("list", "List active mounts");
-        print_sub("status [DEST]", "Show a mount, or summarize cwd");
-        print_sub("push DEST", "Push the virtual branch to the remote");
-        print_sub("forget DEST", "Forget a mount's local state");
-        print_sub("end DEST", "Unmount, forget, and remove the dir");
+        print_sub("end [DEST] [-f]", "Unmount, drop state, and remove the dir");
         print_cmd(
             "space",
             "new SPEC [DIR]",

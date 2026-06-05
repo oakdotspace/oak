@@ -18,24 +18,21 @@ When the user asks you to start work on a new task:
    (e.g. `fix-auth-redirect`, `add-search-index`). Confirm with the
    user if ambiguous.
 
-2. **Start a background mount.** `oak mount start` blocks the
-   foreground (it runs the filesystem event loop until Ctrl-C), so launch
-   it in the background:
+2. **Start the task mount.**
    ```
-   oak mount start {{spec}} ./<slug>
+   oak mount {{spec}} ./<slug>
    ```
    This creates a new virtual branch named `<slug>--<id8>` off
-   `{{spec}}`'s default branch. The mount is usable as soon as the
-   command prints `Mounting ... Press Ctrl-C to unmount.` You don't
-   need the virtual branch name for anything — mount-aware commands
-   (`oak status`, `oak commit`, etc., run from inside the mount) pick
-   it up automatically.
+   `{{spec}}`'s default branch and runs as a detached background daemon —
+   the command returns as soon as the mount is live. You don't need the
+   virtual branch name for anything; mount-aware commands (`oak status`,
+   `oak commit`, etc., run from inside the mount) pick it up
+   automatically.
 
-3. **Read the repo's own AGENTS.md / CLAUDE.md.** Agents walk up from
-   cwd to find their instructions file, but cwd stays at the space
-   root — so `{{spec}}`'s instructions won't auto-load. Read
-   `./<slug>/AGENTS.md` (or `./<slug>/CLAUDE.md`) explicitly if it
-   exists.
+3. **Read the repo's own AGENTS.md.** Agents walk up from cwd to find
+   their instructions file, but cwd stays at the space root — so
+   `{{spec}}`'s instructions won't auto-load. Read `./<slug>/AGENTS.md`
+   explicitly if it exists.
 
 ## Working on a task
 
@@ -100,11 +97,9 @@ too. Run it from the space root, or `oak space clean <path>`.
 
 ## Knowing what's in flight
 
-- `oak mount status` summarizes every active mount under this
-  directory and flags any with uncommitted overlay. Run it when you're
-  unsure what tasks exist or before ending a session.
-- `oak mount list` shows the same plus virtual branch names for every
-  mount on the machine (not just this space).
+- `oak mount list` shows every active mount on the machine with its
+  virtual branch name. Run it when you're unsure what tasks exist or
+  before ending a session.
 
 ## Branch descriptions
 

@@ -220,6 +220,63 @@ async fn test_ensure_blobs_local_short_circuits_when_all_local() {
 }
 
 #[tokio::test]
+async fn test_ensure_blobs_local_skips_info_when_refs_cached() {
+    // When a blob's chunk refs are already cached locally (as `oak mount`
+    // seeds them at mount time), a cold fetch must skip the `/blobs/info`
+    // round-trip and download chunks directly — halving cold read latency.
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+
+    let content = b"refs known up front".to_vec();
+    let blob_hash = hash_bytes(&content);
+    // Seed the blob→chunk mapping without the blob bytes or chunk bytes — this
+    // is only possible because migration 0009 relaxed the blob_chunks FK.
+    repo.store_blob_chunks(
+        &blob_hash,
+        &[oak_core::ChunkInfo {
+            hash: blob_hash.clone(),
+            offset: 0,
+            length: content.len() as u32,
+        }],
+    )
+    .unwrap();
+    assert!(!repo.has_blob(&blob_hash).unwrap(), "precondition");
+
+    let server = MockServer::start().await;
+    // /blobs/info must NOT be hit — expect(0) fails the test on any call.
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/blobs/info"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/chunks/download"))
+        .and(body_partial_json(json!({ "hashes": [blob_hash.as_str()] })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunks": [{ "hash": blob_hash.as_str(), "content": content }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    oak_cli::commands::blob_fetch::ensure_blobs_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&blob_hash),
+    )
+    .await
+    .expect("ensure_blobs_local should succeed via cached refs");
+
+    let stored = repo.get_blob(&blob_hash).unwrap().expect("blob stored");
+    assert_eq!(stored.content, content);
+}
+
+#[tokio::test]
 async fn test_ensure_blobs_local_errors_when_remote_missing_blob() {
     // Caller asks for a blob that doesn't exist on the remote. The server
     // reports an empty `blobs` list; the client should surface a useful error.

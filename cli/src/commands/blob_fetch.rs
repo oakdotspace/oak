@@ -319,51 +319,100 @@ pub async fn ensure_blobs_local(
 
     let client = shared_client();
 
-    // Step 1: fetch blob metadata for the missing set.
-    let info_url = format!("{remote_url}/api/{owner}/{repo_name}/blobs/info");
-    let info_resp = with_auth(
-        client
-            .post(&info_url)
-            .json(&BlobInfoRequest { hashes: &missing }),
-        api_key,
-    )
-    .send()
-    .await
-    .map_err(|e| OakError::Http(e.to_string()))?;
-
-    if !info_resp.status().is_success() {
-        let body = info_resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(format!(
-            "blob info request failed: {body}"
-        )));
+    // Step 1: resolve each missing blob's chunk refs. We often already know
+    // them locally — `oak mount` records every blob→chunk mapping up front,
+    // and each fetch persists its own mapping (see `store_blob_chunks` below) —
+    // so a cold read can skip the `/blobs/info` round-trip entirely and go
+    // straight to downloading chunks. Only blobs whose refs we don't have
+    // locally cost an info request.
+    let mut info_blobs: Vec<BlobData> = Vec::new();
+    let mut need_info: Vec<String> = Vec::new();
+    for hash in &missing {
+        match repo.get_blob_chunks(&Hash(hash.clone()))? {
+            Some(chunks) if !chunks.is_empty() => {
+                let size = chunks.iter().map(|c| c.length as u64).sum();
+                let chunk_refs = chunks
+                    .into_iter()
+                    .map(|c| ChunkRef {
+                        hash: c.hash.as_str().to_string(),
+                        offset: c.offset,
+                        size: c.length,
+                    })
+                    .collect();
+                info_blobs.push(BlobData {
+                    hash: hash.clone(),
+                    size,
+                    chunks: chunk_refs,
+                });
+            }
+            _ => need_info.push(hash.clone()),
+        }
     }
 
-    let info: BlobInfoResponse = info_resp
-        .json()
+    if !need_info.is_empty() {
+        let info_url = format!("{remote_url}/api/{owner}/{repo_name}/blobs/info");
+        let info_resp = with_auth(
+            client
+                .post(&info_url)
+                .json(&BlobInfoRequest { hashes: &need_info }),
+            api_key,
+        )
+        .send()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
-    // Detect blobs the server simply doesn't know about — this usually
-    // means the referencing commit hasn't been pushed, so the dep is
-    // unresolvable until the owner pushes the commit.
-    if info.blobs.len() < missing.len() {
-        let got: std::collections::HashSet<&str> =
-            info.blobs.iter().map(|b| b.hash.as_str()).collect();
-        let missing_on_server: Vec<&str> = missing
-            .iter()
-            .filter(|h| !got.contains(h.as_str()))
-            .map(|s| s.as_str())
-            .collect();
-        return Err(OakError::Server(format!(
-            "remote is missing {} blob(s) referenced by a pinned dependency; ensure the dep commit has been pushed. First missing: {}",
-            missing_on_server.len(),
-            missing_on_server.first().unwrap_or(&"")
-        )));
+        if !info_resp.status().is_success() {
+            let body = info_resp.text().await.unwrap_or_default();
+            return Err(OakError::Server(format!(
+                "blob info request failed: {body}"
+            )));
+        }
+
+        let info: BlobInfoResponse = info_resp
+            .json()
+            .await
+            .map_err(|e| OakError::Http(e.to_string()))?;
+
+        // Detect blobs the server simply doesn't know about — this usually
+        // means the referencing commit hasn't been pushed, so the dep is
+        // unresolvable until the owner pushes the commit.
+        if info.blobs.len() < need_info.len() {
+            let got: std::collections::HashSet<&str> =
+                info.blobs.iter().map(|b| b.hash.as_str()).collect();
+            let missing_on_server: Vec<&str> = need_info
+                .iter()
+                .filter(|h| !got.contains(h.as_str()))
+                .map(|s| s.as_str())
+                .collect();
+            return Err(OakError::Server(format!(
+                "remote is missing {} blob(s) referenced by a pinned dependency; ensure the dep commit has been pushed. First missing: {}",
+                missing_on_server.len(),
+                missing_on_server.first().unwrap_or(&"")
+            )));
+        }
+
+        // Persist the freshly-learned chunk refs so future cold reads of these
+        // blobs skip the info request above.
+        for blob in &info.blobs {
+            if !blob.chunks.is_empty() {
+                let infos: Vec<ChunkInfo> = blob
+                    .chunks
+                    .iter()
+                    .map(|c| ChunkInfo {
+                        hash: Hash(c.hash.clone()),
+                        offset: c.offset,
+                        length: c.size,
+                    })
+                    .collect();
+                repo.store_blob_chunks(&Hash(blob.hash.clone()), &infos)?;
+            }
+        }
+        info_blobs.extend(info.blobs);
     }
 
     // Step 2: collect chunk hashes across all chunked blobs we still need.
     let mut needed_chunk_hashes: Vec<String> = Vec::new();
-    for blob in &info.blobs {
+    for blob in &info_blobs {
         for chunk in &blob.chunks {
             if !repo.has_chunk(&Hash(chunk.hash.clone()))? {
                 needed_chunk_hashes.push(chunk.hash.clone());
@@ -460,7 +509,7 @@ pub async fn ensure_blobs_local(
     // chunk refs (small/inline blobs land as a single self-chunk on push).
     // An empty `chunks` list means the server couldn't resolve the blob's
     // bytes — refuse rather than storing an empty blob.
-    for blob_data in &info.blobs {
+    for blob_data in &info_blobs {
         if blob_data.chunks.is_empty() {
             return Err(OakError::Server(format!(
                 "Server returned blob {} with no chunk refs — its bytes are unreachable. \

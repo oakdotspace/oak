@@ -9,7 +9,7 @@
 //!    without pulling any blobs
 
 use oak_core::SqliteRepository;
-use oak_core::{Hash, OakError, Result};
+use oak_core::{ChunkInfo, Hash, OakError, Repository, Result};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -200,10 +200,13 @@ pub async fn fetch_commit_into_cache(
 }
 
 /// Pre-fetch the *sizes* of every blob referenced by a manifest. The blob
-/// sizes are returned by `/blobs/info` along with chunk metadata; we just
-/// pull the size out so the FUSE layer can serve `getattr` without fetching
-/// content.
+/// sizes are returned by `/blobs/info` along with chunk metadata; we pull the
+/// size out so the FUSE layer can serve `getattr` without fetching content,
+/// and persist each blob's chunk refs into `cache` so a later cold read can
+/// skip the `/blobs/info` round-trip and download chunks directly (see
+/// [`crate::commands::blob_fetch::ensure_blobs_local`]).
 pub async fn fetch_blob_sizes(
+    cache: &SqliteRepository,
     remote_url: &str,
     owner: &str,
     repo: &str,
@@ -234,9 +237,17 @@ pub async fn fetch_blob_sizes(
         }
 
         #[derive(Deserialize)]
+        struct BlobInfoChunkRef {
+            hash: String,
+            offset: u64,
+            size: u32,
+        }
+        #[derive(Deserialize)]
         struct BlobInfoBlob {
             hash: String,
             size: u64,
+            #[serde(default)]
+            chunks: Vec<BlobInfoChunkRef>,
         }
         #[derive(Deserialize)]
         struct BlobInfoResponse {
@@ -248,6 +259,19 @@ pub async fn fetch_blob_sizes(
             .await
             .map_err(|e| OakError::Http(e.to_string()))?;
         for b in body.blobs {
+            // Persist the chunk refs so a cold read can skip /blobs/info.
+            if !b.chunks.is_empty() {
+                let infos: Vec<ChunkInfo> = b
+                    .chunks
+                    .iter()
+                    .map(|c| ChunkInfo {
+                        hash: Hash(c.hash.clone()),
+                        offset: c.offset,
+                        length: c.size,
+                    })
+                    .collect();
+                cache.store_blob_chunks(&Hash(b.hash.clone()), &infos)?;
+            }
             out.push((b.hash, b.size));
         }
     }

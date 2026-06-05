@@ -589,7 +589,8 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         unique_hashes.len()
     ));
     let sizes_vec =
-        remote::fetch_blob_sizes(remote, &owner, &name, &unique_hashes, token.as_deref()).await?;
+        remote::fetch_blob_sizes(&cache, remote, &owner, &name, &unique_hashes, token.as_deref())
+            .await?;
     let sizes: HashMap<String, u64> = sizes_vec.into_iter().collect();
 
     // Hand off to the FUSE layer (blocks until unmount).

@@ -62,6 +62,10 @@ impl MountServer {
                 match self.core.readdir(ino) {
                     Ok(entries) => {
                         tracing::debug!(ino, count = entries.len(), "fskit: readdir");
+                        // Listing a directory almost always precedes opening its
+                        // files — warm them in the background in one batched
+                        // round-trip so the reads land on the local cache.
+                        self.core.prefetch_dir_children(ino);
                         Reply::Entries(
                             entries
                                 .into_iter()

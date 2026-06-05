@@ -29,10 +29,11 @@ const AGENTS_MD_TMPL: &str = include_str!("AGENTS.md.tmpl");
 /// `.claude/settings.json` wiring the worktree hooks. Also uses `{{spec}}`.
 const SETTINGS_JSON_TMPL: &str = include_str!("settings.json.tmpl");
 
-/// `CLAUDE.md` is a thin pointer so Claude Code (which auto-loads `CLAUDE.md`,
-/// not `AGENTS.md`) lands on the real instructions.
-const CLAUDE_MD_POINTER: &str =
-    "# Oak space\n\nThis directory is an Oak space. See [AGENTS.md](AGENTS.md) for how to\nrun tasks here (one `oak mount` subdirectory per task).\n";
+/// `CLAUDE.md` is a one-line `@AGENTS.md` import. Claude Code auto-loads
+/// `CLAUDE.md` (not `AGENTS.md`) and expands `@`-path imports, so this points
+/// it at the real instructions without duplicating them. Codex / Cursor read
+/// `AGENTS.md` directly.
+const CLAUDE_MD_POINTER: &str = "@AGENTS.md\n";
 
 /// Resolve a possibly-relative path against `cwd`.
 fn abs(path: &Path, cwd: &Path) -> PathBuf {

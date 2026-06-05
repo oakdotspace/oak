@@ -1,8 +1,34 @@
 # AGENTS.md
 
-Guidance for AI coding agents working in this repository. See also
-[CLAUDE.md](CLAUDE.md) for the Oak-vs-Git command rules — this repo uses
-**Oak**, not Git.
+Guidance for AI coding agents working in this repository.
+
+## This repo uses Oak, not Git
+
+This project is version-controlled with [Oak](https://oakvcs.com) — **not
+Git**. Do not run `git` commands; use `oak` instead.
+
+```bash
+oak status          # show changed files
+oak diff            # show changes vs HEAD
+oak commit          # snapshot the working directory (no message — no -m)
+oak log             # show commit history
+oak push            # push the current branch to the remote
+oak pull            # bring the current branch up to date
+
+oak switch -c my-feature           # create a branch (off main) and switch to it
+oak desc "what this branch does"   # set the current branch's description
+oak switch my-feature              # switch back to an existing branch
+oak merge                          # merge the current branch into main
+```
+
+Branches are flat: every branch parents directly onto `main` (you can't stack
+one branch on another). Commits carry no message — the **branch description**
+(`oak desc`) is the narrative and becomes the squash-merge message. Your work
+is isolated until you `oak push` or `oak merge`. Run `oak --help` for the full
+command reference.
+
+> Claude Code reads `CLAUDE.md`, which is just a one-line `@AGENTS.md` import
+> pointing here — so this file is the single source of truth.
 
 ## What an Oak Space is
 
@@ -20,7 +46,7 @@ branch. So a space for `acme/blog` might hold:
 ```
 blog/                  # the space (created by `oak space new acme/blog`)
 ├── AGENTS.md          # how to run tasks in this space
-├── CLAUDE.md          # pointer to AGENTS.md
+├── CLAUDE.md          # one-line `@AGENTS.md` import (for Claude Code)
 ├── .claude/
 │   └── settings.json  # worktree hooks → oak mount
 ├── new-page/          # task 1 — a mount on branch new-page--<id>
@@ -58,7 +84,7 @@ The full per-task workflow ships inside each space as `AGENTS.md`. In
 short:
 
 ```bash
-oak mount start <owner>/<repo> ./<slug>   # start a task (run in background)
+oak mount <owner>/<repo> ./<slug>   # start a task (detached; returns once live)
 cd ./<slug>
 # ...edit, then:
 oak commit            # finalize the active commit (no message — descriptions are the narrative)
@@ -76,16 +102,19 @@ oak space clean [dir] [--force]
 
 `oak space clean` tears down mounts whose working tree is clean (already
 committed and pushed/merged). Dirty mounts are skipped so in-flight work
-is never lost; `--force` discards and removes those too.
+is never lost; `--force` discards and removes those too. Use `oak mount
+list` to see active mounts and their virtual branches.
 
 ## Working on the Oak source in this repo
 
 This repository *is* the Oak CLI. When changing it:
 
-- It's an Oak repo — use `oak`, never `git` (see [CLAUDE.md](CLAUDE.md)).
+- It's an Oak repo — use `oak`, never `git` (see the rules at the top).
 - The `oak space` command lives in
   [cli/src/commands/spaces/](cli/src/commands/spaces/); its templates
   (`AGENTS.md.tmpl`, `settings.json.tmpl`) are `include_str!`'d into the
   binary, so editing a template changes what `oak space new` writes.
+- The shippable agent skill (for global install into Claude / Codex) lives
+  in [agent-skills/](agent-skills/).
 - Build with `cargo build -p oakvcs-cli`; the package is `oakvcs-cli`,
   not `oak-cli`.

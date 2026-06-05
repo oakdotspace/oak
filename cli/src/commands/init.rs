@@ -10,7 +10,7 @@ use crate::output;
 /// Initialize a new local-only Oak repository.
 ///
 /// `interactive` controls the optional setup prompts (git-history import,
-/// `.oakignore`, `CLAUDE.md`, `.git` cleanup). The caller decides — rather
+/// `.oakignore`, `AGENTS.md`, `.git` cleanup). The caller decides — rather
 /// than this function probing the TTY itself — so in-process callers like
 /// tests can force a non-interactive init even when stdin happens to be a
 /// terminal. The real CLI passes `std::io::stdin().is_terminal()`.
@@ -132,18 +132,28 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
         }
     }
 
-    // Offer to write a CLAUDE.md so coding agents know this is an Oak repo.
-    let claude_md_path = path.join("CLAUDE.md");
-    if !claude_md_path.exists() && interactive {
+    // Offer to write an AGENTS.md so coding agents know this is an Oak repo.
+    // AGENTS.md holds the content (Codex, Cursor, … read it directly); a
+    // one-line CLAUDE.md `@AGENTS.md` import makes Claude Code — which loads
+    // CLAUDE.md, not AGENTS.md — pick up the same instructions without
+    // duplicating them.
+    let agents_md_path = path.join("AGENTS.md");
+    if !agents_md_path.exists() && interactive {
         let write = Confirm::new()
-            .with_prompt("Write CLAUDE.md so AI coding agents know this is an Oak repository?")
+            .with_prompt("Write AGENTS.md so AI coding agents know this is an Oak repository?")
             .default(true)
             .interact()
             .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
 
         if write {
-            fs::write(&claude_md_path, oak_claude_md_contents(&branch_name))?;
-            output::success("Created CLAUDE.md with Oak context for AI coding agents");
+            fs::write(&agents_md_path, oak_agents_md_contents(&branch_name))?;
+            let claude_md_path = path.join("CLAUDE.md");
+            if !claude_md_path.exists() {
+                fs::write(&claude_md_path, "@AGENTS.md\n")?;
+            }
+            output::success(
+                "Created AGENTS.md (+ CLAUDE.md import) with Oak context for AI coding agents",
+            );
         }
     }
 
@@ -176,7 +186,7 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
     Ok(())
 }
 
-fn oak_claude_md_contents(branch_name: &str) -> String {
+fn oak_agents_md_contents(branch_name: &str) -> String {
     format!(
         r#"# Oak Repository
 

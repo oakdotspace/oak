@@ -8,6 +8,15 @@ use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use oak_cli::commands::mount::remote;
+use oak_core::SqliteRepository;
+use tempfile::TempDir;
+
+/// A throwaway on-disk cache for the blob-size helper to persist chunk refs.
+fn temp_cache() -> (TempDir, SqliteRepository) {
+    let dir = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&dir.path().join("cache.db")).unwrap();
+    (dir, repo)
+}
 
 #[tokio::test]
 async fn resolve_branch_head_explicit_branch() {
@@ -103,7 +112,8 @@ async fn fetch_blob_sizes_batches_and_collects() {
         .mount(&server)
         .await;
 
-    let sizes = remote::fetch_blob_sizes(&server.uri(), "oak", "myrepo", &hashes, None)
+    let (_dir, cache) = temp_cache();
+    let sizes = remote::fetch_blob_sizes(&cache, &server.uri(), "oak", "myrepo", &hashes, None)
         .await
         .expect("should fetch sizes");
     assert_eq!(sizes.len(), 5);
@@ -116,7 +126,8 @@ async fn fetch_blob_sizes_batches_and_collects() {
 async fn fetch_blob_sizes_empty_input_is_noop() {
     // No mock at all — should not hit the server.
     let server = MockServer::start().await;
-    let sizes = remote::fetch_blob_sizes(&server.uri(), "oak", "myrepo", &[], None)
+    let (_dir, cache) = temp_cache();
+    let sizes = remote::fetch_blob_sizes(&cache, &server.uri(), "oak", "myrepo", &[], None)
         .await
         .expect("empty fetch is ok");
     assert!(sizes.is_empty());
