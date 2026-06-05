@@ -67,22 +67,43 @@ create/remove worktree hook — point its "create" hook at
 the hook's stdin JSON and prints it back) and its "remove" hook at
 `oak mount worktree-remove`.
 
-## Finishing a task
+## At the end of every prompt — finalize automatically
 
-When the user says the task is done:
+When you finish responding to a prompt, **always** wrap up the task on
+your own — no "should I commit?" check-in first. From inside the mount,
+in order:
 
-1. `cd ./<slug> && oak commit` — finalize any pending overlay.
+1. `cd ./<slug> && oak commit` — finalize the active commit. (Skip only
+   if `oak status` shows nothing changed.)
 2. `cd ./<slug> && oak push` — send the virtual branch to the server.
 3. `cd ./<slug> && oak desc "<summary>"` — set the squash-merge message
    on the now-pushed branch. (This pushes a metadata-only update.)
-4. Report the branch name and push result back to the user.
-5. **Only after the user confirms they're done** with the task, tear
-   the mount down. Either end it directly:
-   ```
-   oak mount end ./<slug>
-   ```
-   or let `oak space clean` reclaim every finished task at once (see
-   below).
+4. `oak mount end ./<slug>` — tear the mount down (run from the space
+   root). Pushing already sent the branch to the server, so ending the
+   mount only drops the local FUSE view — your work is safe.
+5. Report the branch name and push result back to the user.
+
+Run all five every time, unattended. The branch is pushed and the mount
+is gone by the time you hand the turn back.
+
+## Follow-ups — remount
+
+If the user follows up after you've torn the mount down, just bring up a
+fresh mount and keep going:
+
+```
+oak mount {{spec}} ./<slug>
+```
+
+Reuse the same `<slug>` so the branch name stays recognizable, then pick
+up where you left off and finalize again at the end (commit → push →
+desc → `oak mount end`) as above.
+
+A remount always branches off `{{spec}}`'s trunk — Oak's flat model
+forbids mounting any other branch — so it starts from the latest trunk,
+**not** from the branch you just pushed. If the follow-up needs to build
+on that pushed work, merge it into the trunk first (or have the user
+merge it), then remount.
 
 To abandon without pushing: `oak mount end --force ./<slug>` —
 `--force` discards any uncommitted overlay.

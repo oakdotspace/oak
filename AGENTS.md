@@ -86,15 +86,21 @@ short:
 ```bash
 oak mount <owner>/<repo> ./<slug>   # start a task (detached; returns once live)
 cd ./<slug>
-# ...edit, then:
+# ...edit, then at the end of EVERY prompt, unattended:
 oak commit            # finalize the active commit (no message — descriptions are the narrative)
 oak push              # publish the virtual branch
 oak desc "<summary>"  # set the squash-merge message
+cd .. && oak mount end ./<slug>   # tear the mount down — the branch is already pushed
 ```
 
-When a task is done and merged, reclaim its mount. Either end one
-directly with `oak mount end ./<slug>`, or clean up every finished mount
-in the space at once:
+The agent finalizes after every prompt without waiting for confirmation:
+commit, push, set the description, then end the mount. A follow-up just
+remounts (`oak mount <owner>/<repo> ./<slug>`) and finalizes again. A
+remount always branches off the trunk, so to build on already-pushed
+work, merge it into the trunk first.
+
+To sweep up any mounts left behind, clean every finished mount in the
+space at once:
 
 ```bash
 oak space clean [dir] [--force]
