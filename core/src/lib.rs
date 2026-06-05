@@ -44,7 +44,7 @@ pub use tree::{
 #[cfg(feature = "local-repo")]
 pub use git::GitRepository;
 #[cfg(feature = "local-repo")]
-pub use sqlite::{BulkImporter, SqliteRepository};
+pub use sqlite::{BulkImporter, CompactStats, SqliteRepository};
 #[cfg(feature = "local-repo")]
 pub use traits::{Repository, StatCacheEntry};
 

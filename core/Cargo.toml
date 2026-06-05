@@ -35,6 +35,9 @@ diffy = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 toml = { version = "1.1", optional = true }
 gix = { version = "0.81", default-features = false, features = ["sha1", "max-performance-safe"], optional = true }
+# At-rest compression for the local SQLite store (tree content + blob content).
+# Local-repo only; the server brings its own zstd.
+zstd = { version = "0.13", optional = true }
 
 [features]
 default = ["local-repo"]
@@ -42,7 +45,7 @@ default = ["local-repo"]
 # on-disk backends (local SQLite + read-only git). Enabled by default — this is
 # what the `oak` CLI uses. Depend with `default-features = false` to get only
 # the data model + hashing (no rusqlite/gix), which is what the Oak server does.
-local-repo = ["dep:rusqlite", "dep:toml", "dep:gix"]
+local-repo = ["dep:rusqlite", "dep:toml", "dep:gix", "dep:zstd"]
 
 [dev-dependencies]
 tempfile = "3.14"

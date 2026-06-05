@@ -124,6 +124,12 @@ enum Commands {
     /// Print the current HEAD commit hash (bare, for scripting/piping)
     Hash,
 
+    /// Local database maintenance (compaction, etc.)
+    Maintenance {
+        #[command(subcommand)]
+        action: MaintenanceCommands,
+    },
+
     /// Show commit history
     Log {
         /// Maximum number of commits to show
@@ -530,6 +536,13 @@ enum SiteCommands {
 }
 
 #[derive(Subcommand)]
+enum MaintenanceCommands {
+    /// Compact the local database: convert to the compact tree/blob storage
+    /// format, drop the legacy tree_entries table, and VACUUM to reclaim space.
+    Compact,
+}
+
+#[derive(Subcommand)]
 enum ReleaseCommands {
     /// Cut a new release
     New {
@@ -823,6 +836,10 @@ fn main() {
                 commands::hash::run(&cwd)
             }
         }
+
+        Commands::Maintenance { action } => match action {
+            MaintenanceCommands::Compact => commands::maintenance::compact(&cwd),
+        },
 
         Commands::Log { limit, verbose } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {

@@ -5,8 +5,8 @@
 //! commits are shared by hash reference, giving O(changes × depth) writes
 //! instead of O(files) per commit.
 
-use crate::error::Result;
-use crate::hash::{hash_string, Hash};
+use crate::error::{OakError, Result};
+use crate::hash::{hash_bytes, hash_string, Hash};
 use crate::{FileChange, FileMode, Manifest, ManifestEntry, RenameConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -59,21 +59,59 @@ impl Tree {
     /// Build a tree from its direct children, sorting and computing the hash.
     pub fn new(mut entries: Vec<TreeEntry>) -> Self {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let content = entries
-            .iter()
-            .map(|e| {
-                format!(
-                    "{}\t{}\t{}\t{}",
-                    e.kind.as_str(),
-                    e.name,
-                    e.hash,
-                    mode_string(e.kind, e.mode),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let hash = hash_string(&content);
+        let hash = hash_bytes(&serialize_entries(&entries));
         Tree { hash, entries }
+    }
+
+    /// The canonical byte preimage this tree's hash is computed over: one line
+    /// per entry (sorted by name), `kind\tname\thash\tmode`, joined by `\n`.
+    ///
+    /// This is also the on-disk serialized form stored (compressed) in the
+    /// `trees.content` column — keeping the stored bytes identical to the hash
+    /// recipe means integrity is a single `hash_bytes(content) == hash` check.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        serialize_entries(&self.entries)
+    }
+
+    /// Reconstruct a tree from its canonical byte form (the inverse of
+    /// [`Tree::canonical_bytes`]). `hash` is taken as the storage key; callers
+    /// that want integrity should compare `hash_bytes(bytes)` against it.
+    ///
+    /// Assumes entry names contain no `\t` or `\n` — the same invariant the
+    /// hash recipe in [`Tree::new`] already relies on.
+    pub fn from_canonical_bytes(hash: Hash, bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| OakError::Database(format!("tree content not utf-8: {e}")))?;
+        let mut entries = Vec::new();
+        if !text.is_empty() {
+            for line in text.split('\n') {
+                let mut parts = line.splitn(4, '\t');
+                let kind = parts
+                    .next()
+                    .and_then(TreeEntryKind::parse)
+                    .ok_or_else(|| OakError::Database(format!("malformed tree entry: {line:?}")))?;
+                let name = parts
+                    .next()
+                    .ok_or_else(|| OakError::Database(format!("malformed tree entry: {line:?}")))?
+                    .to_string();
+                let entry_hash = parts
+                    .next()
+                    .ok_or_else(|| OakError::Database(format!("malformed tree entry: {line:?}")))?
+                    .to_string();
+                let mode = match parts.next().unwrap_or("regular") {
+                    "executable" => FileMode::Executable,
+                    "symlink" => FileMode::Symlink,
+                    _ => FileMode::Regular,
+                };
+                entries.push(TreeEntry {
+                    name,
+                    kind,
+                    hash: Hash(entry_hash),
+                    mode,
+                });
+            }
+        }
+        Ok(Tree { hash, entries })
     }
 
     /// The hash of an empty tree (no entries). Equal to `hash_string("")`.
@@ -102,6 +140,26 @@ fn mode_string(kind: TreeEntryKind, mode: FileMode) -> &'static str {
         (TreeEntryKind::Blob, FileMode::Executable) => "executable",
         (TreeEntryKind::Blob, FileMode::Symlink) => "symlink",
     }
+}
+
+/// Serialize a tree's entries into the canonical byte preimage used both for
+/// hashing ([`Tree::new`]) and for on-disk storage ([`Tree::canonical_bytes`]).
+/// Entries are expected to already be sorted by name.
+fn serialize_entries(entries: &[TreeEntry]) -> Vec<u8> {
+    let mut out = String::new();
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(e.kind.as_str());
+        out.push('\t');
+        out.push_str(&e.name);
+        out.push('\t');
+        out.push_str(e.hash.as_str());
+        out.push('\t');
+        out.push_str(mode_string(e.kind, e.mode));
+    }
+    out.into_bytes()
 }
 
 /// Output of [`build_tree`]. `root_hash` is the commit-referenced hash;
@@ -403,6 +461,63 @@ mod tests {
         // Reverse order — should produce the same hash because Tree::new sorts.
         let t2 = Tree::new(entries.into_iter().rev().collect());
         assert_eq!(t1.hash, t2.hash);
+    }
+
+    #[test]
+    fn canonical_bytes_is_hash_preimage() {
+        let entries = vec![
+            TreeEntry {
+                name: "a.txt".to_string(),
+                kind: TreeEntryKind::Blob,
+                hash: hash_string("a"),
+                mode: FileMode::Executable,
+            },
+            TreeEntry {
+                name: "sub".to_string(),
+                kind: TreeEntryKind::Tree,
+                hash: hash_string("sub"),
+                mode: FileMode::Regular,
+            },
+            TreeEntry {
+                name: "link".to_string(),
+                kind: TreeEntryKind::Blob,
+                hash: hash_string("l"),
+                mode: FileMode::Symlink,
+            },
+        ];
+        let t = Tree::new(entries);
+        // The stored bytes are exactly what the hash is computed over.
+        assert_eq!(hash_bytes(&t.canonical_bytes()), t.hash);
+    }
+
+    #[test]
+    fn canonical_bytes_round_trips() {
+        let entries = vec![
+            TreeEntry {
+                name: "a.txt".to_string(),
+                kind: TreeEntryKind::Blob,
+                hash: hash_string("a"),
+                mode: FileMode::Executable,
+            },
+            TreeEntry {
+                name: "sub".to_string(),
+                kind: TreeEntryKind::Tree,
+                hash: hash_string("sub"),
+                mode: FileMode::Regular,
+            },
+        ];
+        let t = Tree::new(entries);
+        let bytes = t.canonical_bytes();
+        let t2 = Tree::from_canonical_bytes(t.hash.clone(), &bytes).unwrap();
+        assert_eq!(t2.hash, t.hash);
+        // Equal canonical bytes ⇒ identical names/kinds/hashes/modes and order.
+        assert_eq!(t2.canonical_bytes(), bytes);
+    }
+
+    #[test]
+    fn from_canonical_bytes_empty_is_empty_tree() {
+        let t = Tree::from_canonical_bytes(Tree::empty_hash(), b"").unwrap();
+        assert!(t.entries.is_empty());
     }
 
     #[test]

@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::hash::hash_bytes;
 use crate::{
     Blob, Branch, BranchStatus, ChangeType, ChunkInfo, Commit, FileChange, FileMode, Hash,
     Manifest, ManifestEntry, MetadataKey, OakError, Result, Tag, Tree, TreeEntry, TreeEntryKind,
@@ -20,6 +21,10 @@ const MIGRATION_0004_STAT_CACHE_CTIME: &str =
     include_str!("migrations/sqlite/0004_stat_cache_ctime.sql");
 const MIGRATION_0005_MERGE_PARENT_INDEX: &str =
     include_str!("migrations/sqlite/0005_merge_parent_index.sql");
+const MIGRATION_0006_DROP_REDUNDANT_TREE_ENTRIES_INDEX: &str =
+    include_str!("migrations/sqlite/0006_drop_redundant_tree_entries_index.sql");
+const MIGRATION_0007_BLOBS_CODEC: &str = include_str!("migrations/sqlite/0007_blobs_codec.sql");
+const MIGRATION_0008_TREES_CONTENT: &str = include_str!("migrations/sqlite/0008_trees_content.sql");
 
 /// SQLite-backed repository for local storage
 pub struct SqliteRepository {
@@ -70,7 +75,119 @@ const MIGRATIONS: &[Migration] = &[
         sql: MIGRATION_0005_MERGE_PARENT_INDEX,
         required: true,
     },
+    Migration {
+        version: "0006_drop_redundant_tree_entries_index",
+        sql: MIGRATION_0006_DROP_REDUNDANT_TREE_ENTRIES_INDEX,
+        required: true,
+    },
+    Migration {
+        version: "0007_blobs_codec",
+        sql: MIGRATION_0007_BLOBS_CODEC,
+        required: true,
+    },
+    Migration {
+        version: "0008_trees_content",
+        sql: MIGRATION_0008_TREES_CONTENT,
+        required: true,
+    },
 ];
+
+/// zstd level for at-rest compression. 3 is the default — fast, and tree
+/// content / source blobs are highly compressible, so a higher level buys
+/// little for the per-write cost during bulk import.
+const ZSTD_LEVEL: i32 = 3;
+
+/// `blobs.codec` markers.
+const CODEC_RAW: i64 = 0;
+const CODEC_ZSTD: i64 = 1;
+
+fn zstd_compress(data: &[u8]) -> Result<Vec<u8>> {
+    zstd::encode_all(data, ZSTD_LEVEL)
+        .map_err(|e| OakError::Database(format!("zstd compress: {e}")))
+}
+
+fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>> {
+    zstd::decode_all(data).map_err(|e| OakError::Database(format!("zstd decompress: {e}")))
+}
+
+/// Encode blob content for storage: zstd when it actually shrinks, else raw.
+/// Returns the bytes to store and the codec marker. Hashing is always over the
+/// plaintext, so this choice never affects a blob's content-addressed identity.
+fn encode_blob(content: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, i64)> {
+    let compressed = zstd_compress(content)?;
+    if compressed.len() < content.len() {
+        Ok((std::borrow::Cow::Owned(compressed), CODEC_ZSTD))
+    } else {
+        Ok((std::borrow::Cow::Borrowed(content), CODEC_RAW))
+    }
+}
+
+/// Decode stored blob content given its codec marker.
+fn decode_blob(content: Vec<u8>, codec: i64) -> Result<Vec<u8>> {
+    if codec == CODEC_ZSTD {
+        zstd_decompress(&content)
+    } else {
+        Ok(content)
+    }
+}
+
+/// Insert a tree in the new on-disk format (migration 0008): its canonical hash
+/// preimage, zstd-compressed, as a single `trees.content` row — no per-entry
+/// `tree_entries` rows. `conn` may be a plain connection, a transaction, or a
+/// savepoint (all deref to `Connection`).
+fn insert_tree_row(conn: &Connection, tree: &Tree) -> Result<()> {
+    let content = zstd_compress(&tree.canonical_bytes())?;
+    conn.execute(
+        "INSERT OR IGNORE INTO trees (hash, content) VALUES (?1, ?2)",
+        params![tree.hash.as_str(), content],
+    )
+    .map_err(|e| OakError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Read a legacy tree (one stored as `tree_entries` rows, i.e. `trees.content`
+/// is NULL). Used as the fallback path in `get_tree` for repos written before
+/// migration 0008 / not yet compacted.
+fn read_tree_entries(conn: &Connection, hash: &Hash) -> Result<Tree> {
+    let mut stmt = conn
+        .prepare("SELECT name, kind, hash, mode FROM tree_entries WHERE tree_hash = ?1")
+        .map_err(|e| OakError::Database(e.to_string()))?;
+
+    let mut entries: Vec<TreeEntry> = stmt
+        .query_map(params![hash.as_str()], |row| {
+            let name: String = row.get(0)?;
+            let kind_str: String = row.get(1)?;
+            let entry_hash: String = row.get(2)?;
+            let mode_str: String = row.get(3)?;
+
+            let kind = match kind_str.as_str() {
+                "tree" => TreeEntryKind::Tree,
+                _ => TreeEntryKind::Blob,
+            };
+            let mode = match mode_str.as_str() {
+                "executable" => FileMode::Executable,
+                "symlink" => FileMode::Symlink,
+                _ => FileMode::Regular,
+            };
+            Ok(TreeEntry {
+                name,
+                kind,
+                hash: Hash(entry_hash),
+                mode,
+            })
+        })
+        .map_err(|e| OakError::Database(e.to_string()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| OakError::Database(e.to_string()))?;
+
+    // Re-sort to match Tree::new canonical ordering (PK guarantees uniqueness,
+    // not row order).
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Tree {
+        hash: hash.clone(),
+        entries,
+    })
+}
 
 fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
@@ -348,6 +465,143 @@ impl SqliteRepository {
         drop(conn);
         BulkImporter::open(Path::new(&path), batch_size)
     }
+
+    /// One-shot storage compaction. Converts the database to the compact
+    /// on-disk format and reclaims the freed space:
+    ///   1. Backfills `trees.content` for every legacy tree (one still stored as
+    ///      `tree_entries` rows), verifying each reconstructed tree re-hashes to
+    ///      its key before writing.
+    ///   2. Drops the now-unused `tree_entries` table (only if every tree has
+    ///      `content`, so the fallback path is never needed again).
+    ///   3. Re-compresses legacy raw blobs (`codec = 0`) that actually shrink.
+    ///   4. `VACUUM`s to shrink the file on disk.
+    ///
+    /// Idempotent: a second run finds nothing to backfill/recompress and just
+    /// VACUUMs. `VACUUM` needs transient free disk roughly equal to the final
+    /// database size.
+    pub fn compact_storage(&self) -> Result<CompactStats> {
+        let mut conn = self.conn.lock().unwrap();
+
+        // 1. Backfill legacy trees (content IS NULL) from tree_entries.
+        let legacy_trees: Vec<String> = {
+            let table = table_exists(&conn, "tree_entries")
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            if !table {
+                Vec::new() // already compacted away
+            } else {
+                let mut stmt = conn
+                    .prepare("SELECT hash FROM trees WHERE content IS NULL")
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| OakError::Database(e.to_string()))?
+            }
+        };
+
+        let mut trees_backfilled = 0u64;
+        if !legacy_trees.is_empty() {
+            let tx = conn
+                .transaction()
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            for h in &legacy_trees {
+                let hash = Hash(h.clone());
+                let tree = read_tree_entries(&tx, &hash)?;
+                // Integrity: the reconstructed tree must re-hash to its key.
+                if hash_bytes(&tree.canonical_bytes()) != hash {
+                    return Err(OakError::Database(format!(
+                        "tree {h} failed integrity check during compaction"
+                    )));
+                }
+                let content = zstd_compress(&tree.canonical_bytes())?;
+                tx.execute(
+                    "UPDATE trees SET content = ?2 WHERE hash = ?1",
+                    params![h, content],
+                )
+                .map_err(|e| OakError::Database(e.to_string()))?;
+                trees_backfilled += 1;
+            }
+            tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        }
+
+        // 2. Drop tree_entries once every tree has content.
+        let remaining_null: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM trees WHERE content IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tree_entries_dropped = if remaining_null == 0
+            && table_exists(&conn, "tree_entries").map_err(|e| OakError::Database(e.to_string()))?
+        {
+            conn.execute_batch("DROP TABLE IF EXISTS tree_entries;")
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            true
+        } else {
+            false
+        };
+
+        // 3. Re-compress legacy raw blobs that shrink.
+        let raw_blobs: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT hash FROM blobs WHERE codec = 0")
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| OakError::Database(e.to_string()))?
+        };
+
+        let mut blobs_recompressed = 0u64;
+        if !raw_blobs.is_empty() {
+            let tx = conn
+                .transaction()
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            for h in &raw_blobs {
+                let content: Vec<u8> = tx
+                    .query_row(
+                        "SELECT content FROM blobs WHERE hash = ?1",
+                        params![h],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+                let compressed = zstd_compress(&content)?;
+                if compressed.len() < content.len() {
+                    tx.execute(
+                        "UPDATE blobs SET content = ?2, codec = 1 WHERE hash = ?1",
+                        params![h, compressed],
+                    )
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+                    blobs_recompressed += 1;
+                }
+            }
+            tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        }
+
+        // 4. VACUUM (must run outside any transaction) to reclaim freed pages.
+        conn.execute_batch("VACUUM;")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+
+        Ok(CompactStats {
+            trees_backfilled,
+            tree_entries_dropped,
+            blobs_recompressed,
+        })
+    }
+}
+
+/// Outcome of [`SqliteRepository::compact_storage`].
+#[derive(Debug, Clone, Default)]
+pub struct CompactStats {
+    /// Legacy trees converted from `tree_entries` rows to `trees.content`.
+    pub trees_backfilled: u64,
+    /// Whether the `tree_entries` table was dropped (all trees now compact).
+    pub tree_entries_dropped: bool,
+    /// Legacy raw blobs re-compressed with zstd.
+    pub blobs_recompressed: u64,
 }
 
 /// Bulk-write helper for git import (and similar one-shot replays).
@@ -395,10 +649,11 @@ impl BulkImporter {
     /// Hash and insert a blob's content into the open batch.
     pub fn put_blob(&mut self, content: Vec<u8>) -> Result<Hash> {
         let blob = Blob::new(content);
+        let (stored, codec) = encode_blob(&blob.content)?;
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO blobs (hash, content, size) VALUES (?1, ?2, ?3)",
-                params![blob.hash.as_str(), blob.content, blob.size as i64],
+                "INSERT OR IGNORE INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)",
+                params![blob.hash.as_str(), stored.as_ref(), blob.size as i64, codec],
             )
             .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(blob.hash)
@@ -414,32 +669,7 @@ impl BulkImporter {
             if !self.tree_cache.insert(tree.hash.clone()) {
                 continue;
             }
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO trees (hash) VALUES (?1)",
-                    params![tree.hash.as_str()],
-                )
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            for entry in &tree.entries {
-                let mode_str = match (entry.kind, entry.mode) {
-                    (TreeEntryKind::Tree, _) => "tree",
-                    (TreeEntryKind::Blob, FileMode::Regular) => "regular",
-                    (TreeEntryKind::Blob, FileMode::Executable) => "executable",
-                    (TreeEntryKind::Blob, FileMode::Symlink) => "symlink",
-                };
-                self.conn
-                    .execute(
-                        "INSERT OR IGNORE INTO tree_entries (tree_hash, name, kind, hash, mode) VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            tree.hash.as_str(),
-                            entry.name,
-                            entry.kind.as_str(),
-                            entry.hash.as_str(),
-                            mode_str,
-                        ],
-                    )
-                    .map_err(|e| OakError::Database(e.to_string()))?;
-            }
+            insert_tree_row(&self.conn, tree)?;
         }
         Ok(built.root_hash)
     }
@@ -529,9 +759,10 @@ impl Drop for BulkImporter {
 impl Repository for SqliteRepository {
     fn store_blob(&self, blob: &Blob) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let (stored, codec) = encode_blob(&blob.content)?;
         conn.execute(
-            "INSERT OR IGNORE INTO blobs (hash, content, size) VALUES (?1, ?2, ?3)",
-            params![blob.hash.as_str(), blob.content, blob.size as i64],
+            "INSERT OR IGNORE INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)",
+            params![blob.hash.as_str(), stored.as_ref(), blob.size as i64, codec],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(())
@@ -539,20 +770,23 @@ impl Repository for SqliteRepository {
 
     fn get_blob(&self, hash: &Hash) -> Result<Option<Blob>> {
         let conn = self.conn.lock().unwrap();
-        let result: Option<(Vec<u8>, i64)> = conn
+        let result: Option<(Vec<u8>, i64, i64)> = conn
             .query_row(
-                "SELECT content, size FROM blobs WHERE hash = ?1",
+                "SELECT content, size, codec FROM blobs WHERE hash = ?1",
                 params![hash.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|e| OakError::Database(e.to_string()))?;
 
-        Ok(result.map(|(content, size)| Blob {
-            hash: hash.clone(),
-            content,
-            size: size as u64,
-        }))
+        match result {
+            None => Ok(None),
+            Some((content, size, codec)) => Ok(Some(Blob {
+                hash: hash.clone(),
+                content: decode_blob(content, codec)?,
+                size: size as u64,
+            })),
+        }
     }
 
     fn has_blob(&self, hash: &Hash) -> Result<bool> {
@@ -600,31 +834,7 @@ impl Repository for SqliteRepository {
             .savepoint()
             .map_err(|e| OakError::Database(e.to_string()))?;
 
-        tx.execute(
-            "INSERT OR IGNORE INTO trees (hash) VALUES (?1)",
-            params![tree.hash.as_str()],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-
-        for entry in &tree.entries {
-            let mode_str = match (entry.kind, entry.mode) {
-                (TreeEntryKind::Tree, _) => "tree",
-                (TreeEntryKind::Blob, FileMode::Regular) => "regular",
-                (TreeEntryKind::Blob, FileMode::Executable) => "executable",
-                (TreeEntryKind::Blob, FileMode::Symlink) => "symlink",
-            };
-            tx.execute(
-                "INSERT OR IGNORE INTO tree_entries (tree_hash, name, kind, hash, mode) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    tree.hash.as_str(),
-                    entry.name,
-                    entry.kind.as_str(),
-                    entry.hash.as_str(),
-                    mode_str,
-                ],
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        }
+        insert_tree_row(&tx, tree)?;
 
         tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
         Ok(())
@@ -636,58 +846,25 @@ impl Repository for SqliteRepository {
         }
         let conn = self.conn.lock().unwrap();
 
-        let exists: bool = conn
+        // New format (migration 0008): a single compressed-content row.
+        // `content` is NULL for legacy trees still stored as tree_entries rows.
+        let row: Option<Option<Vec<u8>>> = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM trees WHERE hash = ?1)",
+                "SELECT content FROM trees WHERE hash = ?1",
                 params![hash.as_str()],
-                |row| row.get(0),
+                |r| r.get::<_, Option<Vec<u8>>>(0),
             )
+            .optional()
             .map_err(|e| OakError::Database(e.to_string()))?;
 
-        if !exists {
-            return Ok(None);
+        match row {
+            None => Ok(None), // no such tree
+            Some(Some(content)) => {
+                let raw = zstd_decompress(&content)?;
+                Ok(Some(Tree::from_canonical_bytes(hash.clone(), &raw)?))
+            }
+            Some(None) => Ok(Some(read_tree_entries(&conn, hash)?)), // legacy fallback
         }
-
-        let mut stmt = conn
-            .prepare("SELECT name, kind, hash, mode FROM tree_entries WHERE tree_hash = ?1")
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        let entries: Vec<TreeEntry> = stmt
-            .query_map(params![hash.as_str()], |row| {
-                let name: String = row.get(0)?;
-                let kind_str: String = row.get(1)?;
-                let entry_hash: String = row.get(2)?;
-                let mode_str: String = row.get(3)?;
-
-                let kind = match kind_str.as_str() {
-                    "tree" => TreeEntryKind::Tree,
-                    _ => TreeEntryKind::Blob,
-                };
-                let mode = match mode_str.as_str() {
-                    "executable" => FileMode::Executable,
-                    "symlink" => FileMode::Symlink,
-                    _ => FileMode::Regular,
-                };
-                Ok(TreeEntry {
-                    name,
-                    kind,
-                    hash: Hash(entry_hash),
-                    mode,
-                })
-            })
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        // Re-sort to match Tree::new canonical ordering. The PRIMARY KEY guarantees
-        // uniqueness but not the specific row order in the result.
-        let mut entries = entries;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-
-        Ok(Some(Tree {
-            hash: hash.clone(),
-            entries,
-        }))
     }
 
     fn has_tree(&self, hash: &Hash) -> Result<bool> {
@@ -727,31 +904,7 @@ impl Repository for SqliteRepository {
                 continue;
             }
 
-            tx.execute(
-                "INSERT OR IGNORE INTO trees (hash) VALUES (?1)",
-                params![tree.hash.as_str()],
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-            for entry in &tree.entries {
-                let mode_str = match (entry.kind, entry.mode) {
-                    (TreeEntryKind::Tree, _) => "tree",
-                    (TreeEntryKind::Blob, FileMode::Regular) => "regular",
-                    (TreeEntryKind::Blob, FileMode::Executable) => "executable",
-                    (TreeEntryKind::Blob, FileMode::Symlink) => "symlink",
-                };
-                tx.execute(
-                    "INSERT OR IGNORE INTO tree_entries (tree_hash, name, kind, hash, mode) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        tree.hash.as_str(),
-                        entry.name,
-                        entry.kind.as_str(),
-                        entry.hash.as_str(),
-                        mode_str,
-                    ],
-                )
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            }
+            insert_tree_row(&tx, tree)?;
         }
 
         tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
@@ -1509,30 +1662,7 @@ impl Repository for SqliteRepository {
             if already_present {
                 continue;
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO trees (hash) VALUES (?1)",
-                params![tree.hash.as_str()],
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-            for entry in &tree.entries {
-                let mode_str = match (entry.kind, entry.mode) {
-                    (TreeEntryKind::Tree, _) => "tree",
-                    (TreeEntryKind::Blob, FileMode::Regular) => "regular",
-                    (TreeEntryKind::Blob, FileMode::Executable) => "executable",
-                    (TreeEntryKind::Blob, FileMode::Symlink) => "symlink",
-                };
-                tx.execute(
-                    "INSERT OR IGNORE INTO tree_entries (tree_hash, name, kind, hash, mode) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        tree.hash.as_str(),
-                        entry.name,
-                        entry.kind.as_str(),
-                        entry.hash.as_str(),
-                        mode_str,
-                    ],
-                )
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            }
+            insert_tree_row(&tx, tree)?;
         }
 
         // Store commit + files
@@ -1641,6 +1771,166 @@ mod tests {
         let manifest = Manifest::new(entries);
         let walked_manifest = Manifest::new(walked);
         assert_eq!(manifest.hash, walked_manifest.hash);
+    }
+
+    #[test]
+    fn legacy_tree_entries_fallback() {
+        // A tree written in the pre-0008 format (trees.content NULL + per-entry
+        // tree_entries rows) must still read back correctly via get_tree's
+        // fallback, identically to the new compressed-content format.
+        let repo = SqliteRepository::in_memory().unwrap();
+        let entries = vec![
+            TreeEntry {
+                name: "a.txt".to_string(),
+                kind: TreeEntryKind::Blob,
+                hash: Hash::from_hex(&"a".repeat(64)).unwrap(),
+                mode: FileMode::Executable,
+            },
+            TreeEntry {
+                name: "sub".to_string(),
+                kind: TreeEntryKind::Tree,
+                hash: Hash::from_hex(&"b".repeat(64)).unwrap(),
+                mode: FileMode::Regular,
+            },
+        ];
+        let tree = Tree::new(entries);
+        {
+            let conn = repo.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO trees (hash) VALUES (?1)",
+                rusqlite::params![tree.hash.as_str()],
+            )
+            .unwrap();
+            for e in &tree.entries {
+                let mode_str = match (e.kind, e.mode) {
+                    (TreeEntryKind::Tree, _) => "tree",
+                    (TreeEntryKind::Blob, FileMode::Regular) => "regular",
+                    (TreeEntryKind::Blob, FileMode::Executable) => "executable",
+                    (TreeEntryKind::Blob, FileMode::Symlink) => "symlink",
+                };
+                conn.execute(
+                    "INSERT INTO tree_entries (tree_hash, name, kind, hash, mode) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![tree.hash.as_str(), e.name, e.kind.as_str(), e.hash.as_str(), mode_str],
+                )
+                .unwrap();
+            }
+        }
+        let got = repo.get_tree(&tree.hash).unwrap().unwrap();
+        assert_eq!(got.hash, tree.hash);
+        assert_eq!(got.canonical_bytes(), tree.canonical_bytes());
+    }
+
+    #[test]
+    fn compact_storage_backfills_drops_and_recompresses() {
+        let repo = SqliteRepository::in_memory().unwrap();
+
+        // A new-format tree via the normal write path (gets trees.content).
+        repo.store_blob(&Blob::from_str("x")).unwrap();
+        let new_root = repo
+            .put_tree(vec![ManifestEntry {
+                path: "dir/x.txt".to_string(),
+                blob_hash: Blob::from_str("x").hash,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+
+        // A legacy tree: content NULL + tree_entries rows.
+        let legacy = Tree::new(vec![TreeEntry {
+            name: "old.txt".to_string(),
+            kind: TreeEntryKind::Blob,
+            hash: Hash::from_hex(&"c".repeat(64)).unwrap(),
+            mode: FileMode::Regular,
+        }]);
+        // A legacy raw blob: codec 0, compressible.
+        let legacy_blob = Blob::from_str(&"zzzz ".repeat(80));
+        {
+            let conn = repo.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO trees (hash) VALUES (?1)",
+                rusqlite::params![legacy.hash.as_str()],
+            )
+            .unwrap();
+            for e in &legacy.entries {
+                conn.execute(
+                    "INSERT INTO tree_entries (tree_hash, name, kind, hash, mode) VALUES (?1, ?2, ?3, ?4, 'regular')",
+                    rusqlite::params![legacy.hash.as_str(), e.name, e.kind.as_str(), e.hash.as_str()],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, 0)",
+                rusqlite::params![
+                    legacy_blob.hash.as_str(),
+                    legacy_blob.content,
+                    legacy_blob.size as i64
+                ],
+            )
+            .unwrap();
+        }
+
+        let stats = repo.compact_storage().unwrap();
+        assert_eq!(stats.trees_backfilled, 1);
+        assert!(stats.tree_entries_dropped);
+        assert!(stats.blobs_recompressed >= 1);
+
+        // tree_entries table is gone.
+        {
+            let conn = repo.conn.lock().unwrap();
+            assert!(!table_exists(&conn, "tree_entries").unwrap());
+        }
+
+        // Both trees and both blobs still read correctly.
+        assert!(repo.get_tree(&new_root).unwrap().is_some());
+        let got_legacy = repo.get_tree(&legacy.hash).unwrap().unwrap();
+        assert_eq!(got_legacy.canonical_bytes(), legacy.canonical_bytes());
+        assert_eq!(
+            repo.get_blob(&legacy_blob.hash).unwrap().unwrap().content,
+            legacy_blob.content
+        );
+
+        // Idempotent: a second run is a no-op (plus a VACUUM).
+        let stats2 = repo.compact_storage().unwrap();
+        assert_eq!(stats2.trees_backfilled, 0);
+        assert_eq!(stats2.blobs_recompressed, 0);
+    }
+
+    #[test]
+    fn legacy_raw_blob_fallback() {
+        // A pre-0007 blob row (raw content, codec 0) must read back as plaintext
+        // even though new writes would have zstd-compressed it.
+        let repo = SqliteRepository::in_memory().unwrap();
+        let blob = Blob::from_str(&"hello world ".repeat(50)); // very compressible
+        {
+            let conn = repo.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, 0)",
+                rusqlite::params![blob.hash.as_str(), blob.content, blob.size as i64],
+            )
+            .unwrap();
+        }
+        let got = repo.get_blob(&blob.hash).unwrap().unwrap();
+        assert_eq!(got.content, blob.content);
+    }
+
+    #[test]
+    fn new_blob_compresses_and_roundtrips() {
+        // A compressible blob stored through the normal path is zstd-encoded
+        // (codec 1) yet returns identical plaintext.
+        let repo = SqliteRepository::in_memory().unwrap();
+        let blob = Blob::from_str(&"abcabcabc ".repeat(100));
+        repo.store_blob(&blob).unwrap();
+        let codec: i64 = {
+            let conn = repo.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT codec FROM blobs WHERE hash = ?1",
+                rusqlite::params![blob.hash.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(codec, 1, "compressible blob should store as zstd");
+        let got = repo.get_blob(&blob.hash).unwrap().unwrap();
+        assert_eq!(got.content, blob.content);
     }
 
     #[test]

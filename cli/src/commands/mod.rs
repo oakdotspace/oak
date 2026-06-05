@@ -196,6 +196,7 @@ pub mod hooks;
 pub mod init;
 pub mod log;
 pub mod login;
+pub mod maintenance;
 pub mod merge;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod mount;
