@@ -407,10 +407,6 @@ pub async fn fetch_and_store_blobs(
                             .acquire_owned()
                             .await
                             .map_err(|e| OakError::Http(e.to_string()))?;
-                        let group_bytes: u64 = group
-                            .iter()
-                            .map(|h| *sizes.get(h).unwrap_or(&0) as u64)
-                            .sum();
                         // The batch URL already carries the capability token in
                         // `?t=`; the Worker authorizes on that, no API key.
                         let t = std::time::Instant::now();
@@ -435,7 +431,19 @@ pub async fn fetch_and_store_blobs(
                         }
                         .await;
 
-                        match batch_result {
+                        // The batch endpoint can return HTTP 200 with only a
+                        // SUBSET of the requested hashes: each chunk is one R2
+                        // read inside the Worker, and a read that throws or
+                        // transiently fails is silently omitted from the framed
+                        // body (the Worker tolerates it by design). A whole-batch
+                        // failure (e.g. the CDN Worker threw — Cloudflare error
+                        // 1101) yields no chunks at all. Either way, recover every
+                        // hash the batch didn't return via its own cache-fronted
+                        // single-chunk GET — the same path the Worker serves one
+                        // R2 read at a time. Without this, omitted chunks slip
+                        // through to blob reassembly and surface as the misleading
+                        // "Missing chunk after download".
+                        let mut decoded = match batch_result {
                             Ok(decoded) => {
                                 output::vlog(&format!(
                                     "pull: batch of {} chunk(s) -> {} returned in {:.3}s",
@@ -443,46 +451,59 @@ pub async fn fetch_and_store_blobs(
                                     decoded.len(),
                                     t.elapsed().as_secs_f64(),
                                 ));
-                                pb.inc(group_bytes);
-                                Ok(decoded)
+                                decoded
                             }
-                            // The batch request failed (e.g. the CDN Worker threw
-                            // — Cloudflare error code 1101). Rather than abort the
-                            // whole pull, fall back to fetching each chunk in this
-                            // group individually via its own cache-fronted GET,
-                            // which the Worker serves one R2 read at a time.
-                            // Per-chunk failures are tolerated the same way the
-                            // batch endpoint omits missing hashes, so one bad
-                            // chunk can't take down the rest.
                             Err(e) => {
                                 output::vlog(&format!(
                                     "pull: batch of {} chunk(s) failed ({e}); \
                                      falling back to per-chunk GETs",
                                     group.len(),
                                 ));
-                                let mut decoded: ChunkBatch = Vec::with_capacity(group.len());
-                                for hash in &group {
-                                    let Some(durl) = urls.get(hash) else {
-                                        output::vlog(&format!(
-                                            "pull: no single-chunk URL for {}, skipping",
-                                            &hash[..hash.len().min(8)]
-                                        ));
-                                        continue;
-                                    };
-                                    match fetch_chunk_via_url(&client, durl).await {
-                                        Ok(bytes) => {
-                                            pb.inc(*sizes.get(hash).unwrap_or(&0) as u64);
-                                            decoded.push((hash.clone(), bytes));
-                                        }
-                                        Err(e) => output::vlog(&format!(
-                                            "pull: fallback GET for {} failed: {e}",
-                                            &hash[..hash.len().min(8)]
-                                        )),
+                                ChunkBatch::new()
+                            }
+                        };
+
+                        // Account progress for what the batch actually delivered,
+                        // then refetch the rest one GET at a time.
+                        let got: std::collections::HashSet<&str> =
+                            decoded.iter().map(|(h, _)| h.as_str()).collect();
+                        pb.inc(
+                            group
+                                .iter()
+                                .filter(|h| got.contains(h.as_str()))
+                                .map(|h| *sizes.get(h).unwrap_or(&0) as u64)
+                                .sum::<u64>(),
+                        );
+                        let missing: Vec<&String> =
+                            group.iter().filter(|h| !got.contains(h.as_str())).collect();
+                        if !missing.is_empty() {
+                            output::vlog(&format!(
+                                "pull: batch omitted {} of {} chunk(s); \
+                                 recovering via per-chunk GETs",
+                                missing.len(),
+                                group.len(),
+                            ));
+                            for hash in missing {
+                                let Some(durl) = urls.get(hash) else {
+                                    output::vlog(&format!(
+                                        "pull: no single-chunk URL for {}, skipping",
+                                        &hash[..hash.len().min(8)]
+                                    ));
+                                    continue;
+                                };
+                                match fetch_chunk_via_url(&client, durl).await {
+                                    Ok(bytes) => {
+                                        pb.inc(*sizes.get(hash).unwrap_or(&0) as u64);
+                                        decoded.push((hash.clone(), bytes));
                                     }
+                                    Err(e) => output::vlog(&format!(
+                                        "pull: fallback GET for {} failed: {e}",
+                                        &hash[..hash.len().min(8)]
+                                    )),
                                 }
-                                Ok(decoded)
                             }
                         }
+                        Ok(decoded)
                     });
                 }
                 while let Some(res) = batch_set.join_next().await {
@@ -502,8 +523,38 @@ pub async fn fetch_and_store_blobs(
             }
         }
 
+        // Integrity gate: every chunk we set out to download must now be in
+        // local storage before we reassemble blobs from it. The batch endpoint
+        // can return a 200 with a partial set and the per-chunk recovery above
+        // can itself fail; proceeding with gaps is what produced the misleading
+        // "Server error: Missing chunk after download" at reassembly time. Fail
+        // here instead, with the real cause and an actionable, retryable message.
+        // Same-connection reads see the open bulk transaction's writes, so no
+        // flush is needed for `has_chunk` to observe what we just stored.
+        let mut still_missing: Vec<&String> = Vec::new();
+        for h in &all_missing_hashes {
+            if !repo.has_chunk(&Hash(h.clone()))? {
+                still_missing.push(h);
+            }
+        }
+        if !still_missing.is_empty() {
+            pb.finish_and_clear();
+            let sample = &still_missing[0][..still_missing[0].len().min(12)];
+            return Err(OakError::Server(format!(
+                "{} of {} chunk(s) could not be downloaded (e.g. {sample}…). The chunk \
+                 CDN batch endpoint returned an incomplete response and the per-chunk \
+                 fallback also failed — this is usually transient, so retry the command. \
+                 (Run with OAK_VERBOSE=1 to see which chunks failed.)",
+                still_missing.len(),
+                all_missing_hashes.len(),
+            )));
+        }
+
         pb.finish_and_clear();
-        output::success(&format!("Downloaded {chunk_count} chunk(s)"));
+        output::success(&format!(
+            "Downloaded {} chunk(s)",
+            all_missing_hashes.len()
+        ));
     }
 
     // Reassemble every blob from its (now-local) chunks and write the
