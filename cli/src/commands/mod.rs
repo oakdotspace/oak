@@ -61,25 +61,25 @@ impl Drop for BulkTxn<'_> {
     }
 }
 
-/// Parse an `owner/name` spec into its two parts. Rejects specs without a `/`,
-/// or with empty owner / name segments.
+/// Parse an `org/repo` spec into its two parts. Rejects specs without a `/`,
+/// or with empty org / repo segments.
 pub fn parse_owner_repo(spec: &str) -> Result<(String, String)> {
     let spec = spec.trim();
     let (owner, name) = spec.split_once('/').ok_or_else(|| {
         OakError::Server(format!(
-            "Expected owner/repo format (e.g. oak/testrepo), got '{spec}'"
+            "Expected org/repo format (e.g. oak/testrepo), got '{spec}'"
         ))
     })?;
     let owner = owner.trim();
     let name = name.trim();
     if owner.is_empty() || name.is_empty() {
         return Err(OakError::Server(format!(
-            "Invalid owner/repo spec '{spec}': both segments are required"
+            "Invalid org/repo spec '{spec}': both segments are required"
         )));
     }
     if name.contains('/') {
         return Err(OakError::Server(format!(
-            "Invalid owner/repo spec '{spec}': repo name cannot contain '/'"
+            "Invalid org/repo spec '{spec}': repo name cannot contain '/'"
         )));
     }
     Ok((owner.to_string(), name.to_string()))
@@ -128,13 +128,13 @@ where
 pub fn read_repo_identity(repo: &dyn Repository) -> Result<(String, String)> {
     let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
         OakError::Server(
-            "Repository metadata missing owner; re-clone with `oak clone <owner>/<repo>`"
+            "Repository metadata missing owner; re-clone with `oak clone <org>/<repo>`"
                 .to_string(),
         )
     })?;
     let name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
         OakError::Server(
-            "Repository metadata missing repo name; re-clone with `oak clone <owner>/<repo>`"
+            "Repository metadata missing repo name; re-clone with `oak clone <org>/<repo>`"
                 .to_string(),
         )
     })?;

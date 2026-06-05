@@ -693,7 +693,7 @@ pub(crate) async fn merge_to_main_via_server(
     })?;
     let repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
         OakError::Server(
-            "Repository metadata missing repo name; re-clone with `oak clone <owner>/<repo>`."
+            "Repository metadata missing repo name; re-clone with `oak clone <org>/<repo>`."
                 .to_string(),
         )
     })?;

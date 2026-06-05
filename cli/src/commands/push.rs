@@ -125,14 +125,14 @@ pub async fn run(
     let (owner, repo_name) = if let Some(owner) = owner_meta {
         let name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
             OakError::Server(
-                "Repository metadata missing repo name; re-clone with `oak clone <owner>/<repo>`"
+                "Repository metadata missing repo name; re-clone with `oak clone <org>/<repo>`"
                     .to_string(),
             )
         })?;
         (owner, name)
     } else if let Some(spec) = repo_spec {
-        // `--repo owner/name` (or OAK_REPO): link non-interactively. The repo
-        // is auto-created on the server when the push 404s; OWNER must be an
+        // `--repo org/repo` (or OAK_REPO): link non-interactively. The repo
+        // is auto-created on the server when the push 404s; ORG must be an
         // existing org slug.
         link_remote_identity(&repo, remote_url, spec)?
     } else {
@@ -1252,9 +1252,9 @@ struct OrganizationListResp {
     organizations: Vec<OrganizationItem>,
 }
 
-/// Non-interactive first-push linking from `--repo OWNER/NAME` (or `OAK_REPO`).
+/// Non-interactive first-push linking from `--repo ORG/REPO` (or `OAK_REPO`).
 /// Parses and validates the spec, persists `RepoOwner` + `RepoName`, and lets
-/// the downstream push auto-create the repo on the server when it 404s. OWNER
+/// the downstream push auto-create the repo on the server when it 404s. ORG
 /// must already be an organization slug you can push to.
 fn link_remote_identity(
     repo: &SqliteRepository,
@@ -1263,7 +1263,7 @@ fn link_remote_identity(
 ) -> Result<(String, String)> {
     let (owner, name) = spec.split_once('/').ok_or_else(|| {
         OakError::Server(format!(
-            "--repo expects OWNER/NAME (got '{spec}'). Example: --repo my-org/my-repo"
+            "--repo expects ORG/REPO (got '{spec}'). Example: --repo my-org/my-repo"
         ))
     })?;
     let owner = owner.trim();
@@ -1276,7 +1276,7 @@ fn link_remote_identity(
         || owner.contains(' ')
     {
         return Err(OakError::Server(format!(
-            "Invalid --repo value '{spec}'. Use OWNER/NAME with no spaces; NAME may not contain '/' or '\\'."
+            "Invalid --repo value '{spec}'. Use ORG/REPO with no spaces; REPO may not contain '/' or '\\'."
         )));
     }
 
@@ -1300,8 +1300,8 @@ async fn setup_remote_identity(
     if !is_interactive() {
         return Err(OakError::Server(format!(
             "This repository isn't linked to a remote, and there's no terminal for the \
-             interactive org picker. Re-run with `oak push --repo <owner>/<name>` (or set \
-             OAK_REPO=<owner>/<name>), where <owner> is an existing organization slug on \
+             interactive org picker. Re-run with `oak push --repo <org>/<repo>` (or set \
+             OAK_REPO=<org>/<repo>), where <org> is an existing organization slug on \
              {remote}. Create the org first on {remote} if you don't have one yet."
         )));
     }

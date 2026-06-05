@@ -171,11 +171,11 @@ enum Commands {
         #[arg(short, long)]
         force: bool,
 
-        /// Link a not-yet-linked repo to OWNER/NAME without the interactive
-        /// org picker. OWNER must be an existing organization slug; the repo
+        /// Link a not-yet-linked repo to ORG/REPO without the interactive
+        /// org picker. ORG must be an existing organization slug; the repo
         /// is created on the server if it doesn't exist. Lets scripted /
         /// agent pushes (no TTY) link a fresh repo on first push.
-        #[arg(long = "repo", value_name = "OWNER/NAME", env = "OAK_REPO")]
+        #[arg(long = "repo", value_name = "ORG/REPO", env = "OAK_REPO")]
         repo: Option<String>,
     },
 
@@ -226,9 +226,10 @@ enum Commands {
         #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
         remote: String,
 
-        /// Repository spec in `owner/name` form (e.g. `oak/oak`). A bare
-        /// `name` is allowed when logged in — it defaults to your personal
-        /// organization (your username as owner). Omit to search and pick.
+        /// Repository spec in `org/repo` form (e.g. `oak/oak`). A bare
+        /// `repo` is allowed when logged in — it defaults to your personal
+        /// organization (your username as org). Omit to search and pick.
+        #[arg(value_name = "ORG/REPO")]
         name: Option<String>,
 
         /// Destination directory. Defaults to the repo name in the current
@@ -340,10 +341,10 @@ enum Commands {
     ///
     /// Forms:
     ///   oak mount                  mount every repo you can see under
-    ///                              ~/oaktree/<owner>/<repo>
-    ///   oak mount <owner>          mount every repo in that org under ~/oaktree
-    ///   oak mount <owner>/<repo>   mount that repo at ./<repo>
-    ///   oak mount <owner>/<repo> <dest>   mount that repo at <dest>
+    ///                              ~/oaktree/<org>/<repo>
+    ///   oak mount <org>            mount every repo in that org under ~/oaktree
+    ///   oak mount <org>/<repo>     mount that repo at ./<repo>
+    ///   oak mount <org>/<repo> <dest>   mount that repo at <dest>
     ///
     /// Inside a mount, the normal commands (`oak status`, `oak commit`,
     /// `oak push`, …) operate on the virtual branch. Use `oak mount list` to
@@ -357,11 +358,12 @@ enum Commands {
         #[command(subcommand)]
         action: Option<MountCommands>,
 
-        /// What to mount: `<owner>` (every repo in the org) or
-        /// `<owner>/<repo>` (one repo). Omit to mount every repo you can see.
+        /// What to mount: `<org>` (every repo in the org) or
+        /// `<org>/<repo>` (one repo). Omit to mount every repo you can see.
+        #[arg(value_name = "ORG/REPO")]
         spec: Option<String>,
 
-        /// Destination directory for a single `<owner>/<repo>` mount.
+        /// Destination directory for a single `<org>/<repo>` mount.
         /// Defaults to `./<repo>`.
         dest: Option<PathBuf>,
 
@@ -389,7 +391,8 @@ enum SpaceCommands {
     /// a `CLAUDE.md` pointer, and a `.claude/settings.json` that wires Claude
     /// Code's worktree hooks to `oak mount`.
     New {
-        /// Repository spec in `owner/repo` form (e.g. `oak/oak`).
+        /// Repository spec in `org/repo` form (e.g. `oak/oak`).
+        #[arg(value_name = "ORG/REPO")]
         spec: String,
 
         /// Directory to create the space in. Defaults to `./<repo>`.
@@ -436,7 +439,7 @@ enum MountCommands {
         #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
         remote: String,
 
-        /// Repository spec in `organization/repo` form (e.g. `oak/oak`)
+        /// Repository spec in `org/repo` form (e.g. `oak/oak`)
         spec: String,
 
         /// Destination directory to mount onto. Created if it doesn't exist.
@@ -456,7 +459,7 @@ enum MountCommands {
         #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
         remote: String,
 
-        /// Repository spec in `organization/repo` form (e.g. `oak/oak`)
+        /// Repository spec in `org/repo` form (e.g. `oak/oak`)
         spec: String,
     },
 
@@ -487,12 +490,12 @@ enum SiteCommands {
     /// Enable Pages-style hosting for an organization, serving the chosen
     /// repo's `main` branch at <organization>.<base_domain>/. Defaults:
     /// source=/. From inside a checkout, the repo and organization are
-    /// inferred from the cwd; pass --repo owner/name to override.
+    /// inferred from the cwd; pass --repo org/repo to override.
     Enable {
-        /// Repo to publish (owner/name). Defaults to the repo for the
-        /// current directory. The owner is the organization whose site is
+        /// Repo to publish (org/repo). Defaults to the repo for the
+        /// current directory. The org is the organization whose site is
         /// being configured.
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "ORG/REPO")]
         repo: Option<String>,
         /// Remote server URL
         #[arg(long, env = "OAK_REMOTE")]
@@ -1170,7 +1173,7 @@ fn print_help() {
     // `println!()`s between groups.
     print_group("Start a repo");
     print_cmd("init", "[PATH]", "Initialize a repository");
-    print_cmd("clone", "[OWNER/NAME]", "Clone a repo, or pick one");
+    print_cmd("clone", "[ORG/REPO]", "Clone a repo, or pick one");
 
     print_group("Snapshot changes");
     print_cmd("status", "", "Show working tree status");
@@ -1204,7 +1207,7 @@ fn print_help() {
     print_cmd("login", "[-r URL]", "Log in to an Oak server");
     print_cmd(
         "push",
-        "[-r URL] [-f] [--repo OWNER/NAME]",
+        "[-r URL] [-f] [--repo ORG/REPO]",
         "Push commits to the remote",
     );
     print_cmd(
@@ -1220,14 +1223,14 @@ fn print_help() {
         println!("\n{WHITE}{BOLD}Mount{RESET}  {DIM}(virtual filesystem){RESET}");
         print_cmd(
             "mount",
-            "OWNER/REPO [DEST]",
+            "ORG/REPO [DEST]",
             "Mount a repo as a lazy virtual filesystem",
         );
         print_sub("list", "List active mounts");
         print_sub("end [DEST] [-f]", "Unmount, drop state, and remove the dir");
         print_cmd(
             "space",
-            "new SPEC [DIR]",
+            "new ORG/REPO [DIR]",
             "Scaffold an agent space (one mount per task)",
         );
         print_sub("clean [DIR] [-f]", "Tear down finished mounts in a space");

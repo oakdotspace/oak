@@ -333,14 +333,14 @@ pub async fn clone_repo(remote: &str, spec: &str, dest: &Path, shallow: bool) ->
         spec.to_string()
     } else if spec.is_empty() {
         return Err(OakError::Server(
-            "Repository spec is empty; expected '<repo>' or '<owner>/<repo>'".to_string(),
+            "Repository spec is empty; expected '<repo>' or '<org>/<repo>'".to_string(),
         ));
     } else {
         match super::credentials::get_username_for_server(remote) {
             Some(username) => format!("{username}/{spec}"),
             None => {
                 return Err(OakError::Server(format!(
-                    "No login for {remote}; run `oak login` first, or specify the owner explicitly (e.g. `oak clone <owner>/{spec}`)"
+                    "No login for {remote}; run `oak login` first, or specify the org explicitly (e.g. `oak clone <org>/{spec}`)"
                 )));
             }
         }
@@ -355,12 +355,12 @@ pub async fn clone_repo(remote: &str, spec: &str, dest: &Path, shallow: bool) ->
 
     if owner.is_empty() || name.is_empty() {
         return Err(OakError::Server(format!(
-            "Invalid spec '{spec}': expected owner/repo"
+            "Invalid spec '{spec}': expected org/repo"
         )));
     }
     if subpath.is_some() {
         return Err(OakError::Server(format!(
-            "Invalid spec '{spec}': path-scoped clones are no longer supported — clone the whole repo with owner/repo"
+            "Invalid spec '{spec}': path-scoped clones are no longer supported — clone the whole repo with org/repo"
         )));
     }
 
