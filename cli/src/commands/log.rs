@@ -284,7 +284,9 @@ impl App {
 /// while building, avoiding a partial-borrow conflict.
 fn build_detail(commits: &[Commit], ctx: &RepoContext, commit_idx: usize) -> Vec<Line<'static>> {
     let commit = &commits[commit_idx];
-    let label = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let label = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
 
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(vec![
@@ -713,10 +715,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                     format!("{} ", c.hash.short()),
                     Style::default().fg(Color::Yellow),
                 ),
-                Span::styled(
-                    c.author.clone(),
-                    Style::default().fg(Color::DarkGray),
-                ),
+                Span::styled(c.author.clone(), Style::default().fg(Color::DarkGray)),
             ]))
         })
         .collect();

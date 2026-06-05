@@ -128,8 +128,7 @@ where
 pub fn read_repo_identity(repo: &dyn Repository) -> Result<(String, String)> {
     let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
         OakError::Server(
-            "Repository metadata missing owner; re-clone with `oak clone <org>/<repo>`"
-                .to_string(),
+            "Repository metadata missing owner; re-clone with `oak clone <org>/<repo>`".to_string(),
         )
     })?;
     let name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
