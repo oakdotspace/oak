@@ -46,6 +46,11 @@ pub mod server;
 /// (`FSShortName`). `mount -t OakFS …` selects it.
 pub const FS_SHORT_NAME: &str = "OakFS";
 
+/// The OakFS FSKit extension's bundle id, as registered with `pluginkit`. Used
+/// to verify registration positively (`pluginkit -m -i <id>`) when a mount
+/// fails, instead of inferring an extension problem from a generic error.
+pub const EXTENSION_BUNDLE_ID: &str = "com.oakvcs.mount.Extension";
+
 /// A live FSKit mount: the daemon-side IPC server plus the mounted volume.
 pub struct FskitMount {
     ipc: ipc::IpcServer,
@@ -275,13 +280,60 @@ fn run_mount(mount_point: &Path, state_dir: &Path, mount_id: &str, sock: &Path) 
         stderr.trim()
     ));
 
+    // The mount(2) syscall itself failing with EPERM ("Operation not permitted")
+    // is NOT an extension problem: the unified log shows the whole FSKit pipeline
+    // (Probe, loadResource, activateVolume, getRootFileHandle) succeed and the
+    // appex launch+connect, and only the final `mount(2)` returns errno 1. The
+    // usual cause is macOS refusing to mount a filesystem into a TCC-protected
+    // folder (~/Documents, ~/Desktop, ~/Downloads, iCloud Drive) unless the
+    // responsible terminal has Full Disk Access. Catch this first so we don't
+    // send the user down the extension-registration rabbit hole.
+    if stderr.contains("Operation not permitted") {
+        if let Some(label) = protected_dir_label(mount_point) {
+            return Err(OakError::Server(format!(
+                "Can't mount into {dest}: macOS blocks mounting a filesystem into \
+                 {label} (a privacy-protected folder).\n\
+                 Either mount somewhere else (e.g. ~/oaktree/...) or grant your \
+                 terminal Full Disk Access in\n\
+                 System Settings → Privacy & Security → Full Disk Access, then \
+                 fully quit and reopen the terminal.\n\
+                 (mount exited {code:?}: {stderr})",
+                dest = mount_point.display(),
+                stderr = stderr.trim(),
+            )));
+        }
+        // EPERM into a path we don't recognize as protected: still a
+        // privacy/permissions block from the kernel, not a missing extension.
+        // Full Disk Access (or a different destination) is the fix.
+        return Err(OakError::Server(format!(
+            "Can't mount at {dest}: macOS refused the mount with \"Operation not \
+             permitted\".\n\
+             This is a privacy/permissions block, not a problem with the OakFS \
+             extension. Try mounting under\n\
+             your home directory (e.g. ~/oaktree/...), or grant your terminal Full \
+             Disk Access in System Settings →\n\
+             Privacy & Security → Full Disk Access, then fully quit and reopen the \
+             terminal.\n\
+             (mount exited {code:?}: {stderr})",
+            dest = mount_point.display(),
+            stderr = stderr.trim(),
+        )));
+    }
+
+    // Not an EPERM mount refusal, so this looks like a genuine FSKit
+    // extension-discovery failure. Ask pluginkit positively whether the
+    // extension is registered/enabled rather than guessing from stderr alone.
+    let state = extension_registration();
+    output::vlog(&format!("fskit: pluginkit extension state = {state:?}"));
+
     // When FSKit *recognizes* the module but it's toggled off, mount prints
     // "Module <id> is disabled!" — the clean, unambiguous "go enable it" case.
-    // (If instead you see "No extension with fsShortName" / a bare "Unable to
-    // invoke task" with the module NOT recognized, the extension's Info.plist is
-    // malformed — every FSKit key must be nested inside EXAppExtensionAttributes;
-    // see macos/OakFS/project.yml.)
-    if stderr.contains("is disabled") {
+    // pluginkit's `-` flag reports the same condition even when mount's wording
+    // differs. (If instead you see "No extension with fsShortName" / a bare
+    // "Unable to invoke task" with the module NOT recognized, the extension's
+    // Info.plist is malformed — every FSKit key must be nested inside
+    // EXAppExtensionAttributes; see macos/OakFS/project.yml.)
+    if stderr.contains("is disabled") || state == ExtensionState::Disabled {
         return Err(OakError::Server(format!(
             "Could not mount: the OakFS file-system extension is installed but disabled.\n\
              Enable it in System Settings → General → Login Items & Extensions →\n\
@@ -291,18 +343,19 @@ fn run_mount(mount_point: &Path, state_dir: &Path, mount_id: &str, sock: &Path) 
         )));
     }
     // Other extension-discovery failures: not installed, not registered, or a
-    // malformed Info.plist. Point at the same place plus the diagnostic command.
-    if stderr.contains("unknown")
+    // malformed Info.plist. Either pluginkit positively says it isn't registered,
+    // or mount emitted a discovery-style error. Point at the registration fix.
+    if state == ExtensionState::NotRegistered
+        || stderr.contains("unknown")
         || stderr.contains("not supported")
         || stderr.contains("Unable to invoke task")
-        || stderr.contains("Operation not permitted")
         || stderr.contains(FS_SHORT_NAME)
     {
         return Err(OakError::Server(format!(
             "Could not mount: the OakFS file-system extension isn't available.\n\
              Open \"Oak Mounter\" once to register it, then enable OakFS in System\n\
              Settings → General → Login Items & Extensions → File System Extensions.\n\
-             Verify it's registered with: pluginkit -m -i com.oakvcs.mount.Extension\n\
+             Verify it's registered with: pluginkit -m -i {EXTENSION_BUNDLE_ID}\n\
              (mount exited {code:?}: {})",
             stderr.trim()
         )));
@@ -311,6 +364,89 @@ fn run_mount(mount_point: &Path, state_dir: &Path, mount_id: &str, sock: &Path) 
         "/sbin/mount failed (exit {code:?}): {}",
         stderr.trim()
     )))
+}
+
+/// macOS TCC-protected directories: the OS refuses to mount a filesystem into
+/// one of these (errno EPERM from `mount(2)`) unless the responsible process —
+/// the terminal — has Full Disk Access. Returns a short human label for the
+/// matched location, or `None` if `dest` is not under a known protected dir.
+fn protected_dir_label(dest: &Path) -> Option<&'static str> {
+    let home = dirs::home_dir()?;
+    let candidates: [(PathBuf, &'static str); 4] = [
+        (home.join("Documents"), "~/Documents"),
+        (home.join("Desktop"), "~/Desktop"),
+        (home.join("Downloads"), "~/Downloads"),
+        // ~/Library/Mobile Documents is the on-disk root of iCloud Drive.
+        (
+            home.join("Library").join("Mobile Documents"),
+            "iCloud Drive",
+        ),
+    ];
+    let abs = resolve_existing_abs(dest);
+    candidates
+        .iter()
+        .find(|(root, _)| abs.starts_with(root))
+        .map(|(_, label)| *label)
+}
+
+/// Best-effort absolute, symlink-resolved form of `dest`. The mount point itself
+/// may not exist yet, so fall back to canonicalizing its nearest existing
+/// ancestor and re-joining the remainder (this also resolves `~/Documents` if it
+/// is a symlink). Returns `dest` unchanged if nothing can be resolved.
+fn resolve_existing_abs(dest: &Path) -> PathBuf {
+    if let Ok(c) = dest.canonicalize() {
+        return c;
+    }
+    let mut tail = PathBuf::new();
+    let mut cur = dest;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail = Path::new(name).join(&tail);
+        }
+        if let Ok(c) = parent.canonicalize() {
+            return c.join(tail);
+        }
+        cur = parent;
+    }
+    dest.to_path_buf()
+}
+
+/// Registration state of the OakFS FSKit extension, as reported by `pluginkit`.
+#[derive(Debug, PartialEq, Eq)]
+enum ExtensionState {
+    /// Registered with macOS (pluginkit lists it, flag is not `-`).
+    Registered,
+    /// Registered but disabled by the user (pluginkit flag `-`).
+    Disabled,
+    /// pluginkit knows of no plugin with our bundle id.
+    NotRegistered,
+    /// pluginkit couldn't be run or produced output we don't recognize.
+    Unknown,
+}
+
+/// Query `pluginkit` for the OakFS extension so a registration problem can be
+/// reported positively instead of guessed from a generic mount failure.
+/// `pluginkit -m -i <id>` prints one line per matching plugin, prefixed by a
+/// state flag (`+`/`=` enabled, `-` disabled); no match (and a nonzero exit)
+/// means it isn't registered.
+fn extension_registration() -> ExtensionState {
+    let out = match Command::new("pluginkit")
+        .args(["-m", "-i", EXTENSION_BUNDLE_ID])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return ExtensionState::Unknown,
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    match stdout.lines().find(|l| l.contains(EXTENSION_BUNDLE_ID)) {
+        // The flag is the first non-space character of the listing line.
+        Some(line) => match line.trim_start().chars().next() {
+            Some('-') => ExtensionState::Disabled,
+            Some(_) => ExtensionState::Registered,
+            None => ExtensionState::Unknown,
+        },
+        None => ExtensionState::NotRegistered,
+    }
 }
 
 /// Unmount the volume. `umount` works for FSKit mounts owned by the calling
@@ -339,4 +475,46 @@ fn unmount(mount_point: &Path) -> Result<()> {
         "umount failed: {}",
         stderr.trim()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_dirs_are_recognized() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        assert_eq!(
+            protected_dir_label(&home.join("Documents").join("oak")),
+            Some("~/Documents")
+        );
+        assert_eq!(
+            protected_dir_label(&home.join("Desktop").join("x")),
+            Some("~/Desktop")
+        );
+        assert_eq!(
+            protected_dir_label(&home.join("Downloads")),
+            Some("~/Downloads")
+        );
+        assert_eq!(
+            protected_dir_label(&home.join("Library").join("Mobile Documents").join("repo")),
+            Some("iCloud Drive")
+        );
+    }
+
+    #[test]
+    fn unprotected_dirs_are_not_flagged() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        // The canonical recommended location and a non-protected ~/Library path.
+        assert_eq!(protected_dir_label(&home.join("oaktree").join("a/b")), None);
+        assert_eq!(
+            protected_dir_label(&home.join("Library").join("Caches")),
+            None
+        );
+        assert_eq!(protected_dir_label(Path::new("/tmp/oakmnt")), None);
+    }
 }
