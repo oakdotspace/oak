@@ -874,11 +874,14 @@ async fn push_async_with_endpoint(
                     let t_chunk = std::time::Instant::now();
 
                     if let Some(url) = upload_url {
-                        // Upload directly to R2 via presigned URL
+                        // Upload directly to R2 via presigned URL. The server
+                        // never sees these bytes (so can't compress them for
+                        // us); compress here. Download paths detect-and-decode.
+                        let body = oak_core::chunk_encode(&data);
                         let resp = client
                             .put(&url)
                             .header("content-type", "application/octet-stream")
-                            .body(data)
+                            .body(body)
                             .send()
                             .await
                             .map_err(|e| OakError::Http(e.to_string()))?;

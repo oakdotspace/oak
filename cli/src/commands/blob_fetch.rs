@@ -407,8 +407,11 @@ pub async fn ensure_blobs_local(
 
         for chunk in dl.chunks {
             if let Some(content) = chunk.content {
-                // Inline content — store immediately, no task needed.
-                repo.store_chunk(&Hash(chunk.hash), &content)?;
+                // Inline content — store immediately, no task needed. R2 chunks
+                // may be zstd-compressed; decode (raw passes through).
+                let chunk_hash = Hash(chunk.hash);
+                let content = oak_core::chunk_decode(content, &chunk_hash);
+                repo.store_chunk(&chunk_hash, &content)?;
             } else if let Some(url) = chunk.download_url {
                 let client = dl_client.clone();
                 let sem = semaphore.clone();
@@ -447,7 +450,9 @@ pub async fn ensure_blobs_local(
         while let Some(result) = tasks.join_next().await {
             let (chunk_hash, data) =
                 result.map_err(|e| OakError::Http(format!("chunk task panicked: {e}")))??;
-            repo.store_chunk(&Hash(chunk_hash), &data)?;
+            let chunk_hash = Hash(chunk_hash);
+            let data = oak_core::chunk_decode(data, &chunk_hash);
+            repo.store_chunk(&chunk_hash, &data)?;
         }
     }
 

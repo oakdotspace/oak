@@ -121,7 +121,11 @@ jobs:
           # common misconfiguration is a secret holding the WRONG profile (e.g.
           # an auto-generated one whose Name isn't "Mount Profile") — that decodes
           # fine but still won't match, so check it explicitly here.
-          want_team=$(grep -m1 'DEVELOPMENT_TEAM' macos/OakFS/project.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          # Match the actual YAML setting (indented `DEVELOPMENT_TEAM: "…"`),
+          # not the `# Set DEVELOPMENT_TEAM …` comment that precedes it — the
+          # comment has no quoted value, so sed would pass it through verbatim
+          # and the specifier check would compare against the comment text.
+          want_team=$(grep -m1 -E '^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*:' macos/OakFS/project.yml | sed -E 's/.*"([^"]+)".*/\1/')
           DEST="$HOME/Library/MobileDevice/Provisioning Profiles"
           found=""
           for f in "$DEST/mount.provisionprofile" "$DEST/oakfsext.provisionprofile"; do

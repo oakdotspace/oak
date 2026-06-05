@@ -126,6 +126,22 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
         if let Some(tip) = oak_repo.get_branch_head("main")? {
             oak_repo.set_branch_head(&branch_name, &tip)?;
             oak_repo.set_head(&tip)?;
+
+            // Materialize the working tree from oak's manifest so it matches
+            // what we actually stored. `git clone` left the tree as git
+            // *checked it out* — with `.gitattributes` smudge filters applied
+            // (e.g. `*.bat eol=crlf` writes CRLF while the object/our blob is
+            // LF) and submodule directories populated — but `copy_tree_to_oak`
+            // builds the manifest from git's raw blobs and drops gitlinks.
+            // Without this pass those differences show up as a fully dirty
+            // working tree on the very first `oak status`. `update_working_dir`
+            // rewrites every tracked file from our blob and prunes untracked
+            // leftovers (submodule dirs, empty dirs), leaving status clean.
+            if let Some(commit) = oak_repo.get_commit(&tip)? {
+                if let Some(manifest) = oak_repo.get_manifest(&commit.manifest_hash)? {
+                    crate::commands::switch::update_working_dir(&full_dest, &oak_repo, &manifest)?;
+                }
+            }
         }
     }
     oak_repo.set_current_branch(&branch_name)?;

@@ -248,6 +248,9 @@ pub async fn fetch_and_store_blobs(
 
             if let Some(content) = chunk_info.content {
                 let chunk_hash = Hash(chunk_info.hash);
+                // R2 chunks may be stored zstd-compressed; decode (raw passes
+                // through) so local storage holds plaintext keyed by its hash.
+                let content = oak_core::chunk_decode(content, &chunk_hash);
                 repo.store_chunk(&chunk_hash, &content)?;
                 pb.inc(chunk_size);
                 bytes_since_flush += content.len() as u64;
@@ -325,6 +328,7 @@ pub async fn fetch_and_store_blobs(
         for result in raw_results {
             let (chunk_hash, chunk_data, _) =
                 result.map_err(|e| OakError::Http(format!("Download task panicked: {e}")))??;
+            let chunk_data = oak_core::chunk_decode(chunk_data, &chunk_hash);
             bytes_since_flush += chunk_data.len() as u64;
             repo.store_chunk(&chunk_hash, &chunk_data)?;
             if bytes_since_flush >= BULK_FLUSH_BYTES {
@@ -395,8 +399,10 @@ pub async fn fetch_and_store_blobs(
                     let decoded =
                         res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
                     for (hash, data) in decoded {
+                        let chunk_hash = Hash(hash);
+                        let data = oak_core::chunk_decode(data, &chunk_hash);
                         bytes_since_flush += data.len() as u64;
-                        repo.store_chunk(&Hash(hash), &data)?;
+                        repo.store_chunk(&chunk_hash, &data)?;
                         if bytes_since_flush >= BULK_FLUSH_BYTES {
                             bulk.flush()?;
                             bytes_since_flush = 0;

@@ -68,6 +68,18 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
             if let Some(tip) = repo.get_branch_head("main")? {
                 repo.set_branch_head(&branch_name, &tip)?;
                 repo.set_head(&tip)?;
+
+                // Materialize the working tree from oak's manifest so the very
+                // first `oak status` is clean. git left the tree as it checked
+                // it out (`.gitattributes` smudge filters applied, submodule
+                // dirs populated), but the manifest is built from git's raw
+                // blobs with gitlinks dropped — see the matching note in
+                // `git_clone::run`.
+                if let Some(commit) = repo.get_commit(&tip)? {
+                    if let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? {
+                        crate::commands::switch::update_working_dir(path, &repo, &manifest)?;
+                    }
+                }
             }
         }
         converted

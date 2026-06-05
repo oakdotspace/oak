@@ -23,6 +23,8 @@ pub mod traits;
 
 pub use capabilities::Capabilities;
 pub use chunking::{chunk_content, reassemble_chunks, ChunkInfo};
+#[cfg(feature = "local-repo")]
+pub use chunking::{chunk_decode, chunk_encode};
 pub use diff::{DiffLine, FileDiff, FileStatus, Hunk};
 pub use engine::{detect_engine, GameEngine};
 pub use error::{OakError, Result};

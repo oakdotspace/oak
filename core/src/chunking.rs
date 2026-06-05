@@ -2,6 +2,44 @@ use crate::{hash_bytes, Hash};
 use fastcdc::v2020::FastCDC;
 use serde::{Deserialize, Serialize};
 
+/// zstd frame magic (`0xFD2FB528`, little-endian). A stored chunk starting with
+/// this *might* be zstd-compressed; the hash check in [`chunk_decode`] confirms.
+#[cfg(feature = "local-repo")]
+const CHUNK_ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+#[cfg(feature = "local-repo")]
+const CHUNK_ZSTD_LEVEL: i32 = 3;
+
+/// Compress a chunk's bytes for at-rest storage / direct (presigned) upload if
+/// zstd actually shrinks them; otherwise return them unchanged. Chunks are
+/// content-addressed by the hash of their *plaintext*, so this is transparent.
+/// The Oak server applies the identical transform on its `upload_chunk` path —
+/// both sides must agree so [`chunk_decode`] can detect either form.
+#[cfg(feature = "local-repo")]
+pub fn chunk_encode(content: &[u8]) -> Vec<u8> {
+    match zstd::encode_all(content, CHUNK_ZSTD_LEVEL) {
+        Ok(z) if z.len() < content.len() => z,
+        _ => content.to_vec(),
+    }
+}
+
+/// Inverse of [`chunk_encode`], safe to run on bytes from any source (presigned
+/// R2 GET, CDN, or an already-decompressed inline response): if `bytes` is a
+/// zstd frame that decompresses to content whose hash equals `expected`, return
+/// the decompressed content; otherwise return `bytes` unchanged. Raw/legacy
+/// bytes pass through, so callers can apply it uniformly.
+#[cfg(feature = "local-repo")]
+pub fn chunk_decode(bytes: Vec<u8>, expected: &Hash) -> Vec<u8> {
+    if bytes.len() >= 4 && bytes[..4] == CHUNK_ZSTD_MAGIC {
+        if let Ok(d) = zstd::decode_all(&bytes[..]) {
+            if &hash_bytes(&d) == expected {
+                return d;
+            }
+        }
+    }
+    bytes
+}
+
 /// Minimum chunk size: 256 KB
 const MIN_CHUNK_SIZE: usize = 256 * 1024;
 /// Average chunk size: 1 MB
@@ -90,6 +128,22 @@ mod tests {
             assert_eq!(a.0.offset, b.0.offset);
             assert_eq!(a.0.length, b.0.length);
         }
+    }
+
+    #[cfg(feature = "local-repo")]
+    #[test]
+    fn chunk_codec_round_trips_and_passes_raw_through() {
+        // Compressible content shrinks and round-trips.
+        let content = "repeated line\n".repeat(300).into_bytes();
+        let hash = hash_bytes(&content);
+        let stored = chunk_encode(&content);
+        assert!(stored.len() < content.len());
+        assert_eq!(chunk_decode(stored, &hash), content);
+
+        // Legacy raw bytes (no compression) decode unchanged.
+        let raw = b"a short raw chunk".to_vec();
+        let raw_hash = hash_bytes(&raw);
+        assert_eq!(chunk_decode(raw.clone(), &raw_hash), raw);
     }
 
     #[test]
