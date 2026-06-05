@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oak_core::{is_system_metadata_path, FileMode, Hash, Manifest, OakError, Result};
+use oak_core::{FileMode, Hash, IgnorePatterns, Manifest, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 use tokio::runtime::Handle;
 
@@ -194,6 +194,18 @@ pub struct MountCore {
     /// dispatch loop responsive, but unbounded fan-out under a read storm
     /// would hit the remote with one request per file at once.
     fetch_sem: Arc<tokio::sync::Semaphore>,
+    /// Repository ignore patterns (`.oakignore` / `.gitignore`), loaded once
+    /// at mount time. Ignored paths — build output under a gitignored
+    /// `target/`, `node_modules/`, etc. — are kept usable on-disk in the
+    /// overlay so the filesystem works, but are never recorded as tracked
+    /// dirty entries. Recording them would (a) leak them into `oak status` /
+    /// `oak commit` and (b) — far worse — force a full `overlay-meta.json`
+    /// rewrite on *every* write. A `cargo build` emits tens of thousands of
+    /// files into `target/`; with each one re-serializing an ever-growing
+    /// overlay manifest, the write path degrades to O(n²) and a single file
+    /// create can take many seconds. Skipping ignored paths keeps those
+    /// writes O(1).
+    ignore: IgnorePatterns,
 }
 
 struct Inner {
@@ -209,6 +221,55 @@ struct Inner {
     last_overlay_sig: OverlaySig,
     /// Virtual-branch head the in-memory tree currently reflects.
     last_head: Option<Hash>,
+}
+
+/// Load the repository's ignore rules from the mounted manifest. Prefers
+/// `.oakignore`, falling back to `.gitignore` — mirroring
+/// [`IgnorePatterns::new`], but sourcing the file from the committed blob
+/// rather than the working tree (the daemon must not read its own FUSE mount).
+/// The blob is hydrated on demand; if it can't be fetched or decoded we fall
+/// back to empty patterns (ignore nothing) so the mount still functions — the
+/// only cost is losing the build-output fast path until the next mount.
+fn load_mount_ignore(
+    manifest: &Manifest,
+    cache: &SqliteRepository,
+    cfg: &MountConfig,
+    token: Option<&str>,
+    rt: &Handle,
+) -> IgnorePatterns {
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|e| e.path == ".oakignore")
+        .or_else(|| manifest.entries.iter().find(|e| e.path == ".gitignore"));
+    let Some(entry) = entry else {
+        return IgnorePatterns::from_patterns("");
+    };
+
+    // Hydrate the ignore-file blob if it isn't already in the local cache.
+    if cache.get_blob(&entry.blob_hash).ok().flatten().is_none() {
+        if let Err(e) = rt.block_on(super::super::blob_fetch::ensure_blobs_local(
+            cache,
+            &cfg.remote_url,
+            &cfg.owner,
+            &cfg.repo,
+            token,
+            std::slice::from_ref(&entry.blob_hash),
+        )) {
+            tracing::warn!(?e, path = %entry.path, "mount: could not hydrate ignore file");
+            return IgnorePatterns::from_patterns("");
+        }
+    }
+
+    match cache
+        .get_blob(&entry.blob_hash)
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b.content).ok())
+    {
+        Some(text) => IgnorePatterns::from_patterns(&text),
+        None => IgnorePatterns::from_patterns(""),
+    }
 }
 
 impl MountCore {
@@ -308,6 +369,10 @@ impl MountCore {
         let last_overlay_sig = overlay_sig(&state_dir);
         let last_head = cache.get_branch_head(&cfg.virtual_branch).ok().flatten();
 
+        // Load the repo's ignore rules from the mounted manifest so the write
+        // path can skip recording build output (see the `ignore` field).
+        let ignore = load_mount_ignore(manifest, cache.as_ref(), &cfg, token.as_deref(), &rt);
+
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
                 nodes,
@@ -324,7 +389,19 @@ impl MountCore {
             cache,
             base_mtime,
             fetch_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
+            ignore,
         })
+    }
+
+    /// Whether `path` should be recorded as a tracked dirty entry in the
+    /// overlay (and trigger an `overlay-meta.json` rewrite). Ignored paths —
+    /// OS metadata and anything matched by `.oakignore` / `.gitignore`, such
+    /// as a gitignored `target/` directory — return `false`: their content
+    /// still lives in the overlay on disk so reads/writes work within the
+    /// session, but they are never recorded as changes. See the `ignore`
+    /// field for why this matters for build-tool performance.
+    fn is_overlay_tracked(&self, path: &str) -> bool {
+        !self.ignore.is_path_or_ancestors_ignored(path)
     }
 
     /// A clonable fetch context for backends that hydrate blobs off-thread.
@@ -598,9 +675,11 @@ impl MountCore {
             }
         };
         // The overlay file on disk is enough for reads/writes within this
-        // session (see `read_source`); recording OS metadata in the tracked set
-        // would only leak it into status / commit, so we skip that here.
-        if !is_system_metadata_path(&path) {
+        // session (see `read_source`); recording OS metadata or ignored build
+        // output in the tracked set would leak it into status / commit and
+        // force a full overlay-meta rewrite on every write, so we skip that
+        // here (see `is_overlay_tracked`).
+        if self.is_overlay_tracked(&path) {
             {
                 let mut inner = self.inner.lock().unwrap();
                 inner.overlay.dirty.insert(
@@ -707,9 +786,11 @@ impl MountCore {
             }
             // If this path was previously deleted, undelete it.
             inner.overlay.deletions.retain(|d| d != &new_path);
-            // OS metadata (.fseventsd/*, .DS_Store, …) stays usable via its
-            // on-disk overlay file but is never recorded as a tracked change.
-            if !is_system_metadata_path(&new_path) {
+            // OS metadata (.fseventsd/*, .DS_Store, …) and ignored build
+            // output (a gitignored `target/`, `node_modules/`, …) stay usable
+            // via their on-disk overlay file but are never recorded as a
+            // tracked change (see `is_overlay_tracked`).
+            if self.is_overlay_tracked(&new_path) {
                 inner.overlay.dirty.insert(
                     new_path.clone(),
                     DirtyEntry {
@@ -721,7 +802,7 @@ impl MountCore {
             }
             ino
         };
-        if !is_system_metadata_path(&new_path) {
+        if self.is_overlay_tracked(&new_path) {
             if let Err(e) = self.persist_overlay() {
                 tracing::warn!(?e, "create: persist overlay-meta");
             }
@@ -1394,6 +1475,61 @@ mod tests {
             NodeKind::File { size, .. } => *size,
             _ => panic!("not a file"),
         }
+    }
+
+    fn is_dirty(core: &MountCore, path: &str) -> bool {
+        core.inner.lock().unwrap().overlay.dirty.contains_key(path)
+    }
+
+    /// Regression test for the cargo-in-a-mount slowdown: files matched by the
+    /// repo's `.gitignore` (e.g. everything under a build `target/`) must never
+    /// be recorded as tracked overlay entries. Recording them forced a full
+    /// `overlay-meta.json` rewrite on every create/write, turning a build that
+    /// emits tens of thousands of artifacts into an O(n²) crawl.
+    #[test]
+    fn ignored_build_output_is_not_recorded_in_overlay() {
+        use std::ffi::OsStr;
+        let (core, _cache, _rt, _dir) = build_core(&[
+            (".gitignore", b"/target/\n"),
+            ("src/main.rs", b"fn main() {}\n"),
+        ]);
+
+        // A normal new file under a tracked dir IS recorded.
+        let src = ino_of(&core, "src").expect("src dir present");
+        core.create(src, OsStr::new("new.rs"), false).unwrap();
+        assert!(
+            is_dirty(&core, "src/new.rs"),
+            "a normal new file must be recorded as a dirty overlay entry"
+        );
+
+        // A file created under the gitignored `target/` is NOT recorded...
+        let target = core.mkdir(ROOT_INODE, OsStr::new("target")).unwrap().ino;
+        let obj = core.create(target, OsStr::new("app.o"), false).unwrap().ino;
+        assert!(
+            !is_dirty(&core, "target/app.o"),
+            "gitignored build output must not be recorded in the overlay"
+        );
+
+        // ...yet it is still a live, writable node within the session.
+        core.write(obj, 0, b"OBJ").unwrap();
+        assert_eq!(core.read_full(obj).unwrap().unwrap(), b"OBJ");
+        assert!(
+            !is_dirty(&core, "target/app.o"),
+            "writing ignored output must not record a dirty entry either"
+        );
+
+        // The whole point: the overlay manifest stays empty of build output,
+        // so persisting it never balloons.
+        assert!(
+            core.inner
+                .lock()
+                .unwrap()
+                .overlay
+                .dirty
+                .keys()
+                .all(|p| !p.starts_with("target/")),
+            "no target/ paths should ever land in the overlay"
+        );
     }
 
     #[test]
