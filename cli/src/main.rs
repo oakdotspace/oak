@@ -1162,69 +1162,86 @@ fn print_help() {
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[flags] [args]{RESET}\n"
     );
 
+    // Each command group is tinted by the domain it acts on, so related
+    // commands read as a block and the color itself hints at what's affected:
+    //   BRIGHT_GREEN  the day-one happy path
+    //   GREEN         local working tree / repo creation
+    //   CYAN          read-only inspection (history)
+    //   YELLOW        branch manipulation (moves HEAD around)
+    //   BLUE          talks to the server / network
+    //   MAGENTA       mounts & virtual filesystems
+    //   WHITE         misc utilities
+    // The group heading is tinted the same color as its commands.
+
     // The baseline flow — what most people want on day one.
-    println!("{WHITE}{BOLD}Getting started{RESET}");
-    println!("  {GREEN}oak init{RESET}     Create a repository in the current directory");
-    println!("  {GREEN}oak commit{RESET}   Record a snapshot of your work");
-    println!("  {GREEN}oak push{RESET}     Publish your branch to the Oak server");
+    println!("{BRIGHT_GREEN}{BOLD}Getting started{RESET}");
+    println!("  {BRIGHT_GREEN}oak init{RESET}     Create a repository in the current directory");
+    println!("  {BRIGHT_GREEN}oak commit{RESET}   Record a snapshot of your work");
+    println!("  {BRIGHT_GREEN}oak push{RESET}     Publish your branch to the Oak server");
 
     // Full command reference, grouped by intent. `print_group` prefixes each
     // heading with a blank line, so the spacing stays uniform without manual
     // `println!()`s between groups.
-    print_group("Start a repo");
-    print_cmd("init", "[PATH]", "Initialize a repository");
-    print_cmd("clone", "[ORG/REPO]", "Clone a repo, or pick one");
+    print_group("Start a repo", GREEN);
+    print_cmd("init", "[PATH]", "Initialize a repository", GREEN);
+    print_cmd("clone", "[ORG/REPO]", "Clone a repo, or pick one", GREEN);
 
-    print_group("Snapshot changes");
-    print_cmd("status", "", "Show working tree status");
-    print_cmd("diff", "[--print]", "Browse working-tree changes vs HEAD");
-    print_cmd("commit", "", "Record a snapshot on the current branch");
+    print_group("Snapshot changes", GREEN);
+    print_cmd("status", "", "Show working tree status", GREEN);
+    print_cmd("diff", "[--print]", "Browse working-tree changes vs HEAD", GREEN);
+    print_cmd("commit", "", "Record a snapshot on the current branch", GREEN);
     print_cmd(
         "restore",
         "[PATHS] [-s SRC]",
         "Restore files from HEAD or a commit",
+        GREEN,
     );
-    print_cmd("reset", "[PATH] [-f]", "Discard uncommitted changes");
+    print_cmd("reset", "[PATH] [-f]", "Discard uncommitted changes", GREEN);
 
-    print_group("History");
-    print_cmd("log", "[-n N] [-v]", "Show commit history");
-    print_cmd("hash", "", "Print the current HEAD commit hash");
+    print_group("History", CYAN);
+    print_cmd("log", "[-n N] [-v]", "Show commit history", CYAN);
+    print_cmd("hash", "", "Print the current HEAD commit hash", CYAN);
 
-    print_group("Branches");
+    print_group("Branches", YELLOW);
     print_cmd(
         "switch",
         "[-c] [NAME] [-d]",
         "Switch, create, or detach a branch",
+        YELLOW,
     );
-    print_cmd("desc", "DESC", "Set current branch description");
-    print_cmd("close", "[NAME]", "Close a branch");
+    print_cmd("desc", "DESC", "Set current branch description", YELLOW);
+    print_cmd("close", "[NAME]", "Close a branch", YELLOW);
     print_cmd(
         "merge",
         "[--continue|--abort]",
         "Merge current branch into its parent",
+        YELLOW,
     );
-    print_group("Sync with the server");
-    print_cmd("login", "[-r URL]", "Log in to an Oak server");
+    print_group("Sync with the server", BLUE);
+    print_cmd("login", "[-r URL]", "Log in to an Oak server", BLUE);
     print_cmd(
         "push",
         "[-r URL] [-f] [--repo ORG/REPO]",
         "Push commits to the remote",
+        BLUE,
     );
     print_cmd(
         "pull",
         "[--continue|--abort]",
         "Fetch this branch, then merge in parent",
+        BLUE,
     );
-    print_cmd("fetch", "[-r URL]", "Refresh the local copy of main");
+    print_cmd("fetch", "[-r URL]", "Refresh the local copy of main", BLUE);
 
     // Mount (built on macOS, Linux, and Windows)
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
-        println!("\n{WHITE}{BOLD}Mount{RESET}  {DIM}(virtual filesystem){RESET}");
+        println!("\n{MAGENTA}{BOLD}Mount{RESET}  {DIM}(virtual filesystem){RESET}");
         print_cmd(
             "mount",
             "ORG/REPO [DEST]",
             "Mount a repo as a lazy virtual filesystem",
+            MAGENTA,
         );
         print_sub("list", "List active mounts");
         print_sub("end [DEST] [-f]", "Unmount, drop state, and remove the dir");
@@ -1232,34 +1249,39 @@ fn print_help() {
             "space",
             "new ORG/REPO [DIR]",
             "Scaffold an agent space (one mount per task)",
+            MAGENTA,
         );
         print_sub("clean [DIR] [-f]", "Tear down finished mounts in a space");
     }
 
-    print_group("More");
-    print_cmd("export", "DEST", "Replay history into a fresh git repo");
-    print_cmd("archive", "[-o OUTPUT]", "Create a zip archive");
-    print_cmd("open", "", "Open the project in a browser");
-    print_cmd("upgrade", "[-f] [--canary]", "Upgrade the Oak CLI");
+    print_group("More", WHITE);
+    print_cmd("export", "DEST", "Replay history into a fresh git repo", WHITE);
+    print_cmd("archive", "[-o OUTPUT]", "Create a zip archive", WHITE);
+    print_cmd("open", "", "Open the project in a browser", WHITE);
+    print_cmd("upgrade", "[-f] [--canary]", "Upgrade the Oak CLI", WHITE);
 
     println!("\nRun {GREEN}oak <command> --help{RESET} for details on any command.\n");
     println!("{WHITE}{BOLD}Docs{RESET}      {GREEN}{UNDERLINE}https://oakvcs.com/docs{RESET}");
     println!("{WHITE}{BOLD}Discord{RESET}   {GREEN}{UNDERLINE}https://oakvcs.com/discord{RESET}");
 }
 
-/// White, bold group heading inside the command list, with a leading blank
-/// line to separate it from the previous group.
-fn print_group(label: &str) {
+/// Bold group heading inside the command list, tinted `color` to match the
+/// commands beneath it, with a leading blank line to separate it from the
+/// previous group.
+fn print_group(label: &str, color: &str) {
     use output::colors::*;
-    println!("\n{WHITE}{BOLD}{label}{RESET}");
+    println!("\n{color}{BOLD}{label}{RESET}");
 }
 
-fn print_cmd(name: &str, args: &str, desc: &str) {
+/// Print one command row. `color` tints the command name so each group reads
+/// as a distinct block (see the palette in `print_help`); the argument hint
+/// stays dim and the description default.
+fn print_cmd(name: &str, args: &str, desc: &str, color: &str) {
     use output::colors::*;
     if args.is_empty() {
-        println!("  {GREEN}{name:<12}{RESET}{:<22} {desc}", "");
+        println!("  {color}{name:<12}{RESET}{:<22} {desc}", "");
     } else {
-        println!("  {GREEN}{name:<12}{RESET}{DIM}{args:<22}{RESET} {desc}");
+        println!("  {color}{name:<12}{RESET}{DIM}{args:<22}{RESET} {desc}");
     }
 }
 
