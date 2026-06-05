@@ -99,14 +99,35 @@ fn scan_working_dir_inner(
             let path = entry.path();
             let relative_path = path.strip_prefix(root).unwrap();
 
-            // Skip ignored files
-            if ignore.is_ignored(relative_path, path.is_dir()) {
+            // Classify without following symlinks: `DirEntry::file_type`
+            // lstat's, so a symlink reports as a symlink even when it points at
+            // a directory. `is_real_dir` is the only thing we descend into;
+            // symlinks are recorded as entries in their own right.
+            let file_type = entry.file_type()?;
+            let is_real_dir = file_type.is_dir();
+
+            // Skip ignored files (a symlink is never the directory it targets).
+            if ignore.is_ignored(relative_path, is_real_dir) {
                 continue;
             }
 
-            if path.is_dir() {
+            if file_type.is_symlink() {
+                // Record the symlink itself; its content is the target path,
+                // read in phase 2 via `readlink` rather than by following it.
+                // mtime is left unset so symlinks are never served from / written
+                // to the stat cache — the materializer doesn't cache them either,
+                // so the two stay consistent and symlinks are always re-read.
+                files.push(WalkedFile {
+                    rel_path: relative_path.to_string_lossy().replace('\\', "/"),
+                    abs_path: path,
+                    size: 0,
+                    mtime_ns: None,
+                    ctime_ns: 0,
+                    mode: FileMode::Symlink,
+                });
+            } else if is_real_dir {
                 walk_dir(&path, root, ignore, files)?;
-            } else if path.is_file() {
+            } else if file_type.is_file() {
                 let md = fs::metadata(&path)?;
                 // Stat for the cache: size + mtime + ctime. ctime is the
                 // forgery guard (bumps on any content write or mtime reset and
@@ -190,8 +211,15 @@ fn scan_working_dir_inner(
                 }
             }
 
-            // Hash and store via the backend so we get its canonical OID.
-            let content = fs::read(&f.abs_path)?;
+            // Hash and store via the backend so we get its canonical OID. A
+            // symlink's content is its target path (read via `readlink`), never
+            // the bytes it points at — that's what makes it round-trip with the
+            // symlink entry the git import / commit recorded.
+            let content = if f.mode == FileMode::Symlink {
+                symlink_target_bytes(&f.abs_path)?
+            } else {
+                fs::read(&f.abs_path)?
+            };
             let blob_hash = repo.put_blob(content)?;
             let upsert = f.mtime_ns.map(|mtime_ns| {
                 (
@@ -234,6 +262,23 @@ fn scan_working_dir_inner(
     repo.update_stat_cache(&upserts, &removed)?;
 
     Ok(entries)
+}
+
+/// Read a symlink's target as the bytes oak stores for it — the raw target
+/// path, matching what git records as a symlink blob (and what
+/// `git_clone::copy_tree_to_oak` imports). Never follows the link.
+#[cfg(unix)]
+fn symlink_target_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(fs::read_link(path)?.as_os_str().as_bytes().to_vec())
+}
+
+#[cfg(not(unix))]
+fn symlink_target_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
+    Ok(fs::read_link(path)?
+        .to_string_lossy()
+        .into_owned()
+        .into_bytes())
 }
 
 /// Extract the stat-cache triple `(size, mtime_ns, ctime_ns)` from a file's

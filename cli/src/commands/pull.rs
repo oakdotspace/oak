@@ -95,6 +95,42 @@ pub(crate) fn decode_chunk_batch(body: &[u8]) -> Result<ChunkBatch> {
     Ok(out)
 }
 
+/// Fetch one chunk's raw (possibly zstd-compressed) bytes from its single-chunk
+/// CDN GET URL, retrying a few times on transient failure. This is the fallback
+/// path when a bulk batch request fails (e.g. the CDN Worker returns a 5xx /
+/// Cloudflare error code 1101): rather than aborting the whole pull, each chunk
+/// in the failed batch is fetched individually, which the Worker serves one R2
+/// read at a time. Returns the raw bytes; the caller `chunk_decode`s them.
+async fn fetch_chunk_via_url(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    const ATTEMPTS: usize = 3;
+    let mut last_err = String::new();
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(200 * attempt as u64)).await;
+        }
+        match client.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(b) => return Ok(b.to_vec()),
+                Err(e) => last_err = e.to_string(),
+            },
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                last_err = format!("{status}: {body}");
+                // A 404 means the object is genuinely absent (not transient), so
+                // retrying won't help — give up on this chunk immediately.
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    break;
+                }
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(OakError::Server(format!(
+        "single-chunk fallback GET failed: {last_err}"
+    )))
+}
+
 /// Commit the bulk-import transaction roughly every this many bytes of
 /// chunk/blob content, so a large clone doesn't hold its entire dataset in
 /// the WAL before the first commit. Flushing is cheap under
@@ -237,6 +273,10 @@ pub async fn fetch_and_store_blobs(
         let batch_url = dl_result.batch_url.clone();
         let all_missing_sizes = Arc::new(all_missing_sizes);
         let mut batch_hashes: Vec<String> = Vec::new();
+        // Per-chunk single-GET URLs for the hashes routed to the batch, kept so
+        // a failed batch request can fall back to fetching them individually.
+        let mut batch_urls: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
 
         output::vlog(&format!(
             "pull: downloading {chunk_count} chunk(s) ({inline_count} inline), concurrency={concurrency}, batch_endpoint={}",
@@ -259,6 +299,10 @@ pub async fn fetch_and_store_blobs(
                     bytes_since_flush = 0;
                 }
             } else if batch_url.is_some() && chunk_size < SMALL_CHUNK_THRESHOLD {
+                // Keep the chunk's own GET URL for the per-chunk fallback path.
+                if let Some(durl) = chunk_info.download_url {
+                    batch_urls.insert(chunk_info.hash.clone(), durl);
+                }
                 batch_hashes.push(chunk_info.hash);
             } else if let Some(download_url) = chunk_info.download_url {
                 let client = dl_client.clone();
@@ -348,6 +392,7 @@ pub async fn fetch_and_store_blobs(
                 // A few concurrent bulk requests; each already carries up to
                 // BATCH_DOWNLOAD_SIZE chunks, so modest fan-out saturates.
                 let batch_sem = Arc::new(Semaphore::new(concurrency.min(8)));
+                let batch_urls = Arc::new(batch_urls);
                 let mut batch_set: JoinSet<Result<ChunkBatch>> = JoinSet::new();
                 for group in batch_hashes.chunks(BATCH_DOWNLOAD_SIZE) {
                     let group: Vec<String> = group.to_vec();
@@ -356,6 +401,7 @@ pub async fn fetch_and_store_blobs(
                     let sem = batch_sem.clone();
                     let url = batch_url.clone();
                     let sizes = all_missing_sizes.clone();
+                    let urls = batch_urls.clone();
                     batch_set.spawn(async move {
                         let _permit = sem
                             .acquire_owned()
@@ -368,31 +414,75 @@ pub async fn fetch_and_store_blobs(
                         // The batch URL already carries the capability token in
                         // `?t=`; the Worker authorizes on that, no API key.
                         let t = std::time::Instant::now();
-                        let resp = client
-                            .post(&url)
-                            .json(&serde_json::json!({ "hashes": group }))
-                            .send()
-                            .await
-                            .map_err(|e| OakError::Http(e.to_string()))?;
-                        if !resp.status().is_success() {
-                            let err = resp.text().await.unwrap_or_default();
-                            return Err(OakError::Server(format!(
-                                "Failed to download chunk batch: {err}"
-                            )));
+                        let batch_result = async {
+                            let resp = client
+                                .post(&url)
+                                .json(&serde_json::json!({ "hashes": group }))
+                                .send()
+                                .await
+                                .map_err(|e| OakError::Http(e.to_string()))?;
+                            if !resp.status().is_success() {
+                                let err = resp.text().await.unwrap_or_default();
+                                return Err(OakError::Server(format!(
+                                    "Failed to download chunk batch: {err}"
+                                )));
+                            }
+                            let body = resp
+                                .bytes()
+                                .await
+                                .map_err(|e| OakError::Http(e.to_string()))?;
+                            decode_chunk_batch(&body)
                         }
-                        let body = resp
-                            .bytes()
-                            .await
-                            .map_err(|e| OakError::Http(e.to_string()))?;
-                        let decoded = decode_chunk_batch(&body)?;
-                        output::vlog(&format!(
-                            "pull: batch of {} chunk(s) -> {} returned in {:.3}s",
-                            group.len(),
-                            decoded.len(),
-                            t.elapsed().as_secs_f64(),
-                        ));
-                        pb.inc(group_bytes);
-                        Ok(decoded)
+                        .await;
+
+                        match batch_result {
+                            Ok(decoded) => {
+                                output::vlog(&format!(
+                                    "pull: batch of {} chunk(s) -> {} returned in {:.3}s",
+                                    group.len(),
+                                    decoded.len(),
+                                    t.elapsed().as_secs_f64(),
+                                ));
+                                pb.inc(group_bytes);
+                                Ok(decoded)
+                            }
+                            // The batch request failed (e.g. the CDN Worker threw
+                            // — Cloudflare error code 1101). Rather than abort the
+                            // whole pull, fall back to fetching each chunk in this
+                            // group individually via its own cache-fronted GET,
+                            // which the Worker serves one R2 read at a time.
+                            // Per-chunk failures are tolerated the same way the
+                            // batch endpoint omits missing hashes, so one bad
+                            // chunk can't take down the rest.
+                            Err(e) => {
+                                output::vlog(&format!(
+                                    "pull: batch of {} chunk(s) failed ({e}); \
+                                     falling back to per-chunk GETs",
+                                    group.len(),
+                                ));
+                                let mut decoded: ChunkBatch = Vec::with_capacity(group.len());
+                                for hash in &group {
+                                    let Some(durl) = urls.get(hash) else {
+                                        output::vlog(&format!(
+                                            "pull: no single-chunk URL for {}, skipping",
+                                            &hash[..hash.len().min(8)]
+                                        ));
+                                        continue;
+                                    };
+                                    match fetch_chunk_via_url(&client, durl).await {
+                                        Ok(bytes) => {
+                                            pb.inc(*sizes.get(hash).unwrap_or(&0) as u64);
+                                            decoded.push((hash.clone(), bytes));
+                                        }
+                                        Err(e) => output::vlog(&format!(
+                                            "pull: fallback GET for {} failed: {e}",
+                                            &hash[..hash.len().min(8)]
+                                        )),
+                                    }
+                                }
+                                Ok(decoded)
+                            }
+                        }
                     });
                 }
                 while let Some(res) = batch_set.join_next().await {
@@ -906,8 +996,7 @@ fn update_working_dir(path: &Path, repo: &SqliteRepository, head: &Hash) -> Resu
                 )));
             }
         };
-        fs::write(&file_path, &blob.content)?;
-        crate::file_permissions::apply_file_permissions(&file_path, entry.mode)?;
+        crate::commands::switch::materialize_path(&file_path, entry.mode, &blob.content)?;
         if entry.mode != oak_core::FileMode::Symlink {
             if let Some(u) = crate::commands::commit::stat_cache_upsert(
                 &entry.path,

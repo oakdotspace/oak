@@ -4,7 +4,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 use dialoguer::{Confirm, Select};
-use oak_core::{Hash, IgnorePatterns, MetadataKey, OakError, Result};
+use oak_core::{FileMode, Hash, IgnorePatterns, MetadataKey, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 
 use crate::commands::commit::get_status;
@@ -286,9 +286,8 @@ pub fn update_working_dir(
             fs::create_dir_all(parent)?;
         }
         if let Some(blob) = repo.get_blob(&entry.blob_hash)? {
-            fs::write(&file_path, &blob.content)?;
-            crate::file_permissions::apply_file_permissions(&file_path, entry.mode)?;
-            if entry.mode != oak_core::FileMode::Symlink {
+            materialize_path(&file_path, entry.mode, &blob.content)?;
+            if entry.mode != FileMode::Symlink {
                 if let Some(u) = crate::commands::commit::stat_cache_upsert(
                     &entry.path,
                     &file_path,
@@ -310,6 +309,41 @@ pub fn update_working_dir(
     Ok(())
 }
 
+/// Write one materialized entry to disk, replacing whatever is currently at
+/// `file_path`. Symlink entries become real symlinks — their stored content is
+/// the target path; regular/executable entries are written as files. Any
+/// existing file, symlink, or directory at the path is removed first so we never
+/// write *through* an existing symlink (which would follow it into its target —
+/// the `EISDIR` crash a git import with directory symlinks like git/git's
+/// `subprojects/gitk -> ../gitk-git` hits) and so file<->symlink<->dir
+/// transitions all work.
+pub(crate) fn materialize_path(file_path: &Path, mode: FileMode, content: &[u8]) -> Result<()> {
+    match fs::symlink_metadata(file_path) {
+        Ok(md) if md.file_type().is_dir() => fs::remove_dir_all(file_path)?,
+        Ok(_) => fs::remove_file(file_path)?,
+        Err(_) => {}
+    }
+    if mode == FileMode::Symlink {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let target = std::ffi::OsStr::from_bytes(content);
+            std::os::unix::fs::symlink(target, file_path)?;
+        }
+        #[cfg(not(unix))]
+        {
+            // No portable symlink-to-anything on Windows; preserve the data as a
+            // regular file holding the target path rather than failing the
+            // checkout. (oak's shipped mount/Windows story is separate.)
+            fs::write(file_path, content)?;
+        }
+    } else {
+        fs::write(file_path, content)?;
+        crate::file_permissions::apply_file_permissions(file_path, mode)?;
+    }
+    Ok(())
+}
+
 /// Delete files not in the manifest.
 fn delete_untracked(
     dir: &Path,
@@ -324,12 +358,18 @@ fn delete_untracked(
         let entry = entry?;
         let path = entry.path();
         let relative = path.strip_prefix(root).unwrap();
-        if ignore.is_ignored(relative, path.is_dir()) {
+        // Classify without following symlinks: a symlink (even one pointing at a
+        // directory) is a tracked entry in its own right, never a directory to
+        // recurse into — descending through it would delete the *target's*
+        // contents.
+        let file_type = entry.file_type()?;
+        let is_real_dir = file_type.is_dir();
+        if ignore.is_ignored(relative, is_real_dir) {
             continue;
         }
-        if path.is_dir() {
+        if is_real_dir {
             delete_untracked(&path, root, ignore, head_files)?;
-        } else if path.is_file() {
+        } else {
             let rel_str = relative.to_string_lossy();
             if !head_files.contains(rel_str.as_ref()) {
                 fs::remove_file(&path)?;
@@ -347,11 +387,16 @@ fn clean_empty_dirs(path: &Path, ignore: &IgnorePatterns) -> Result<()> {
             let entry = entry?;
             let entry_path = entry.path();
             let relative = entry_path.strip_prefix(root).unwrap();
-            if ignore.is_ignored(relative, entry_path.is_dir()) {
+            // A symlink counts as content here (and must not be followed): even
+            // a symlink to a directory keeps its parent non-empty and is never
+            // recursed into or `remove_dir`'d.
+            let file_type = entry.file_type()?;
+            let is_real_dir = file_type.is_dir();
+            if ignore.is_ignored(relative, is_real_dir) {
                 is_empty = false;
                 continue;
             }
-            if entry_path.is_dir() {
+            if is_real_dir {
                 let dir_empty = clean_recursive(&entry_path, root, ignore)?;
                 if dir_empty {
                     fs::remove_dir(&entry_path).ok();
