@@ -50,9 +50,15 @@ pub(crate) fn download_client(concurrency: usize) -> reqwest::Client {
 /// keep their own cache-fronted GET while the many tiny self-chunk blobs batch.
 pub(crate) const SMALL_CHUNK_THRESHOLD: u64 = 256 * 1024;
 
-/// Chunks per batch-download request. Stays under the Worker's `MAX_BATCH`
-/// (each cold chunk is one R2 subrequest) while bounding response memory.
-pub(crate) const BATCH_DOWNLOAD_SIZE: usize = 64;
+/// Chunks per batch-download request. Each cold chunk costs the Worker one R2
+/// `BUCKET.get`, which counts against Cloudflare's per-invocation subrequest
+/// limit (50 on the Workers free tier). At 64 the Worker exhausted its budget
+/// mid-batch and silently dropped the overflow ("Too many subrequests by single
+/// Worker invocation"), so a clone lost ~25% of every batch to the slow
+/// per-chunk recovery path. Stay comfortably under the 50 cap (and the Worker's
+/// `MAX_BATCH`) so a full batch fits one invocation; bump this up if the Worker
+/// moves to the paid tier (1000-subrequest budget).
+pub(crate) const BATCH_DOWNLOAD_SIZE: usize = 40;
 
 /// A decoded chunk batch: `(hash, bytes)` pairs.
 pub(crate) type ChunkBatch = Vec<(String, Vec<u8>)>;
