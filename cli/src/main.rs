@@ -1054,6 +1054,10 @@ fn main() {
             dest,
             remote,
         } => {
+            if let Err(e) = require_cli_feature(oak_core::features::Feature::Mount) {
+                output::error(&e);
+                std::process::exit(1);
+            }
             match action {
                 Some(MountCommands::List) => commands::mount::list(),
                 Some(MountCommands::End { dest, force }) => match dest {
@@ -1188,8 +1192,18 @@ fn print_help() {
 
     print_group("Snapshot changes", GREEN);
     print_cmd("status", "", "Show working tree status", GREEN);
-    print_cmd("diff", "[--print]", "Browse working-tree changes vs HEAD", GREEN);
-    print_cmd("commit", "", "Record a snapshot on the current branch", GREEN);
+    print_cmd(
+        "diff",
+        "[--print]",
+        "Browse working-tree changes vs HEAD",
+        GREEN,
+    );
+    print_cmd(
+        "commit",
+        "",
+        "Record a snapshot on the current branch",
+        GREEN,
+    );
     print_cmd(
         "restore",
         "[PATHS] [-s SRC]",
@@ -1255,7 +1269,12 @@ fn print_help() {
     }
 
     print_group("More", WHITE);
-    print_cmd("export", "DEST", "Replay history into a fresh git repo", WHITE);
+    print_cmd(
+        "export",
+        "DEST",
+        "Replay history into a fresh git repo",
+        WHITE,
+    );
     print_cmd("archive", "[-o OUTPUT]", "Create a zip archive", WHITE);
     print_cmd("open", "", "Open the project in a browser", WHITE);
     print_cmd("upgrade", "[-f] [--canary]", "Upgrade the Oak CLI", WHITE);

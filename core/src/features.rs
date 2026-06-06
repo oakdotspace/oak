@@ -68,6 +68,12 @@ pub enum Feature {
     /// [`Feature::shown_on_root`]). Kept only so the external enum stays
     /// stable; safe to drop in a future breaking release.
     ProfilePage,
+    /// The CLI `oak mount` feature (lazy FUSE/FSKit/ProjFS mounts over a
+    /// remote repo). Gated off by default while the mount backends stabilize:
+    /// the CLI checks this via [`feature_enabled_in_cli`] and refuses
+    /// `oak mount` unless `OAK_FEATURES=mount` (or `OAK_FEATURES=1`) is set.
+    /// Seeded as `admin` so it also appears on /root for visibility.
+    Mount,
 }
 
 impl Feature {
@@ -79,6 +85,7 @@ impl Feature {
             Feature::ApiKeys => "api-keys",
             Feature::SiteAccess => "site-access",
             Feature::ProfilePage => "profile-page",
+            Feature::Mount => "mount",
         }
     }
 
@@ -111,6 +118,7 @@ impl Feature {
             Feature::ApiKeys => "API Keys",
             Feature::SiteAccess => "Site access",
             Feature::ProfilePage => "Profile page",
+            Feature::Mount => "Mount",
         }
     }
 
@@ -150,6 +158,12 @@ impl Feature {
                  ready to open up. Existing enabled rows stop resolving for \
                  non-admin viewers while the flag is off."
             }
+            Feature::Mount => {
+                "The CLI `oak mount` feature — lazy FUSE/FSKit/ProjFS mounts \
+                 over a remote repo. Gated off by default; the CLI unlocks it \
+                 with OAK_FEATURES=mount. Toggling here only affects /root \
+                 visibility (the CLI reads the env var, not the DB)."
+            }
         }
     }
 
@@ -161,6 +175,7 @@ impl Feature {
             Feature::ApiKeys,
             Feature::SiteAccess,
             Feature::ProfilePage,
+            Feature::Mount,
         ]
     }
 

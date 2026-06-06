@@ -557,10 +557,7 @@ pub async fn fetch_and_store_blobs(
         }
 
         pb.finish_and_clear();
-        output::success(&format!(
-            "Downloaded {} chunk(s)",
-            all_missing_hashes.len()
-        ));
+        output::success(&format!("Downloaded {} chunk(s)", all_missing_hashes.len()));
     }
 
     // Reassemble every blob from its (now-local) chunks and write the
