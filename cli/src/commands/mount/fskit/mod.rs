@@ -477,6 +477,210 @@ fn unmount(mount_point: &Path) -> Result<()> {
     )))
 }
 
+// ---------------------------------------------------------------------------
+// First-run install of the "Oak Mounter" app (macOS only)
+// ---------------------------------------------------------------------------
+//
+// macOS mounts via FSKit, which runs the OakFS filesystem inside a signed host
+// app's extension — there's no kernel extension to brew install, but the app
+// itself must be present and the extension enabled once. Rather than dead-end a
+// brand-new Mac with "Open Oak Mounter once to register it" (an app that isn't
+// there), `oak mount` installs it on first use from the same release channel
+// `install.sh` uses (`/api/releases/<version>/darwin-mounter`).
+
+/// Display name of the host app bundle — matches `make macos-app INSTALL=1` and
+/// the `OakMounter.zip` the release workflow ships.
+#[cfg(target_os = "macos")]
+const APP_BUNDLE: &str = "Oak Mounter.app";
+
+/// Release "platform" key the app zip is published under, alongside the CLI's
+/// `darwin-arm64` etc.
+#[cfg(target_os = "macos")]
+const MOUNTER_PLATFORM: &str = "darwin-mounter";
+
+/// Candidate install locations, preference order: `/Applications` (expected
+/// home), then `~/Applications` (no-sudo fallback).
+#[cfg(target_os = "macos")]
+fn mounter_app_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from("/Applications")];
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join("Applications"));
+    }
+    dirs
+}
+
+/// True if `Oak Mounter.app` is already installed in any known location.
+#[cfg(target_os = "macos")]
+fn mounter_app_installed() -> bool {
+    mounter_app_dirs()
+        .iter()
+        .any(|d| d.join(APP_BUNDLE).is_dir())
+}
+
+/// Foreground preflight, run by `oak mount` before it spawns the mount daemon:
+/// guarantee the signed Oak Mounter app is installed.
+///
+/// - Already installed → `Ok(())`; the caller proceeds to mount. (Whether the
+///   OakFS extension is *enabled* is handled downstream: the daemon's mount
+///   attempt fails with the actionable "enable it in System Settings" message,
+///   which `spawn_detached` surfaces from the daemon log.)
+/// - Not installed → download + checksum-verify + install it, launch it once so
+///   macOS registers the extension, then return an actionable error. The mount
+///   can't come up until the user toggles OakFS on, so we stop here with
+///   instructions instead of spawning a daemon that would just time out.
+///
+/// Network/disk work only happens on the (rare) not-installed path; the common
+/// case is a single `is_dir()` check.
+#[cfg(target_os = "macos")]
+pub async fn ensure_mounter_ready() -> Result<()> {
+    if mounter_app_installed() {
+        return Ok(());
+    }
+
+    let base = release_base_url();
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    output::info(&format!(
+        "First mount on this Mac — installing the Oak Mounter app ({version})…"
+    ));
+
+    let zip = download_mounter_zip(&base, &version).await?;
+    let app_dir = install_mounter_app(&zip)?;
+
+    // Launch once so macOS/pluginkit registers the bundled OakFS extension.
+    let _ = Command::new("open").arg(app_dir.join(APP_BUNDLE)).status();
+
+    Err(OakError::Server(format!(
+        "Installed \"{APP_BUNDLE}\" to {dir}.\n\
+         One more one-time step: enable the OakFS file-system extension in\n\
+         System Settings → General → Login Items & Extensions → File System Extensions\n\
+         (toggle OakFS on), then re-run your `oak mount` command.\n\
+         Verify it's registered with: pluginkit -m -i {ext}",
+        dir = app_dir.display(),
+        ext = EXTENSION_BUNDLE_ID,
+    )))
+}
+
+/// Where to fetch releases from. The app zip rides the same channel the
+/// `curl … | sh` installer uses; default to the public host, overridable for
+/// self-hosted/test servers via `OAK_URL` (the same knob `install.sh` honors).
+#[cfg(target_os = "macos")]
+fn release_base_url() -> String {
+    std::env::var("OAK_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://oakvcs.com".to_string())
+}
+
+/// Fetch the app zip from `/api/releases/<version>/darwin-mounter` and verify it
+/// against the server-published SHA-256. The app zip carries no minisig (only
+/// the CLI binaries are minisign-signed), so SHA-256 over HTTPS is the integrity
+/// check — the same one `install.sh` performs.
+#[cfg(target_os = "macos")]
+async fn download_mounter_zip(base: &str, version: &str) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+
+    let client = reqwest::Client::new();
+    let ua = format!("oak-cli/{}", env!("CARGO_PKG_VERSION"));
+    let zip_url = format!("{base}/api/releases/{version}/{MOUNTER_PLATFORM}");
+
+    let resp = client
+        .get(&zip_url)
+        .header("user-agent", &ua)
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(OakError::Server(format!(
+            "No Oak Mounter app published for {version} at {base} (HTTP {}).\n\
+             Install it from {base}, or build it locally with `make macos-app INSTALL=1`.",
+            resp.status()
+        )));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?
+        .to_vec();
+
+    // Pull the published checksum and compare. Refuse to install if we can't
+    // get a well-formed checksum — better to fail closed than install unverified
+    // bytes into /Applications.
+    let sha_resp = client
+        .get(format!("{zip_url}/sha256"))
+        .header("user-agent", &ua)
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !sha_resp.status().is_success() {
+        return Err(OakError::Server(format!(
+            "Couldn't fetch the Oak Mounter checksum for {version} (HTTP {}) — refusing to install unverified.",
+            sha_resp.status()
+        )));
+    }
+    let expected = sha_resp
+        .text()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?
+        .trim()
+        .to_lowercase();
+
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    if expected.len() != 64 || expected != actual {
+        return Err(OakError::Server(format!(
+            "Oak Mounter checksum mismatch — refusing to install.\n  expected: {expected}\n  actual:   {actual}"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Extract the `ditto`-packaged app zip into the first writable app dir,
+/// replacing any prior copy. `ditto -x -k` restores the bundle exactly,
+/// preserving the notarized code signature. Returns the dir it landed in.
+#[cfg(target_os = "macos")]
+fn install_mounter_app(zip_bytes: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+
+    // ditto reads the archive from a real path, so stage the bytes in a tempfile.
+    let mut tmp = tempfile::Builder::new()
+        .prefix("oak-mounter-")
+        .suffix(".zip")
+        .tempfile()
+        .map_err(OakError::Io)?;
+    tmp.write_all(zip_bytes).map_err(OakError::Io)?;
+    let zip_path = tmp.path().to_path_buf();
+
+    let mut last_err = String::new();
+    for dir in mounter_app_dirs() {
+        // /Applications already exists; ~/Applications may need creating.
+        let _ = std::fs::create_dir_all(&dir);
+        // Remove any stale bundle so ditto restores cleanly rather than merging.
+        let _ = std::fs::remove_dir_all(dir.join(APP_BUNDLE));
+
+        let out = Command::new("ditto")
+            .arg("-x")
+            .arg("-k")
+            .arg(&zip_path)
+            .arg(&dir)
+            .output()
+            .map_err(OakError::Io)?;
+        if out.status.success() && dir.join(APP_BUNDLE).is_dir() {
+            output::success(&format!("Installed \"{APP_BUNDLE}\" to {}.", dir.display()));
+            return Ok(dir);
+        }
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    }
+    Err(OakError::Server(format!(
+        "Couldn't install \"{APP_BUNDLE}\" into /Applications or ~/Applications: {last_err}"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

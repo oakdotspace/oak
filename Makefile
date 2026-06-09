@@ -271,6 +271,22 @@ upload-release:
 			exit 1; \
 		fi; \
 	done
+	@OAK_URL=$${OAK_URL:-https://oakvcs.com}; \
+	mounter="target/releases/OakMounter.zip"; \
+	if [ -f "$$mounter" ]; then \
+		echo "Uploading darwin-mounter (Oak Mounter.app)..."; \
+		sig_arg=""; \
+		if [ -f "$$mounter.minisig" ]; then sig_arg="-F minisig=@$$mounter.minisig"; fi; \
+		curl -X POST "$$OAK_URL/api/releases" \
+			-H "Authorization: Bearer $(OAK_ADMIN_API_KEY)" \
+			-F "version=$(VERSION)" \
+			-F "platform=darwin-mounter" \
+			$$sig_arg \
+			-F "binary=@$$mounter"; \
+		echo ""; \
+	else \
+		echo "(no target/releases/OakMounter.zip — skipping the macOS Oak Mounter app; 'install.sh' and 'oak mount' will fall back gracefully)"; \
+	fi
 	@echo "Upload complete!"
 
 # Build and upload everything.

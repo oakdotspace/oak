@@ -67,6 +67,12 @@ jobs:
   release:
     runs-on: ubuntu-latest
     needs: [cli, app]
+    env:
+      # Surfaced at job level so the "Sync to /api/releases" step's `if` can
+      # test it — the `secrets` context isn't available inside `if:` expressions
+      # (same pattern deploy.yml uses for CF_ZONE_ID/CF_API_TOKEN). Unset on
+      # forks, which makes the sync step a no-op rather than a failure.
+      OAK_ADMIN_API_KEY: ${{ secrets.OAK_ADMIN_API_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -166,3 +172,26 @@ jobs:
               "${ASSETS[@]}"
           fi
           echo "Published $VERSION to $GH_REPO."
+
+      # Mirror the just-published assets into oakvcs.com/api/releases. That's a
+      # SEPARATE distribution channel from the GitHub Release above: `oak upgrade`
+      # resolves GitHub's /releases/latest, but the `curl … | sh` install script
+      # reads /api/releases — so without this step a fresh GitHub release leaves
+      # install.sh serving the previous version. Pushes the four CLI binaries
+      # (+minisigs) AND the macOS "Oak Mounter" app (platform darwin-mounter), so
+      # install.sh's darwin step can fetch the matching app. Reuses the Makefile's
+      # upload-release target (single source of truth with `make release-all`).
+      # No-op when OAK_ADMIN_API_KEY isn't configured (forks); skipped on dry runs.
+      - name: Sync release to oakvcs.com /api/releases
+        if: ${{ !inputs.dry_run && env.OAK_ADMIN_API_KEY != '' }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          # Optional override; the Makefile defaults to https://oakvcs.com.
+          OAK_URL: ${{ vars.OAK_URL }}
+        run: |
+          set -euo pipefail
+          make upload-release \
+            VERSION="$VERSION" \
+            OAK_ADMIN_API_KEY="$OAK_ADMIN_API_KEY" \
+            ${OAK_URL:+OAK_URL="$OAK_URL"}
+          echo "Synced $VERSION to ${OAK_URL:-https://oakvcs.com}/api/releases."
