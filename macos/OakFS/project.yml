@@ -34,6 +34,18 @@ settings:
     # downloaded app still trips Gatekeeper. Harmless on the compile-only CI build
     # (CODE_SIGNING_ALLOWED=NO skips codesign entirely, so the flag is never applied).
     ENABLE_HARDENED_RUNTIME: YES
+    # Notarization rejects two things a plain `xcodebuild build` leaves on a
+    # Developer-ID binary when it's signed with a *development* provisioning
+    # profile:
+    #   1. No secure timestamp — codesign must contact Apple's timestamp server.
+    #      `xcodebuild build` doesn't pass --timestamp by default, so force it.
+    #   2. The com.apple.security.get-task-allow ("debugger may attach") base
+    #      entitlement, which Xcode injects for dev-profile builds. Turning off
+    #      base-entitlement injection strips it; the real entitlements (FSKit,
+    #      sandbox, mach-lookup) live in the explicit .entitlements files, so
+    #      nothing needed is lost.
+    OTHER_CODE_SIGN_FLAGS: "--timestamp"
+    CODE_SIGN_INJECT_BASE_ENTITLEMENTS: "NO"
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"

@@ -199,12 +199,24 @@ jobs:
           SUBMIT_ZIP="$RUNNER_TEMP/OakMounter-notarize.zip"
           ditto -c -k --keepParent "$APP" "$SUBMIT_ZIP"
 
+          CREDS=(--key "$KEY" --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER_ID")
+
           echo "Submitting to Apple notary service (this can take a few minutes)..."
-          xcrun notarytool submit "$SUBMIT_ZIP" \
-            --key "$KEY" \
-            --key-id "$MACOS_NOTARY_KEY_ID" \
-            --issuer "$MACOS_NOTARY_ISSUER_ID" \
-            --wait
+          # Capture the submission id so we can dump the per-file log on failure.
+          # `--wait` returns non-zero unless the result is Accepted, but the bare
+          # exit code doesn't say WHY — the log does. Don't let `set -e` abort
+          # before we've fetched it.
+          SUBMIT_JSON=$(xcrun notarytool submit "$SUBMIT_ZIP" "${CREDS[@]}" --wait --output-format json) && rc=0 || rc=$?
+          echo "$SUBMIT_JSON"
+          SUBMISSION_ID=$(printf '%s' "$SUBMIT_JSON" | plutil -extract id raw - 2>/dev/null || true)
+          STATUS=$(printf '%s' "$SUBMIT_JSON" | plutil -extract status raw - 2>/dev/null || true)
+
+          if [ "$STATUS" != "Accepted" ]; then
+            echo "::error::Notarization failed (status='$STATUS'). Per-file reasons below:"
+            [ -n "$SUBMISSION_ID" ] && xcrun notarytool log "$SUBMISSION_ID" "${CREDS[@]}" || true
+            rm -f "$KEY" "$SUBMIT_ZIP"
+            exit "${rc:-1}"
+          fi
 
           # Staple the ticket onto the bundle so it validates offline. The
           # subsequent "Zip the app" step packages this stapled .app.
