@@ -942,7 +942,10 @@ mod tests {
         assert_eq!(MetadataKey::RepoName.as_str(), "repo_name");
         assert_eq!(MetadataKey::CurrentBranch.as_str(), "current_branch");
         assert_eq!(MetadataKey::ApiKey.as_str(), "api_key");
-        assert_eq!(MetadataKey::MainLastCheckedAt.as_str(), "main_last_checked_at");
+        assert_eq!(
+            MetadataKey::MainLastCheckedAt.as_str(),
+            "main_last_checked_at"
+        );
     }
 
     #[test]
