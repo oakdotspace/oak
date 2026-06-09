@@ -1,6 +1,7 @@
 {
   "permissions": {
     "allow": [
+      "Bash(oak space repos:*)",
       "Bash(oak mount:*)",
       "Bash(oak status:*)",
       "Bash(oak diff:*)",
@@ -24,26 +25,6 @@
           {
             "type": "command",
             "command": "oak mount list"
-          }
-        ]
-      }
-    ],
-    "WorktreeCreate": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "oak mount worktree-create {{spec}}"
-          }
-        ]
-      }
-    ],
-    "WorktreeRemove": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "oak mount worktree-remove"
           }
         ]
       }

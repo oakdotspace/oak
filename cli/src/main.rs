@@ -376,10 +376,11 @@ enum Commands {
         remote: String,
     },
 
-    /// Manage Oak spaces: directories where an agent mounts a repo once per
-    /// task. Each subdirectory of a space is a separate `oak mount` of the
-    /// same repo on its own virtual branch — like a git worktree, but without
-    /// a full clone behind each one (mounts hydrate content lazily).
+    /// Manage Oak spaces: directories where an agent works across one org's
+    /// repos, mounting whichever repos a task needs. Each task is a subdirectory
+    /// holding one `oak mount` per repo it touches, each on its own virtual
+    /// branch — like git worktrees, but without a full clone behind each one
+    /// (mounts hydrate content lazily) and spanning a whole org.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     Space {
         #[command(subcommand)]
@@ -390,17 +391,35 @@ enum Commands {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Subcommand)]
 enum SpaceCommands {
-    /// Scaffold a new Oak space for a repo. Creates the space directory
-    /// (default `./<repo>`) with an `AGENTS.md` explaining how to run tasks,
-    /// a `CLAUDE.md` pointer, and a `.claude/settings.json` that wires Claude
-    /// Code's worktree hooks to `oak mount`.
+    /// Scaffold a new Oak space for an org. Creates the space directory
+    /// (default `./<org>`) with an `AGENTS.md` explaining how to run tasks
+    /// across the org's repos, a `CLAUDE.md` pointer, a `.claude/settings.json`,
+    /// and a `.oak-space` marker recording the org.
     New {
-        /// Repository spec in `org/repo` form (e.g. `oak/oak`).
-        #[arg(value_name = "ORG/REPO")]
+        /// Org slug (e.g. `oak`). A legacy `org/repo` spec is accepted too —
+        /// only the org segment is used.
+        #[arg(value_name = "ORG")]
         spec: String,
 
-        /// Directory to create the space in. Defaults to `./<repo>`.
+        /// Directory to create the space in. Defaults to `./<org>`.
         dest: Option<PathBuf>,
+
+        /// Remote server URL
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        remote: String,
+    },
+
+    /// List the repos in the space's org so you can pick which to mount for a
+    /// task. With no ORG, reads the `.oak-space` marker from the current
+    /// directory (or an ancestor).
+    Repos {
+        /// Org slug to list. Defaults to the current space's org.
+        #[arg(value_name = "ORG")]
+        org: Option<String>,
+
+        /// Remote server URL
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        remote: String,
     },
 
     /// Tear down finished mounts in a space — those whose working tree is
@@ -1137,8 +1156,11 @@ fn main() {
 
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         Commands::Space { action } => match action {
-            SpaceCommands::New { spec, dest } => {
-                commands::spaces::new(&spec, dest.as_deref(), &cwd)
+            SpaceCommands::New { spec, dest, remote } => {
+                rt.block_on(commands::spaces::new(&spec, dest.as_deref(), &cwd, &remote))
+            }
+            SpaceCommands::Repos { org, remote } => {
+                rt.block_on(commands::spaces::repos(org.as_deref(), &cwd, &remote))
             }
             SpaceCommands::Clean { dest, force } => {
                 commands::spaces::clean(dest.as_deref(), &cwd, force)
@@ -1268,10 +1290,11 @@ fn print_help() {
         print_sub("end [DEST] [-f]", "Unmount, drop state, and remove the dir");
         print_cmd(
             "space",
-            "new ORG/REPO [DIR]",
-            "Scaffold an agent space (one mount per task)",
+            "new ORG [DIR]",
+            "Scaffold an agent space for an org (one task per dir)",
             MAGENTA,
         );
+        print_sub("repos [ORG]", "List the org's repos to mount for a task");
         print_sub("clean [DIR] [-f]", "Tear down finished mounts in a space");
     }
 
