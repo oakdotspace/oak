@@ -402,22 +402,30 @@ async fn plan_merge(
                             let parent_text = String::from_utf8(pb.content.clone());
                             match (branch_text, parent_text) {
                                 (Ok(bt), Ok(pt)) => {
-                                    let conflicted =
-                                        crate::commands::merge::create_conflict_content(
-                                            &base_text,
-                                            &bt,
-                                            &pt,
-                                            &cfg.virtual_branch,
-                                            parent_name,
+                                    let merged = crate::commands::merge::create_conflict_content(
+                                        &base_text,
+                                        &bt,
+                                        &pt,
+                                        &cfg.virtual_branch,
+                                        parent_name,
+                                    );
+                                    // Non-overlapping edits to the same file
+                                    // merge cleanly (no markers); only a genuine
+                                    // line-level overlap is a conflict.
+                                    let had_conflict =
+                                        crate::commands::merge::content_has_conflict_markers(
+                                            &merged,
                                         );
-                                    let blob = Blob::new(conflicted.clone().into_bytes());
+                                    let blob = Blob::new(merged.clone().into_bytes());
                                     cache.store_blob(&blob)?;
                                     merged_entries.push(ManifestEntry {
                                         path: path.to_string(),
                                         blob_hash: blob.hash,
                                         mode: be.mode,
                                     });
-                                    text_conflicts.push((path.to_string(), conflicted, be.mode));
+                                    if had_conflict {
+                                        text_conflicts.push((path.to_string(), merged, be.mode));
+                                    }
                                 }
                                 _ => {
                                     merged_entries.push(be.clone());

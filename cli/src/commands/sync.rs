@@ -235,21 +235,30 @@ pub(crate) async fn sync_from_parent_for_pull(
 
                                 match (branch_text, parent_text) {
                                     (Ok(bt), Ok(pt)) => {
-                                        let conflicted = super::merge::create_conflict_content(
+                                        let merged = super::merge::create_conflict_content(
                                             &base_text,
                                             &bt,
                                             &pt,
                                             &branch_name,
                                             &parent_name,
                                         );
-                                        let blob = Blob::new(conflicted.into_bytes());
+                                        // A path edited on both sides is only a
+                                        // real conflict when the line edits
+                                        // overlap. diffy merges non-overlapping
+                                        // edits cleanly (no markers) — store
+                                        // that result without flagging it.
+                                        let had_conflict =
+                                            super::merge::content_has_conflict_markers(&merged);
+                                        let blob = Blob::new(merged.into_bytes());
                                         repo.store_blob(&blob)?;
                                         merged_entries.push(ManifestEntry {
                                             path: path.to_string(),
                                             blob_hash: blob.hash,
                                             mode: be.mode,
                                         });
-                                        conflict_paths.push(path.to_string());
+                                        if had_conflict {
+                                            conflict_paths.push(path.to_string());
+                                        }
                                     }
                                     _ => {
                                         merged_entries.push(be.clone());

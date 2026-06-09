@@ -145,20 +145,27 @@ pub async fn run(path: &Path, continue_merge: bool, abort_merge: bool) -> Result
 
                 match (branch_text, parent_text) {
                     (Ok(bt), Ok(pt)) => {
-                        let conflicted = create_conflict_content(
+                        let merged = create_conflict_content(
                             &base_text,
                             &bt,
                             &pt,
                             &branch_name,
                             &parent_name,
                         );
-                        let blob_hash = repo.put_blob(conflicted.into_bytes())?;
+                        // Both sides editing the same file only means the
+                        // manifest hashes diverge — NOT that the edits collide.
+                        // diffy reconciles non-overlapping hunks cleanly (no
+                        // markers); only flag a conflict when markers survive.
+                        let had_conflict = content_has_conflict_markers(&merged);
+                        let blob_hash = repo.put_blob(merged.into_bytes())?;
                         merged_entries.push(ManifestEntry {
                             path: path.clone(),
                             blob_hash,
                             mode: be.mode,
                         });
-                        conflict_paths.push(path);
+                        if had_conflict {
+                            conflict_paths.push(path);
+                        }
                     }
                     _ => {
                         // Binary: keep branch version
@@ -235,10 +242,12 @@ pub async fn run(path: &Path, continue_merge: bool, abort_merge: bool) -> Result
 /// diverging regions get wrapped in standard conflict markers labelled with
 /// the branch names.
 ///
-/// Returns the merged content regardless of whether conflicts were found —
-/// the caller has already decided this path is conflicting (the manifest
-/// hashes differ on both sides), so even a "clean" diffy result is still
-/// stored on disk for the user to look at.
+/// Returns the merged content whether or not it conflicted. Callers must NOT
+/// assume the result is conflicted just because both sides touched the file:
+/// diverging manifest hashes only mean both edited it, and diffy reconciles
+/// non-overlapping edits into clean, marker-free output. Use
+/// [`content_has_conflict_markers`] on the result to decide whether the path
+/// is actually a conflict.
 pub(crate) fn create_conflict_content(
     base_text: &str,
     branch_text: &str,
@@ -641,7 +650,7 @@ pub(crate) fn find_conflict_markers(
 /// source that merely mentions the marker strings in doc comments, test
 /// fixtures, or user-facing error messages — none of which are at column 0 —
 /// and would refuse to complete an otherwise-resolved merge.
-fn content_has_conflict_markers(content: &str) -> bool {
+pub(crate) fn content_has_conflict_markers(content: &str) -> bool {
     let has_ours = content.lines().any(|l| l.starts_with(OURS_MARKER));
     let has_theirs = content.lines().any(|l| l.starts_with(THEIRS_MARKER));
     has_ours && has_theirs
@@ -1573,6 +1582,29 @@ mod tests {
         assert!(!out.contains(OURS_MARKER), "expected clean merge: {out}");
         assert!(!out.contains(THEIRS_MARKER), "expected clean merge: {out}");
         assert_eq!(out.trim_end(), "alpha\nbeta changed\ngamma");
+    }
+
+    /// The regression this guards: both sides edit the *same file* but at
+    /// distant, non-overlapping lines. diffy reconciles them into one clean
+    /// file with no markers, so `content_has_conflict_markers` is false and the
+    /// merge/sync/mount-pull call sites must NOT report a conflict. Before the
+    /// fix, those sites flagged any both-sides-edited file regardless of
+    /// overlap.
+    #[test]
+    fn conflict_content_clean_when_edits_dont_overlap() {
+        let base = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
+        let ours = "ALPHA-CHANGED\nbeta\ngamma\ndelta\nepsilon\n";
+        let theirs = "alpha\nbeta\ngamma\ndelta\nEPSILON-CHANGED\n";
+
+        let out = create_conflict_content(base, ours, theirs, "feature", "main");
+
+        assert!(
+            !content_has_conflict_markers(&out),
+            "non-overlapping edits must merge clean, got:\n{out}"
+        );
+        // Both sides' changes survive in the merged result.
+        assert!(out.contains("ALPHA-CHANGED"));
+        assert!(out.contains("EPSILON-CHANGED"));
     }
 
     /// A real unresolved conflict has both markers at column 0 — flag it.
