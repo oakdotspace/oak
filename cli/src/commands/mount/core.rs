@@ -248,14 +248,29 @@ fn load_mount_ignore(
 
     // Hydrate the ignore-file blob if it isn't already in the local cache.
     if cache.get_blob(&entry.blob_hash).ok().flatten().is_none() {
-        if let Err(e) = rt.block_on(super::super::blob_fetch::ensure_blobs_local(
-            cache,
-            &cfg.remote_url,
-            &cfg.owner,
-            &cfg.repo,
-            token,
-            std::slice::from_ref(&entry.blob_hash),
-        )) {
+        // `new()` runs on whatever thread its caller is on. The mount `serve`
+        // path constructs us from inside an async fn — i.e. on a tokio worker
+        // thread — where `Handle::block_on` panics outright ("Cannot start a
+        // runtime from within a runtime"). Setup code and tests, by contrast,
+        // call us from a plain thread where `block_on` is fine. Drive this
+        // one-off hydrate on a dedicated scratch thread instead: a freshly
+        // spawned thread is never a runtime worker, so `block_on` is always
+        // legal there regardless of who called `new()`.
+        let fetch = std::thread::scope(|s| {
+            s.spawn(|| {
+                rt.block_on(super::super::blob_fetch::ensure_blobs_local(
+                    cache,
+                    &cfg.remote_url,
+                    &cfg.owner,
+                    &cfg.repo,
+                    token,
+                    std::slice::from_ref(&entry.blob_hash),
+                ))
+            })
+            .join()
+            .expect("ignore-hydrate thread panicked")
+        });
+        if let Err(e) = fetch {
             tracing::warn!(?e, path = %entry.path, "mount: could not hydrate ignore file");
             return IgnorePatterns::from_patterns("");
         }

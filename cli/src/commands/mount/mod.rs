@@ -617,6 +617,11 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
     // until the user signals shutdown.
     // Both Unix backends build the same `MountCore` from the prepared state;
     // only the OS virtualization layer differs.
+    // We're on a tokio worker thread here (serve is async). `MountCore::new`
+    // hydrates the ignore file with a blocking `block_on`, which would panic on
+    // a worker thread — but `new` runs that hydrate on its own scratch thread
+    // (see `load_mount_ignore`), so calling it directly is safe. The
+    // `Handle::current()` we hand it stays valid for the later FUSE callbacks.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let core = core::MountCore::new(
         cfg.clone(),

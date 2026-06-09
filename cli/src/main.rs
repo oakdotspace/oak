@@ -1062,10 +1062,8 @@ fn main() {
             dest,
             remote,
         } => {
-            if let Err(e) = require_cli_feature(oak_core::features::Feature::Mount) {
-                output::error(&e);
-                std::process::exit(1);
-            }
+            // `oak mount` is always available — it is no longer behind the
+            // `OAK_FEATURES=mount` gate.
             match action {
                 Some(MountCommands::List) => commands::mount::list(),
                 Some(MountCommands::End { dest, force }) => match dest {
@@ -1255,7 +1253,8 @@ fn print_help() {
     );
     print_cmd("fetch", "[-r URL]", "Refresh the local copy of main", BLUE);
 
-    // Mount (built on macOS, Linux, and Windows)
+    // Mount (built on macOS, Linux, and Windows). Always advertised — `oak
+    // mount` is no longer behind the `mount` feature flag.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         println!("\n{MAGENTA}{BOLD}Mount{RESET}  {DIM}(virtual filesystem){RESET}");

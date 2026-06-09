@@ -68,11 +68,12 @@ pub enum Feature {
     /// [`Feature::shown_on_root`]). Kept only so the external enum stays
     /// stable; safe to drop in a future breaking release.
     ProfilePage,
-    /// The CLI `oak mount` feature (lazy FUSE/FSKit/ProjFS mounts over a
-    /// remote repo). Gated off by default while the mount backends stabilize:
-    /// the CLI checks this via [`feature_enabled_in_cli`] and refuses
-    /// `oak mount` unless `OAK_FEATURES=mount` (or `OAK_FEATURES=1`) is set.
-    /// Seeded as `admin` so it also appears on /root for visibility.
+    /// **No longer gated — inert stub.** `oak mount` (lazy FUSE/FSKit/ProjFS
+    /// mounts over a remote repo) used to be hidden behind this flag and
+    /// unlocked with `OAK_FEATURES=mount`, but the CLI now exposes it
+    /// unconditionally, so nothing reads this variant anymore. Hidden from
+    /// /root (see [`Feature::shown_on_root`]). Kept only so the external enum
+    /// stays stable; safe to drop in a future breaking release.
     Mount,
 }
 
@@ -97,16 +98,16 @@ impl Feature {
     /// hidden from admins too" pill copy) don't read intuitively for an
     /// inverted-polarity gate on the entire product UI.
     ///
-    /// `Releases` and `ProfilePage` are excluded because their product
-    /// surfaces were removed from the server: there are no handlers left to
-    /// gate, so showing a toggle on /root would be a dead control. The
-    /// variants themselves are kept for back-compat — `Releases` still gates
-    /// the CLI `oak release` subcommand via `feature_enabled_in_cli`, and
-    /// `ProfilePage` is an inert stub with no remaining consumers.
+    /// `Releases`, `ProfilePage`, and `Mount` are excluded because they have
+    /// no live consumers to gate, so showing a toggle on /root would be a dead
+    /// control. The variants themselves are kept for back-compat — `Releases`
+    /// still gates the CLI `oak release` subcommand via `feature_enabled_in_cli`,
+    /// while `ProfilePage` and `Mount` are inert stubs (`oak mount` is no longer
+    /// gated).
     pub fn shown_on_root(self) -> bool {
         !matches!(
             self,
-            Feature::SiteAccess | Feature::Releases | Feature::ProfilePage
+            Feature::SiteAccess | Feature::Releases | Feature::ProfilePage | Feature::Mount
         )
     }
 
@@ -159,10 +160,9 @@ impl Feature {
                  non-admin viewers while the flag is off."
             }
             Feature::Mount => {
-                "The CLI `oak mount` feature — lazy FUSE/FSKit/ProjFS mounts \
-                 over a remote repo. Gated off by default; the CLI unlocks it \
-                 with OAK_FEATURES=mount. Toggling here only affects /root \
-                 visibility (the CLI reads the env var, not the DB)."
+                "Inert stub. `oak mount` (lazy FUSE/FSKit/ProjFS mounts over a \
+                 remote repo) is no longer gated — the CLI exposes it \
+                 unconditionally, so this flag has no remaining effect."
             }
         }
     }
