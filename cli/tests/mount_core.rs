@@ -40,7 +40,8 @@ fn seed(files: &[(&str, &[u8])], extra: &[(&str, Hash)]) -> Seed {
     std::fs::create_dir_all(state::overlay_dir(&state_dir)).unwrap();
     // `open_relaxed` lets manifest entries reference blobs we haven't stored,
     // matching how a real mount records the manifest before lazy-fetching.
-    let cache = Arc::new(SqliteRepository::open_relaxed(&state::cache_db_path(&state_dir)).unwrap());
+    let cache =
+        Arc::new(SqliteRepository::open_relaxed(&state::cache_db_path(&state_dir)).unwrap());
 
     let mut entries = Vec::new();
     let mut sizes = HashMap::new();
@@ -134,7 +135,10 @@ fn names(entries: &[DirEntry]) -> Vec<String> {
 
 #[test]
 fn builds_tree_from_manifest() {
-    let seed = seed(&[("README.md", b"# hi\n"), ("src/lib.rs", b"fn main(){}")], &[]);
+    let seed = seed(
+        &[("README.md", b"# hi\n"), ("src/lib.rs", b"fn main(){}")],
+        &[],
+    );
     let (core, _rt) = build(seed);
 
     let root = names(&core.readdir(ROOT_INODE).unwrap());
@@ -153,7 +157,10 @@ fn builds_tree_from_manifest() {
         .expect("src dir should exist");
     assert_eq!(src.kind, EntryKind::Dir);
     let src_children = names(&core.readdir(src.ino).unwrap());
-    assert!(src_children.contains(&"lib.rs".to_string()), "src: {src_children:?}");
+    assert!(
+        src_children.contains(&"lib.rs".to_string()),
+        "src: {src_children:?}"
+    );
 }
 
 #[test]
@@ -218,7 +225,10 @@ fn layers_in_dirty_created_file() {
         .lookup(ROOT_INODE, OsStr::new("created.txt"))
         .expect("dirty-created file should appear in the tree");
     assert_eq!(created.kind, EntryKind::File);
-    assert_eq!(created.size, 9, "size taken from the overlay file (\"hello new\")");
+    assert_eq!(
+        created.size, 9,
+        "size taken from the overlay file (\"hello new\")"
+    );
 }
 
 /// Regression for the mount-startup panic. `serve` constructs the `MountCore`
