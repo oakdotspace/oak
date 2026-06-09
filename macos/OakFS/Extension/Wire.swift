@@ -17,7 +17,9 @@ import Foundation
 /// refuses to mount if the daemon reports a different one — an `Oak Mount` app
 /// and `oak` CLI from different releases would otherwise trade misinterpreted
 /// frames. Bump in lockstep with the Rust `PROTOCOL_VERSION`.
-let kOakProtocolVersion: UInt32 = 1
+///
+/// History: v1 → v2 added `Op.readlink` (symlink target resolution).
+let kOakProtocolVersion: UInt32 = 2
 
 enum WireKind: UInt8 {
     case dir = 0
@@ -32,6 +34,7 @@ enum Op: Encodable {
     case getattr(ino: UInt64)
     case readdir(ino: UInt64)
     case read(ino: UInt64, offset: Int64, size: UInt32)
+    case readlink(ino: UInt64)
     case write(ino: UInt64, offset: Int64, data: Data)
     case create(parent: UInt64, name: String, exec: Bool)
     case mkdir(parent: UInt64, name: String)
@@ -54,6 +57,8 @@ enum Op: Encodable {
             try c.encode(InoP(ino: ino), forKey: .init("Readdir"))
         case let .read(ino, offset, size):
             try c.encode(ReadP(ino: ino, offset: offset, size: size), forKey: .init("Read"))
+        case let .readlink(ino):
+            try c.encode(InoP(ino: ino), forKey: .init("Readlink"))
         case let .write(ino, offset, data):
             // serde expects Vec<u8> as a JSON array of numbers.
             try c.encode(WriteP(ino: ino, offset: offset, data: [UInt8](data)), forKey: .init("Write"))

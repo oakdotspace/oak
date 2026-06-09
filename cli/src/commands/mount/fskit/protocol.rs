@@ -22,7 +22,9 @@ use crate::commands::mount::core::EntryKind;
 /// which upgrade independently — fail the mount cleanly instead of exchanging
 /// misinterpreted frames. Bump this on any incompatible change to [`Op`] or
 /// [`Reply`], and bump `kOakProtocolVersion` in lockstep.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// History: v1 → v2 added [`Op::Readlink`] (symlink target resolution).
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// File-type tag on the wire. Mirrors [`EntryKind`].
 pub const KIND_DIR: u8 = 0;
@@ -63,6 +65,13 @@ pub enum Op {
         ino: u64,
         offset: i64,
         size: u32,
+    },
+    /// Resolve a symlink's target. The daemon answers with [`Reply::Data`]
+    /// carrying the raw target-path bytes (oak stores a symlink's target as its
+    /// blob content), or [`Reply::Errno`] — `EINVAL` if `ino` is a directory,
+    /// `ENOENT` if it doesn't exist.
+    Readlink {
+        ino: u64,
     },
     Write {
         ino: u64,
@@ -126,6 +135,7 @@ pub enum Reply {
     },
     Attr(AttrWire),
     Entries(Vec<DirEntryWire>),
+    /// File-read bytes ([`Op::Read`]) or a symlink target ([`Op::Readlink`]).
     Data(Vec<u8>),
     Written(u32),
     Ok,
@@ -152,6 +162,7 @@ mod tests {
                 offset: 4096,
                 size: 65536,
             },
+            Op::Readlink { ino: 7 },
             Op::Write {
                 ino: 7,
                 offset: 0,

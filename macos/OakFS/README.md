@@ -61,22 +61,30 @@ Once enabled, `oak mount start …` works exactly as before — same command, sa
 flags. The CLI shells out to `/sbin/mount -t OakFS` and the extension connects
 back to the daemon.
 
-## Transport: development vs. production
+## Transport: XPC broker → daemon socket
 
-`DaemonClient.swift` speaks the framed JSON protocol over a **Unix domain
-socket** (byte-identical to `ipc.rs`). The App Sandbox blocks unix sockets, so:
+The App Sandbox blocks the extension from opening the daemon's unix socket
+directly, so the transport runs in two hops, both shipping today with the
+sandbox **ON**:
 
-- **Bring-up / development:** set `com.apple.security.app-sandbox` to `<false/>`
-  in `OakFS.entitlements`. The extension then connects to the daemon socket
-  directly and the whole stack works end to end. Use this to validate the
-  FSKit ↔ daemon round-trips on-device.
-- **Shipping:** the sandbox must be ON. Move the transport to an **XPC mach
-  service** — the daemon registers `com.oakvcs.mount.<id>` and the extension
-  connects with `NSXPCConnection` / `xpc_connection_create_mach_service`,
-  carrying the same `Op`/`Reply` frames. The entitlement template already
-  whitelists the `com.oakvcs.mount` mach-lookup name. This is the one remaining
-  integration step (the daemon's XPC listener is not yet wired; today it
-  listens on the unix socket).
+1. **Extension → broker, over XPC.** `DaemonClient.swift` connects to the
+   launchd-vended mach service **`com.oakvcs.mount`** (whitelisted in
+   `OakFS.entitlements`) via `xpc_connection_create_mach_service` and sends
+   each framed `Op` as `{ socket, frame }`.
+2. **Broker → daemon, over the unix socket.** The broker
+   (`oak mount __fskit-broker`, started on demand by the `com.oakvcs.mount`
+   LaunchAgent — see `fskit/broker.rs`) validates the socket path is under
+   `~/.oak/mounts/` and forwards the framed `Op`/`Reply` bytes to that mount's
+   `ipc.rs` socket. All filesystem logic stays in the unsandboxed per-mount
+   daemon; the broker only bridges bytes.
+
+The `Op`/`Reply` wire contract (`Wire.swift` ⇄ `protocol.rs`) is identical on
+both hops — only the byte transport differs.
+
+> **Validation status:** `oak __fskit-broker-ping` proves launchd vends the
+> service and the XPC round-trip works, but it exercises the *echo* path (no
+> `socket` key). The full chain through a **signed, sandboxed** `OakFS.appex`
+> still needs an on-device run before shipping.
 
 ## API-surface caveat
 

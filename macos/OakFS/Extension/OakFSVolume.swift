@@ -293,17 +293,29 @@ extension OakFSVolume: FSVolume.Operations {
         replyHandler(nil)
     }
 
-    // The daemon protocol (protocol.rs) has no readlink/symlink/link ops yet, so
-    // symbolic and hard links can't be created or resolved through the mount.
-    // Report "not supported" rather than fail opaquely — regular files and
-    // directories work fully. (Adding these is a daemon-side follow-up.)
+    // Resolve an existing symlink. oak stores a symlink's target as its blob
+    // content, so the daemon's `Readlink` op hands back the raw target bytes
+    // (see protocol.rs / server.rs); we wrap them in an `FSFileName`.
     func readSymbolicLink(
         _ item: FSItem,
         replyHandler: @escaping (FSFileName?, Error?) -> Void
     ) {
-        replyHandler(nil, fs_errorForPOSIXError(ENOTSUP))
+        guard let oakItem = item as? OakFSItem else {
+            replyHandler(nil, fs_errorForPOSIXError(EINVAL)); return
+        }
+        do {
+            let reply = try daemon.send(.readlink(ino: oakItem.ino))
+            guard case let .data(data) = reply else { replyHandler(nil, errno(from: reply)); return }
+            replyHandler(FSFileName(string: String(decoding: data, as: UTF8.self)), nil)
+        } catch {
+            replyHandler(nil, error)
+        }
     }
 
+    // Creating new symbolic/hard links is still unsupported: the daemon has no
+    // create-link op, and a mount's overlay doesn't model new links. Report
+    // "not supported" rather than fail opaquely — reading existing symlinks
+    // (above) and regular files/directories work fully.
     func createSymbolicLink(
         named name: FSFileName,
         inDirectory directory: FSItem,

@@ -15,10 +15,13 @@
 //! transient `oak mount` process can't register one. One on-demand LaunchAgent
 //! owning `com.oakvcs.mount`, routing by `oak_id`, solves it.
 //!
-//! NOTE (spike): this first cut is an **echo** listener used to prove launchd
-//! vends `com.oakvcs.mount` and the XPC listener round-trips bytes, validated with
-//! an unsandboxed Rust client (`oak __fskit-broker-ping`) — no Swift/notarization
-//! needed. The oak_id→socket forwarding is layered on next.
+//! A request carrying a `socket` key is forwarded to that mount's daemon (see
+//! [`forward`]); a request without one is echoed, which is what
+//! `oak __fskit-broker-ping` uses to smoke-test that launchd vends
+//! `com.oakvcs.mount` and the XPC listener round-trips bytes — no
+//! Swift/notarization needed. That ping covers only the echo path; the
+//! forwarding path still wants an on-device run through the signed, sandboxed
+//! extension before shipping.
 
 #![cfg(target_os = "macos")]
 

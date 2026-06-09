@@ -19,13 +19,16 @@
 //! enables the signed `Oak Mount` app once; there is no macFUSE kext, no
 //! reduced-security boot, and it survives OS upgrades.
 //!
-//! ### Remaining on-device integration
-//! The extension↔daemon transport is XPC in production (the sandbox forbids
-//! the extension from opening the unix socket directly). `ipc.rs` implements
-//! the framed protocol over a unix socket for development and tests; the
-//! production build bridges XPC to it. Building and signing the extension
-//! requires Xcode and the `com.apple.developer.file-system.fskit` entitlement.
-//! See `macos/OakFS/README.md`.
+//! ### Transport
+//! The sandbox forbids the extension from opening the unix socket directly, so
+//! the extension speaks XPC to the launchd-vended `com.oakvcs.mount` mach
+//! service and the [`broker`] forwards each framed `Op`/`Reply` to the right
+//! mount's [`ipc`] socket. Both hops ship with the sandbox on; [`ipc`] also
+//! backs the in-process unit tests directly. Building and signing the extension
+//! requires Xcode and the `com.apple.developer.fskit.fsmodule` entitlement,
+//! granted to the team's provisioning profile. The remaining pre-ship step is a
+//! full on-device run through the signed, sandboxed extension (the broker ping
+//! only covers the XPC echo path). See `macos/OakFS/README.md`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

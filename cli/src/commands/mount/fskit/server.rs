@@ -113,6 +113,30 @@ impl MountServer {
                     }
                 }
             }
+            Op::Readlink { ino } => {
+                self.core.reconcile_if_external_change();
+                // A symlink is stored as a file node whose blob content is the
+                // target path, so resolving it is just reading that blob in full
+                // (no offset/length). The kernel only issues readlink against an
+                // inode it already saw as a symlink in `getattr`, so we trust the
+                // kind and return the bytes; a directory is a defensive `EINVAL`.
+                match self.core.read_source(ino) {
+                    Ok(ReadSource::Dir) => Reply::Errno(libc::EINVAL),
+                    Ok(ReadSource::Ready(content)) => Reply::Data(content),
+                    Ok(ReadSource::Fetch(hash)) => {
+                        let ctx = self.core.fetch_ctx();
+                        let rt = ctx.rt.clone();
+                        match rt.block_on(ctx.hydrate(hash)) {
+                            Ok(content) => Reply::Data(content),
+                            Err(e) => {
+                                tracing::warn!(?e, ino, "fskit readlink fetch failed");
+                                Reply::Errno(libc::EIO)
+                            }
+                        }
+                    }
+                    Err(e) => Reply::Errno(e.raw_os_error().unwrap_or(libc::EIO)),
+                }
+            }
             Op::Write { ino, offset, data } => match self.core.write(ino, offset, &data) {
                 Ok(n) => Reply::Written(n),
                 Err(errno) => Reply::Errno(errno),
