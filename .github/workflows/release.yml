@@ -1,7 +1,7 @@
 name: Release
 
 # Build, sign, and publish a STABLE, tagged `oak` release to GitHub Releases —
-# the CLI for all four platforms plus the signed macOS "Oak Mounter" app.
+# the CLI for all four platforms plus the signed macOS "Oak Mount" app.
 #
 # Manually triggered (workflow_dispatch). Jobs:
 #   cli     — build + Developer-ID-sign the four CLI binaries (reusable _build-cli)
@@ -128,7 +128,7 @@ jobs:
           if-no-files-found: error
           path: |
             target/releases/oak-*
-            target/releases/OakMounter.zip
+            target/releases/OakMount.zip
             target/releases/SHA256SUMS
 
       - name: Publish GitHub Release
@@ -149,8 +149,8 @@ jobs:
           )
           # The signed OakFS app rides along when the app job produced it (it
           # self-skips if the macOS signing/profile secrets aren't configured).
-          if [ "${APP_BUILT:-false}" = "true" ] && [ -f OakMounter.zip ]; then
-            ASSETS+=(OakMounter.zip)
+          if [ "${APP_BUILT:-false}" = "true" ] && [ -f OakMount.zip ]; then
+            ASSETS+=(OakMount.zip)
           else
             echo "::warning::OakFS app not attached (app build was skipped — check macOS signing/profile secrets)."
           fi

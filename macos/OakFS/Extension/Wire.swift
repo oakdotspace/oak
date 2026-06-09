@@ -14,7 +14,7 @@ import Foundation
 /// Version of the daemon wire protocol this extension speaks. Must match
 /// `PROTOCOL_VERSION` in cli/src/commands/mount/fskit/protocol.rs. The extension
 /// announces it via `Op.hello` at mount time (see `DaemonClient.handshake`) and
-/// refuses to mount if the daemon reports a different one — an `Oak Mounter` app
+/// refuses to mount if the daemon reports a different one — an `Oak Mount` app
 /// and `oak` CLI from different releases would otherwise trade misinterpreted
 /// frames. Bump in lockstep with the Rust `PROTOCOL_VERSION`.
 let kOakProtocolVersion: UInt32 = 1

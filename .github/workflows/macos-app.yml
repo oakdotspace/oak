@@ -1,6 +1,6 @@
 name: macOS App (OakFS)
 
-# Build the macOS "Oak Mounter" host app + OakFS FSKit extension.
+# Build the macOS "Oak Mount" host app + OakFS FSKit extension.
 #
 # Two jobs:
 #   verify  — always-on compile check (PRs / pushes touching macos/**). Builds
@@ -9,7 +9,7 @@ name: macOS App (OakFS)
 #             Swift/xcodegen/project.yml breakage without any secrets.
 #   signed  — full Developer-ID-signed, profile-embedded build via the reusable
 #             _build-macos-app workflow (the same one release.yml and canary.yml
-#             use). Manual dispatch only; uploads "Oak Mounter.app" as a run
+#             use). Manual dispatch only; uploads "Oak Mount.app" as a run
 #             artifact. Self-skips if the signing secrets aren't configured.
 #
 # Requirements: a runner whose Xcode ships the macOS 26 SDK (FSKit + the

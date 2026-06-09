@@ -18,7 +18,7 @@ use crate::commands::mount::core::EntryKind;
 /// Version of this wire protocol. The Swift extension carries its own copy
 /// (`kOakProtocolVersion` in `macos/OakFS/Extension/Wire.swift`); the two
 /// perform an [`Op::Hello`] handshake at mount time (see
-/// `DaemonClient.handshake`) so a mismatched `Oak Mounter` app and `oak` CLI —
+/// `DaemonClient.handshake`) so a mismatched `Oak Mount` app and `oak` CLI —
 /// which upgrade independently — fail the mount cleanly instead of exchanging
 /// misinterpreted frames. Bump this on any incompatible change to [`Op`] or
 /// [`Reply`], and bump `kOakProtocolVersion` in lockstep.

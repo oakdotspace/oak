@@ -16,7 +16,7 @@
 //! it is **not** sandboxed). On stop, unmount and tear the server down.
 //!
 //! The advantage over FUSE: **no kernel extension**. The user installs and
-//! enables the signed `Oak Mounter` app once; there is no macFUSE kext, no
+//! enables the signed `Oak Mount` app once; there is no macFUSE kext, no
 //! reduced-security boot, and it survives OS upgrades.
 //!
 //! ### Remaining on-device integration
@@ -353,7 +353,7 @@ fn run_mount(mount_point: &Path, state_dir: &Path, mount_id: &str, sock: &Path) 
     {
         return Err(OakError::Server(format!(
             "Could not mount: the OakFS file-system extension isn't available.\n\
-             Open \"Oak Mounter\" once to register it, then enable OakFS in System\n\
+             Open \"Oak Mount\" once to register it, then enable OakFS in System\n\
              Settings → General → Login Items & Extensions → File System Extensions.\n\
              Verify it's registered with: pluginkit -m -i {EXTENSION_BUNDLE_ID}\n\
              (mount exited {code:?}: {})",

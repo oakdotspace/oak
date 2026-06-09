@@ -104,8 +104,8 @@ jobs:
             oak-linux-x86_64.minisig oak-linux-arm64.minisig
             SHA256SUMS
           )
-          if [ "${APP_BUILT:-false}" = "true" ] && [ -f OakMounter.zip ]; then
-            ASSETS+=(OakMounter.zip)
+          if [ "${APP_BUILT:-false}" = "true" ] && [ -f OakMount.zip ]; then
+            ASSETS+=(OakMount.zip)
           else
             echo "::warning::OakFS app not attached to canary (app build was skipped — check macOS signing/profile secrets)."
           fi

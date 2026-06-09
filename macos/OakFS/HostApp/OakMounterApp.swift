@@ -1,4 +1,4 @@
-// main.swift — the "Oak Mounter" host app.
+// main.swift — the "Oak Mount" host app.
 //
 // FSKit extensions can't ship standalone: they live inside an app bundle. This
 // app's only job is to carry `OakFS.appex` so macOS discovers it and surfaces
@@ -14,7 +14,7 @@ import SwiftUI
 @main
 struct OakMounterApp: App {
     var body: some Scene {
-        WindowGroup("Oak Mounter") {
+        WindowGroup("Oak Mount") {
             ContentView()
                 .frame(minWidth: 460, minHeight: 280)
         }
@@ -25,7 +25,7 @@ struct OakMounterApp: App {
 struct ContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Oak Mounter")
+            Text("Oak Mount")
                 .font(.largeTitle).bold()
             Text("""
                  This app installs the **OakFS** file-system extension so `oak \

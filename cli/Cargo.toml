@@ -82,7 +82,7 @@ gix = { workspace = true, features = ["max-performance-safe"] }
 #               extension (Swift, macos/OakFS/); this CLI is the daemon that
 #               serves its VFS ops. NO kernel extension — no macFUSE/fuse-t,
 #               no libfuse linked. Needs macOS 26+ (synthetic FSPathURLResource)
-#               and the signed `Oak Mounter` app installed + enabled. The
+#               and the signed `Oak Mount` app installed + enabled. The
 #               extension build is a separate Xcode/xcodebuild step.
 #   - Linux   → fuser WITHOUT libfuse (default-features = false). fuser mounts
 #               by exec'ing the `fusermount3` setuid helper at runtime (from

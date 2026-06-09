@@ -159,7 +159,7 @@ jobs:
         if: ${{ steps.gate.outputs.ready == 'true' }}
         run: |
           set -euo pipefail
-          APP="macos/OakFS/build/Build/Products/Release/Oak Mounter.app"
+          APP="macos/OakFS/build/Build/Products/Release/Oak Mount.app"
           codesign --verify --strict --deep --verbose=2 "$APP"
           codesign --display --entitlements - "$APP/Contents/Extensions/OakFSExtension.appex"
 
@@ -181,7 +181,7 @@ jobs:
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
-          APP="macos/OakFS/build/Build/Products/Release/Oak Mounter.app"
+          APP="macos/OakFS/build/Build/Products/Release/Oak Mount.app"
 
           missing=""
           [ -n "${MACOS_NOTARY_KEY_BASE64:-}" ] || missing="$missing MACOS_NOTARY_KEY_BASE64"
@@ -228,11 +228,11 @@ jobs:
       - name: Zip the app
         if: ${{ steps.gate.outputs.ready == 'true' }}
         working-directory: macos/OakFS/build/Build/Products/Release
-        run: ditto -c -k --keepParent "Oak Mounter.app" "$RUNNER_TEMP/OakMounter.zip"
+        run: ditto -c -k --keepParent "Oak Mount.app" "$RUNNER_TEMP/OakMount.zip"
 
       - uses: actions/upload-artifact@v4
         if: ${{ steps.gate.outputs.ready == 'true' }}
         with:
           name: ${{ inputs.artifact-name }}
           if-no-files-found: error
-          path: ${{ runner.temp }}/OakMounter.zip
+          path: ${{ runner.temp }}/OakMount.zip

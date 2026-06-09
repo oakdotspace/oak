@@ -62,7 +62,7 @@ final class DaemonClient {
     /// disagreement — including a daemon too old to understand `Hello`, which
     /// fails to decode the request and answers with an errno rather than
     /// `.hello`; that non-`.hello` reply is exactly the skew we want to catch.
-    /// Call once at mount time: a mismatched `Oak Mounter` app and `oak` CLI
+    /// Call once at mount time: a mismatched `Oak Mount` app and `oak` CLI
     /// would otherwise misinterpret each other's frames.
     func handshake() throws {
         let reply = try send(.hello(protocolVersion: kOakProtocolVersion))

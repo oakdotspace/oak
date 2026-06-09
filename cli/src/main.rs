@@ -355,7 +355,7 @@ enum Commands {
     /// see active mounts and `oak mount end` to tear them down.
     ///
     /// macOS uses Apple FSKit (no kernel extension); it needs macOS 26+ and
-    /// the signed "Oak Mounter" app installed and enabled. Linux uses FUSE via
+    /// the signed "Oak Mount" app installed and enabled. Linux uses FUSE via
     /// the `fusermount3` helper from the `fuse3` package.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     Mount {

@@ -58,7 +58,7 @@ selects a platform-native backend at compile time:
 
 - **macOS** — [FSKit](https://developer.apple.com/documentation/fskit). **No
   kernel extension** — no macFUSE, no `libfuse`. Requires macOS 26+ and the
-  signed **Oak Mounter** app (which carries the `OakFS` file-system extension)
+  signed **Oak Mount** app (which carries the `OakFS` file-system extension)
   installed and enabled once in System Settings → General → Login Items &
   Extensions → File System Extensions. Build it with `make macos-app` (see
   `macos/OakFS/README.md`).

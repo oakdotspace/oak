@@ -85,7 +85,7 @@ final class OakFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations
         let client = DaemonClient(socketPath: socket)
 
         // Refuse to mount if the daemon speaks a different wire protocol than
-        // this extension: an `Oak Mounter` app and `oak` CLI from different
+        // this extension: an `Oak Mount` app and `oak` CLI from different
         // releases would otherwise trade misinterpreted frames. The mount fails
         // cleanly; the fix is to update both to the same Oak release.
         do {
@@ -93,7 +93,7 @@ final class OakFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations
         } catch let DaemonError.protocolMismatch(mounter, daemon) {
             let daemonStr = daemon.map { "v\($0)" } ?? "older (pre-handshake)"
             log.error(
-                "loadResource: wire-protocol mismatch — Oak Mounter speaks v\(mounter, privacy: .public), oak daemon speaks \(daemonStr, privacy: .public). Update both Oak Mounter and the oak CLI to the same release.")
+                "loadResource: wire-protocol mismatch — Oak Mount speaks v\(mounter, privacy: .public), oak daemon speaks \(daemonStr, privacy: .public). Update both Oak Mount and the oak CLI to the same release.")
             client.close()
             stateDir.stopAccessingSecurityScopedResource()
             replyHandler(nil, fs_errorForPOSIXError(EPROTONOSUPPORT))

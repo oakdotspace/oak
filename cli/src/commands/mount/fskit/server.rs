@@ -34,7 +34,7 @@ impl MountServer {
                     tracing::warn!(
                         extension = protocol_version,
                         daemon = PROTOCOL_VERSION,
-                        "fskit: wire-protocol mismatch — the Oak Mounter app and the \
+                        "fskit: wire-protocol mismatch — the Oak Mount app and the \
                          oak CLI are different versions; the extension will refuse the \
                          mount. Update both to the same Oak release."
                     );

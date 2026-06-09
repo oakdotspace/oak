@@ -78,7 +78,7 @@ test:
 # Xcode 16+ with the macOS 26 SDK, `xcodegen`, and the
 # `com.apple.developer.fskit.fsmodule` entitlement granted to DEVELOPMENT_TEAM
 # (set it in macos/OakFS/project.yml). Run `make macos-app INSTALL=1` to also
-# copy "Oak Mounter.app" into /Applications.
+# copy "Oak Mount.app" into /Applications.
 macos-app:
 	@if [ "$$(uname -s)" != "Darwin" ]; then echo "Error: macos-app only builds on macOS."; exit 1; fi
 	@command -v xcodegen >/dev/null || { echo "Error: xcodegen not found. Install with: brew install xcodegen"; exit 1; }
@@ -87,13 +87,13 @@ macos-app:
 	cd macos/OakFS && xcodebuild -project OakFS.xcodeproj -scheme OakMounter \
 		-configuration Release -derivedDataPath build
 	@if [ -n "$(INSTALL)" ]; then \
-		echo "Installing Oak Mounter.app to /Applications..."; \
-		rm -rf "/Applications/Oak Mounter.app"; \
-		cp -R "macos/OakFS/build/Build/Products/Release/Oak Mounter.app" /Applications/; \
+		echo "Installing Oak Mount.app to /Applications..."; \
+		rm -rf "/Applications/Oak Mount.app"; \
+		cp -R "macos/OakFS/build/Build/Products/Release/Oak Mount.app" /Applications/; \
 		echo "Installed. Open it and enable OakFS in System Settings → General →"; \
 		echo "Login Items & Extensions → File System Extensions."; \
 	else \
-		echo "Built macos/OakFS/build/Build/Products/Release/Oak Mounter.app"; \
+		echo "Built macos/OakFS/build/Build/Products/Release/Oak Mount.app"; \
 		echo "Re-run with INSTALL=1 to copy it to /Applications."; \
 	fi
 

@@ -50,8 +50,8 @@ cd macos/OakFS
 xcodegen generate
 xcodebuild -project OakFS.xcodeproj -scheme OakMounter \
            -configuration Release -derivedDataPath build
-cp -R build/Build/Products/Release/"Oak Mounter.app" /Applications/
-open "/Applications/Oak Mounter.app"
+cp -R build/Build/Products/Release/"Oak Mount.app" /Applications/
+open "/Applications/Oak Mount.app"
 ```
 
 Then enable it: **System Settings → General → Login Items & Extensions →
@@ -99,5 +99,5 @@ match the SDK you build against — check the FSKit Swift interface
 | `Extension/Wire.swift` | Swift mirror of `protocol.rs` (`Op`/`Reply`) |
 | `Extension/Info.plist` | `FSShortName=OakFS`, FSKit extension point |
 | `Extension/OakFS.entitlements` | fskit + sandbox + mach-lookup |
-| `HostApp/` | minimal "Oak Mounter" app that carries the extension |
+| `HostApp/` | minimal "Oak Mount" app that carries the extension |
 | `project.yml` | XcodeGen spec for the app + extension |
