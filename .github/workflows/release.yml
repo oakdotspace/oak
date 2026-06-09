@@ -26,6 +26,8 @@ name: Release
 #   MACOS_KEYCHAIN_PASSWORD                        — Developer ID codesigning
 #   MACOS_SIGN_IDENTITY (optional)                 — override cert SHA-1
 #   MACOS_HOST_PROFILE_BASE64, MACOS_EXT_PROFILE_BASE64  — OakFS app provisioning
+#   MACOS_NOTARY_KEY_BASE64, MACOS_NOTARY_KEY_ID,
+#   MACOS_NOTARY_ISSUER_ID (optional)              — OakFS app notarization
 # Publishing uses the built-in GITHUB_TOKEN — no OAK_ADMIN_API_KEY needed.
 
 on:

@@ -15,6 +15,12 @@ name: Build OakFS app
 #   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_KEYCHAIN_PASSWORD
 #   MACOS_HOST_PROFILE_BASE64       — base64 of the "Mount Profile" .provisionprofile
 #   MACOS_EXT_PROFILE_BASE64        — base64 of the "OakFSExtension" .provisionprofile
+#
+# Notarization secrets (optional — without them the app is signed but NOT
+# notarized, so downloaders still hit Gatekeeper). App Store Connect API key:
+#   MACOS_NOTARY_KEY_BASE64         — base64 of the .p8 App Store Connect API key
+#   MACOS_NOTARY_KEY_ID             — the key's ID
+#   MACOS_NOTARY_ISSUER_ID          — the issuer UUID
 on:
   workflow_call:
     inputs:
@@ -156,6 +162,56 @@ jobs:
           APP="macos/OakFS/build/Build/Products/Release/Oak Mounter.app"
           codesign --verify --strict --deep --verbose=2 "$APP"
           codesign --display --entitlements - "$APP/Contents/Extensions/OakFSExtension.appex"
+
+      # Notarize with Apple and staple the ticket onto the .app so the downloaded
+      # bundle passes Gatekeeper offline. Codesigning alone isn't enough — an
+      # un-notarized Developer-ID app still shows "Apple cannot check it for
+      # malicious software" on first launch. Requires the hardened runtime (set in
+      # project.yml). Uses an App Store Connect API key (.p8) passed via secrets.
+      #
+      # Degrades gracefully: if the notary secrets aren't configured we still ship
+      # the SIGNED-but-un-notarized app (with a warning) rather than failing, the
+      # same way the cert gate degrades to CLI-only. So this needs every notary
+      # secret set to actually notarize.
+      - name: Notarize and staple
+        if: ${{ steps.gate.outputs.ready == 'true' }}
+        env:
+          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          APP="macos/OakFS/build/Build/Products/Release/Oak Mounter.app"
+
+          missing=""
+          [ -n "${MACOS_NOTARY_KEY_BASE64:-}" ] || missing="$missing MACOS_NOTARY_KEY_BASE64"
+          [ -n "${MACOS_NOTARY_KEY_ID:-}" ]     || missing="$missing MACOS_NOTARY_KEY_ID"
+          [ -n "${MACOS_NOTARY_ISSUER_ID:-}" ]  || missing="$missing MACOS_NOTARY_ISSUER_ID"
+          if [ -n "$missing" ]; then
+            echo "::warning::Notary secrets not configured ($missing) — shipping the signed but UN-NOTARIZED app. Downloaders will hit Gatekeeper's 'Apple cannot check it' prompt. Add the App Store Connect API key secrets to notarize."
+            exit 0
+          fi
+
+          KEY="$RUNNER_TEMP/notary-key.p8"
+          echo "$MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$KEY"
+
+          # notarytool wants a zip/dmg/pkg, not a raw .app bundle.
+          SUBMIT_ZIP="$RUNNER_TEMP/OakMounter-notarize.zip"
+          ditto -c -k --keepParent "$APP" "$SUBMIT_ZIP"
+
+          echo "Submitting to Apple notary service (this can take a few minutes)..."
+          xcrun notarytool submit "$SUBMIT_ZIP" \
+            --key "$KEY" \
+            --key-id "$MACOS_NOTARY_KEY_ID" \
+            --issuer "$MACOS_NOTARY_ISSUER_ID" \
+            --wait
+
+          # Staple the ticket onto the bundle so it validates offline. The
+          # subsequent "Zip the app" step packages this stapled .app.
+          xcrun stapler staple "$APP"
+          xcrun stapler validate "$APP"
+          rm -f "$KEY" "$SUBMIT_ZIP"
+          echo "Notarized and stapled."
 
       - name: Zip the app
         if: ${{ steps.gate.outputs.ready == 'true' }}

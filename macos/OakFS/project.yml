@@ -29,6 +29,11 @@ settings:
     # the extension won't load — these settings match what works in the Xcode IDE.
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "Developer ID Application"
+    # Hardened runtime is a hard prerequisite for Apple notarization. Without it
+    # `notarytool submit` is accepted but the ticket comes back "Invalid", so the
+    # downloaded app still trips Gatekeeper. Harmless on the compile-only CI build
+    # (CODE_SIGNING_ALLOWED=NO skips codesign entirely, so the flag is never applied).
+    ENABLE_HARDENED_RUNTIME: YES
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
