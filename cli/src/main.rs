@@ -1180,19 +1180,26 @@ fn main() {
     }
 }
 
+/// Print one help line. The `colors` constants render as nothing when stdout
+/// isn't a terminal (same gate as all command output — see `output`), so the
+/// line arrives here already plain or already colored.
+fn help_line(s: &str) {
+    println!("{s}");
+}
+
 fn print_help() {
     use output::colors::*;
 
     let version = env!("CARGO_PKG_VERSION");
 
     // Bordered banner in brand green, with the version on the next line.
-    println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET}");
-    println!("{BRIGHT_GREEN}{BOLD}↟ Oak VCS ↟{RESET}");
-    println!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET}");
-    println!("{DIM}v{version}{RESET}\n");
-    println!(
+    help_line(&format!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET}"));
+    help_line(&format!("{BRIGHT_GREEN}{BOLD}↟ Oak VCS ↟{RESET}"));
+    help_line(&format!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET}"));
+    help_line(&format!("{DIM}v{version}{RESET}\n"));
+    help_line(&format!(
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[flags] [args]{RESET}\n"
-    );
+    ));
 
     // Each command group is tinted by the domain it acts on, so related
     // commands read as a block and the color itself hints at what's affected:
@@ -1206,10 +1213,16 @@ fn print_help() {
     // The group heading is tinted the same color as its commands.
 
     // The baseline flow — what most people want on day one.
-    println!("{BRIGHT_GREEN}{BOLD}Getting started{RESET}");
-    println!("  {BRIGHT_GREEN}oak init{RESET}     Create a repository in the current directory");
-    println!("  {BRIGHT_GREEN}oak commit{RESET}   Record a snapshot of your work");
-    println!("  {BRIGHT_GREEN}oak push{RESET}     Publish your branch to the Oak server");
+    help_line(&format!("{BRIGHT_GREEN}{BOLD}Getting started{RESET}"));
+    help_line(&format!(
+        "  {BRIGHT_GREEN}oak init{RESET}     Create a repository in the current directory"
+    ));
+    help_line(&format!(
+        "  {BRIGHT_GREEN}oak commit{RESET}   Record a snapshot of your work"
+    ));
+    help_line(&format!(
+        "  {BRIGHT_GREEN}oak push{RESET}     Publish your branch to the Oak server"
+    ));
 
     // Full command reference, grouped by intent. `print_group` prefixes each
     // heading with a blank line, so the spacing stays uniform without manual
@@ -1279,7 +1292,9 @@ fn print_help() {
     // mount` is no longer behind the `mount` feature flag.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
-        println!("\n{MAGENTA}{BOLD}Mount{RESET}  {DIM}(virtual filesystem){RESET}");
+        help_line(&format!(
+            "\n{MAGENTA}{BOLD}Mount{RESET}  {DIM}(virtual filesystem){RESET}"
+        ));
         print_cmd(
             "mount",
             "ORG/REPO [DEST]",
@@ -1309,34 +1324,42 @@ fn print_help() {
     print_cmd("open", "", "Open the project in a browser", WHITE);
     print_cmd("upgrade", "[-f] [--canary]", "Upgrade the Oak CLI", WHITE);
 
-    println!("\nRun {GREEN}oak <command> --help{RESET} for details on any command.\n");
-    println!("{WHITE}{BOLD}Docs{RESET}      {GREEN}{UNDERLINE}https://oakvcs.com/docs{RESET}");
-    println!("{WHITE}{BOLD}Discord{RESET}   {GREEN}{UNDERLINE}https://oakvcs.com/discord{RESET}");
+    help_line(&format!(
+        "\nRun {GREEN}oak <command> --help{RESET} for details on any command.\n"
+    ));
+    help_line(&format!(
+        "{WHITE}{BOLD}Docs{RESET}      {GREEN}{UNDERLINE}https://oakvcs.com/docs{RESET}"
+    ));
+    help_line(&format!(
+        "{WHITE}{BOLD}Discord{RESET}   {GREEN}{UNDERLINE}https://oakvcs.com/discord{RESET}"
+    ));
 }
 
 /// Bold group heading inside the command list, tinted `color` to match the
 /// commands beneath it, with a leading blank line to separate it from the
 /// previous group.
-fn print_group(label: &str, color: &str) {
+fn print_group(label: &str, color: output::colors::Color) {
     use output::colors::*;
-    println!("\n{color}{BOLD}{label}{RESET}");
+    help_line(&format!("\n{color}{BOLD}{label}{RESET}"));
 }
 
 /// Print one command row. `color` tints the command name so each group reads
 /// as a distinct block (see the palette in `print_help`); the argument hint
 /// stays dim and the description default.
-fn print_cmd(name: &str, args: &str, desc: &str, color: &str) {
+fn print_cmd(name: &str, args: &str, desc: &str, color: output::colors::Color) {
     use output::colors::*;
     if args.is_empty() {
-        println!("  {color}{name:<12}{RESET}{:<22} {desc}", "");
+        help_line(&format!("  {color}{name:<12}{RESET}{:<22} {desc}", ""));
     } else {
-        println!("  {color}{name:<12}{RESET}{DIM}{args:<22}{RESET} {desc}");
+        help_line(&format!(
+            "  {color}{name:<12}{RESET}{DIM}{args:<22}{RESET} {desc}"
+        ));
     }
 }
 
 fn print_sub(args: &str, desc: &str) {
     use output::colors::*;
-    println!("  {:<12}{DIM}{args:<22}{RESET} {desc}", "");
+    help_line(&format!("  {:<12}{DIM}{args:<22}{RESET} {desc}", ""));
 }
 
 #[cfg(test)]

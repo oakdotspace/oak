@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -34,9 +36,9 @@ pub fn vlog(msg: &str) {
     let elapsed = START.get_or_init(Instant::now).elapsed();
     eprintln!(
         "{}[+{:>7.3}s]{} {}",
-        colors::DIM,
+        colors::DIM.for_stderr(),
         elapsed.as_secs_f64(),
-        colors::RESET,
+        colors::RESET.for_stderr(),
         msg
     );
 }
@@ -62,6 +64,10 @@ pub fn end_capture() -> String {
 }
 
 /// Internal: write a complete line to the capture buffer or to stdout.
+///
+/// Lines arrive here already colored or already plain — the `colors`
+/// constants decide at render time (see the color-gating section below) —
+/// so this writes them verbatim.
 fn emit_line(s: &str) {
     let captured = CAPTURE_BUFFER.with(|buf| {
         let mut buf = buf.borrow_mut();
@@ -82,20 +88,113 @@ pub fn print_line(msg: &str) {
     emit_line(msg);
 }
 
-/// ANSI color codes
+// ---------------------------------------------------------------------------
+// Color gating: never send ANSI escapes to a non-terminal stream
+// ---------------------------------------------------------------------------
+//
+// The decision is made *before* any output is formatted: each `colors`
+// constant renders as its escape code only when the destination stream wants
+// color, and as nothing otherwise. Gating at render time (rather than
+// stripping escapes from the final string) matters for correctness — by the
+// time a line is assembled it contains user-controlled content (file
+// contents in diffs, paths, branch descriptions), and a post-hoc strip would
+// silently mangle data that legitimately contains literal ESC bytes.
+
+/// The color decision for one stream, from the de facto standard env vars:
+/// `NO_COLOR` (any non-empty value disables, <https://no-color.org>) wins over
+/// `CLICOLOR_FORCE` (non-empty and not "0" forces color even when piped),
+/// which wins over plain TTY detection.
+fn should_color(no_color: Option<&OsStr>, force: Option<&OsStr>, is_tty: bool) -> bool {
+    if no_color.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if force.is_some_and(|v| !v.is_empty() && v != "0") {
+        return true;
+    }
+    is_tty
+}
+
+/// Whether ANSI colors should be written to stdout. Computed once per process.
+pub fn stdout_colors_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        should_color(
+            std::env::var_os("NO_COLOR").as_deref(),
+            std::env::var_os("CLICOLOR_FORCE").as_deref(),
+            std::io::stdout().is_terminal(),
+        )
+    })
+}
+
+/// Whether ANSI colors should be written to stderr. Computed once per process.
+pub fn stderr_colors_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        should_color(
+            std::env::var_os("NO_COLOR").as_deref(),
+            std::env::var_os("CLICOLOR_FORCE").as_deref(),
+            std::io::stderr().is_terminal(),
+        )
+    })
+}
+
+/// ANSI color codes, gated at render time.
+///
+/// A [`Color`] used in a format string (the overwhelmingly common case —
+/// everything destined for stdout) displays as its escape code only when
+/// [`stdout_colors_enabled`]. Either way, a disabled color contributes zero
+/// bytes — nothing is ever stripped after formatting.
+///
+/// **Writing to stderr?** `Display` gates on *stdout*'s decision, which can
+/// differ from stderr's (e.g. `oak status | cat` leaves stderr a TTY). Any
+/// `eprintln!` must use [`Color::for_stderr`] instead of `{}` formatting —
+/// see `vlog` and the upgrade notice in `version_check` for the pattern.
 pub mod colors {
-    pub const RESET: &str = "\x1b[0m";
-    pub const RED: &str = "\x1b[31m";
-    pub const GREEN: &str = "\x1b[32m";
-    pub const YELLOW: &str = "\x1b[33m";
-    pub const BLUE: &str = "\x1b[34m";
-    pub const MAGENTA: &str = "\x1b[35m";
-    pub const CYAN: &str = "\x1b[36m";
-    pub const WHITE: &str = "\x1b[37m";
-    pub const BRIGHT_GREEN: &str = "\x1b[92m";
-    pub const BOLD: &str = "\x1b[1m";
-    pub const DIM: &str = "\x1b[2m";
-    pub const UNDERLINE: &str = "\x1b[4m";
+    use std::fmt;
+
+    /// One ANSI SGR escape code that knows when to stay silent.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Color(&'static str);
+
+    impl Color {
+        /// The escape code if `enabled`, the empty string otherwise.
+        pub fn when(self, enabled: bool) -> &'static str {
+            if enabled {
+                self.0
+            } else {
+                ""
+            }
+        }
+
+        /// The escape code gated on stderr's color decision — for the few
+        /// writers that print to stderr (verbose timing, upgrade notice).
+        pub fn for_stderr(self) -> &'static str {
+            self.when(super::stderr_colors_enabled())
+        }
+    }
+
+    impl fmt::Display for Color {
+        /// Render for **stdout**: the escape code when stdout wants color,
+        /// nothing otherwise. Do not rely on this in strings destined for
+        /// stderr — use [`Color::for_stderr`] there, since the two streams'
+        /// color decisions can differ.
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.when(super::stdout_colors_enabled()))
+        }
+    }
+
+    pub const RESET: Color = Color("\x1b[0m");
+    pub const RED: Color = Color("\x1b[31m");
+    pub const GREEN: Color = Color("\x1b[32m");
+    pub const YELLOW: Color = Color("\x1b[33m");
+    pub const BLUE: Color = Color("\x1b[34m");
+    pub const MAGENTA: Color = Color("\x1b[35m");
+    pub const CYAN: Color = Color("\x1b[36m");
+    pub const WHITE: Color = Color("\x1b[37m");
+    pub const BRIGHT_GREEN: Color = Color("\x1b[92m");
+    pub const BOLD: Color = Color("\x1b[1m");
+    pub const DIM: Color = Color("\x1b[2m");
+    pub const UNDERLINE: Color = Color("\x1b[4m");
 }
 
 /// Print a success message
@@ -216,7 +315,7 @@ pub fn format_commit(commit: &Commit, verbose: bool) -> String {
         colors::CYAN,
         commit.hash.short(),
     ));
-    output.push_str(colors::RESET);
+    output.push_str(&colors::RESET.to_string());
     output.push('\n');
 
     // Branch
@@ -311,17 +410,113 @@ pub fn format_branch(br: &Branch, is_current: bool) -> String {
     output
 }
 
-/// Format diff output with colors
-pub fn format_diff_line(line: &str) -> String {
+/// Format diff output with colors.
+///
+/// Returns a borrow of `line` whenever no color wrapping happens — both in
+/// no-color mode and for context lines — so large piped diffs don't pay a
+/// per-line allocation just to add nothing.
+pub fn format_diff_line(line: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    if !stdout_colors_enabled() {
+        return Cow::Borrowed(line);
+    }
     if line.starts_with('+') && !line.starts_with("+++") {
-        format!("{}{}{}", colors::GREEN, line, colors::RESET)
+        Cow::Owned(format!("{}{}{}", colors::GREEN, line, colors::RESET))
     } else if line.starts_with('-') && !line.starts_with("---") {
-        format!("{}{}{}", colors::RED, line, colors::RESET)
+        Cow::Owned(format!("{}{}{}", colors::RED, line, colors::RESET))
     } else if line.starts_with("@@") {
-        format!("{}{}{}", colors::CYAN, line, colors::RESET)
+        Cow::Owned(format!("{}{}{}", colors::CYAN, line, colors::RESET))
     } else if line.starts_with("diff") || line.starts_with("---") || line.starts_with("+++") {
-        format!("{}{}{}", colors::BOLD, line, colors::RESET)
+        Cow::Owned(format!("{}{}{}", colors::BOLD, line, colors::RESET))
     } else {
-        line.to_string()
+        Cow::Borrowed(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn os(s: &str) -> OsString {
+        OsString::from(s)
+    }
+
+    #[test]
+    fn should_color_follows_tty_by_default() {
+        assert!(should_color(None, None, true));
+        assert!(!should_color(None, None, false));
+    }
+
+    #[test]
+    fn no_color_disables_even_on_a_tty() {
+        assert!(!should_color(Some(&os("1")), None, true));
+        // ...and beats CLICOLOR_FORCE.
+        assert!(!should_color(Some(&os("1")), Some(&os("1")), true));
+        // An empty NO_COLOR is treated as unset, per the spec.
+        assert!(should_color(Some(&os("")), None, true));
+    }
+
+    #[test]
+    fn clicolor_force_enables_when_piped() {
+        assert!(should_color(None, Some(&os("1")), false));
+        // "0" and empty mean "not forced".
+        assert!(!should_color(None, Some(&os("0")), false));
+        assert!(!should_color(None, Some(&os("")), false));
+    }
+
+    #[test]
+    fn color_renders_its_code_only_when_enabled() {
+        assert_eq!(colors::GREEN.when(true), "\x1b[32m");
+        assert_eq!(colors::GREEN.when(false), "");
+        assert_eq!(colors::RESET.when(false), "");
+    }
+
+    /// Under the test harness stdout is captured (not a TTY), so the
+    /// process-wide decision is "no color" and every `Color` must render as
+    /// nothing. Skipped if the environment forces color on.
+    #[test]
+    fn disabled_colors_contribute_zero_bytes_to_formatted_output() {
+        if stdout_colors_enabled() {
+            return; // CLICOLOR_FORCE set in the environment; nothing to assert
+        }
+        assert_eq!(
+            format_status(FileStatus::Modified, "src/lib.rs"),
+            "M src/lib.rs"
+        );
+        assert_eq!(format_change_type(ChangeType::Added, "a.txt"), "A a.txt");
+        assert_eq!(format_rename("old.rs", "new.rs"), "R old.rs -> new.rs");
+        assert_eq!(format_diff_line("+added line"), "+added line");
+    }
+
+    /// Regression test: color gating must never alter user-controlled
+    /// content. A diff line whose *file content* contains literal ANSI
+    /// escape bytes has to round-trip byte-for-byte — the old post-hoc
+    /// stripping approach corrupted it.
+    #[test]
+    fn user_content_with_literal_escape_bytes_round_trips_exactly() {
+        if stdout_colors_enabled() {
+            return;
+        }
+        let user_line = "+\x1b[31mred\x1b[0m";
+        // With colors disabled the wrapper adds nothing — and, crucially,
+        // removes nothing.
+        assert_eq!(format_diff_line(user_line), user_line);
+
+        begin_capture();
+        print_line(user_line);
+        assert_eq!(end_capture(), user_line);
+    }
+
+    #[test]
+    fn captured_output_is_plain_when_colors_are_off() {
+        if stdout_colors_enabled() {
+            return;
+        }
+        begin_capture();
+        success("done");
+        header("Section");
+        assert_eq!(end_capture(), "✓ done\nSection");
     }
 }

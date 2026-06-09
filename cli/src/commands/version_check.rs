@@ -77,13 +77,19 @@ async fn fetch_latest() -> Option<String> {
 /// Print the upgrade prompt to stderr (never stdout, so piped command output
 /// like `oak hash` stays clean).
 fn notify(current: &str, latest: &str) {
-    use colors::*;
+    // This prints to stderr, so gate the colors on stderr's decision (the
+    // `Display` impl on `Color` gates on stdout's).
+    let bold = colors::BOLD.for_stderr();
+    let dim = colors::DIM.for_stderr();
+    let green = colors::GREEN.for_stderr();
+    let yellow = colors::YELLOW.for_stderr();
+    let reset = colors::RESET.for_stderr();
     eprintln!();
     eprintln!(
-        "{YELLOW}{BOLD}A new version of oak is available:{RESET} \
-         {DIM}{current}{RESET} → {GREEN}{BOLD}{latest}{RESET}"
+        "{yellow}{bold}A new version of oak is available:{reset} \
+         {dim}{current}{reset} → {green}{bold}{latest}{reset}"
     );
-    eprintln!("Run {BOLD}oak upgrade{RESET} to update.");
+    eprintln!("Run {bold}oak upgrade{reset} to update.");
 }
 
 /// Check for a newer version at most once per day and, if one exists, prompt
