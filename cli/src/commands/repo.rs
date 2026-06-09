@@ -597,11 +597,7 @@ pub fn prepare_personal_branch(repo: &SqliteRepository, proposed_name: &str) -> 
     // Defensive: regenerate on the off chance the proposed name is taken.
     let mut name = proposed_name.to_string();
     while repo.get_branch(&name)?.is_some() {
-        name = format!(
-            "{}-{}",
-            super::init::author_slug(),
-            super::init::random_branch_suffix()
-        );
+        name = regenerate_personal_branch_name(proposed_name);
     }
     let new_branch = oak_core::Branch::new(name.clone(), None, Some("main".to_string()));
     repo.store_branch(&new_branch)?;
@@ -624,6 +620,22 @@ pub fn prepare_personal_branch(repo: &SqliteRepository, proposed_name: &str) -> 
     }
     repo.set_current_branch(&name)?;
     Ok(name)
+}
+
+fn regenerate_personal_branch_name(proposed_name: &str) -> String {
+    let base = proposed_name
+        .rsplit_once('-')
+        .and_then(|(base, suffix)| {
+            let looks_like_generated_suffix =
+                suffix.len() == 6 && suffix.chars().all(|c| c.is_ascii_hexdigit());
+            if !base.is_empty() && looks_like_generated_suffix {
+                Some(base)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(proposed_name);
+    format!("{base}-{}", super::init::random_branch_suffix())
 }
 
 /// Commit the bulk-import transaction every this many tree/commit rows, to

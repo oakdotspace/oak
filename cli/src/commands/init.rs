@@ -207,8 +207,11 @@ oak pull            # pull latest commits from the remote server
 ## Branching
 
 ```bash
-oak switch -c my-feature    # create a branch and switch to it
+oak switch -c               # create a generated branch from latest available main (keeps dirty files)
+oak switch -c my-feature    # create a named branch from latest available main (keeps dirty files)
+oak switch -c --discard     # create a clean generated branch, discarding dirty files
 oak desc "what this branch does"   # set the current branch's description
+oak switch                  # pick a branch interactively
 oak switch my-feature       # switch back to an existing branch
 oak merge                   # merge current branch into its parent
 ```

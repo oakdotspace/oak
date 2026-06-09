@@ -701,6 +701,7 @@ pub enum MetadataKey {
     CurrentBranch,
     ApiKey,
     LastRenameId,
+    MainLastCheckedAt,
 }
 
 impl MetadataKey {
@@ -713,6 +714,7 @@ impl MetadataKey {
             MetadataKey::CurrentBranch => "current_branch",
             MetadataKey::ApiKey => "api_key",
             MetadataKey::LastRenameId => "last_rename_id",
+            MetadataKey::MainLastCheckedAt => "main_last_checked_at",
         }
     }
 }
@@ -940,6 +942,7 @@ mod tests {
         assert_eq!(MetadataKey::RepoName.as_str(), "repo_name");
         assert_eq!(MetadataKey::CurrentBranch.as_str(), "current_branch");
         assert_eq!(MetadataKey::ApiKey.as_str(), "api_key");
+        assert_eq!(MetadataKey::MainLastCheckedAt.as_str(), "main_last_checked_at");
     }
 
     #[test]

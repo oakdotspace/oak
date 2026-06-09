@@ -15,8 +15,11 @@ oak log             # show commit history
 oak push            # push the current branch to the remote
 oak pull            # bring the current branch up to date
 
-oak switch -c my-feature           # create a branch (off main) and switch to it
+oak switch -c                      # create a generated branch from latest available main (keeps dirty files)
+oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files)
+oak switch -c --discard            # create a clean generated branch, discarding dirty files
 oak desc "what this branch does"   # set the current branch's description
+oak switch                         # pick a branch interactively
 oak switch my-feature              # switch back to an existing branch
 oak merge                          # merge the current branch into main
 ```
@@ -24,8 +27,10 @@ oak merge                          # merge the current branch into main
 Branches are flat: every branch parents directly onto `main` (you can't stack
 one branch on another). Commits carry no message — the **branch description**
 (`oak desc`) is the narrative and becomes the squash-merge message. Your work
-is isolated until you `oak push` or `oak merge`. Run `oak --help` for the full
-command reference.
+is isolated until you `oak push` or `oak merge`. `oak switch -c` uses recently
+refreshed local `main` immediately; otherwise it tries to refresh `main` and
+falls back to local `main` if the remote is unavailable. Run `oak --help` for
+the full command reference.
 
 > Claude Code reads `CLAUDE.md`, which is just a one-line `@AGENTS.md` import
 > pointing here — so this file is the single source of truth.

@@ -64,15 +64,19 @@ enum Commands {
         abort: bool,
     },
 
-    /// Switch to a branch or detach HEAD at a commit. With no name, prompts
-    /// you to pick a branch interactively.
+    /// Switch to a branch or detach HEAD at a commit. With no name, pick a
+    /// branch interactively.
     Switch {
         /// Branch name or commit hash. Omit to pick a branch interactively.
         name: Option<String>,
 
-        /// Create a new branch and switch to it
+        /// Create a new branch and switch to it. Omit NAME to generate one.
         #[arg(short = 'c', long = "create")]
         create: bool,
+
+        /// Start from latest available main cleanly, discarding current working-tree changes
+        #[arg(long)]
+        discard: bool,
 
         /// Detach HEAD at the given commit (treat name as commit hash)
         #[arg(short, long)]
@@ -761,6 +765,7 @@ fn main() {
         Commands::Switch {
             name,
             create,
+            discard,
             detach,
         } => {
             if create {
@@ -769,13 +774,16 @@ fn main() {
                         "switch -c cannot be combined with --detach",
                     )))
                 } else {
+                    let policy = commands::switch::WorktreePolicy::from_discard_flag(discard);
                     match name {
-                        Some(name) => commands::switch::create(&cwd, &name),
-                        None => Err(oak_core::OakError::Io(std::io::Error::other(
-                            "switch -c requires a branch name",
-                        ))),
+                        Some(name) => commands::switch::create(&cwd, &name, policy),
+                        None => commands::switch::fresh(&cwd, policy),
                     }
                 }
+            } else if discard {
+                Err(oak_core::OakError::Io(std::io::Error::other(
+                    "switch --discard requires -c",
+                )))
             } else {
                 commands::switch::run(&cwd, name.as_deref(), detach)
             }
@@ -1219,7 +1227,7 @@ fn print_help() {
     print_group("Branches", YELLOW);
     print_cmd(
         "switch",
-        "[-c] [NAME] [-d]",
+        "[-c] [NAME] [--discard] [-d]",
         "Switch, create, or detach a branch",
         YELLOW,
     );

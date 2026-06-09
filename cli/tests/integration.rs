@@ -6,9 +6,13 @@
 use std::fs;
 use std::path::Path;
 
+use oak_cli::commands::switch::WorktreePolicy;
 use oak_core::{ChangeType, MetadataKey};
 use oak_core::{Repository, SqliteRepository};
+use serde_json::json;
 use tempfile::TempDir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The branch name `oak init` creates locally under the new branch model.
 /// `init` derives the local branch name from `OAK_AUTHOR`/`USER`/`USERNAME`;
@@ -71,6 +75,40 @@ fn write_file(dir: &Path, name: &str, content: &str) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, content).unwrap();
+}
+
+fn seed_main_commit(repo: &SqliteRepository, path: &str, content: &str) -> oak_core::Hash {
+    use oak_core::{Branch, Commit, FileMode, Manifest, ManifestEntry};
+
+    let blob = repo.put_blob(content.as_bytes().to_vec()).unwrap();
+    let manifest = Manifest::new(vec![ManifestEntry {
+        path: path.to_string(),
+        blob_hash: blob,
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&manifest).unwrap();
+    let commit = Commit::new(
+        "main".to_string(),
+        None,
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        Some("main commit".to_string()),
+        vec![],
+    );
+    repo.store_commit(&commit).unwrap();
+    if repo.get_branch("main").unwrap().is_none() {
+        repo.store_branch(&Branch::new("main".to_string(), None, None))
+            .unwrap();
+    }
+    repo.set_branch_head("main", &commit.hash).unwrap();
+    commit.hash
+}
+
+fn materialize_commit(dir: &Path, repo: &SqliteRepository, hash: &oak_core::Hash) {
+    let commit = repo.get_commit(hash).unwrap().unwrap();
+    let manifest = repo.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+    oak_cli::commands::switch::update_working_dir(dir, repo, &manifest).unwrap();
 }
 
 #[test]
@@ -626,6 +664,528 @@ fn test_switch_branch_with_no_commits() {
     oak_cli::commands::switch::run(temp.path(), Some("empty-branch"), false).unwrap();
     let current = repo.get_current_branch_name().unwrap().unwrap();
     assert_eq!(current, "empty-branch");
+}
+
+#[test]
+fn test_switch_create_without_name_creates_generated_branch_from_main_head() {
+    use oak_core::{Branch, Commit, FileMode, Manifest, ManifestEntry};
+
+    let temp = TempDir::new().unwrap();
+    let oak_dir = temp.path().join(".oak");
+    fs::create_dir_all(&oak_dir).unwrap();
+    let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+
+    let main_blob = repo.put_blob(b"main content\n".to_vec()).unwrap();
+    let main_manifest = Manifest::new(vec![ManifestEntry {
+        path: "README.md".to_string(),
+        blob_hash: main_blob,
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&main_manifest).unwrap();
+    let main_commit = Commit::new(
+        "main".to_string(),
+        None,
+        None,
+        main_manifest.hash.clone(),
+        "tester".to_string(),
+        Some("main commit".to_string()),
+        vec![],
+    );
+    repo.store_commit(&main_commit).unwrap();
+    repo.store_branch(&Branch::new("main".to_string(), None, None))
+        .unwrap();
+    repo.set_branch_head("main", &main_commit.hash).unwrap();
+
+    let old_blob = repo.put_blob(b"old branch content\n".to_vec()).unwrap();
+    let old_manifest = Manifest::new(vec![ManifestEntry {
+        path: "old.txt".to_string(),
+        blob_hash: old_blob,
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&old_manifest).unwrap();
+    let old_commit = Commit::new(
+        "old-work".to_string(),
+        None,
+        None,
+        old_manifest.hash.clone(),
+        "tester".to_string(),
+        None,
+        vec![],
+    );
+    repo.store_commit(&old_commit).unwrap();
+    repo.store_branch(&Branch::new(
+        "old-work".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("old-work", &old_commit.hash).unwrap();
+    repo.set_current_branch("old-work").unwrap();
+    repo.set_head(&old_commit.hash).unwrap();
+    oak_cli::commands::switch::update_working_dir(temp.path(), &repo, &old_manifest).unwrap();
+    drop(repo);
+
+    oak_cli::commands::switch::fresh(temp.path(), WorktreePolicy::Carry).unwrap();
+
+    let repo = open_repo(temp.path());
+    let current = repo.get_current_branch_name().unwrap().unwrap();
+    assert_ne!(current, "old-work");
+    assert_ne!(current, "main");
+    assert!(
+        current.contains('-'),
+        "generated branch names should include the random suffix, got {current}"
+    );
+
+    let branch = repo.get_branch(&current).unwrap().unwrap();
+    assert_eq!(branch.parent_branch.as_deref(), Some("main"));
+    assert_eq!(
+        repo.get_branch_head(&current).unwrap().as_ref(),
+        Some(&main_commit.hash),
+        "fresh switch should pin the branch to main's current head"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("README.md")).unwrap(),
+        "main content\n"
+    );
+    assert!(
+        !temp.path().join("old.txt").exists(),
+        "fresh switch should materialize a clean main working tree"
+    );
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(changes.is_empty(), "fresh branch should start clean");
+}
+
+#[test]
+fn test_switch_create_without_name_preserves_dirty_worktree_by_default() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "file.txt", "content");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = open_repo(temp.path());
+    let before_branches = repo.list_branches().unwrap().len();
+    drop(repo);
+
+    write_file(temp.path(), "dirty.txt", "uncommitted");
+
+    oak_cli::commands::switch::fresh(temp.path(), WorktreePolicy::Carry).unwrap();
+
+    let repo = open_repo(temp.path());
+    let current = repo.get_current_branch_name().unwrap().unwrap();
+    assert_ne!(current, DEFAULT_BRANCH);
+    assert_eq!(
+        repo.list_branches().unwrap().len(),
+        before_branches + 1,
+        "fresh switch should create a new branch even when carrying dirty work"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("dirty.txt")).unwrap(),
+        "uncommitted"
+    );
+    let (changes, _, branch_name) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert_eq!(branch_name.as_deref(), Some(current.as_str()));
+    assert!(
+        !changes.is_empty(),
+        "carried dirty work should be visible on the new branch"
+    );
+}
+
+#[test]
+fn test_switch_create_without_name_preserves_clean_worktree_when_main_has_no_head() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "file.txt", "content");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(changes.is_empty(), "setup should start from a clean branch");
+
+    oak_cli::commands::switch::fresh(temp.path(), WorktreePolicy::Carry).unwrap();
+
+    let repo = open_repo(temp.path());
+    let current = repo.get_current_branch_name().unwrap().unwrap();
+    assert_ne!(current, DEFAULT_BRANCH);
+    assert_eq!(
+        repo.get_branch_head(&current).unwrap(),
+        None,
+        "new branch should remain headless when main has no head"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+        "content",
+        "clean files from the previous branch should not be wiped without --discard"
+    );
+    let (changes, _, branch_name) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert_eq!(branch_name.as_deref(), Some(current.as_str()));
+    assert!(
+        !changes.is_empty(),
+        "preserved files should be visible as work to commit on the new branch"
+    );
+}
+
+#[test]
+fn test_switch_create_without_name_discard_starts_clean() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "file.txt", "content");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = open_repo(temp.path());
+    let before_branches = repo.list_branches().unwrap().len();
+    drop(repo);
+
+    write_file(temp.path(), "dirty.txt", "uncommitted");
+
+    oak_cli::commands::switch::fresh(temp.path(), WorktreePolicy::Discard).unwrap();
+
+    let repo = open_repo(temp.path());
+    let current = repo.get_current_branch_name().unwrap().unwrap();
+    assert_ne!(current, DEFAULT_BRANCH);
+    assert_eq!(repo.list_branches().unwrap().len(), before_branches + 1);
+    assert!(
+        !temp.path().join("dirty.txt").exists(),
+        "discard should remove dirty files"
+    );
+    assert!(
+        !temp.path().join("file.txt").exists(),
+        "discard should materialize the clean main tree"
+    );
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(changes.is_empty(), "discarded branch should start clean");
+}
+
+#[test]
+fn test_switch_create_without_name_falls_back_to_local_main_when_remote_unavailable() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    let repo = open_repo(temp.path());
+    let main_hash = seed_main_commit(&repo, "README.md", "local main\n");
+    materialize_commit(temp.path(), &repo, &main_hash);
+    repo.set_metadata(MetadataKey::RemoteUrl, "http://127.0.0.1:1")
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "tester").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "repo").unwrap();
+    drop(repo);
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::switch::fresh(temp.path(), WorktreePolicy::Carry).unwrap();
+    let output = oak_cli::output::end_capture();
+
+    assert!(
+        output.contains("using local main"),
+        "offline fallback should tell the user it used local main, got {output}"
+    );
+    let repo = open_repo(temp.path());
+    let current = repo.get_current_branch_name().unwrap().unwrap();
+    assert_eq!(
+        repo.get_branch_head(&current).unwrap().as_ref(),
+        Some(&main_hash)
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("README.md")).unwrap(),
+        "local main\n"
+    );
+}
+
+#[test]
+fn test_switch_create_without_name_skips_remote_when_main_recently_checked() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    let repo = open_repo(temp.path());
+    let main_hash = seed_main_commit(&repo, "README.md", "recent main\n");
+    materialize_commit(temp.path(), &repo, &main_hash);
+    repo.set_metadata(MetadataKey::RemoteUrl, "http://127.0.0.1:1")
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "tester").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "repo").unwrap();
+    let checked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    repo.set_metadata(MetadataKey::MainLastCheckedAt, &checked_at)
+        .unwrap();
+    drop(repo);
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::switch::fresh(temp.path(), WorktreePolicy::Carry).unwrap();
+    let output = oak_cli::output::end_capture();
+
+    assert!(
+        !output.contains("Updating 'main'"),
+        "recent main should avoid the remote refresh, got {output}"
+    );
+    assert!(
+        !output.contains("warning:"),
+        "recent main should not emit an offline fallback warning, got {output}"
+    );
+    let repo = open_repo(temp.path());
+    let current = repo.get_current_branch_name().unwrap().unwrap();
+    assert_eq!(
+        repo.get_branch_head(&current).unwrap().as_ref(),
+        Some(&main_hash)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_switch_create_without_name_fetches_remote_main_when_not_recently_checked() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    let remote_content = b"remote main\n".to_vec();
+    let remote_blob = oak_core::Blob::new(remote_content.clone());
+    let remote_head = oak_core::hash_bytes(b"remote main head");
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": remote_head.as_str()
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/oak/oak/tree/{}", remote_head.as_str())))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "name": "remote.txt",
+            "path": "remote.txt",
+            "kind": "blob",
+            "blob_hash": remote_blob.hash.as_str()
+        }])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/oak/raw/{}/remote.txt",
+            remote_head.as_str()
+        )))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(String::from_utf8(remote_content).unwrap()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/commits/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "commits": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let repo = open_repo(temp.path());
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    drop(repo);
+
+    let worktree = temp.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        oak_cli::commands::switch::fresh(&worktree, WorktreePolicy::Carry)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let repo = open_repo(temp.path());
+    let current = repo.get_current_branch_name().unwrap().unwrap();
+    assert_ne!(current, DEFAULT_BRANCH);
+    assert_eq!(
+        repo.get_branch_head("main").unwrap().as_ref(),
+        Some(&remote_head),
+        "remote fetch should update the local main pointer"
+    );
+    assert_eq!(
+        repo.get_branch_head(&current).unwrap().as_ref(),
+        Some(&remote_head),
+        "new generated branch should start at fetched remote main"
+    );
+    assert!(
+        repo.get_metadata(MetadataKey::MainLastCheckedAt)
+            .unwrap()
+            .is_some(),
+        "successful remote refresh should mark main as recently checked"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("remote.txt")).unwrap(),
+        "remote main\n",
+        "clean switch should materialize the fetched remote main tree"
+    );
+}
+
+#[test]
+fn test_switch_create_without_name_carries_committed_divergence_as_uncommitted_work() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    let repo = open_repo(temp.path());
+    let main_hash = seed_main_commit(&repo, "README.md", "main content\n");
+    materialize_commit(temp.path(), &repo, &main_hash);
+    drop(repo);
+
+    write_file(temp.path(), "feature.txt", "committed divergence\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    write_file(temp.path(), "dirty.txt", "uncommitted edit\n");
+
+    oak_cli::commands::switch::fresh(temp.path(), WorktreePolicy::Carry).unwrap();
+
+    let repo = open_repo(temp.path());
+    let current = repo.get_current_branch_name().unwrap().unwrap();
+    assert_ne!(current, DEFAULT_BRANCH);
+    assert_eq!(
+        repo.get_branch_head(&current).unwrap().as_ref(),
+        Some(&main_hash),
+        "new branch should still be based on main, not the divergent old branch"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("feature.txt")).unwrap(),
+        "committed divergence\n"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("dirty.txt")).unwrap(),
+        "uncommitted edit\n"
+    );
+
+    let (changes, _, branch_name) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert_eq!(branch_name.as_deref(), Some(current.as_str()));
+    let mut added_paths: Vec<&str> = changes
+        .iter()
+        .filter(|change| change.change_type == ChangeType::Added)
+        .map(|change| change.path.as_str())
+        .collect();
+    added_paths.sort_unstable();
+    assert_eq!(
+        added_paths,
+        vec!["dirty.txt", "feature.txt"],
+        "committed divergence plus dirty edits should appear as carried work"
+    );
+}
+
+#[test]
+fn test_switch_create_named_branch_uses_main_head() {
+    use oak_core::{Branch, Commit, FileMode, Manifest, ManifestEntry};
+
+    let temp = TempDir::new().unwrap();
+    let oak_dir = temp.path().join(".oak");
+    fs::create_dir_all(&oak_dir).unwrap();
+    let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+
+    let main_blob = repo.put_blob(b"main content\n".to_vec()).unwrap();
+    let main_manifest = Manifest::new(vec![ManifestEntry {
+        path: "README.md".to_string(),
+        blob_hash: main_blob,
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&main_manifest).unwrap();
+    let main_commit = Commit::new(
+        "main".to_string(),
+        None,
+        None,
+        main_manifest.hash.clone(),
+        "tester".to_string(),
+        Some("main commit".to_string()),
+        vec![],
+    );
+    repo.store_commit(&main_commit).unwrap();
+    repo.store_branch(&Branch::new("main".to_string(), None, None))
+        .unwrap();
+    repo.set_branch_head("main", &main_commit.hash).unwrap();
+
+    let old_blob = repo.put_blob(b"old branch content\n".to_vec()).unwrap();
+    let old_manifest = Manifest::new(vec![ManifestEntry {
+        path: "old.txt".to_string(),
+        blob_hash: old_blob,
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&old_manifest).unwrap();
+    let old_commit = Commit::new(
+        "old-work".to_string(),
+        None,
+        None,
+        old_manifest.hash.clone(),
+        "tester".to_string(),
+        None,
+        vec![],
+    );
+    repo.store_commit(&old_commit).unwrap();
+    repo.store_branch(&Branch::new(
+        "old-work".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("old-work", &old_commit.hash).unwrap();
+    repo.set_current_branch("old-work").unwrap();
+    repo.set_head(&old_commit.hash).unwrap();
+    oak_cli::commands::switch::update_working_dir(temp.path(), &repo, &old_manifest).unwrap();
+    drop(repo);
+
+    oak_cli::commands::switch::create(temp.path(), "named-work", WorktreePolicy::Carry).unwrap();
+
+    let repo = open_repo(temp.path());
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some("named-work")
+    );
+    let branch = repo.get_branch("named-work").unwrap().unwrap();
+    assert_eq!(branch.parent_branch.as_deref(), Some("main"));
+    assert_eq!(
+        repo.get_branch_head("named-work").unwrap().as_ref(),
+        Some(&main_commit.hash)
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("README.md")).unwrap(),
+        "main content\n"
+    );
+    assert!(!temp.path().join("old.txt").exists());
+}
+
+#[test]
+fn test_switch_without_name_noninteractive_requires_explicit_action() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "file.txt", "content");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = open_repo(temp.path());
+    let before_branches = repo.list_branches().unwrap().len();
+    drop(repo);
+
+    let result = oak_cli::commands::switch::run(temp.path(), None, false);
+    assert!(
+        result.is_err(),
+        "bare switch should not create a branch in non-interactive mode"
+    );
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("oak switch -c"),
+        "error should point agents at the generated-branch path, got {err}"
+    );
+    assert!(
+        err.contains("oak switch NAME"),
+        "error should mention explicit branch switching, got {err}"
+    );
+    assert!(
+        err.contains("oak switch -c --discard"),
+        "error should mention the clean generated-branch path, got {err}"
+    );
+
+    let repo = open_repo(temp.path());
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some(DEFAULT_BRANCH)
+    );
+    assert_eq!(
+        repo.list_branches().unwrap().len(),
+        before_branches,
+        "bare non-interactive switch should not create a branch"
+    );
 }
 
 /// Regression test for the path-keyed stat-cache "foreign blob" bug.
@@ -1358,7 +1918,6 @@ fn test_prepare_personal_branch_regenerates_on_collision() {
     let main_branch = Branch::new("main".to_string(), None, None);
     repo.store_branch(&main_branch).unwrap();
 
-    std::env::set_var("OAK_AUTHOR", "zdgeier");
     let proposed = "zdgeier-deadbe";
     let existing = Branch {
         name: proposed.to_string(),

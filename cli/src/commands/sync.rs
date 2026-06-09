@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use oak_core::{
     Blob, Commit, FileChange, FileMode, Hash, IgnorePatterns, Manifest, ManifestEntry, MetadataKey,
@@ -633,6 +634,7 @@ pub(crate) async fn fetch_parent_from_server(
     // have only pushed feature branches — not an error. Report "no parent
     // head" so the caller can treat the sync as a no-op.
     let Some(head_str) = info.head else {
+        record_parent_checked(repo, parent_name);
         return Ok(None);
     };
     let head_hash = Hash(head_str.clone());
@@ -643,6 +645,7 @@ pub(crate) async fn fetch_parent_from_server(
     let local_head = repo.get_branch_head(parent_name)?;
     if repo.get_commit(&head_hash)?.is_some() && local_head.as_ref() == Some(&head_hash) {
         ensure_branch_row(repo, parent_name)?;
+        record_parent_checked(repo, parent_name);
         return Ok(Some(head_hash));
     }
 
@@ -817,8 +820,21 @@ pub(crate) async fn fetch_parent_from_server(
     // 7. Branch row + head pointer.
     ensure_branch_row(repo, parent_name)?;
     repo.set_branch_head(parent_name, &head_hash)?;
+    record_parent_checked(repo, parent_name);
 
     Ok(Some(head_hash))
+}
+
+fn record_parent_checked(repo: &dyn Repository, parent_name: &str) {
+    if parent_name != oak_core::DEFAULT_BRANCH {
+        return;
+    }
+    let checked_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+        .to_string();
+    let _ = repo.set_metadata(MetadataKey::MainLastCheckedAt, &checked_at);
 }
 
 fn ensure_branch_row(repo: &dyn Repository, name: &str) -> Result<()> {

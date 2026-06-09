@@ -20,7 +20,7 @@ summary for agents. Oak is **not** Git — none of these take a `-m` message.
 
 | Command | What it does |
 | --- | --- |
-| `oak switch [NAME] [-c] [-d]` | Switch branches. `-c` creates (off `main`), no name = interactive picker, `-d` detaches. |
+| `oak switch [NAME] [-c] [--discard] [-d]` | Switch branches. No name picks interactively; `-c` creates a generated branch from latest available `main`; `-c NAME` creates a named branch from latest available `main`; both keep dirty files unless `--discard` is passed; `-d` detaches. |
 | `oak desc "<text>"` | Set the **current branch's description** — the squash-merge message it lands with on `main`. |
 | `oak merge [--continue\|--abort]` | Merge the current branch into `main`. Resume/abort a conflicted merge with the flags. |
 | `oak close [NAME]` | Close a branch (defaults to current). |

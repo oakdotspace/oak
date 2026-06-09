@@ -47,7 +47,10 @@ oak log                    # commit history (-n N to limit, -v for detail)
 oak push                   # publish the current branch to the server
 oak pull                   # fetch + bring the current branch up to date
 
-oak switch -c my-feature   # create a branch (off main) and switch to it
+oak switch -c              # create a generated branch from latest available main (keeps dirty files)
+oak switch -c my-feature   # create a named branch from latest available main (keeps dirty files)
+oak switch -c --discard    # create a clean generated branch, discarding dirty files
+oak switch                 # pick a branch interactively (avoid in headless agent runs)
 oak switch my-feature      # switch to an existing branch
 oak desc "what & why"      # set THIS branch's description (the merge message)
 oak merge                  # merge the current branch into main
@@ -57,8 +60,16 @@ Two rules that trip up agents coming from Git:
 
 1. **Never pass `-m` to `oak commit`.** It has no message flag. If you want to
    record intent, use `oak desc`.
-2. **Don't try to branch off a branch.** `oak switch -c x` always parents `x`
-   onto `main`. The model is flat by design.
+2. **Don't try to branch off a branch.** `oak switch -c` creates a generated
+   branch from latest available `main`; `oak switch -c x` creates a named branch
+   parented onto `main`. Both keep dirty files unless `--discard` is passed.
+   Oak uses recently refreshed local `main` immediately; otherwise it tries a
+   best-effort remote refresh and falls back to local `main` when offline. If
+   the current branch already has committed divergence, carrying the worktree
+   can make that divergence appear as uncommitted work on the new branch. Use
+   `--discard` when you need an exact clean `main` tree. Bare `oak switch` is
+   the human branch picker, so avoid it in headless agent runs. The model is
+   flat by design.
 
 ## Going further
 
