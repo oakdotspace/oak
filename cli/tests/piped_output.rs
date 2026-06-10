@@ -247,6 +247,20 @@ fn diff_stat_summarizes_per_file_counts() {
     );
 }
 
+#[test]
+fn diff_stat_counts_content_lines_that_look_like_file_headers() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("file.txt"), "-- removed sql comment\nkeep\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("file.txt"), "++i;\nkeep\n").unwrap();
+
+    let text = stdout(&oak(dir, &["diff", "--stat"]));
+    assert_no_ansi("diff --stat", &text);
+    assert_eq!(text, "M file.txt  +1 -1\n1 file changed, +1 -1\n");
+}
+
 // ---------------------------------------------------------------------------
 // diagnostics channel
 // ---------------------------------------------------------------------------

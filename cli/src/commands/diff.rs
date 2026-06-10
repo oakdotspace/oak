@@ -147,12 +147,15 @@ pub(crate) fn render_stat(
         let mut added = 0usize;
         let mut removed = 0usize;
         let mut binary = false;
+        let mut in_hunk = false;
         for l in &lines {
             if l.starts_with("Binary files ") {
                 binary = true;
-            } else if l.starts_with('+') && !l.starts_with("+++") {
+            } else if l.starts_with("@@") {
+                in_hunk = true;
+            } else if in_hunk && l.starts_with('+') {
                 added += 1;
-            } else if l.starts_with('-') && !l.starts_with("---") {
+            } else if in_hunk && l.starts_with('-') {
                 removed += 1;
             }
         }
