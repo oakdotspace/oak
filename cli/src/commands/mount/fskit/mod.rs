@@ -481,20 +481,20 @@ fn unmount(mount_point: &Path) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// First-run install of the "Oak Mounter" app (macOS only)
+// First-run install of the "Oak Mount" app (macOS only)
 // ---------------------------------------------------------------------------
 //
 // macOS mounts via FSKit, which runs the OakFS filesystem inside a signed host
 // app's extension — there's no kernel extension to brew install, but the app
 // itself must be present and the extension enabled once. Rather than dead-end a
-// brand-new Mac with "Open Oak Mounter once to register it" (an app that isn't
+// brand-new Mac with "Open Oak Mount once to register it" (an app that isn't
 // there), `oak mount` installs it on first use from the same release channel
 // `install.sh` uses (`/api/releases/<version>/darwin-mounter`).
 
 /// Display name of the host app bundle — matches `make macos-app INSTALL=1` and
-/// the `OakMounter.zip` the release workflow ships.
+/// the bundle inside the `OakMount.zip` the release workflow ships.
 #[cfg(target_os = "macos")]
-const APP_BUNDLE: &str = "Oak Mounter.app";
+const APP_BUNDLE: &str = "Oak Mount.app";
 
 /// Release "platform" key the app zip is published under, alongside the CLI's
 /// `darwin-arm64` etc.
@@ -512,7 +512,7 @@ fn mounter_app_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// True if `Oak Mounter.app` is already installed in any known location.
+/// True if `Oak Mount.app` is already installed in any known location.
 #[cfg(target_os = "macos")]
 fn mounter_app_installed() -> bool {
     mounter_app_dirs()
@@ -521,7 +521,7 @@ fn mounter_app_installed() -> bool {
 }
 
 /// Foreground preflight, run by `oak mount` before it spawns the mount daemon:
-/// guarantee the signed Oak Mounter app is installed.
+/// guarantee the signed Oak Mount app is installed.
 ///
 /// - Already installed → `Ok(())`; the caller proceeds to mount. (Whether the
 ///   OakFS extension is *enabled* is handled downstream: the daemon's mount
@@ -543,7 +543,7 @@ pub async fn ensure_mounter_ready() -> Result<()> {
     let base = release_base_url();
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     output::info(&format!(
-        "First mount on this Mac — installing the Oak Mounter app ({version})…"
+        "First mount on this Mac — installing the Oak Mount app ({version})…"
     ));
 
     let zip = download_mounter_zip(&base, &version).await?;
@@ -594,7 +594,7 @@ async fn download_mounter_zip(base: &str, version: &str) -> Result<Vec<u8>> {
         .map_err(|e| OakError::Http(e.to_string()))?;
     if !resp.status().is_success() {
         return Err(OakError::Server(format!(
-            "No Oak Mounter app published for {version} at {base} (HTTP {}).\n\
+            "No Oak Mount app published for {version} at {base} (HTTP {}).\n\
              Install it from {base}, or build it locally with `make macos-app INSTALL=1`.",
             resp.status()
         )));
@@ -616,7 +616,7 @@ async fn download_mounter_zip(base: &str, version: &str) -> Result<Vec<u8>> {
         .map_err(|e| OakError::Http(e.to_string()))?;
     if !sha_resp.status().is_success() {
         return Err(OakError::Server(format!(
-            "Couldn't fetch the Oak Mounter checksum for {version} (HTTP {}) — refusing to install unverified.",
+            "Couldn't fetch the Oak Mount app checksum for {version} (HTTP {}) — refusing to install unverified.",
             sha_resp.status()
         )));
     }
@@ -637,7 +637,7 @@ async fn download_mounter_zip(base: &str, version: &str) -> Result<Vec<u8>> {
 
     if expected.len() != 64 || expected != actual {
         return Err(OakError::Server(format!(
-            "Oak Mounter checksum mismatch — refusing to install.\n  expected: {expected}\n  actual:   {actual}"
+            "Oak Mount app checksum mismatch — refusing to install.\n  expected: {expected}\n  actual:   {actual}"
         )));
     }
     Ok(bytes)

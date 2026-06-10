@@ -381,7 +381,7 @@ pub async fn mount_one(remote: &str, spec: &str, dest: Option<PathBuf>, cwd: &Pa
         output::info(&format!("Already mounted at {}", dest.display()));
         return Ok(());
     }
-    // On macOS, make sure the signed Oak Mounter app is installed before we
+    // On macOS, make sure the signed Oak Mount app is installed before we
     // spawn the (detached) mount daemon — on a fresh Mac this installs it and
     // returns an actionable "enable the extension, then retry" error.
     #[cfg(target_os = "macos")]
@@ -412,7 +412,7 @@ pub async fn mount_all(remote: &str, owner: Option<&str>) -> Result<()> {
         return Ok(());
     }
 
-    // One Oak Mounter app serves every mount on the machine, so check/install it
+    // One Oak Mount app serves every mount on the machine, so check/install it
     // once up front (macOS only) rather than per-repo.
     #[cfg(target_os = "macos")]
     fskit::ensure_mounter_ready().await?;

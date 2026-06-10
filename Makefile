@@ -248,6 +248,8 @@ notarize-mac:
 
 # Upload release binaries to the Oak server.
 # Usage: make upload-release VERSION=v0.94.0 OAK_URL=https://oakvcs.com OAK_ADMIN_API_KEY=your-key
+# Set REQUIRE_MOUNTER=1 to fail (instead of warn) when target/releases/OakMount.zip
+# is absent — CI passes it when the macOS app job actually built the zip.
 upload-release:
 	@if [ -z "$(VERSION)" ]; then echo "VERSION is required. Usage: make upload-release VERSION=v0.94.0"; exit 1; fi
 	@if [ -z "$(OAK_ADMIN_API_KEY)" ]; then echo "OAK_ADMIN_API_KEY is required"; exit 1; fi
@@ -272,9 +274,9 @@ upload-release:
 		fi; \
 	done
 	@OAK_URL=$${OAK_URL:-https://oakvcs.com}; \
-	mounter="target/releases/OakMounter.zip"; \
+	mounter="target/releases/OakMount.zip"; \
 	if [ -f "$$mounter" ]; then \
-		echo "Uploading darwin-mounter (Oak Mounter.app)..."; \
+		echo "Uploading darwin-mounter (Oak Mount.app)..."; \
 		sig_arg=""; \
 		if [ -f "$$mounter.minisig" ]; then sig_arg="-F minisig=@$$mounter.minisig"; fi; \
 		curl -X POST "$$OAK_URL/api/releases" \
@@ -284,8 +286,11 @@ upload-release:
 			$$sig_arg \
 			-F "binary=@$$mounter"; \
 		echo ""; \
+	elif [ -n "$(REQUIRE_MOUNTER)" ]; then \
+		echo "::error::target/releases/OakMount.zip is missing but the app build succeeded — refusing to publish a release without the darwin-mounter asset ('oak mount' first-run install and install.sh depend on it)"; \
+		exit 1; \
 	else \
-		echo "(no target/releases/OakMounter.zip — skipping the macOS Oak Mounter app; 'install.sh' and 'oak mount' will fall back gracefully)"; \
+		echo "::warning::no target/releases/OakMount.zip — skipping the darwin-mounter upload; 'oak mount' first-run install and install.sh won't find the Oak Mount app for $(VERSION)"; \
 	fi
 	@echo "Upload complete!"
 

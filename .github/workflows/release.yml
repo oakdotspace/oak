@@ -178,9 +178,11 @@ jobs:
       # resolves GitHub's /releases/latest, but the `curl … | sh` install script
       # reads /api/releases — so without this step a fresh GitHub release leaves
       # install.sh serving the previous version. Pushes the four CLI binaries
-      # (+minisigs) AND the macOS "Oak Mounter" app (platform darwin-mounter), so
+      # (+minisigs) AND the macOS "Oak Mount" app (platform darwin-mounter), so
       # install.sh's darwin step can fetch the matching app. Reuses the Makefile's
-      # upload-release target (single source of truth with `make release-all`).
+      # upload-release target (single source of truth with `make release-all`);
+      # REQUIRE_MOUNTER makes a missing OakMount.zip a hard failure whenever the
+      # app job built one, instead of silently dropping darwin-mounter.
       # No-op when OAK_ADMIN_API_KEY isn't configured (forks); skipped on dry runs.
       - name: Sync release to oakvcs.com /api/releases
         if: ${{ !inputs.dry_run && env.OAK_ADMIN_API_KEY != '' }}
@@ -188,10 +190,14 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           # Optional override; the Makefile defaults to https://oakvcs.com.
           OAK_URL: ${{ vars.OAK_URL }}
+          APP_BUILT: ${{ needs.app.outputs.built }}
         run: |
           set -euo pipefail
+          REQUIRE=""
+          [ "${APP_BUILT:-false}" = "true" ] && REQUIRE=1
           make upload-release \
             VERSION="$VERSION" \
             OAK_ADMIN_API_KEY="$OAK_ADMIN_API_KEY" \
+            ${REQUIRE:+REQUIRE_MOUNTER=1} \
             ${OAK_URL:+OAK_URL="$OAK_URL"}
           echo "Synced $VERSION to ${OAK_URL:-https://oakvcs.com}/api/releases."
