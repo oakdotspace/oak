@@ -418,7 +418,7 @@ fn complete_sync(
         author,
         None,
         file_changes,
-    );
+    )?;
 
     repo.store_commit(&sync_commit)?;
     repo.set_branch_head(branch_name, &sync_commit.hash)?;

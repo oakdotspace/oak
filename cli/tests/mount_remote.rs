@@ -140,9 +140,11 @@ async fn fetch_commit_into_cache_stores_commit_and_manifest() {
     use tempfile::TempDir;
 
     let server = MockServer::start().await;
-    let commit_hash = "deadbeef00000000".to_string();
-    let manifest_hash = "abcd1234".to_string();
-    let blob_hash = "f00f".to_string();
+    // Full-length hex: tree entries and hash-position wire fields are
+    // validated as real hashes now, so abbreviated placeholders are rejected.
+    let commit_hash = "deadbeef".repeat(8);
+    let manifest_hash = "abcd1234".repeat(8);
+    let blob_hash = "f00f".repeat(16);
 
     Mock::given(method("POST"))
         .and(path("/api/oak/myrepo/commits/info"))

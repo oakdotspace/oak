@@ -111,6 +111,14 @@ fn scan_working_dir_inner(
                 continue;
             }
 
+            // Reject names oak's canonical tree format can't represent (tab,
+            // newline, NUL — all legal POSIX filename bytes) before anything
+            // is hashed or stored, so the user gets one clear error naming
+            // the file instead of corruption deep in tree serialization.
+            // Checked per directory entry, so a hostile directory name is
+            // caught here too, before descending into it.
+            oak_core::validate_tree_path(&relative_path.to_string_lossy().replace('\\', "/"))?;
+
             if file_type.is_symlink() {
                 // Record the symlink itself; its content is the target path,
                 // read in phase 2 via `readlink` rather than by following it.

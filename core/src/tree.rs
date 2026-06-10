@@ -57,7 +57,19 @@ pub struct Tree {
 
 impl Tree {
     /// Build a tree from its direct children, sorting and computing the hash.
-    pub fn new(mut entries: Vec<TreeEntry>) -> Self {
+    /// Rejects entry names that would corrupt the canonical preimage (see
+    /// [`validate_entry_name`]).
+    pub fn new(entries: Vec<TreeEntry>) -> Result<Self> {
+        for e in &entries {
+            validate_entry_name(&e.name)?;
+        }
+        Ok(Self::new_unchecked(entries))
+    }
+
+    /// [`Tree::new`] without name validation. Only for callers whose entries
+    /// were already validated ([`build_tree`]) or whose result is never
+    /// stored ([`build_tree_unchecked`] for `Manifest::new`'s hash-only use).
+    fn new_unchecked(mut entries: Vec<TreeEntry>) -> Self {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let hash = hash_bytes(&serialize_entries(&entries));
         Tree { hash, entries }
@@ -77,36 +89,41 @@ impl Tree {
     /// [`Tree::canonical_bytes`]). `hash` is taken as the storage key; callers
     /// that want integrity should compare `hash_bytes(bytes)` against it.
     ///
-    /// Assumes entry names contain no `\t` or `\n` — the same invariant the
-    /// hash recipe in [`Tree::new`] already relies on.
+    /// Parsing is strict: names must pass [`validate_entry_name`], hashes must
+    /// be valid hex, and the mode field must round-trip through
+    /// [`mode_string`] exactly. Anything [`serialize_entries`] could not have
+    /// produced is rejected rather than silently mis-parsed — defense against
+    /// malicious wire or database bytes.
     pub fn from_canonical_bytes(hash: Hash, bytes: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(bytes)
             .map_err(|e| OakError::Database(format!("tree content not utf-8: {e}")))?;
         let mut entries = Vec::new();
         if !text.is_empty() {
             for line in text.split('\n') {
+                let malformed = || OakError::Database(format!("malformed tree entry: {line:?}"));
                 let mut parts = line.splitn(4, '\t');
                 let kind = parts
                     .next()
                     .and_then(TreeEntryKind::parse)
-                    .ok_or_else(|| OakError::Database(format!("malformed tree entry: {line:?}")))?;
-                let name = parts
-                    .next()
-                    .ok_or_else(|| OakError::Database(format!("malformed tree entry: {line:?}")))?
-                    .to_string();
-                let entry_hash = parts
-                    .next()
-                    .ok_or_else(|| OakError::Database(format!("malformed tree entry: {line:?}")))?
-                    .to_string();
-                let mode = match parts.next().unwrap_or("regular") {
-                    "executable" => FileMode::Executable,
-                    "symlink" => FileMode::Symlink,
-                    _ => FileMode::Regular,
+                    .ok_or_else(malformed)?;
+                let name = parts.next().ok_or_else(malformed)?;
+                validate_entry_name(name)
+                    .map_err(|e| OakError::Database(format!("malformed tree entry: {e}")))?;
+                let entry_hash =
+                    Hash::from_hex(parts.next().ok_or_else(malformed)?).map_err(|_| malformed())?;
+                // The mode field is the final `splitn` segment, so crafted
+                // trailing `\t...` bytes land here and fail the exact match.
+                let mode = match (kind, parts.next().ok_or_else(malformed)?) {
+                    (TreeEntryKind::Tree, "tree") => FileMode::Regular,
+                    (TreeEntryKind::Blob, "regular") => FileMode::Regular,
+                    (TreeEntryKind::Blob, "executable") => FileMode::Executable,
+                    (TreeEntryKind::Blob, "symlink") => FileMode::Symlink,
+                    _ => return Err(malformed()),
                 };
                 entries.push(TreeEntry {
-                    name,
+                    name: name.to_string(),
                     kind,
-                    hash: Hash(entry_hash),
+                    hash: entry_hash,
                     mode,
                 });
             }
@@ -131,6 +148,59 @@ impl Tree {
     pub fn get(&self, name: &str) -> Option<&TreeEntry> {
         self.entries.iter().find(|e| e.name == name)
     }
+}
+
+/// Why `name` can't be a tree entry name, or `None` if it's fine.
+///
+/// The canonical tree preimage ([`serialize_entries`]) uses `\t` as its field
+/// separator and `\n` as its line separator, so a name containing either
+/// would let distinct trees serialize to identical bytes (hash collision) and
+/// stored bytes parse back into different entries (round-trip corruption).
+/// `\0`, `/`, empty names, and the reserved `.`/`..` components were never
+/// representable as single path components; rejecting `.`/`..` also closes
+/// path traversal out of the working-tree root on materialization.
+fn entry_name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("empty filename")
+    } else if name == "." || name == ".." {
+        Some("'.' and '..' are reserved names")
+    } else if name.contains('\n') {
+        Some("newline in filename")
+    } else if name.contains('\t') {
+        Some("tab in filename")
+    } else if name.contains('\0') {
+        Some("NUL byte in filename")
+    } else if name.contains('/') {
+        Some("'/' in filename")
+    } else {
+        None
+    }
+}
+
+/// Validate a single tree entry name (one path component). See
+/// [`entry_name_problem`] for what's rejected and why.
+pub fn validate_entry_name(name: &str) -> Result<()> {
+    match entry_name_problem(name) {
+        Some(problem) => Err(OakError::InvalidPath(format!(
+            "invalid tree entry name {name:?}: {problem}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Validate every component of a manifest path (normalized first, so leading/
+/// trailing/duplicate slashes and backslashes are fine). Rejects components
+/// that can't be tree entry names — including `..`, which would otherwise
+/// escape the root when the path is materialized.
+pub fn validate_tree_path(path: &str) -> Result<()> {
+    for component in normalize_path(path).split('/').filter(|c| !c.is_empty()) {
+        if let Some(problem) = entry_name_problem(component) {
+            return Err(OakError::InvalidPath(format!(
+                "cannot track {path:?}: {problem}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn mode_string(kind: TreeEntryKind, mode: FileMode) -> &'static str {
@@ -165,6 +235,7 @@ fn serialize_entries(entries: &[TreeEntry]) -> Vec<u8> {
 /// Output of [`build_tree`]. `root_hash` is the commit-referenced hash;
 /// `trees` contains every tree object produced (root + intermediates) in
 /// arbitrary order. The caller is responsible for storing them all.
+#[derive(Debug)]
 pub struct BuiltTree {
     pub root_hash: Hash,
     pub trees: Vec<Tree>,
@@ -201,7 +272,21 @@ pub fn normalize_path(path: &str) -> String {
 /// Paths are normalized (forward slashes, no leading/trailing/duplicate slashes)
 /// and grouped by directory recursively. Returns the root tree hash and every
 /// intermediate tree object that was produced.
-pub fn build_tree(entries: &[ManifestEntry]) -> BuiltTree {
+///
+/// Every path component must pass [`validate_tree_path`]; a path that would
+/// corrupt the canonical preimage or escape the root is rejected before any
+/// tree object is built.
+pub fn build_tree(entries: &[ManifestEntry]) -> Result<BuiltTree> {
+    for e in entries {
+        validate_tree_path(&e.path)?;
+    }
+    Ok(build_tree_unchecked(entries))
+}
+
+/// [`build_tree`] without path validation. For `Manifest::new`, which only
+/// needs the root hash as a diff identity and never stores the tree objects —
+/// it must stay infallible. Storage paths go through [`build_tree`].
+pub(crate) fn build_tree_unchecked(entries: &[ManifestEntry]) -> BuiltTree {
     let normalized: Vec<ManifestEntry> = entries
         .iter()
         .map(|e| ManifestEntry {
@@ -257,7 +342,9 @@ fn build_subtree(entries: Vec<ManifestEntry>, trees: &mut Vec<Tree>) -> Tree {
         });
     }
 
-    Tree::new(tree_entries)
+    // Names were validated path-component-wise by `build_tree` (or the caller
+    // accepted unchecked hashing via `build_tree_unchecked`).
+    Tree::new_unchecked(tree_entries)
 }
 
 /// Walk a tree depth-first, producing the equivalent flat list of entries
@@ -457,9 +544,9 @@ mod tests {
                 mode: FileMode::Regular,
             },
         ];
-        let t1 = Tree::new(entries.clone());
+        let t1 = Tree::new(entries.clone()).unwrap();
         // Reverse order — should produce the same hash because Tree::new sorts.
-        let t2 = Tree::new(entries.into_iter().rev().collect());
+        let t2 = Tree::new(entries.into_iter().rev().collect()).unwrap();
         assert_eq!(t1.hash, t2.hash);
     }
 
@@ -485,7 +572,7 @@ mod tests {
                 mode: FileMode::Symlink,
             },
         ];
-        let t = Tree::new(entries);
+        let t = Tree::new(entries).unwrap();
         // The stored bytes are exactly what the hash is computed over.
         assert_eq!(hash_bytes(&t.canonical_bytes()), t.hash);
     }
@@ -506,7 +593,7 @@ mod tests {
                 mode: FileMode::Regular,
             },
         ];
-        let t = Tree::new(entries);
+        let t = Tree::new(entries).unwrap();
         let bytes = t.canonical_bytes();
         let t2 = Tree::from_canonical_bytes(t.hash.clone(), &bytes).unwrap();
         assert_eq!(t2.hash, t.hash);
@@ -527,7 +614,7 @@ mod tests {
             entry("src/bin/main.rs", "main"),
             entry("README.md", "readme"),
         ];
-        let built = build_tree(&entries);
+        let built = build_tree(&entries).unwrap();
 
         let mut fetch = fetcher(built.trees);
         let flat = flatten_tree(&built.root_hash, &mut fetch).unwrap();
@@ -546,8 +633,8 @@ mod tests {
             entry("other/dir/a.txt", "same"),
             entry("other/dir/b.txt", "same2"),
         ];
-        let built_a = build_tree(&entries_a);
-        let built_b = build_tree(&entries_b);
+        let built_a = build_tree(&entries_a).unwrap();
+        let built_b = build_tree(&entries_b).unwrap();
 
         let dir_hash_a = {
             let mut fetch = fetcher(built_a.trees.clone());
@@ -572,7 +659,7 @@ mod tests {
             entry("/leading/slash.txt", "x"),
             entry("double//slash.txt", "y"),
         ];
-        let built = build_tree(&entries);
+        let built = build_tree(&entries).unwrap();
         let mut fetch = fetcher(built.trees);
         let flat = flatten_tree(&built.root_hash, &mut fetch).unwrap();
         let paths: Vec<&str> = flat.iter().map(|e| e.path.as_str()).collect();
@@ -589,7 +676,7 @@ mod tests {
             entry("e.txt", "e"),
         ];
         let original = Manifest::new(entries.clone());
-        let built = build_tree(&entries);
+        let built = build_tree(&entries).unwrap();
         let mut fetch = fetcher(built.trees);
         let flat = flatten_tree(&built.root_hash, &mut fetch).unwrap();
         let round_tripped = Manifest::new(flat);
@@ -599,7 +686,7 @@ mod tests {
     #[test]
     fn resolve_path_finds_blob_and_tree() {
         let entries = vec![entry("a/b/c.txt", "c"), entry("a/d.txt", "d")];
-        let built = build_tree(&entries);
+        let built = build_tree(&entries).unwrap();
         let mut fetch = fetcher(built.trees);
 
         let blob = resolve_path(&built.root_hash, "a/b/c.txt", &mut fetch).unwrap();
@@ -621,7 +708,7 @@ mod tests {
     #[test]
     fn subtree_at_path_returns_root_for_empty() {
         let entries = vec![entry("x.txt", "x")];
-        let built = build_tree(&entries);
+        let built = build_tree(&entries).unwrap();
         let mut fetch = fetcher(built.trees);
         let sub = subtree_at_path(&built.root_hash, "", &mut fetch).unwrap();
         assert_eq!(sub.as_ref(), Some(&built.root_hash));
@@ -632,8 +719,8 @@ mod tests {
         let a_entries = vec![entry("a.txt", "a"), entry("b.txt", "b")];
         let b_entries = vec![entry("a.txt", "a-modified"), entry("c.txt", "c")];
 
-        let a_built = build_tree(&a_entries);
-        let b_built = build_tree(&b_entries);
+        let a_built = build_tree(&a_entries).unwrap();
+        let b_built = build_tree(&b_entries).unwrap();
 
         let mut all = Vec::new();
         all.extend(a_built.trees.clone());
@@ -671,7 +758,7 @@ mod tests {
             },
             entry("real.txt", "real"),
         ];
-        let built = build_tree(&entries);
+        let built = build_tree(&entries).unwrap();
         let mut fetch = fetcher(built.trees);
         let flat = flatten_tree(&built.root_hash, &mut fetch).unwrap();
         assert_eq!(flat.len(), 1);
@@ -684,5 +771,113 @@ mod tests {
         assert_eq!(normalize_path(s), s);
         assert_eq!(normalize_path("/a//b/"), "a/b");
         assert_eq!(normalize_path("a\\b\\c"), "a/b/c");
+    }
+
+    fn blob_named(name: &str) -> TreeEntry {
+        TreeEntry {
+            name: name.to_string(),
+            kind: TreeEntryKind::Blob,
+            hash: hash_string("content"),
+            mode: FileMode::Regular,
+        }
+    }
+
+    #[test]
+    fn tree_new_rejects_forbidden_names() {
+        for name in ["a\nb.txt", "a\tb.txt", "a\0b.txt", "a/b.txt", "", ".", ".."] {
+            let err = Tree::new(vec![blob_named(name)]).unwrap_err();
+            assert!(
+                matches!(err, OakError::InvalidPath(_)),
+                "{name:?} should be InvalidPath, got {err:?}"
+            );
+        }
+        // A name that merely *contains* dots is fine.
+        assert!(Tree::new(vec![blob_named("..gitignore-ish")]).is_ok());
+        assert!(Tree::new(vec![blob_named("a.b")]).is_ok());
+    }
+
+    #[test]
+    fn build_tree_rejects_forbidden_components() {
+        for path in [
+            "dir/a\nb.txt",
+            "a\tb/file.txt",
+            "a\0b",
+            "../escape.txt",
+            "dir/../escape.txt",
+            "dir/..",
+            "./self.txt",
+            "a/./b.txt",
+        ] {
+            let err = build_tree(&[entry(path, "x")]).unwrap_err();
+            assert!(
+                matches!(err, OakError::InvalidPath(_)),
+                "{path:?} should be InvalidPath, got {err:?}"
+            );
+        }
+        // Normalization quirks that were always accepted stay accepted.
+        assert!(build_tree(&[entry("/leading/slash.txt", "x")]).is_ok());
+        assert!(build_tree(&[entry("double//slash.txt", "x")]).is_ok());
+    }
+
+    #[test]
+    fn validate_tree_path_messages_name_the_file() {
+        let err = validate_tree_path("a\nb.txt").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("a\\nb.txt"), "got: {msg}");
+        assert!(msg.contains("newline"), "got: {msg}");
+    }
+
+    #[test]
+    fn from_canonical_bytes_rejects_malicious_names() {
+        let h = hash_string("x");
+        let hex = h.as_str();
+        // Forbidden parsed names: '/', '.', '..', empty, NUL.
+        for name in ["a/b", ".", "..", "", "a\0b"] {
+            let line = format!("blob\t{name}\t{hex}\tregular");
+            assert!(
+                Tree::from_canonical_bytes(hash_string("k"), line.as_bytes()).is_err(),
+                "name {name:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn from_canonical_bytes_rejects_bad_hashes_and_modes() {
+        let h = hash_string("x");
+        let hex = h.as_str();
+        let cases = [
+            // hash position isn't hex / wrong length / uppercase
+            "blob\tf.txt\tnot-a-hash\tregular".to_string(),
+            format!("blob\tf.txt\t{}\tregular", "A".repeat(64)),
+            format!("blob\tf.txt\t{}\tregular", "a".repeat(63)),
+            // unknown or kind-mismatched mode
+            format!("blob\tf.txt\t{hex}\ttree"),
+            format!("tree\td\t{hex}\tregular"),
+            format!("blob\tf.txt\t{hex}\tweird"),
+            // trailing injected field hides in the final splitn segment
+            format!("blob\tf.txt\t{hex}\tregular\textra"),
+            // missing mode field entirely
+            format!("blob\tf.txt\t{hex}"),
+            // unknown kind
+            format!("link\tf.txt\t{hex}\tregular"),
+        ];
+        for bytes in &cases {
+            assert!(
+                Tree::from_canonical_bytes(hash_string("k"), bytes.as_bytes()).is_err(),
+                "should reject {bytes:?}"
+            );
+        }
+        // The exact lines serialize_entries produces still parse.
+        for good in [
+            format!("blob\tf.txt\t{hex}\tregular"),
+            format!("blob\tf.txt\t{hex}\texecutable"),
+            format!("blob\tf.txt\t{hex}\tsymlink"),
+            format!("tree\td\t{hex}\ttree"),
+        ] {
+            assert!(
+                Tree::from_canonical_bytes(hash_string("k"), good.as_bytes()).is_ok(),
+                "should accept {good:?}"
+            );
+        }
     }
 }

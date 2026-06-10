@@ -303,7 +303,7 @@ pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> 
             message,
             Vec::new(),
             timestamp,
-        );
+        )?;
         let oak_hash = commit_obj.hash.clone();
         importer.store_commit(&commit_obj)?;
 

@@ -23,10 +23,13 @@ pub struct Hash(pub String);
 
 impl Hash {
     /// Create a Hash from a hex string. Accepts 40 hex chars (git SHA-1) or 64 hex chars
-    /// (BLAKE3 or git SHA-256).
+    /// (BLAKE3 or git SHA-256), lowercase only — the canonical form every
+    /// producer (BLAKE3 `to_hex`, git OIDs) emits, and the form hash preimages
+    /// embed, so an uppercase alias of a stored hash is never valid.
     pub fn from_hex(hex: &str) -> Result<Self> {
         let len_ok = hex.len() == 40 || hex.len() == 64;
-        if !len_ok || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let chars_ok = hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !len_ok || !chars_ok {
             return Err(OakError::InvalidHash(hex.to_string()));
         }
         Ok(Hash(hex.to_string()))
@@ -70,12 +73,17 @@ impl serde::Serialize for Hash {
 }
 
 impl<'de> serde::Deserialize<'de> for Hash {
+    /// Deserialization is a trust boundary — wire payloads and stored JSON
+    /// land here — so it enforces the same lowercase-hex shape as
+    /// [`Hash::from_hex`]. Without it, arbitrary text (including the `\t`/`\n`
+    /// bytes the canonical tree and commit preimages use as separators) could
+    /// be injected into hash-position fields.
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        Ok(Hash(s))
+        Hash::from_hex(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -145,5 +153,48 @@ mod tests {
     fn test_hash_short() {
         let hash = hash_bytes(b"test");
         assert_eq!(hash.short().len(), 12);
+    }
+
+    #[test]
+    fn test_hash_from_hex_rejects_uppercase() {
+        assert!(Hash::from_hex(&"A".repeat(64)).is_err());
+        assert!(Hash::from_hex(&format!("{}F", "a".repeat(63))).is_err());
+    }
+
+    #[test]
+    fn test_deserialize_valid_hex() {
+        let blake3 = format!("\"{}\"", "a".repeat(64));
+        let h: Hash = serde_json::from_str(&blake3).unwrap();
+        assert_eq!(h.kind(), HashKind::Blake3);
+
+        let sha1 = format!("\"{}\"", "0123456789abcdef0123".repeat(2));
+        let h: Hash = serde_json::from_str(&sha1).unwrap();
+        assert_eq!(h.kind(), HashKind::GitSha1);
+
+        // Round-trip: a real hash serializes and deserializes to itself.
+        let original = hash_bytes(b"round trip");
+        let json = serde_json::to_string(&original).unwrap();
+        let back: Hash = serde_json::from_str(&json).unwrap();
+        assert_eq!(original, back);
+    }
+
+    #[test]
+    fn test_deserialize_rejects_junk() {
+        let cases = [
+            "\"\"".to_string(),
+            "\"not a hash\"".to_string(),
+            format!("\"{}\"", "a".repeat(63)), // short
+            format!("\"{}\"", "a".repeat(65)), // long
+            format!("\"{}\"", "A".repeat(64)), // uppercase
+            format!("\"{}\"", "g".repeat(64)), // non-hex
+            format!("\"{}\\t{}\"", "a".repeat(31), "a".repeat(32)), // embedded tab
+            format!("\"{}\\n{}\"", "a".repeat(31), "a".repeat(32)), // embedded newline
+        ];
+        for json in cases {
+            assert!(
+                serde_json::from_str::<Hash>(&json).is_err(),
+                "should reject {json}"
+            );
+        }
     }
 }

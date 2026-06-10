@@ -85,7 +85,7 @@ pub trait Repository: Send + Sync {
     /// object produced. Returns the root tree hash. Default impl uses
     /// [`crate::build_tree`] and the per-tree `store_tree`.
     fn put_tree(&self, entries: Vec<ManifestEntry>) -> Result<Hash> {
-        let built = crate::build_tree(&entries);
+        let built = crate::build_tree(&entries)?;
         for tree in &built.trees {
             self.store_tree(tree)?;
         }
@@ -299,7 +299,7 @@ pub trait Repository: Send + Sync {
             author,
             message,
             files,
-        );
+        )?;
         let hash = commit.hash.clone();
         self.store_commit(&commit)?;
         Ok(hash)

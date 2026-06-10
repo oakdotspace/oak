@@ -14,6 +14,9 @@ pub enum OakError {
     #[error("Invalid hash: {0}")]
     InvalidHash(String),
 
+    #[error("{0}")]
+    InvalidPath(String),
+
     #[error("Blob not found: {0}")]
     BlobNotFound(String),
 

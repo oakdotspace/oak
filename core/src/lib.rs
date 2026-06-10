@@ -5,6 +5,7 @@ pub mod engine;
 pub mod error;
 pub mod features;
 pub mod hash;
+pub mod hash_format;
 pub mod ignore;
 pub mod merge;
 /// Wire protocol DTOs for the push/pull/clone sync protocol (shared by the
@@ -29,13 +30,15 @@ pub use diff::{DiffLine, FileDiff, FileStatus, Hunk};
 pub use engine::{detect_engine, GameEngine};
 pub use error::{OakError, Result};
 pub use hash::{hash_bytes, hash_string, Hash, HashKind};
+pub use hash_format::HashFormat;
 pub use ignore::{is_system_metadata_path, IgnorePatterns};
 pub use merge::{
     three_way_merge_manifests, three_way_merge_text, MergeConflict, MergeOutcome, TextMerge,
 };
 pub use tree::{
     build_tree, collect_tree_objects, diff_trees, flatten_tree, normalize_path, resolve_path,
-    subtree_at_path, BuiltTree, Tree, TreeEntry, TreeEntryKind,
+    subtree_at_path, validate_entry_name, validate_tree_path, BuiltTree, Tree, TreeEntry,
+    TreeEntryKind,
 };
 
 // Client-side storage: the synchronous `Repository` trait, its local SQLite
@@ -126,7 +129,10 @@ impl Manifest {
     pub fn new(mut entries: Vec<ManifestEntry>) -> Self {
         // Sort entries by path for deterministic ordering of the flat view.
         entries.sort_by(|a, b| a.path.cmp(&b.path));
-        let hash = tree::build_tree(&entries).root_hash;
+        // Unchecked: the hash is only a diff identity here and no tree object
+        // is stored. Storage paths (`put_tree`/`put_manifest`/`atomic_commit`)
+        // go through the validating `tree::build_tree`.
+        let hash = tree::build_tree_unchecked(&entries).root_hash;
         Manifest { hash, entries }
     }
 
@@ -538,7 +544,7 @@ impl Commit {
         author: String,
         message: Option<String>,
         files: Vec<FileChange>,
-    ) -> Self {
+    ) -> Result<Self> {
         Self::with_timestamp(
             branch_name,
             parent_hash,
@@ -554,6 +560,14 @@ impl Commit {
     /// Create a commit at a specific timestamp (instead of `Utc::now()`).
     /// Used when replaying commits from another VCS — `oak clone <git-url>`
     /// imports git history and needs the original commit dates preserved.
+    ///
+    /// The hash preimage joins its fields with `\n` (see
+    /// [`hash_format::hash_commit`]), so branch name and author must be
+    /// `\n`/`\t`/`\0`-free or two distinct commits could hash identically.
+    /// Both are Oak-generated or config values, so rejecting them here never
+    /// refuses previously legal data. The message — the one field that may
+    /// legitimately contain newlines — stays unambiguous because every
+    /// neighboring field is now control-character-free.
     #[allow(clippy::too_many_arguments)]
     pub fn with_timestamp(
         branch_name: String,
@@ -564,37 +578,28 @@ impl Commit {
         message: Option<String>,
         files: Vec<FileChange>,
         timestamp: DateTime<Utc>,
-    ) -> Self {
-        let parent_str = parent_hash
-            .as_ref()
-            .map(|h| h.to_string())
-            .unwrap_or_default();
+    ) -> Result<Self> {
+        validate_commit_field("branch name", &branch_name)?;
+        validate_commit_field("author", &author)?;
 
-        let merge_parent_str = merge_parent_hash
-            .as_ref()
-            .map(|h| h.to_string())
-            .unwrap_or_default();
-
-        // Empty string for None is part of the on-the-wire hash derivation —
-        // a `None` message and a `Some("")` message hash identically. That's
-        // fine: both represent "no human-written message," and we don't
-        // intentionally produce `Some("")` anywhere.
-        let message_str = message.as_deref().unwrap_or("");
-
-        let content = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            branch_name,
-            parent_str,
-            merge_parent_str,
-            manifest_hash,
-            author,
-            message_str,
-            timestamp.to_rfc3339()
+        // `None` message hashes like `Some("")` in v1 — that's part of the
+        // on-the-wire hash derivation. Fine: both represent "no human-written
+        // message," and we don't intentionally produce `Some("")` anywhere.
+        let hash = hash_format::hash_commit(
+            hash_format::HashFormat::V1,
+            &hash_format::CommitFields {
+                branch_name: &branch_name,
+                parent_hash: parent_hash.as_ref(),
+                merge_parent_hash: merge_parent_hash.as_ref(),
+                manifest_hash: &manifest_hash,
+                author: &author,
+                message: message.as_deref(),
+                timestamp: &timestamp,
+                files: &files,
+            },
         );
 
-        let hash = hash_string(&content);
-
-        Commit {
+        Ok(Commit {
             hash,
             branch_name,
             parent_hash,
@@ -604,8 +609,20 @@ impl Commit {
             message,
             timestamp,
             files,
-        }
+        })
     }
+}
+
+/// Reject `\n`/`\t`/`\0` in a commit-hash preimage field. The preimage is
+/// `\n`-joined, so a control character here would let two distinct commits
+/// share one hash. See [`Commit::with_timestamp`].
+fn validate_commit_field(field: &str, value: &str) -> Result<()> {
+    if value.contains(['\n', '\t', '\0']) {
+        return Err(OakError::InvalidArgument(format!(
+            "commit {field} {value:?} contains a control character (newline, tab, or NUL)"
+        )));
+    }
+    Ok(())
 }
 
 /// Status of a branch
@@ -702,6 +719,10 @@ pub enum MetadataKey {
     ApiKey,
     LastRenameId,
     MainLastCheckedAt,
+    /// Repo-level content-addressing format (see [`crate::hash_format`]).
+    /// Absent means v1; nothing writes this key yet — v2 is prepared but
+    /// cannot be enabled until an explicit migration ships.
+    HashFormat,
 }
 
 impl MetadataKey {
@@ -715,6 +736,7 @@ impl MetadataKey {
             MetadataKey::ApiKey => "api_key",
             MetadataKey::LastRenameId => "last_rename_id",
             MetadataKey::MainLastCheckedAt => "main_last_checked_at",
+            MetadataKey::HashFormat => "hash_format",
         }
     }
 }
@@ -841,10 +863,51 @@ mod tests {
             "author".to_string(),
             Some("test message".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         assert_eq!(commit.branch_name, "main");
         assert!(commit.parent_hash.is_none());
         assert!(commit.merge_parent_hash.is_none());
+    }
+
+    #[test]
+    fn test_commit_rejects_control_chars_in_branch_and_author() {
+        for (branch, author) in [
+            ("main\nevil", "author"),
+            ("main\tevil", "author"),
+            ("main\0evil", "author"),
+            ("main", "author\nevil"),
+            ("main", "author\tevil"),
+            ("main", "author\0evil"),
+        ] {
+            let err = Commit::new(
+                branch.to_string(),
+                None,
+                None,
+                hash_string("manifest"),
+                author.to_string(),
+                None,
+                vec![],
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, OakError::InvalidArgument(_)),
+                "({branch:?}, {author:?}) should be rejected, got {err:?}"
+            );
+        }
+        // Multi-line messages stay legal — the message is the one free-form
+        // field, and its neighbors being control-char-free keeps the
+        // preimage unambiguous.
+        assert!(Commit::new(
+            "main".to_string(),
+            None,
+            None,
+            hash_string("manifest"),
+            "author".to_string(),
+            Some("line one\nline two".to_string()),
+            vec![],
+        )
+        .is_ok());
     }
 
     #[test]

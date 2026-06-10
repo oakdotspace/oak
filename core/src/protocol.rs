@@ -374,10 +374,15 @@ pub struct ErrorResponse {
 // Conversions between wire DTOs and the core domain model
 // ---------------------------------------------------------------------------
 
-/// Convert a wire [`TreeData`] to a core [`Tree`]. Validates `kind` and `mode`.
+/// Convert a wire [`TreeData`] to a core [`Tree`]. Validates `kind` and
+/// `mode`, plus entry names and hashes — wire data is untrusted, and a name
+/// containing the canonical format's `\t`/`\n` separators (or a hash that
+/// isn't hex) would corrupt the stored preimage.
 pub fn tree_data_to_core(td: &TreeData) -> Result<Tree, String> {
+    let tree_hash = Hash::from_hex(&td.hash).map_err(|e| e.to_string())?;
     let mut entries = Vec::with_capacity(td.entries.len());
     for e in &td.entries {
+        crate::tree::validate_entry_name(&e.name).map_err(|err| err.to_string())?;
         let kind = match e.kind.as_str() {
             "tree" => TreeEntryKind::Tree,
             "blob" => TreeEntryKind::Blob,
@@ -393,12 +398,12 @@ pub fn tree_data_to_core(td: &TreeData) -> Result<Tree, String> {
         entries.push(TreeEntry {
             name: e.name.clone(),
             kind,
-            hash: Hash(e.hash.clone()),
+            hash: Hash::from_hex(&e.hash).map_err(|err| err.to_string())?,
             mode,
         });
     }
     Ok(Tree {
-        hash: Hash(td.hash.clone()),
+        hash: tree_hash,
         entries,
     })
 }

@@ -95,7 +95,8 @@ fn seed_main_commit(repo: &SqliteRepository, path: &str, content: &str) -> oak_c
         "tester".to_string(),
         Some("main commit".to_string()),
         vec![],
-    );
+    )
+    .unwrap();
     repo.store_commit(&commit).unwrap();
     if repo.get_branch("main").unwrap().is_none() {
         repo.store_branch(&Branch::new("main".to_string(), None, None))
@@ -690,7 +691,8 @@ fn test_switch_create_without_name_creates_generated_branch_from_main_head() {
         "tester".to_string(),
         Some("main commit".to_string()),
         vec![],
-    );
+    )
+    .unwrap();
     repo.store_commit(&main_commit).unwrap();
     repo.store_branch(&Branch::new("main".to_string(), None, None))
         .unwrap();
@@ -711,7 +713,8 @@ fn test_switch_create_without_name_creates_generated_branch_from_main_head() {
         "tester".to_string(),
         None,
         vec![],
-    );
+    )
+    .unwrap();
     repo.store_commit(&old_commit).unwrap();
     repo.store_branch(&Branch::new(
         "old-work".to_string(),
@@ -1091,7 +1094,8 @@ fn test_switch_create_named_branch_uses_main_head() {
         "tester".to_string(),
         Some("main commit".to_string()),
         vec![],
-    );
+    )
+    .unwrap();
     repo.store_commit(&main_commit).unwrap();
     repo.store_branch(&Branch::new("main".to_string(), None, None))
         .unwrap();
@@ -1112,7 +1116,8 @@ fn test_switch_create_named_branch_uses_main_head() {
         "tester".to_string(),
         None,
         vec![],
-    );
+    )
+    .unwrap();
     repo.store_commit(&old_commit).unwrap();
     repo.store_branch(&Branch::new(
         "old-work".to_string(),
@@ -1880,7 +1885,8 @@ fn test_prepare_personal_branch_creates_fresh_open_branch() {
         "tester".to_string(),
         Some("initial".to_string()),
         vec![],
-    );
+    )
+    .unwrap();
     repo.store_commit(&main_head_commit).unwrap();
     repo.set_branch_head("main", &main_head_commit.hash)
         .unwrap();
@@ -1937,4 +1943,57 @@ fn test_prepare_personal_branch_regenerates_on_collision() {
         chosen.starts_with("zdgeier-"),
         "regenerated name must still use the author slug, got {chosen}"
     );
+}
+
+#[test]
+fn test_commit_rejects_newline_in_filename() {
+    // `\n` is a legal POSIX filename byte but the canonical tree preimage's
+    // line separator — committing it must fail with one clear early error
+    // (naming the file), not corrupt the stored tree.
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    write_file(temp.path(), "fine.txt", "ok");
+    fs::write(temp.path().join("a\nb.txt"), "hostile").unwrap();
+
+    let err = oak_cli::commands::commit::run(temp.path()).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("a\\nb.txt"),
+        "error should name the file: {msg}"
+    );
+    assert!(msg.contains("newline"), "error should say why: {msg}");
+
+    // Nothing was committed.
+    let repo = open_repo(temp.path());
+    assert!(repo.get_branch_head(DEFAULT_BRANCH).unwrap().is_none());
+}
+
+#[test]
+fn test_commit_rejects_tab_in_filename() {
+    // `\t` is the canonical tree preimage's field separator.
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    fs::write(temp.path().join("a\tb.txt"), "hostile").unwrap();
+
+    let err = oak_cli::commands::commit::run(temp.path()).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("a\\tb.txt"),
+        "error should name the file: {msg}"
+    );
+    assert!(msg.contains("tab"), "error should say why: {msg}");
+}
+
+#[test]
+fn test_commit_rejects_newline_in_directory_name() {
+    // A hostile *directory* name corrupts every path beneath it; the scan
+    // must catch it before descending.
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    fs::create_dir(temp.path().join("dir\nname")).unwrap();
+    fs::write(temp.path().join("dir\nname/inner.txt"), "hostile").unwrap();
+
+    let err = oak_cli::commands::commit::run(temp.path()).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("newline"), "error should say why: {msg}");
 }

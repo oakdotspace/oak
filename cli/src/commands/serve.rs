@@ -417,7 +417,11 @@ async fn push(
         //     via `PUT /chunks/{hash}`; we record the map and reassemble the
         //     `blobs` row (what `has_blob` uses for dedup on the next push).
         for b in &req.blobs {
-            let blob_hash = Hash(b.hash.clone());
+            // Wire hashes are untrusted: a non-hex "hash" would poison the
+            // content-addressed tables (and anything that later embeds the
+            // string in a hash preimage), so reject it at the door.
+            let blob_hash =
+                Hash::from_hex(&b.hash).map_err(|e| ServeError::bad_request(e.to_string()))?;
             if b.chunks.is_empty() {
                 let length = u32::try_from(b.size).map_err(|_| {
                     ServeError::bad_request(format!(
@@ -443,14 +447,22 @@ async fn push(
                 let mut refs = b.chunks.clone();
                 refs.sort_by_key(|c| c.offset);
                 let mut datas: Vec<Vec<u8>> = Vec::with_capacity(refs.len());
+                let mut chunk_infos: Vec<ChunkInfo> = Vec::with_capacity(refs.len());
                 for c in &refs {
-                    let content = repo.get_chunk(&Hash(c.hash.clone()))?.ok_or_else(|| {
+                    let chunk_hash = Hash::from_hex(&c.hash)
+                        .map_err(|e| ServeError::bad_request(e.to_string()))?;
+                    let content = repo.get_chunk(&chunk_hash)?.ok_or_else(|| {
                         ServeError::bad_request(format!(
                             "chunk {} for blob {} was not uploaded before push",
                             c.hash, b.hash
                         ))
                     })?;
                     datas.push(content);
+                    chunk_infos.push(ChunkInfo {
+                        hash: chunk_hash,
+                        offset: c.offset,
+                        length: c.size,
+                    });
                 }
                 let slices: Vec<&[u8]> = datas.iter().map(|d| d.as_slice()).collect();
                 let content = reassemble_chunks(&slices);
@@ -459,14 +471,6 @@ async fn push(
                     content,
                     size: b.size,
                 })?;
-                let chunk_infos: Vec<ChunkInfo> = refs
-                    .iter()
-                    .map(|c| ChunkInfo {
-                        hash: Hash(c.hash.clone()),
-                        offset: c.offset,
-                        length: c.size,
-                    })
-                    .collect();
                 repo.store_blob_chunks(&blob_hash, &chunk_infos)?;
             }
         }
@@ -474,11 +478,15 @@ async fn push(
         // Commits + branch heads. Commits arrive oldest-first, so the last one
         // seen per branch is that branch's new head.
         let mut heads: HashMap<String, Hash> = HashMap::new();
+        // Hash-position strings in pushed commits are untrusted wire data:
+        // they get embedded verbatim in descendants' hash preimages, so
+        // anything that isn't real hex is rejected, not stored.
+        let wire_hash =
+            |s: &String| Hash::from_hex(s).map_err(|e| ServeError::bad_request(e.to_string()));
         for c in &req.commits {
-            let files: Vec<FileChange> = c
-                .files
-                .iter()
-                .map(|f| FileChange {
+            let mut files: Vec<FileChange> = Vec::with_capacity(c.files.len());
+            for f in &c.files {
+                files.push(FileChange {
                     path: f.path.clone(),
                     change_type: match f.change_type.as_str() {
                         "added" => ChangeType::Added,
@@ -486,19 +494,19 @@ async fn push(
                         "renamed" => ChangeType::Renamed,
                         _ => ChangeType::Modified,
                     },
-                    old_blob_hash: f.old_blob_hash.clone().map(Hash),
-                    new_blob_hash: f.new_blob_hash.clone().map(Hash),
+                    old_blob_hash: f.old_blob_hash.as_ref().map(wire_hash).transpose()?,
+                    new_blob_hash: f.new_blob_hash.as_ref().map(wire_hash).transpose()?,
                     old_path: f.old_path.clone(),
                     old_mode: None,
                     new_mode: None,
-                })
-                .collect();
+                });
+            }
             let commit = Commit {
-                hash: Hash(c.hash.clone()),
+                hash: wire_hash(&c.hash)?,
                 branch_name: c.branch_name.clone(),
-                parent_hash: c.parent_hash.clone().map(Hash),
-                merge_parent_hash: c.merge_parent_hash.clone().map(Hash),
-                manifest_hash: Hash(c.manifest_hash.clone()),
+                parent_hash: c.parent_hash.as_ref().map(wire_hash).transpose()?,
+                merge_parent_hash: c.merge_parent_hash.as_ref().map(wire_hash).transpose()?,
+                manifest_hash: wire_hash(&c.manifest_hash)?,
                 author: c.author.clone(),
                 message: c.message.clone(),
                 timestamp: parse_ts(&c.timestamp)?,
@@ -690,7 +698,8 @@ async fn upload_chunk(
     let root = state.root.clone();
     blocking(move || {
         let repo = open_for_write(&root, &owner, &name)?;
-        repo.store_chunk(&Hash(hash), &body)?;
+        let hash = Hash::from_hex(&hash).map_err(|e| ServeError::bad_request(e.to_string()))?;
+        repo.store_chunk(&hash, &body)?;
         Ok(StatusCode::OK)
     })
     .await

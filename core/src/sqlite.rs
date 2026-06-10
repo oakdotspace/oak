@@ -671,7 +671,7 @@ impl BulkImporter {
     /// skipped without a roundtrip; subtrees already present on disk from
     /// prior work fall through to `INSERT OR IGNORE` and silently no-op.
     pub fn put_tree(&mut self, entries: Vec<ManifestEntry>) -> Result<Hash> {
-        let built = crate::build_tree(&entries);
+        let built = crate::build_tree(&entries)?;
         for tree in &built.trees {
             if !self.tree_cache.insert(tree.hash.clone()) {
                 continue;
@@ -893,7 +893,7 @@ impl Repository for SqliteRepository {
     /// objects in a single transaction, skipping subtrees whose hash already
     /// exists. This is the key write-path optimization for tree storage.
     fn put_tree(&self, entries: Vec<ManifestEntry>) -> Result<Hash> {
-        let built = crate::build_tree(&entries);
+        let built = crate::build_tree(&entries)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction()
@@ -1650,7 +1650,7 @@ impl Repository for SqliteRepository {
 
     fn atomic_commit(&self, manifest: &Manifest, commit: &Commit, branch_name: &str) -> Result<()> {
         // Build tree structure outside the transaction so the lock is held briefly.
-        let built = crate::build_tree(&manifest.entries);
+        let built = crate::build_tree(&manifest.entries)?;
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
@@ -1800,7 +1800,7 @@ mod tests {
                 mode: FileMode::Regular,
             },
         ];
-        let tree = Tree::new(entries);
+        let tree = Tree::new(entries).unwrap();
         {
             let conn = repo.conn.lock().unwrap();
             conn.execute(
@@ -1847,7 +1847,8 @@ mod tests {
             kind: TreeEntryKind::Blob,
             hash: Hash::from_hex(&"c".repeat(64)).unwrap(),
             mode: FileMode::Regular,
-        }]);
+        }])
+        .unwrap();
         // A legacy raw blob: codec 0, compressible.
         let legacy_blob = Blob::from_str(&"zzzz ".repeat(80));
         {
@@ -2091,7 +2092,8 @@ mod tests {
                 old_mode: None,
                 new_mode: None,
             }],
-        );
+        )
+        .unwrap();
 
         repo.store_commit(&commit).unwrap();
         let retrieved = repo.get_commit(&commit.hash).unwrap().unwrap();
@@ -2128,7 +2130,8 @@ mod tests {
             "test".to_string(),
             Some("test commit".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&commit).unwrap();
 
         repo.set_branch_head("main", &commit.hash).unwrap();
@@ -2172,7 +2175,8 @@ mod tests {
             "author".to_string(),
             Some("commit 1".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&commit1).unwrap();
 
         let commit2 = Commit::new(
@@ -2183,7 +2187,8 @@ mod tests {
             "author".to_string(),
             Some("commit 2".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&commit2).unwrap();
 
         let commits = repo.get_commits_for_branch("main").unwrap();
@@ -2213,7 +2218,8 @@ mod tests {
             "author".to_string(),
             None,
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&base).unwrap();
 
         let feat1 = Commit::new(
@@ -2224,7 +2230,8 @@ mod tests {
             "author".to_string(),
             None,
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&feat1).unwrap();
 
         let feat2 = Commit::new(
@@ -2235,7 +2242,8 @@ mod tests {
             "author".to_string(),
             None,
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&feat2).unwrap();
 
         assert_eq!(repo.count_commits_for_branch("feature").unwrap(), 2);
@@ -2262,7 +2270,8 @@ mod tests {
             "author".to_string(),
             None,
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&feature).unwrap();
 
         assert!(!repo.merge_child_exists(&feature.hash).unwrap());
@@ -2275,7 +2284,8 @@ mod tests {
             "author".to_string(),
             Some("merged feature".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&main_merge).unwrap();
 
         assert!(repo.merge_child_exists(&feature.hash).unwrap());
@@ -2323,7 +2333,8 @@ mod tests {
             "author".to_string(),
             Some("commit".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&commit).unwrap();
 
         repo.create_tag("v1.0", &commit.hash).unwrap();
@@ -2398,7 +2409,8 @@ mod tests {
             "a".to_string(),
             Some("default commit".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&c_default).unwrap();
 
         // Commits on "update"
@@ -2410,7 +2422,8 @@ mod tests {
             "a".to_string(),
             Some("update commit 1".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         let c_update2 = Commit::new(
             "update".to_string(),
             Some(c_update1.hash.clone()),
@@ -2419,7 +2432,8 @@ mod tests {
             "a".to_string(),
             Some("update commit 2".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&c_update1).unwrap();
         repo.store_commit(&c_update2).unwrap();
 
@@ -2633,7 +2647,8 @@ mod tests {
             "author".to_string(),
             Some("test".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
 
         assert!(!repo.has_commit(&commit.hash).unwrap());
         repo.store_commit(&commit).unwrap();
@@ -2663,7 +2678,8 @@ mod tests {
             "a".to_string(),
             Some("c1".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         let c2 = Commit::new(
             "main".to_string(),
             Some(c1.hash.clone()),
@@ -2672,7 +2688,8 @@ mod tests {
             "a".to_string(),
             Some("c2".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         let c3 = Commit::new(
             "main".to_string(),
             Some(c2.hash.clone()),
@@ -2681,7 +2698,8 @@ mod tests {
             "a".to_string(),
             Some("c3".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&c1).unwrap();
         repo.store_commit(&c2).unwrap();
         repo.store_commit(&c3).unwrap();
@@ -2724,7 +2742,8 @@ mod tests {
             "a".to_string(),
             Some("main commit".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         let c2 = Commit::new(
             "feature".to_string(),
             None,
@@ -2733,7 +2752,8 @@ mod tests {
             "a".to_string(),
             Some("feature commit".to_string()),
             vec![],
-        );
+        )
+        .unwrap();
         repo.store_commit(&c1).unwrap();
         repo.store_commit(&c2).unwrap();
 
@@ -2786,7 +2806,8 @@ mod tests {
                     new_mode: None,
                 },
             ],
-        );
+        )
+        .unwrap();
 
         repo.store_commit(&commit).unwrap();
         let retrieved = repo.get_commit(&commit.hash).unwrap().unwrap();
@@ -2926,7 +2947,8 @@ mod tests {
             None,
             Vec::new(),
             ts,
-        );
+        )
+        .unwrap();
         importer.store_commit(&c1).unwrap();
         // Re-using the same entries on commit 2 exercises the in-memory
         // tree cache: build_tree returns the same subtree hashes, which the
@@ -2942,7 +2964,8 @@ mod tests {
             None,
             Vec::new(),
             ts,
-        );
+        )
+        .unwrap();
         importer.store_commit(&c2).unwrap();
         importer.finish().unwrap();
 
@@ -2979,7 +3002,8 @@ mod tests {
                 None,
                 Vec::new(),
                 chrono::DateTime::from_timestamp(0, 0).unwrap(),
-            );
+            )
+            .unwrap();
             importer.store_commit(&c).unwrap();
             c.hash
             // importer dropped here without finish() → outer tx rolled back.

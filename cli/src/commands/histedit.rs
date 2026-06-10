@@ -373,7 +373,7 @@ fn apply_plan(
                 None,
                 files,
                 original.timestamp,
-            );
+            )?;
             repo.store_commit(&commit)?;
             parent = Some(commit.hash.clone());
             running = new_manifest.clone();
