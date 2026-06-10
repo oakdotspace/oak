@@ -210,19 +210,22 @@ pub fn log(dest: &Path, limit: Option<usize>) -> Result<()> {
     }
 
     let commits = cache.get_commits_for_branch(&cfg.virtual_branch)?;
-    let limit = limit.unwrap_or(commits.len());
+    // Same windowing as the regular `oak log`: explicit `-n` wins, piped
+    // output defaults to a bounded window, a TTY shows everything.
+    let piped = !std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let limit = match limit {
+        Some(n) => n,
+        None if piped => super::log::DEFAULT_PIPED_LIMIT,
+        None => commits.len(),
+    };
+    let truncated = commits.len() > limit;
     for commit in commits.iter().rev().take(limit) {
-        println!(
-            "{} {} ({}){}",
-            commit.hash.short(),
-            commit.timestamp.format("%Y-%m-%d %H:%M:%S"),
-            commit.author,
-            commit
-                .message
-                .as_deref()
-                .map(|m| format!(" {m}"))
-                .unwrap_or_default(),
-        );
+        // Same one-line format as the regular piped `oak log`, so agents can
+        // parse both identically.
+        output::print_line(&output::format_commit_compact(commit));
+    }
+    if truncated {
+        output::print_line(&output::format_log_more_hint(limit));
     }
     Ok(())
 }
@@ -256,7 +259,7 @@ pub fn hash(dest: &Path) -> Result<()> {
 /// [`super::diff::render_change`]: the pre-image comes from the local cache
 /// (the parent manifest's blobs) and the post-image is read back through the
 /// live mount point, where the FUSE layer serves current overlay content.
-pub fn diff(dest: &Path, print: bool) -> Result<()> {
+pub fn diff(dest: &Path, print: bool, paths: &[PathBuf], stat: bool) -> Result<()> {
     let (cfg, state_dir) = config_for_dest(dest)?;
     let overlay = load_overlay_meta(&state_dir)?;
 
@@ -264,6 +267,15 @@ pub fn diff(dest: &Path, print: bool) -> Result<()> {
         output::info("No differences");
         return Ok(());
     }
+
+    // User paths are resolved against the mount point (the repo root of a
+    // mounted checkout), exactly like the regular diff resolves against the
+    // working tree.
+    let cwd = std::env::current_dir().map_err(OakError::Io)?;
+    let filters = paths
+        .iter()
+        .map(|p| crate::pathutil::repo_relative_str(&cwd, &cfg.mount_point, &p.to_string_lossy()))
+        .collect::<Result<Vec<_>>>()?;
 
     let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
     let parent_hash = cache
@@ -294,8 +306,13 @@ pub fn diff(dest: &Path, print: bool) -> Result<()> {
 
     let new_manifest = build_committed_manifest(&parent_manifest, &overlay, &dirty_blobs);
     let changes = parent_manifest.diff(&new_manifest);
+    let changes = super::diff::filter_changes(changes, &filters);
     if changes.is_empty() {
-        output::info("No differences");
+        output::info(if filters.is_empty() {
+            "No differences"
+        } else {
+            "No differences in the given paths"
+        });
         return Ok(());
     }
 
@@ -305,6 +322,15 @@ pub fn diff(dest: &Path, print: bool) -> Result<()> {
         .iter()
         .map(|e| (e.path.as_str(), e))
         .collect();
+
+    // Same `--stat` summary as the regular diff, sourced from the mount's
+    // change set.
+    if stat {
+        for line in super::diff::render_stat(&cache, &cfg.mount_point, &head_files, &changes)? {
+            output::print_line(&line);
+        }
+        return Ok(());
+    }
 
     // Interactive file-tree browser when attached to a terminal, unless the
     // caller asked for the plain printed diff. Falls back to printing when

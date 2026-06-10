@@ -20,19 +20,161 @@ use crate::output;
 /// trailing-newline-only change, a pure mode change): it emits a "differ"
 /// notice instead. (It used to gate every file on `FileDiff::has_changes`,
 /// which dropped binary edits that status/commit still counted.)
-pub fn run(path: &Path) -> Result<()> {
+pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
 
-    let (changes, formatted) = render(repo.as_ref(), &work_tree)?;
+    let filters = resolve_filters(path, &work_tree, paths)?;
+    let (changes, head, _branch) = super::commit::compute_changes(repo.as_ref(), &work_tree)?;
+    let changes = filter_changes(changes, &filters);
     if changes.is_empty() {
-        output::info("No differences");
+        output::info(no_differences_message(&filters));
         return Ok(());
     }
 
+    let head_manifest = head_manifest_for(repo.as_ref(), &head)?;
+    let head_files = manifest_file_map(&head_manifest);
+
+    if stat {
+        for line in render_stat(repo.as_ref(), &work_tree, &head_files, &changes)? {
+            output::print_line(&line);
+        }
+        return Ok(());
+    }
+
+    let mut formatted = String::new();
+    for change in &changes {
+        formatted.push_str(&render_change(repo.as_ref(), &work_tree, &head_files, change)?);
+        formatted.push('\n');
+    }
     print_formatted(&formatted);
     Ok(())
+}
+
+/// The "nothing to show" line, qualified when the user scoped the diff so an
+/// empty result is distinguishable from a clean tree.
+fn no_differences_message(filters: &[String]) -> &'static str {
+    if filters.is_empty() {
+        "No differences"
+    } else {
+        "No differences in the given paths"
+    }
+}
+
+/// Translate user-supplied CLI paths (absolute or cwd-relative) into
+/// repo-root-relative forward-slash filter strings. Errors if a path lies
+/// outside the repository.
+fn resolve_filters(
+    cwd: &Path,
+    work_tree: &Path,
+    paths: &[std::path::PathBuf],
+) -> Result<Vec<String>> {
+    paths
+        .iter()
+        .map(|p| crate::pathutil::repo_relative_str(cwd, work_tree, &p.to_string_lossy()))
+        .collect()
+}
+
+/// Does `path` (repo-relative, forward slashes) match any filter — either
+/// exactly, or as a file under a filter directory? An empty filter (the repo
+/// root itself, e.g. `oak diff .`) matches everything.
+fn path_matches(path: &str, filters: &[String]) -> bool {
+    filters.iter().any(|f| {
+        let f = f.trim_end_matches('/');
+        f.is_empty() || path == f || (path.starts_with(f) && path.as_bytes()[f.len()] == b'/')
+    })
+}
+
+/// Restrict a change set to the user's paths. With no filters the set passes
+/// through untouched; renames match on either their old or new path so a
+/// scoped diff never hides where a file went.
+pub(crate) fn filter_changes(changes: Vec<FileChange>, filters: &[String]) -> Vec<FileChange> {
+    if filters.is_empty() {
+        return changes;
+    }
+    changes
+        .into_iter()
+        .filter(|c| {
+            path_matches(&c.path, filters)
+                || c.old_path
+                    .as_deref()
+                    .is_some_and(|p| path_matches(p, filters))
+        })
+        .collect()
+}
+
+/// Look up the full manifest at `head`, if any.
+fn head_manifest_for(
+    repo: &dyn Repository,
+    head: &Option<Hash>,
+) -> Result<Option<oak_core::Manifest>> {
+    Ok(if let Some(head_hash) = head {
+        repo.get_commit(head_hash)?
+            .and_then(|c| repo.get_manifest(&c.manifest_hash).ok().flatten())
+    } else {
+        None
+    })
+}
+
+/// Index a manifest's entries by path for pre-image lookups.
+fn manifest_file_map(manifest: &Option<oak_core::Manifest>) -> HashMap<&str, &ManifestEntry> {
+    manifest
+        .as_ref()
+        .map(|m| m.entries.iter().map(|e| (e.path.as_str(), e)).collect())
+        .unwrap_or_default()
+}
+
+/// Render the `--stat` summary: one `<kind> <path>  +added -removed` row per
+/// change and a totals line. Counts are derived from the very same
+/// [`render_change_lines`] the full diff prints, so `--stat` and the hunk
+/// view always agree (binary files show `bin` instead of counts).
+pub(crate) fn render_stat(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    changes: &[FileChange],
+) -> Result<Vec<String>> {
+    let mut rows = Vec::with_capacity(changes.len() + 1);
+    let (mut total_added, mut total_removed) = (0usize, 0usize);
+    for change in changes {
+        let lines = render_change_lines(repo, work_tree, head_files, change)?;
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut binary = false;
+        for l in &lines {
+            if l.starts_with("Binary files ") {
+                binary = true;
+            } else if l.starts_with('+') && !l.starts_with("+++") {
+                added += 1;
+            } else if l.starts_with('-') && !l.starts_with("---") {
+                removed += 1;
+            }
+        }
+        let kind = match change.change_type {
+            ChangeType::Added => "A",
+            ChangeType::Modified => "M",
+            ChangeType::Deleted => "D",
+            ChangeType::Renamed => "R",
+        };
+        let label = match (change.change_type, &change.old_path) {
+            (ChangeType::Renamed, Some(old)) => format!("{old} -> {}", change.path),
+            _ => change.path.clone(),
+        };
+        if binary {
+            rows.push(format!("{kind} {label}  bin"));
+        } else {
+            rows.push(format!("{kind} {label}  +{added} -{removed}"));
+            total_added += added;
+            total_removed += removed;
+        }
+    }
+    rows.push(format!(
+        "{} file{} changed, +{total_added} -{total_removed}",
+        changes.len(),
+        if changes.len() == 1 { "" } else { "s" },
+    ));
+    Ok(rows)
 }
 
 /// Emit an already-formatted (colorized) diff string: through `$PAGER` when
@@ -314,31 +456,26 @@ pub(crate) fn build_entries(
 ///
 /// Falls back to the plain printed diff ([`run`]) when stdout is not a terminal,
 /// so `oak diff | cat` and other non-interactive callers still get text.
-pub fn run_tui(path: &Path) -> Result<()> {
+pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
     if !io::stdout().is_terminal() {
-        return run(path);
+        return run(path, paths, false);
     }
 
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
 
-    // Same authoritative change set + pre-image lookup `render` builds.
+    // Same authoritative change set + pre-image lookup `render` builds,
+    // restricted to the user's paths exactly like the printed diff.
+    let filters = resolve_filters(path, &work_tree, paths)?;
     let (changes, head, _branch) = super::commit::compute_changes(repo.as_ref(), &work_tree)?;
+    let changes = filter_changes(changes, &filters);
     if changes.is_empty() {
-        output::info("No differences");
+        output::info(no_differences_message(&filters));
         return Ok(());
     }
-    let head_manifest = if let Some(ref head_hash) = head {
-        repo.get_commit(head_hash)?
-            .and_then(|c| repo.get_manifest(&c.manifest_hash).ok().flatten())
-    } else {
-        None
-    };
-    let head_files: HashMap<&str, &ManifestEntry> = head_manifest
-        .as_ref()
-        .map(|m| m.entries.iter().map(|e| (e.path.as_str(), e)).collect())
-        .unwrap_or_default();
+    let head_manifest = head_manifest_for(repo.as_ref(), &head)?;
+    let head_files = manifest_file_map(&head_manifest);
 
     let entries = build_entries(repo.as_ref(), &work_tree, &head_files, &changes)?;
     run_tui_entries(entries, "working tree")
@@ -844,4 +981,70 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             .title(title),
     );
     f.render_widget(para, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(path: &str, old_path: Option<&str>) -> FileChange {
+        FileChange {
+            path: path.to_string(),
+            change_type: if old_path.is_some() {
+                ChangeType::Renamed
+            } else {
+                ChangeType::Modified
+            },
+            old_path: old_path.map(str::to_string),
+            old_blob_hash: None,
+            new_blob_hash: None,
+            old_mode: None,
+            new_mode: None,
+        }
+    }
+
+    fn paths(changes: &[FileChange]) -> Vec<&str> {
+        changes.iter().map(|c| c.path.as_str()).collect()
+    }
+
+    #[test]
+    fn filter_matches_directories_component_wise_not_by_string_prefix() {
+        let changes = vec![
+            change("src/a.txt", None),
+            change("src2/b.txt", None),
+            change("src/nested/c.txt", None),
+        ];
+        // `src` must match files *under* src/, never src2/.
+        let filtered = filter_changes(changes, &["src".to_string()]);
+        assert_eq!(paths(&filtered), vec!["src/a.txt", "src/nested/c.txt"]);
+    }
+
+    #[test]
+    fn filter_matches_exact_files_and_trailing_slash_dirs() {
+        let changes = vec![change("src/a.txt", None), change("docs/x.md", None)];
+        let filtered = filter_changes(changes.clone(), &["docs/x.md".to_string()]);
+        assert_eq!(paths(&filtered), vec!["docs/x.md"]);
+        // A trailing slash on a directory filter is accepted.
+        let filtered = filter_changes(changes, &["src/".to_string()]);
+        assert_eq!(paths(&filtered), vec!["src/a.txt"]);
+    }
+
+    #[test]
+    fn filter_matches_renames_on_either_side() {
+        let changes = vec![change("new/dest.txt", Some("old/source.txt"))];
+        // Filtering by where the file *was* still surfaces the rename.
+        let filtered = filter_changes(changes.clone(), &["old".to_string()]);
+        assert_eq!(paths(&filtered), vec!["new/dest.txt"]);
+        let filtered = filter_changes(changes, &["new".to_string()]);
+        assert_eq!(paths(&filtered), vec!["new/dest.txt"]);
+    }
+
+    #[test]
+    fn empty_filter_set_passes_everything_and_root_filter_matches_all() {
+        let changes = vec![change("a.txt", None), change("b/c.txt", None)];
+        assert_eq!(filter_changes(changes.clone(), &[]).len(), 2);
+        // `oak diff .` from the repo root resolves to the empty repo-relative
+        // path, which matches everything.
+        assert_eq!(filter_changes(changes, &[String::new()]).len(), 2);
+    }
 }

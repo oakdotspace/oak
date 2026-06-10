@@ -297,7 +297,7 @@ fn log_and_diff_succeed_when_clean() {
     // cache-open path. `print = true` keeps diff on its plain-text path rather
     // than trying to open the interactive browser.
     mount::log(dest, Some(10)).expect("log on a clean mount should succeed");
-    mount::diff(dest, true).expect("diff on a clean mount should succeed");
+    mount::diff(dest, true, &[], false).expect("diff on a clean mount should succeed");
 }
 
 #[test]

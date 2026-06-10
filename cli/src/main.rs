@@ -117,9 +117,17 @@ enum Commands {
 
     /// Browse changes between working directory and HEAD
     Diff {
+        /// Limit the diff to these files or directories (repo paths,
+        /// absolute, or relative to the current directory)
+        paths: Vec<PathBuf>,
+
         /// Print the diff to stdout instead of opening the interactive browser
         #[arg(long)]
         print: bool,
+
+        /// Show per-file +added/-removed line counts instead of full hunks
+        #[arg(long)]
+        stat: bool,
     },
 
     /// Show the status of the working directory
@@ -841,13 +849,13 @@ fn main() {
             force,
         } => commands::restore::run(&cwd, &paths, source.as_deref(), force),
 
-        Commands::Diff { print } => {
+        Commands::Diff { paths, print, stat } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                commands::mount::diff(&dest, print)
-            } else if print {
-                commands::diff::run(&cwd)
+                commands::mount::diff(&dest, print, &paths, stat)
+            } else if print || stat {
+                commands::diff::run(&cwd, &paths, stat)
             } else {
-                commands::diff::run_tui(&cwd)
+                commands::diff::run_tui(&cwd, &paths)
             }
         }
 
@@ -1235,7 +1243,7 @@ fn print_help() {
     print_cmd("status", "", "Show working tree status", GREEN);
     print_cmd(
         "diff",
-        "[--print]",
+        "[PATHS] [--print] [--stat]",
         "Browse working-tree changes vs HEAD",
         GREEN,
     );

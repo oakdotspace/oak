@@ -84,7 +84,20 @@ fn print_status(
                 output::colors::RESET,
             ));
             if let Some(desc) = branch.description.as_deref() {
-                output::print_line(&format!("Description: {desc}"));
+                // Descriptions are squash-merge messages and can run long;
+                // status is re-read constantly (especially by agents), so
+                // show the subject line only and note what's been elided.
+                let mut lines = desc.lines();
+                let first = lines.next().unwrap_or_default();
+                let rest = lines.count();
+                if rest > 0 {
+                    output::print_line(&format!(
+                        "Description: {first} (+{rest} more line{})",
+                        if rest == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    output::print_line(&format!("Description: {first}"));
+                }
             }
             if let Some(parent) = branch.parent_branch.as_deref() {
                 output::print_line(&format!("Parent: {parent}"));

@@ -40,7 +40,8 @@ root, or the project's `AGENTS.md` says it uses Oak.
 
 ```bash
 oak status                 # what's changed in the working tree
-oak diff --print           # changes vs HEAD, to stdout (omit --print for a TUI)
+oak diff --print [PATHS]   # changes vs HEAD, to stdout, optionally scoped to paths
+oak diff --stat            # per-file +added/-removed counts only (cheapest overview)
 oak commit                 # snapshot the working tree — NO message, no -m
 oak log                    # commit history (-n N to limit, -v for detail)
 
@@ -55,6 +56,13 @@ oak switch my-feature      # switch to an existing branch
 oak desc "what & why"      # set THIS branch's description (the merge message)
 oak merge                  # merge the current branch into main
 ```
+
+Piped output is compact by design: `oak log` (non-TTY) prints one line per
+commit (hash, date, branch, subject) and defaults to the latest 20 — a
+trailing `... more commits` line tells you the exact `-n` to widen the
+window. Start diff inspection with `oak diff --stat` or scope it
+(`oak diff --print src/`); a full-repo diff is the most expensive output you
+can request.
 
 Two rules that trip up agents coming from Git:
 

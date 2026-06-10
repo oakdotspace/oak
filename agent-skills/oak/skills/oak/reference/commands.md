@@ -7,10 +7,10 @@ summary for agents. Oak is **not** Git — none of these take a `-m` message.
 
 | Command | What it does |
 | --- | --- |
-| `oak status` | Show working-tree changes. |
-| `oak diff [--print]` | Browse changes in a TUI, or `--print` to dump to stdout. |
+| `oak status` | Show working-tree changes. Long branch descriptions show their first line only. |
+| `oak diff [PATHS] [--print] [--stat]` | Browse changes in a TUI, `--print` to dump to stdout, `--stat` for per-file `+added -removed` counts. PATHS (files or directories) scope the diff — prefer scoping over full-repo dumps. |
 | `oak commit [--no-verify]` | Snapshot the working tree. **No message** — descriptions carry intent. `--no-verify` skips hooks. |
-| `oak log [-n N] [-v]` | Commit history. `-n` limits count, `-v` is verbose. |
+| `oak log [-n N] [-v]` | Commit history. Piped output is one line per commit and defaults to the latest 20, ending with a `... more commits` hint; `-n` widens the window, `-v` is verbose. |
 | `oak hash` | Print the current HEAD commit hash (bare, for scripting). |
 | `oak restore [PATHS] [-s HASH] [-f]` | Restore files from HEAD (or `-s <commit>`). |
 | `oak reset [PATH] [-f]` | Discard uncommitted changes in the working tree. |

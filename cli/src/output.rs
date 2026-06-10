@@ -83,6 +83,25 @@ fn emit_line(s: &str) {
     }
 }
 
+/// Internal: write a complete diagnostic line to the capture buffer or to
+/// stderr. Warnings and errors go here rather than [`emit_line`] so they
+/// never interleave with parseable data on stdout — piping `oak log`/`oak
+/// diff` yields data only, while diagnostics stay visible on the terminal.
+fn emit_stderr_line(s: &str) {
+    let captured = CAPTURE_BUFFER.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        if let Some(ref mut lines) = *buf {
+            lines.push(s.to_string());
+            true
+        } else {
+            false
+        }
+    });
+    if !captured {
+        eprintln!("{s}");
+    }
+}
+
 /// Print a plain line (replaces direct `println!` calls in command modules).
 pub fn print_line(msg: &str) {
     emit_line(msg);
@@ -213,24 +232,24 @@ pub fn info(msg: &str) {
     emit_line(msg);
 }
 
-/// Print a warning message
+/// Print a warning message (to stderr — diagnostics stay off the data channel)
 pub fn warning(msg: &str) {
-    emit_line(&format!(
+    emit_stderr_line(&format!(
         "{}{}warning:{} {}",
-        colors::YELLOW,
-        colors::BOLD,
-        colors::RESET,
+        colors::YELLOW.for_stderr(),
+        colors::BOLD.for_stderr(),
+        colors::RESET.for_stderr(),
         msg
     ));
 }
 
-/// Print an error message
+/// Print an error message (to stderr — diagnostics stay off the data channel)
 pub fn error(msg: &str) {
-    emit_line(&format!(
+    emit_stderr_line(&format!(
         "{}{}error:{} {}",
-        colors::RED,
-        colors::BOLD,
-        colors::RESET,
+        colors::RED.for_stderr(),
+        colors::BOLD.for_stderr(),
+        colors::RESET.for_stderr(),
         msg
     ));
 }
@@ -299,6 +318,44 @@ pub fn format_rename(old_path: &str, new_path: &str) -> String {
         colors::RESET,
         old_path,
         new_path
+    )
+}
+
+/// One-line commit summary for piped output:
+/// `<hash12>  <date>  <branch>  <subject>`.
+///
+/// The subject is the first non-empty line of the commit message; messageless
+/// commits (the norm in oak — descriptions live on branches) fall back to the
+/// changed-file count so the line still says something useful. Used by the
+/// non-TTY `oak log` and the mount-aware log so both read identically.
+pub fn format_commit_compact(commit: &Commit) -> String {
+    let subject = match commit
+        .message
+        .as_deref()
+        .and_then(|m| m.lines().find(|l| !l.trim().is_empty()))
+    {
+        Some(line) => line.trim().to_string(),
+        None => {
+            let n = commit.files.len();
+            format!("{n} file{} changed", if n == 1 { "" } else { "s" })
+        }
+    };
+    format!(
+        "{}  {}  {}  {}",
+        commit.hash.short(),
+        commit.timestamp.format("%Y-%m-%d"),
+        commit.branch_name,
+        subject
+    )
+}
+
+/// The "there's more history" trailer printed after a truncated piped log.
+/// Always tells the reader how to widen the window, so truncation never costs
+/// an exploratory extra command.
+pub fn format_log_more_hint(shown: usize) -> String {
+    format!(
+        "... more commits (oak log -n {} to see more)",
+        shown.saturating_mul(2).max(1)
     )
 }
 
@@ -507,6 +564,65 @@ mod tests {
         begin_capture();
         print_line(user_line);
         assert_eq!(end_capture(), user_line);
+    }
+
+    fn test_commit(message: Option<&str>, n_files: usize) -> Commit {
+        Commit {
+            hash: oak_core::Hash("abcdef123456abcdef123456".to_string()),
+            branch_name: "main".to_string(),
+            parent_hash: None,
+            merge_parent_hash: None,
+            manifest_hash: oak_core::Hash("0".repeat(24)),
+            author: "tester".to_string(),
+            message: message.map(str::to_string),
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-06-09T12:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+            files: (0..n_files)
+                .map(|i| oak_core::FileChange {
+                    path: format!("f{i}.txt"),
+                    change_type: ChangeType::Modified,
+                    old_path: None,
+                    old_blob_hash: None,
+                    new_blob_hash: None,
+                    old_mode: None,
+                    new_mode: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn compact_commit_line_uses_message_subject() {
+        let c = test_commit(Some("subject line\nbody detail"), 3);
+        assert_eq!(
+            format_commit_compact(&c),
+            format!("{}  2026-06-09  main  subject line", c.hash.short())
+        );
+    }
+
+    #[test]
+    fn compact_commit_line_falls_back_to_file_count_when_messageless() {
+        let c = test_commit(None, 2);
+        assert!(format_commit_compact(&c).ends_with("main  2 files changed"));
+        let c = test_commit(None, 1);
+        assert!(format_commit_compact(&c).ends_with("main  1 file changed"));
+        // A whitespace-only message is treated as messageless too.
+        let c = test_commit(Some("  \n\n"), 1);
+        assert!(format_commit_compact(&c).ends_with("main  1 file changed"));
+    }
+
+    #[test]
+    fn log_more_hint_doubles_the_window() {
+        assert_eq!(
+            format_log_more_hint(20),
+            "... more commits (oak log -n 40 to see more)"
+        );
+        // Degenerate window still suggests something actionable.
+        assert_eq!(
+            format_log_more_hint(0),
+            "... more commits (oak log -n 1 to see more)"
+        );
     }
 
     #[test]

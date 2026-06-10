@@ -11,6 +11,12 @@ use crate::resolve::RepoContext;
 // Re-use switch logic
 use super::switch;
 
+/// Default number of commits shown when stdout is a pipe and no `-n` was
+/// given. Piped output is read by agents and scripts; an unbounded history
+/// dump wastes their context, and the trailing "more" hint says how to widen
+/// the window when 20 isn't enough.
+pub(crate) const DEFAULT_PIPED_LIMIT: usize = 20;
+
 /// Show the commit history for the current branch
 pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
     let work_path = path.to_path_buf();
@@ -20,16 +26,33 @@ pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
     // Get current branch name
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
+    let piped = !io::stdout().is_terminal();
+
+    // Effective limit: explicit `-n` always wins; piped output defaults to
+    // a window; the interactive TUI browses everything.
+    let effective_limit = match limit {
+        Some(n) => Some(n),
+        None if piped => Some(DEFAULT_PIPED_LIMIT),
+        None => None,
+    };
+
+    // Walk one commit past the limit so "is there more?" is answerable
+    // without walking (or loading) the entire history.
+    let walk_cap = effective_limit.map(|n| n.saturating_add(1));
+
     // Walk the commit graph from the branch's effective head via parent_hash.
     // Filtering by `commits.branch_name` would miss reachable history on a
     // personal branch created off another branch's tip, since the older
     // commits carry their original branch_name. This walk matches what
     // `oak status` and `oak commit` see at HEAD.
     let commits = match &branch_name {
-        Some(name) => walk_history_from_branch(repo.as_ref(), name)?,
+        Some(name) => walk_history_from_branch(repo.as_ref(), name, walk_cap)?,
         None => {
             let mut all = repo.get_all_commits()?;
             all.reverse();
+            if let Some(cap) = walk_cap {
+                all.truncate(cap);
+            }
             all
         }
     };
@@ -39,23 +62,35 @@ pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Apply limit
-    let commits: Vec<_> = if let Some(n) = limit {
+    // If stdout is not a TTY, fall back to plain-text output: compact
+    // one-line-per-commit by default, the detailed block with `-v`.
+    if piped {
+        let shown = effective_limit.unwrap_or(commits.len());
+        let truncated = commits.len() > shown;
+        if verbose {
+            if let Some(ref name) = branch_name {
+                output::info(&format!("Commits for branch '{name}':\n"));
+            }
+            for commit in commits.iter().take(shown) {
+                output::print_line(&output::format_commit(commit, true));
+            }
+        } else {
+            for commit in commits.iter().take(shown) {
+                output::print_line(&output::format_commit_compact(commit));
+            }
+        }
+        if truncated {
+            output::print_line(&output::format_log_more_hint(shown));
+        }
+        return Ok(());
+    }
+
+    // TTY: apply an explicit `-n` to the TUI's list as before.
+    let commits: Vec<_> = if let Some(n) = effective_limit {
         commits.into_iter().take(n).collect()
     } else {
         commits
     };
-
-    // If stdout is not a TTY, fall back to plain-text output
-    if !io::stdout().is_terminal() {
-        if let Some(ref name) = branch_name {
-            output::info(&format!("Commits for branch '{name}':\n"));
-        }
-        for commit in commits {
-            output::print_line(&output::format_commit(&commit, verbose));
-        }
-        return Ok(());
-    }
 
     // Launch TUI
     let action = run_tui(commits, branch_name, ctx.clone())?;
@@ -84,12 +119,23 @@ pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
 /// commits in newest-first order. The effective head falls back through
 /// `parent_branch` when the branch itself has no head yet, mirroring
 /// `commit::resolve_effective_head`. Cycle-guarded via a seen set.
-fn walk_history_from_branch(repo: &dyn Repository, branch_name: &str) -> Result<Vec<Commit>> {
+///
+/// `cap` bounds how many commits are collected — callers that only display
+/// `n` commits pass `n + 1` so they learn whether more history exists without
+/// paying for a full walk.
+fn walk_history_from_branch(
+    repo: &dyn Repository,
+    branch_name: &str,
+    cap: Option<usize>,
+) -> Result<Vec<Commit>> {
     let head = resolve_effective_head(repo, branch_name)?;
     let mut commits = Vec::new();
     let mut seen: HashSet<Hash> = HashSet::new();
     let mut cur = head;
     while let Some(hash) = cur {
+        if cap.is_some_and(|cap| commits.len() >= cap) {
+            break;
+        }
         if !seen.insert(hash.clone()) {
             break;
         }
