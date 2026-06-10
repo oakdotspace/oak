@@ -645,19 +645,20 @@ pub async fn run(
     // parent (e.g. detached or a freshly-init'd repo with no remote yet);
     // surface those as success — there's nothing to sync.
     match super::sync::sync_from_parent_for_pull(path, branch_open_at_pull_start.as_deref()).await {
-        Ok(Some(reconciled)) => {
-            super::merge::print_remote_merge_reconcile(&reconciled);
-            return Ok(());
-        }
+        Ok(Some(reconciled)) => super::merge::print_remote_merge_reconcile(&reconciled),
         Ok(None) => {}
-        Err(OakError::BranchNotFound(msg)) if msg.contains("no parent to sync from") => {
-            return Ok(());
-        }
-        Err(OakError::NoCommits) => {
-            return Ok(());
-        }
+        Err(OakError::BranchNotFound(msg)) if msg.contains("no parent to sync from") => {}
+        Err(OakError::NoCommits) => {}
         Err(e) => return Err(e),
     }
+
+    // Phase 4: with main's history freshly refreshed, sweep local rows for
+    // branches whose work already landed on main (merged here, by another
+    // client, or in the web UI) so they stop cluttering `oak switch`.
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let pruned = super::merge::prune_merged_branches(&repo)?;
+    super::merge::print_pruned_branches(&pruned);
 
     Ok(())
 }
@@ -833,6 +834,43 @@ pub async fn pull_async(
         }
     }
 
+    // Store the explicitly requested branch before the empty-commits early
+    // return: a freshly created branch seeded at a main commit has no
+    // commits of its own, and `oak switch <remote-branch>` relies on this
+    // row landing even when there's nothing else to pull.
+    if let Some(br_data) = &pull_resp.branch {
+        let status = BranchStatus::from_db_str(&br_data.status);
+        let created_at = chrono::DateTime::parse_from_rfc3339(&br_data.created_at)
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .with_timezone(&chrono::Utc);
+
+        let br = Branch {
+            name: br_data.name.clone(),
+            description: br_data.description.clone(),
+            parent_branch: br_data.parent_branch.clone(),
+            status,
+            created_at,
+        };
+        repo.store_branch(&br)?;
+
+        // Set as current if we don't have one
+        if repo.get_current_branch_name()?.is_none() {
+            repo.set_current_branch(&br_data.name)?;
+        }
+    }
+    // `branch_heads` rows are learned from commit rows below, so a branch
+    // with no commits of its own never gets one. Fall back to the head the
+    // server reported for the requested branch — only when that commit is
+    // already in local storage and there's no local head to overwrite.
+    if let (Some(name), Some(head_str)) = (branch_name, pull_resp.head.as_deref()) {
+        if repo.get_branch_head(name)?.is_none() {
+            let head = Hash(head_str.to_string());
+            if repo.get_commit(&head)?.is_some() {
+                repo.set_branch_head(name, &head)?;
+            }
+        }
+    }
+
     if pull_resp.commits.is_empty() {
         output::info("Already up to date");
         return Ok(());
@@ -853,39 +891,24 @@ pub async fn pull_async(
     );
     for br_data in sorted_branches {
         let status = BranchStatus::from_db_str(&br_data.status);
-        let created_at = chrono::DateTime::parse_from_rfc3339(&br_data.created_at)
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .with_timezone(&chrono::Utc);
-
-        let br = Branch {
-            name: br_data.name.clone(),
-            description: br_data.description.clone(),
-            parent_branch: br_data.parent_branch.clone(),
-            status,
-            created_at,
-        };
-        repo.store_branch(&br)?;
-    }
-    // Store explicitly requested branch
-    if let Some(br_data) = &pull_resp.branch {
-        let status = BranchStatus::from_db_str(&br_data.status);
-        let created_at = chrono::DateTime::parse_from_rfc3339(&br_data.created_at)
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .with_timezone(&chrono::Utc);
-
-        let br = Branch {
-            name: br_data.name.clone(),
-            description: br_data.description.clone(),
-            parent_branch: br_data.parent_branch.clone(),
-            status,
-            created_at,
-        };
-        repo.store_branch(&br)?;
-
-        // Set as current if we don't have one
-        if repo.get_current_branch_name()?.is_none() {
-            repo.set_current_branch(&br_data.name)?;
+        // A branch that's already closed on the server and has no local row
+        // is finished history (merged or abandoned elsewhere) — don't
+        // materialize a tombstone for it.
+        if status == BranchStatus::Closed && repo.get_branch(&br_data.name)?.is_none() {
+            continue;
         }
+        let created_at = chrono::DateTime::parse_from_rfc3339(&br_data.created_at)
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .with_timezone(&chrono::Utc);
+
+        let br = Branch {
+            name: br_data.name.clone(),
+            description: br_data.description.clone(),
+            parent_branch: br_data.parent_branch.clone(),
+            status,
+            created_at,
+        };
+        repo.store_branch(&br)?;
     }
     // Set current branch from branches vec if not already set
     if pull_resp.branch.is_none() && repo.get_current_branch_name()?.is_none() {

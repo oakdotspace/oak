@@ -720,6 +720,13 @@ async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) 
     );
     for br_data in sorted_branches {
         let status = BranchStatus::from_db_str(&br_data.status);
+        // A branch that's already closed on the server is finished history
+        // (merged or abandoned) — a fresh clone shouldn't materialize
+        // tombstones for it. Their commits still land below; branch_name on
+        // commits is a soft label.
+        if status == BranchStatus::Closed {
+            continue;
+        }
         let created_at = chrono::DateTime::parse_from_rfc3339(&br_data.created_at)
             .map_err(|e| OakError::Database(e.to_string()))?
             .with_timezone(&chrono::Utc);

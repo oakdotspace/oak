@@ -1104,6 +1104,22 @@ impl Repository for SqliteRepository {
         Ok(())
     }
 
+    fn delete_branch(&self, name: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM branch_heads WHERE branch_name = ?1",
+            params![name],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        tx.execute("DELETE FROM branches WHERE name = ?1", params![name])
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     fn get_branch_head(&self, name: &str) -> Result<Option<Hash>> {
         let conn = self.conn.lock().unwrap();
         let result: Option<String> = conn

@@ -133,6 +133,16 @@ pub trait Repository: Send + Sync {
             op: "rename_branch",
         })
     }
+    /// Remove a branch row and its head pointer from local storage. Commits
+    /// authored on the branch are untouched — `commits.branch_name` is a soft
+    /// label. Deleting a branch that doesn't exist is a no-op.
+    fn delete_branch(&self, name: &str) -> Result<()> {
+        let _ = name;
+        Err(crate::OakError::Unsupported {
+            backend: "default",
+            op: "delete_branch",
+        })
+    }
     fn get_branch_head(&self, name: &str) -> Result<Option<Hash>>;
     fn set_branch_head(&self, name: &str, hash: &Hash) -> Result<()>;
 

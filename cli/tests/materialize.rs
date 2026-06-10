@@ -430,10 +430,9 @@ async fn merge_pushes_branch_before_server_merge() {
         .unwrap();
 
     let repo = open_repo(temp.path());
-    assert_eq!(
-        repo.get_branch(DEFAULT_BRANCH).unwrap().unwrap().status,
-        oak_core::BranchStatus::Closed,
-        "merged branch is closed locally"
+    assert!(
+        repo.get_branch(DEFAULT_BRANCH).unwrap().is_none(),
+        "merged branch is removed from local history"
     );
     assert_eq!(
         repo.get_branch_head("main").unwrap().unwrap(),

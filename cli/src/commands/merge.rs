@@ -552,10 +552,13 @@ fn complete_merge(
 
     repo.set_branch_head(parent_name, &commit_hash)?;
     repo.set_head(&commit_hash)?;
-    // Closing the merged-from branch is metadata-only on git (sidecar),
-    // and unsupported features just no-op.
+    // The merged-from branch's work now lives on the parent — drop its row
+    // so it stops showing up in `oak switch` / `oak branch list`. Backends
+    // without delete support (git sidecar) fall back to closing it; both
+    // calls are metadata-only and tolerated as best-effort.
     let _ = repo.update_branch_status(branch_name, BranchStatus::Closed);
     repo.set_current_branch(parent_name)?;
+    let removed = repo.delete_branch(branch_name).is_ok();
 
     // Update working directory to merged state
     crate::commands::reset::reset_to_manifest(lock, root, repo, merged_manifest)?;
@@ -576,8 +579,9 @@ fn complete_merge(
         output::colors::RESET,
     ));
     output::item(&format!(
-        "branch '{}' closed, switched to '{}{}{}'",
+        "branch '{}' {}, switched to '{}{}{}'",
         branch_name,
+        if removed { "removed" } else { "closed" },
         output::colors::BOLD,
         parent_name,
         output::colors::RESET,
@@ -922,8 +926,15 @@ pub(crate) async fn merge_to_main_via_server(
         }
     }
 
+    // The branch's work landed on main — drop the local row entirely (the
+    // server keeps the authoritative closed record; local commits stay,
+    // branch_name is a soft label). Backends without delete support keep
+    // the closed row from above.
+    let removed = repo.delete_branch(branch_name).is_ok();
+
     output::item(&format!(
-        "branch '{branch_name}' closed, switched to new branch '{}{}{}'  (parented onto main)",
+        "branch '{branch_name}' {}, switched to new branch '{}{}{}'  (parented onto main)",
+        if removed { "removed" } else { "closed" },
         output::colors::BOLD,
         new_branch_name,
         output::colors::RESET,
@@ -1014,6 +1025,10 @@ pub(crate) fn apply_remote_merge_reconcile(
     let new_branch_name = next_open_personal_branch_name(repo)?;
     let new_br = oak_core::Branch::new(new_branch_name.clone(), None, Some("main".to_string()));
     repo.reconcile_remote_merge_branch_state(&branch_name, &new_br, &main_head)?;
+    // The merged branch's work is on main now — drop the closed tombstone
+    // the reconcile transaction left behind (best-effort; backends without
+    // delete support keep the closed row).
+    let _ = repo.delete_branch(&branch_name);
 
     if let Some(main_manifest) = main_manifest {
         crate::commands::reset::reset_to_manifest(lock, root, repo, &main_manifest)?;
@@ -1119,6 +1134,82 @@ fn main_history_contains_merge_parent(
     }
 
     Ok(false)
+}
+
+/// Collect the tip of every branch that `main`'s first-parent history
+/// records as squash-merged: each squash commit carries the merged branch's
+/// tip in `merge_parent_hash`. Only main's chain is walked — sync commits on
+/// feature branches also carry `merge_parent_hash` (pointing at main), and
+/// trusting those would let a fresh branch seeded at main's head look
+/// "merged".
+fn collect_main_merge_tips(repo: &dyn Repository) -> Result<HashSet<Hash>> {
+    const MAX_MAIN_WALK: usize = 100_000;
+
+    let mut tips = HashSet::new();
+    let Some(main_head) = repo.get_branch_head("main")? else {
+        return Ok(tips);
+    };
+
+    let mut seen = HashSet::new();
+    let mut current = Some(main_head);
+    let mut walked = 0usize;
+    while let Some(hash) = current {
+        if walked >= MAX_MAIN_WALK || !seen.insert(hash.clone()) {
+            break;
+        }
+        walked += 1;
+        let Some(commit) = repo.get_commit(&hash)? else {
+            break;
+        };
+        if let Some(tip) = commit.merge_parent_hash {
+            tips.insert(tip);
+        }
+        current = commit.parent_hash;
+    }
+    Ok(tips)
+}
+
+/// Delete local rows for branches whose work already landed on `main` —
+/// merged by this client in an earlier session, by another client, or in the
+/// web UI. A branch is pruned when its head appears as a `merge_parent_hash`
+/// in main's local history (the squash commit is the proof), or when it is
+/// closed with no head at all. A branch with commits past its merged tip
+/// keeps its row: the head no longer matches any squash commit, so the
+/// unmerged work is never discarded. The current branch is always kept —
+/// `apply_remote_merge_reconcile` owns that rotation.
+///
+/// Returns the pruned branch names. No-ops (returning what was pruned so
+/// far) on backends without delete support.
+pub(crate) fn prune_merged_branches(repo: &dyn Repository) -> Result<Vec<String>> {
+    let merge_tips = collect_main_merge_tips(repo)?;
+    let current = repo.get_current_branch_name()?;
+
+    let mut pruned = Vec::new();
+    for br in repo.list_branches()? {
+        if br.name == oak_core::DEFAULT_BRANCH || current.as_deref() == Some(br.name.as_str()) {
+            continue;
+        }
+        let merged = match repo.get_branch_head(&br.name)? {
+            Some(head) => merge_tips.contains(&head),
+            // A closed branch with no head has no commits to lose.
+            None => br.status == BranchStatus::Closed,
+        };
+        if !merged {
+            continue;
+        }
+        match repo.delete_branch(&br.name) {
+            Ok(()) => pruned.push(br.name),
+            Err(OakError::Unsupported { .. }) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(pruned)
+}
+
+pub(crate) fn print_pruned_branches(pruned: &[String]) {
+    for name in pruned {
+        output::item(&format!("removed merged branch '{name}'"));
+    }
 }
 
 /// Reconstruct `main`'s new HEAD locally from a merge response, without
@@ -1311,9 +1402,9 @@ mod tests {
 
         assert_eq!(reconciled.closed_branch, "feature");
         assert!(reconciled.reset_worktree);
-        assert_eq!(
-            repo.get_branch("feature").unwrap().unwrap().status,
-            BranchStatus::Closed
+        assert!(
+            repo.get_branch("feature").unwrap().is_none(),
+            "remotely merged branch should be removed from local history"
         );
 
         let current = repo.get_current_branch_name().unwrap().unwrap();
@@ -1610,9 +1701,9 @@ mod tests {
 
         assert_eq!(reconciled.closed_branch, "feature");
         assert!(reconciled.reset_worktree);
-        assert_eq!(
-            repo.get_branch("feature").unwrap().unwrap().status,
-            BranchStatus::Closed
+        assert!(
+            repo.get_branch("feature").unwrap().is_none(),
+            "remotely merged branch should be removed from local history"
         );
         let current = repo.get_current_branch_name().unwrap().unwrap();
         assert_eq!(current, reconciled.new_branch);
@@ -1729,5 +1820,114 @@ mod tests {
     fn conflict_markers_require_both_sides() {
         let only_ours = format!("{OURS_MARKER} feature\nour change\n");
         assert!(!content_has_conflict_markers(&only_ours));
+    }
+
+    /// `prune_merged_branches` removes exactly the branches whose tips main's
+    /// history records as squash-merged (plus headless closed rows), and
+    /// keeps everything else: the current branch, branches with unmerged
+    /// work, and fresh branches seeded at main's head.
+    #[test]
+    fn prune_removes_merged_branches_only() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (base_entry, _) = manifest_entry(&repo, "README.md", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &base_head).unwrap();
+
+        let new_branch = |name: &str| {
+            repo.store_branch(&oak_core::Branch::new(
+                name.to_string(),
+                None,
+                Some("main".to_string()),
+            ))
+            .unwrap();
+        };
+        let commit_on = |name: &str, file: &str, parent: &Hash| {
+            let (entry, _) = manifest_entry(&repo, file, file);
+            let manifest_hash = repo.put_manifest(vec![base_entry.clone(), entry]).unwrap();
+            repo.put_commit(
+                name.to_string(),
+                Some(parent.clone()),
+                None,
+                manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap()
+        };
+
+        // Merged on main (web UI / another client): tip recorded as the
+        // squash commit's merge_parent_hash.
+        new_branch("merged");
+        let merged_tip = commit_on("merged", "merged.txt", &base_head);
+        repo.set_branch_head("merged", &merged_tip).unwrap();
+        let squash = repo
+            .put_commit(
+                "main".to_string(),
+                Some(base_head.clone()),
+                Some(merged_tip.clone()),
+                repo.get_commit(&merged_tip).unwrap().unwrap().manifest_hash,
+                "<remote>".to_string(),
+                Some("merged".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.set_branch_head("main", &squash).unwrap();
+
+        // Merged, but with a local commit past the merged tip — must be kept.
+        new_branch("merged-plus-work");
+        repo.set_branch_head("merged-plus-work", &merged_tip)
+            .unwrap();
+        let extra = commit_on("merged-plus-work", "extra.txt", &merged_tip);
+        repo.set_branch_head("merged-plus-work", &extra).unwrap();
+
+        // Fresh branch seeded at main's new head: head is a main commit, not
+        // a merged tip — must be kept.
+        new_branch("fresh");
+        repo.set_branch_head("fresh", &squash).unwrap();
+
+        // Closed tombstone without a head: nothing to lose — pruned.
+        let mut headless =
+            oak_core::Branch::new("headless".to_string(), None, Some("main".to_string()));
+        headless.status = BranchStatus::Closed;
+        repo.store_branch(&headless).unwrap();
+
+        // Current branch is never pruned, even at the merged tip.
+        new_branch("current");
+        repo.set_branch_head("current", &merged_tip).unwrap();
+        repo.set_current_branch("current").unwrap();
+
+        let mut pruned = prune_merged_branches(&repo).unwrap();
+        pruned.sort();
+        assert_eq!(pruned, vec!["headless".to_string(), "merged".to_string()]);
+
+        assert!(repo.get_branch("merged").unwrap().is_none());
+        assert!(repo.get_branch("headless").unwrap().is_none());
+        assert!(repo.get_branch("merged-plus-work").unwrap().is_some());
+        assert!(repo.get_branch("fresh").unwrap().is_some());
+        assert!(repo.get_branch("current").unwrap().is_some());
+        assert!(repo.get_branch("main").unwrap().is_some());
+        assert!(
+            repo.get_branch_head("merged").unwrap().is_none(),
+            "pruned branch's head pointer should be deleted too"
+        );
     }
 }

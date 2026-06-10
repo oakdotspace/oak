@@ -1056,6 +1056,147 @@ async fn test_switch_create_without_name_fetches_remote_main_when_not_recently_c
     );
 }
 
+/// `oak switch <name>` where `<name>` only exists on the remote: the branch
+/// is fetched (here: a branch with no commits of its own, seeded at a main
+/// commit we already hold) and switched onto.
+#[tokio::test(flavor = "current_thread")]
+async fn test_switch_fetches_branch_that_exists_only_on_remote() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    let repo = open_repo(temp.path());
+    let main_hash = seed_main_commit(&repo, "README.md", "main content\n");
+    materialize_commit(temp.path(), &repo, &main_hash);
+    // Pin the current branch at main's head so the working tree is clean —
+    // `oak switch` refuses to move over uncommitted changes.
+    repo.set_branch_head(DEFAULT_BRANCH, &main_hash).unwrap();
+    repo.set_head(&main_hash).unwrap();
+
+    let server = MockServer::start().await;
+    let branch_json = json!({
+        "name": "remote-feature",
+        "description": "made in the web UI",
+        "parent_branch": "main",
+        "status": "open",
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": main_hash.as_str(),
+            "branch": branch_json,
+            "branches": [branch_json],
+            "commits": [],
+            "blobs": [],
+            "trees": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    drop(repo);
+
+    let worktree = temp.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        oak_cli::commands::switch::run(&worktree, Some("remote-feature"), false)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let repo = open_repo(temp.path());
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some("remote-feature")
+    );
+    assert_eq!(
+        repo.get_branch_head("remote-feature").unwrap().as_ref(),
+        Some(&main_hash),
+        "fetched branch should sit at its server-reported head"
+    );
+    assert_eq!(
+        repo.get_branch("remote-feature")
+            .unwrap()
+            .unwrap()
+            .parent_branch
+            .as_deref(),
+        Some("main")
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("README.md")).unwrap(),
+        "main content\n"
+    );
+}
+
+/// Switching to a branch the remote has already merged (closed) must not
+/// resurrect it locally.
+#[tokio::test(flavor = "current_thread")]
+async fn test_switch_refuses_branch_already_merged_on_remote() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    let repo = open_repo(temp.path());
+    let main_hash = seed_main_commit(&repo, "README.md", "main content\n");
+    materialize_commit(temp.path(), &repo, &main_hash);
+    repo.set_branch_head(DEFAULT_BRANCH, &main_hash).unwrap();
+    repo.set_head(&main_hash).unwrap();
+
+    let server = MockServer::start().await;
+    let branch_json = json!({
+        "name": "old-merged",
+        "description": null,
+        "parent_branch": "main",
+        "status": "closed",
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": main_hash.as_str(),
+            "branch": branch_json,
+            "branches": [branch_json],
+            "commits": [],
+            "blobs": [],
+            "trees": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    drop(repo);
+
+    let worktree = temp.path().to_path_buf();
+    let err = tokio::task::spawn_blocking(move || {
+        oak_cli::commands::switch::run(&worktree, Some("old-merged"), false)
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("already merged"),
+        "expected a clear merged-branch error, got: {err}"
+    );
+
+    let repo = open_repo(temp.path());
+    assert!(
+        repo.get_branch("old-merged").unwrap().is_none(),
+        "the merged branch must not leave a local tombstone behind"
+    );
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some(DEFAULT_BRANCH),
+        "failed switch should leave the current branch untouched"
+    );
+}
+
 #[test]
 fn test_switch_create_without_name_carries_committed_divergence_as_uncommitted_work() {
     let temp = TempDir::new().unwrap();

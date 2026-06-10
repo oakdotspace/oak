@@ -57,5 +57,12 @@ pub async fn run(path: &Path) -> Result<()> {
             super::merge::print_remote_merge_reconcile(&reconciled);
         }
     }
+
+    // With main's history refreshed, sweep local rows for branches whose
+    // work already landed on main (merged by another client or in the web
+    // UI). Branch-row metadata only — the working tree stays untouched.
+    let pruned = super::merge::prune_merged_branches(&repo)?;
+    super::merge::print_pruned_branches(&pruned);
+
     Ok(())
 }

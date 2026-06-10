@@ -1226,8 +1226,9 @@ fn is_interactive() -> bool {
 /// Returns `None` on 404 (branch doesn't exist on the server yet).
 /// Used by the bootstrap loop to drive iteration progress without
 /// duplicating the per-branch GET that `push_async_with_endpoint`
-/// already does internally.
-async fn fetch_remote_branch_head(
+/// already does internally, and by `oak switch` to resolve the head of a
+/// remote branch that has no commits of its own.
+pub(crate) async fn fetch_remote_branch_head(
     client: &reqwest::Client,
     remote: &str,
     endpoint_path: &str,

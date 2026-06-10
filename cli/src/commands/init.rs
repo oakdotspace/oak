@@ -226,7 +226,7 @@ oak switch -c my-feature    # create a named branch from latest available main (
 oak switch -c --discard     # create a clean generated branch, discarding dirty files
 oak desc "what this branch does"   # set the current branch's description
 oak switch                  # pick a branch interactively
-oak switch my-feature       # switch back to an existing branch
+oak switch my-feature       # switch to an existing branch (fetched from the remote when not local)
 oak merge                   # merge current branch into its parent
 ```
 

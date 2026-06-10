@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dialoguer::{Confirm, Select};
-use oak_core::{Hash, Manifest, MetadataKey, OakError, Result};
+use oak_core::{BranchStatus, Hash, Manifest, MetadataKey, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 
 use crate::commands::commit::get_status;
@@ -96,28 +96,18 @@ pub fn run(path: &Path, name: Option<&str>, detach: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Try to find as a branch
-    if let Some(branch) = repo.get_branch(name)? {
-        let head_hash = repo.get_branch_head(&branch.name)?;
-        let manifest = if let Some(ref h) = head_hash {
-            let commit = repo
-                .get_commit(h)?
-                .ok_or_else(|| OakError::CommitNotFound(h.to_string()))?;
-            repo.get_manifest(&commit.manifest_hash)?
-                .unwrap_or_else(oak_core::Manifest::empty)
-        } else {
-            oak_core::Manifest::empty()
-        };
-
-        update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
-
-        repo.set_current_branch(&branch.name)?;
-        if let Some(ref h) = head_hash {
-            repo.set_head(h)?;
+    // Try to find as a branch. A row whose head was never materialized
+    // (clone stores every open branch's metadata, but only the landing
+    // branch's commits) is resolved from the remote first — switching onto
+    // it blindly would materialize an empty manifest and needlessly wipe
+    // the working tree.
+    if repo.get_branch(name)?.is_some() {
+        if repo.get_branch_head(name)?.is_none() {
+            fetch_remote_branch(&ctx, &lock, name)?;
         }
-
-        output::success(&format!("Switched to branch '{}'", branch.name));
-        return Ok(());
+        if try_switch_to_branch(&lock, root, repo.as_ref(), name)? {
+            return Ok(());
+        }
     }
 
     // Try to treat as a commit hash (detach automatically)
@@ -141,6 +131,16 @@ pub fn run(path: &Path, name: Option<&str>, detach: bool) -> Result<()> {
         }
     }
 
+    // Not a local branch or commit. The branch may still exist on the
+    // remote — pushed from another machine or created in the web UI —
+    // so fetch it into local storage and switch onto it when found.
+    if !looks_like_hash
+        && fetch_remote_branch(&ctx, &lock, name)?
+        && try_switch_to_branch(&lock, root, repo.as_ref(), name)?
+    {
+        return Ok(());
+    }
+
     // Branch doesn't exist. If we're attached to a TTY, offer to create it
     // off either the current branch or the server's main branch. A
     // hash-shaped name is almost certainly a typo'd commit ref, not a new
@@ -156,6 +156,153 @@ pub fn run(path: &Path, name: Option<&str>, detach: bool) -> Result<()> {
     Err(OakError::BranchNotFound(format!(
         "'{name}' is not a branch or commit hash"
     )))
+}
+
+/// Switch onto an existing local branch: materialize its head manifest and
+/// repoint the current-branch/HEAD metadata. Returns false when no branch
+/// row named `name` exists.
+fn try_switch_to_branch(
+    lock: &WorkdirLock,
+    root: &Path,
+    repo: &dyn Repository,
+    name: &str,
+) -> Result<bool> {
+    let Some(branch) = repo.get_branch(name)? else {
+        return Ok(false);
+    };
+
+    let head_hash = repo.get_branch_head(&branch.name)?;
+    let manifest = if let Some(ref h) = head_hash {
+        let commit = repo
+            .get_commit(h)?
+            .ok_or_else(|| OakError::CommitNotFound(h.to_string()))?;
+        repo.get_manifest(&commit.manifest_hash)?
+            .unwrap_or_else(oak_core::Manifest::empty)
+    } else {
+        oak_core::Manifest::empty()
+    };
+
+    update_working_dir(lock, root, repo, &manifest)?;
+
+    repo.set_current_branch(&branch.name)?;
+    if let Some(ref h) = head_hash {
+        repo.set_head(h)?;
+    }
+
+    output::success(&format!("Switched to branch '{}'", branch.name));
+    Ok(true)
+}
+
+/// `oak switch <name>` fallback when `<name>` isn't materialized locally —
+/// no branch row at all, or a metadata-only row without a head (clone
+/// stores every open branch's metadata but only the landing branch's
+/// commits). Looks for the branch on the remote (pushed from another
+/// machine or created in the web UI), pulls its commits + content, and
+/// materializes the local row + head so the normal switch path can take
+/// over.
+///
+/// Returns false when there's no remote to ask or the remote doesn't know
+/// the branch — including network failures, which degrade to a warning so
+/// the caller can fall through to its create-or-error path. Errors only
+/// when the branch *does* exist remotely but can't be switched onto safely.
+fn fetch_remote_branch(
+    ctx: &crate::resolve::RepoContext,
+    lock: &WorkdirLock,
+    name: &str,
+) -> Result<bool> {
+    // Only the SQLite backend can ingest a pull response.
+    if !matches!(ctx.backend, Backend::Sqlite) {
+        return Ok(false);
+    }
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let Some(remote) = repo
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .map(|r| r.trim_end_matches('/').to_string())
+        .filter(|r| !r.is_empty())
+    else {
+        return Ok(false);
+    };
+    let (owner, repo_name) = super::read_repo_identity(&repo)?;
+    let api_key = std::env::var("OAK_API_KEY")
+        .ok()
+        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
+        .or_else(|| super::credentials::get_token_for_server(&remote));
+
+    output::info(&format!("Fetching branch '{name}' from {remote}…"));
+
+    let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
+    match rt.block_on(super::pull::pull_async(
+        lock,
+        &repo,
+        &remote,
+        &format!("{owner}/{repo_name}/pull"),
+        Some(name),
+        None,
+        false,
+        &ctx.work_tree,
+        api_key.as_deref(),
+    )) {
+        Ok(()) => {}
+        Err(OakError::RemoteRepoNotFound(_)) => return Ok(false),
+        Err(e) => {
+            output::warning(&format!("Could not check the remote for '{name}': {e}"));
+            return Ok(false);
+        }
+    }
+
+    let Some(branch) = repo.get_branch(name)? else {
+        // The remote doesn't know the branch either.
+        return Ok(false);
+    };
+    if branch.status == BranchStatus::Closed {
+        // Already merged/closed on the server — don't resurrect it locally.
+        let _ = repo.delete_branch(name);
+        return Err(OakError::BranchNotFound(format!(
+            "'{name}' was already merged on the remote"
+        )));
+    }
+
+    // A branch with no commits of its own is seeded at a main commit, so
+    // the pull above couldn't learn its head from commit rows. Resolve the
+    // head via the branch-head endpoint, refreshing main when the seed
+    // commit isn't local yet.
+    if repo.get_branch_head(name)?.is_none() {
+        let client = reqwest::Client::new();
+        let head = rt
+            .block_on(super::push::fetch_remote_branch_head(
+                &client,
+                &remote,
+                &format!("{owner}/{repo_name}"),
+                name,
+                api_key.as_deref(),
+            ))?
+            .ok_or_else(|| {
+                OakError::Server(format!(
+                    "branch '{name}' exists on the remote but has no head commit"
+                ))
+            })?;
+        if repo.get_commit(&head)?.is_none() {
+            // The seed is usually a main commit we haven't pulled yet.
+            rt.block_on(super::sync::fetch_parent_from_server(&repo, "main"))?;
+        }
+        let materializable = match repo.get_commit(&head)? {
+            Some(c) => repo.get_manifest(&c.manifest_hash)?.is_some(),
+            None => false,
+        };
+        if !materializable {
+            // Don't leave a head-less row behind: a later `oak switch` would
+            // treat it as an empty branch and wipe the working tree.
+            let _ = repo.delete_branch(name);
+            return Err(OakError::Server(format!(
+                "branch '{name}' is seeded at commit {} which isn't available locally — \
+                 commit on the branch from the machine that created it, then retry",
+                head.short()
+            )));
+        }
+        repo.set_branch_head(name, &head)?;
+    }
+
+    Ok(true)
 }
 
 /// Create a branch and switch to it. This is the implementation behind

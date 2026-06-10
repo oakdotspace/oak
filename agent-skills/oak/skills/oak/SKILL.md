@@ -52,7 +52,7 @@ oak switch -c              # create a generated branch from latest available mai
 oak switch -c my-feature   # create a named branch from latest available main (keeps dirty files)
 oak switch -c --discard    # create a clean generated branch, discarding dirty files
 oak switch                 # pick a branch interactively (avoid in headless agent runs)
-oak switch my-feature      # switch to an existing branch
+oak switch my-feature      # switch to an existing branch (fetched from the remote when not local)
 oak desc "what & why"      # set THIS branch's description (the merge message)
 oak merge                  # merge the current branch into main
 ```
