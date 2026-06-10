@@ -1,16 +1,16 @@
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oak_core::{
-    Blob, Commit, FileChange, FileMode, Hash, IgnorePatterns, Manifest, ManifestEntry, MetadataKey,
-    OakError, Result,
+    three_way_merge_manifests, Blob, Commit, FileChange, FileMode, Hash, IgnorePatterns, Manifest,
+    ManifestEntry, MetadataKey, OakError, Result,
 };
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
 
 use crate::output;
+use crate::workdir_lock::WorkdirLock;
 
 /// Sync the current branch with changes from its parent branch.
 ///
@@ -50,6 +50,13 @@ pub(crate) async fn sync_from_parent_for_pull(
 
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open(&db_path)?;
+
+    // Everything below — remote-merge reconciliation, the conflict
+    // write-out, and `complete_sync`'s reset — may rewrite the working
+    // tree. Hold the workdir lock for the whole phase; it was previously
+    // only held for the reconcile path, leaving the other mutations racing
+    // any concurrent `oak commit`.
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
 
     // Get current branch name
     let branch_name = repo
@@ -108,11 +115,14 @@ pub(crate) async fn sync_from_parent_for_pull(
                 branch_open_at_start: branch_open_at_pull_start,
             },
         )? {
-            let _lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
             let (changes, _, _) = super::commit::compute_changes(&repo, root)?;
-            if let Some(reconciled) =
-                super::merge::apply_remote_merge_reconcile(&repo, root, changes.is_empty(), plan)?
-            {
+            if let Some(reconciled) = super::merge::apply_remote_merge_reconcile(
+                &lock,
+                &repo,
+                root,
+                changes.is_empty(),
+                plan,
+            )? {
                 return Ok(Some(reconciled));
             }
         }
@@ -149,146 +159,31 @@ pub(crate) async fn sync_from_parent_for_pull(
         parent_head.as_ref(),
     )?;
 
-    // Build lookup maps
-    let base_map: HashMap<&str, &Hash> = base_manifest
-        .entries
-        .iter()
-        .map(|e| (e.path.as_str(), &e.blob_hash))
-        .collect();
-    let branch_map: HashMap<&str, &ManifestEntry> = branch_manifest
-        .entries
-        .iter()
-        .map(|e| (e.path.as_str(), e))
-        .collect();
-    let parent_map: HashMap<&str, &ManifestEntry> = parent_manifest
-        .entries
-        .iter()
-        .map(|e| (e.path.as_str(), e))
-        .collect();
-
-    // Collect all paths
-    let all_paths: HashSet<&str> = base_map
-        .keys()
-        .chain(branch_map.keys())
-        .chain(parent_map.keys())
-        .copied()
-        .collect();
-
-    let mut merged_entries: Vec<ManifestEntry> = Vec::new();
-    let mut conflict_paths: Vec<String> = Vec::new();
-    let mut binary_conflict_paths: Vec<String> = Vec::new();
-
-    for path in &all_paths {
-        let base_hash = base_map.get(path).copied();
-        let branch_entry = branch_map.get(path).copied();
-        let parent_entry = parent_map.get(path).copied();
-
-        let branch_hash = branch_entry.map(|e| &e.blob_hash);
-        let parent_hash = parent_entry.map(|e| &e.blob_hash);
-
-        let branch_changed = branch_hash != base_hash;
-        let parent_changed = parent_hash != base_hash;
-
-        match (branch_changed, parent_changed) {
-            (false, false) => {
-                if let Some(entry) = branch_entry.or(parent_entry) {
-                    merged_entries.push(entry.clone());
-                }
-            }
-            (true, false) => {
-                if let Some(entry) = branch_entry {
-                    merged_entries.push(entry.clone());
-                }
-            }
-            (false, true) => {
-                if let Some(entry) = parent_entry {
-                    merged_entries.push(entry.clone());
-                }
-            }
-            (true, true) => {
-                if branch_hash == parent_hash {
-                    if let Some(entry) = branch_entry.or(parent_entry) {
-                        merged_entries.push(entry.clone());
-                    }
-                } else {
-                    match (branch_entry, parent_entry) {
-                        (Some(be), Some(pe)) => {
-                            let branch_blob = repo.get_blob(&be.blob_hash)?;
-                            let parent_blob = repo.get_blob(&pe.blob_hash)?;
-
-                            if let (Some(bb), Some(pb)) = (branch_blob, parent_blob) {
-                                // The base (LCA) version is what makes
-                                // diffy's 3-way merge pinpoint just the
-                                // diverging hunks. Missing from the LCA
-                                // (added on both sides) → empty base; diffy
-                                // then wraps the whole file, which is the
-                                // honest representation of that case.
-                                let base_text = base_map
-                                    .get(path)
-                                    .copied()
-                                    .and_then(|h| repo.get_blob(h).ok().flatten())
-                                    .and_then(|b| String::from_utf8(b.content).ok())
-                                    .unwrap_or_default();
-
-                                let branch_text = String::from_utf8(bb.content.clone());
-                                let parent_text = String::from_utf8(pb.content.clone());
-
-                                match (branch_text, parent_text) {
-                                    (Ok(bt), Ok(pt)) => {
-                                        let merged = super::merge::create_conflict_content(
-                                            &base_text,
-                                            &bt,
-                                            &pt,
-                                            &branch_name,
-                                            &parent_name,
-                                        );
-                                        // A path edited on both sides is only a
-                                        // real conflict when the line edits
-                                        // overlap. diffy merges non-overlapping
-                                        // edits cleanly (no markers) — store
-                                        // that result without flagging it.
-                                        let had_conflict =
-                                            super::merge::content_has_conflict_markers(&merged);
-                                        let blob = Blob::new(merged.into_bytes());
-                                        repo.store_blob(&blob)?;
-                                        merged_entries.push(ManifestEntry {
-                                            path: path.to_string(),
-                                            blob_hash: blob.hash,
-                                            mode: be.mode,
-                                        });
-                                        if had_conflict {
-                                            conflict_paths.push(path.to_string());
-                                        }
-                                    }
-                                    _ => {
-                                        merged_entries.push(be.clone());
-                                        binary_conflict_paths.push(path.to_string());
-                                    }
-                                }
-                            } else {
-                                merged_entries.push(be.clone());
-                            }
-                        }
-                        (Some(be), None) => {
-                            conflict_paths.push(path.to_string());
-                            merged_entries.push(be.clone());
-                        }
-                        (None, Some(pe)) => {
-                            conflict_paths.push(path.to_string());
-                            merged_entries.push(pe.clone());
-                        }
-                        (None, None) => {}
-                    }
-                }
-            }
-        }
-    }
+    // Path-by-path 3-way merge — the same `three_way_merge_manifests` that
+    // `oak merge` and the server use, so a file's merge identity is
+    // `(content, mode)` everywhere. The previous hand-rolled copy here
+    // compared blob hashes only, which silently reset executable bits on
+    // every pull that followed a squash to main. Conflict policy (markers,
+    // binary keeps branch, modify/delete keeps the survivor) is the shared
+    // CLI resolver from merge.rs.
+    let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
+    let mut merged_entries = outcome.clean_entries;
+    let resolution = super::merge::resolve_conflicts_with_markers(
+        &repo,
+        &base_manifest,
+        outcome.conflicts,
+        &branch_name,
+        &parent_name,
+    )?;
+    merged_entries.extend(resolution.entries);
+    let conflict_paths = resolution.conflict_paths;
+    let binary_conflict_paths = resolution.binary_conflict_paths;
 
     let total_conflicts = conflict_paths.len() + binary_conflict_paths.len();
 
     if total_conflicts > 0 {
         let merged_manifest = Manifest::new(merged_entries);
-        super::merge::write_manifest_to_workdir(root, &repo, &merged_manifest)?;
+        super::merge::write_manifest_to_workdir(&lock, root, &repo, &merged_manifest)?;
 
         // Save sync state (using SYNC_HEAD to distinguish from merge).
         // The third line records the parent's HEAD at sync time so
@@ -343,6 +238,7 @@ pub(crate) async fn sync_from_parent_for_pull(
     }
 
     complete_sync(
+        &lock,
         &repo,
         root,
         &branch_name,
@@ -364,6 +260,7 @@ pub(crate) async fn sync_from_parent_for_pull(
 /// fast-forward of the branch's resolution.
 #[allow(clippy::too_many_arguments)]
 fn complete_sync(
+    lock: &WorkdirLock,
     repo: &SqliteRepository,
     root: &Path,
     branch_name: &str,
@@ -425,8 +322,7 @@ fn complete_sync(
     repo.set_head(&sync_commit.hash)?;
 
     // Update working directory to synced state
-    let ignore = IgnorePatterns::new(root)?;
-    crate::commands::reset::reset_to_manifest(root, repo, merged_manifest, &ignore)?;
+    crate::commands::reset::reset_to_manifest(lock, root, repo, merged_manifest)?;
 
     output::success(&format!(
         "Synced branch '{branch_name}' from '{parent_name}'"
@@ -440,6 +336,7 @@ fn complete_sync(
 /// Called by `oak pull --continue`.
 pub fn sync_continue(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = &ctx.work_tree;
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open(&db_path)?;
@@ -498,6 +395,7 @@ pub fn sync_continue(path: &Path) -> Result<()> {
     let branch_head = repo.get_branch_head(&branch_name)?;
 
     complete_sync(
+        &lock,
         &repo,
         root,
         &branch_name,
@@ -518,6 +416,7 @@ pub fn sync_continue(path: &Path) -> Result<()> {
 /// Called by `oak pull --abort`.
 pub fn sync_abort(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = &ctx.work_tree;
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open(&db_path)?;
@@ -547,8 +446,7 @@ pub fn sync_abort(path: &Path) -> Result<()> {
         let manifest = repo
             .get_manifest(&commit.manifest_hash)?
             .unwrap_or_else(Manifest::empty);
-        let ignore = IgnorePatterns::new(root)?;
-        crate::commands::reset::reset_to_manifest(root, &repo, &manifest, &ignore)?;
+        crate::commands::reset::reset_to_manifest(&lock, root, &repo, &manifest)?;
     }
 
     // Clean up sync state files

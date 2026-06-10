@@ -86,7 +86,8 @@ pub fn new_branch(
             .get_manifest(&commit.manifest_hash)?
             .unwrap_or_else(oak_core::Manifest::empty);
 
-        super::switch::update_working_dir(root, repo.as_ref(), &manifest)?;
+        let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+        super::switch::update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
         repo.set_branch_head(name, hash)?;
         repo.set_head(hash)?;
     }

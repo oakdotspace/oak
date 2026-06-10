@@ -3,15 +3,17 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use oak_core::{FileMode, IgnorePatterns, OakError, Result};
+use oak_core::{IgnorePatterns, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 
+use crate::materialize::{apply_manifest, ApplyOpts};
 use crate::output;
+use crate::workdir_lock::WorkdirLock;
 
 /// Reset working directory (or a specific path) to HEAD
 pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(cwd)?;
-    let _lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = ctx.work_tree.clone();
     let root = root.as_path();
     let db_path = ctx.db_path()?;
@@ -110,11 +112,17 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
             let entry_path = entry.path();
             let relative = entry_path.strip_prefix(root).unwrap();
 
-            if ignore.is_ignored(relative, entry_path.is_dir()) {
+            // Classify without following symlinks: a symlink to a directory
+            // (even one outside the repo) is a single untracked entry, never
+            // a directory to recurse into — descending through it would list
+            // (and later delete) the *target's* contents.
+            let file_type = entry.file_type()?;
+            let is_real_dir = file_type.is_dir();
+            if ignore.is_ignored(relative, is_real_dir) {
                 continue;
             }
 
-            if entry_path.is_dir() {
+            if is_real_dir {
                 find_new_files(
                     &entry_path,
                     root,
@@ -123,10 +131,10 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
                     new_files,
                     matches_target,
                 )?;
-            } else if entry_path.is_file() {
+            } else {
                 let relative_str = relative.to_string_lossy();
                 if !head_files.contains(relative_str.as_ref()) && matches_target(&relative_str) {
-                    new_files.push(format!("  delete:  {relative_str}"));
+                    new_files.push(relative_str.into_owned());
                 }
             }
         }
@@ -141,7 +149,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
             } else if full_target.is_file() {
                 let target_str = target.to_string_lossy();
                 if !head_files.contains(target_str.as_ref()) {
-                    files_to_delete.push(format!("  delete:  {target_str}"));
+                    files_to_delete.push(target_str.into_owned());
                 }
                 root.to_path_buf()
             } else {
@@ -195,7 +203,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
     if !files_to_delete.is_empty() {
         println!("Untracked files to delete:");
         for file in &files_to_delete {
-            println!("{file}");
+            println!("  delete:  {file}");
         }
         println!();
     }
@@ -214,49 +222,22 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
         }
     }
 
-    for entry in &manifest.entries {
-        if !matches_target(&entry.path) {
-            continue;
-        }
-
-        let file_path = root.join(&entry.path);
-
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let blob = repo
-            .get_blob(&entry.blob_hash)?
-            .ok_or_else(|| OakError::BlobNotFound(entry.blob_hash.to_string()))?;
-
-        // Remove existing file/symlink before writing
-        if file_path.exists() || file_path.is_symlink() {
-            fs::remove_file(&file_path)?;
-        }
-
-        if entry.mode == FileMode::Symlink {
-            let target = String::from_utf8_lossy(&blob.content);
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(target.as_ref(), &file_path)?;
-            #[cfg(not(unix))]
-            fs::write(&file_path, &blob.content)?;
-        } else {
-            fs::write(&file_path, &blob.content)?;
-        }
-        crate::file_permissions::apply_file_permissions(&file_path, entry.mode)?;
-    }
-
-    for entry in &files_to_delete {
-        let file_path_str = entry.trim_start_matches("  delete:  ");
-        let file_path = root.join(file_path_str);
-        if file_path.exists() {
-            fs::remove_file(&file_path)?;
-        }
-    }
-
-    if target_relative.is_none() {
-        clean_empty_dirs(root, &ignore)?;
-    }
+    // Materialize through the shared materializer: writes every matching
+    // entry, deletes untracked files (matching the target filter), prunes
+    // empty dirs on a whole-tree reset, refreshes the stat cache.
+    apply_manifest(
+        &lock,
+        root,
+        &repo,
+        &manifest,
+        ApplyOpts {
+            filter: target_relative
+                .as_ref()
+                .map(|_| &matches_target as &dyn Fn(&str) -> bool),
+            clean_empty_dirs: target_relative.is_none(),
+            ..ApplyOpts::default()
+        },
+    )?;
 
     if let Some(target) = target_path {
         output::success(&format!("Reset '{}'", target.display()));
@@ -267,126 +248,15 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Reset working directory to match a specific manifest
+/// Reset working directory to fully match a specific manifest: write every
+/// entry, delete untracked files, prune empty dirs, refresh the stat cache.
+/// Thin wrapper over [`crate::materialize::apply_manifest`] — the single
+/// shared materializer.
 pub fn reset_to_manifest(
+    lock: &WorkdirLock,
     root: &Path,
     repo: &dyn Repository,
     manifest: &oak_core::Manifest,
-    ignore: &IgnorePatterns,
 ) -> Result<()> {
-    // Restore all files from manifest. Collect a fresh stat-cache row for
-    // every regular file we write, so the cache mirrors the tree we just
-    // materialized rather than a stale row from another branch's version of
-    // the path (see `stat_cache_upsert`). Symlinks are never cached.
-    let mut cache_upserts = Vec::new();
-    for entry in &manifest.entries {
-        let file_path = root.join(&entry.path);
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let blob = repo
-            .get_blob(&entry.blob_hash)?
-            .ok_or_else(|| OakError::BlobNotFound(entry.blob_hash.to_string()))?;
-
-        // Remove existing file/symlink before writing
-        if file_path.exists() || file_path.is_symlink() {
-            fs::remove_file(&file_path)?;
-        }
-
-        if entry.mode == FileMode::Symlink {
-            let target = String::from_utf8_lossy(&blob.content);
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(target.as_ref(), &file_path)?;
-            #[cfg(not(unix))]
-            fs::write(&file_path, &blob.content)?;
-        } else {
-            fs::write(&file_path, &blob.content)?;
-        }
-        crate::file_permissions::apply_file_permissions(&file_path, entry.mode)?;
-
-        if entry.mode != FileMode::Symlink {
-            if let Some(u) = crate::commands::commit::stat_cache_upsert(
-                &entry.path,
-                &file_path,
-                &entry.blob_hash,
-            ) {
-                cache_upserts.push(u);
-            }
-        }
-    }
-
-    // Delete files not in manifest
-    let head_files: HashSet<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
-    delete_untracked(root, root, ignore, &head_files)?;
-    clean_empty_dirs(root, ignore)?;
-
-    // `reset_to_manifest` rewrites the whole tree, so the cache should now
-    // equal the manifest: keep the rows we wrote and drop any left over for
-    // paths no longer present.
-    crate::commands::commit::refresh_stat_cache_after_materialize(repo, cache_upserts)?;
-
-    Ok(())
-}
-
-/// Delete files not in the manifest
-fn delete_untracked(
-    dir: &Path,
-    root: &Path,
-    ignore: &IgnorePatterns,
-    head_files: &HashSet<&str>,
-) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let relative = path.strip_prefix(root).unwrap();
-        if ignore.is_ignored(relative, path.is_dir()) {
-            continue;
-        }
-        if path.is_dir() {
-            delete_untracked(&path, root, ignore, head_files)?;
-        } else if path.is_file() {
-            let rel_str = relative.to_string_lossy();
-            if !head_files.contains(rel_str.as_ref()) {
-                fs::remove_file(&path)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Remove empty directories (except .oak)
-fn clean_empty_dirs(path: &Path, ignore: &IgnorePatterns) -> Result<()> {
-    fn clean_recursive(dir: &Path, root: &Path, ignore: &IgnorePatterns) -> Result<bool> {
-        let mut is_empty = true;
-
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let entry_path = entry.path();
-            let relative = entry_path.strip_prefix(root).unwrap();
-
-            if ignore.is_ignored(relative, entry_path.is_dir()) {
-                is_empty = false;
-                continue;
-            }
-
-            if entry_path.is_dir() {
-                let dir_empty = clean_recursive(&entry_path, root, ignore)?;
-                if dir_empty {
-                    fs::remove_dir(&entry_path).ok();
-                } else {
-                    is_empty = false;
-                }
-            } else {
-                is_empty = false;
-            }
-        }
-
-        Ok(is_empty)
-    }
-
-    clean_recursive(path, path, ignore)?;
-    Ok(())
+    apply_manifest(lock, root, repo, manifest, ApplyOpts::default()).map(|_| ())
 }

@@ -23,7 +23,7 @@ use crate::output;
 /// branches you've already pulled stay in sync via normal `oak pull`.
 pub async fn run(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
-    let _lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+    let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open(&db_path)?;
 
@@ -48,6 +48,7 @@ pub async fn run(path: &Path) -> Result<()> {
     if let Some(plan) = plan {
         let (changes, _, _) = super::commit::compute_changes(&repo, &ctx.work_tree)?;
         if let Some(reconciled) = super::merge::apply_remote_merge_reconcile(
+            &lock,
             &repo,
             &ctx.work_tree,
             changes.is_empty(),

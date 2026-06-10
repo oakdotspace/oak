@@ -23,10 +23,11 @@ pub fn run(path: &Path) -> Result<()> {
         crate::commands::merge::RemoteMergeReconcileScope::CurrentBranch,
     )? {
         match crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir) {
-            Ok(_lock) => {
+            Ok(lock) => {
                 let (changes, _, _) =
                     crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
                 if let Some(reconciled) = crate::commands::merge::apply_remote_merge_reconcile(
+                    &lock,
                     repo.as_ref(),
                     &ctx.work_tree,
                     changes.is_empty(),

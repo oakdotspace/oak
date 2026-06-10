@@ -1,16 +1,15 @@
-use std::collections::HashSet;
-use std::fs;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dialoguer::{Confirm, Select};
-use oak_core::{FileMode, Hash, IgnorePatterns, Manifest, MetadataKey, OakError, Result};
+use oak_core::{Hash, IgnorePatterns, Manifest, MetadataKey, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 
 use crate::commands::commit::get_status;
 use crate::output;
 use crate::resolve::Backend;
+use crate::workdir_lock::WorkdirLock;
 
 const MAIN_REFRESH_CACHE_TTL_SECS: u64 = 60;
 
@@ -56,6 +55,10 @@ pub fn run(path: &Path, name: Option<&str>, detach: bool) -> Result<()> {
         return Err(OakError::UncommittedChanges);
     }
 
+    // Every path below that touches the working tree materializes a
+    // manifest; hold the workdir lock for all of them.
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+
     let name = match name {
         Some(n) => n.to_string(),
         None => select_branch_interactive(repo.as_ref())?,
@@ -81,7 +84,7 @@ pub fn run(path: &Path, name: Option<&str>, detach: bool) -> Result<()> {
             .get_manifest(&commit.manifest_hash)?
             .unwrap_or_else(oak_core::Manifest::empty);
 
-        update_working_dir(root, repo.as_ref(), &manifest)?;
+        update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
 
         repo.set_current_branch("")?;
         repo.set_head(&hash)?;
@@ -106,7 +109,7 @@ pub fn run(path: &Path, name: Option<&str>, detach: bool) -> Result<()> {
             oak_core::Manifest::empty()
         };
 
-        update_working_dir(root, repo.as_ref(), &manifest)?;
+        update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
 
         repo.set_current_branch(&branch.name)?;
         if let Some(ref h) = head_hash {
@@ -125,7 +128,7 @@ pub fn run(path: &Path, name: Option<&str>, detach: bool) -> Result<()> {
                 .get_manifest(&commit.manifest_hash)?
                 .unwrap_or_else(oak_core::Manifest::empty);
 
-            update_working_dir(root, repo.as_ref(), &manifest)?;
+            update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
 
             repo.set_current_branch("")?;
             repo.set_head(&hash)?;
@@ -143,8 +146,10 @@ pub fn run(path: &Path, name: Option<&str>, detach: bool) -> Result<()> {
     // hash-shaped name is almost certainly a typo'd commit ref, not a new
     // branch — skip the prompt in that case.
     if !looks_like_hash && is_interactive() {
-        // Drop the borrow on `repo` before re-opening through `branch::new_branch`.
+        // Drop the borrow on `repo` before re-opening through `branch::new_branch`,
+        // and release the workdir lock — `new_branch` acquires its own.
         drop(repo);
+        drop(lock);
         return prompt_create_and_switch(path, &ctx, name);
     }
 
@@ -202,7 +207,8 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
 
     let materialize_main = discard || (!dirty && main_head.is_some());
     if materialize_main {
-        update_working_dir(&root, repo.as_ref(), &manifest)?;
+        let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+        update_working_dir(&lock, &root, repo.as_ref(), &manifest)?;
     }
 
     repo.store_branch(&branch)?;
@@ -452,148 +458,24 @@ fn prompt_create_and_switch(
     }
 }
 
-/// Update the working directory to match a manifest.
+/// Update the working directory to fully match a manifest: write every entry,
+/// delete untracked leftovers, prune empty dirs, refresh the stat cache.
+/// Thin wrapper over [`crate::materialize::apply_manifest`] — the single
+/// shared materializer. Errors on a missing blob rather than silently
+/// skipping it (a skip leaves a partial tree that the next unattended
+/// `oak commit` would record).
 pub fn update_working_dir(
+    lock: &WorkdirLock,
     root: &Path,
     repo: &dyn Repository,
     manifest: &oak_core::Manifest,
 ) -> Result<()> {
-    let ignore = IgnorePatterns::new(root)?;
-
-    // Restore files from manifest, collecting a fresh stat-cache row for each
-    // file we write so the cache reflects this branch's content rather than a
-    // stale row from the branch we switched away from — without this, the next
-    // scan can trust that stale row and record a foreign blob.
-    let mut cache_upserts = Vec::new();
-    for entry in &manifest.entries {
-        let file_path = root.join(&entry.path);
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Some(blob) = repo.get_blob(&entry.blob_hash)? {
-            materialize_path(&file_path, entry.mode, &blob.content)?;
-            if entry.mode != FileMode::Symlink {
-                if let Some(u) = crate::commands::commit::stat_cache_upsert(
-                    &entry.path,
-                    &file_path,
-                    &entry.blob_hash,
-                ) {
-                    cache_upserts.push(u);
-                }
-            }
-        }
-    }
-
-    let head_files: HashSet<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
-    delete_untracked(root, root, &ignore, &head_files)?;
-    clean_empty_dirs(root, &ignore)?;
-
-    // Mirror the materialized tree into the stat cache.
-    crate::commands::commit::refresh_stat_cache_after_materialize(repo, cache_upserts)?;
-
-    Ok(())
-}
-
-/// Write one materialized entry to disk, replacing whatever is currently at
-/// `file_path`. Symlink entries become real symlinks — their stored content is
-/// the target path; regular/executable entries are written as files. Any
-/// existing file, symlink, or directory at the path is removed first so we never
-/// write *through* an existing symlink (which would follow it into its target —
-/// the `EISDIR` crash a git import with directory symlinks like git/git's
-/// `subprojects/gitk -> ../gitk-git` hits) and so file<->symlink<->dir
-/// transitions all work.
-pub(crate) fn materialize_path(file_path: &Path, mode: FileMode, content: &[u8]) -> Result<()> {
-    match fs::symlink_metadata(file_path) {
-        Ok(md) if md.file_type().is_dir() => fs::remove_dir_all(file_path)?,
-        Ok(_) => fs::remove_file(file_path)?,
-        Err(_) => {}
-    }
-    if mode == FileMode::Symlink {
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let target = std::ffi::OsStr::from_bytes(content);
-            std::os::unix::fs::symlink(target, file_path)?;
-        }
-        #[cfg(not(unix))]
-        {
-            // No portable symlink-to-anything on Windows; preserve the data as a
-            // regular file holding the target path rather than failing the
-            // checkout. (oak's shipped mount/Windows story is separate.)
-            fs::write(file_path, content)?;
-        }
-    } else {
-        fs::write(file_path, content)?;
-        crate::file_permissions::apply_file_permissions(file_path, mode)?;
-    }
-    Ok(())
-}
-
-/// Delete files not in the manifest.
-fn delete_untracked(
-    dir: &Path,
-    root: &Path,
-    ignore: &IgnorePatterns,
-    head_files: &HashSet<&str>,
-) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let relative = path.strip_prefix(root).unwrap();
-        // Classify without following symlinks: a symlink (even one pointing at a
-        // directory) is a tracked entry in its own right, never a directory to
-        // recurse into — descending through it would delete the *target's*
-        // contents.
-        let file_type = entry.file_type()?;
-        let is_real_dir = file_type.is_dir();
-        if ignore.is_ignored(relative, is_real_dir) {
-            continue;
-        }
-        if is_real_dir {
-            delete_untracked(&path, root, ignore, head_files)?;
-        } else {
-            let rel_str = relative.to_string_lossy();
-            if !head_files.contains(rel_str.as_ref()) {
-                fs::remove_file(&path)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Remove empty directories (except ignored ones like .oak)
-fn clean_empty_dirs(path: &Path, ignore: &IgnorePatterns) -> Result<()> {
-    fn clean_recursive(dir: &Path, root: &Path, ignore: &IgnorePatterns) -> Result<bool> {
-        let mut is_empty = true;
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let entry_path = entry.path();
-            let relative = entry_path.strip_prefix(root).unwrap();
-            // A symlink counts as content here (and must not be followed): even
-            // a symlink to a directory keeps its parent non-empty and is never
-            // recursed into or `remove_dir`'d.
-            let file_type = entry.file_type()?;
-            let is_real_dir = file_type.is_dir();
-            if ignore.is_ignored(relative, is_real_dir) {
-                is_empty = false;
-                continue;
-            }
-            if is_real_dir {
-                let dir_empty = clean_recursive(&entry_path, root, ignore)?;
-                if dir_empty {
-                    fs::remove_dir(&entry_path).ok();
-                } else {
-                    is_empty = false;
-                }
-            } else {
-                is_empty = false;
-            }
-        }
-        Ok(is_empty)
-    }
-    clean_recursive(path, path, ignore)?;
-    Ok(())
+    crate::materialize::apply_manifest(
+        lock,
+        root,
+        repo,
+        manifest,
+        crate::materialize::ApplyOpts::default(),
+    )
+    .map(|_| ())
 }

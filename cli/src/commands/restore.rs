@@ -3,10 +3,12 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use oak_core::{FileMode, Hash, IgnorePatterns, OakError, Result};
+use oak_core::{Hash, IgnorePatterns, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 
+use crate::materialize::{apply_manifest, ApplyOpts};
 use crate::output;
+use crate::workdir_lock::WorkdirLock;
 
 /// Restore working directory files to their HEAD state (or a specified source)
 pub fn run(
@@ -16,7 +18,7 @@ pub fn run(
     force: bool,
 ) -> Result<()> {
     let ctx = crate::resolve::resolve(cwd)?;
-    let _lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = ctx.work_tree.clone();
     let root = root.as_path();
     let db_path = ctx.db_path()?;
@@ -139,7 +141,7 @@ pub fn run(
             } else if full_target.is_file() {
                 let target_str = target.to_string_lossy();
                 if !head_files.contains(target_str.as_ref()) {
-                    files_to_delete.push(format!("  delete:  {target_str}"));
+                    files_to_delete.push(target_str.into_owned());
                 }
             }
         }
@@ -167,7 +169,7 @@ pub fn run(
     if !files_to_delete.is_empty() {
         println!("Untracked files to delete:");
         for file in &files_to_delete {
-            println!("{file}");
+            println!("  delete:  {file}");
         }
         println!();
     }
@@ -186,49 +188,24 @@ pub fn run(
         }
     }
 
-    for entry in &manifest.entries {
-        if !matches_target(&entry.path) {
-            continue;
-        }
-
-        let file_path = root.join(&entry.path);
-
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let blob = repo
-            .get_blob(&entry.blob_hash)?
-            .ok_or_else(|| OakError::BlobNotFound(entry.blob_hash.to_string()))?;
-
-        // Remove existing file/symlink before writing
-        if file_path.exists() || file_path.is_symlink() {
-            fs::remove_file(&file_path)?;
-        }
-
-        if entry.mode == FileMode::Symlink {
-            let target = String::from_utf8_lossy(&blob.content);
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(target.as_ref(), &file_path)?;
-            #[cfg(not(unix))]
-            fs::write(&file_path, &blob.content)?;
-        } else {
-            fs::write(&file_path, &blob.content)?;
-        }
-        crate::file_permissions::apply_file_permissions(&file_path, entry.mode)?;
-    }
-
-    for entry in &files_to_delete {
-        let file_path_str = entry.trim_start_matches("  delete:  ");
-        let file_path = root.join(file_path_str);
-        if file_path.exists() {
-            fs::remove_file(&file_path)?;
-        }
-    }
-
-    if restore_all {
-        clean_empty_dirs(root, &ignore)?;
-    }
+    // Materialize through the shared materializer: writes every matching
+    // entry, deletes untracked files (matching the path filter), prunes
+    // empty dirs on a whole-tree restore, refreshes the stat cache.
+    apply_manifest(
+        &lock,
+        root,
+        &repo,
+        &manifest,
+        ApplyOpts {
+            filter: if restore_all {
+                None
+            } else {
+                Some(&matches_target as &dyn Fn(&str) -> bool)
+            },
+            clean_empty_dirs: restore_all,
+            ..ApplyOpts::default()
+        },
+    )?;
 
     if source.is_some() {
         output::success(&format!("Restored to {}", &commit_hash.to_string()[..12]));
@@ -261,11 +238,17 @@ fn find_new_files(
         let entry_path = entry.path();
         let relative = entry_path.strip_prefix(root).unwrap();
 
-        if ignore.is_ignored(relative, entry_path.is_dir()) {
+        // Classify without following symlinks: a symlink to a directory
+        // (even one outside the repo) is a single untracked entry, never a
+        // directory to recurse into — descending through it would list (and
+        // later delete) the *target's* contents.
+        let file_type = entry.file_type()?;
+        let is_real_dir = file_type.is_dir();
+        if ignore.is_ignored(relative, is_real_dir) {
             continue;
         }
 
-        if entry_path.is_dir() {
+        if is_real_dir {
             find_new_files(
                 &entry_path,
                 root,
@@ -274,46 +257,12 @@ fn find_new_files(
                 new_files,
                 matches_target,
             )?;
-        } else if entry_path.is_file() {
+        } else {
             let relative_str = relative.to_string_lossy();
             if !head_files.contains(relative_str.as_ref()) && matches_target(&relative_str) {
-                new_files.push(format!("  delete:  {relative_str}"));
+                new_files.push(relative_str.into_owned());
             }
         }
     }
-    Ok(())
-}
-
-/// Remove empty directories (except .oak)
-fn clean_empty_dirs(path: &Path, ignore: &IgnorePatterns) -> Result<()> {
-    fn clean_recursive(dir: &Path, root: &Path, ignore: &IgnorePatterns) -> Result<bool> {
-        let mut is_empty = true;
-
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let entry_path = entry.path();
-            let relative = entry_path.strip_prefix(root).unwrap();
-
-            if ignore.is_ignored(relative, entry_path.is_dir()) {
-                is_empty = false;
-                continue;
-            }
-
-            if entry_path.is_dir() {
-                let dir_empty = clean_recursive(&entry_path, root, ignore)?;
-                if dir_empty {
-                    fs::remove_dir(&entry_path).ok();
-                } else {
-                    is_empty = false;
-                }
-            } else {
-                is_empty = false;
-            }
-        }
-
-        Ok(is_empty)
-    }
-
-    clean_recursive(path, path, ignore)?;
     Ok(())
 }

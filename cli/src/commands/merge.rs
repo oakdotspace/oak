@@ -2,14 +2,16 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
-use oak_core::Repository;
 use oak_core::{
     three_way_merge_manifests, BranchStatus, Commit, FileChange, Hash, IgnorePatterns, Manifest,
     ManifestEntry, MergeConflict, MetadataKey, OakError, Result,
 };
+use oak_core::{Repository, SqliteRepository};
 use serde::Deserialize;
 
+use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
 use crate::output;
+use crate::workdir_lock::WorkdirLock;
 
 /// Merge the current branch into its parent branch.
 ///
@@ -28,13 +30,26 @@ pub async fn run(path: &Path, continue_merge: bool, abort_merge: bool) -> Result
     }
 
     let ctx = crate::resolve::resolve(path)?;
-    let _lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = &ctx.work_tree;
 
     // Check if a merge is already in progress. The merge state files live in
     // the backend's sidecar dir (`.oak/` for sqlite, `.git/oak/` for git).
     if ctx.oak_dir.join("MERGE_HEAD").exists() {
         return Err(OakError::MergeInProgress);
+    }
+
+    // Refuse to merge over uncommitted work. Both merge paths end in a
+    // whole-tree reset (to the merged manifest locally, or to main's new
+    // head after a server squash-merge), which would silently wipe any
+    // uncommitted edits.
+    let (changes, _, _) = super::commit::get_status(path)?;
+    if !changes.is_empty() {
+        return Err(OakError::MergeFailed(
+            "working tree has uncommitted changes — run `oak commit` to keep them \
+             (or `oak reset` to discard them) before merging"
+                .to_string(),
+        ));
     }
 
     let repo = ctx.open()?;
@@ -59,7 +74,17 @@ pub async fn run(path: &Path, continue_merge: bool, abort_merge: bool) -> Result
     // through the server's squash-merge endpoint, where the branch's
     // description becomes the (single) commit message.
     if parent_name == "main" {
-        return merge_to_main_via_server(repo.as_ref(), root, &branch_name).await;
+        // Push the branch first: the server merges *its* copy of the branch,
+        // so `oak commit && oak merge` without a push used to squash-merge a
+        // stale server-side tip and then reset the worktree over the
+        // unpushed commits. A successful push leaves the server's branch
+        // head equal to the local one (the server CAS-checks the expected
+        // head); any push failure aborts the merge. The git backend can't
+        // push (sqlite-only), so it keeps the old behavior.
+        if matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
+            push_branch_for_merge(&ctx, &branch_name).await?;
+        }
+        return merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name).await;
     }
 
     // Get the current branch's head commit
@@ -104,98 +129,27 @@ pub async fn run(path: &Path, continue_merge: bool, abort_merge: bool) -> Result
     )?;
 
     // Pure path-by-path merge — emits clean entries plus a list of conflicts
-    // for the CLI to resolve below (text → marker, binary → keep branch, etc.).
+    // resolved below (text → marker, binary → keep branch, etc.).
     let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
 
     let mut merged_entries = outcome.clean_entries;
-    let mut conflict_paths: Vec<String> = Vec::new();
-    let mut binary_conflict_paths: Vec<String> = Vec::new();
-
-    for MergeConflict {
-        path,
-        branch_entry,
-        parent_entry,
-    } in outcome.conflicts
-    {
-        match (branch_entry, parent_entry) {
-            (Some(be), Some(pe)) => {
-                // Both modified differently
-                let bb = repo
-                    .get_blob(&be.blob_hash)?
-                    .ok_or_else(|| OakError::BlobNotFound(be.blob_hash.to_string()))?;
-                let pb = repo
-                    .get_blob(&pe.blob_hash)?
-                    .ok_or_else(|| OakError::BlobNotFound(pe.blob_hash.to_string()))?;
-                // The base (LCA) version is what makes diffy's 3-way merge
-                // pinpoint just the diverging hunks. If the path didn't
-                // exist in the LCA — added on both sides with different
-                // content — there's no base to diff against, so feed an
-                // empty string and let diffy treat the whole file as the
-                // conflict.
-                let base_text = base_manifest
-                    .entries
-                    .iter()
-                    .find(|e| e.path == path)
-                    .and_then(|e| repo.get_blob(&e.blob_hash).ok().flatten())
-                    .and_then(|b| String::from_utf8(b.content).ok())
-                    .unwrap_or_default();
-
-                let branch_text = String::from_utf8(bb.content.clone());
-                let parent_text = String::from_utf8(pb.content.clone());
-
-                match (branch_text, parent_text) {
-                    (Ok(bt), Ok(pt)) => {
-                        let merged = create_conflict_content(
-                            &base_text,
-                            &bt,
-                            &pt,
-                            &branch_name,
-                            &parent_name,
-                        );
-                        // Both sides editing the same file only means the
-                        // manifest hashes diverge — NOT that the edits collide.
-                        // diffy reconciles non-overlapping hunks cleanly (no
-                        // markers); only flag a conflict when markers survive.
-                        let had_conflict = content_has_conflict_markers(&merged);
-                        let blob_hash = repo.put_blob(merged.into_bytes())?;
-                        merged_entries.push(ManifestEntry {
-                            path: path.clone(),
-                            blob_hash,
-                            mode: be.mode,
-                        });
-                        if had_conflict {
-                            conflict_paths.push(path);
-                        }
-                    }
-                    _ => {
-                        // Binary: keep branch version
-                        merged_entries.push(be);
-                        binary_conflict_paths.push(path);
-                    }
-                }
-            }
-            (Some(be), None) => {
-                // Parent deleted, branch modified
-                merged_entries.push(be);
-                conflict_paths.push(path);
-            }
-            (None, Some(pe)) => {
-                // Branch deleted, parent modified
-                merged_entries.push(pe);
-                conflict_paths.push(path);
-            }
-            (None, None) => {
-                // Both deleted — nothing to add (shouldn't appear in conflicts)
-            }
-        }
-    }
+    let resolution = resolve_conflicts_with_markers(
+        repo.as_ref(),
+        &base_manifest,
+        outcome.conflicts,
+        &branch_name,
+        &parent_name,
+    )?;
+    merged_entries.extend(resolution.entries);
+    let conflict_paths = resolution.conflict_paths;
+    let binary_conflict_paths = resolution.binary_conflict_paths;
 
     let total_conflicts = conflict_paths.len() + binary_conflict_paths.len();
 
     if total_conflicts > 0 {
         // Write conflicted files to working directory
         let merged_manifest = Manifest::new(merged_entries);
-        write_manifest_to_workdir(root, repo.as_ref(), &merged_manifest)?;
+        write_manifest_to_workdir(&lock, root, repo.as_ref(), &merged_manifest)?;
 
         // Save merge state in the backend's sidecar dir.
         let merge_head_path = ctx.oak_dir.join("MERGE_HEAD");
@@ -225,6 +179,7 @@ pub async fn run(path: &Path, continue_merge: bool, abort_merge: bool) -> Result
     // No conflicts - complete the merge
     let merged_manifest = Manifest::new(merged_entries);
     complete_merge(
+        &lock,
         repo.as_ref(),
         root,
         &branch_name,
@@ -235,6 +190,152 @@ pub async fn run(path: &Path, continue_merge: bool, abort_merge: bool) -> Result
     )?;
 
     Ok(())
+}
+
+/// Resolution of the per-path conflicts a manifest-level 3-way merge emitted,
+/// using the CLI's policy: text conflicts get diffy conflict markers (and only
+/// count as conflicts when markers actually survive — non-overlapping edits
+/// merge clean), binary conflicts keep the branch version, modify/delete keeps
+/// the surviving side. Shared by `oak merge` and `oak pull`'s sync phase so
+/// the two can't drift.
+pub(crate) struct ConflictResolution {
+    pub entries: Vec<ManifestEntry>,
+    pub conflict_paths: Vec<String>,
+    pub binary_conflict_paths: Vec<String>,
+}
+
+pub(crate) fn resolve_conflicts_with_markers(
+    repo: &dyn Repository,
+    base_manifest: &Manifest,
+    conflicts: Vec<MergeConflict>,
+    branch_name: &str,
+    parent_name: &str,
+) -> Result<ConflictResolution> {
+    let mut entries: Vec<ManifestEntry> = Vec::new();
+    let mut conflict_paths: Vec<String> = Vec::new();
+    let mut binary_conflict_paths: Vec<String> = Vec::new();
+
+    for MergeConflict {
+        path,
+        branch_entry,
+        parent_entry,
+    } in conflicts
+    {
+        match (branch_entry, parent_entry) {
+            (Some(be), Some(pe)) => {
+                // Both modified differently
+                let bb = repo
+                    .get_blob(&be.blob_hash)?
+                    .ok_or_else(|| OakError::BlobNotFound(be.blob_hash.to_string()))?;
+                let pb = repo
+                    .get_blob(&pe.blob_hash)?
+                    .ok_or_else(|| OakError::BlobNotFound(pe.blob_hash.to_string()))?;
+                // The base (LCA) version is what makes diffy's 3-way merge
+                // pinpoint just the diverging hunks. If the path didn't
+                // exist in the LCA — added on both sides with different
+                // content — there's no base to diff against, so feed an
+                // empty string and let diffy treat the whole file as the
+                // conflict.
+                let base_text = base_manifest
+                    .entries
+                    .iter()
+                    .find(|e| e.path == path)
+                    .and_then(|e| repo.get_blob(&e.blob_hash).ok().flatten())
+                    .and_then(|b| String::from_utf8(b.content).ok())
+                    .unwrap_or_default();
+
+                let branch_text = String::from_utf8(bb.content.clone());
+                let parent_text = String::from_utf8(pb.content.clone());
+
+                match (branch_text, parent_text) {
+                    (Ok(bt), Ok(pt)) => {
+                        let merged =
+                            create_conflict_content(&base_text, &bt, &pt, branch_name, parent_name);
+                        // Both sides editing the same file only means the
+                        // manifest hashes diverge — NOT that the edits collide.
+                        // diffy reconciles non-overlapping hunks cleanly (no
+                        // markers); only flag a conflict when markers survive.
+                        let had_conflict = content_has_conflict_markers(&merged);
+                        let blob_hash = repo.put_blob(merged.into_bytes())?;
+                        entries.push(ManifestEntry {
+                            path: path.clone(),
+                            blob_hash,
+                            mode: be.mode,
+                        });
+                        if had_conflict {
+                            conflict_paths.push(path);
+                        }
+                    }
+                    _ => {
+                        // Binary: keep branch version
+                        entries.push(be);
+                        binary_conflict_paths.push(path);
+                    }
+                }
+            }
+            (Some(be), None) => {
+                // Parent deleted, branch modified
+                entries.push(be);
+                conflict_paths.push(path);
+            }
+            (None, Some(pe)) => {
+                // Branch deleted, parent modified
+                entries.push(pe);
+                conflict_paths.push(path);
+            }
+            (None, None) => {
+                // Both deleted — nothing to add (shouldn't appear in conflicts)
+            }
+        }
+    }
+
+    Ok(ConflictResolution {
+        entries,
+        conflict_paths,
+        binary_conflict_paths,
+    })
+}
+
+/// Push the current branch before a server-side squash-merge, so the server
+/// merges the tip we actually have. Pushing also guarantees the server's
+/// branch head equals the local one on return: the push protocol CAS-checks
+/// the expected branch head and errors on divergence, and that error aborts
+/// the merge.
+async fn push_branch_for_merge(ctx: &crate::resolve::RepoContext, branch_name: &str) -> Result<()> {
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let remote = repo.get_metadata(MetadataKey::RemoteUrl)?.ok_or_else(|| {
+        OakError::Server(
+            "Repository has no remote configured. Run `oak push` to link it to a server."
+                .to_string(),
+        )
+    })?;
+    let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
+        OakError::Server(
+            "Repository isn't linked to an organization yet. Run `oak push` first.".to_string(),
+        )
+    })?;
+    let repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
+        OakError::Server(
+            "Repository metadata missing repo name; re-clone with `oak clone <org>/<repo>`."
+                .to_string(),
+        )
+    })?;
+    let api_key = std::env::var("OAK_API_KEY")
+        .ok()
+        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
+        .or_else(|| super::credentials::get_token_for_server(&remote));
+
+    super::push::push_async(
+        &repo,
+        &ctx.work_tree,
+        &remote,
+        &owner,
+        &repo_name,
+        Some(branch_name),
+        false,
+        api_key.as_deref(),
+    )
+    .await
 }
 
 /// 3-way line merge of `branch_text` and `parent_text` against the common
@@ -362,45 +463,36 @@ fn collect_ancestors(repo: &dyn Repository, branch_name: &str) -> Result<Vec<Has
     }
 }
 
-/// Write manifest files to the working directory
+/// Write manifest files to the working directory without deleting anything —
+/// the conflict write-out. Untracked files and paths outside the manifest are
+/// left alone (the user resolves conflicts in place and then `--continue`s).
+/// Routed through the shared materializer, which also refreshes the stat
+/// cache for every file written so a `oak status` run between writing the
+/// conflicted tree and `--continue` doesn't trust a stale row.
 pub(crate) fn write_manifest_to_workdir(
+    lock: &WorkdirLock,
     root: &Path,
     repo: &dyn Repository,
     manifest: &Manifest,
 ) -> Result<()> {
-    // Refresh the stat cache for every file we write so a `oak status` run
-    // between writing the conflicted tree and `--continue` doesn't trust a
-    // stale row (another branch's version of the path) and report — or later
-    // record — a foreign blob. Upsert-only, no pruning: this writes the merged
-    // tree but deletes nothing, so untouched paths' rows stay valid. The
-    // `--continue` scan re-hashes from disk regardless (`scan_working_dir_no_cache`).
-    let mut cache_upserts = Vec::new();
-    for entry in &manifest.entries {
-        let file_path = root.join(&entry.path);
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Some(blob) = repo.get_blob(&entry.blob_hash)? {
-            fs::write(&file_path, &blob.content)?;
-            crate::file_permissions::apply_file_permissions(&file_path, entry.mode)?;
-            if entry.mode != oak_core::FileMode::Symlink {
-                if let Some(u) = crate::commands::commit::stat_cache_upsert(
-                    &entry.path,
-                    &file_path,
-                    &entry.blob_hash,
-                ) {
-                    cache_upserts.push(u);
-                }
-            }
-        }
-    }
-    repo.update_stat_cache(&cache_upserts, &[])?;
-    Ok(())
+    apply_manifest(
+        lock,
+        root,
+        repo,
+        manifest,
+        ApplyOpts {
+            delete: DeleteScope::Nothing,
+            clean_empty_dirs: false,
+            ..ApplyOpts::default()
+        },
+    )
+    .map(|_| ())
 }
 
 /// Complete the merge: create commit, update heads, close branch, switch
 #[allow(clippy::too_many_arguments)]
 fn complete_merge(
+    lock: &WorkdirLock,
     repo: &dyn Repository,
     root: &Path,
     branch_name: &str,
@@ -466,8 +558,7 @@ fn complete_merge(
     repo.set_current_branch(parent_name)?;
 
     // Update working directory to merged state
-    let ignore = IgnorePatterns::new(root)?;
-    crate::commands::reset::reset_to_manifest(root, repo, merged_manifest, &ignore)?;
+    crate::commands::reset::reset_to_manifest(lock, root, repo, merged_manifest)?;
 
     output::success(&format!(
         "Merged '{}{}{}' into '{}{}{}'",
@@ -498,6 +589,7 @@ fn complete_merge(
 /// Continue a merge after conflicts have been resolved
 fn merge_continue(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = &ctx.work_tree;
     let repo = ctx.open()?;
 
@@ -548,6 +640,7 @@ fn merge_continue(path: &Path) -> Result<()> {
     let branch_head = repo.get_branch_head(&branch_name)?;
 
     complete_merge(
+        &lock,
         repo.as_ref(),
         root,
         &branch_name,
@@ -567,6 +660,7 @@ fn merge_continue(path: &Path) -> Result<()> {
 /// Abort a merge in progress
 fn merge_abort(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = &ctx.work_tree;
     let repo = ctx.open()?;
 
@@ -595,8 +689,7 @@ fn merge_abort(path: &Path) -> Result<()> {
         let manifest = repo
             .get_manifest(&commit.manifest_hash)?
             .unwrap_or_else(Manifest::empty);
-        let ignore = IgnorePatterns::new(root)?;
-        crate::commands::reset::reset_to_manifest(root, repo.as_ref(), &manifest, &ignore)?;
+        crate::commands::reset::reset_to_manifest(&lock, root, repo.as_ref(), &manifest)?;
     }
 
     // Clean up merge state files
@@ -685,6 +778,7 @@ struct MergeResponse {
 /// file" on the next `oak sync` because the LCA finder couldn't locate
 /// a common ancestor.
 pub(crate) async fn merge_to_main_via_server(
+    lock: &WorkdirLock,
     repo: &dyn Repository,
     root: &Path,
     branch_name: &str,
@@ -823,8 +917,7 @@ pub(crate) async fn merge_to_main_via_server(
     if let Some(ref head) = new_main_head {
         if let Some(commit) = repo.get_commit(head)? {
             if let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? {
-                let ignore = IgnorePatterns::new(root)?;
-                crate::commands::reset::reset_to_manifest(root, repo, &manifest, &ignore)?;
+                crate::commands::reset::reset_to_manifest(lock, root, repo, &manifest)?;
             }
         }
     }
@@ -884,6 +977,7 @@ pub(crate) enum RemoteMergeReconcileScope<'a> {
 /// it. Clean worktrees are reset to main; dirty worktrees are left untouched so
 /// uncommitted edits move onto the fresh branch instead of being discarded.
 pub(crate) fn apply_remote_merge_reconcile(
+    lock: &WorkdirLock,
     repo: &dyn Repository,
     root: &Path,
     working_tree_clean: bool,
@@ -922,8 +1016,7 @@ pub(crate) fn apply_remote_merge_reconcile(
     repo.reconcile_remote_merge_branch_state(&branch_name, &new_br, &main_head)?;
 
     if let Some(main_manifest) = main_manifest {
-        let ignore = IgnorePatterns::new(root)?;
-        crate::commands::reset::reset_to_manifest(root, repo, &main_manifest, &ignore)?;
+        crate::commands::reset::reset_to_manifest(lock, root, repo, &main_manifest)?;
     }
 
     Ok(Some(RemoteMergeReconcile {
@@ -1186,9 +1279,8 @@ mod tests {
         repo.set_branch_head("feature", &feature_head).unwrap();
         repo.set_head(&feature_head).unwrap();
 
-        let ignore = IgnorePatterns::new(&root).unwrap();
-        crate::commands::reset::reset_to_manifest(&root, &repo, &feature_manifest, &ignore)
-            .unwrap();
+        let lock = crate::workdir_lock::WorkdirLock::acquire(temp.path()).unwrap();
+        crate::commands::reset::reset_to_manifest(&lock, &root, &repo, &feature_manifest).unwrap();
 
         let main_after_web_merge = repo
             .put_commit(
@@ -1213,7 +1305,7 @@ mod tests {
         let plan = plan_remote_merge_reconcile(&repo, RemoteMergeReconcileScope::CurrentBranch)
             .unwrap()
             .expect("current branch should reconcile after remote merge");
-        let reconciled = apply_remote_merge_reconcile(&repo, &root, true, plan)
+        let reconciled = apply_remote_merge_reconcile(&lock, &repo, &root, true, plan)
             .unwrap()
             .expect("planned reconciliation should rotate branches");
 
@@ -1511,7 +1603,8 @@ mod tests {
         )
         .unwrap()
         .expect("pull should reconcile a branch that was open before server marked it closed");
-        let reconciled = apply_remote_merge_reconcile(&repo, &root, true, plan)
+        let lock = crate::workdir_lock::WorkdirLock::acquire(temp.path()).unwrap();
+        let reconciled = apply_remote_merge_reconcile(&lock, &repo, &root, true, plan)
             .unwrap()
             .expect("planned pull reconciliation should rotate branches");
 

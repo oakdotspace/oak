@@ -4,6 +4,7 @@
 
 pub mod commands;
 pub mod file_permissions;
+pub mod materialize;
 pub mod output;
 pub mod pathutil;
 pub mod resolve;

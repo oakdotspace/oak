@@ -77,7 +77,8 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
                 // `git_clone::run`.
                 if let Some(commit) = repo.get_commit(&tip)? {
                     if let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? {
-                        crate::commands::switch::update_working_dir(path, &repo, &manifest)?;
+                        let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir)?;
+                        crate::commands::switch::update_working_dir(&lock, path, &repo, &manifest)?;
                     }
                 }
             }

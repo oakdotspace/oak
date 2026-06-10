@@ -274,6 +274,7 @@ fn replay_onto(
 
 /// Result of applying a plan: `(branch_name, new_tip)` per non-empty segment.
 fn apply_plan(
+    lock: &crate::workdir_lock::WorkdirLock,
     repo: &dyn Repository,
     root: &Path,
     source_branch: &str,
@@ -397,7 +398,7 @@ fn apply_plan(
             let manifest = repo
                 .get_manifest(&commit.manifest_hash)?
                 .unwrap_or_else(Manifest::empty);
-            super::switch::update_working_dir(root, repo, &manifest)?;
+            super::switch::update_working_dir(lock, root, repo, &manifest)?;
             repo.set_head(tip)?;
         }
     }
@@ -498,7 +499,16 @@ pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bo
         return Ok(());
     }
 
-    let results = apply_plan(repo_ref, &root, &branch, &history, &plan, editing_current)?;
+    let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+    let results = apply_plan(
+        &lock,
+        repo_ref,
+        &root,
+        &branch,
+        &history,
+        &plan,
+        editing_current,
+    )?;
     let split_count = results.len().saturating_sub(1);
     output::success(&format!(
         "Rewrote '{branch}'{}.",

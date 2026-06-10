@@ -1,16 +1,17 @@
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use oak_core::{
     reassemble_chunks, Blob, Branch, BranchStatus, ChangeType, ChunkInfo, Commit, FileChange, Hash,
-    MetadataKey, OakError, Result,
+    Manifest, MetadataKey, OakError, Result,
 };
 use oak_core::{Repository, SqliteRepository};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope, MissingBlobs};
 use crate::output;
+use crate::workdir_lock::WorkdirLock;
 
 /// Default number of concurrent chunk downloads.
 ///
@@ -682,7 +683,7 @@ fn current_open_branch_name(path: &Path) -> Result<Option<String>> {
 /// `oak pull` before `oak sync` was folded in.
 pub async fn fetch_current_branch(path: &Path, remote_url: &str, force: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
-    let _lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+    let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
     let db_path = ctx.db_path()?;
     let work_tree = ctx.work_tree.clone();
     let repo = SqliteRepository::open(&db_path)?;
@@ -707,6 +708,7 @@ pub async fn fetch_current_branch(path: &Path, remote_url: &str, force: bool) ->
     let (owner, repo_name) = super::read_repo_identity(&repo)?;
 
     pull_async(
+        &lock,
         &repo,
         remote_url,
         &format!("{owner}/{repo_name}/pull"),
@@ -723,6 +725,7 @@ pub async fn fetch_current_branch(path: &Path, remote_url: &str, force: bool) ->
 /// `endpoint_pull_path` is e.g. "repos/my-repo/pull".
 #[allow(clippy::too_many_arguments)]
 pub async fn pull_async(
+    lock: &WorkdirLock,
     repo: &SqliteRepository,
     remote: &str,
     endpoint_pull_path: &str,
@@ -990,9 +993,10 @@ pub async fn pull_async(
         repo.set_head(head)?;
     }
 
-    // Update working directory to match new head
+    // Update working directory to match new head, applying upstream
+    // deletions relative to the pre-pull head.
     if let Some(ref head) = new_head {
-        update_working_dir(work_tree, repo, head)?;
+        update_working_dir(lock, work_tree, repo, local_head, head)?;
     }
 
     output::success(&format!("Pulled {} commit(s)", pull_resp.commits.len()));
@@ -1000,8 +1004,20 @@ pub async fn pull_async(
     Ok(())
 }
 
-/// Update working directory to match the given commit.
-fn update_working_dir(path: &Path, repo: &SqliteRepository, head: &Hash) -> Result<()> {
+/// Update working directory to match the given commit, treating the pull as a
+/// fast-forward from `old_head`: every manifest entry of `head` is written,
+/// and any path tracked at `old_head` but absent from `head` — a deletion
+/// that happened upstream — is removed from disk (and from the stat cache).
+/// The user's untracked files are preserved. Without the deletion pass, a
+/// file deleted upstream stayed on disk and, because Oak commits are
+/// whole-worktree snapshots, silently resurrected on the next `oak commit`.
+pub(crate) fn update_working_dir(
+    lock: &WorkdirLock,
+    path: &Path,
+    repo: &SqliteRepository,
+    old_head: Option<&Hash>,
+    head: &Hash,
+) -> Result<()> {
     let commit = repo
         .get_commit(head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
@@ -1010,37 +1026,32 @@ fn update_working_dir(path: &Path, repo: &SqliteRepository, head: &Hash) -> Resu
         .get_manifest(&commit.manifest_hash)?
         .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))?;
 
+    // The pre-pull head's manifest drives the deletion diff. Tolerant
+    // lookups: a missing old commit/manifest just means no tracked
+    // deletions to apply (e.g. a fresh clone).
+    let old_manifest = match old_head {
+        Some(h) => match repo.get_commit(h)? {
+            Some(c) => repo
+                .get_manifest(&c.manifest_hash)?
+                .unwrap_or_else(Manifest::empty),
+            None => Manifest::empty(),
+        },
+        None => Manifest::empty(),
+    };
+
     let allow_partial = std::env::var("OAK_ALLOW_PARTIAL_CLONE")
         .ok()
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
-    let mut skipped: Vec<String> = Vec::new();
-    // Fresh stat-cache rows for the files we write, so the cache reflects the
-    // pulled content instead of a stale row from another branch's version of
-    // the path (which a later scan would otherwise trust and record as a
-    // foreign blob). `update_working_dir` only writes — it never deletes — so
-    // these are applied with no pruning below.
-    let mut cache_upserts = Vec::new();
 
-    for entry in &manifest.entries {
-        let file_path = path.join(&entry.path);
-
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        // Same rationale as `clone_repo`'s `write_working_directory`:
-        // a silent skip on a missing blob produces a partial working
-        // tree that masquerades as "everything modified" in `oak status`.
-        // Surface the gap as a hard error instead — unless the operator
-        // opts into a partial pull with OAK_ALLOW_PARTIAL_CLONE=1 to
-        // recover from a server in a broken state.
-        let blob = match repo.get_blob(&entry.blob_hash)? {
-            Some(b) => b,
-            None if allow_partial => {
-                skipped.push(entry.path.clone());
-                continue;
-            }
-            None => {
+    // Same rationale as `clone_repo`'s `write_working_directory`: a silent
+    // skip on a missing blob produces a partial working tree that
+    // masquerades as "everything modified" in `oak status`. Surface the gap
+    // as a hard error instead — unless the operator opts into a partial pull
+    // with OAK_ALLOW_PARTIAL_CLONE=1 to recover from a server in a broken
+    // state. Checked up front so the error fires before any file is touched.
+    if !allow_partial {
+        for entry in &manifest.entries {
+            if !repo.has_blob(&entry.blob_hash)? {
                 return Err(OakError::Server(format!(
                     "pull is missing blob {} for '{}'. The server didn't ship \
                      this blob's bytes — check `blob_chunks` / R2 state for \
@@ -1049,32 +1060,34 @@ fn update_working_dir(path: &Path, repo: &SqliteRepository, head: &Hash) -> Resu
                     entry.blob_hash, entry.path,
                 )));
             }
-        };
-        crate::commands::switch::materialize_path(&file_path, entry.mode, &blob.content)?;
-        if entry.mode != oak_core::FileMode::Symlink {
-            if let Some(u) = crate::commands::commit::stat_cache_upsert(
-                &entry.path,
-                &file_path,
-                &entry.blob_hash,
-            ) {
-                cache_upserts.push(u);
-            }
         }
     }
 
-    if !skipped.is_empty() {
+    let report = apply_manifest(
+        lock,
+        path,
+        repo,
+        &manifest,
+        ApplyOpts {
+            delete: DeleteScope::TrackedRemoved { old: &old_manifest },
+            missing_blobs: if allow_partial {
+                MissingBlobs::Skip
+            } else {
+                MissingBlobs::Error
+            },
+            ..ApplyOpts::default()
+        },
+    )?;
+
+    if !report.skipped.is_empty() {
         output::warning(&format!(
             "OAK_ALLOW_PARTIAL_CLONE: skipped {} missing file(s):",
-            skipped.len()
+            report.skipped.len()
         ));
-        for p in &skipped {
+        for p in &report.skipped {
             output::warning(&format!("  - {p}"));
         }
     }
-
-    // Upsert-only (no pruning): this materializer writes files but doesn't
-    // delete any, so rows for paths we didn't touch stay valid.
-    repo.update_stat_cache(&cache_upserts, &[])?;
 
     Ok(())
 }

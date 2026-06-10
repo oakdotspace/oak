@@ -1174,7 +1174,14 @@ async fn push_async_with_endpoint(
                 .and_then(|b| b.parent_branch)
                 .is_some_and(|p| p == "main");
             if parented_on_main {
-                if is_interactive() {
+                // The merge resets the working tree, so it needs the workdir
+                // lock. If another oak process already owns it — typically the
+                // `oak merge` that initiated this very push — that process is
+                // about to merge itself, so skip the offer entirely.
+                let lock = crate::resolve::resolve(work_tree)
+                    .ok()
+                    .and_then(|ctx| crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir).ok());
+                if let Some(lock) = lock.filter(|_| is_interactive()) {
                     let prompt = format!(
                         "Land '{name}' on main now? Otherwise the repo will look empty in the web UI until you run `oak merge`."
                     );
@@ -1184,9 +1191,10 @@ async fn push_async_with_endpoint(
                         .interact()
                         .unwrap_or(false);
                     if confirm {
-                        super::merge::merge_to_main_via_server(repo, work_tree, name).await?;
+                        super::merge::merge_to_main_via_server(&lock, repo, work_tree, name)
+                            .await?;
                     }
-                } else {
+                } else if !is_interactive() {
                     output::info(
                         "Run `oak merge` to land this on main — otherwise the repo will look empty in the web UI.",
                     );

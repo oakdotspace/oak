@@ -139,7 +139,10 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
             // leftovers (submodule dirs, empty dirs), leaving status clean.
             if let Some(commit) = oak_repo.get_commit(&tip)? {
                 if let Some(manifest) = oak_repo.get_manifest(&commit.manifest_hash)? {
-                    crate::commands::switch::update_working_dir(&full_dest, &oak_repo, &manifest)?;
+                    let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir)?;
+                    crate::commands::switch::update_working_dir(
+                        &lock, &full_dest, &oak_repo, &manifest,
+                    )?;
                 }
             }
         }

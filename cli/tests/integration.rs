@@ -106,10 +106,17 @@ fn seed_main_commit(repo: &SqliteRepository, path: &str, content: &str) -> oak_c
     commit.hash
 }
 
+/// Materialize a manifest into `dir`, acquiring the workdir lock the shared
+/// materializer requires as a witness.
+fn update_working_dir(dir: &Path, repo: &SqliteRepository, manifest: &oak_core::Manifest) {
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&dir.join(".oak")).unwrap();
+    oak_cli::commands::switch::update_working_dir(&lock, dir, repo, manifest).unwrap();
+}
+
 fn materialize_commit(dir: &Path, repo: &SqliteRepository, hash: &oak_core::Hash) {
     let commit = repo.get_commit(hash).unwrap().unwrap();
     let manifest = repo.get_manifest(&commit.manifest_hash).unwrap().unwrap();
-    oak_cli::commands::switch::update_working_dir(dir, repo, &manifest).unwrap();
+    update_working_dir(dir, repo, &manifest);
 }
 
 #[test]
@@ -725,7 +732,7 @@ fn test_switch_create_without_name_creates_generated_branch_from_main_head() {
     repo.set_branch_head("old-work", &old_commit.hash).unwrap();
     repo.set_current_branch("old-work").unwrap();
     repo.set_head(&old_commit.hash).unwrap();
-    oak_cli::commands::switch::update_working_dir(temp.path(), &repo, &old_manifest).unwrap();
+    update_working_dir(temp.path(), &repo, &old_manifest);
     drop(repo);
 
     oak_cli::commands::switch::fresh(temp.path(), WorktreePolicy::Carry).unwrap();
@@ -1128,7 +1135,7 @@ fn test_switch_create_named_branch_uses_main_head() {
     repo.set_branch_head("old-work", &old_commit.hash).unwrap();
     repo.set_current_branch("old-work").unwrap();
     repo.set_head(&old_commit.hash).unwrap();
-    oak_cli::commands::switch::update_working_dir(temp.path(), &repo, &old_manifest).unwrap();
+    update_working_dir(temp.path(), &repo, &old_manifest);
     drop(repo);
 
     oak_cli::commands::switch::create(temp.path(), "named-work", WorktreePolicy::Carry).unwrap();
