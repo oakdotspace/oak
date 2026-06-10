@@ -181,19 +181,18 @@ pub async fn push_async(
 /// Send a branch-metadata-only push — no commits, no blobs, no trees,
 /// just the `BranchPushData` payload so the server upserts the branch
 /// row with the current description / parent / status. Used by
-/// `oak desc` inside a mount, where we want the new description to land
-/// on the server immediately rather than waiting for the next push with
-/// real commits. The server's push handler is already shaped to accept
-/// this (`PushRequest.commits = []` is fine; see the push handler in
-/// `crates/oak-server/src/api/repos.rs`, which calls `store_branch`
-/// regardless of whether any commits accompany the payload).
+/// `oak desc` (both the mount path and plain workdirs), where we want
+/// the new description to land on the server immediately rather than
+/// waiting for the next push with real commits — a commit-less
+/// `oak push` returns "Already up to date" before sending the branch
+/// row, so a desc-only change would otherwise never sync.
 ///
 /// Returns `Ok(())` when the server accepts the update. The caller is
 /// responsible for translating network / auth failures into a friendly
 /// "saved locally, retry with `oak push`" message — we want the local
 /// description change to be durable even if this round-trip fails.
 pub async fn push_branch_metadata(
-    repo: &SqliteRepository,
+    repo: &dyn Repository,
     remote: &str,
     owner: &str,
     repo_name: &str,
@@ -235,6 +234,16 @@ pub async fn push_branch_metadata(
     if !resp.status().is_success() {
         let err_text = resp.text().await.unwrap_or_default();
         return Err(OakError::Server(err_text));
+    }
+    // The push endpoint signals rejection as HTTP 200 + `success: false`
+    // (e.g. the conflict check), so an OK status alone doesn't mean the
+    // branch row landed.
+    let body: PushResponse = resp
+        .json()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !body.success {
+        return Err(OakError::Server(body.message));
     }
     Ok(())
 }

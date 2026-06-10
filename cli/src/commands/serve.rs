@@ -63,6 +63,7 @@ struct ServeState {
 /// A handler error that renders as `(status, {"error": ...})` — the same JSON
 /// error shape the hosted server uses, so the CLI's existing error parsing
 /// works unchanged.
+#[derive(Debug)]
 struct ServeError {
     status: StatusCode,
     message: String,
@@ -341,7 +342,14 @@ async fn push(
         // Optimistic-concurrency check (skipped on --force). Mirrors the hosted
         // server: a per-branch fast-forward/idempotent check when the push
         // carries branch metadata, else the legacy global-head check.
-        if !req.force {
+        //
+        // A push with no commits at all is exempt: that's the metadata-only
+        // shape `push_branch_metadata` sends for `oak desc` — it upserts the
+        // branch row and moves no heads, so there is nothing to CAS against.
+        // Running it through the head checks below would reject every
+        // description-only sync with a bogus "remote head has changed".
+        let metadata_only = req.branch.is_some() && req.commits.is_empty();
+        if !req.force && !metadata_only {
             let conflicted = if let Some(branch_data) = &req.branch {
                 let pushed: HashSet<&str> = req
                     .commits
@@ -389,7 +397,11 @@ async fn push(
             }
         }
 
-        // Branch metadata.
+        // Branch metadata. `store_branch` is insert-if-absent by design
+        // (callers all over the CLI rely on it never clobbering an existing
+        // row), so for a row that already exists the pushed description and
+        // status must be applied explicitly — otherwise a re-push or a
+        // metadata-only `oak desc` sync is silently ignored.
         if let Some(bd) = &req.branch {
             let branch = Branch {
                 name: bd.name.clone(),
@@ -399,6 +411,10 @@ async fn push(
                 created_at: parse_ts(&bd.created_at)?,
             };
             repo.store_branch(&branch)?;
+            if let Some(desc) = &bd.description {
+                repo.update_branch_description(&bd.name, desc)?;
+            }
+            repo.update_branch_status(&bd.name, BranchStatus::from_db_str(&bd.status))?;
         }
 
         // Tree objects.
@@ -824,4 +840,138 @@ pub async fn run(dir: PathBuf, port: u16, token: Option<String>) -> Result<()> {
         .await
         .map_err(|e| OakError::Server(format!("server error: {e}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use oak_core::protocol::BranchPushData;
+    use oak_core::{Branch, Commit};
+
+    /// Spin the real router on an ephemeral port; returns its base URL.
+    async fn spawn_server(root: PathBuf) -> String {
+        let state = ServeState { root, token: None };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// Seed `oak/oak` with one branch holding one commit, mirroring a repo
+    /// that has already received a real push. Returns the branch head.
+    fn seed_branch(root: &Path, branch: &str, desc: &str) -> Hash {
+        let repo = open_for_write(root, "oak", "oak").unwrap();
+        repo.store_branch(&Branch::new(
+            branch.to_string(),
+            Some(desc.to_string()),
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        let manifest_hash = repo.put_manifest(Vec::new()).unwrap();
+        let commit = Commit::new(
+            branch.to_string(),
+            None,
+            None,
+            manifest_hash,
+            "tester".to_string(),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let head = commit.hash.clone();
+        repo.store_commit(&commit).unwrap();
+        repo.set_branch_head(branch, &head).unwrap();
+        repo.set_head(&head).unwrap();
+        head
+    }
+
+    fn metadata_only_push(branch: &str, desc: &str) -> PushRequest {
+        PushRequest {
+            expected_head: None,
+            expected_branch_head: None,
+            force: false,
+            branch: Some(BranchPushData {
+                name: branch.to_string(),
+                description: Some(desc.to_string()),
+                parent_branch: Some("main".to_string()),
+                status: "open".to_string(),
+                created_at: Utc::now().to_rfc3339(),
+            }),
+            commits: Vec::new(),
+            blobs: Vec::new(),
+            trees: Vec::new(),
+        }
+    }
+
+    /// The `oak desc` sync shape: no commits, `expected_head: None`. Must be
+    /// accepted (not "Conflict: remote head has changed"), must update the
+    /// branch description, and must NOT move the branch head — the hosted
+    /// server regressed on both halves of this at one point.
+    #[tokio::test(flavor = "current_thread")]
+    async fn metadata_only_push_updates_description_without_moving_head() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let head = seed_branch(&root, "feature-x", "old desc");
+        let base = spawn_server(root.clone()).await;
+
+        let resp: PushResponse = reqwest::Client::new()
+            .post(format!("{base}/api/oak/oak/push"))
+            .json(&metadata_only_push("feature-x", "new desc"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            resp.success,
+            "metadata-only push rejected: {}",
+            resp.message
+        );
+
+        let repo = open_for_write(&root, "oak", "oak").unwrap();
+        let br = repo.get_branch("feature-x").unwrap().unwrap();
+        assert_eq!(br.description.as_deref(), Some("new desc"));
+        assert_eq!(
+            repo.get_branch_head("feature-x").unwrap(),
+            Some(head),
+            "a commit-less push must never move a branch head"
+        );
+    }
+
+    /// `store_branch` is insert-if-absent; the push handler must still apply
+    /// a changed description on every push, not only the first.
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeated_metadata_pushes_upsert_the_description() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        seed_branch(&root, "feature-y", "v1");
+        let base = spawn_server(root.clone()).await;
+
+        let client = reqwest::Client::new();
+        for desc in ["v2", "v3"] {
+            let resp: PushResponse = client
+                .post(format!("{base}/api/oak/oak/push"))
+                .json(&metadata_only_push("feature-y", desc))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(
+                resp.success,
+                "push of desc {desc:?} rejected: {}",
+                resp.message
+            );
+        }
+
+        let repo = open_for_write(&root, "oak", "oak").unwrap();
+        let br = repo.get_branch("feature-y").unwrap().unwrap();
+        assert_eq!(br.description.as_deref(), Some("v3"));
+    }
 }

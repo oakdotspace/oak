@@ -150,3 +150,21 @@ fn held_workdir_lock_exits_with_retryable_lock_code() {
         stderr(&out)
     );
 }
+
+/// A filename the tree format cannot represent (`\n` is a tree-encoding
+/// delimiter) is a usage error, not a generic failure: exit code 2 so an
+/// unattended agent can tell "fix your input" from "something broke".
+#[test]
+fn hostile_filename_commit_exits_with_usage_code() {
+    let temp = fixture_repo();
+    std::fs::write(temp.path().join("a\nb.txt"), "x\n").unwrap();
+
+    let out = oak(temp.path(), &["commit"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "InvalidPath should map to the usage exit code\nstderr:\n{}",
+        stderr(&out)
+    );
+}

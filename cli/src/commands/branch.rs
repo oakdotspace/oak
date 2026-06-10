@@ -354,7 +354,7 @@ pub fn edit_branch(path: &Path, name: &str, description: &str) -> Result<()> {
 }
 
 /// Edit the current branch's description.
-pub fn edit_current_branch(path: &Path, description: &str) -> Result<()> {
+pub async fn edit_current_branch(path: &Path, description: &str) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let name = repo.get_current_branch_name()?.ok_or_else(|| {
@@ -375,7 +375,49 @@ pub fn edit_current_branch(path: &Path, description: &str) -> Result<()> {
 
     output::success(&format!("Updated description for branch '{name}'"));
 
+    sync_description_to_server(repo.as_ref(), &name).await;
+
     Ok(())
+}
+
+/// Best-effort sync of a branch's row to the server, mirroring what
+/// `oak desc` inside a mount already does. Without this, a description
+/// set after the last push never leaves the machine: a commit-less
+/// `oak push` returns "Already up to date" before sending branch
+/// metadata, so the squash-merge message would silently be missing
+/// server-side. No-op when the repo has no remote configured; warns
+/// (never errors) on network/auth failure so the local update always
+/// sticks.
+async fn sync_description_to_server(repo: &dyn oak_core::Repository, branch_name: &str) {
+    let Ok(Some(remote)) = repo.get_metadata(MetadataKey::RemoteUrl) else {
+        return;
+    };
+    let Ok(Some(owner)) = repo.get_metadata(MetadataKey::RepoOwner) else {
+        return;
+    };
+    let Ok(Some(repo_name)) = repo.get_metadata(MetadataKey::RepoName) else {
+        return;
+    };
+    let token = std::env::var("OAK_API_KEY")
+        .ok()
+        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
+        .or_else(|| super::credentials::get_token_for_server(&remote));
+
+    match super::push::push_branch_metadata(
+        repo,
+        &remote,
+        &owner,
+        &repo_name,
+        branch_name,
+        token.as_deref(),
+    )
+    .await
+    {
+        Ok(()) => output::success("Description synced to server"),
+        Err(e) => output::warning(&format!(
+            "Saved locally but couldn't sync to server: {e}. Run `oak push` to retry."
+        )),
+    }
 }
 
 #[derive(Deserialize)]

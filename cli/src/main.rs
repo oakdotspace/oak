@@ -826,7 +826,7 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
     use oak_core::OakError;
 
     match err {
-        OakError::InvalidArgument(_) => 2,
+        OakError::InvalidArgument(_) | OakError::InvalidPath(_) => 2,
         OakError::RepoLocked => 3,
         OakError::DirtyWorkingTree(_) | OakError::UncommittedChanges => 4,
         OakError::ConflictDetected | OakError::MergeConflict(_) | OakError::MergeInProgress => 5,
@@ -956,7 +956,7 @@ fn main() {
                 // rather than the mount cache.
                 rt.block_on(commands::mount::desc(&dest, &description))
             } else {
-                commands::branch::edit_current_branch(&cwd, &description)
+                rt.block_on(commands::branch::edit_current_branch(&cwd, &description))
             }
         }
         Commands::Branch { json, action } => match action {
