@@ -19,11 +19,22 @@ fn help_styles() -> Styles {
         .placeholder(AnsiColor::Green.on_default())
 }
 
+const EXIT_CODE_HELP: &str = "\
+Exit codes:
+  0 success
+  1 generic error
+  2 usage error
+  3 repository locked (retryable)
+  4 dirty working tree blocked the operation
+  5 merge/sync conflicts or in-progress conflict state
+  6 network, server, or auth failure";
+
 #[derive(Parser)]
 #[command(name = "oak")]
 #[command(about = "Oak — Branch freely")]
 #[command(version)]
 #[command(styles = help_styles())]
+#[command(after_help = EXIT_CODE_HELP)]
 struct Cli {
     /// Print verbose timing info for each phase (also via `OAK_VERBOSE=1`).
     /// Note: must come before the subcommand, e.g. `oak --verbose commit`.
@@ -95,6 +106,16 @@ enum Commands {
         description: String,
     },
 
+    /// Manage branches
+    Branch {
+        /// Emit machine-readable JSON. With no subcommand, lists branches.
+        #[arg(long)]
+        json: bool,
+
+        #[command(subcommand)]
+        action: Option<BranchCommands>,
+    },
+
     /// Detach HEAD at a specific commit (full hash or unique prefix)
     Checkout {
         /// Commit hash, or a unique short prefix (≥ 4 hex chars)
@@ -131,7 +152,11 @@ enum Commands {
     },
 
     /// Show the status of the working directory
-    Status,
+    Status {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Print the current HEAD commit hash (bare, for scripting/piping)
     Hash,
@@ -151,6 +176,10 @@ enum Commands {
         /// Show verbose output including changed files
         #[arg(short, long)]
         verbose: bool,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Run a minimal self-hosted Oak server backed by SQLite.
@@ -393,6 +422,35 @@ enum Commands {
     Space {
         #[command(subcommand)]
         action: SpaceCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum BranchCommands {
+    /// List branches
+    List {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show one branch
+    Show {
+        /// Branch name
+        name: String,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Rename a branch
+    Rename {
+        /// Existing branch name
+        old_name: String,
+
+        /// New branch name
+        new_name: String,
     },
 }
 
@@ -743,6 +801,44 @@ fn init_logging(always_enable: bool) {
     }
 }
 
+fn command_outputs_json(command: &Commands) -> bool {
+    match command {
+        Commands::Status { json } | Commands::Log { json, .. } => *json,
+        Commands::Branch { json, action } => {
+            *json
+                || matches!(
+                    action,
+                    Some(
+                        BranchCommands::List { json: true }
+                            | BranchCommands::Show { json: true, .. }
+                    )
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Stable Oak CLI exit-code contract:
+/// 0 success; 1 generic error; 2 usage error; 3 repository locked/retryable;
+/// 4 dirty working tree blocked the operation; 5 merge/sync conflicts or an
+/// in-progress conflict state; 6 network/server/auth failure.
+fn exit_code(err: &oak_core::OakError) -> i32 {
+    use oak_core::OakError;
+
+    match err {
+        OakError::InvalidArgument(_) => 2,
+        OakError::RepoLocked => 3,
+        OakError::DirtyWorkingTree(_) | OakError::UncommittedChanges => 4,
+        OakError::ConflictDetected | OakError::MergeConflict(_) | OakError::MergeInProgress => 5,
+        OakError::Http(_)
+        | OakError::Server(_)
+        | OakError::R2(_)
+        | OakError::RemoteRepoNotFound(_)
+        | OakError::RemoteRepoAlreadyExists(_) => 6,
+        _ => 1,
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() <= 1 || (args.len() == 2 && (args[1] == "--help" || args[1] == "-h")) {
@@ -770,6 +866,7 @@ fn main() {
     // `oak upgrade` already does its own version check; skip the daily notice
     // for it to avoid a redundant prompt.
     let skip_version_notice = matches!(cli.command, Commands::Upgrade { .. });
+    let skip_version_notice = skip_version_notice || command_outputs_json(&cli.command);
     // The `WorktreeCreate` hook must emit nothing on stdout but the worktree
     // path, and `WorktreeRemove` runs at session teardown — a stray "new
     // version available" line would corrupt the hook output, so suppress the
@@ -862,6 +959,41 @@ fn main() {
                 commands::branch::edit_current_branch(&cwd, &description)
             }
         }
+        Commands::Branch { json, action } => match action {
+            None => {
+                if json {
+                    commands::branch::list_branches_json(&cwd)
+                } else {
+                    commands::branch::list_branches(&cwd)
+                }
+            }
+            Some(BranchCommands::List { json: list_json }) => {
+                if json || list_json {
+                    commands::branch::list_branches_json(&cwd)
+                } else {
+                    commands::branch::list_branches(&cwd)
+                }
+            }
+            Some(BranchCommands::Show {
+                name,
+                json: show_json,
+            }) => {
+                if json || show_json {
+                    commands::branch::show_branch_json(&cwd, &name)
+                } else {
+                    commands::branch::show_branch(&cwd, &name)
+                }
+            }
+            Some(BranchCommands::Rename { old_name, new_name }) => {
+                if json {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak branch rename` does not support --json".to_string(),
+                    ))
+                } else {
+                    commands::branch::rename_branch(&cwd, &old_name, &new_name)
+                }
+            }
+        },
         Commands::Checkout { reference } => commands::checkout::run(&cwd, &reference),
 
         Commands::Restore {
@@ -880,9 +1012,17 @@ fn main() {
             }
         }
 
-        Commands::Status => {
+        Commands::Status { json } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                commands::mount::status(&dest)
+                if json {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak status --json` is not supported inside mounts yet".to_string(),
+                    ))
+                } else {
+                    commands::mount::status(&dest)
+                }
+            } else if json {
+                commands::status::run_json(&cwd)
             } else {
                 commands::status::run(&cwd)
             }
@@ -900,9 +1040,21 @@ fn main() {
             MaintenanceCommands::Compact => commands::maintenance::compact(&cwd),
         },
 
-        Commands::Log { limit, verbose } => {
+        Commands::Log {
+            limit,
+            verbose,
+            json,
+        } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                commands::mount::log(&dest, limit)
+                if json {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak log --json` is not supported inside mounts yet".to_string(),
+                    ))
+                } else {
+                    commands::mount::log(&dest, limit)
+                }
+            } else if json {
+                commands::log::run_json(&cwd, limit)
             } else {
                 commands::log::run(&cwd, limit, verbose)
             }
@@ -1215,7 +1367,7 @@ fn main() {
 
     if let Err(e) = result {
         output::error(&e.to_string());
-        std::process::exit(1);
+        std::process::exit(exit_code(&e));
     }
 
     // On the success path, opportunistically check (at most once a day) whether
@@ -1277,7 +1429,7 @@ fn print_help() {
     print_cmd("clone", "[ORG/REPO]", "Clone a repo, or pick one", GREEN);
 
     print_group("Snapshot changes", GREEN);
-    print_cmd("status", "", "Show working tree status", GREEN);
+    print_cmd("status", "[--json]", "Show working tree status", GREEN);
     print_cmd(
         "diff",
         "[PATHS] [--print] [--stat]",
@@ -1299,10 +1451,16 @@ fn print_help() {
     print_cmd("reset", "[PATH] [-f]", "Discard uncommitted changes", GREEN);
 
     print_group("History", CYAN);
-    print_cmd("log", "[-n N] [-v]", "Show commit history", CYAN);
+    print_cmd("log", "[-n N] [-v] [--json]", "Show commit history", CYAN);
     print_cmd("hash", "", "Print the current HEAD commit hash", CYAN);
 
     print_group("Branches", YELLOW);
+    print_cmd(
+        "branch",
+        "[list|show|rename] [--json]",
+        "List, inspect, or rename branches",
+        YELLOW,
+    );
     print_cmd(
         "switch",
         "[-c] [NAME] [--discard] [-d]",
@@ -1372,6 +1530,8 @@ fn print_help() {
     help_line(&format!(
         "\nRun {GREEN}oak <command> --help{RESET} for details on any command.\n"
     ));
+    help_line("Exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree; 5 conflicts; 6 network/server/auth.");
+    help_line("");
     help_line(&format!(
         "{WHITE}{BOLD}Docs{RESET}      {GREEN}{UNDERLINE}https://oakvcs.com/docs{RESET}"
     ));

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
 use oak_core::{Hash, IgnorePatterns, OakError, Result};
@@ -154,6 +154,13 @@ pub fn run(
             output::info("Specified paths are already at source state, nothing to restore");
         }
         return Ok(());
+    }
+
+    if !force && !io::stdin().is_terminal() {
+        let count = files_to_restore.len() + files_to_delete.len();
+        return Err(OakError::DirtyWorkingTree(format!(
+            "refusing to discard {count} change(s) without --force when not running interactively"
+        )));
     }
 
     println!("The following changes will be discarded:\n");

@@ -175,6 +175,14 @@ pub fn list_branches(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// List all branches as one JSON document on stdout.
+pub fn list_branches_json(path: &Path) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let branches = branch_json_rows(repo.as_ref())?;
+    output::print_json(&branches)
+}
+
 /// Close a branch, preventing further commits
 pub fn close_branch(path: &Path, name: &str) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
@@ -295,6 +303,38 @@ pub fn show_branch(path: &Path, name: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Show one branch as JSON.
+pub fn show_branch_json(path: &Path, name: &str) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let branches = branch_json_rows(repo.as_ref())?;
+    let branch = branches
+        .into_iter()
+        .find(|br| br.name == name)
+        .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
+    output::print_json(&branch)
+}
+
+fn branch_json_rows(repo: &dyn oak_core::Repository) -> Result<Vec<output::BranchJson>> {
+    let branches = repo.list_branches()?;
+    let current = repo.get_current_branch_name()?;
+
+    branches
+        .into_iter()
+        .map(|br| {
+            let head = repo.get_branch_head(&br.name)?.map(|h| h.to_string());
+            Ok(output::BranchJson {
+                current: current.as_deref() == Some(&br.name),
+                name: br.name,
+                head,
+                description: br.description,
+                status: br.status.as_str().to_string(),
+                created_at: br.created_at.to_rfc3339(),
+            })
+        })
+        .collect()
 }
 
 /// Edit a branch's description

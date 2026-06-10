@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use oak_core::{Branch, BranchStatus, ChangeType, Commit, FileStatus};
+use serde::Serialize;
 
 // ---------------------------------------------------------------------------
 // Verbose / timing instrumentation
@@ -105,6 +106,52 @@ fn emit_stderr_line(s: &str) {
 /// Print a plain line (replaces direct `println!` calls in command modules).
 pub fn print_line(msg: &str) {
     emit_line(msg);
+}
+
+/// Print a single compact JSON document to stdout.
+pub fn print_json<T: Serialize>(value: &T) -> oak_core::Result<()> {
+    emit_line(&serde_json::to_string(value)?);
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusJson {
+    pub branch: Option<String>,
+    pub branch_description: Option<String>,
+    pub parent: Option<String>,
+    pub head: Option<String>,
+    pub branch_status: Option<String>,
+    pub unmerged_commit_count: usize,
+    pub changes: Vec<StatusChangeJson>,
+    pub merge_in_progress: bool,
+    pub sync_in_progress: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusChangeJson {
+    pub path: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LogCommitJson {
+    pub hash: String,
+    pub timestamp: String,
+    pub branch: String,
+    pub description_or_subject: String,
+    pub files_changed: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BranchJson {
+    pub name: String,
+    pub head: Option<String>,
+    pub description: Option<String>,
+    pub status: String,
+    pub created_at: String,
+    pub current: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +357,16 @@ pub fn format_change_type(change_type: ChangeType, path: &str) -> String {
     format!("{}{}{} {}", color, prefix, colors::RESET, path)
 }
 
+/// Canonical lowercase change name for JSON output.
+pub fn change_type_name(change_type: ChangeType) -> &'static str {
+    match change_type {
+        ChangeType::Added => "added",
+        ChangeType::Modified => "modified",
+        ChangeType::Deleted => "deleted",
+        ChangeType::Renamed => "renamed",
+    }
+}
+
 /// Format a rename change for display (includes old_path -> new_path)
 pub fn format_rename(old_path: &str, new_path: &str) -> String {
     format!(
@@ -329,7 +386,19 @@ pub fn format_rename(old_path: &str, new_path: &str) -> String {
 /// changed-file count so the line still says something useful. Used by the
 /// non-TTY `oak log` and the mount-aware log so both read identically.
 pub fn format_commit_compact(commit: &Commit) -> String {
-    let subject = match commit
+    let subject = commit_description_or_subject(commit);
+    format!(
+        "{}  {}  {}  {}",
+        commit.hash.short(),
+        commit.timestamp.format("%Y-%m-%d"),
+        commit.branch_name,
+        subject
+    )
+}
+
+/// First meaningful message line, or a file-count fallback for messageless commits.
+pub fn commit_description_or_subject(commit: &Commit) -> String {
+    match commit
         .message
         .as_deref()
         .and_then(|m| m.lines().find(|l| !l.trim().is_empty()))
@@ -339,14 +408,7 @@ pub fn format_commit_compact(commit: &Commit) -> String {
             let n = commit.files.len();
             format!("{n} file{} changed", if n == 1 { "" } else { "s" })
         }
-    };
-    format!(
-        "{}  {}  {}  {}",
-        commit.hash.short(),
-        commit.timestamp.format("%Y-%m-%d"),
-        commit.branch_name,
-        subject
-    )
+    }
 }
 
 /// The "there's more history" trailer printed after a truncated piped log.

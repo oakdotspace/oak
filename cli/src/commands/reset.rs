@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
 use oak_core::{IgnorePatterns, OakError, Result};
@@ -188,6 +188,13 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
             output::info("Working directory is clean, nothing to reset");
         }
         return Ok(());
+    }
+
+    if !force && !io::stdin().is_terminal() {
+        let count = files_to_reset.len() + files_to_delete.len();
+        return Err(OakError::DirtyWorkingTree(format!(
+            "refusing to discard {count} change(s) without --force when not running interactively"
+        )));
     }
 
     println!("The following changes will be discarded:\n");

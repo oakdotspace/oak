@@ -115,6 +115,38 @@ pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
     Ok(())
 }
 
+/// Show commit history as one JSON document on stdout.
+pub fn run_json(path: &Path, limit: Option<usize>) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let branch_name = repo.get_current_branch_name().ok().flatten();
+
+    let commits = match &branch_name {
+        Some(name) => walk_history_from_branch(repo.as_ref(), name, limit)?,
+        None => {
+            let mut all = repo.get_all_commits()?;
+            all.reverse();
+            if let Some(limit) = limit {
+                all.truncate(limit);
+            }
+            all
+        }
+    };
+
+    let json: Vec<output::LogCommitJson> = commits
+        .iter()
+        .map(|commit| output::LogCommitJson {
+            hash: commit.hash.to_string(),
+            timestamp: commit.timestamp.to_rfc3339(),
+            branch: commit.branch_name.clone(),
+            description_or_subject: output::commit_description_or_subject(commit),
+            files_changed: commit.files.len(),
+        })
+        .collect();
+
+    output::print_json(&json)
+}
+
 /// Walk the commit graph backward from a branch's effective head, returning
 /// commits in newest-first order. The effective head falls back through
 /// `parent_branch` when the branch itself has no head yet, mirroring

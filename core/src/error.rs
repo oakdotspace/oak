@@ -41,6 +41,9 @@ pub enum OakError {
     #[error("Working directory has uncommitted changes")]
     UncommittedChanges,
 
+    #[error("{0}")]
+    DirtyWorkingTree(String),
+
     #[error("Conflict detected: remote has diverged. Pull changes first.")]
     ConflictDetected,
 

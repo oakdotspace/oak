@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 use dialoguer::Confirm;
-use oak_core::{BranchStatus, OakError, Result};
+use oak_core::{BranchStatus, OakError, Repository, Result};
 
 use crate::output;
 
@@ -50,6 +50,56 @@ pub fn run(path: &Path) -> Result<()> {
         crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
 
     print_status(repo.as_ref(), changes, head, branch_name)
+}
+
+/// Show status as one JSON document on stdout.
+pub fn run_json(path: &Path) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let (changes, head, branch_name) =
+        crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+
+    print_status_json(repo.as_ref(), &ctx, changes, head, branch_name)
+}
+
+fn print_status_json(
+    repo: &dyn Repository,
+    ctx: &crate::resolve::RepoContext,
+    changes: Vec<oak_core::FileChange>,
+    head: Option<oak_core::Hash>,
+    branch_name: Option<String>,
+) -> Result<()> {
+    let branch = match branch_name.as_deref() {
+        Some(name) => repo.get_branch(name)?,
+        None => None,
+    };
+    let unmerged_commit_count = match branch_name.as_deref() {
+        Some(name) => crate::commands::commit::unmerged_commit_count(repo, name)?,
+        None => 0,
+    };
+    let changes = changes
+        .into_iter()
+        .map(|change| output::StatusChangeJson {
+            path: change.path,
+            status: output::change_type_name(change.change_type).to_string(),
+            old_path: change.old_path,
+        })
+        .collect();
+
+    let sync_in_progress =
+        ctx.oak_dir.join("SYNC_HEAD").exists() || ctx.work_tree.join(".oak/SYNC_HEAD").exists();
+
+    output::print_json(&output::StatusJson {
+        branch: branch_name,
+        branch_description: branch.as_ref().and_then(|b| b.description.clone()),
+        parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
+        head: head.map(|h| h.to_string()),
+        branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
+        unmerged_commit_count,
+        changes,
+        merge_in_progress: ctx.oak_dir.join("MERGE_HEAD").exists(),
+        sync_in_progress,
+    })
 }
 
 fn print_status(
