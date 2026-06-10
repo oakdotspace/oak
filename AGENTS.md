@@ -70,13 +70,22 @@ mount = one virtual branch, all under a single space directory.
 
 ### Worktree hook integration
 
-`oak space new` writes a `.claude/settings.json` that wires Claude Code's
+Oak ships `oak mount worktree-create <owner>/<repo>` and
+`oak mount worktree-remove` subcommands implementing Claude Code's
 [`WorktreeCreate` / `WorktreeRemove`
-hooks](https://code.claude.com/docs/en/worktrees) to `oak mount`. With
-that in place, the Agent tool's `isolation: "worktree"` and
-`claude --worktree <name>` transparently get an `oak mount` (on a fresh
-virtual branch) instead of a `git worktree`, and the mount is torn down
-on cleanup.
+hooks](https://code.claude.com/docs/en/worktrees). Wired into a
+project's `.claude/settings.json`, the Agent tool's
+`isolation: "worktree"` and `claude --worktree <name>` transparently get
+an `oak mount` (on a fresh virtual branch) instead of a `git worktree`;
+on cleanup the mount is torn down only when it holds no uncommitted or
+unpushed work — in-flight work is left in place, never discarded.
+
+Note that the `.claude/settings.json` written by `oak space new` does
+**not** wire these hooks: a space spans a whole org, and the create hook
+needs a fixed `<owner>/<repo>`, which only a single-repo project can pin
+down. A space's settings ship agent permissions and a Stop hook instead;
+add the worktree hooks yourself in a repo-specific settings file if you
+want them.
 
 Other agents that support create/remove worktree hooks work the same
 way — point the "create" hook at `oak mount worktree-create <owner>/<repo>`
@@ -112,9 +121,10 @@ oak space clean [dir] [--force]
 ```
 
 `oak space clean` tears down mounts whose working tree is clean (already
-committed and pushed/merged). Dirty mounts are skipped so in-flight work
-is never lost; `--force` discards and removes those too. Use `oak mount
-list` to see active mounts and their virtual branches.
+committed and pushed/merged). Mounts with in-flight work — uncommitted
+changes or commits not yet pushed — are skipped so it is never lost;
+`--force` discards and removes those too. Use `oak mount list` to see
+active mounts and their virtual branches.
 
 ## Working on the Oak source in this repo
 

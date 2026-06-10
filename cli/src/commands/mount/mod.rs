@@ -377,7 +377,10 @@ fn oaktree_root() -> Result<PathBuf> {
 pub async fn mount_one(remote: &str, spec: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     let (_, repo_leaf) = super::parse_owner_repo(spec)?;
     let dest = dest.unwrap_or_else(|| cwd.join(&repo_leaf));
-    if lookup_id_for(&dest)?.is_some() {
+    // "Already mounted" only when something actually serves files there. A
+    // registry entry alone can be a leftover from a crash or reboot —
+    // `spawn_detached` below respawns or remounts those instead of lying.
+    if spawn::plan_spawn(&dest)? == spawn::SpawnPlan::AlreadyLive {
         output::info(&format!("Already mounted at {}", dest.display()));
         return Ok(());
     }
@@ -430,7 +433,9 @@ pub async fn mount_all(remote: &str, owner: Option<&str>) -> Result<()> {
     for (o, repo) in &repos {
         let dest = root.join(o).join(repo);
         let spec = format!("{o}/{repo}");
-        if lookup_id_for(&dest)?.is_some() {
+        // Skip only live mounts; stale registrations are respawned/remounted
+        // by `spawn_detached`.
+        if spawn::plan_spawn(&dest)? == spawn::SpawnPlan::AlreadyLive {
             skipped += 1;
             continue;
         }
@@ -646,14 +651,152 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
     ));
     output::info(&format!("  state dir: {}", state_dir.display()));
 
-    // The scope prefixes were resolved earlier (before blob-size prefetch)
-    // so we could filter the stat list. Hand them to the platform-specific
-    // virtual filesystem layer below — each backend takes the same prepared
-    // state (cache, manifest, sizes, prefixes) and runs its own event loop
-    // until the user signals shutdown.
+    run_backend(
+        cfg, cache, &manifest, &sizes, token, dest, &state_dir, base_mtime, true,
+    )
+    .await?;
+
+    output::info("Unmounted.");
+    Ok(())
+}
+
+/// `oak mount __resume <dest>` — re-serve an existing mount from its intact
+/// state dir after the daemon died (crash, reboot, external kill). Reuses the
+/// registered id, virtual branch, overlay, and cache, so committed-but-
+/// unpushed work and uncommitted overlay edits come back exactly as they
+/// were. Spawned detached by the stale-registration recovery in `oak mount`
+/// (see [`spawn::plan_spawn`]); not meant to be run by hand.
+pub async fn serve_resume(dest: &Path) -> Result<()> {
+    use std::sync::Arc;
+
+    let id = lookup_id_for(dest)?
+        .ok_or_else(|| OakError::Server(format!("no mount registered for '{}'", dest.display())))?;
+    let state_dir = state_dir_for(&id)?;
+    let cfg = load_config(&state_dir)?;
+
+    if spawn::is_mountpoint(dest) {
+        return Err(OakError::Server(format!(
+            "mount at '{}' is already live",
+            dest.display()
+        )));
+    }
+    if dest.exists() {
+        // Files written into the dead directory never reached the overlay;
+        // mounting over them would hide them from both the user and `oak
+        // status`, so surface them instead.
+        if fs::read_dir(dest)?.next().is_some() {
+            return Err(OakError::Server(format!(
+                "mount destination '{}' is not empty — these files were written while the \
+                 mount was down and mounting over them would hide them. Move them aside, \
+                 then re-run `oak mount`.",
+                dest.display()
+            )));
+        }
+    } else {
+        fs::create_dir_all(dest)?;
+    }
+
+    let token = token_for(&cfg.remote_url);
+    let cache = Arc::new(SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?);
+
+    let head = cache
+        .get_branch_head(&cfg.virtual_branch)?
+        .ok_or_else(|| OakError::Server("virtual branch has no head".into()))?;
+    let head_commit = cache
+        .get_commit(&head)?
+        .ok_or_else(|| OakError::Server("virtual branch head commit missing".into()))?;
+    let base_mtime: std::time::SystemTime = head_commit.timestamp.into();
+    let manifest = cache
+        .get_manifest(&head_commit.manifest_hash)?
+        .ok_or_else(|| OakError::Server("head manifest missing".into()))?;
+
+    // Rebuild the stat-size table the backend serves `getattr` from, local
+    // first: persisted chunk refs, then cached blob content. Only blobs never
+    // touched since the original mount need the remote, and a failure there
+    // degrades those sizes to 0 instead of blocking the resume — the mount
+    // must come back even offline, and reads still hydrate lazily.
+    let mut sizes: HashMap<String, u64> = HashMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in &manifest.entries {
+        if !seen.insert(entry.blob_hash.as_str()) {
+            continue;
+        }
+        let chunks = cache.get_blob_chunks(&entry.blob_hash)?;
+        if let Some(chunks) = chunks.filter(|c| !c.is_empty()) {
+            let total = chunks.iter().map(|c| c.length as u64).sum();
+            sizes.insert(entry.blob_hash.as_str().to_string(), total);
+        } else if let Some(blob) = cache.get_blob(&entry.blob_hash)? {
+            sizes.insert(entry.blob_hash.as_str().to_string(), blob.size);
+        } else {
+            missing.push(entry.blob_hash.as_str().to_string());
+        }
+    }
+    if !missing.is_empty() {
+        match remote::fetch_blob_sizes(
+            &cache,
+            &cfg.remote_url,
+            &cfg.owner,
+            &cfg.repo,
+            &missing,
+            token.as_deref(),
+        )
+        .await
+        {
+            Ok(fetched) => sizes.extend(fetched),
+            Err(e) => output::warning(&format!(
+                "couldn't fetch sizes for {} blob(s): {e}; they'll stat as empty until \
+                 remounted with the remote reachable",
+                missing.len()
+            )),
+        }
+    }
+
+    output::success(&format!(
+        "Resuming mount {}/{} at {} (virtual branch {}).",
+        cfg.owner,
+        cfg.repo,
+        dest.display(),
+        cfg.virtual_branch,
+    ));
+    output::info(&format!("  state dir: {}", state_dir.display()));
+
+    run_backend(
+        cfg, cache, &manifest, &sizes, token, dest, &state_dir, base_mtime, false,
+    )
+    .await?;
+
+    output::info("Unmounted.");
+    Ok(())
+}
+
+/// Start the platform virtualization backend over prepared mount state and
+/// block until shutdown (Ctrl-C, external unmount, or backend exit). Shared
+/// by a fresh `__serve` and a `__resume` over an existing state dir;
+/// `unregister_on_fail` is true only for fresh mounts, where a failed start
+/// should leave no registration behind. A resume's registration must survive
+/// failure — its state dir may hold the only copy of unpushed work.
+#[allow(clippy::too_many_arguments)]
+async fn run_backend(
+    cfg: MountConfig,
+    cache: std::sync::Arc<SqliteRepository>,
+    manifest: &Manifest,
+    sizes: &HashMap<String, u64>,
+    token: Option<String>,
+    dest: &Path,
+    state_dir: &Path,
+    base_mtime: std::time::SystemTime,
+    unregister_on_fail: bool,
+) -> Result<()> {
+    // Record this daemon's pid so `oak mount end` can terminate it after the
+    // external unmount instead of leaking one parked process per mount.
+    if let Err(e) = state::save_daemon_pid(state_dir, std::process::id()) {
+        output::warning(&format!("couldn't record daemon pid: {e}"));
+    }
+
     // Both Unix backends build the same `MountCore` from the prepared state;
     // only the OS virtualization layer differs.
-    // We're on a tokio worker thread here (serve is async). `MountCore::new`
+    // We're on a tokio worker thread here (our callers are async). `MountCore::new`
     // hydrates the ignore file with a blocking `block_on`, which would panic on
     // a worker thread — but `new` runs that hydrate on its own scratch thread
     // (see `load_mount_ignore`), so calling it directly is safe. The
@@ -662,11 +805,11 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
     let core = core::MountCore::new(
         cfg.clone(),
         cache,
-        &manifest,
-        &sizes,
+        manifest,
+        sizes,
         token,
         tokio::runtime::Handle::current(),
-        state_dir.clone(),
+        state_dir.to_path_buf(),
         base_mtime,
     )?;
 
@@ -674,7 +817,8 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
     {
         // fuser's `mount2` blocks the caller's thread; spawn it on a blocking
         // task so the tokio runtime can keep servicing async fetches inside
-        // the FUSE callbacks.
+        // the FUSE callbacks. It returns when the filesystem is unmounted —
+        // externally too — so no extra mountpoint watch is needed here.
         let mfs = fuse_fs::MountFs::new(core);
         let dest_owned = dest.to_path_buf();
         let mount_result = tokio::task::spawn_blocking(move || fuse_fs::mount_fs(&dest_owned, mfs))
@@ -686,7 +830,9 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         if let Err(e) = mount_result {
             // Best-effort cleanup of the registration so a stale entry doesn't
             // prevent re-mounting.
-            let _ = unregister_mount(dest);
+            if unregister_on_fail {
+                let _ = unregister_mount(dest);
+            }
             return Err(e);
         }
     }
@@ -695,17 +841,46 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
     {
         // FSKit runs the filesystem in the OS-loaded `OakFS` extension; this
         // daemon serves its requests over IPC. `start()` mounts the volume and
-        // returns immediately (like ProjFS), so we park on Ctrl-C, then unmount.
-        let fmount = match fskit::FskitMount::start(core, dest, &state_dir) {
+        // returns immediately (like ProjFS), so we park until shutdown.
+        let fmount = match fskit::FskitMount::start(core, dest, state_dir) {
             Ok(m) => m,
             Err(e) => {
-                let _ = unregister_mount(dest);
+                if unregister_on_fail {
+                    let _ = unregister_mount(dest);
+                }
                 return Err(e);
             }
         };
 
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            output::warning(&format!("ctrl-c handler failed: {e}"));
+        // Park on Ctrl-C — or on the mountpoint disappearing underneath us
+        // (external `umount`, `diskutil`, `oak mount end` racing the TERM).
+        // Without the watch an external unmount leaves this daemon parked
+        // forever: one leaked process per finished task. Two consecutive
+        // misses are required so a transient stat hiccup doesn't take down a
+        // healthy mount.
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+        let mut misses = 0u32;
+        loop {
+            tokio::select! {
+                r = &mut ctrl_c => {
+                    if let Err(e) = r {
+                        output::warning(&format!("ctrl-c handler failed: {e}"));
+                    }
+                    break;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                    if spawn::is_mountpoint(dest) {
+                        misses = 0;
+                    } else {
+                        misses += 1;
+                        if misses >= 2 {
+                            output::info("Mountpoint is gone; shutting down.");
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if let Err(e) = fmount.stop() {
             output::warning(&format!("unmounting OakFS failed: {e}"));
@@ -714,21 +889,24 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
 
     #[cfg(target_os = "windows")]
     {
+        let _ = base_mtime;
         // ProjFS doesn't block — it spins up its own threadpool to service
         // callbacks. We start it, then park here until Ctrl-C, then stop.
         let rt_handle = tokio::runtime::Handle::current();
         let pfs = match projfs_fs::ProjFsMount::start(
             cfg.clone(),
             cache,
-            &manifest,
-            &sizes,
+            manifest,
+            sizes,
             token,
             rt_handle,
-            state_dir.clone(),
+            state_dir.to_path_buf(),
         ) {
             Ok(p) => p,
             Err(e) => {
-                let _ = unregister_mount(dest);
+                if unregister_on_fail {
+                    let _ = unregister_mount(dest);
+                }
                 return Err(e);
             }
         };
@@ -743,7 +921,6 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         }
     }
 
-    output::info("Unmounted.");
     Ok(())
 }
 
@@ -924,11 +1101,17 @@ pub fn commit(dest: &Path) -> Result<()> {
     cache.set_head(&commit_hash)?;
 
     // Clear the overlay now that the changes are folded into the branch.
-    save_overlay_meta(&state_dir, &OverlayMeta::default())?;
-    // Best-effort: wipe overlay files so the next read flows from the cache.
-    if let Ok(rd) = fs::read_dir(&overlay_root) {
-        for ent in rd.flatten() {
-            let _ = fs::remove_file(ent.path());
+    // Hold the cross-process overlay lock so the daemon's own overlay
+    // persistence (`MountCore::persist_overlay`) can't interleave with the
+    // clear and resurrect just-committed entries.
+    {
+        let _overlay_lock = state::lock_overlay_meta(&state_dir)?;
+        save_overlay_meta(&state_dir, &OverlayMeta::default())?;
+        // Best-effort: wipe overlay files so the next read flows from the cache.
+        if let Ok(rd) = fs::read_dir(&overlay_root) {
+            for ent in rd.flatten() {
+                let _ = fs::remove_file(ent.path());
+            }
         }
     }
 
@@ -980,7 +1163,18 @@ pub async fn push(dest: &Path) -> Result<()> {
         false,
         token.as_deref(),
     )
-    .await
+    .await?;
+
+    // Record the head we just pushed so teardown (`end`, `space clean`,
+    // the worktree-remove hook) can tell safely-on-the-server from
+    // committed-but-unpushed work. Best-effort: a failure here only makes
+    // teardown more conservative.
+    if let Some(head) = cache.get_branch_head(&cfg.virtual_branch)? {
+        if let Err(e) = state::save_pushed_head(&state_dir, head.as_str()) {
+            output::warning(&format!("couldn't record the pushed head: {e}"));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,9 +1255,9 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
         .ok_or_else(|| OakError::Server(format!("no mount registered for '{}'", dest.display())))?;
     let state_dir = state_dir_for(&id)?;
 
-    // Same dirty check as forget — refuse to end a mount with uncommitted
-    // work so the user doesn't silently lose changes. `--force` overrides
-    // this for the "yes I want to discard" case.
+    // Refuse to end a mount with uncommitted work so the user doesn't
+    // silently lose changes. `--force` overrides this for the "yes I want
+    // to discard" case.
     let overlay = load_overlay_meta(&state_dir).unwrap_or_default();
     let dirty =
         !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty();
@@ -1082,6 +1276,41 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
         ));
     }
 
+    // A clean overlay isn't enough: commits made inside the mount live solely
+    // in this state dir's cache.db until pushed, so deleting it below would
+    // destroy the only copy (the classic "commit succeeded, push failed
+    // offline, agent runs `oak mount end`" sequence).
+    let unpushed = unpushed_commits(&state_dir);
+    if unpushed > 0 {
+        let branch = load_config(&state_dir)
+            .map(|c| c.virtual_branch)
+            .unwrap_or_else(|_| "<unknown>".to_string());
+        if !force {
+            return Err(OakError::Server(format!(
+                "{unpushed} unpushed commit(s) on '{branch}' — run `oak push` inside the mount, \
+                 or `oak mount end --force` to discard."
+            )));
+        }
+        output::warning(&format!(
+            "Discarding {unpushed} unpushed commit(s) on '{branch}'."
+        ));
+    }
+
+    // Windows has no out-of-process unmount (`platform_unmount` is a no-op
+    // there), so deleting the state dir would pull the cache and overlay out
+    // from under a still-running virtualization. Refuse while the daemon is
+    // alive instead of corrupting it.
+    #[cfg(target_os = "windows")]
+    if let Some(pid) = state::load_daemon_pid(&state_dir) {
+        if state::pid_alive(pid) {
+            return Err(OakError::Server(format!(
+                "the mount daemon (pid {pid}) is still running and Windows has no \
+                 out-of-process unmount — stop the `oak mount` process first, then \
+                 re-run `oak mount end`."
+            )));
+        }
+    }
+
     // Best-effort platform unmount. If this fails we still try to forget +
     // remove, so the user gets useful diagnostics rather than a halfway state.
     if let Err(e) = platform_unmount(dest) {
@@ -1096,8 +1325,15 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     std::thread::sleep(std::time::Duration::from_millis(300));
 
-    // Inline what forget() does — we want a single combined success message
-    // at the end instead of forget()'s "Forgot mount" line plus ours.
+    // The external unmount doesn't stop the detached daemon (its mountpoint
+    // watch is coarse), and deleting the state dir would yank the IPC socket
+    // out from under it — terminate it explicitly so finished tasks don't
+    // each leak a parked process.
+    terminate_daemon(&state_dir);
+
+    // Inline what forget() does to the registry — we want a single combined
+    // success message at the end instead of forget()'s "Forgot mount" line
+    // plus ours — and also drop the on-disk state, which forget keeps.
     if state_dir.exists() {
         fs::remove_dir_all(&state_dir)?;
     }
@@ -1155,6 +1391,83 @@ pub fn end_all(force: bool) -> Result<()> {
     output::success(&format!("Ended {ended}, failed {failed}."));
     Ok(())
 }
+
+/// `oak mount forget <dest>` — drop a mount's registry entry without
+/// unmounting or touching its on-disk state. The recovery tool for stale
+/// registrations left behind by a crash or reboot; refuses a demonstrably
+/// live mount unless forced, since forgetting one strands a running daemon.
+pub fn forget(dest: &Path, force: bool) -> Result<()> {
+    let id = lookup_id_for(dest)?
+        .ok_or_else(|| OakError::Server(format!("no mount registered for '{}'", dest.display())))?;
+    let state_dir = state_dir_for(&id)?;
+
+    if !force {
+        let live_mount = spawn::is_mountpoint(dest);
+        let live_daemon = state::load_daemon_pid(&state_dir).is_some_and(state::pid_alive);
+        if live_mount || live_daemon {
+            return Err(OakError::Server(format!(
+                "mount at '{}' looks live ({}) — use `oak mount end` to tear it down, or \
+                 `oak mount forget --force` to drop the registration anyway.",
+                dest.display(),
+                if live_mount {
+                    "the path is a mountpoint"
+                } else {
+                    "its daemon is running"
+                },
+            )));
+        }
+    }
+
+    unregister_mount(dest)?;
+    output::success(&format!("Forgot mount '{}'", dest.display()));
+    if state_dir.exists() {
+        output::info(&format!(
+            "Mount state kept at {} (it may hold unpushed commits); delete it manually \
+             once you're sure it isn't needed.",
+            state_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Commits on the mount's virtual branch that exist only in this mount's
+/// cache.db: everything after the head recorded at the last successful
+/// `oak push` (or every virtual-branch commit when nothing was ever pushed —
+/// the base commit lives on the source branch, so it's never counted).
+/// Unreadable state counts as 0 so teardown of a broken or half-created
+/// mount stays possible.
+pub(crate) fn unpushed_commits(state_dir: &Path) -> usize {
+    let Ok(cfg) = load_config(state_dir) else {
+        return 0;
+    };
+    let Ok(cache) = SqliteRepository::open_relaxed(&cache_db_path(state_dir)) else {
+        return 0;
+    };
+    let since = state::load_pushed_head(state_dir).map(Hash);
+    cache
+        .get_commits_since(&cfg.virtual_branch, since.as_ref())
+        .map(|commits| commits.len())
+        .unwrap_or(0)
+}
+
+/// Stop the detached daemon recorded for this mount, if it's still running:
+/// TERM, then KILL after a short grace. Skips our own pid so a daemon-side
+/// caller can never shoot itself.
+#[cfg(unix)]
+fn terminate_daemon(state_dir: &Path) {
+    let Some(pid) = state::load_daemon_pid(state_dir) else {
+        return;
+    };
+    if pid == std::process::id() || !state::pid_alive(pid) {
+        return;
+    }
+    spawn::terminate_pid(pid);
+}
+
+/// Windows refuses `end` while the daemon is alive (see `end`), so there is
+/// never a live daemon to stop by the time teardown gets here.
+#[cfg(not(unix))]
+fn terminate_daemon(_state_dir: &Path) {}
 
 /// Unmount a FUSE mount on macOS via the `umount` shell command. Macfuse
 /// allows the mounting user to unmount their own mounts, so no sudo

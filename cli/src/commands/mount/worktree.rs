@@ -82,21 +82,46 @@ pub fn worktree_create(remote: &str, spec: &str) -> Result<()> {
 
 /// `oak mount worktree-remove` — the `WorktreeRemove` hook.
 ///
-/// By the time Claude Code fires this, it has already decided to discard the
-/// worktree (matching git's "remove" path — automatic only when there are no
-/// changes, otherwise after an explicit prompt). So we force-tear down even a
-/// dirty overlay. `WorktreeRemove` failures can't block removal, so any error
-/// is logged and we still report success.
+/// `WorktreeRemove` failures can't block removal, so any error is logged and
+/// we still report success. The actual policy lives in [`worktree_remove_at`].
 pub fn worktree_remove() -> Result<()> {
     let input: WorktreeRemoveInput = read_stdin_json()?;
-    let dest = abs(&input.worktree_path);
+    worktree_remove_at(&abs(&input.worktree_path))
+}
 
-    if lookup_id_for(&dest)?.is_none() {
+/// Tear down the mount at `dest` for the `WorktreeRemove` hook — but only
+/// when that loses nothing. The hook fires on routine session cleanup, not
+/// just deliberate discards, so it must never force: a dirty overlay or
+/// committed-but-unpushed commits mean the mount's state dir holds the only
+/// copy of the agent's work, and we leave the mount in place (reporting why)
+/// rather than destroy it. The user can finish with `oak push` + `oak mount
+/// end`, or discard explicitly with `oak mount end --force`.
+pub fn worktree_remove_at(dest: &Path) -> Result<()> {
+    let Some(id) = lookup_id_for(dest)? else {
         // Nothing of ours registered here — leave it for git/other handlers.
+        return Ok(());
+    };
+    let state_dir = super::state::state_dir_for(&id)?;
+
+    let overlay = super::state::load_overlay_meta(&state_dir).unwrap_or_default();
+    let dirty =
+        !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty();
+    let unpushed = super::unpushed_commits(&state_dir);
+    if dirty || unpushed > 0 {
+        output::warning(&format!(
+            "leaving mount {} in place: {} (run `oak push` inside it, then `oak mount end`; \
+             or `oak mount end --force` to discard)",
+            dest.display(),
+            if dirty {
+                "it has uncommitted changes".to_string()
+            } else {
+                format!("it has {unpushed} unpushed commit(s)")
+            },
+        ));
         return Ok(());
     }
 
-    if let Err(e) = super::end(&dest, true) {
+    if let Err(e) = super::end(dest, false) {
         output::warning(&format!(
             "oak mount end failed for {}: {e} (worktree removal continues)",
             dest.display()

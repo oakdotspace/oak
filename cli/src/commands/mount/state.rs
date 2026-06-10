@@ -15,18 +15,46 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
 
-/// Serializes read-modify-write of the mount index within one process so
-/// `register_mount` and `unregister_mount` can't race against each other.
-/// Cross-process races on the same index file are still possible — running
-/// two `oak mount start` invocations literally simultaneously could lose a
-/// registration — but that's a niche scenario and not what these tests
-/// exercise.
-static INDEX_LOCK: Mutex<()> = Mutex::new(());
+/// RAII guard over an advisory cross-process file lock. The lock is released
+/// when the guard drops — and, because it's an OS-level lock on the open file
+/// (not a marker file), also when the holding process dies, so a crash never
+/// leaves a stale lock behind.
+///
+/// Two threads in one process exclude each other too (each acquire opens its
+/// own file description), so this replaces the old in-process index mutex.
+pub struct StateLock {
+    _file: fs::File,
+}
+
+/// Acquire an exclusive advisory lock on `path`, blocking until it's free.
+///
+/// Unix uses `flock`. Windows has no flock; locking there is best-effort
+/// (no exclusion), which matches the previous behavior on that platform —
+/// kept minimal and conservative rather than risking an untestable spin-lock.
+pub fn acquire_lock(path: &Path) -> Result<StateLock> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: flock on a valid owned fd; blocks until the lock is granted.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(OakError::Io(std::io::Error::last_os_error()));
+        }
+    }
+    Ok(StateLock { _file: file })
+}
 
 /// One mount point's persistent configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +206,86 @@ pub fn sync_state_path(state_dir: &Path) -> PathBuf {
     state_dir.join("sync-state.json")
 }
 
+/// Lock file serializing read-modify-write of `index.json` across processes.
+fn index_lock_path() -> Result<PathBuf> {
+    Ok(mounts_root()?.join("index.lock"))
+}
+
+/// Lock file serializing mutation of `overlay-meta.json` between the mount
+/// daemon (`persist_overlay`) and out-of-band CLI processes (`oak commit`
+/// clearing the overlay).
+pub fn overlay_lock_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("overlay-meta.lock")
+}
+
+/// Take the overlay-meta mutation lock for `state_dir`. Both the daemon and
+/// any CLI process that rewrites `overlay-meta.json` must hold this while
+/// mutating, so neither can clobber the other's write mid-flight.
+pub fn lock_overlay_meta(state_dir: &Path) -> Result<StateLock> {
+    acquire_lock(&overlay_lock_path(state_dir))
+}
+
+/// Pid of the detached daemon serving this mount, recorded at spawn so
+/// teardown can terminate it instead of leaking one process per mount.
+pub fn daemon_pid_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("daemon.pid")
+}
+
+pub fn save_daemon_pid(state_dir: &Path, pid: u32) -> Result<()> {
+    fs::create_dir_all(state_dir)?;
+    fs::write(daemon_pid_path(state_dir), pid.to_string())?;
+    Ok(())
+}
+
+pub fn load_daemon_pid(state_dir: &Path) -> Option<u32> {
+    fs::read_to_string(daemon_pid_path(state_dir))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether `pid` is a live process. Used to tell a running mount daemon from
+/// a stale registration left behind by a crash or reboot.
+#[cfg(unix)]
+pub fn pid_alive(pid: u32) -> bool {
+    // kill(pid, 0) probes for existence without signaling. EPERM still means
+    // the process exists (it just isn't ours).
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// No cheap existence probe is wired up on this platform; assume a recorded
+/// pid is alive so teardown stays conservative (refuses rather than deleting
+/// state out from under a possibly-running daemon).
+#[cfg(not(unix))]
+pub fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
+/// Virtual-branch head as of the last successful `oak push` from this mount.
+/// Lets teardown distinguish committed-but-unpushed work (which would be
+/// destroyed with the state dir) from work that's safely on the server.
+pub fn pushed_head_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("pushed-head")
+}
+
+pub fn save_pushed_head(state_dir: &Path, head: &str) -> Result<()> {
+    fs::create_dir_all(state_dir)?;
+    fs::write(pushed_head_path(state_dir), head)?;
+    Ok(())
+}
+
+pub fn load_pushed_head(state_dir: &Path) -> Option<String> {
+    let txt = fs::read_to_string(pushed_head_path(state_dir)).ok()?;
+    let head = txt.trim().to_string();
+    if head.is_empty() {
+        None
+    } else {
+        Some(head)
+    }
+}
+
 /// Canonicalize a mount-point path for use as a registry key. Falls back to
 /// the absolute path if canonicalization fails (e.g. mount point doesn't
 /// exist yet).
@@ -205,7 +313,14 @@ pub fn save_index(index: &MountIndex) -> Result<()> {
     }
     let txt = serde_json::to_string_pretty(index)
         .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
-    fs::write(&path, txt)?;
+    // Write-then-rename so readers (which don't take the index lock) never
+    // see a half-written index.
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    fs::write(&tmp, txt)?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(OakError::Io(e));
+    }
     Ok(())
 }
 
@@ -215,7 +330,7 @@ pub fn lookup_id_for(mount_point: &Path) -> Result<Option<String>> {
 }
 
 pub fn register_mount(mount_point: &Path, id: &str) -> Result<()> {
-    let _g = INDEX_LOCK.lock().unwrap();
+    let _g = acquire_lock(&index_lock_path()?)?;
     let mut idx = load_index()?;
     idx.mounts
         .insert(canonical_key(mount_point), id.to_string());
@@ -223,7 +338,7 @@ pub fn register_mount(mount_point: &Path, id: &str) -> Result<()> {
 }
 
 pub fn unregister_mount(mount_point: &Path) -> Result<()> {
-    let _g = INDEX_LOCK.lock().unwrap();
+    let _g = acquire_lock(&index_lock_path()?)?;
     let mut idx = load_index()?;
     idx.mounts.remove(&canonical_key(mount_point));
     save_index(&idx)
@@ -275,7 +390,15 @@ pub fn save_overlay_meta(state_dir: &Path, meta: &OverlayMeta) -> Result<()> {
     }
     let txt = serde_json::to_string_pretty(meta)
         .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
-    fs::write(&path, txt)?;
+    // Write-then-rename: the daemon and out-of-band CLI processes read this
+    // file concurrently, and a torn read would parse-fail and drop overlay
+    // state on the floor.
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    fs::write(&tmp, txt)?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(OakError::Io(e));
+    }
     Ok(())
 }
 
@@ -401,5 +524,62 @@ mod tests {
         assert!(loaded.deletions.is_empty());
         assert!(loaded.dirty.is_empty());
         assert!(loaded.renames.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_lock_excludes_other_holders() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.lock");
+
+        let guard = acquire_lock(&path).unwrap();
+        let acquired = Arc::new(AtomicBool::new(false));
+        let flag = acquired.clone();
+        let p = path.clone();
+        let waiter = std::thread::spawn(move || {
+            let _g = acquire_lock(&p).unwrap();
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        // The second holder opens its own file description, so it must block
+        // until the first guard drops.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            !acquired.load(Ordering::SeqCst),
+            "second acquire should block while the lock is held"
+        );
+
+        drop(guard);
+        waiter.join().unwrap();
+        assert!(acquired.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn daemon_pid_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(load_daemon_pid(dir.path()), None);
+        save_daemon_pid(dir.path(), 4242).unwrap();
+        assert_eq!(load_daemon_pid(dir.path()), Some(4242));
+    }
+
+    #[test]
+    fn pushed_head_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(load_pushed_head(dir.path()), None);
+        save_pushed_head(dir.path(), "abc123").unwrap();
+        assert_eq!(load_pushed_head(dir.path()), Some("abc123".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_alive_detects_self_and_dead() {
+        assert!(pid_alive(std::process::id()));
+        // A pid far above any plausible live process. If this is ever flaky,
+        // it found a real process and the assertion is simply skipped by luck
+        // of the draw — but pid_max on macOS/Linux keeps real pids well below.
+        assert!(!pid_alive(99_999_999));
     }
 }

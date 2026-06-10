@@ -462,6 +462,18 @@ enum MountCommands {
         force: bool,
     },
 
+    /// Remove a mount's registry entry without unmounting or touching its
+    /// on-disk state. For stale registrations left behind by a crash or
+    /// reboot; refuses a live mount unless --force is given.
+    Forget {
+        /// Mount destination directory.
+        dest: PathBuf,
+
+        /// Drop the registration even if the mount looks live.
+        #[arg(short, long)]
+        force: bool,
+    },
+
     /// Internal: run the blocking foreground server for one mount. Spawned
     /// detached by `oak mount`; not meant to be run by hand.
     #[command(name = "__serve", hide = true)]
@@ -479,6 +491,15 @@ enum MountCommands {
         /// Branch to mount (defaults to the repo's default branch)
         #[arg(short, long)]
         branch: Option<String>,
+    },
+
+    /// Internal: re-serve an existing mount from its intact state dir after
+    /// the daemon died (crash, reboot). Spawned detached by the stale-mount
+    /// recovery in `oak mount`; not meant to be run by hand.
+    #[command(name = "__resume", hide = true)]
+    Resume {
+        /// Destination directory of the registered mount to resume.
+        dest: PathBuf,
     },
 
     /// Claude Code `WorktreeCreate` hook: mount <spec> at the worktree path
@@ -1104,6 +1125,14 @@ fn main() {
                     }
                     None => commands::mount::end_all(force),
                 },
+                Some(MountCommands::Forget { dest, force }) => {
+                    let abs_dest = if dest.is_absolute() {
+                        dest
+                    } else {
+                        cwd.join(dest)
+                    };
+                    commands::mount::forget(&abs_dest, force)
+                }
                 Some(MountCommands::Serve {
                     remote,
                     spec,
@@ -1121,6 +1150,14 @@ fn main() {
                         &abs_dest,
                         branch.as_deref(),
                     ))
+                }
+                Some(MountCommands::Resume { dest }) => {
+                    let abs_dest = if dest.is_absolute() {
+                        dest
+                    } else {
+                        cwd.join(dest)
+                    };
+                    rt.block_on(commands::mount::serve_resume(&abs_dest))
                 }
                 Some(MountCommands::WorktreeCreate { remote, spec }) => {
                     commands::mount::worktree::worktree_create(&remote, &spec)

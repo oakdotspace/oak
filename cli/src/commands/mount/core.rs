@@ -1038,6 +1038,10 @@ impl MountCore {
 
     pub fn persist_overlay(&self) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
+        // Cross-process lock shared with `oak commit`'s overlay clear, so the
+        // two writes can't interleave (the daemon overwriting a fresh clear
+        // would resurrect just-committed entries as phantom dirty files).
+        let _lock = state::lock_overlay_meta(&self.state_dir)?;
         state::save_overlay_meta(&self.state_dir, &inner.overlay)?;
         inner.last_overlay_sig = overlay_sig(&self.state_dir);
         Ok(())

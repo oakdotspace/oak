@@ -45,9 +45,12 @@ That lays down, in the space directory:
 - `AGENTS.md` — the per-task workflow (read it; it's the source of truth for
   that space).
 - `CLAUDE.md` — a one-line `@AGENTS.md` import so Claude Code loads it too.
-- `.claude/settings.json` — wires Claude Code's `WorktreeCreate` /
-  `WorktreeRemove` hooks to `oak mount`, so isolated subagents get their own
-  mount instead of a git worktree.
+- `.claude/settings.json` — space settings for Claude Code: pre-approved
+  permissions for the `oak` commands the workflow uses (including
+  `oak space clean`) and a Stop hook that lists active mounts. (The
+  `oak mount worktree-create` / `worktree-remove` hook subcommands exist,
+  but a space's settings don't wire them — the create hook needs a fixed
+  `<owner>/<repo>`, and a space spans the whole org.)
 
 Then, per task:
 
@@ -68,8 +71,9 @@ oak space clean [dir] [--force]
 ```
 
 `oak space clean` tears down mounts whose working tree is clean (committed +
-pushed). Dirty mounts are skipped so in-flight work is never lost; `--force`
-discards and removes those too.
+pushed). Mounts with in-flight work — uncommitted changes or unpushed
+commits — are skipped so it is never lost; `--force` discards and removes
+those too.
 
 ## Key rules for agents working in a space
 

@@ -136,12 +136,12 @@ To abandon a repo without pushing: `oak mount end --force ./<slug>/<repo>`
 
 ## Cleaning up
 
-`oak space clean` tears down every mount in this space whose working
-tree is clean (no uncommitted overlay) — i.e. tasks you've already
-committed and pushed/merged, across all their repos. Dirty mounts are
-left untouched so you don't lose in-flight work; pass `--force` to
-discard and remove those too. Run it from the space root, or
-`oak space clean <path>` to clean one task.
+`oak space clean` tears down every mount in this space whose work is
+fully saved — no uncommitted overlay and no unpushed commits — i.e.
+tasks you've already committed and pushed/merged, across all their
+repos. Mounts with in-flight work are left untouched so you don't lose
+it; pass `--force` to discard and remove those too. Run it from the
+space root, or `oak space clean <path>` to clean one task.
 
 ## Knowing what's in flight
 

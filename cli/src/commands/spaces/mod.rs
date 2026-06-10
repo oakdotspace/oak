@@ -214,14 +214,12 @@ fn write_if_absent(path: &Path, contents: &str) -> Result<()> {
 
 /// `oak space clean [dest]` — tear down finished mounts under a space.
 ///
-/// "Finished" = the mount's overlay is clean (no uncommitted changes), which
-/// is the state a task is in after `oak commit` + `oak push` (and merge).
-/// Dirty mounts are reported and skipped so in-flight work is never lost,
-/// unless `force` is set, in which case they're torn down too.
-///
-/// Note: this keys off the local overlay, not a server-side merge check — a
-/// committed-but-unpushed mount also reads as clean. The conservative move is
-/// to push before cleaning; `--force` is the escape hatch for the rest.
+/// "Finished" = the mount's overlay is clean (no uncommitted changes) *and*
+/// every commit on its virtual branch has been pushed, which is the state a
+/// task is in after `oak commit` + `oak push` (and merge). Mounts holding
+/// in-flight work — dirty or committed-but-unpushed — are reported and
+/// skipped so it's never lost, unless `force` is set, in which case they're
+/// torn down too.
 pub fn clean(dest: Option<&Path>, cwd: &Path, force: bool) -> Result<()> {
     use crate::commands::mount;
 
@@ -251,13 +249,15 @@ pub fn clean(dest: Option<&Path>, cwd: &Path, force: bool) -> Result<()> {
     let mut failed = 0usize;
 
     for dest in &targets {
-        if !force && mount_is_dirty(dest) {
-            output::warning(&format!(
-                "{}: uncommitted changes — skipping (commit + push, or use --force).",
-                dest.display()
-            ));
-            skipped += 1;
-            continue;
+        if !force {
+            if let Some(why) = mount_in_flight(dest) {
+                output::warning(&format!(
+                    "{}: {why} — skipping (commit + push, or use --force).",
+                    dest.display()
+                ));
+                skipped += 1;
+                continue;
+            }
         }
         match mount::end(dest, force) {
             Ok(()) => cleaned += 1,
@@ -269,23 +269,33 @@ pub fn clean(dest: Option<&Path>, cwd: &Path, force: bool) -> Result<()> {
     }
 
     output::success(&format!(
-        "Cleaned {cleaned} mount(s); {skipped} skipped (dirty), {failed} failed."
+        "Cleaned {cleaned} mount(s); {skipped} skipped (in-flight work), {failed} failed."
     ));
     Ok(())
 }
 
-/// Best-effort dirty check for a mount: any uncommitted overlay content. A
-/// missing/unreadable config is treated as not-dirty so cleanup can still
+/// Best-effort in-flight-work check for a mount: any uncommitted overlay
+/// content, or commits on the virtual branch that were never pushed (those
+/// live solely in the mount's state dir, so tearing it down would destroy
+/// them). Returns a human-readable reason, or `None` when the mount is safe
+/// to clean. Missing/unreadable state reads as safe so cleanup can still
 /// proceed (and `mount::end` will surface a real error if something's wrong).
-fn mount_is_dirty(dest: &Path) -> bool {
+fn mount_in_flight(dest: &Path) -> Option<String> {
+    use crate::commands::mount;
     use crate::commands::mount::state::{load_overlay_meta, lookup_id_for, state_dir_for};
 
     let Ok(Some(id)) = lookup_id_for(dest) else {
-        return false;
+        return None;
     };
     let Ok(state_dir) = state_dir_for(&id) else {
-        return false;
+        return None;
     };
     let overlay = load_overlay_meta(&state_dir).unwrap_or_default();
-    !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty()
+    if !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty() {
+        return Some("uncommitted changes".to_string());
+    }
+    match mount::unpushed_commits(&state_dir) {
+        0 => None,
+        n => Some(format!("{n} unpushed commit(s)")),
+    }
 }

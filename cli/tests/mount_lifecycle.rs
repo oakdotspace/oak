@@ -300,6 +300,278 @@ fn log_and_diff_succeed_when_clean() {
     mount::diff(dest, true, &[], false).expect("diff on a clean mount should succeed");
 }
 
+// ---------------------------------------------------------------------------
+// Stale-registration liveness (a registry entry is not a live mount)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stale_registration_plans_respawn_not_already_mounted() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let _state_dir = build_mount(dest);
+
+    // Registered, state dir intact, but nothing is mounted (a plain temp dir
+    // shares its parent's device) — exactly the post-reboot / daemon-crash
+    // state. The mount command must NOT treat this as "already mounted";
+    // it should respawn the daemon over the existing state.
+    assert_eq!(
+        mount::spawn::plan_spawn(dest).unwrap(),
+        mount::spawn::SpawnPlan::Respawn,
+    );
+}
+
+#[test]
+fn stale_registration_without_state_is_cleaned_up() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    // The state dir is gone (e.g. manually deleted): nothing to resume from,
+    // so the dead registry entry is dropped and a fresh mount proceeds.
+    fs::remove_dir_all(&state_dir).unwrap();
+    assert_eq!(
+        mount::spawn::plan_spawn(dest).unwrap(),
+        mount::spawn::SpawnPlan::Fresh,
+    );
+    assert!(
+        mount::state::lookup_id_for(dest).unwrap().is_none(),
+        "dead registry entry should have been removed"
+    );
+}
+
+#[test]
+fn unregistered_dest_plans_fresh_mount() {
+    let temp = TempDir::new().unwrap();
+    // Isolate the index so we don't read the real `~/.oak/mounts/index.json`.
+    mount::state::set_mounts_root(temp.path().join("mounts-root"));
+    assert_eq!(
+        mount::spawn::plan_spawn(&temp.path().join("never-mounted")).unwrap(),
+        mount::spawn::SpawnPlan::Fresh,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `oak mount forget`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn forget_removes_stale_entry_but_keeps_state() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    mount::forget(dest, false).expect("forget on a stale registration should succeed");
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
+    assert!(
+        state_dir.exists(),
+        "forget must not touch on-disk state (it may hold unpushed commits)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn forget_refuses_live_mount_without_force() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    // Simulate a live daemon: record this very process's pid.
+    mount::state::save_daemon_pid(&state_dir, std::process::id()).unwrap();
+
+    let err = mount::forget(dest, false).expect_err("forget should refuse a live mount");
+    let msg = err.to_string();
+    assert!(msg.contains("live"), "should say the mount is live: {msg}");
+    assert!(msg.contains("--force"), "should mention --force: {msg}");
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
+
+    mount::forget(dest, true).expect("forget --force should override");
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Teardown vs committed-but-unpushed work
+// ---------------------------------------------------------------------------
+
+/// Dirty the overlay with an edit to README.md so the next `commit` creates a
+/// (local-only) commit on the virtual branch.
+fn dirty_readme(state_dir: &Path) {
+    let overlay_file = mount::state::overlay_filename_for("README.md");
+    fs::write(
+        mount::state::overlay_dir(state_dir).join(&overlay_file),
+        b"# edited\n",
+    )
+    .unwrap();
+    let mut overlay = mount::state::load_overlay_meta(state_dir).unwrap();
+    overlay.dirty.insert(
+        "README.md".into(),
+        mount::state::DirtyEntry {
+            overlay_file,
+            mode: "regular".into(),
+            in_place: false,
+        },
+    );
+    mount::state::save_overlay_meta(state_dir, &overlay).unwrap();
+}
+
+#[test]
+fn end_refuses_unpushed_commits_without_force() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    dirty_readme(&state_dir);
+    mount::commit(dest).unwrap();
+
+    // The overlay is clean now, but the commit lives solely in this state
+    // dir's cache.db — `end` must refuse to delete the only copy.
+    let err = mount::end(dest, false).expect_err("end should refuse unpushed commits");
+    let msg = err.to_string();
+    assert!(msg.contains("unpushed"), "should mention unpushed: {msg}");
+    assert!(msg.contains("oak push"), "should point at oak push: {msg}");
+    assert!(state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
+
+    // Once the head is recorded as pushed, the same mount ends cleanly.
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    let head = cache.get_branch_head(&cfg.virtual_branch).unwrap().unwrap();
+    drop(cache);
+    mount::state::save_pushed_head(&state_dir, head.as_str()).unwrap();
+
+    mount::end(dest, false).expect("end after push should succeed");
+    assert!(!state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
+}
+
+#[test]
+fn end_force_discards_unpushed_commits() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    dirty_readme(&state_dir);
+    mount::commit(dest).unwrap();
+
+    mount::end(dest, true).expect("end --force should discard unpushed commits");
+    assert!(!state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
+}
+
+#[test]
+fn worktree_remove_leaves_unpushed_mount_in_place() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    dirty_readme(&state_dir);
+    mount::commit(dest).unwrap();
+
+    // The hook can't block removal, so it returns Ok — but it must not have
+    // torn down the mount holding the only copy of the commit.
+    mount::worktree::worktree_remove_at(dest).expect("hook reports success");
+    assert!(state_dir.exists(), "state dir must survive the hook");
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
+}
+
+#[test]
+fn worktree_remove_leaves_dirty_mount_in_place() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    dirty_readme(&state_dir);
+
+    mount::worktree::worktree_remove_at(dest).expect("hook reports success");
+    assert!(state_dir.exists(), "state dir must survive the hook");
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
+}
+
+#[test]
+fn worktree_remove_ends_clean_pushed_mount() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    mount::worktree::worktree_remove_at(dest).expect("hook reports success");
+    assert!(!state_dir.exists(), "clean mount should be torn down");
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Daemon lifecycle
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn end_terminates_recorded_daemon() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    // Stand-in for the parked mount daemon: a process that would outlive the
+    // teardown unless `end` terminates it via the recorded pid.
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn sleep");
+    mount::state::save_daemon_pid(&state_dir, child.id()).unwrap();
+
+    mount::end(dest, false).expect("end on clean mount should succeed");
+    assert!(!state_dir.exists());
+
+    // The recorded daemon must be gone shortly after teardown.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("daemon process should have been terminated by `end`");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-process index safety
+// ---------------------------------------------------------------------------
+
+#[test]
+fn concurrent_registrations_all_survive() {
+    // One shared mounts root across many registering threads, each with its
+    // own state handle (the per-thread override must be set per thread).
+    // The advisory file lock — not an in-process mutex — is what serializes
+    // the index read-modify-write, so this exercises the same path two
+    // separate processes would take.
+    let root = TempDir::new().unwrap();
+    let root_path = root.path().to_path_buf();
+    let dests = TempDir::new().unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let root_path = root_path.clone();
+        let dest = dests.path().join(format!("task-{i}"));
+        fs::create_dir_all(&dest).unwrap();
+        handles.push(std::thread::spawn(move || {
+            mount::state::set_mounts_root(root_path);
+            mount::state::register_mount(&dest, &format!("id-{i}")).unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    mount::state::set_mounts_root(root_path);
+    let idx = mount::state::load_index().unwrap();
+    assert_eq!(
+        idx.mounts.len(),
+        8,
+        "every concurrent registration must survive: {:?}",
+        idx.mounts
+    );
+}
+
 #[test]
 fn log_after_commit_includes_new_commit() {
     let temp_mnt = TempDir::new().unwrap();
