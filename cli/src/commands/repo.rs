@@ -183,9 +183,7 @@ fn note_clone_remote_move(old_remote: &str, origin: &str) -> Result<()> {
         "Remote {old_remote} has moved to {origin} — retrying against the new origin"
     ));
     if super::credentials::migrate_server_credential(old_remote, origin)? {
-        output::info(&format!(
-            "Carried your {old_remote} login over to {origin}"
-        ));
+        output::info(&format!("Carried your {old_remote} login over to {origin}"));
     }
     Ok(())
 }

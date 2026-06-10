@@ -846,6 +846,10 @@ pub(crate) async fn merge_to_main_via_server(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(server_merge_conflict_error(branch_name, &body));
+    }
     if !resp.status().is_success() {
         return Err(OakError::Server(format!(
             "Merge failed: {}",
@@ -960,6 +964,56 @@ pub(crate) async fn merge_to_main_via_server(
     ));
 
     Ok(())
+}
+
+/// Render a server-side squash-merge conflict (HTTP 409) the way the local
+/// merge path renders its conflicts: name each file, then say how to fix it.
+/// The server lists the conflicting paths in its error message ("… on both
+/// branches: a, b"); a structured `conflict_paths` field wins when present.
+/// Anything that doesn't match the server's envelope (a proxy error page,
+/// an older server) falls back to the generic rendering.
+fn server_merge_conflict_error(branch_name: &str, body: &str) -> OakError {
+    #[derive(serde::Deserialize)]
+    struct ConflictBody {
+        error: String,
+        #[serde(default)]
+        conflict_paths: Vec<String>,
+    }
+
+    let Ok(parsed) = serde_json::from_str::<ConflictBody>(body.trim()) else {
+        let body = body.trim();
+        return OakError::Server(if body.is_empty() {
+            "Merge failed: HTTP 409 Conflict".to_string()
+        } else {
+            format!("Merge failed: HTTP 409 Conflict: {body}")
+        });
+    };
+
+    let paths = if parsed.conflict_paths.is_empty() {
+        parsed
+            .error
+            .rsplit_once("both branches: ")
+            .map(|(_, list)| list.split(", ").map(str::to_string).collect())
+            .unwrap_or_default()
+    } else {
+        parsed.conflict_paths
+    };
+    if paths.is_empty() {
+        return OakError::Server(format!("Merge failed: {}", parsed.error));
+    }
+
+    output::warning(&format!(
+        "Merge conflict: {} file(s) changed on both '{branch_name}' and main",
+        paths.len()
+    ));
+    for p in &paths {
+        output::info(&format!("  CONFLICT: {p}"));
+    }
+    output::info("");
+    output::info("Run 'oak pull' to merge main into this branch and resolve the conflicts,");
+    output::info("then run 'oak merge' again.");
+
+    OakError::MergeConflict(paths.len())
 }
 
 pub(crate) struct RemoteMergeReconcile {
@@ -1309,6 +1363,50 @@ pub(crate) fn next_open_personal_branch_name(repo: &dyn Repository) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_conflict_paths_parsed_from_message() {
+        let body = r#"{"error":"Merge conflict: 2 file(s) have overlapping edits on both branches: src/a.rs, src/b.rs"}"#;
+        match server_merge_conflict_error("feature", body) {
+            OakError::MergeConflict(n) => assert_eq!(n, 2),
+            other => panic!("expected MergeConflict, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn server_conflict_structured_paths_win_over_message() {
+        let body =
+            r#"{"error":"Merge conflict: stale message","conflict_paths":["x.rs","y.rs","z.rs"]}"#;
+        match server_merge_conflict_error("feature", body) {
+            OakError::MergeConflict(n) => assert_eq!(n, 3),
+            other => panic!("expected MergeConflict, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn server_conflict_without_paths_keeps_server_message() {
+        let body = r#"{"error":"Merge conflict: branch is read-only"}"#;
+        match server_merge_conflict_error("feature", body) {
+            OakError::Server(msg) => {
+                assert_eq!(msg, "Merge failed: Merge conflict: branch is read-only")
+            }
+            other => panic!("expected Server, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn server_conflict_non_json_body_falls_back_to_generic() {
+        match server_merge_conflict_error("feature", "<html>oops</html>") {
+            OakError::Server(msg) => {
+                assert_eq!(msg, "Merge failed: HTTP 409 Conflict: <html>oops</html>")
+            }
+            other => panic!("expected Server, got: {other}"),
+        }
+        match server_merge_conflict_error("feature", "  ") {
+            OakError::Server(msg) => assert_eq!(msg, "Merge failed: HTTP 409 Conflict"),
+            other => panic!("expected Server, got: {other}"),
+        }
+    }
 
     fn manifest_entry(repo: &dyn Repository, path: &str, content: &str) -> (ManifestEntry, Hash) {
         let blob_hash = repo.put_blob(content.as_bytes().to_vec()).unwrap();

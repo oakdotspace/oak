@@ -41,7 +41,7 @@ fn verify_release_signature(pubkey_b64: &str, signature: &str, data: &[u8]) -> R
 /// GitHub repo that hosts `oak` releases (`owner/name`). Releases are published
 /// here — the binary, its `.minisig`, and `SHA256SUMS` are attached as release
 /// assets. Overridable via `OAK_RELEASE_REPO` for forks / self-hosting / tests.
-const RELEASE_REPO: &str = "oakvcs/oak";
+const RELEASE_REPO: &str = "oakdotspace/oak";
 
 fn release_repo() -> String {
     env::var("OAK_RELEASE_REPO").unwrap_or_else(|_| RELEASE_REPO.to_string())
@@ -405,16 +405,18 @@ jxJE7ZGdfjP6hE9SCW/HPmkcGivAlIeMIZLWuQIlhLko+CuS6at3uYq6HeFkYquKaZoZps2P1tjOBwE+
     #[test]
     fn parses_tag_from_release_location() {
         assert_eq!(
-            parse_tag_from_location("https://github.com/oakvcs/oak/releases/tag/v0.95.0"),
+            parse_tag_from_location("https://github.com/oakdotspace/oak/releases/tag/v0.95.0"),
             Some("v0.95.0".to_string())
         );
         // Trailing slash, query, and fragment are all tolerated.
         assert_eq!(
-            parse_tag_from_location("https://github.com/oakvcs/oak/releases/tag/v1.2.3/"),
+            parse_tag_from_location("https://github.com/oakdotspace/oak/releases/tag/v1.2.3/"),
             Some("v1.2.3".to_string())
         );
         assert_eq!(
-            parse_tag_from_location("https://github.com/oakvcs/oak/releases/tag/v1.2.3?foo=bar"),
+            parse_tag_from_location(
+                "https://github.com/oakdotspace/oak/releases/tag/v1.2.3?foo=bar"
+            ),
             Some("v1.2.3".to_string())
         );
     }
@@ -423,13 +425,13 @@ jxJE7ZGdfjP6hE9SCW/HPmkcGivAlIeMIZLWuQIlhLko+CuS6at3uYq6HeFkYquKaZoZps2P1tjOBwE+
     fn rejects_non_release_location() {
         // A repo with no releases redirects to /releases, not /releases/tag/<tag>.
         assert_eq!(
-            parse_tag_from_location("https://github.com/oakvcs/oak/releases"),
+            parse_tag_from_location("https://github.com/oakdotspace/oak/releases"),
             None
         );
         assert_eq!(parse_tag_from_location("https://example.com/"), None);
         // No tag segment after /tag/.
         assert_eq!(
-            parse_tag_from_location("https://github.com/oakvcs/oak/releases/tag/"),
+            parse_tag_from_location("https://github.com/oakdotspace/oak/releases/tag/"),
             None
         );
     }

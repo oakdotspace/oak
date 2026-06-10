@@ -39,7 +39,10 @@ const TRUSTED_ORIGINS: &[&str] = &["https://oak.space"];
 /// for tests, where the "new" host is a local mock server.
 pub fn is_trusted_origin(origin: &str) -> bool {
     let origin = origin.trim_end_matches('/');
-    if TRUSTED_ORIGINS.iter().any(|t| t.eq_ignore_ascii_case(origin)) {
+    if TRUSTED_ORIGINS
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(origin))
+    {
         return true;
     }
     std::env::var("OAK_TRUSTED_REMOTES").is_ok_and(|extra| {
@@ -87,7 +90,11 @@ pub async fn error_text(resp: reqwest::Response) -> String {
         };
     }
     let body = resp.text().await.unwrap_or_default();
-    let body = body.trim();
+    let body = match json_error_message(body.trim()) {
+        Some(msg) => msg,
+        None => body.trim().to_string(),
+    };
+    let body = body.as_str();
     if body.is_empty() {
         format!("HTTP {status}")
     } else if body.len() > MAX_BODY_EXCERPT {
@@ -101,6 +108,20 @@ pub async fn error_text(resp: reqwest::Response) -> String {
     } else {
         format!("HTTP {status}: {body}")
     }
+}
+
+/// The `error` field of a JSON `{"error":"..."}` body, when that's what the
+/// body is. The server wraps every error in that envelope; unwrapping it
+/// here keeps raw JSON out of user-facing messages.
+pub fn json_error_message(body: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct ErrorBody {
+        error: String,
+    }
+    serde_json::from_str::<ErrorBody>(body)
+        .ok()
+        .map(|b| b.error)
+        .filter(|msg| !msg.trim().is_empty())
 }
 
 /// Extract `scheme://host[:port]` from a `Location` header value. Returns
@@ -137,5 +158,20 @@ mod tests {
     #[test]
     fn relative_location_is_not_a_host_move() {
         assert_eq!(origin_from_location("/login"), None);
+    }
+
+    #[test]
+    fn json_error_envelope_is_unwrapped() {
+        assert_eq!(
+            super::json_error_message(r#"{"error":"Merge conflict: 1 file(s)"}"#).as_deref(),
+            Some("Merge conflict: 1 file(s)")
+        );
+    }
+
+    #[test]
+    fn non_json_and_empty_error_bodies_pass_through() {
+        assert_eq!(super::json_error_message("<html>502</html>"), None);
+        assert_eq!(super::json_error_message(r#"{"error":""}"#), None);
+        assert_eq!(super::json_error_message(r#"{"detail":"x"}"#), None);
     }
 }

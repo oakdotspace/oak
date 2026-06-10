@@ -39,7 +39,7 @@ fn build_mount(dest: &Path) -> std::path::PathBuf {
 
     let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
     cache
-        .set_metadata(MetadataKey::RemoteUrl, "https://oakvcs.example")
+        .set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
         .unwrap();
     cache.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
     cache.set_metadata(MetadataKey::RepoName, "myrepo").unwrap();
@@ -96,7 +96,7 @@ fn build_mount(dest: &Path) -> std::path::PathBuf {
     let cfg = mount::state::MountConfig {
         id: id.clone(),
         mount_point: dest.to_path_buf(),
-        remote_url: "https://oakvcs.example".into(),
+        remote_url: "https://oak.example".into(),
         owner: "oak".into(),
         repo: "myrepo".into(),
         base_branch: "main".into(),

@@ -223,10 +223,7 @@ async fn server_error_with_empty_body_names_the_status() {
 
     let msg = run_push(&repo, temp.path(), &server.uri()).await;
     assert!(msg.contains("HTTP 405"), "expected status in: {msg}");
-    let after_colon = msg
-        .strip_prefix("Server error:")
-        .unwrap_or(&msg)
-        .trim();
+    let after_colon = msg.strip_prefix("Server error:").unwrap_or(&msg).trim();
     assert!(
         !after_colon.is_empty(),
         "error must never be a bare 'Server error:', got: {msg}"
@@ -524,8 +521,5 @@ async fn server_error_includes_status_and_body() {
 
     let msg = run_push(&repo, temp.path(), &server.uri()).await;
     assert!(msg.contains("HTTP 500"), "expected status in: {msg}");
-    assert!(
-        msg.contains("database exploded"),
-        "expected body in: {msg}"
-    );
+    assert!(msg.contains("database exploded"), "expected body in: {msg}");
 }

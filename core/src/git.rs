@@ -301,7 +301,7 @@ fn split_author(author: &str) -> (String, String) {
             return (name, email);
         }
     }
-    (author.to_string(), "oak@oakvcs.com".to_string())
+    (author.to_string(), "oak@oak.space".to_string())
 }
 
 /// Walk a git tree recursively into a flat `Vec<ManifestEntry>`.

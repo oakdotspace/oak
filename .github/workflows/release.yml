@@ -173,7 +173,7 @@ jobs:
           fi
           echo "Published $VERSION to $GH_REPO."
 
-      # Mirror the just-published assets into oakvcs.com/api/releases. That's a
+      # Mirror the just-published assets into oak.space/api/releases. That's a
       # SEPARATE distribution channel from the GitHub Release above: `oak upgrade`
       # resolves GitHub's /releases/latest, but the `curl … | sh` install script
       # reads /api/releases — so without this step a fresh GitHub release leaves
@@ -184,11 +184,11 @@ jobs:
       # REQUIRE_MOUNTER makes a missing OakMount.zip a hard failure whenever the
       # app job built one, instead of silently dropping darwin-mounter.
       # No-op when OAK_ADMIN_API_KEY isn't configured (forks); skipped on dry runs.
-      - name: Sync release to oakvcs.com /api/releases
+      - name: Sync release to oak.space /api/releases
         if: ${{ !inputs.dry_run && env.OAK_ADMIN_API_KEY != '' }}
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          # Optional override; the Makefile defaults to https://oakvcs.com.
+          # Optional override; the Makefile defaults to https://oak.space.
           OAK_URL: ${{ vars.OAK_URL }}
           APP_BUILT: ${{ needs.app.outputs.built }}
         run: |
@@ -200,4 +200,4 @@ jobs:
             OAK_ADMIN_API_KEY="$OAK_ADMIN_API_KEY" \
             ${REQUIRE:+REQUIRE_MOUNTER=1} \
             ${OAK_URL:+OAK_URL="$OAK_URL"}
-          echo "Synced $VERSION to ${OAK_URL:-https://oakvcs.com}/api/releases."
+          echo "Synced $VERSION to ${OAK_URL:-https://oak.space}/api/releases."

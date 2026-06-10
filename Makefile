@@ -247,13 +247,13 @@ notarize-mac:
 	@echo "Notarization done. (Bare CLI binaries can't be stapled; the ticket is registered with Apple online.)"
 
 # Upload release binaries to the Oak server.
-# Usage: make upload-release VERSION=v0.94.0 OAK_URL=https://oakvcs.com OAK_ADMIN_API_KEY=your-key
+# Usage: make upload-release VERSION=v0.94.0 OAK_URL=https://oak.space OAK_ADMIN_API_KEY=your-key
 # Set REQUIRE_MOUNTER=1 to fail (instead of warn) when target/releases/OakMount.zip
 # is absent — CI passes it when the macOS app job actually built the zip.
 upload-release:
 	@if [ -z "$(VERSION)" ]; then echo "VERSION is required. Usage: make upload-release VERSION=v0.94.0"; exit 1; fi
 	@if [ -z "$(OAK_ADMIN_API_KEY)" ]; then echo "OAK_ADMIN_API_KEY is required"; exit 1; fi
-	@OAK_URL=$${OAK_URL:-https://oakvcs.com}; \
+	@OAK_URL=$${OAK_URL:-https://oak.space}; \
 	for platform in darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64; do \
 		binary="target/releases/oak-$$platform"; \
 		if [ -f "$$binary" ]; then \
@@ -273,7 +273,7 @@ upload-release:
 			exit 1; \
 		fi; \
 	done
-	@OAK_URL=$${OAK_URL:-https://oakvcs.com}; \
+	@OAK_URL=$${OAK_URL:-https://oak.space}; \
 	mounter="target/releases/OakMount.zip"; \
 	if [ -f "$$mounter" ]; then \
 		echo "Uploading darwin-mounter (Oak Mount.app)..."; \

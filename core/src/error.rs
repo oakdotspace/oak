@@ -50,7 +50,9 @@ pub enum OakError {
     #[error("Remote repository not configured")]
     RemoteNotConfigured,
 
-    #[error("remote has moved to {origin} — run `oak push -r {origin}` to update this repo's remote")]
+    #[error(
+        "remote has moved to {origin} — run `oak push -r {origin}` to update this repo's remote"
+    )]
     RemoteMoved { origin: String },
 
     #[error("Repository '{0}' not found on server")]
