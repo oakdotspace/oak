@@ -333,11 +333,23 @@ pub fn diff(dest: &Path, print: bool, paths: &[PathBuf], stat: bool) -> Result<(
     }
 
     // Interactive file-tree browser when attached to a terminal, unless the
-    // caller asked for the plain printed diff. Falls back to printing when
-    // stdout is not a TTY (e.g. piped) so tooling still sees the same text.
+    // caller asked for the plain printed diff. Plain non-TTY `oak diff` uses
+    // the compact stat contract; explicit `--print` still emits full hunks.
     if !print && std::io::stdout().is_terminal() {
         let entries = super::diff::build_entries(&cache, &cfg.mount_point, &head_files, &changes)?;
         return super::diff::run_tui_entries(entries, &cfg.virtual_branch);
+    }
+    if !print {
+        for line in super::diff::render_stat_with_limit(
+            &cache,
+            &cfg.mount_point,
+            &head_files,
+            &changes,
+            Some(5),
+        )? {
+            output::print_line(&line);
+        }
+        return Ok(());
     }
 
     let mut formatted = String::new();

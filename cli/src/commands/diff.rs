@@ -9,6 +9,8 @@ use oak_core::{ChangeType, FileChange, FileDiff, FileMode, Hash, ManifestEntry, 
 
 use crate::output;
 
+const MAX_TEXT_DIFF_BYTES: usize = 1024 * 1024;
+
 /// Show diff between working directory and HEAD.
 ///
 /// The set of paths shown here is computed by [`super::commit::compute_changes`]
@@ -140,16 +142,26 @@ pub(crate) fn render_stat(
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
 ) -> Result<Vec<String>> {
+    render_stat_with_limit(repo, work_tree, head_files, changes, None)
+}
+
+pub(crate) fn render_stat_with_limit(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    changes: &[FileChange],
+    max_rows: Option<usize>,
+) -> Result<Vec<String>> {
     let mut rows = Vec::with_capacity(changes.len() + 1);
     let (mut total_added, mut total_removed) = (0usize, 0usize);
-    for change in changes {
+    for (index, change) in changes.iter().enumerate() {
         let lines = render_change_lines(repo, work_tree, head_files, change)?;
         let mut added = 0usize;
         let mut removed = 0usize;
         let mut binary = false;
         let mut in_hunk = false;
         for l in &lines {
-            if l.starts_with("Binary files ") {
+            if l.starts_with("Binary files ") || l.starts_with("Large files ") {
                 binary = true;
             } else if l.starts_with("@@") {
                 in_hunk = true;
@@ -169,12 +181,22 @@ pub(crate) fn render_stat(
             (ChangeType::Renamed, Some(old)) => format!("{old} -> {}", change.path),
             _ => change.path.clone(),
         };
+        let show_row = max_rows.is_none_or(|limit| index < limit);
         if binary {
-            rows.push(format!("{kind} {label}  bin"));
+            if show_row {
+                rows.push(format!("{kind} {label}  bin"));
+            }
         } else {
-            rows.push(format!("{kind} {label}  +{added} -{removed}"));
+            if show_row {
+                rows.push(format!("{kind} {label}  +{added} -{removed}"));
+            }
             total_added += added;
             total_removed += removed;
+        }
+    }
+    if let Some(limit) = max_rows {
+        if changes.len() > limit {
+            rows.push(format!("... {} more", changes.len() - limit));
         }
     }
     rows.push(format!(
@@ -344,9 +366,10 @@ pub(crate) fn render_change_lines(
 
     let mut lines: Vec<String> = Vec::new();
 
-    // Binary content can't be shown as a line diff. Emit a git-style notice so
-    // the path still appears — status and commit count it, so diff must too.
-    if is_binary(&old_bytes) || is_binary(&new_bytes) {
+    // Binary or very large content can't be shown usefully as an inline text
+    // diff. Emit a notice so the path still appears — status and commit count
+    // it, so diff must too.
+    if let Some(notice) = non_text_diff_notice(path, &old_bytes, &new_bytes) {
         lines.push(format!("diff --oak a/{path} b/{path}"));
         if let Some(h) = &rename_header {
             lines.extend(h.lines().map(str::to_string));
@@ -354,7 +377,7 @@ pub(crate) fn render_change_lines(
         if let Some(h) = &mode_header {
             lines.extend(h.lines().map(str::to_string));
         }
-        lines.push(format!("Binary files a/{path} and b/{path} differ"));
+        lines.push(notice);
         return Ok(lines);
     }
 
@@ -395,6 +418,20 @@ pub(crate) fn render_change_lines(
 /// git uses to decide whether to print a textual diff or "Binary files differ".
 fn is_binary(bytes: &[u8]) -> bool {
     bytes.contains(&0)
+}
+
+fn non_text_diff_notice(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> Option<String> {
+    if is_binary(old_bytes) || is_binary(new_bytes) {
+        return Some(format!("Binary files a/{path} and b/{path} differ"));
+    }
+    if old_bytes.len() > MAX_TEXT_DIFF_BYTES || new_bytes.len() > MAX_TEXT_DIFF_BYTES {
+        return Some(format!(
+            "Large files a/{path} and b/{path} differ ({} -> {} bytes; text diff omitted)",
+            old_bytes.len(),
+            new_bytes.len()
+        ));
+    }
+    None
 }
 
 fn mode_octal(mode: FileMode) -> &'static str {
@@ -462,11 +499,12 @@ pub(crate) fn build_entries(
 
 /// Launch the interactive file-tree diff browser for the working tree vs HEAD.
 ///
-/// Falls back to the plain printed diff ([`run`]) when stdout is not a terminal,
-/// so `oak diff | cat` and other non-interactive callers still get text.
+/// Falls back to the stat summary when stdout is not a terminal. Agents and
+/// scripts usually need path/count signal first, not full hunks; callers that
+/// need patches can still request them explicitly with `oak diff --print`.
 pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
     if !io::stdout().is_terminal() {
-        return run(path, paths, false);
+        return run_stat_limited(path, paths, 5);
     }
 
     let ctx = crate::resolve::resolve(path)?;
@@ -487,6 +525,33 @@ pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
 
     let entries = build_entries(repo.as_ref(), &work_tree, &head_files, &changes)?;
     run_tui_entries(entries, "working tree")
+}
+
+fn run_stat_limited(path: &Path, paths: &[std::path::PathBuf], max_rows: usize) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let work_tree = ctx.work_tree.clone();
+    let repo = ctx.open()?;
+
+    let filters = resolve_filters(path, &work_tree, paths)?;
+    let (changes, head, _branch) = super::commit::compute_changes(repo.as_ref(), &work_tree)?;
+    let changes = filter_changes(changes, &filters);
+    if changes.is_empty() {
+        output::info(no_differences_message(&filters));
+        return Ok(());
+    }
+
+    let head_manifest = head_manifest_for(repo.as_ref(), &head)?;
+    let head_files = manifest_file_map(&head_manifest);
+    for line in render_stat_with_limit(
+        repo.as_ref(),
+        &work_tree,
+        &head_files,
+        &changes,
+        Some(max_rows),
+    )? {
+        output::print_line(&line);
+    }
+    Ok(())
 }
 
 /// A node in the changed-files tree: either a directory (with children) or a

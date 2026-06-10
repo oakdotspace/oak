@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use oak_core::{Branch, BranchStatus, ChangeType, Commit, FileStatus};
+use oak_core::{Branch, BranchStatus, ChangeType, Commit, FileChange, FileStatus};
 use serde::Serialize;
 
 // ---------------------------------------------------------------------------
@@ -378,6 +378,65 @@ pub fn format_rename(old_path: &str, new_path: &str) -> String {
     )
 }
 
+/// Compact count summary for non-TTY status/commit output.
+pub fn compact_change_summary(changes: &[FileChange]) -> String {
+    let mut added = 0usize;
+    let mut modified = 0usize;
+    let mut deleted = 0usize;
+    let mut renamed = 0usize;
+    for change in changes {
+        match change.change_type {
+            ChangeType::Added => added += 1,
+            ChangeType::Modified => modified += 1,
+            ChangeType::Deleted => deleted += 1,
+            ChangeType::Renamed => renamed += 1,
+        }
+    }
+
+    let mut parts = Vec::new();
+    for (n, label) in [
+        (added, "added"),
+        (modified, "modified"),
+        (deleted, "deleted"),
+        (renamed, "renamed"),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n} {label}"));
+        }
+    }
+
+    format!(
+        "{} change{}{}",
+        changes.len(),
+        if changes.len() == 1 { "" } else { "s" },
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", parts.join(", "))
+        }
+    )
+}
+
+/// One compact changed-path row, without prose.
+pub fn compact_change_line(change: &FileChange) -> String {
+    if change.change_type == ChangeType::Renamed {
+        if let Some(old_path) = change.old_path.as_deref() {
+            return format_rename(old_path, &change.path);
+        }
+    }
+    format_change_type(change.change_type, &change.path)
+}
+
+/// Print a bounded changed-path sample after a compact summary line.
+pub fn print_compact_change_sample(changes: &[FileChange], limit: usize) {
+    for change in changes.iter().take(limit) {
+        print_line(&compact_change_line(change));
+    }
+    if changes.len() > limit {
+        print_line(&format!("... {} more", changes.len() - limit));
+    }
+}
+
 /// One-line commit summary for piped output:
 /// `<hash12>  <date>  <branch>  <subject>`.
 ///
@@ -394,6 +453,26 @@ pub fn format_commit_compact(commit: &Commit) -> String {
         commit.branch_name,
         subject
     )
+}
+
+/// Compact piped verbose log line: one commit row plus a bounded file sample.
+pub fn format_commit_compact_verbose(commit: &Commit) -> String {
+    let mut line = format_commit_compact(commit);
+    if !commit.files.is_empty() {
+        let sample: Vec<String> = commit
+            .files
+            .iter()
+            .take(5)
+            .map(compact_change_line)
+            .collect();
+        line.push_str("  [");
+        line.push_str(&sample.join(", "));
+        if commit.files.len() > sample.len() {
+            line.push_str(&format!(", ... {} more", commit.files.len() - sample.len()));
+        }
+        line.push(']');
+    }
+    line
 }
 
 /// First meaningful message line, or a file-count fallback for messageless commits.

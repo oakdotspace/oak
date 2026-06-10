@@ -285,6 +285,33 @@ fn test_diff_shows_changes() {
     oak_cli::commands::diff::run(temp.path(), &[], false).unwrap();
 }
 
+#[test]
+fn test_diff_omits_large_text_hunks_but_keeps_path() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    fs::write(temp.path().join("large.txt"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+
+    let repo = open_repo(temp.path());
+    let (changes, rendered) = oak_cli::commands::diff::render(&repo, temp.path()).unwrap();
+
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, "large.txt");
+    assert!(
+        rendered.contains("diff --oak a/large.txt b/large.txt"),
+        "large changed file must still appear in diff output"
+    );
+    assert!(
+        rendered.contains("Large files a/large.txt and b/large.txt differ"),
+        "large changed file should get an explicit omitted-hunk notice"
+    );
+    assert!(
+        rendered.len() < 512,
+        "large diff output should stay compact, got {} bytes",
+        rendered.len()
+    );
+}
+
 /// Regression: `oak status`, `oak diff`, and `oak commit` must report the *same*
 /// set of modified paths — even for edits crafted to slip past an `(mtime,
 /// size)` stat cache: identical byte length plus an mtime reset to the

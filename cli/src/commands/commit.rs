@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use dialoguer::Confirm;
 use oak_core::{
@@ -407,7 +409,8 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         Err(e) => return Err(e),
     };
     let work_tree = ctx.work_tree.clone();
-    let _lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+    let _lock =
+        crate::workdir_lock::WorkdirLock::acquire_wait(&ctx.oak_dir, Duration::from_secs(2))?;
 
     // Run pre-commit hook BEFORE opening the repo so a hook that mutates
     // working-tree files (e.g. `cargo fmt`) is reflected in the scan below.
@@ -527,32 +530,41 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     repo.set_head(&commit_hash)?;
     output::vlog("commit: updated branch head + HEAD");
 
-    // Print results
-    output::success(&format!(
-        "Created commit {}{}{} on branch {}{}{}",
-        output::colors::CYAN,
-        commit_hash.short(),
-        output::colors::RESET,
-        output::colors::CYAN,
-        branch_name,
-        output::colors::RESET,
-    ));
+    // Print results. Captured/piped output is intentionally tiny for agents;
+    // interactive terminals keep the full changed-file list.
+    if !std::io::stdout().is_terminal() {
+        output::print_line(&format!(
+            "commit {}: {}",
+            commit_hash.short(),
+            output::compact_change_summary(&changes)
+        ));
+    } else {
+        output::success(&format!(
+            "Created commit {}{}{} on branch {}{}{}",
+            output::colors::CYAN,
+            commit_hash.short(),
+            output::colors::RESET,
+            output::colors::CYAN,
+            branch_name,
+            output::colors::RESET,
+        ));
 
-    for change in &changes {
-        if change.change_type == ChangeType::Renamed {
-            if let Some(ref old_path) = change.old_path {
-                output::item(&output::format_rename(old_path, &change.path));
+        for change in &changes {
+            if change.change_type == ChangeType::Renamed {
+                if let Some(ref old_path) = change.old_path {
+                    output::item(&output::format_rename(old_path, &change.path));
+                } else {
+                    output::item(&output::format_change_type(
+                        change.change_type,
+                        &change.path,
+                    ));
+                }
             } else {
                 output::item(&output::format_change_type(
                     change.change_type,
                     &change.path,
                 ));
             }
-        } else {
-            output::item(&output::format_change_type(
-                change.change_type,
-                &change.path,
-            ));
         }
     }
 

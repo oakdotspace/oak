@@ -98,31 +98,31 @@ fn piped_status_is_compact_and_ansi_free() {
     let text = stdout(&out);
     assert_no_ansi("status", &text);
 
-    assert!(text.contains("On branch "), "got: {text}");
-    assert!(text.contains("Changes (2)"), "got: {text}");
+    assert!(text.contains("2 changes: 2 modified"), "got: {text}");
     assert!(text.contains("M docs/x.md"), "got: {text}");
     assert!(text.contains("M src/a.txt"), "got: {text}");
 
     // Size budget: a two-file dirty status fits in a small, fixed window
-    // (branch block + head + unmerged note + change list).
+    // (summary + bounded path sample).
     let lines = text.lines().count();
-    assert!(lines <= 12, "status grew to {lines} lines:\n{text}");
+    assert!(lines <= 3, "status grew to {lines} lines:\n{text}");
 }
 
 #[test]
-fn status_truncates_multiline_description_to_subject() {
+fn piped_status_omits_branch_description_noise() {
     let temp = fixture_repo();
     let out = oak(temp.path(), &["desc", "Subject line\nbody one\nbody two"]);
     assert!(out.status.success(), "desc failed: {}", stderr(&out));
 
     let text = stdout(&oak(temp.path(), &["status"]));
+    assert!(!text.contains("Description:"), "got: {text}");
     assert!(
-        text.contains("Description: Subject line (+2 more lines)"),
-        "got: {text}"
+        !text.contains("Subject line") && !text.contains("body one") && !text.contains("body two"),
+        "description leaked into status: {text}"
     );
     assert!(
-        !text.contains("body one"),
-        "body leaked into status: {text}"
+        text.contains("2 changes: 2 modified"),
+        "status summary missing: {text}"
     );
 }
 
@@ -185,13 +185,14 @@ fn piped_log_defaults_to_a_bounded_window_with_more_hint() {
 }
 
 #[test]
-fn piped_log_verbose_keeps_the_detailed_block() {
+fn piped_log_verbose_is_compact_with_files() {
     let temp = fixture_repo();
     let text = stdout(&oak(temp.path(), &["log", "-v"]));
     assert_no_ansi("log -v", &text);
-    assert!(text.contains("commit "), "got: {text}");
-    assert!(text.contains("author: tester"), "got: {text}");
-    assert!(text.contains("files:"), "got: {text}");
+    assert!(!text.contains("author: tester"), "got: {text}");
+    assert!(text.contains("files changed"), "got: {text}");
+    assert!(text.contains("[A docs/x.md"), "got: {text}");
+    assert!(text.lines().all(|line| !line.is_empty()), "got: {text}");
 }
 
 // ---------------------------------------------------------------------------

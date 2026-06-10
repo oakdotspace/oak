@@ -108,6 +108,14 @@ fn print_status(
     head: Option<oak_core::Hash>,
     branch_name: Option<String>,
 ) -> Result<()> {
+    if !std::io::stdout().is_terminal() {
+        if !changes.is_empty() {
+            output::print_line(&output::compact_change_summary(&changes));
+            output::print_compact_change_sample(&changes, 5);
+        }
+        return Ok(());
+    }
+
     // Committed-but-not-merged work on this branch, surfaced after the Head
     // line below. Computed inside the branch block (where the repo is open and
     // the parent name is known) and printed afterwards so it reads Head →

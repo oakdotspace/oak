@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::IsTerminal;
 use std::path::Path;
 
 use dialoguer::Confirm;
@@ -88,31 +89,35 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
         0
     };
 
-    if imported > 0 {
-        output::success(&format!(
-            "Initialized repository in {}{}{} with {} commit(s) imported from git",
-            output::colors::CYAN,
-            oak_dir.display(),
-            output::colors::RESET,
-            imported,
-        ));
-    } else {
-        if import_git {
-            output::info("Git repository has no commits; oak repo initialized empty.");
+    let quiet_stdout = !std::io::stdout().is_terminal();
+
+    if !quiet_stdout {
+        if imported > 0 {
+            output::success(&format!(
+                "Initialized repository in {}{}{} with {} commit(s) imported from git",
+                output::colors::CYAN,
+                oak_dir.display(),
+                output::colors::RESET,
+                imported,
+            ));
+        } else {
+            if import_git {
+                output::info("Git repository has no commits; oak repo initialized empty.");
+            }
+            output::success(&format!(
+                "Initialized empty repository in {}{}{}",
+                output::colors::CYAN,
+                oak_dir.display(),
+                output::colors::RESET,
+            ));
         }
-        output::success(&format!(
-            "Initialized empty repository in {}{}{}",
+        output::item(&format!(
+            "Working on branch {}{}{} (parented onto main)",
             output::colors::CYAN,
-            oak_dir.display(),
+            branch_name,
             output::colors::RESET,
         ));
     }
-    output::item(&format!(
-        "Working on branch {}{}{} (parented onto main)",
-        output::colors::CYAN,
-        branch_name,
-        output::colors::RESET,
-    ));
 
     // Detect game engine and offer to create .oakignore
     if let Some(engine) = detect_engine(path) {
@@ -128,7 +133,9 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
 
             if create {
                 fs::write(&oakignore_path, engine.oakignore_contents())?;
-                output::success("Created .oakignore with recommended ignore patterns");
+                if !quiet_stdout {
+                    output::success("Created .oakignore with recommended ignore patterns");
+                }
             }
         }
     }
@@ -152,9 +159,11 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
             if !claude_md_path.exists() {
                 fs::write(&claude_md_path, "@AGENTS.md\n")?;
             }
-            output::success(
-                "Created AGENTS.md (+ CLAUDE.md import) with Oak context for AI coding agents",
-            );
+            if !quiet_stdout {
+                output::success(
+                    "Created AGENTS.md (+ CLAUDE.md import) with Oak context for AI coding agents",
+                );
+            }
         }
     }
 
@@ -162,7 +171,9 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
     // Only when we actually imported — if the user declined the import we
     // leave .git alone because they likely still use it.
     if imported > 0 && git_dir.exists() && interactive {
-        output::blank();
+        if !quiet_stdout {
+            output::blank();
+        }
         let prompt = format!(
             "Conversion complete. Would you like to clean up the temporary '{}' directory?",
             git_dir.display()
@@ -174,8 +185,10 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
             .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
         if remove {
             fs::remove_dir_all(&git_dir)?;
-            output::success(&format!("Removed {}", git_dir.display()));
-        } else {
+            if !quiet_stdout {
+                output::success(&format!("Removed {}", git_dir.display()));
+            }
+        } else if !quiet_stdout {
             output::info(&format!(
                 "Left '{}' in place. You can delete it later with `rm -rf {}`.",
                 git_dir.display(),

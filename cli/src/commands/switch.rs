@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dialoguer::{Confirm, Select};
-use oak_core::{Hash, IgnorePatterns, Manifest, MetadataKey, OakError, Result};
+use oak_core::{Hash, Manifest, MetadataKey, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 
 use crate::commands::commit::get_status;
@@ -178,9 +178,20 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
     let root = ctx.work_tree.clone();
     let discard = policy == WorktreePolicy::Discard;
 
-    let (changes, _, _) = get_status(path)?;
-    let dirty = !changes.is_empty();
+    let repo_probe = ctx.open()?;
+    let has_remote = repo_probe
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .map(|remote| !remote.trim().is_empty())
+        .unwrap_or(false);
+    let local_main_head = repo_probe.get_branch_head(oak_core::DEFAULT_BRANCH)?;
+    drop(repo_probe);
 
+    let dirty = if !discard && (has_remote || local_main_head.is_some()) {
+        let (changes, _, _) = get_status(path)?;
+        !changes.is_empty()
+    } else {
+        false
+    };
     let main_head = latest_main_head(&ctx)?;
 
     let repo = ctx.open()?;
@@ -218,37 +229,12 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
     }
     repo.set_current_branch(&branch_name)?;
 
-    let preserved_worktree = !materialize_main;
-    if preserved_worktree {
-        // Branch metadata changed without rewriting files. Refresh the shared
-        // path-keyed stat cache so carried files hash against the new branch.
-        let ignore = IgnorePatterns::new(&root)?;
-        crate::commands::commit::scan_working_dir_no_cache(&root, &root, repo.as_ref(), &ignore)?;
-    }
+    // Preserving the worktree changes branch metadata only. Leave the stat
+    // cache in place and let the next status/diff/commit validate paths with
+    // the normal `(mtime, ctime, size)` guard instead of rehashing everything
+    // during branch creation.
 
-    output::success(&format!(
-        "Switched to branch '{}{}{}' (parent: main)",
-        output::colors::BOLD,
-        branch_name,
-        output::colors::RESET
-    ));
-    if let Some(ref head) = main_head {
-        output::item(&format!("Starting from main at {}", head.short()));
-    } else {
-        output::item("Starting from empty main");
-    }
-    if dirty {
-        if discard {
-            output::item(&format!(
-                "Discarded {} working-tree change(s)",
-                changes.len()
-            ));
-        } else {
-            output::item("Preserved current working tree on the new branch");
-        }
-    } else if preserved_worktree {
-        output::item("Preserved current working tree because main has no commits yet");
-    }
+    output::success(&format!("Created branch '{branch_name}' (parent: 'main')"));
 
     Ok(())
 }

@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use oak_core::{OakError, Result};
 
@@ -50,6 +52,22 @@ impl WorkdirLock {
         }
 
         Ok(WorkdirLock { lock_path })
+    }
+
+    /// Acquire an exclusive lock, waiting briefly if another live process owns
+    /// it. This keeps short concurrent write operations from forcing callers
+    /// into expensive process-level retry loops.
+    pub fn acquire_wait(oak_dir: &Path, timeout: Duration) -> Result<Self> {
+        let start = Instant::now();
+        loop {
+            match Self::acquire(oak_dir) {
+                Ok(lock) => return Ok(lock),
+                Err(OakError::RepoLocked) if start.elapsed() < timeout => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 

@@ -68,11 +68,8 @@ pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
         let shown = effective_limit.unwrap_or(commits.len());
         let truncated = commits.len() > shown;
         if verbose {
-            if let Some(ref name) = branch_name {
-                output::info(&format!("Commits for branch '{name}':\n"));
-            }
             for commit in commits.iter().take(shown) {
-                output::print_line(&output::format_commit(commit, true));
+                output::print_line(&output::format_commit_compact_verbose(commit));
             }
         } else {
             for commit in commits.iter().take(shown) {
