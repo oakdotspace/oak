@@ -233,13 +233,13 @@ async fn server_error_with_empty_body_names_the_status() {
 /// `OAK_TRUSTED_REMOTES` is process-global, so tests that set it serialize
 /// on this lock to keep parallel test threads from clobbering each other's
 /// value. Hold the returned guard for as long as the test depends on the
-/// env var.
-static TRUSTED_REMOTES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// env var. Async-aware so the guard can be held across the awaits that
+/// exercise the env var (clippy::await_holding_lock forbids that for a
+/// std MutexGuard).
+static TRUSTED_REMOTES_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn set_trusted_remotes(origins: &[String]) -> std::sync::MutexGuard<'static, ()> {
-    let guard = TRUSTED_REMOTES_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+async fn set_trusted_remotes(origins: &[String]) -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = TRUSTED_REMOTES_LOCK.lock().await;
     std::env::set_var("OAK_TRUSTED_REMOTES", origins.join(","));
     guard
 }
@@ -349,7 +349,7 @@ async fn push_and_pull_follow_move_to_trusted_origin() {
         .mount(&old_pull)
         .await;
 
-    let _env = set_trusted_remotes(&[new_push.uri(), new_pull.uri()]);
+    let _env = set_trusted_remotes(&[new_push.uri(), new_pull.uri()]).await;
 
     oak_cli::commands::push::run(push_dir.path(), &old_push.uri(), false, None)
         .await
@@ -442,7 +442,7 @@ async fn fetch_follows_move_to_trusted_origin() {
     repo.set_metadata(MetadataKey::RemoteUrl, &old_server.uri())
         .unwrap();
 
-    let _env = set_trusted_remotes(&[new_server.uri()]);
+    let _env = set_trusted_remotes(&[new_server.uri()]).await;
 
     oak_cli::commands::fetch::run(dir.path())
         .await
@@ -487,7 +487,7 @@ async fn clone_follows_move_to_trusted_origin() {
         .mount(&old_server)
         .await;
 
-    let _env = set_trusted_remotes(&[new_server.uri()]);
+    let _env = set_trusted_remotes(&[new_server.uri()]).await;
 
     let temp = TempDir::new().unwrap();
     let dest = temp.path().join("cloned");
