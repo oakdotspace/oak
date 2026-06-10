@@ -112,10 +112,7 @@ fn piped_status_is_compact_and_ansi_free() {
 #[test]
 fn status_truncates_multiline_description_to_subject() {
     let temp = fixture_repo();
-    let out = oak(
-        temp.path(),
-        &["desc", "Subject line\nbody one\nbody two"],
-    );
+    let out = oak(temp.path(), &["desc", "Subject line\nbody one\nbody two"]);
     assert!(out.status.success(), "desc failed: {}", stderr(&out));
 
     let text = stdout(&oak(temp.path(), &["status"]));
@@ -123,7 +120,10 @@ fn status_truncates_multiline_description_to_subject() {
         text.contains("Description: Subject line (+2 more lines)"),
         "got: {text}"
     );
-    assert!(!text.contains("body one"), "body leaked into status: {text}");
+    assert!(
+        !text.contains("body one"),
+        "body leaked into status: {text}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -224,7 +224,10 @@ fn diff_path_scoping_filters_files_and_reports_empty_scopes() {
     let temp = fixture_repo();
 
     let text = stdout(&oak(temp.path(), &["diff", "--print", "docs/x.md"]));
-    assert!(text.contains("diff --oak a/docs/x.md b/docs/x.md"), "got: {text}");
+    assert!(
+        text.contains("diff --oak a/docs/x.md b/docs/x.md"),
+        "got: {text}"
+    );
     assert!(!text.contains("src/a.txt"), "scope leaked: {text}");
 
     let text = stdout(&oak(temp.path(), &["diff", "--print", "no-such-dir"]));

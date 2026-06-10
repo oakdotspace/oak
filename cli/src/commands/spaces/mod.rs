@@ -138,7 +138,10 @@ pub async fn new(spec: &str, dest: Option<&Path>, cwd: &Path, remote_url: &str) 
     write_if_absent(&dir.join(".claude").join("settings.json"), &settings)?;
     write_if_absent(&dir.join(SPACE_MARKER), &format!("{org}\n"))?;
 
-    output::success(&format!("Created Oak space for org {org} at {}", dir.display()));
+    output::success(&format!(
+        "Created Oak space for org {org} at {}",
+        dir.display()
+    ));
 
     // Show what the agent will have to choose from. Best-effort only.
     match fetch_org_repos(remote_url, &org).await {

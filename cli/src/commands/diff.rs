@@ -45,7 +45,12 @@ pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool) -> Result<()> 
 
     let mut formatted = String::new();
     for change in &changes {
-        formatted.push_str(&render_change(repo.as_ref(), &work_tree, &head_files, change)?);
+        formatted.push_str(&render_change(
+            repo.as_ref(),
+            &work_tree,
+            &head_files,
+            change,
+        )?);
         formatted.push('\n');
     }
     print_formatted(&formatted);
