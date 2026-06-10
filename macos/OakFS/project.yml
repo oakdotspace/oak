@@ -65,6 +65,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.oakvcs.mount
         PRODUCT_NAME: "Oak Mount"
         PROVISIONING_PROFILE_SPECIFIER: "Mount Profile"
+        # App icon lives in HostApp/Assets.xcassets (sizes generated from the
+        # oak-web favicon). actool compiles it and merges CFBundleIconName/
+        # CFBundleIconFile into the final Info.plist automatically.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     dependencies:
       - target: OakFSExtension
         embed: true # embed the .appex into the app's Contents/Extensions
