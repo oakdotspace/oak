@@ -43,8 +43,9 @@ fn upload_client(concurrency: usize) -> reqwest::Client {
         .http1_only()
         .pool_max_idle_per_host(concurrency)
         .tcp_nodelay(true)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .unwrap_or_else(|_| crate::http::api_client())
 }
 
 /// Encode chunks into the length-framed body the server's `/chunks/batch`
@@ -97,8 +98,27 @@ fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest
     }
 }
 
-/// Push commits to remote server
+/// Push commits to remote server. When the remote answers with a redirect
+/// to a trusted Oak host (the old origin has moved), the repo's stored
+/// remote is updated and the push retried once against the new origin —
+/// see `follow_remote_move`. An untrusted target surfaces as the
+/// `RemoteMoved` error's "re-run with `-r`" message instead.
 pub async fn run(
+    path: &Path,
+    remote_url: &str,
+    force: bool,
+    repo_spec: Option<&str>,
+) -> Result<()> {
+    match run_once(path, remote_url, force, repo_spec).await {
+        Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
+            super::follow_remote_move(path, remote_url, &origin)?;
+            run_once(path, &origin, force, repo_spec).await
+        }
+        result => result,
+    }
+}
+
+async fn run_once(
     path: &Path,
     remote_url: &str,
     force: bool,
@@ -219,7 +239,7 @@ pub async fn push_branch_metadata(
         trees: Vec::new(),
     };
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let resp = with_auth(
         client
             .post(format!("{remote}/api/{owner}/{repo_name}/push"))
@@ -232,8 +252,7 @@ pub async fn push_branch_metadata(
     .map_err(|e| OakError::Http(e.to_string()))?;
 
     if !resp.status().is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(err_text));
+        return Err(crate::http::server_error(resp).await);
     }
     // The push endpoint signals rejection as HTTP 200 + `success: false`
     // (e.g. the conflict check), so an OK status alone doesn't mean the
@@ -278,7 +297,7 @@ async fn push_async_with_endpoint(
     max_commits: Option<usize>,
     repo_path_for_web: Option<&str>,
 ) -> Result<()> {
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
 
     // Get remote head
     output::vlog(&format!(
@@ -336,16 +355,14 @@ async fn push_async_with_endpoint(
             .map_err(|e| OakError::Http(e.to_string()))?;
 
             if !create_resp.status().is_success() {
-                let err_text = create_resp.text().await.unwrap_or_default();
-                return Err(OakError::Server(err_text));
+                return Err(crate::http::server_error(create_resp).await);
             }
             created_repo = true;
         }
 
         None
     } else {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(err_text));
+        return Err(crate::http::server_error(resp).await);
     };
 
     // Bootstrap pass: when the server's repo is brand-new (empty `main`)
@@ -469,8 +486,7 @@ async fn push_async_with_endpoint(
         } else if resp.status().as_u16() == 404 {
             None
         } else {
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(OakError::Server(err_text));
+            return Err(crate::http::server_error(resp).await);
         }
     } else {
         repo_head
@@ -698,6 +714,12 @@ async fn push_async_with_endpoint(
                     t_check.elapsed().as_secs_f64()
                 ));
             }
+            Ok(resp) if resp.status().is_redirection() => {
+                // A redirect means the remote host itself has moved — the
+                // fallback would re-upload everything only for /push to fail
+                // the same way against the old origin. Surface the move now.
+                return Err(crate::http::server_error(resp).await);
+            }
             Ok(resp) => {
                 // 404 = old server; any other status = transient issue. In
                 // both cases sending all blobs is correct and safe.
@@ -796,8 +818,10 @@ async fn push_async_with_endpoint(
         ));
 
         if !check_resp.status().is_success() {
-            let err = check_resp.text().await.unwrap_or_default();
-            return Err(OakError::Server(format!("Failed to check chunks: {err}")));
+            return Err(OakError::Server(format!(
+                "Failed to check chunks: {}",
+                crate::http::error_text(check_resp).await
+            )));
         }
 
         let check_result: ChunkCheckResponse = check_resp
@@ -895,9 +919,9 @@ async fn push_async_with_endpoint(
                             .await
                             .map_err(|e| OakError::Http(e.to_string()))?;
                         if !resp.status().is_success() {
-                            let err = resp.text().await.unwrap_or_default();
                             return Err(OakError::Server(format!(
-                                "Failed to upload chunk to R2: {err}"
+                                "Failed to upload chunk to R2: {}",
+                                crate::http::error_text(resp).await
                             )));
                         }
                         let dt = t_chunk.elapsed().as_secs_f64();
@@ -924,8 +948,10 @@ async fn push_async_with_endpoint(
                             .await
                             .map_err(|e| OakError::Http(e.to_string()))?;
                         if !resp.status().is_success() {
-                            let err = resp.text().await.unwrap_or_default();
-                            return Err(OakError::Server(format!("Failed to upload chunk: {err}")));
+                            return Err(OakError::Server(format!(
+                                "Failed to upload chunk: {}",
+                                crate::http::error_text(resp).await
+                            )));
                         }
                         let dt = t_chunk.elapsed().as_secs_f64();
                         output::vlog(&format!(
@@ -1007,9 +1033,9 @@ async fn push_async_with_endpoint(
                             .await
                             .map_err(|e| OakError::Http(e.to_string()))?;
                         if !resp.status().is_success() {
-                            let err = resp.text().await.unwrap_or_default();
                             return Err(OakError::Server(format!(
-                                "Failed to upload chunk batch: {err}"
+                                "Failed to upload chunk batch: {}",
+                                crate::http::error_text(resp).await
                             )));
                         }
                         output::vlog(&format!(
@@ -1053,9 +1079,9 @@ async fn push_async_with_endpoint(
                 .await
                 .map_err(|e| OakError::Http(e.to_string()))?;
                 if !confirm_resp.status().is_success() {
-                    let err = confirm_resp.text().await.unwrap_or_default();
                     return Err(OakError::Server(format!(
-                        "Failed to confirm chunk uploads: {err}"
+                        "Failed to confirm chunk uploads: {}",
+                        crate::http::error_text(confirm_resp).await
                     )));
                 }
             }
@@ -1149,8 +1175,7 @@ async fn push_async_with_endpoint(
     ));
 
     if !resp.status().is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(err_text));
+        return Err(crate::http::server_error(resp).await);
     }
 
     let push_resp: PushResponse = resp
@@ -1252,8 +1277,7 @@ pub(crate) async fn fetch_remote_branch_head(
     } else if resp.status().as_u16() == 404 {
         Ok(None)
     } else {
-        let err_text = resp.text().await.unwrap_or_default();
-        Err(OakError::Server(err_text))
+        Err(crate::http::server_error(resp).await)
     }
 }
 
@@ -1356,7 +1380,7 @@ async fn setup_remote_identity(
         }
     };
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let resp = client
         .get(format!("{remote}/api/orgs"))
         .header("authorization", format!("Bearer {token}"))
@@ -1364,10 +1388,9 @@ async fn setup_remote_identity(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
         return Err(OakError::Server(format!(
-            "Failed to fetch organizations ({status}): {body}"
+            "Failed to fetch organizations: {}",
+            crate::http::error_text(resp).await
         )));
     }
     let list: OrganizationListResp = resp
@@ -1468,10 +1491,9 @@ async fn create_organization_interactive(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
         return Err(OakError::Server(format!(
-            "Failed to create organization ({status}): {body}"
+            "Failed to create organization: {}",
+            crate::http::error_text(resp).await
         )));
     }
 

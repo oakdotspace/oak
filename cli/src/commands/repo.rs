@@ -118,7 +118,7 @@ fn format_relative_time(timestamp: &str) -> String {
 
 /// List repositories on the server
 pub async fn list(remote: &str, sort: &str) -> Result<()> {
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
 
     let resp = client
         .get(format!("{remote}/api/repos"))
@@ -128,8 +128,7 @@ pub async fn list(remote: &str, sort: &str) -> Result<()> {
         .map_err(|e| OakError::Http(e.to_string()))?;
 
     if !resp.status().is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(err_text));
+        return Err(crate::http::server_error(resp).await);
     }
 
     let list: RepoListResponse = resp
@@ -175,9 +174,35 @@ struct CloneChoice {
     detail: String,
 }
 
+/// A trusted host move hit during clone: there's no local repo to retarget
+/// yet (the clone stores whichever remote it ends up using), so just carry
+/// the old origin's login over — `get_token_for_server` keys off the server
+/// URL — and let the caller retry against `origin`.
+fn note_clone_remote_move(old_remote: &str, origin: &str) -> Result<()> {
+    output::info(&format!(
+        "Remote {old_remote} has moved to {origin} — retrying against the new origin"
+    ));
+    if super::credentials::migrate_server_credential(old_remote, origin)? {
+        output::info(&format!(
+            "Carried your {old_remote} login over to {origin}"
+        ));
+    }
+    Ok(())
+}
+
 /// Interactive clone picker used by `oak clone` with no repo argument.
 pub async fn clone_interactive(remote: &str, cwd: &Path, shallow: bool) -> Result<()> {
-    let choices = fetch_clone_choices(remote).await?;
+    // Follow a trusted host move before the picker, so both the repo list
+    // and the clone below run against the new origin.
+    let (remote, choices) = match fetch_clone_choices(remote).await {
+        Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
+            note_clone_remote_move(remote, &origin)?;
+            let choices = fetch_clone_choices(&origin).await?;
+            (origin, choices)
+        }
+        other => (remote.to_string(), other?),
+    };
+    let remote = remote.as_str();
     if choices.is_empty() {
         output::info("No repositories found.");
         return Ok(());
@@ -234,7 +259,7 @@ pub async fn clone_interactive(remote: &str, cwd: &Path, shallow: bool) -> Resul
 }
 
 async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let token = super::credentials::get_token_for_server(remote);
 
     let mut req = client
@@ -249,8 +274,7 @@ async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
         .map_err(|e| OakError::Http(e.to_string()))?;
 
     if !resp.status().is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(err_text));
+        return Err(crate::http::server_error(resp).await);
     }
 
     let list: RepoListResponse = resp
@@ -290,7 +314,7 @@ async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
 /// username), the server rejects the request with a clear error.
 pub async fn create(remote: &str, spec: &str, description: Option<&str>) -> Result<()> {
     let (owner, name) = super::parse_owner_repo(spec)?;
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
 
     let token = super::credentials::get_token_for_server(remote);
 
@@ -315,8 +339,7 @@ pub async fn create(remote: &str, spec: &str, description: Option<&str>) -> Resu
     }
 
     if !resp.status().is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(err_text));
+        return Err(crate::http::server_error(resp).await);
     }
 
     output::success(&format!("Created repository '{owner}/{name}'"));
@@ -364,7 +387,16 @@ pub async fn clone_repo(remote: &str, spec: &str, dest: &Path, shallow: bool) ->
         )));
     }
 
-    get_single_repo(remote, owner, name, dest, shallow).await
+    // A redirect to a trusted Oak host means the remote has moved; retry
+    // once against the new origin. Safe to re-run from scratch: the failed
+    // attempt's cleanup already removed the `.oak` dir it created.
+    match get_single_repo(remote, owner, name, dest, shallow).await {
+        Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
+            note_clone_remote_move(remote, &origin)?;
+            get_single_repo(&origin, owner, name, dest, shallow).await
+        }
+        result => result,
+    }
 }
 
 /// Clone a single repo from the server.
@@ -381,7 +413,7 @@ async fn get_single_repo(
     dest: &Path,
     shallow: bool,
 ) -> Result<()> {
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
 
     // Create destination directory
     let repo_dir = dest.to_path_buf();
@@ -455,8 +487,7 @@ async fn get_single_repo(
 
     if !resp.status().is_success() {
         cleanup();
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(err_text));
+        return Err(crate::http::server_error(resp).await);
     }
 
     // Stream the response body with a progress bar. The server may or may not
@@ -942,7 +973,7 @@ pub async fn delete(remote: &str, spec: &str, force: bool) -> Result<()> {
         }
     }
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let token = super::credentials::get_token_for_server(remote);
 
     let mut req = client.delete(format!("{remote}/api/{owner}/{name}"));
@@ -959,8 +990,7 @@ pub async fn delete(remote: &str, spec: &str, force: bool) -> Result<()> {
     }
 
     if !resp.status().is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(err_text));
+        return Err(crate::http::server_error(resp).await);
     }
 
     let delete_resp: DeleteResponse = resp
@@ -988,7 +1018,7 @@ pub async fn transfer(remote: &str, spec: &str, target: &str) -> Result<()> {
     let (owner, name) = super::parse_owner_repo(spec)?;
     let token = super::credentials::get_token_for_server(remote);
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
 
     // Disambiguate target: try organization first (matches `oak/oak` intent), fall
     // back to user. We do this client-side by probing both endpoints — simpler
@@ -1022,9 +1052,7 @@ pub async fn transfer(remote: &str, spec: &str, target: &str) -> Result<()> {
         .map_err(|e| OakError::Http(e.to_string()))?;
 
     if !resp.status().is_success() {
-        let status = resp.status();
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(format!("{status}: {err_text}")));
+        return Err(crate::http::server_error(resp).await);
     }
 
     let transfer: TransferResponse = resp

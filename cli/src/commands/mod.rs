@@ -140,6 +140,36 @@ pub fn read_repo_identity(repo: &dyn Repository) -> Result<(String, String)> {
     Ok((owner, name))
 }
 
+/// The repo's stored remote origin (`MetadataKey::RemoteUrl`), if any. Used
+/// by commands that read the remote from metadata (fetch, merge) to name
+/// the old origin when following a host move.
+pub(crate) fn stored_remote_url(path: &std::path::Path) -> Result<Option<String>> {
+    let ctx = crate::resolve::resolve(path)?;
+    ctx.open()?.get_metadata(MetadataKey::RemoteUrl)
+}
+
+/// React to an [`OakError::RemoteMoved`] whose target is a trusted Oak host
+/// (the caller checks `crate::http::is_trusted_origin` before calling this):
+/// persist `origin` as the repo's remote, carry the old host's stored login
+/// over to the new one, and tell the user what's happening. The caller then
+/// retries the operation once against `origin`.
+pub(crate) fn follow_remote_move(
+    path: &std::path::Path,
+    old_remote: &str,
+    origin: &str,
+) -> Result<()> {
+    crate::output::info(&format!(
+        "Remote {old_remote} has moved to {origin} — updating this repo's remote and retrying"
+    ));
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    repo.set_metadata(MetadataKey::RemoteUrl, origin)?;
+    if credentials::migrate_server_credential(old_remote, origin)? {
+        crate::output::info(&format!("Carried your {old_remote} login over to {origin}"));
+    }
+    Ok(())
+}
+
 /// Web UI URLs share the configured remote origin with API URLs; the API lives
 /// under `/api`, while user-facing repo pages live at `/<owner>/<repo>`.
 pub fn repo_web_url(remote: &str, repo_path: &str) -> String {
@@ -165,16 +195,16 @@ mod tests {
     #[test]
     fn repo_web_url_trims_slashes() {
         assert_eq!(
-            repo_web_url("https://oakvcs.com/", "/acme/website/"),
-            "https://oakvcs.com/acme/website"
+            repo_web_url("https://oak.space/", "/acme/website/"),
+            "https://oak.space/acme/website"
         );
     }
 
     #[test]
     fn branch_web_url_encodes_branch_name() {
         assert_eq!(
-            branch_web_url("https://oakvcs.com/", "/acme/website/", "feature/foo bar"),
-            "https://oakvcs.com/acme/website/branches/feature%2Ffoo%20bar"
+            branch_web_url("https://oak.space/", "/acme/website/", "feature/foo bar"),
+            "https://oak.space/acme/website/branches/feature%2Ffoo%20bar"
         );
     }
 }

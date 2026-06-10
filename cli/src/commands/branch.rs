@@ -507,7 +507,7 @@ async fn rename_remote(
         old_name
     );
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let mut req = client
         .post(&url)
         .json(&serde_json::json!({ "new_name": new_name }));
@@ -528,9 +528,9 @@ async fn rename_remote(
         return Err(OakError::BranchAlreadyExists(new_name.to_string()));
     }
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
         return Err(OakError::Server(format!(
-            "rename failed ({status}): {body}"
+            "rename failed: {}",
+            crate::http::error_text(resp).await
         )));
     }
 

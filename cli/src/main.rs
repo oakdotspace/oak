@@ -205,7 +205,7 @@ enum Commands {
     /// Push commits to remote server
     Push {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
         remote: String,
 
         /// Force push: overwrite remote history even when diverged
@@ -225,7 +225,7 @@ enum Commands {
     /// parent branch (what `oak sync` used to do).
     Pull {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
         remote: String,
 
         /// Force pull: discard local commits not on remote and sync with remote HEAD
@@ -246,7 +246,7 @@ enum Commands {
     /// main before deciding to `oak pull` or `oak merge`.
     Fetch {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
         remote: String,
     },
 
@@ -264,7 +264,7 @@ enum Commands {
     /// opens an interactive repo picker.
     Clone {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
         remote: String,
 
         /// Repository spec in `org/repo` form (e.g. `oak/oak`). A bare
@@ -348,7 +348,7 @@ enum Commands {
     /// Log in to an Oak server
     Login {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
         remote: String,
     },
 
@@ -409,7 +409,7 @@ enum Commands {
         dest: Option<PathBuf>,
 
         /// Remote server URL.
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
         remote: String,
     },
 
@@ -471,7 +471,7 @@ enum SpaceCommands {
         dest: Option<PathBuf>,
 
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
         remote: String,
     },
 
@@ -484,7 +484,7 @@ enum SpaceCommands {
         org: Option<String>,
 
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
         remote: String,
     },
 
@@ -537,7 +537,7 @@ enum MountCommands {
     #[command(name = "__serve", hide = true)]
     Serve {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
         remote: String,
 
         /// Repository spec in `org/repo` form (e.g. `oak/oak`)
@@ -566,7 +566,7 @@ enum MountCommands {
     #[command(hide = true)]
     WorktreeCreate {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oakvcs.com")]
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
         remote: String,
 
         /// Repository spec in `org/repo` form (e.g. `oak/oak`)
@@ -1533,10 +1533,10 @@ fn print_help() {
     help_line("Exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree; 5 conflicts; 6 network/server/auth.");
     help_line("");
     help_line(&format!(
-        "{WHITE}{BOLD}Docs{RESET}      {GREEN}{UNDERLINE}https://oakvcs.com/docs{RESET}"
+        "{WHITE}{BOLD}Docs{RESET}      {GREEN}{UNDERLINE}https://oak.space/docs{RESET}"
     ));
     help_line(&format!(
-        "{WHITE}{BOLD}Discord{RESET}   {GREEN}{UNDERLINE}https://oakvcs.com/discord{RESET}"
+        "{WHITE}{BOLD}Discord{RESET}   {GREEN}{UNDERLINE}https://oak.space/discord{RESET}"
     ));
 }
 

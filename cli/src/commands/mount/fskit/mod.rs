@@ -571,7 +571,7 @@ fn release_base_url() -> String {
     std::env::var("OAK_URL")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://oakvcs.com".to_string())
+        .unwrap_or_else(|| "https://oak.space".to_string())
 }
 
 /// Fetch the app zip from `/api/releases/<version>/darwin-mounter` and verify it
@@ -582,7 +582,7 @@ fn release_base_url() -> String {
 async fn download_mounter_zip(base: &str, version: &str) -> Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let ua = format!("oak-cli/{}", env!("CARGO_PKG_VERSION"));
     let zip_url = format!("{base}/api/releases/{version}/{MOUNTER_PLATFORM}");
 

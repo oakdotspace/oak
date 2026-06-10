@@ -521,18 +521,25 @@ pub(crate) async fn fetch_parent_from_server(
         .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
         .or_else(|| super::credentials::get_token_for_server(&remote));
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
 
     output::info(&format!("Updating '{parent_name}' from {remote}…"));
 
-    // 1. Resolve parent's HEAD via the repo info endpoint.
+    // 1. Resolve parent's HEAD via the repo info endpoint. Non-success goes
+    // through `server_error` rather than `error_for_status`: the latter
+    // passes 3xx through (redirects are disabled on `api_client`), so a
+    // moved host would surface as a JSON decode error instead of the
+    // structured `RemoteMoved` that `oak fetch` / `oak pull` know how to
+    // follow.
     let info_url = format!("{remote}/api/{owner}/{repo_name}");
-    let info: RepoInfoResponse = with_auth(client.get(&info_url), api_key.as_deref())
+    let resp = with_auth(client.get(&info_url), api_key.as_deref())
         .send()
         .await
-        .map_err(|e| OakError::Http(e.to_string()))?
-        .error_for_status()
-        .map_err(|e| OakError::Server(e.to_string()))?
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(crate::http::server_error(resp).await);
+    }
+    let info: RepoInfoResponse = resp
         .json()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
@@ -575,12 +582,16 @@ pub(crate) async fn fetch_parent_from_server(
                 "{remote}/api/{owner}/{repo_name}/raw/{head_str}/{}",
                 entry.path
             );
-            let bytes = with_auth(client.get(&raw_url), api_key.as_deref())
+            let resp = with_auth(client.get(&raw_url), api_key.as_deref())
                 .send()
                 .await
-                .map_err(|e| OakError::Http(e.to_string()))?
-                .error_for_status()
-                .map_err(|e| OakError::Server(e.to_string()))?
+                .map_err(|e| OakError::Http(e.to_string()))?;
+            if !resp.status().is_success() {
+                // Same rationale as the info GET above: `server_error` (not
+                // `error_for_status`) so a moved host is reported as such.
+                return Err(crate::http::server_error(resp).await);
+            }
+            let bytes = resp
                 .bytes()
                 .await
                 .map_err(|e| OakError::Http(e.to_string()))?;
@@ -886,10 +897,9 @@ async fn walk_remote_tree(
             .await
             .map_err(|e| OakError::Http(e.to_string()))?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
             return Err(OakError::Server(format!(
-                "tree listing failed for '{dir}' ({status}): {body}"
+                "tree listing failed for '{dir}': {}",
+                crate::http::error_text(resp).await
             )));
         }
         let entries: Vec<TreeEntryResponse> = resp

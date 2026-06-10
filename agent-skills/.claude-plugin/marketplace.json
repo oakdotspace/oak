@@ -2,7 +2,7 @@
   "name": "oak",
   "owner": {
     "name": "Oak",
-    "url": "https://oakvcs.com"
+    "url": "https://oak.space"
   },
   "metadata": {
     "description": "Skills that teach coding agents to use Oak version control instead of Git.",

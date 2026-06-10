@@ -41,8 +41,9 @@ pub(crate) fn download_client(concurrency: usize) -> reqwest::Client {
         .http1_only()
         .pool_max_idle_per_host(concurrency)
         .tcp_nodelay(true)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .unwrap_or_else(|_| crate::http::api_client())
 }
 
 /// Below this size a chunk is fetched via the CDN Worker's batch endpoint
@@ -232,9 +233,9 @@ pub async fn fetch_and_store_blobs(
         .map_err(|e| OakError::Http(e.to_string()))?;
 
         if !dl_resp.status().is_success() {
-            let err = dl_resp.text().await.unwrap_or_default();
             return Err(OakError::Server(format!(
-                "Failed to get chunk download info: {err}"
+                "Failed to get chunk download info: {}",
+                crate::http::error_text(dl_resp).await
             )));
         }
 
@@ -331,9 +332,9 @@ pub async fn fetch_and_store_blobs(
                         .map_err(|e| OakError::Http(e.to_string()))?;
 
                     if !chunk_resp.status().is_success() {
-                        let err = chunk_resp.text().await.unwrap_or_default();
                         return Err(OakError::Server(format!(
-                            "Failed to download chunk from R2: {err}"
+                            "Failed to download chunk from R2: {}",
+                            crate::http::error_text(chunk_resp).await
                         )));
                     }
 
@@ -425,9 +426,9 @@ pub async fn fetch_and_store_blobs(
                                 .await
                                 .map_err(|e| OakError::Http(e.to_string()))?;
                             if !resp.status().is_success() {
-                                let err = resp.text().await.unwrap_or_default();
                                 return Err(OakError::Server(format!(
-                                    "Failed to download chunk batch: {err}"
+                                    "Failed to download chunk batch: {}",
+                                    crate::http::error_text(resp).await
                                 )));
                             }
                             let body = resp
@@ -617,7 +618,27 @@ pub async fn fetch_and_store_blobs(
 ///
 /// `--force` discards local commits not on the remote during phase 2; it
 /// does not affect phase 3.
+///
+/// When the remote answers with a redirect to a trusted Oak host (the old
+/// origin has moved), the repo's stored remote is updated and the whole
+/// pull retried once against the new origin — see `follow_remote_move`.
 pub async fn run(
+    path: &Path,
+    remote_url: &str,
+    force: bool,
+    continue_after_conflict: bool,
+    abort: bool,
+) -> Result<()> {
+    match run_once(path, remote_url, force, continue_after_conflict, abort).await {
+        Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
+            super::follow_remote_move(path, remote_url, &origin)?;
+            run_once(path, &origin, force, continue_after_conflict, abort).await
+        }
+        result => result,
+    }
+}
+
+async fn run_once(
     path: &Path,
     remote_url: &str,
     force: bool,
@@ -736,7 +757,7 @@ pub async fn pull_async(
     work_tree: &Path,
     api_key: Option<&str>,
 ) -> Result<()> {
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
 
     // Build pull URL
     let mut url = format!("{remote}/api/{endpoint_pull_path}");
@@ -787,8 +808,7 @@ pub async fn pull_async(
     }
 
     if !resp.status().is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(err_text));
+        return Err(crate::http::server_error(resp).await);
     }
 
     let pull_resp: PullResponse = resp

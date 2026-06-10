@@ -1,6 +1,6 @@
 # Oak
 
-This repository is the open-source heart of [Oak](https://oakvcs.com): the
+This repository is the open-source heart of [Oak](https://oak.space): the
 reusable version-control library and the `oak` command-line client, developed
 together as a Cargo workspace.
 
@@ -31,7 +31,7 @@ Oak is in **public beta** (v0.95.0). The quickest way in is the prebuilt
 `oak` binary:
 
 ```bash
-curl -fsSL oakvcs.com/install | sh
+curl -fsSL oak.space/install | sh
 ```
 
 The installer supports **macOS (Apple Silicon)** and **Linux (x86_64)**.

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use oak_core::Result;
+use oak_core::{OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 
 use crate::output;
@@ -21,7 +21,22 @@ use crate::output;
 /// `main` is the only branch fetched today because it's the only branch
 /// that lives server-only and gets out of sync with the local DB. Other
 /// branches you've already pulled stay in sync via normal `oak pull`.
+///
+/// The remote comes from the repo's stored `RemoteUrl`; when that host
+/// answers with a redirect to a trusted Oak host, the stored remote is
+/// updated and the fetch retried once — see `follow_remote_move`.
 pub async fn run(path: &Path) -> Result<()> {
+    match run_once(path).await {
+        Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
+            let old = super::stored_remote_url(path)?.unwrap_or_default();
+            super::follow_remote_move(path, &old, &origin)?;
+            run_once(path).await
+        }
+        result => result,
+    }
+}
+
+async fn run_once(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
     let db_path = ctx.db_path()?;

@@ -6,7 +6,7 @@ use oak_core::{Repository, SqliteRepository};
 
 use crate::output;
 
-const DEFAULT_REMOTE: &str = "https://oakvcs.com";
+const DEFAULT_REMOTE: &str = "https://oak.space";
 const LOCAL_REMOTE: &str = "http://localhost:3000";
 
 /// Create a new Oak repository interactively

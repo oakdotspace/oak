@@ -633,7 +633,7 @@ fn offer_init_here(path: &Path) -> Result<Option<crate::resolve::RepoContext>> {
 /// locally and `oak push` can publish it later; a push failure only warns, for
 /// the same reason.
 fn offer_push_to_new_repo(work_tree: &Path) -> Result<()> {
-    let remote = std::env::var("OAK_REMOTE").unwrap_or_else(|_| "https://oakvcs.com".to_string());
+    let remote = std::env::var("OAK_REMOTE").unwrap_or_else(|_| "https://oak.space".to_string());
     output::blank();
     let confirm = Confirm::new()
         .with_prompt(format!("Push this to a new repo on {remote}?"))

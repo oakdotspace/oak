@@ -36,7 +36,7 @@ back into `main`).
 | `oak push [-f] [--repo OWNER/NAME] [-r URL]` | Push the current branch. `-f` overwrites diverged remote history. `--repo` links a fresh repo without the interactive org picker (useful for agents/CI). |
 | `oak pull [-f] [--continue\|--abort] [-r URL]` | Fetch the current branch and bring it up to date (merges parent changes). `-f` discards local commits not on the remote. |
 | `oak fetch [-r URL]` | Refresh the local copy of `main` without merging or touching the working tree. |
-| `oak login [-r URL]` | Log in to an Oak server (default `https://oakvcs.com`). |
+| `oak login [-r URL]` | Log in to an Oak server (default `https://oak.space`). |
 
 `OWNER` is an **organization** (your personal account or a shared org) — the
 left side of `owner/repo`, e.g. `oak/oak`.
@@ -71,7 +71,7 @@ See [spaces.md](spaces.md) for the full workflow. Quick surface:
 | Command | What it does |
 | --- | --- |
 | `oak histedit [--from BRANCH] [--plan FILE\|-] [--dry-run]` | Reorder commits and split into independent branches (like `git rebase -i` + split). `--plan` for headless use. |
-| `oak open` | Open the project on oakvcs.com in a browser. |
+| `oak open` | Open the project on oak.space in a browser. |
 | `oak upgrade [-f] [--canary]` | Upgrade the CLI. `--canary` tracks pre-release. |
 | `oak maintenance compact` | Compact the local database (VACUUM + compact format). |
 | `oak serve [-d DIR] [-p PORT] [--token T]` | Run a minimal self-hosted Oak server (SQLite, optional bearer token). |

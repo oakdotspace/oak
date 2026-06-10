@@ -39,7 +39,7 @@ use tokio::task::JoinSet;
 fn shared_client() -> reqwest::Client {
     use std::sync::OnceLock;
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(reqwest::Client::new).clone()
+    CLIENT.get_or_init(crate::http::api_client).clone()
 }
 
 use super::pull::{download_client, max_concurrent_downloads};
@@ -191,9 +191,9 @@ pub async fn ensure_commits_local(
     .map_err(|e| OakError::Http(e.to_string()))?;
 
     if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
         return Err(OakError::Server(format!(
-            "commit info request failed: {body}"
+            "commit info request failed: {}",
+            crate::http::error_text(resp).await
         )));
     }
 
@@ -362,9 +362,9 @@ pub async fn ensure_blobs_local(
         .map_err(|e| OakError::Http(e.to_string()))?;
 
         if !info_resp.status().is_success() {
-            let body = info_resp.text().await.unwrap_or_default();
             return Err(OakError::Server(format!(
-                "blob info request failed: {body}"
+                "blob info request failed: {}",
+                crate::http::error_text(info_resp).await
             )));
         }
 
@@ -436,9 +436,9 @@ pub async fn ensure_blobs_local(
         .map_err(|e| OakError::Http(e.to_string()))?;
 
         if !dl_resp.status().is_success() {
-            let body = dl_resp.text().await.unwrap_or_default();
             return Err(OakError::Server(format!(
-                "chunk download request failed: {body}"
+                "chunk download request failed: {}",
+                crate::http::error_text(dl_resp).await
             )));
         }
 

@@ -63,7 +63,7 @@ pub struct MountConfig {
     pub id: String,
     /// Absolute path of the FUSE mount point.
     pub mount_point: PathBuf,
-    /// Remote server URL (e.g. https://oakvcs.com).
+    /// Remote server URL (e.g. https://oak.space).
     pub remote_url: String,
     /// Organization/owner segment.
     pub owner: String,
@@ -473,7 +473,7 @@ mod tests {
         let cfg = MountConfig {
             id: "abc123".to_string(),
             mount_point: PathBuf::from("/tmp/mnt"),
-            remote_url: "https://oakvcs.com".to_string(),
+            remote_url: "https://oak.space".to_string(),
             owner: "ws".to_string(),
             repo: "myrepo".to_string(),
             base_branch: "main".to_string(),

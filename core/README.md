@@ -1,6 +1,6 @@
 # oak-core
 
-Core version-control primitives for [Oak](https://oakvcs.com) — version
+Core version-control primitives for [Oak](https://oak.space) — version
 control for you and your agents.
 
 `oak-core` is the shared foundation used by both the Oak CLI and the Oak

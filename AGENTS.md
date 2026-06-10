@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository.
 
 ## This repo uses Oak, not Git
 
-This project is version-controlled with [Oak](https://oakvcs.com) — **not
+This project is version-controlled with [Oak](https://oak.space) — **not
 Git**. Do not run `git` commands; use `oak` instead.
 
 ```bash

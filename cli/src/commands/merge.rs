@@ -21,7 +21,25 @@ use crate::workdir_lock::WorkdirLock;
 /// case we call the server's
 /// `POST /api/:owner/:name/branches/:brname/merge` endpoint and
 /// mirror the resulting closed state into the local repo.
+///
+/// The remote comes from the repo's stored `RemoteUrl`; when that host
+/// answers with a redirect to a trusted Oak host, the stored remote is
+/// updated and the merge retried once — see `follow_remote_move`. The
+/// first attempt fails on its first request (the pre-merge push's HEAD
+/// GET), before anything is mutated, so the retry re-runs the whole flow
+/// safely.
 pub async fn run(path: &Path, continue_merge: bool, abort_merge: bool) -> Result<()> {
+    match run_once(path, continue_merge, abort_merge).await {
+        Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
+            let old = super::stored_remote_url(path)?.unwrap_or_default();
+            super::follow_remote_move(path, &old, &origin)?;
+            run_once(path, continue_merge, abort_merge).await
+        }
+        result => result,
+    }
+}
+
+async fn run_once(path: &Path, continue_merge: bool, abort_merge: bool) -> Result<()> {
     if continue_merge {
         return merge_continue(path);
     }
@@ -812,13 +830,13 @@ pub(crate) async fn merge_to_main_via_server(
 
     // Server mounts repo routes directly under `/api` (no `repos/` prefix):
     // see `build_api_routes` in oak-server/src/lib.rs. The trailing-slash trim
-    // keeps a `https://oakvcs.com/` remote from producing a `//api/...` URL.
+    // keeps a `https://oak.space/` remote from producing a `//api/...` URL.
     let url = format!(
         "{remote}/api/{owner}/{repo_name}/branches/{branch_name}/merge",
         remote = remote.trim_end_matches('/'),
     );
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let mut req = client.post(&url);
     if let Some(t) = &token {
         req = req.header("authorization", format!("Bearer {t}"));
@@ -829,9 +847,10 @@ pub(crate) async fn merge_to_main_via_server(
         .map_err(|e| OakError::Http(e.to_string()))?;
 
     if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(format!("Merge failed ({status}): {body}")));
+        return Err(OakError::Server(format!(
+            "Merge failed: {}",
+            crate::http::error_text(resp).await
+        )));
     }
 
     let merged: MergeResponse = resp

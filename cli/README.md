@@ -1,6 +1,6 @@
 # Oak CLI
 
-`oak` is the command-line client for [Oak](https://oakvcs.com) — version
+`oak` is the command-line client for [Oak](https://oak.space) — version
 control for you and your agents. It is a purpose-built VCS designed for
 agent workflows: branch-per-session, content-addressed storage,
 large-file support, and lazy mounts.
@@ -28,7 +28,7 @@ Oak's server-side async/PostgreSQL storage lives in a separate, private tree.
 Oak is in **public beta** (v0.95.0). Install the prebuilt `oak` binary:
 
 ```bash
-curl -fsSL oakvcs.com/install | sh
+curl -fsSL oak.space/install | sh
 ```
 
 Supported platforms: **macOS (Apple Silicon)** and **Linux (x86_64)**. After
@@ -68,7 +68,7 @@ selects a platform-native backend at compile time:
 
 ## Default server
 
-`oak` talks to [oakvcs.com](https://oakvcs.com) by default. Point it at a
+`oak` talks to [oak.space](https://oak.space) by default. Point it at a
 different server with `oak login -r <url>` or the `-r/--remote` flag on the
 sync commands.
 
@@ -81,7 +81,7 @@ oak push --repo <org>/<name>   # publish your branch to the server
 ```
 
 Run `oak --help` for the full command list, or `oak <command> --help` for
-details on any command. Docs live at <https://oakvcs.com/docs>.
+details on any command. Docs live at <https://oak.space/docs>.
 
 ## License
 

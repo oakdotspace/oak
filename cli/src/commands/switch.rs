@@ -267,7 +267,7 @@ fn fetch_remote_branch(
     // head via the branch-head endpoint, refreshing main when the seed
     // commit isn't local yet.
     if repo.get_branch_head(name)?.is_none() {
-        let client = reqwest::Client::new();
+        let client = crate::http::api_client();
         let head = rt
             .block_on(super::push::fetch_remote_branch_head(
                 &client,

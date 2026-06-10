@@ -5,14 +5,14 @@ description: >
   working in an Oak repository — a `.oak/` directory (or `.oak/oak.db`) is
   present, an AGENTS.md says the project "uses Oak", or the user mentions
   `oak commit`/`push`/`pull`/`switch`/`desc`/`merge`/`mount`, an "Oak space",
-  or oakvcs.com. Also use when you are about to run a `git` command in a
+  or oak.space. Also use when you are about to run a `git` command in a
   project that turns out to use Oak. Covers the flat branch-per-task model,
   messageless commits, push/pull, `oak mount`, and `oak space`.
 ---
 
 # Using Oak
 
-Oak (<https://oakvcs.com>) is a version control system built for AI-assisted
+Oak (<https://oak.space>) is a version control system built for AI-assisted
 workflows. If a project uses Oak, **use `oak` for everything version-control
 — never `git`.** Running `git` in an Oak repo does nothing useful (there is
 no `.git`) and will confuse the user.

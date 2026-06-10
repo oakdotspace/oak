@@ -132,6 +132,9 @@ fn with_auth(builder: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::
 
 async fn read_error(resp: reqwest::Response) -> String {
     let status = resp.status();
+    if status.is_redirection() {
+        return crate::http::error_text(resp).await;
+    }
     let body = resp.text().await.unwrap_or_default();
     match serde_json::from_str::<ApiError>(&body) {
         Ok(e) => e.error,
@@ -226,7 +229,7 @@ pub async fn new_release(
 ) -> Result<()> {
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let body = CreateReleaseBody {
         tag_name: tag,
         title: title.filter(|s| !s.is_empty()),
@@ -262,7 +265,7 @@ pub async fn new_release(
 pub async fn list(cwd: &Path) -> Result<()> {
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let resp = with_auth(
         client.get(format!("{remote}/api/{owner}/{name}/releases")),
         token.as_deref(),
@@ -291,7 +294,7 @@ pub async fn list(cwd: &Path) -> Result<()> {
 pub async fn show(cwd: &Path, tag: &str) -> Result<()> {
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let resp = with_auth(
         client.get(format!(
             "{remote}/api/{owner}/{name}/releases/{}",
@@ -356,7 +359,7 @@ async fn update_release_impl(
 ) -> Result<()> {
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let resp = with_auth(
         client.patch(format!(
             "{remote}/api/{owner}/{name}/releases/{}",
@@ -383,7 +386,7 @@ async fn update_release_impl(
 pub async fn delete(cwd: &Path, tag: &str) -> Result<()> {
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let resp = with_auth(
         client.delete(format!(
             "{remote}/api/{owner}/{name}/releases/{}",
@@ -413,7 +416,7 @@ pub async fn upload(cwd: &Path, tag: &str, files: &[PathBuf]) -> Result<()> {
     }
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
 
     for path in files {
         let filename = path
@@ -489,7 +492,7 @@ pub async fn upload(cwd: &Path, tag: &str, files: &[PathBuf]) -> Result<()> {
 pub async fn delete_asset(cwd: &Path, tag: &str, filename: &str) -> Result<()> {
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let resp = with_auth(
         client.delete(format!(
             "{remote}/api/{owner}/{name}/releases/{}/assets/{}",

@@ -13,7 +13,7 @@ pub fn run(path: &Path) -> Result<()> {
             let remote_url = repo
                 .get_metadata(MetadataKey::RemoteUrl)?
                 .or_else(|| std::env::var("OAK_REMOTE").ok())
-                .unwrap_or_else(|| "https://oakvcs.com".to_string());
+                .unwrap_or_else(|| "https://oak.space".to_string());
 
             let repo_path = format!("{owner}/{name}");
             let repo_url = crate::commands::repo_web_url(&remote_url, &repo_path);
@@ -31,7 +31,7 @@ pub fn run(path: &Path) -> Result<()> {
                 _ => repo_url,
             }
         }
-        Err(OakError::RepoNotFound) => "https://oakvcs.com".to_string(),
+        Err(OakError::RepoNotFound) => "https://oak.space".to_string(),
         Err(e) => return Err(e),
     };
 

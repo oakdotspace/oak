@@ -17,7 +17,7 @@ use crate::output;
 use super::credentials::get_token_for_server;
 use super::{parse_owner_repo, read_repo_identity};
 
-const DEFAULT_REMOTE: &str = "https://oakvcs.com";
+const DEFAULT_REMOTE: &str = "https://oak.space";
 
 #[derive(Deserialize)]
 struct SiteResponse {
@@ -96,10 +96,16 @@ async fn parse_response<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -
             .await
             .map_err(|e| OakError::Http(e.to_string()));
     }
+    if status.is_redirection() {
+        return Err(crate::http::server_error(resp).await);
+    }
     let text = resp.text().await.unwrap_or_default();
     let msg = serde_json::from_str::<ApiError>(&text)
         .map(|e| e.error)
         .unwrap_or(text);
+    if msg.is_empty() {
+        return Err(OakError::Server(format!("HTTP {status}")));
+    }
     Err(OakError::Server(format!("{status}: {msg}")))
 }
 
@@ -123,7 +129,7 @@ pub async fn enable(
         body["source_dir"] = serde_json::json!(d);
     }
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let mut req = client
         .put(format!("{remote}/api/orgs/{owner}/site"))
         .json(&body);
@@ -155,7 +161,7 @@ pub async fn disable(
     let remote = resolve_remote(work_path, remote_arg);
     let token = get_token_for_server(&remote);
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let mut req = client.delete(format!("{remote}/api/orgs/{slug}/site"));
     if let Some(t) = &token {
         req = req.header("authorization", format!("Bearer {t}"));
@@ -165,10 +171,8 @@ pub async fn disable(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(format!("{status}: {text}")));
+    if !resp.status().is_success() {
+        return Err(crate::http::server_error(resp).await);
     }
     output::success(&format!("Site disabled for organization '{slug}'"));
     Ok(())
@@ -183,7 +187,7 @@ pub async fn show(
     let slug = resolve_organization(work_path, organization_arg)?;
     let remote = resolve_remote(work_path, remote_arg);
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let resp = client
         .get(format!("{remote}/api/orgs/{slug}/site"))
         .send()
@@ -216,7 +220,7 @@ pub async fn list(work_path: &Path, remote_arg: Option<&str>) -> Result<()> {
         ));
     }
 
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let mut req = client.get(format!("{remote}/api/sites"));
     if let Some(t) = &token {
         req = req.header("authorization", format!("Bearer {t}"));

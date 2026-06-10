@@ -49,7 +49,7 @@ struct RepoListResp {
 /// fan out one mount per repo. Mirrors the `oak clone` picker's repo fetch;
 /// an entry with no explicit owner falls back to the logged-in username.
 pub async fn list_repos(remote_url: &str, token: Option<&str>) -> Result<Vec<(String, String)>> {
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let resp = auth(
         client
             .get(format!("{remote_url}/api/repos"))
@@ -61,8 +61,7 @@ pub async fn list_repos(remote_url: &str, token: Option<&str>) -> Result<Vec<(St
     .map_err(|e| OakError::Http(e.to_string()))?;
 
     if !resp.status().is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(OakError::Server(err_text));
+        return Err(crate::http::server_error(resp).await);
     }
 
     let list: RepoListResp = resp
@@ -104,7 +103,7 @@ pub async fn resolve_branch_head(
     branch: Option<&str>,
     token: Option<&str>,
 ) -> Result<(String, String)> {
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
 
     if let Some(branch_name) = branch {
         let url = format!("{remote_url}/api/{owner}/{repo}/branches/{branch_name}");
@@ -216,7 +215,7 @@ pub async fn fetch_blob_sizes(
     if blob_hashes.is_empty() {
         return Ok(Vec::new());
     }
-    let client = reqwest::Client::new();
+    let client = crate::http::api_client();
     let url = format!("{remote_url}/api/{owner}/{repo}/blobs/info");
 
     // Batch into chunks so we don't hit body limits.

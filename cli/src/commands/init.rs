@@ -204,7 +204,7 @@ fn oak_agents_md_contents(branch_name: &str) -> String {
     format!(
         r#"# Oak Repository
 
-This project uses [Oak](https://oakvcs.com) for version control — **not Git**.
+This project uses [Oak](https://oak.space) for version control — **not Git**.
 Do not run `git` commands. Use `oak` instead.
 
 ## Key commands
@@ -232,7 +232,7 @@ oak merge                   # merge current branch into its parent
 
 You are currently on branch **{branch_name}** (parented onto `main`).
 Commit freely — your changes are isolated until you `oak merge` or open a PR
-on oakvcs.com.
+on oak.space.
 
 ## What Oak is
 
