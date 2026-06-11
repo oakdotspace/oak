@@ -106,10 +106,14 @@ async fn push_success_output_includes_branch_url() {
     .unwrap();
     let captured = output::end_capture();
 
-    assert!(captured.contains(&format!(
-        "Push complete: {}/oak/oak/branches/{branch_name}",
-        server.uri()
-    )));
+    // Piped/captured push prints a single result line — the step-by-step
+    // narration (Pushing/Checking/Uploaded/Push complete) is terminal-only.
+    assert!(
+        captured.contains(&format!("Pushed to {}", server.uri())),
+        "expected single piped result line, got: {captured:?}"
+    );
+    assert!(!captured.contains("Pushing"), "got: {captured:?}");
+    assert!(!captured.contains("Push complete"), "got: {captured:?}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -163,7 +167,10 @@ async fn push_success_without_branch_keeps_plain_output() {
     .unwrap();
     let captured = output::end_capture();
 
-    assert!(captured.contains("Push complete"));
+    assert!(
+        captured.contains(&format!("Pushed to {}", server.uri())),
+        "expected single piped result line, got: {captured:?}"
+    );
     assert!(!captured.contains("/branches/"));
 }
 

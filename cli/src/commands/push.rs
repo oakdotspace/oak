@@ -99,6 +99,25 @@ fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest
     }
 }
 
+/// Piped stdout gets one result line instead of the step-by-step push
+/// narration; an interactive terminal keeps the full progress story.
+fn quiet_stdout() -> bool {
+    use std::io::IsTerminal;
+    !std::io::stdout().is_terminal()
+}
+
+fn push_info(msg: &str) {
+    if !quiet_stdout() {
+        output::info(msg);
+    }
+}
+
+fn push_success(msg: &str) {
+    if !quiet_stdout() {
+        output::success(msg);
+    }
+}
+
 /// Push commits to remote server. When the remote answers with a redirect
 /// to a trusted Oak host (the old origin has moved), the repo's stored
 /// remote is updated and the push retried once against the new origin —
@@ -301,7 +320,9 @@ async fn push_async_with_endpoint(
     let client = crate::http::api_client();
 
     // Get remote head — and, for a branch-scoped push, the branch head in
-    // the same network window. The two GETs are independent reads and each
+    // the same network window.
+    // (Progress narration in this flow goes through push_info/push_success:
+    // piped consumers get a single result line at the end instead.) The two GETs are independent reads and each
     // costs a full server round trip (~100-250ms against oak.space), so
     // sequencing them doubled the fixed latency of every push. A 404 from
     // the branch GET (repo or branch not on the server yet) means "no
@@ -360,7 +381,7 @@ async fn push_async_with_endpoint(
     } else if resp.status().as_u16() == 404 {
         // Auto-create the repo on the server. `endpoint_path` is `owner/name`.
         if let Some((owner, repo_name)) = endpoint_path.split_once('/') {
-            output::info(&format!(
+            push_info(&format!(
                 "Creating repository '{owner}/{repo_name}' on server..."
             ));
 
@@ -417,7 +438,7 @@ async fn push_async_with_endpoint(
                 if on_main_child && local_main_has_commits {
                     let local_main_head = repo.get_branch_head("main")?;
                     let total_main_commits = repo.get_commits_since("main", None)?.len();
-                    output::info(&format!(
+                    push_info(&format!(
                         "Bootstrapping `main` from imported history ({total_main_commits} commits, batched in groups of {BOOTSTRAP_BATCH_SIZE})..."
                     ));
 
@@ -475,7 +496,7 @@ async fn push_async_with_endpoint(
                         pb.set_position((total_main_commits - remaining) as u64);
                     }
                     pb.finish_and_clear();
-                    output::success(&format!(
+                    push_success(&format!(
                         "Bootstrapped `main` with {total_main_commits} commits"
                     ));
                     bootstrapped_main = true;
@@ -546,12 +567,16 @@ async fn push_async_with_endpoint(
 
     if commits.is_empty() {
         if !bootstrapped_main {
-            output::info("Already up to date, nothing to push");
+            if quiet_stdout() {
+                output::print_line("Already up to date");
+            } else {
+                output::info("Already up to date, nothing to push");
+            }
         }
         return Ok(());
     }
 
-    output::info(&format!("Pushing {} commit(s)...", commits.len()));
+    push_info(&format!("Pushing {} commit(s)...", commits.len()));
     output::vlog(&format!(
         "push: collecting blobs/manifests for {} commit(s)",
         commits.len()
@@ -818,7 +843,7 @@ async fn push_async_with_endpoint(
             .map(|h| unique_chunks.get(h).map(|d| d.len() as u64).unwrap_or(0))
             .collect();
 
-        output::info(&format!(
+        push_info(&format!(
             "Checking {} chunk(s) on server...",
             chunk_hashes.len()
         ));
@@ -1091,7 +1116,7 @@ async fn push_async_with_endpoint(
                 "push: chunk uploads done in {:.3}s",
                 t_upload.elapsed().as_secs_f64()
             ));
-            output::success(&format!("Uploaded {total} chunk(s)"));
+            push_success(&format!("Uploaded {total} chunk(s)"));
 
             // Confirm presigned (large) R2 uploads so the server records their
             // metadata. Batched chunks are already recorded server-side by
@@ -1118,7 +1143,7 @@ async fn push_async_with_endpoint(
                 }
             }
         } else {
-            output::info("All chunks already on server, skipping upload");
+            push_info("All chunks already on server, skipping upload");
         }
     }
 
@@ -1216,7 +1241,9 @@ async fn push_async_with_endpoint(
         .map_err(|e| OakError::Http(e.to_string()))?;
 
     if push_resp.success {
-        if let (Some(repo_path), Some(branch)) = (repo_path_for_web, branch_name) {
+        if quiet_stdout() {
+            output::print_line(&format!("Pushed to {remote}"));
+        } else if let (Some(repo_path), Some(branch)) = (repo_path_for_web, branch_name) {
             let url = super::branch_web_url(remote, repo_path, branch);
             output::success(&format!("Push complete: {url}"));
         } else {
@@ -1356,7 +1383,7 @@ fn link_remote_identity(
 
     repo.set_metadata(MetadataKey::RepoOwner, owner)?;
     repo.set_metadata(MetadataKey::RepoName, name)?;
-    output::success(&format!("Linked to {owner}/{name} on {remote}"));
+    push_success(&format!("Linked to {owner}/{name} on {remote}"));
     Ok((owner.to_string(), name.to_string()))
 }
 
