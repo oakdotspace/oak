@@ -21,7 +21,7 @@ jobs:
       # Lifted to job scope so the import step's `if:` can test it.
       MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -64,7 +64,7 @@ jobs:
             make build-release-macos
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: oak-darwin
           if-no-files-found: error
@@ -75,7 +75,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -101,7 +101,7 @@ jobs:
       - name: Build Linux binaries (glibc 2.31)
         run: make build-release-linux
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: oak-linux
           if-no-files-found: error

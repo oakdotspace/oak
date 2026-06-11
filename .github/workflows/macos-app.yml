@@ -37,7 +37,7 @@ jobs:
   verify:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       # FSKit and the macOS 26.0 deployment target need the macOS 26 SDK; pick the
       # newest Xcode the runner has.

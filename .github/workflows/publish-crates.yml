@@ -58,7 +58,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       # Pin to the repo's toolchain (matches ci.yml).
       - uses: dtolnay/rust-toolchain@master

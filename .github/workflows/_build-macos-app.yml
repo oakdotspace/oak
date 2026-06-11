@@ -45,7 +45,7 @@ jobs:
     env:
       MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       # FSKit and the macOS 26.0 deployment target need the macOS 26 SDK; pick the
       # newest Xcode the runner has.
@@ -230,7 +230,7 @@ jobs:
         working-directory: macos/OakFS/build/Build/Products/Release
         run: ditto -c -k --keepParent "Oak Mount.app" "$RUNNER_TEMP/OakMount.zip"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ steps.gate.outputs.ready == 'true' }}
         with:
           name: ${{ inputs.artifact-name }}
