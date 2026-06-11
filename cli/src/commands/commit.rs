@@ -599,11 +599,10 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // Print results. Captured/piped output is intentionally tiny for agents;
     // interactive terminals keep the full changed-file list.
     if !std::io::stdout().is_terminal() {
-        output::print_line(&format!(
-            "commit {}: {}",
-            commit_hash.short(),
-            output::compact_change_summary(&changes)
-        ));
+        // The hash is the only information a piped reader can't already
+        // know — it just chose what to commit, so the change counts are
+        // redundant context-spend.
+        output::print_line(&format!("commit {}", commit_hash.short()));
     } else {
         output::success(&format!(
             "Created commit {}{}{} on branch {}{}{}",

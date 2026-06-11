@@ -123,6 +123,29 @@ fn piped_status_omits_branch_description_noise() {
 }
 
 // ---------------------------------------------------------------------------
+// commit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn piped_commit_is_hash_only() {
+    let temp = fixture_repo();
+    let out = oak(temp.path(), &["commit"]);
+    assert!(out.status.success(), "commit failed: {}", stderr(&out));
+    let text = stdout(&out);
+    assert_no_ansi("commit", &text);
+
+    // One line, hash only: the committer just chose what to commit, so the
+    // change counts are redundant for a piped reader.
+    let line = text.trim_end();
+    assert!(
+        line.len() == "commit ".len() + 12
+            && line.starts_with("commit ")
+            && line["commit ".len()..].bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected 'commit <hash12>', got: {text:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // switch -c (branch create)
 // ---------------------------------------------------------------------------
 
