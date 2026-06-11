@@ -549,6 +549,16 @@ enum MountCommands {
         json: bool,
     },
 
+    /// Safely finalize a mounted-agent task: set description, commit, push, then end.
+    Finish {
+        /// Mount destination directory. Defaults to the current directory.
+        dest: Option<PathBuf>,
+
+        /// Read the final branch description from a UTF-8 file, or '-' for stdin.
+        #[arg(long = "desc-file", value_name = "FILE")]
+        desc_file: String,
+    },
+
     /// Unmount, drop local state, and remove the mount directory. With no
     /// DEST, tears down every mount under ~/oaktree.
     End {
@@ -1396,6 +1406,17 @@ fn main() {
             // `OAK_FEATURES=mount` gate.
             match action {
                 Some(MountCommands::List { json }) => commands::mount::list(json),
+                Some(MountCommands::Finish { dest, desc_file }) => {
+                    read_desc_input(None, Some(desc_file)).and_then(|description| {
+                        let target = dest.unwrap_or_else(|| cwd.clone());
+                        let abs_dest = if target.is_absolute() {
+                            target
+                        } else {
+                            cwd.join(target)
+                        };
+                        rt.block_on(commands::mount::finish(&abs_dest, &description))
+                    })
+                }
                 Some(MountCommands::End { dest, force }) => match dest {
                     Some(dest) => {
                         let abs_dest = if dest.is_absolute() {

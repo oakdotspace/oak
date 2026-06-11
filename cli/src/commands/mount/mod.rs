@@ -1505,16 +1505,7 @@ pub async fn push(dest: &Path) -> Result<()> {
 /// "Repository not found" because the mount tree has no `.oak/` directory.
 pub async fn desc(dest: &Path, description: &str) -> Result<()> {
     let (cfg, state_dir) = config_for_dest(dest)?;
-    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
-
-    // The virtual branch is seeded into the cache db at mount-start time
-    // (see `start()`), so the row exists — `update_branch_description` is
-    // just a row update.
-    cache.update_branch_description(&cfg.virtual_branch, description)?;
-    output::success(&format!(
-        "Updated description for virtual branch '{}'",
-        cfg.virtual_branch
-    ));
+    update_description_local(&cfg, &state_dir, description)?;
 
     // Best-effort metadata-only push so the description lands on the server
     // immediately. We use the dedicated `push_branch_metadata` helper rather
@@ -1528,22 +1519,8 @@ pub async fn desc(dest: &Path, description: &str) -> Result<()> {
     // regardless of whether commits accompany it. We surface a hint instead
     // of erroring on network / auth failures so `oak desc` still succeeds
     // locally and the next explicit `oak push` can sync.
-    let token = token_for(&cfg.remote_url);
-    output::info("Syncing description to server...");
-    match super::push::push_branch_metadata(
-        &cache,
-        &cfg.remote_url,
-        &cfg.owner,
-        &cfg.repo,
-        &cfg.virtual_branch,
-        token.as_deref(),
-    )
-    .await
-    {
-        Ok(()) => {
-            output::success("Description synced to server");
-            Ok(())
-        }
+    match sync_description_to_server(&cfg, &state_dir).await {
+        Ok(()) => Ok(()),
         Err(e) => {
             output::warning(&format!(
                 "Saved locally but couldn't sync to server: {e}. Run `oak push` to retry."
@@ -1551,6 +1528,122 @@ pub async fn desc(dest: &Path, description: &str) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn update_description_local(cfg: &MountConfig, state_dir: &Path, description: &str) -> Result<()> {
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(state_dir))?;
+
+    // The virtual branch is seeded into the cache db at mount-start time
+    // (see `start()`), so the row exists — `update_branch_description` is
+    // just a row update.
+    cache.update_branch_description(&cfg.virtual_branch, description)?;
+    output::success(&format!(
+        "Updated description for virtual branch '{}'",
+        cfg.virtual_branch
+    ));
+    Ok(())
+}
+
+async fn sync_description_to_server(cfg: &MountConfig, state_dir: &Path) -> Result<()> {
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(state_dir))?;
+    let token = token_for(&cfg.remote_url);
+    output::info("Syncing description to server...");
+    super::push::push_branch_metadata(
+        &cache,
+        &cfg.remote_url,
+        &cfg.owner,
+        &cfg.repo,
+        &cfg.virtual_branch,
+        token.as_deref(),
+    )
+    .await?;
+    output::success("Description synced to server");
+    Ok(())
+}
+
+/// `oak mount finish [path] --desc-file <file>`
+///
+/// Safe mounted-agent completion: update the virtual branch description,
+/// commit any active overlay edits, push all committed work, then end the
+/// mount without `--force`. Every failure path leaves the mount state intact.
+pub async fn finish(path: &Path, description: &str) -> Result<()> {
+    let dest = mount_dest_for(path)?.ok_or_else(|| {
+        OakError::Server(format!(
+            "no mount registered for '{}'. Run `oak mount list` to find active mounts.",
+            path.display()
+        ))
+    })?;
+    let (cfg, state_dir) = config_for_dest(&dest)?;
+
+    if load_sync_state(&state_dir)?.is_some() {
+        return Err(OakError::Server(
+            "mount has a pull in progress; run `oak pull --continue` after resolving conflicts, \
+             or `oak pull --abort`, before `oak mount finish`."
+                .into(),
+        ));
+    }
+
+    let overlay = load_overlay_meta(&state_dir)?;
+    let dirty_overlay = dirty_overlay_json(&overlay);
+    let was_dirty = !dirty_overlay.clean;
+    let dirty_summary = dirty_overlay_summary(&dirty_overlay);
+
+    update_description_local(&cfg, &state_dir, description)?;
+
+    if was_dirty {
+        commit(&dest).map_err(|e| {
+            OakError::Server(format!(
+                "mount finish could not commit dirty overlay ({dirty_summary}): {e}. \
+                 Run `oak commit` inside the mount, then `oak push`."
+            ))
+        })?;
+
+        let post_commit_overlay = load_overlay_meta(&state_dir)?;
+        let post_commit_dirty = dirty_overlay_json(&post_commit_overlay);
+        if !post_commit_dirty.clean {
+            return Err(OakError::Server(format!(
+                "mount finish could not save all dirty overlay work ({} remain). \
+                 Run `oak status` inside the mount, then `oak commit`.",
+                dirty_overlay_summary(&post_commit_dirty)
+            )));
+        }
+    }
+
+    let unpushed = state::unpushed_commit_count(&state_dir);
+    if unpushed > 0 {
+        push(&dest).await.map_err(|e| {
+            OakError::Server(format!(
+                "mount finish could not push {unpushed} unpushed commit(s) on '{}': {e}. \
+                 Run `oak push` inside the mount, then `oak mount end`.",
+                cfg.virtual_branch
+            ))
+        })?;
+
+        let remaining = state::unpushed_commit_count(&state_dir);
+        if remaining > 0 {
+            return Err(OakError::Server(format!(
+                "mount finish pushed but still sees {remaining} unpushed commit(s) on '{}'. \
+                 Run `oak push` inside the mount, then `oak mount end`.",
+                cfg.virtual_branch
+            )));
+        }
+    } else {
+        sync_description_to_server(&cfg, &state_dir)
+            .await
+            .map_err(|e| {
+                OakError::Server(format!(
+                    "description saved locally but could not sync to the server: {e}. \
+                     Run `oak desc --file <file>` inside the mount to retry, then `oak mount end`."
+                ))
+            })?;
+    }
+
+    end(&dest, false).map_err(|e| {
+        OakError::Server(format!(
+            "mount finish refused to end '{}': {e}. Run the next command named in that error.",
+            dest.display()
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------

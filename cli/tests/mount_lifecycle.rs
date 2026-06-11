@@ -13,8 +13,10 @@ use oak_cli::commands::mount;
 use oak_cli::output;
 use oak_core::{Branch, BranchStatus, ManifestEntry, MetadataKey};
 use oak_core::{Repository, SqliteRepository};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tempfile::TempDir;
+use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Give the *current test thread* its own isolated mounts root, so each test
 /// stores state under a private temp dir rather than the user's
@@ -33,6 +35,10 @@ fn isolated_root() {
 /// Build a mount state dir for `dest`, with one base file `README.md` whose
 /// blob is pre-cached. Returns the state-dir path.
 fn build_mount(dest: &Path) -> std::path::PathBuf {
+    build_mount_with_remote(dest, "https://oak.example")
+}
+
+fn build_mount_with_remote(dest: &Path, remote_url: &str) -> std::path::PathBuf {
     isolated_root();
     let id = uuid::Uuid::new_v4().simple().to_string();
     let state_dir = mount::state::state_dir_for(&id).unwrap();
@@ -41,7 +47,7 @@ fn build_mount(dest: &Path) -> std::path::PathBuf {
 
     let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
     cache
-        .set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
+        .set_metadata(MetadataKey::RemoteUrl, remote_url)
         .unwrap();
     cache.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
     cache.set_metadata(MetadataKey::RepoName, "myrepo").unwrap();
@@ -98,7 +104,7 @@ fn build_mount(dest: &Path) -> std::path::PathBuf {
     let cfg = mount::state::MountConfig {
         id: id.clone(),
         mount_point: dest.to_path_buf(),
-        remote_url: "https://oak.example".into(),
+        remote_url: remote_url.into(),
         owner: "oak".into(),
         repo: "myrepo".into(),
         base_branch: "main".into(),
@@ -413,6 +419,187 @@ fn dirty_readme(state_dir: &Path) {
         },
     );
     mount::state::save_overlay_meta(state_dir, &overlay).unwrap();
+}
+
+async fn expect_mount_commit_push(server: &MockServer, cfg: &mount::state::MountConfig) {
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": cfg.base_commit.as_str(),
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/myrepo/branches/{}",
+            cfg.virtual_branch
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/blobs/check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "missing": []
+        })))
+        .expect(0)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/push"))
+        .and(body_partial_json(json!({
+            "branch": { "name": cfg.virtual_branch.as_str() },
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok"
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+async fn expect_mount_description_sync(
+    server: &MockServer,
+    cfg: &mount::state::MountConfig,
+    description: &str,
+) {
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/push"))
+        .and(body_partial_json(json!({
+            "branch": {
+                "name": cfg.virtual_branch.as_str(),
+                "description": description,
+            },
+            "commits": [],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok"
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mount_finish_clean_pushed_sets_multiline_desc_and_ends() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    let description = "# Summary\n\n- preserves `inline code`\n\n```rust\nfn main() {}\n```\n";
+
+    expect_mount_description_sync(&server, &cfg, description).await;
+
+    mount::finish(dest, description)
+        .await
+        .expect("clean pushed finish should end mount");
+
+    assert!(!state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mount_finish_dirty_commits_pushes_and_ends() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    dirty_readme(&state_dir);
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+
+    expect_mount_commit_push(&server, &cfg).await;
+
+    mount::finish(dest, "finish dirty work")
+        .await
+        .expect("dirty finish should commit, push, and end");
+
+    assert!(!state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mount_finish_unpushed_only_pushes_and_ends() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+
+    dirty_readme(&state_dir);
+    mount::commit(dest).unwrap();
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+
+    expect_mount_commit_push(&server, &cfg).await;
+
+    mount::finish(dest, "finish already committed work")
+        .await
+        .expect("unpushed-only finish should push and end");
+
+    assert!(!state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mount_finish_push_failure_keeps_dirty_commit_state() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    dirty_readme(&state_dir);
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": cfg.base_commit.as_str(),
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/myrepo/branches/{}",
+            cfg.virtual_branch
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/push"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("offline"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mount::finish(dest, "finish but push fails")
+        .await
+        .expect_err("finish should refuse to end when push fails");
+    let msg = err.to_string();
+    assert!(msg.contains("unpushed"), "should mention unpushed: {msg}");
+    assert!(msg.contains("oak push"), "should name next command: {msg}");
+    assert!(state_dir.exists(), "state dir must be preserved");
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
+    assert_eq!(mount::state::unpushed_commit_count(&state_dir), 1);
+}
+
+#[test]
+fn mount_finish_resolves_nested_mount_path() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    let sub = dest.join("nested");
+    fs::create_dir_all(&sub).unwrap();
+
+    let resolved = mount::mount_dest_for(&sub).unwrap();
+    assert_eq!(resolved, Some(dest.canonicalize().unwrap()));
+    assert!(state_dir.exists());
 }
 
 #[test]
