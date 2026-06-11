@@ -80,13 +80,15 @@ fn space_new_scaffolds_org_space_without_finish_references() {
 
     let agents = std::fs::read_to_string(space.join("AGENTS.md")).unwrap();
     assert!(
-        agents.contains("oak desc \"<summary>\""),
+        agents.contains("oak mount finish ./<slug>/<repo> --desc-file \"$DESC_FILE\""),
         "AGENTS.md:\n{agents}"
     );
-    assert!(agents.contains("oak commit"), "AGENTS.md:\n{agents}");
-    assert!(agents.contains("oak push"), "AGENTS.md:\n{agents}");
     assert!(
-        agents.contains("oak mount end ./<slug>/<repo>"),
+        agents.contains("oak desc --file <file>"),
+        "AGENTS.md:\n{agents}"
+    );
+    assert!(
+        agents.contains("oak mount list --json"),
         "AGENTS.md:\n{agents}"
     );
     assert!(

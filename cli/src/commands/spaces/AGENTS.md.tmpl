@@ -82,10 +82,11 @@ So a space for `{{org}}` might hold:
 - The overlay (uncommitted changes) is the **active commit**. Run
   `oak commit` inside a mount to finalize a commit; the next edit starts
   a new active commit on top.
-- `oak desc "<summary>"` sets the branch description. Then `oak commit`
-  finalizes the active overlay and `oak push` publishes the virtual branch.
-  From the space root, `oak mount end ./<slug>/<repo>` tears down that mount
-  after the push succeeds.
+- Write the branch description to a temp file, then run `oak mount finish
+  ./<slug>/<repo> --desc-file <file>` from the space root. It sets the branch
+  description, commits the active overlay if needed, pushes the virtual branch,
+  and tears down the mount after the push succeeds. If it fails, it leaves the
+  mount intact and names the next manual command to run.
 - Each repo's mount is independent — commit, push, and describe them
   separately, even within one cross-repo task.
 
@@ -96,18 +97,23 @@ your own — no "should I commit?" check-in first. For **each repo you
 touched**, run:
 
 ```
-cd ./<slug>/<repo>
-oak desc "<summary>"
-oak commit
-oak push
-cd ../..
-oak mount end ./<slug>/<repo>
+DESC_FILE="$(mktemp)"
+cat > "$DESC_FILE" <<'DESC'
+Short summary of the change.
+
+Optional details about what changed and why.
+DESC
+oak mount finish ./<slug>/<repo> --desc-file "$DESC_FILE"
 ```
 
-This sets the squash-merge message, commits the active overlay, pushes the
-virtual branch, and tears down the mount after the push succeeds. Skip a repo
-only if `oak status` shows nothing changed there and it does not need a new
-description.
+This sets the squash-merge message from the file, commits the active overlay
+if needed, pushes the virtual branch, and tears down the mount after the push
+succeeds. Skip a repo only if `oak status` shows nothing changed there and it
+does not need a new description.
+
+Use `oak desc --file <file>` inside a mount only when you need to update the
+description without finalizing yet. For normal prompt wrap-up, use
+`oak mount finish [path] --desc-file <file>`.
 
 Report the branch name(s) and push result for each repo back to the user.
 
@@ -125,8 +131,7 @@ oak mount {{org}}/<repo> ./<slug>/<repo>
 
 Reuse the same `<slug>` (and repo subdir names) so the branches stay
 recognizable, then pick up where you left off and finalize again at the
-end (`oak desc "<summary>"`, `oak commit`, `oak push`, then `oak mount end`)
-as above.
+end with `oak mount finish [path] --desc-file <file>` as above.
 
 A remount always branches off the repo's trunk — Oak's flat model
 forbids mounting any other branch — so it starts from the latest trunk,
@@ -151,15 +156,19 @@ space root, or `oak space clean <path>` to clean one task.
 - `oak mount list` shows every active mount on the machine with its
   virtual branch name. Run it when you're unsure what tasks/repos are
   mounted or before ending a session.
+- `oak mount list --json` shows the same inventory in machine-readable form,
+  including dirty overlay and unpushed commit counts.
 - `oak space repos` re-lists the org's repos whenever you need to find
   another one to mount.
 
 ## Branch descriptions
 
-`oak desc "<summary>"` works inside a mount: it writes the description
-onto the virtual branch and sends a metadata-only push so the server
-picks it up immediately. The branch description becomes the squash-merge
-commit message when the branch is merged into the repo's trunk, so it's
-worth writing a real summary rather than relying on the slug fallback.
-For a cross-repo task, give each repo's branch a description scoped to
-what changed in that repo.
+`oak mount finish [path] --desc-file <file>` reads a UTF-8 description file,
+writes it onto the virtual branch, commits dirty overlay work if needed,
+pushes, and ends the mount. `oak desc --file <file>` also works inside a
+mount when you only need to update the description; `oak desc --file -` reads
+from stdin when piping generated text directly. The branch description becomes
+the squash-merge commit message when the branch is merged into the repo's
+trunk, so it's worth writing a real summary rather than relying on the slug
+fallback. For a cross-repo task, give each repo's branch a description scoped
+to what changed in that repo.

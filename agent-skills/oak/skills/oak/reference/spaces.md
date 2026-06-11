@@ -17,20 +17,23 @@ daemon, so the command returns as soon as the mount is live.
 oak mount acme/blog ./blog     # mount at ./blog on a new virtual branch
 cd ./blog
 oak status                     # normal oak commands work inside a mount
-oak desc "summary"             # set the branch description / merge message
-oak commit                     # operates on the virtual branch
-oak push                       # publishes the virtual branch
+DESC_FILE="$(mktemp)"          # write the final branch description here
+cat > "$DESC_FILE" <<'DESC'
+Short summary of the change.
+DESC
 oak mount list                 # show active mounts + their virtual branches
 cd ..
-oak mount end ./blog [-f]      # unmount, drop state, remove dir (-f discards overlay)
+oak mount finish ./blog --desc-file "$DESC_FILE"
 ```
 
 Inside a mount, the everyday commands (`oak status`, `oak diff`, `oak commit`,
 `oak push`, `oak desc`) all just work — they route through the mount onto the
-virtual branch automatically. To wrap up, set the description with
-`oak desc "<summary>"`, run `oak commit`, run `oak push`, then tear the mount
-down from outside it with `oak mount end <dest>`. You never need to know the
-virtual branch name.
+virtual branch automatically. To wrap up, write the branch description to a
+temp file and run `oak mount finish [path] --desc-file <file>`. It sets the
+description, commits dirty overlay work if needed, pushes all committed work,
+and tears the mount down without `--force`. You never need to know the virtual
+branch name. If `mount finish` fails, it leaves the mount intact and names the
+next manual command to run.
 
 > Older docs may say `oak mount start ...` or `oak mount status`. Those were
 > removed. Use `oak mount <spec> <dest>` to start one and `oak mount list` to
@@ -66,15 +69,16 @@ oak space repos
 oak mount acme/blog ./<task-slug>/blog   # start a repo mount for the task
 cd ./<task-slug>/blog
 # ...edit...
-oak desc "<summary>"
-oak commit
-oak push
 cd ../..
-oak mount end ./<task-slug>/blog
+DESC_FILE="$(mktemp)"
+cat > "$DESC_FILE" <<'DESC'
+Short summary of the change.
+DESC
+oak mount finish ./<task-slug>/blog --desc-file "$DESC_FILE"
 ```
 
-When a task is done and merged, reclaim its mount — either `oak mount end
-./<task-slug>/<repo>`, or clean every finished task at once:
+When a task is done and merged, reclaim any already-finished mounts with
+`oak space clean`:
 
 ```bash
 oak space clean [dir] [--force]
@@ -92,5 +96,7 @@ those too.
   itself, or in a sibling task.
 - The repo's own instructions live in `./<slug>/<repo>/AGENTS.md` — read it
   after mounting; the space root's cwd won't auto-load it.
-- Commits are still messageless; `oak desc` on the virtual branch sets the
-  merge message.
+- Commits are still messageless; `oak mount finish [path] --desc-file <file>`
+  sets the virtual branch's merge message from a file, commits if needed,
+  pushes, and ends the mount. Use `oak desc --file <file>` inside the mount
+  only when you need to update the description without finalizing yet.
