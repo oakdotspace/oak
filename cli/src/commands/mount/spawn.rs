@@ -25,7 +25,14 @@ use crate::output;
 /// before giving up. Fetching the manifest + blob sizes on first mount can
 /// take a few seconds on a large repo, so this is generous.
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
-const POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Readiness polling: a typical mount comes live in ~1-2s, and the poll
+/// grid's quantization lands directly on `oak mount`'s wall time (the mount
+/// is ready mid-sleep). `is_ready` is a registry read plus two stats, so
+/// poll finely while a normal startup could complete, then back off for the
+/// large-repo tail.
+const POLL_INTERVAL_FAST: Duration = Duration::from_millis(10);
+const POLL_INTERVAL_SLOW: Duration = Duration::from_millis(150);
+const POLL_FAST_WINDOW: Duration = Duration::from_secs(5);
 
 /// What `spawn_detached` should do for a destination, based on what's
 /// actually there — not just whether an `index.json` entry exists. A registry
@@ -146,7 +153,8 @@ fn wait_ready(
     cleanup: bool,
 ) -> Result<()> {
     let log_path = log_path_for(dest);
-    let deadline = Instant::now() + READY_TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + READY_TIMEOUT;
     loop {
         if is_ready(dest)? {
             return Ok(());
@@ -177,7 +185,11 @@ fn wait_ready(
                 dest.display()
             )));
         }
-        std::thread::sleep(POLL_INTERVAL);
+        std::thread::sleep(if started.elapsed() < POLL_FAST_WINDOW {
+            POLL_INTERVAL_FAST
+        } else {
+            POLL_INTERVAL_SLOW
+        });
     }
 }
 

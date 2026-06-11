@@ -27,12 +27,28 @@ pub const USER_AGENT: &str = concat!("oak-cli/", env!("CARGO_PKG_VERSION"));
 /// Client for Oak API requests. Never follows redirects — a 3xx response
 /// reaches the caller's status check, where [`server_error`] reports the
 /// moved remote instead of replaying the request (as a GET) elsewhere.
+///
+/// One process-wide client: constructing a fresh `reqwest::Client` per call
+/// gave every logical phase its own empty connection pool, so a multi-step
+/// flow (mount startup's resolve-HEAD → manifest → blob-metadata, push's
+/// head-check → dedup → upload) paid a new TCP+TLS+h2 handshake (~70-90ms
+/// against oak.space) per step and closed the old connection behind it.
+/// `reqwest::Client` is an `Arc` around its pool, so cloning the shared one
+/// is cheap and every step reuses the warm connection. A pooled connection
+/// whose driver task died (e.g. its tokio runtime ended — the CLI builds
+/// more than one) is evicted on checkout and replaced with a fresh dial,
+/// the same cost as the old per-call behavior.
 pub fn api_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("building a reqwest client with a redirect policy cannot fail")
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("building a reqwest client with a redirect policy cannot fail")
+        })
+        .clone()
 }
 
 /// Built-in origins the CLI may retarget a repo's remote to automatically
