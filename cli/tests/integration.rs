@@ -302,7 +302,7 @@ fn test_diff_omits_large_text_hunks_but_keeps_path() {
         "large changed file must still appear in diff output"
     );
     assert!(
-        rendered.contains("Large files a/large.txt and b/large.txt differ"),
+        rendered.contains("Binary files a/large.txt and b/large.txt differ"),
         "large changed file should get an explicit omitted-hunk notice"
     );
     assert!(

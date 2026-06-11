@@ -168,7 +168,7 @@ pub(crate) fn render_stat_with_limit(
         let mut binary = false;
         let mut in_hunk = false;
         for l in &lines {
-            if l.starts_with("Binary files ") || l.starts_with("Large files ") {
+            if l.starts_with("Binary files ") {
                 binary = true;
             } else if l.starts_with("@@") {
                 in_hunk = true;
@@ -431,9 +431,12 @@ fn non_text_diff_notice(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> Optio
     if is_binary(old_bytes) || is_binary(new_bytes) {
         return Some(format!("Binary files a/{path} and b/{path} differ"));
     }
+    // Over the text-diff cap, emit the same standard notice git uses past
+    // core.bigFileThreshold ("Binary files ... differ"), so diff-consuming
+    // tooling recognizes the line; the suffix keeps the why visible.
     if old_bytes.len() > MAX_TEXT_DIFF_BYTES || new_bytes.len() > MAX_TEXT_DIFF_BYTES {
         return Some(format!(
-            "Large files a/{path} and b/{path} differ ({} -> {} bytes; text diff omitted)",
+            "Binary files a/{path} and b/{path} differ ({} -> {} bytes; text diff omitted)",
             old_bytes.len(),
             new_bytes.len()
         ));
