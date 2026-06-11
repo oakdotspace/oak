@@ -10,8 +10,10 @@ use std::fs;
 use std::path::Path;
 
 use oak_cli::commands::mount;
+use oak_cli::output;
 use oak_core::{Branch, BranchStatus, ManifestEntry, MetadataKey};
 use oak_core::{Repository, SqliteRepository};
+use serde_json::Value;
 use tempfile::TempDir;
 
 /// Give the *current test thread* its own isolated mounts root, so each test
@@ -411,6 +413,135 @@ fn dirty_readme(state_dir: &Path) {
         },
     );
     mount::state::save_overlay_meta(state_dir, &overlay).unwrap();
+}
+
+#[test]
+fn mount_list_json_parses_and_reports_mount_state() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    dirty_readme(&state_dir);
+    mount::commit(dest).unwrap();
+
+    let mut overlay = mount::state::load_overlay_meta(&state_dir).unwrap();
+    overlay.deletions.push("docs/old.md".into());
+    overlay
+        .renames
+        .insert("src/old.rs".into(), "src/new.rs".into());
+    mount::state::save_overlay_meta(&state_dir, &overlay).unwrap();
+
+    output::begin_capture();
+    mount::list(true).unwrap();
+    let out = output::end_capture();
+    let json: Value = serde_json::from_str(&out).expect("mount list JSON should parse");
+    let mounts = json.as_array().expect("mount list JSON should be an array");
+    assert_eq!(mounts.len(), 1);
+
+    let mount = &mounts[0];
+    let canonical_dest = std::fs::canonicalize(dest).unwrap();
+    assert_eq!(
+        mount["mount_point"],
+        canonical_dest.to_string_lossy().as_ref()
+    );
+    assert_eq!(mount["repo"]["spec"], "oak/myrepo");
+    assert_eq!(mount["repo"]["owner"], "oak");
+    assert_eq!(mount["repo"]["name"], "myrepo");
+    assert_eq!(mount["remote_url"], "https://oak.example");
+    assert_eq!(mount["base"]["branch"], "main");
+    assert!(mount["base"]["commit"].as_str().unwrap().len() >= 40);
+    assert!(mount["virtual_branch"]
+        .as_str()
+        .unwrap()
+        .starts_with("main--mount-"));
+    assert_eq!(mount["status"], "stale");
+    assert_eq!(mount["dirty_overlay"]["deleted"], 1);
+    assert_eq!(mount["dirty_overlay"]["renamed"], 1);
+    assert_eq!(mount["dirty_overlay"]["deleted_paths"][0], "docs/old.md");
+    assert_eq!(
+        mount["dirty_overlay"]["renamed_paths"][0]["from"],
+        "src/old.rs"
+    );
+    assert_eq!(mount["unpushed_commits"], 1);
+}
+
+#[test]
+fn mount_end_refusal_dirty_overlay_diagnostics() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    dirty_readme(&state_dir);
+    let mut overlay = mount::state::load_overlay_meta(&state_dir).unwrap();
+    overlay.deletions.push("docs/old.md".into());
+    overlay
+        .renames
+        .insert("src/old.rs".into(), "src/new.rs".into());
+    mount::state::save_overlay_meta(&state_dir, &overlay).unwrap();
+
+    let err = mount::end(dest, false).expect_err("end should reject dirty mount");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("1 modified/created"),
+        "should count modified paths: {msg}"
+    );
+    assert!(
+        msg.contains("README.md"),
+        "should name modified path: {msg}"
+    );
+    assert!(msg.contains("1 deleted"), "should count deletions: {msg}");
+    assert!(
+        msg.contains("docs/old.md"),
+        "should name deleted path: {msg}"
+    );
+    assert!(msg.contains("1 renamed"), "should count renames: {msg}");
+    assert!(
+        msg.contains("src/old.rs -> src/new.rs"),
+        "should name rename: {msg}"
+    );
+    assert!(
+        msg.contains("oak status"),
+        "should point at oak status: {msg}"
+    );
+    assert!(
+        msg.contains("oak commit"),
+        "should point at oak commit: {msg}"
+    );
+    assert!(msg.contains("oak push"), "should point at oak push: {msg}");
+    assert!(
+        msg.contains("oak mount end --force"),
+        "should name force teardown command: {msg}"
+    );
+    assert!(state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
+}
+
+#[test]
+fn mount_end_refusal_unpushed_commit_diagnostics() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    dirty_readme(&state_dir);
+    mount::commit(dest).unwrap();
+
+    let err = mount::end(dest, false).expect_err("end should refuse unpushed commits");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("1 unpushed commit(s)"),
+        "should count unpushed commits: {msg}"
+    );
+    assert!(
+        msg.contains("main--mount-"),
+        "should name virtual branch: {msg}"
+    );
+    assert!(msg.contains("oak push"), "should point at oak push: {msg}");
+    assert!(
+        msg.contains("oak mount end --force"),
+        "should name force teardown command: {msg}"
+    );
+    assert!(state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
 }
 
 #[test]

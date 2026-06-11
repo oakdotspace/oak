@@ -535,7 +535,11 @@ enum SpaceCommands {
 #[derive(Subcommand)]
 enum MountCommands {
     /// List active mounts
-    List,
+    List {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Unmount, drop local state, and remove the mount directory. With no
     /// DEST, tears down every mount under ~/oaktree.
@@ -845,6 +849,11 @@ fn command_outputs_structured(command: &Commands) -> bool {
                     )
                 )
         }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        Commands::Mount {
+            action: Some(MountCommands::List { json: true }),
+            ..
+        } => true,
         _ => false,
     }
 }
@@ -1353,7 +1362,7 @@ fn main() {
             // `oak mount` is always available — it is no longer behind the
             // `OAK_FEATURES=mount` gate.
             match action {
-                Some(MountCommands::List) => commands::mount::list(),
+                Some(MountCommands::List { json }) => commands::mount::list(json),
                 Some(MountCommands::End { dest, force }) => match dest {
                     Some(dest) => {
                         let abs_dest = if dest.is_absolute() {

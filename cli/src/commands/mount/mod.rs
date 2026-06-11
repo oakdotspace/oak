@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use oak_core::{Blob, FileChange, FileMode, Hash, Manifest, ManifestEntry, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
+use serde::Serialize;
 
 use crate::output;
 
@@ -947,30 +948,235 @@ async fn run_backend(
 // `oak mount list`
 // ---------------------------------------------------------------------------
 
-pub fn list() -> Result<()> {
+#[derive(Debug, Serialize)]
+struct MountListEntryJson {
+    mount_point: String,
+    id: String,
+    repo: Option<MountRepoJson>,
+    remote_url: Option<String>,
+    virtual_branch: Option<String>,
+    base: Option<MountBaseJson>,
+    status: String,
+    dirty_overlay: DirtyOverlayJson,
+    unpushed_commits: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct MountRepoJson {
+    spec: String,
+    owner: String,
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct MountBaseJson {
+    branch: String,
+    commit: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct DirtyOverlayJson {
+    clean: bool,
+    modified_or_created: usize,
+    deleted: usize,
+    renamed: usize,
+    modified_or_created_paths: Vec<String>,
+    deleted_paths: Vec<String>,
+    renamed_paths: Vec<RenameJson>,
+}
+
+#[derive(Debug, Serialize)]
+struct RenameJson {
+    from: String,
+    to: String,
+}
+
+fn dirty_overlay_json(overlay: &OverlayMeta) -> DirtyOverlayJson {
+    let mut modified_or_created_paths: Vec<String> = overlay.dirty.keys().cloned().collect();
+    modified_or_created_paths.sort();
+    let mut deleted_paths = overlay.deletions.clone();
+    deleted_paths.sort();
+    let mut renamed_paths: Vec<RenameJson> = overlay
+        .renames
+        .iter()
+        .map(|(from, to)| RenameJson {
+            from: from.clone(),
+            to: to.clone(),
+        })
+        .collect();
+    renamed_paths.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
+
+    DirtyOverlayJson {
+        clean: modified_or_created_paths.is_empty()
+            && deleted_paths.is_empty()
+            && renamed_paths.is_empty(),
+        modified_or_created: modified_or_created_paths.len(),
+        deleted: deleted_paths.len(),
+        renamed: renamed_paths.len(),
+        modified_or_created_paths,
+        deleted_paths,
+        renamed_paths,
+    }
+}
+
+fn dirty_overlay_summary(summary: &DirtyOverlayJson) -> String {
+    let mut parts = vec![
+        format!("{} modified/created", summary.modified_or_created),
+        format!("{} deleted", summary.deleted),
+        format!("{} renamed", summary.renamed),
+    ];
+    if !summary.modified_or_created_paths.is_empty() {
+        parts.push(format!(
+            "modified/created: {}",
+            summary.modified_or_created_paths.join(", ")
+        ));
+    }
+    if !summary.deleted_paths.is_empty() {
+        parts.push(format!("deleted: {}", summary.deleted_paths.join(", ")));
+    }
+    if !summary.renamed_paths.is_empty() {
+        let renames = summary
+            .renamed_paths
+            .iter()
+            .map(|r| format!("{} -> {}", r.from, r.to))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("renamed: {renames}"));
+    }
+    parts.join("; ")
+}
+
+fn mount_end_force_command(dest: &Path) -> String {
+    format!("oak mount end --force {}", dest.display())
+}
+
+fn mount_end_refusal_message(
+    dest: &Path,
+    dirty: Option<&DirtyOverlayJson>,
+    unpushed: usize,
+    branch: &str,
+) -> String {
+    let mut lines = Vec::new();
+    if let Some(dirty) = dirty {
+        lines.push(format!(
+            "mount has uncommitted overlay changes: {}.",
+            dirty_overlay_summary(dirty)
+        ));
+    }
+    if unpushed > 0 {
+        lines.push(format!(
+            "mount has {unpushed} unpushed commit(s) on '{branch}'."
+        ));
+    }
+
+    if dirty.is_some() {
+        lines.push(
+            "Run `oak status` inside the mount to inspect the dirty paths, then `oak commit` \
+             to save them and `oak push` to publish them."
+                .to_string(),
+        );
+    } else {
+        lines.push("Run `oak push` inside the mount to publish the local commits.".to_string());
+    }
+    lines.push("After that, re-run `oak mount end`.".to_string());
+    lines.push(format!(
+        "To discard this work, run `{}`.",
+        mount_end_force_command(dest)
+    ));
+    lines.join(" ")
+}
+
+fn mount_status_for(mount_point: &Path, state_dir: &Path) -> String {
+    let live_mount = spawn::is_mountpoint(mount_point);
+    let live_daemon = state::load_daemon_pid(state_dir).is_some_and(state::pid_alive);
+    if live_mount || live_daemon {
+        "live".to_string()
+    } else {
+        "stale".to_string()
+    }
+}
+
+fn mount_list_entry(mount_point: &str, id: &str) -> Result<MountListEntryJson> {
+    let mount_path = PathBuf::from(mount_point);
+    let state_dir = state_dir_for(id)?;
+    let overlay = load_overlay_meta(&state_dir).unwrap_or_default();
+    let dirty_overlay = dirty_overlay_json(&overlay);
+    let unpushed_commits = cache_db_path(&state_dir)
+        .exists()
+        .then(|| state::unpushed_commit_count(&state_dir));
+    let status = mount_status_for(&mount_path, &state_dir);
+
+    match load_config(&state_dir) {
+        Ok(cfg) => Ok(MountListEntryJson {
+            mount_point: mount_point.to_string(),
+            id: id.to_string(),
+            repo: Some(MountRepoJson {
+                spec: format!("{}/{}", cfg.owner, cfg.repo),
+                owner: cfg.owner,
+                name: cfg.repo,
+            }),
+            remote_url: Some(cfg.remote_url),
+            virtual_branch: Some(cfg.virtual_branch),
+            base: Some(MountBaseJson {
+                branch: cfg.base_branch,
+                commit: cfg.base_commit,
+            }),
+            status,
+            dirty_overlay,
+            unpushed_commits,
+            config_error: None,
+        }),
+        Err(e) => Ok(MountListEntryJson {
+            mount_point: mount_point.to_string(),
+            id: id.to_string(),
+            repo: None,
+            remote_url: None,
+            virtual_branch: None,
+            base: None,
+            status,
+            dirty_overlay,
+            unpushed_commits,
+            config_error: Some(e.to_string()),
+        }),
+    }
+}
+
+pub fn list(json: bool) -> Result<()> {
     let idx = load_index()?;
+    if json {
+        let mut entries: Vec<MountListEntryJson> = idx
+            .mounts
+            .iter()
+            .map(|(mount_point, id)| mount_list_entry(mount_point, id))
+            .collect::<Result<Vec<_>>>()?;
+        entries.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+        return output::print_json(&entries);
+    }
+
     if idx.mounts.is_empty() {
         output::info("No active mounts.");
         return Ok(());
     }
     output::info("Active mounts:");
-    println!();
+    output::print_line("");
     for (mount_point, id) in &idx.mounts {
         let state_dir = state_dir_for(id)?;
         let cfg = load_config(&state_dir).ok();
         match cfg {
             Some(cfg) => {
-                println!(
+                output::print_line(&format!(
                     "  {}\n    -> {}/{}@{} (virtual branch: {})",
                     mount_point,
                     cfg.owner,
                     cfg.repo,
                     &cfg.base_commit[..12.min(cfg.base_commit.len())],
                     cfg.virtual_branch,
-                );
+                ));
             }
             None => {
-                println!("  {mount_point} (id={id}, config missing)");
+                output::print_line(&format!("  {mount_point} (id={id}, config missing)"));
             }
         }
     }
@@ -1362,56 +1568,36 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
     // Refuse to end a mount with uncommitted work so the user doesn't
     // silently lose changes. `--force` overrides this for the "yes I want
     // to discard" case.
-    let dirty = if piped && !force {
-        // Piped teardown (agents, hooks, benchmarks) only needs a yes/no;
-        // skip parsing overlay JSON when the metadata file is absent.
-        !state::overlay_is_clean(&state_dir)
-    } else {
-        let overlay = load_overlay_meta(&state_dir).unwrap_or_default();
-        let dirty = !overlay.dirty.is_empty()
-            || !overlay.deletions.is_empty()
-            || !overlay.renames.is_empty();
-        if dirty && force && !piped {
-            output::warning(&format!(
-                "Discarding {} dirty / {} deleted / {} renamed entries in overlay.",
-                overlay.dirty.len(),
-                overlay.deletions.len(),
-                overlay.renames.len(),
-            ));
-        }
-        dirty
-    };
-    if dirty && !force {
-        let msg = if piped {
-            "mount has uncommitted changes (commit+push or --force)".to_string()
-        } else {
-            "mount has uncommitted changes; run `oak commit` and `oak push` inside the mount first, \
-             or pass `--force` to discard."
-                .to_string()
-        };
-        return Err(OakError::Server(msg));
-    }
+    let overlay = load_overlay_meta(&state_dir).unwrap_or_default();
+    let dirty_overlay = dirty_overlay_json(&overlay);
+    let dirty = !dirty_overlay.clean;
 
     // A clean overlay isn't enough: commits made inside the mount live solely
     // in this state dir's cache.db until pushed, so deleting it below would
     // destroy the only copy (the classic "commit succeeded, push failed
     // offline, agent runs `oak mount end`" sequence).
     let unpushed = state::unpushed_commit_count(&state_dir);
+    let branch = load_config(&state_dir)
+        .map(|c| c.virtual_branch)
+        .unwrap_or_else(|_| "<unknown>".to_string());
+
+    if (dirty || unpushed > 0) && !force {
+        return Err(OakError::Server(mount_end_refusal_message(
+            dest,
+            dirty.then_some(&dirty_overlay),
+            unpushed,
+            &branch,
+        )));
+    }
+
+    if dirty && force && !piped {
+        output::warning(&format!(
+            "Discarding overlay changes: {}.",
+            dirty_overlay_summary(&dirty_overlay)
+        ));
+    }
+
     if unpushed > 0 {
-        let branch = load_config(&state_dir)
-            .map(|c| c.virtual_branch)
-            .unwrap_or_else(|_| "<unknown>".to_string());
-        if !force {
-            let msg = if piped {
-                format!("{unpushed} unpushed commit(s) on '{branch}' (oak push or --force)")
-            } else {
-                format!(
-                    "{unpushed} unpushed commit(s) on '{branch}' — run `oak push` inside the mount, \
-                     or `oak mount end --force` to discard."
-                )
-            };
-            return Err(OakError::Server(msg));
-        }
         if !piped {
             output::warning(&format!(
                 "Discarding {unpushed} unpushed commit(s) on '{branch}'."
