@@ -18,11 +18,18 @@ use oak_core::OakError;
 /// stray HTML error page from flooding the terminal.
 const MAX_BODY_EXCERPT: usize = 500;
 
+/// User-Agent sent on every request the CLI makes. reqwest sends no
+/// User-Agent by default, and Cloudflare's bot rules discriminate against
+/// UA-less requests (a byte-identical request with a UA succeeds where the
+/// bare one 404s) — so every client the CLI constructs must set this.
+pub const USER_AGENT: &str = concat!("oak-cli/", env!("CARGO_PKG_VERSION"));
+
 /// Client for Oak API requests. Never follows redirects — a 3xx response
 /// reaches the caller's status check, where [`server_error`] reports the
 /// moved remote instead of replaying the request (as a GET) elsewhere.
 pub fn api_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("building a reqwest client with a redirect policy cannot fail")

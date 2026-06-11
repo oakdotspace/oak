@@ -76,6 +76,16 @@ fn parse_tag_from_location(location: &str) -> Option<String> {
     }
 }
 
+/// Redirect-following client for fetching release assets (GitHub serves
+/// them via a redirect to its object store). Carries the standard CLI
+/// User-Agent — Cloudflare's bot rules reject UA-less requests.
+fn download_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(crate::http::USER_AGENT)
+        .build()
+        .map_err(|e| OakError::Http(e.to_string()))
+}
+
 /// Resolve the latest published release tag by following GitHub's
 /// `/releases/latest` redirect. `client` MUST have redirect-following **disabled**
 /// so the `Location` header (pointing at `.../releases/tag/<tag>`) is readable.
@@ -88,7 +98,6 @@ pub(crate) async fn fetch_latest_tag(client: &reqwest::Client) -> Result<Option<
     let repo = release_repo();
     let resp = client
         .get(format!("https://github.com/{repo}/releases/latest"))
-        .header("user-agent", format!("oak-cli/{VERSION}"))
         .send()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
@@ -171,7 +180,6 @@ async fn download_and_verify(
     output::info("Downloading new version...");
     let download_resp = client
         .get(&binary_url)
-        .header("user-agent", format!("oak-cli/{VERSION}"))
         .send()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
@@ -191,7 +199,6 @@ async fn download_and_verify(
     output::info("Verifying signature...");
     let sig_resp = client
         .get(format!("{binary_url}.minisig"))
-        .header("user-agent", format!("oak-cli/{VERSION}"))
         .send()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
@@ -287,6 +294,7 @@ pub async fn run(force: bool, canary: bool) -> Result<()> {
     // Latest-version lookup needs redirects DISABLED so we can read the
     // `Location` header off GitHub's `/releases/latest` 302.
     let latest_client = reqwest::Client::builder()
+        .user_agent(crate::http::USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| OakError::Http(e.to_string()))?;
@@ -316,7 +324,7 @@ pub async fn run(force: bool, canary: bool) -> Result<()> {
         return Ok(());
     }
 
-    let client = reqwest::Client::new();
+    let client = download_client()?;
     let binary_data = download_and_verify(&client, &latest_version, platform).await?;
     install_in_place(&binary_data)?;
 
@@ -336,7 +344,7 @@ pub async fn run(force: bool, canary: bool) -> Result<()> {
 async fn run_canary(platform: &str, force: bool) -> Result<()> {
     output::info("Channel: canary (rolling pre-release, tracks the tip of the oak branch)");
 
-    let client = reqwest::Client::new();
+    let client = download_client()?;
     let binary_data = download_and_verify(&client, CANARY_TAG, platform).await?;
 
     // No semver to compare against a rolling tag — compare the bytes instead so

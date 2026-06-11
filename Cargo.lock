@@ -2999,6 +2999,7 @@ dependencies = [
  "windows-core 0.58.0",
  "wiremock",
  "zip",
+ "zstd",
 ]
 
 [[package]]

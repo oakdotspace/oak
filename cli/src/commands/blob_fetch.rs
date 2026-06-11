@@ -59,6 +59,9 @@ struct ChunkRef {
 #[derive(Deserialize)]
 struct BlobData {
     hash: String,
+    /// Wire field; the stored size is recomputed from the verified content
+    /// (`verify_blob_content`), so nothing reads it anymore.
+    #[allow(dead_code)]
     size: u64,
     #[serde(default)]
     chunks: Vec<ChunkRef>,
@@ -509,6 +512,7 @@ pub async fn ensure_blobs_local(
     // chunk refs (small/inline blobs land as a single self-chunk on push).
     // An empty `chunks` list means the server couldn't resolve the blob's
     // bytes — refuse rather than storing an empty blob.
+    let mut repaired = 0usize;
     for blob_data in &info_blobs {
         if blob_data.chunks.is_empty() {
             return Err(OakError::Server(format!(
@@ -537,13 +541,21 @@ pub async fn ensure_blobs_local(
         let refs: Vec<&[u8]> = chunk_data.iter().map(|d| d.as_slice()).collect();
         let content = reassemble_chunks(&refs);
         let blob_hash = Hash(blob_data.hash.clone());
+        // Gate on hash(content) == hash before storing; repairs the
+        // chunks-of-compressed-bytes server skew. See `verify_blob_content`.
+        let verified = super::pull::verify_blob_content(content, &blob_hash)?;
+        if verified.repaired {
+            repaired += 1;
+        }
+        let size = verified.content.len() as u64;
         repo.store_blob(&Blob {
             hash: blob_hash.clone(),
-            content,
-            size: blob_data.size,
+            content: verified.content,
+            size,
         })?;
-        repo.store_blob_chunks(&blob_hash, &chunk_infos)?;
+        super::pull::store_verified_blob_chunks(repo, &blob_hash, chunk_infos, verified.repaired)?;
     }
+    super::pull::warn_repaired_blobs(repaired);
 
     Ok(())
 }

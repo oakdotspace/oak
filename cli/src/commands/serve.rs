@@ -445,6 +445,14 @@ async fn push(
                         b.hash, b.size
                     ))
                 })?;
+                // Content is untrusted too: a blob stored under a hash it
+                // doesn't match poisons every future pull of this repo.
+                if oak_core::hash_bytes(&b.content) != blob_hash {
+                    return Err(ServeError::bad_request(format!(
+                        "inline blob {} does not hash to its claimed hash",
+                        b.hash
+                    )));
+                }
                 repo.store_chunk(&blob_hash, &b.content)?;
                 repo.store_blob(&Blob {
                     hash: blob_hash.clone(),
@@ -482,6 +490,17 @@ async fn push(
                 }
                 let slices: Vec<&[u8]> = datas.iter().map(|d| d.as_slice()).collect();
                 let content = reassemble_chunks(&slices);
+                // The chunks individually hash-verify on upload, but nothing
+                // yet proves they reassemble into the blob the client claims
+                // — a client that chunked the wrong bytes (e.g. a compressed
+                // frame) would otherwise poison the store under a plaintext
+                // hash that every future pull trusts.
+                if oak_core::hash_bytes(&content) != blob_hash {
+                    return Err(ServeError::bad_request(format!(
+                        "blob {} reassembled from its chunks does not hash to its claimed hash",
+                        b.hash
+                    )));
+                }
                 repo.store_blob(&Blob {
                     hash: blob_hash.clone(),
                     content,
@@ -715,7 +734,17 @@ async fn upload_chunk(
     blocking(move || {
         let repo = open_for_write(&root, &owner, &name)?;
         let hash = Hash::from_hex(&hash).map_err(|e| ServeError::bad_request(e.to_string()))?;
-        repo.store_chunk(&hash, &body)?;
+        // Bytes are untrusted: verify they hash to the claimed key before
+        // they enter the content-addressed store. `chunk_decode` tolerates a
+        // zstd-encoded body (decompresses only when the plaintext matches),
+        // so both wire forms verify; plaintext is what gets stored.
+        let content = oak_core::chunk_decode(body.to_vec(), &hash);
+        if oak_core::hash_bytes(&content) != hash {
+            return Err(ServeError::bad_request(format!(
+                "chunk {hash} does not hash to its claimed key"
+            )));
+        }
+        repo.store_chunk(&hash, &content)?;
         Ok(StatusCode::OK)
     })
     .await

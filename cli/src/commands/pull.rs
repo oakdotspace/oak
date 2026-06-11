@@ -38,6 +38,7 @@ pub(crate) fn max_concurrent_downloads() -> usize {
 /// counterpart of the upload client in `push.rs`.
 pub(crate) fn download_client(concurrency: usize) -> reqwest::Client {
     reqwest::Client::builder()
+        .user_agent(crate::http::USER_AGENT)
         .http1_only()
         .pool_max_idle_per_host(concurrency)
         .tcp_nodelay(true)
@@ -564,6 +565,7 @@ pub async fn fetch_and_store_blobs(
 
     // Reassemble every blob from its (now-local) chunks and write the
     // `blobs` row + `blob_chunks` mapping.
+    let mut repaired = 0usize;
     for blob_data in blobs {
         let mut chunk_data_vec: Vec<Vec<u8>> = Vec::new();
         let mut chunk_infos: Vec<ChunkInfo> = Vec::new();
@@ -583,25 +585,109 @@ pub async fn fetch_and_store_blobs(
         let data_refs: Vec<&[u8]> = chunk_data_vec.iter().map(|d| d.as_slice()).collect();
         let content = reassemble_chunks(&data_refs);
 
-        let blob = Blob {
-            hash: Hash(blob_data.hash.clone()),
-            content,
-            size: blob_data.size,
-        };
-        repo.store_blob(&blob)?;
+        let expected = Hash(blob_data.hash.clone());
+        let verified = verify_blob_content(content, &expected)?;
+        if verified.repaired {
+            repaired += 1;
+        }
+        let size = verified.content.len() as u64;
+        repo.store_blob(&Blob {
+            hash: expected.clone(),
+            content: verified.content,
+            size,
+        })?;
+        store_verified_blob_chunks(repo, &expected, chunk_infos, verified.repaired)?;
 
-        let blob_hash = Hash(blob_data.hash.clone());
-        repo.store_blob_chunks(&blob_hash, &chunk_infos)?;
-
-        bytes_since_flush += blob_data.size;
+        bytes_since_flush += size;
         if bytes_since_flush >= BULK_FLUSH_BYTES {
             bulk.flush()?;
             bytes_since_flush = 0;
         }
     }
+    warn_repaired_blobs(repaired);
 
     bulk.commit()?;
     Ok(())
+}
+
+/// A blob's verified plaintext, plus whether it had to be repaired from the
+/// known server-side skew (see [`verify_blob_content`]).
+pub(crate) struct VerifiedBlob {
+    pub(crate) content: Vec<u8>,
+    pub(crate) repaired: bool,
+}
+
+/// Gate every downloaded blob on `hash(content) == expected` before it is
+/// stored. Without this, a server bug ships bytes that get written to the
+/// local blob store under a hash they don't match — and from there straight
+/// into the working tree, where the path-keyed stat cache hides the damage
+/// until the next full scan (and an unattended commit then records the
+/// garbage under its garbage hash).
+///
+/// One mismatch is repairable: a server whose `blob_chunks` rows were cut
+/// from the zstd-compressed *at-rest* bytes instead of the plaintext (the
+/// blob-store/chunk-CDN skew). The chunks themselves hash-verify — they're
+/// honest chunks of the compressed frame — so the skew is only detectable
+/// here, after reassembly: the result is a zstd frame that decompresses to
+/// the true content. `chunk_decode` does exactly that probe (decompress,
+/// check the hash, pass through unchanged otherwise). Anything else is
+/// corruption and gets a hard error rather than a silent store.
+pub(crate) fn verify_blob_content(content: Vec<u8>, expected: &Hash) -> Result<VerifiedBlob> {
+    if &oak_core::hash_bytes(&content) == expected {
+        return Ok(VerifiedBlob {
+            content,
+            repaired: false,
+        });
+    }
+    let decoded = oak_core::chunk_decode(content, expected);
+    if &oak_core::hash_bytes(&decoded) == expected {
+        return Ok(VerifiedBlob {
+            content: decoded,
+            repaired: true,
+        });
+    }
+    Err(OakError::Server(format!(
+        "downloaded blob {expected} does not match its hash — refusing to store \
+         corrupt content. Retry the command; if this persists, the server's \
+         chunk data for this blob is corrupt.",
+    )))
+}
+
+/// Persist a verified blob's chunk mapping. A repaired blob's advertised
+/// chunk refs describe the compressed frame, not the plaintext we stored, so
+/// recording them would re-poison push/serve (both re-advertise
+/// `blob_chunks` as-is). Re-chunk the plaintext instead so the mapping
+/// matches the stored bytes.
+pub(crate) fn store_verified_blob_chunks(
+    repo: &SqliteRepository,
+    blob_hash: &Hash,
+    advertised: Vec<ChunkInfo>,
+    repaired: bool,
+) -> Result<()> {
+    if !repaired {
+        return repo.store_blob_chunks(blob_hash, &advertised);
+    }
+    let blob = repo
+        .get_blob(blob_hash)?
+        .ok_or_else(|| OakError::BlobNotFound(blob_hash.to_string()))?;
+    let mut infos = Vec::new();
+    for (info, data) in oak_core::chunk_content(&blob.content) {
+        repo.store_chunk(&info.hash, &data)?;
+        infos.push(info);
+    }
+    repo.replace_blob_chunks(blob_hash, &infos)
+}
+
+/// One warning per download, not one per blob — a skewed server repo skews
+/// every recently-pushed blob at once.
+pub(crate) fn warn_repaired_blobs(repaired: usize) {
+    if repaired > 0 {
+        output::warning(&format!(
+            "repaired {repaired} blob(s) whose server-side chunk data was \
+             zstd-compressed at rest (blob-store/chunk skew); the server \
+             should be checked for mis-chunked blobs"
+        ));
+    }
 }
 
 /// Orchestrator for `oak pull`: bring the local clone fully up to date.
@@ -1133,6 +1219,48 @@ pub(crate) fn update_working_dir(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod verify_blob_content_tests {
+    use super::verify_blob_content;
+    use oak_core::{hash_bytes, Hash};
+
+    #[test]
+    fn matching_content_passes_through() {
+        let content = b"hello world".to_vec();
+        let expected = hash_bytes(&content);
+        let v = verify_blob_content(content.clone(), &expected).unwrap();
+        assert!(!v.repaired);
+        assert_eq!(v.content, content);
+    }
+
+    /// The blob-store/chunk skew: the server chunked the zstd-compressed
+    /// at-rest bytes, so reassembly yields a zstd frame of the true content
+    /// under the plaintext blob hash. Must decompress and verify.
+    #[test]
+    fn zstd_frame_of_true_content_is_repaired() {
+        let plaintext = "the real file content\n".repeat(50).into_bytes();
+        let expected = hash_bytes(&plaintext);
+        let frame = zstd::encode_all(&plaintext[..], 3).unwrap();
+        assert_ne!(hash_bytes(&frame), expected);
+        let v = verify_blob_content(frame, &expected).unwrap();
+        assert!(v.repaired);
+        assert_eq!(v.content, plaintext);
+    }
+
+    #[test]
+    fn corrupt_content_is_rejected_not_stored() {
+        let expected = hash_bytes(b"what the server promised");
+        assert!(verify_blob_content(b"something else entirely".to_vec(), &expected).is_err());
+        // A valid zstd frame of the WRONG plaintext must also be rejected.
+        let frame = zstd::encode_all(&b"wrong plaintext"[..], 3).unwrap();
+        assert!(verify_blob_content(frame, &expected).is_err());
+        // And garbage that merely starts with the zstd magic.
+        let mut garbage = vec![0x28, 0xB5, 0x2F, 0xFD];
+        garbage.extend_from_slice(b"not a real frame");
+        assert!(verify_blob_content(garbage, &Hash(expected.0.clone())).is_err());
+    }
 }
 
 #[cfg(test)]

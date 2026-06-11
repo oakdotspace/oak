@@ -1055,8 +1055,7 @@ pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
     // Canonicalize the mount root before stripping it: user paths get
     // canonicalized inside `repo_relative_str` (e.g. macOS `/var` →
     // `/private/var`), so the prefix must be too.
-    let mount_root =
-        fs::canonicalize(&cfg.mount_point).unwrap_or_else(|_| cfg.mount_point.clone());
+    let mount_root = fs::canonicalize(&cfg.mount_point).unwrap_or_else(|_| cfg.mount_point.clone());
     let filters: Vec<String> = paths
         .iter()
         .map(|p| crate::pathutil::repo_relative_str(cwd, &mount_root, &p.to_string_lossy()))
@@ -1186,7 +1185,10 @@ pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
 /// Renames match on either their old or new path — same as `oak diff` — and a
 /// selected rename drags the dirty content of its destination along with it,
 /// so a rename-with-edit always commits as one unit.
-pub(super) fn split_overlay(overlay: &OverlayMeta, filters: &[String]) -> (OverlayMeta, OverlayMeta) {
+pub(super) fn split_overlay(
+    overlay: &OverlayMeta,
+    filters: &[String],
+) -> (OverlayMeta, OverlayMeta) {
     use super::diff::path_matches;
 
     if filters.is_empty() {

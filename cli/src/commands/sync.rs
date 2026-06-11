@@ -12,6 +12,20 @@ use serde::{Deserialize, Serialize};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
+/// On-disk record (`.oak/SYNC_STATE`, JSON) of a conflicted parent-sync,
+/// written next to SYNC_HEAD when the 3-way merge pauses for manual
+/// resolution. It pins the merge result (`merged_manifest_hash`, stored in
+/// the DB) and which paths actually conflicted, so `oak pull --continue`
+/// can commit exactly those — instead of snapshotting the whole working
+/// tree and sweeping unrelated dirty files into the sync commit. A sync
+/// paused by an older binary has no SYNC_STATE; `sync_continue` falls back
+/// to the legacy whole-tree scan for it.
+#[derive(Serialize, Deserialize)]
+struct SyncState {
+    merged_manifest_hash: String,
+    conflict_paths: Vec<String>,
+}
+
 /// Sync the current branch with changes from its parent branch.
 ///
 /// Async because parents that live only on the server (notably `main`) are
@@ -185,6 +199,27 @@ pub(crate) async fn sync_from_parent_for_pull(
         let merged_manifest = Manifest::new(merged_entries);
         super::merge::write_manifest_to_workdir(&lock, root, &repo, &merged_manifest)?;
 
+        // Persist the merge result itself (the manifest object plus a
+        // SYNC_STATE record of its hash and the conflicted paths). That's
+        // what lets `sync_continue` commit exactly "3-way merge result +
+        // the user's conflict resolutions" instead of snapshotting the
+        // whole working tree — which used to silently sweep every
+        // unrelated dirty file into the sync commit. Written before
+        // SYNC_HEAD so a crash between the two leaves no SYNC_STATE-less
+        // half-state behind (SYNC_HEAD is what `--continue` keys off).
+        repo.store_manifest(&merged_manifest)?;
+        let state = SyncState {
+            merged_manifest_hash: merged_manifest.hash.0.clone(),
+            conflict_paths: conflict_paths
+                .iter()
+                .chain(binary_conflict_paths.iter())
+                .cloned()
+                .collect(),
+        };
+        let state_json = serde_json::to_string_pretty(&state)
+            .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+        fs::write(root.join(".oak/SYNC_STATE"), state_json)?;
+
         // Save sync state (using SYNC_HEAD to distinguish from merge).
         // The third line records the parent's HEAD at sync time so
         // `sync --continue` can stamp it as `merge_parent_hash` on the
@@ -246,6 +281,7 @@ pub(crate) async fn sync_from_parent_for_pull(
         Some(branch_head),
         parent_head.clone(),
         &merged_manifest,
+        true,
     )?;
 
     Ok(None)
@@ -258,6 +294,13 @@ pub(crate) async fn sync_from_parent_for_pull(
 /// the sync commit into the parent's history when computing future merges,
 /// turning a "both branches modified file X" conflict into a clean
 /// fast-forward of the branch's resolution.
+///
+/// `update_workdir` selects whether the working tree is reset to the merged
+/// manifest afterwards. The no-conflict path needs that (the tree still
+/// shows pre-merge content); the conflict-resolution path must NOT — there
+/// the tree already holds the merge write-out plus the user's resolutions,
+/// and a full reset would clobber the unrelated dirty files the scoped
+/// commit deliberately left uncommitted.
 #[allow(clippy::too_many_arguments)]
 fn complete_sync(
     lock: &WorkdirLock,
@@ -268,6 +311,7 @@ fn complete_sync(
     branch_head: Option<Hash>,
     merge_parent: Option<Hash>,
     merged_manifest: &Manifest,
+    update_workdir: bool,
 ) -> Result<()> {
     // Diff against the current branch's manifest to get file changes
     let current_manifest = if let Some(ref bh) = branch_head {
@@ -322,7 +366,9 @@ fn complete_sync(
     repo.set_head(&sync_commit.hash)?;
 
     // Update working directory to synced state
-    crate::commands::reset::reset_to_manifest(lock, root, repo, merged_manifest)?;
+    if update_workdir {
+        crate::commands::reset::reset_to_manifest(lock, root, repo, merged_manifest)?;
+    }
 
     output::success(&format!(
         "Synced branch '{branch_name}' from '{parent_name}'"
@@ -384,15 +430,51 @@ pub fn sync_continue(path: &Path) -> Result<()> {
         return Err(OakError::MergeConflict(conflicted.len()));
     }
 
-    // Build manifest from working directory and complete sync. Use the
-    // no-cache scan: re-hash every file from disk so the recorded sync commit
-    // reflects on-disk content and can never echo a stale path-keyed stat-cache
-    // row from another branch's version of a file (the foreign-blob bug). This
-    // path runs once per conflicted pull, so the extra hashing is cheap.
+    // Re-hash the working tree from disk (no-cache scan): the recorded sync
+    // commit must reflect on-disk content and can never echo a stale
+    // path-keyed stat-cache row from another branch's version of a file
+    // (the foreign-blob bug). This path runs once per conflicted pull, so
+    // the extra hashing is cheap.
     let entries = crate::commands::commit::scan_working_dir_no_cache(root, root, &repo, &ignore)?;
-    let merged_manifest = Manifest::new(entries);
+    let scanned = Manifest::new(entries);
 
     let branch_head = repo.get_branch_head(&branch_name)?;
+
+    // Scope the sync commit to the recorded merge result plus the user's
+    // conflict resolutions. Without SYNC_STATE (sync paused by an older
+    // binary) fall back to the legacy whole-tree snapshot — which sweeps
+    // unrelated dirty files into the sync commit, the behavior SYNC_STATE
+    // exists to prevent.
+    let sync_state_path = root.join(".oak/SYNC_STATE");
+    let state: Option<SyncState> = fs::read_to_string(&sync_state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let recorded_merge: Option<Manifest> = state
+        .as_ref()
+        .and_then(|s| {
+            repo.get_manifest(&Hash(s.merged_manifest_hash.clone()))
+                .ok()
+        })
+        .flatten();
+
+    let (final_manifest, update_workdir) = match (&state, recorded_merge) {
+        (Some(state), Some(merged)) => {
+            let scoped = scope_sync_commit_to_merge(
+                &lock,
+                &repo,
+                root,
+                &ignore,
+                &merged,
+                &scanned,
+                &state.conflict_paths,
+                branch_head.as_ref(),
+            )?;
+            // The tree already holds the merge write-out, the user's
+            // resolutions, and their unrelated dirty files — don't reset it.
+            (scoped, false)
+        }
+        _ => (scanned, true),
+    };
 
     complete_sync(
         &lock,
@@ -402,14 +484,155 @@ pub fn sync_continue(path: &Path) -> Result<()> {
         &parent_name,
         branch_head,
         merge_parent,
-        &merged_manifest,
+        &final_manifest,
+        update_workdir,
     )?;
 
     // Clean up sync state files
     fs::remove_file(&sync_head_path).ok();
     fs::remove_file(&sync_msg_path).ok();
+    fs::remove_file(&sync_state_path).ok();
 
     Ok(())
+}
+
+/// Build the manifest a conflicted sync should actually commit: the recorded
+/// 3-way merge result with each conflicted path replaced by the user's
+/// on-disk resolution (a conflict path missing from disk was resolved by
+/// deleting the file).
+///
+/// Everything else the whole-tree scan found is deliberately NOT committed:
+/// a parent-sync is a merge, not a snapshot, and unrelated dirty files —
+/// edits in flight, untracked scratch files, or working-tree corruption left
+/// behind by a buggy clone — must stay uncommitted local changes. They're
+/// reported loudly so a later plain `oak commit` (which IS a whole-tree
+/// snapshot) doesn't pick them up unnoticed.
+///
+/// Files the merge dropped (parent deleted them) that sit on disk untouched
+/// are removed here, the same way a fast-forward pull applies upstream
+/// deletions — otherwise they'd linger as untracked files and resurrect on
+/// the next commit. A dropped path with local modifications is kept on disk
+/// and reported instead.
+#[allow(clippy::too_many_arguments)]
+fn scope_sync_commit_to_merge(
+    _lock: &WorkdirLock,
+    repo: &SqliteRepository,
+    root: &Path,
+    ignore: &IgnorePatterns,
+    merged: &Manifest,
+    scanned: &Manifest,
+    conflict_paths: &[String],
+    branch_head: Option<&Hash>,
+) -> Result<Manifest> {
+    use std::collections::{HashMap, HashSet};
+
+    let conflicts: HashSet<&str> = conflict_paths.iter().map(|s| s.as_str()).collect();
+    let disk: HashMap<&str, &ManifestEntry> = scanned
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+    let merged_by_path: HashMap<&str, &ManifestEntry> = merged
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+
+    let mut entries: Vec<ManifestEntry> = Vec::with_capacity(merged.entries.len());
+    for entry in &merged.entries {
+        if conflicts.contains(entry.path.as_str()) {
+            if let Some(resolved) = disk.get(entry.path.as_str()) {
+                entries.push((*resolved).clone());
+            }
+            // else: resolved by deletion — drop the entry.
+        } else {
+            entries.push(entry.clone());
+        }
+    }
+    let final_manifest = Manifest::new(entries);
+    let final_paths: HashSet<&str> = final_manifest
+        .entries
+        .iter()
+        .map(|e| e.path.as_str())
+        .collect();
+
+    // Apply the merge's deletions to disk first: tracked at the branch tip,
+    // dropped from the merge result, and on disk unmodified. These are the
+    // parent's deletions landing, not local changes — they must not show up
+    // in the dirty-files report below. A dropped path with local
+    // modifications is left on disk and reported instead.
+    let mut deleted: HashSet<String> = HashSet::new();
+    if let Some(bh) = branch_head {
+        let branch_manifest = repo
+            .get_commit(bh)?
+            .and_then(|c| repo.get_manifest(&c.manifest_hash).ok().flatten())
+            .unwrap_or_else(Manifest::empty);
+        for entry in &branch_manifest.entries {
+            if final_paths.contains(entry.path.as_str()) {
+                continue;
+            }
+            let Some(on_disk) = disk.get(entry.path.as_str()) else {
+                continue; // already gone from disk
+            };
+            if on_disk.blob_hash != entry.blob_hash || on_disk.mode != entry.mode {
+                continue; // locally modified — reported as dirty, kept
+            }
+            let file_path = root.join(&entry.path);
+            match fs::symlink_metadata(&file_path) {
+                // lstat: delete the file or symlink itself, never what a
+                // symlink points at; a directory here means the path was
+                // replaced — leave it for the next scan to report.
+                Ok(md) if !md.is_dir() => fs::remove_file(&file_path)?,
+                _ => continue,
+            }
+            deleted.insert(entry.path.clone());
+        }
+    }
+    if !deleted.is_empty() {
+        // The no-cache scan above seeded rows for these paths; drop them
+        // along with the files.
+        let deleted_list: Vec<String> = deleted.iter().cloned().collect();
+        repo.update_stat_cache(&[], &deleted_list)?;
+        crate::materialize::prune_emptied_dirs(root, ignore, &deleted_list)?;
+    }
+
+    // Dirty files outside the conflict set: on disk but diverging from the
+    // merge result (modified or brand new), or in the merge result but gone
+    // from disk. All stay uncommitted.
+    let mut dirty: Vec<String> = Vec::new();
+    for entry in &scanned.entries {
+        if conflicts.contains(entry.path.as_str()) || deleted.contains(&entry.path) {
+            continue;
+        }
+        match merged_by_path.get(entry.path.as_str()) {
+            Some(m) if m.blob_hash == entry.blob_hash && m.mode == entry.mode => {}
+            _ => dirty.push(entry.path.clone()),
+        }
+    }
+    for entry in &merged.entries {
+        if !conflicts.contains(entry.path.as_str()) && !disk.contains_key(entry.path.as_str()) {
+            dirty.push(format!("{} (locally deleted)", entry.path));
+        }
+    }
+
+    if !dirty.is_empty() {
+        dirty.sort();
+        output::warning(&format!(
+            "{} file(s) with local changes unrelated to this sync were NOT \
+             included in the sync commit and remain uncommitted:",
+            dirty.len()
+        ));
+        const LIST_LIMIT: usize = 10;
+        for path in dirty.iter().take(LIST_LIMIT) {
+            output::info(&format!("  {path}"));
+        }
+        if dirty.len() > LIST_LIMIT {
+            output::info(&format!("  … and {} more", dirty.len() - LIST_LIMIT));
+        }
+        output::info("Review them with 'oak status'; a plain 'oak commit' will include them.");
+    }
+
+    Ok(final_manifest)
 }
 
 /// Abort a sync in progress.
@@ -452,6 +675,7 @@ pub fn sync_abort(path: &Path) -> Result<()> {
     // Clean up sync state files
     fs::remove_file(&sync_head_path).ok();
     fs::remove_file(&sync_msg_path).ok();
+    fs::remove_file(root.join(".oak/SYNC_STATE")).ok();
 
     output::success("Sync aborted, working directory restored");
 

@@ -598,6 +598,39 @@ impl SqliteRepository {
             blobs_recompressed,
         })
     }
+
+    /// Replace a blob's chunk mapping wholesale. `store_blob_chunks` is
+    /// `INSERT OR IGNORE` (append-only), which is right for ingest but can't
+    /// correct an existing mapping — needed when a blob arrives mis-chunked
+    /// from a skewed server and the client re-chunks the repaired plaintext.
+    pub fn replace_blob_chunks(&self, blob_hash: &Hash, chunks: &[ChunkInfo]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        // Savepoint, not `transaction()`: pull ingest calls this inside an
+        // already-open `BulkTxn` (same rationale as `store_tree`).
+        let tx = conn
+            .savepoint()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM blob_chunks WHERE blob_hash = ?1",
+            params![blob_hash.as_str()],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        for (index, chunk) in chunks.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO blob_chunks (blob_hash, chunk_hash, chunk_index, offset, size) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    blob_hash.as_str(),
+                    chunk.hash.as_str(),
+                    index as i64,
+                    chunk.offset as i64,
+                    chunk.length as i64,
+                ],
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
 }
 
 /// Outcome of [`SqliteRepository::compact_storage`].

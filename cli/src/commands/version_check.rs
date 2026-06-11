@@ -65,6 +65,7 @@ fn save_state(path: &PathBuf, state: &State) {
 /// daily notifier and the upgrade command always agree on "latest".
 async fn fetch_latest() -> Option<String> {
     let client = reqwest::Client::builder()
+        .user_agent(crate::http::USER_AGENT)
         .timeout(Duration::from_secs(2))
         // Redirects disabled so `fetch_latest_tag` can read the `Location`
         // header off GitHub's `/releases/latest` 302.

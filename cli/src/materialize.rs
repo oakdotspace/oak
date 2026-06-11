@@ -295,8 +295,14 @@ fn clean_empty_dirs(path: &Path, ignore: &IgnorePatterns) -> Result<()> {
 
 /// Targeted version of [`clean_empty_dirs`] for fast-forwards: walk up from
 /// each deleted path, removing now-empty parent directories, without touching
-/// empty directories the user created elsewhere.
-fn prune_emptied_dirs(root: &Path, ignore: &IgnorePatterns, deleted: &[String]) -> Result<()> {
+/// empty directories the user created elsewhere. Also used by the
+/// conflict-resolution sync (`oak pull --continue`), which applies the
+/// parent's deletions itself rather than through [`apply_manifest`].
+pub(crate) fn prune_emptied_dirs(
+    root: &Path,
+    ignore: &IgnorePatterns,
+    deleted: &[String],
+) -> Result<()> {
     for rel in deleted {
         let mut dir = match Path::new(rel).parent() {
             Some(p) if !p.as_os_str().is_empty() => root.join(p),

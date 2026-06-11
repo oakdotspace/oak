@@ -365,3 +365,133 @@ async fn test_ensure_commits_local_fetches_missing_commit() {
     let manifest = repo.get_manifest(&manifest_hash).unwrap().expect("stored");
     assert_eq!(manifest.entries.len(), 0);
 }
+
+/// The blob-store/chunk skew: the server's chunk refs were cut from the
+/// zstd-compressed at-rest blob bytes, so the chunk hash-verifies (it IS an
+/// honest chunk of the compressed frame) but reassembly yields the frame,
+/// not the file. The client must detect this after reassembly, store the
+/// decompressed plaintext, and fix the blob→chunk mapping — this is the bug
+/// that materialized raw-zstd files into freshly cloned working trees.
+#[tokio::test]
+async fn test_ensure_blobs_local_repairs_compressed_blob_skew() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+
+    let plaintext = "the true file content\n".repeat(40).into_bytes();
+    let blob_hash = hash_bytes(&plaintext);
+    let frame = zstd::encode_all(&plaintext[..], 3).unwrap();
+    let frame_hash = hash_bytes(&frame);
+    assert_ne!(blob_hash, frame_hash, "test needs a real skew");
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/blobs/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "blobs": [{
+                "hash": blob_hash.as_str(),
+                "size": frame.len(),
+                "chunks": [{
+                    "hash": frame_hash.as_str(),
+                    "offset": 0,
+                    "size": frame.len(),
+                }],
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/chunks/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunks": [{
+                "hash": frame_hash.as_str(),
+                "content": frame,
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    oak_cli::commands::blob_fetch::ensure_blobs_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&blob_hash),
+    )
+    .await
+    .expect("the skewed blob is repaired, not stored corrupt");
+
+    let stored = repo.get_blob(&blob_hash).unwrap().expect("blob stored");
+    assert_eq!(stored.content, plaintext, "plaintext stored, not the frame");
+    assert_eq!(stored.size, plaintext.len() as u64);
+
+    // The mapping must describe the plaintext we stored — re-advertising the
+    // frame's chunks on a later push/serve would re-poison the server.
+    let chunks = repo
+        .get_blob_chunks(&blob_hash)
+        .unwrap()
+        .expect("mapping replaced");
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].hash, blob_hash, "self-chunk of the plaintext");
+}
+
+/// Bytes that match neither the blob hash nor decompress to it are
+/// corruption: refuse to store rather than poisoning the local blob store
+/// (which would flow straight into the working tree).
+#[tokio::test]
+async fn test_ensure_blobs_local_rejects_corrupt_blob() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+
+    let claimed = hash_bytes(b"what the manifest expects");
+    let garbage = b"entirely different bytes".to_vec();
+    let garbage_hash = hash_bytes(&garbage);
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/blobs/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "blobs": [{
+                "hash": claimed.as_str(),
+                "size": garbage.len(),
+                "chunks": [{
+                    "hash": garbage_hash.as_str(),
+                    "offset": 0,
+                    "size": garbage.len(),
+                }],
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/chunks/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunks": [{
+                "hash": garbage_hash.as_str(),
+                "content": garbage,
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let err = oak_cli::commands::blob_fetch::ensure_blobs_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&claimed),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("does not match its hash"),
+        "got: {err}"
+    );
+    assert!(
+        !repo.has_blob(&claimed).unwrap(),
+        "corrupt content must not be stored under the claimed hash"
+    );
+}

@@ -445,3 +445,242 @@ async fn merge_pushes_branch_before_server_merge() {
         "the merged working tree keeps the (pushed) content"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Bug 5: a conflicted parent-sync must not sweep unrelated dirty files into
+// the sync commit (`oak pull --continue` used to snapshot the whole tree)
+// ---------------------------------------------------------------------------
+
+/// Shared setup: feature branch parented on a local `dev` branch, both forked
+/// from a base commit with four files. The parent then edits `conflict.txt`
+/// (which the feature branch also edited — the conflict), cleanly edits
+/// `clean.txt`, and deletes `gone.txt`; `mine.txt` is untouched.
+/// Returns the temp dir with the sync paused on the conflict.
+async fn setup_conflicted_sync() -> TempDir {
+    use oak_core::FileMode;
+
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+
+    // Local (non-main) parent so the sync stays offline.
+    repo.store_branch(&oak_core::Branch::new("dev".to_string(), None, None))
+        .unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "feature".to_string(),
+        None,
+        Some("dev".to_string()),
+    ))
+    .unwrap();
+    repo.set_current_branch("feature").unwrap();
+
+    let entry = |path: &str, blob: &Hash| ManifestEntry {
+        path: path.to_string(),
+        blob_hash: blob.clone(),
+        mode: FileMode::Regular,
+    };
+
+    let base_conflict = repo.put_blob(b"base\n".to_vec()).unwrap();
+    let old_clean = repo.put_blob(b"old\n".to_vec()).unwrap();
+    let bye = repo.put_blob(b"bye\n".to_vec()).unwrap();
+    let tracked = repo.put_blob(b"tracked\n".to_vec()).unwrap();
+
+    let base_manifest_hash = repo
+        .put_manifest(vec![
+            entry("conflict.txt", &base_conflict),
+            entry("clean.txt", &old_clean),
+            entry("gone.txt", &bye),
+            entry("mine.txt", &tracked),
+        ])
+        .unwrap();
+    let base = repo
+        .put_commit(
+            "dev".to_string(),
+            None,
+            None,
+            base_manifest_hash,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("dev", &base).unwrap();
+    repo.set_branch_head("feature", &base).unwrap();
+    repo.set_head(&base).unwrap();
+
+    // The feature branch edits conflict.txt its own way.
+    let feature_conflict = repo.put_blob(b"feature\n".to_vec()).unwrap();
+    let feature_manifest_hash = repo
+        .put_manifest(vec![
+            entry("conflict.txt", &feature_conflict),
+            entry("clean.txt", &old_clean),
+            entry("gone.txt", &bye),
+            entry("mine.txt", &tracked),
+        ])
+        .unwrap();
+    let feature_head = repo
+        .put_commit(
+            "feature".to_string(),
+            Some(base.clone()),
+            None,
+            feature_manifest_hash,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("feature", &feature_head).unwrap();
+    repo.set_head(&feature_head).unwrap();
+
+    // Materialize the feature tip.
+    {
+        let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+        let manifest = head_manifest(&repo, "feature");
+        oak_cli::commands::switch::update_working_dir(&lock, temp.path(), &repo, &manifest)
+            .unwrap();
+    }
+
+    // The parent edits conflict.txt differently, edits clean.txt cleanly,
+    // and deletes gone.txt.
+    let parent_conflict = repo.put_blob(b"parent\n".to_vec()).unwrap();
+    let new_clean = repo.put_blob(b"new\n".to_vec()).unwrap();
+    let dev_manifest_hash = repo
+        .put_manifest(vec![
+            entry("conflict.txt", &parent_conflict),
+            entry("clean.txt", &new_clean),
+            entry("mine.txt", &tracked),
+        ])
+        .unwrap();
+    let dev_head = repo
+        .put_commit(
+            "dev".to_string(),
+            Some(base),
+            None,
+            dev_manifest_hash,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("dev", &dev_head).unwrap();
+    drop(repo);
+
+    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, oak_core::OakError::MergeConflict(1)),
+        "expected exactly the conflict.txt conflict, got: {err}"
+    );
+    assert!(
+        temp.path().join(".oak/SYNC_STATE").exists(),
+        "a conflicted sync records SYNC_STATE for the scoped continue"
+    );
+
+    temp
+}
+
+/// `oak pull --continue` commits the merge result plus the user's conflict
+/// resolutions — NOT the unrelated dirty files made while resolving, and not
+/// files the parent deleted that are still sitting on disk.
+#[tokio::test(flavor = "current_thread")]
+async fn sync_continue_scopes_commit_to_merge_and_resolutions() {
+    let temp = setup_conflicted_sync().await;
+
+    // While resolving, the user also dirties an unrelated tracked file and
+    // drops an untracked scratch file.
+    write_file(temp.path(), "mine.txt", "dirty edit\n");
+    write_file(temp.path(), "scratch.txt", "scratch\n");
+    // Resolve the conflict.
+    write_file(temp.path(), "conflict.txt", "resolved\n");
+
+    oak_cli::commands::sync::sync_continue(temp.path()).unwrap();
+
+    let repo = open_repo(temp.path());
+    let manifest = head_manifest(&repo, "feature");
+    let by_path = |p: &str| manifest.entries.iter().find(|e| e.path == p);
+
+    let conflict = by_path("conflict.txt").expect("resolution committed");
+    assert_eq!(
+        repo.get_blob(&conflict.blob_hash).unwrap().unwrap().content,
+        b"resolved\n",
+        "the sync commit carries the user's resolution"
+    );
+    let clean = by_path("clean.txt").expect("parent's clean edit committed");
+    assert_eq!(
+        repo.get_blob(&clean.blob_hash).unwrap().unwrap().content,
+        b"new\n",
+    );
+    let mine = by_path("mine.txt").expect("mine.txt stays tracked");
+    assert_eq!(
+        repo.get_blob(&mine.blob_hash).unwrap().unwrap().content,
+        b"tracked\n",
+        "the unrelated dirty edit must NOT be committed by the sync"
+    );
+    assert!(
+        by_path("scratch.txt").is_none(),
+        "untracked scratch files must NOT be swept into the sync commit"
+    );
+    assert!(
+        by_path("gone.txt").is_none(),
+        "the parent's deletion lands in the sync commit"
+    );
+
+    // Working tree: dirty files preserved, parent deletion applied.
+    assert_eq!(
+        fs::read_to_string(temp.path().join("mine.txt")).unwrap(),
+        "dirty edit\n",
+        "the dirty edit stays on disk as an uncommitted change"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("scratch.txt")).unwrap(),
+        "scratch\n",
+        "the scratch file stays on disk"
+    );
+    assert!(
+        !temp.path().join("gone.txt").exists(),
+        "a file the parent deleted (and the user didn't touch) is removed"
+    );
+    assert!(
+        !temp.path().join(".oak/SYNC_STATE").exists(),
+        "SYNC_STATE is cleaned up"
+    );
+    assert!(
+        !repo.load_stat_cache().unwrap().contains_key("gone.txt"),
+        "stat-cache row for the deleted path is pruned"
+    );
+
+    // The dirty files surface on the next status/commit instead of vanishing.
+    let (changes, _, _) = oak_cli::commands::commit::compute_changes(&repo, temp.path()).unwrap();
+    let changed: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert!(changed.contains(&"mine.txt"), "mine.txt shows as dirty");
+    assert!(changed.contains(&"scratch.txt"), "scratch.txt shows as new");
+    assert_eq!(changed.len(), 2, "nothing else is dirty: {changed:?}");
+}
+
+/// A sync paused by an older binary has no SYNC_STATE; `--continue` falls
+/// back to the legacy whole-tree snapshot rather than failing.
+#[tokio::test(flavor = "current_thread")]
+async fn sync_continue_without_sync_state_falls_back_to_snapshot() {
+    let temp = setup_conflicted_sync().await;
+    fs::remove_file(temp.path().join(".oak/SYNC_STATE")).unwrap();
+
+    write_file(temp.path(), "scratch.txt", "scratch\n");
+    write_file(temp.path(), "conflict.txt", "resolved\n");
+
+    oak_cli::commands::sync::sync_continue(temp.path()).unwrap();
+
+    let repo = open_repo(temp.path());
+    let manifest = head_manifest(&repo, "feature");
+    assert!(
+        manifest.entries.iter().any(|e| e.path == "scratch.txt"),
+        "legacy fallback keeps the old whole-tree snapshot behavior"
+    );
+    assert!(
+        manifest.entries.iter().any(|e| e.path == "conflict.txt"),
+        "resolution is committed"
+    );
+}
