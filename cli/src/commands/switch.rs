@@ -331,8 +331,15 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
         .map(|remote| !remote.trim().is_empty())
         .unwrap_or(false);
     let local_main_head = repo_probe.get_branch_head(oak_core::DEFAULT_BRANCH)?;
+    let current_branch_head = match repo_probe.get_current_branch_name()? {
+        Some(branch) => repo_probe.get_branch_head(&branch)?,
+        None => None,
+    };
     drop(repo_probe);
 
+    // Dirtiness must be probed BEFORE the main refresh below: fetching can
+    // move HEAD, which would make the unchanged worktree read as dirty and
+    // wrongly skip materialization.
     let dirty = if !discard && (has_remote || local_main_head.is_some()) {
         let (changes, _, _) = get_status(path)?;
         !changes.is_empty()
@@ -341,8 +348,22 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
     };
     let main_head = latest_main_head(&ctx)?;
 
+    // `main` can legitimately have no commits: a local-only repo can never
+    // merge into it (merge needs a remote), and a freshly created server
+    // repo has no main history yet. Seeding the new branch at "nothing"
+    // would re-present every committed file as work to commit — the last
+    // commit visually evaporates from status, and the next snapshot
+    // re-records the whole tree. Seed from the current branch's head
+    // instead (the `git checkout -b` expectation); the branch still
+    // parents onto `main`, so a later merge squashes the full chain as
+    // usual. The worktree already IS that state (plus any dirty edits we
+    // want to carry), so this path needs no status probe and no
+    // materialization — branch creation stays O(1) in tree size.
+    let seeded_from_current = main_head.is_none() && current_branch_head.is_some();
+    let seed_head = main_head.or(current_branch_head);
+
     let repo = ctx.open()?;
-    let manifest = manifest_for_head(repo.as_ref(), main_head.as_ref())?;
+    let manifest = manifest_for_head(repo.as_ref(), seed_head.as_ref())?;
     let branch_name = match name {
         Some(name) => {
             if name == oak_core::DEFAULT_BRANCH {
@@ -363,14 +384,14 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
         Some(oak_core::DEFAULT_BRANCH.to_string()),
     );
 
-    let materialize_main = discard || (!dirty && main_head.is_some());
-    if materialize_main {
+    let materialize = discard || (!dirty && !seeded_from_current && seed_head.is_some());
+    if materialize {
         let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
         update_working_dir(&lock, &root, repo.as_ref(), &manifest)?;
     }
 
     repo.store_branch(&branch)?;
-    if let Some(ref head) = main_head {
+    if let Some(ref head) = seed_head {
         repo.set_branch_head(&branch_name, head)?;
         repo.set_head(head)?;
     }

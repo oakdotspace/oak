@@ -930,12 +930,15 @@ fn test_switch_create_without_name_preserves_dirty_worktree_by_default() {
 }
 
 #[test]
-fn test_switch_create_without_name_preserves_clean_worktree_when_main_has_no_head() {
+fn test_switch_create_without_name_seeds_from_current_head_when_main_is_empty() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
 
     write_file(temp.path(), "file.txt", "content");
     oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = open_repo(temp.path());
+    let committed_head = repo.get_head().unwrap();
+    drop(repo);
     let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
     assert!(changes.is_empty(), "setup should start from a clean branch");
 
@@ -944,10 +947,13 @@ fn test_switch_create_without_name_preserves_clean_worktree_when_main_has_no_hea
     let repo = open_repo(temp.path());
     let current = repo.get_current_branch_name().unwrap().unwrap();
     assert_ne!(current, DEFAULT_BRANCH);
+    // Local-only repos can never merge into main (merge needs a remote), so
+    // an empty main must not orphan committed work: the new branch seeds at
+    // the current branch's head and the last commit stays visible.
     assert_eq!(
         repo.get_branch_head(&current).unwrap(),
-        None,
-        "new branch should remain headless when main has no head"
+        committed_head,
+        "new branch should seed from the current head when main has no head"
     );
     assert_eq!(
         fs::read_to_string(temp.path().join("file.txt")).unwrap(),
@@ -957,8 +963,33 @@ fn test_switch_create_without_name_preserves_clean_worktree_when_main_has_no_hea
     let (changes, _, branch_name) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
     assert_eq!(branch_name.as_deref(), Some(current.as_str()));
     assert!(
-        !changes.is_empty(),
-        "preserved files should be visible as work to commit on the new branch"
+        changes.is_empty(),
+        "committed work must not re-present as work to commit on the new branch"
+    );
+}
+
+#[test]
+fn test_switch_create_named_keeps_committed_work_visible_when_main_is_empty() {
+    // The agent-workflow shape: init -> commit -> `oak switch -c agent-task`
+    // -> edit one file. Status must show only the edit, exactly like
+    // `git checkout -b` after a commit.
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "keep.txt", "committed\n");
+    write_file(temp.path(), "edit.txt", "v1\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    oak_cli::commands::switch::create(temp.path(), "agent-task", WorktreePolicy::Carry).unwrap();
+    write_file(temp.path(), "edit.txt", "v2\n");
+
+    let (changes, _, branch_name) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert_eq!(branch_name.as_deref(), Some("agent-task"));
+    let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["edit.txt"],
+        "only the post-branch edit should be dirty, got: {paths:?}"
     );
 }
 
@@ -985,9 +1016,13 @@ fn test_switch_create_without_name_discard_starts_clean() {
         !temp.path().join("dirty.txt").exists(),
         "discard should remove dirty files"
     );
-    assert!(
-        !temp.path().join("file.txt").exists(),
-        "discard should materialize the clean main tree"
+    // --discard discards working-tree CHANGES, not committed history: with
+    // main empty, the latest available state is the current branch's head,
+    // so committed files survive the discard.
+    assert_eq!(
+        fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+        "content",
+        "discard should keep committed files when main has no head"
     );
     let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
     assert!(changes.is_empty(), "discarded branch should start clean");
