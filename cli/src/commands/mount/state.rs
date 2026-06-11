@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oak_core::{OakError, Result};
+use oak_core::{Hash, OakError, Repository, Result, SqliteRepository};
 use serde::{Deserialize, Serialize};
 
 /// RAII guard over an advisory cross-process file lock. The lock is released
@@ -284,6 +284,57 @@ pub fn load_pushed_head(state_dir: &Path) -> Option<String> {
     } else {
         Some(head)
     }
+}
+
+/// True when the overlay has no uncommitted edits (missing metadata counts as clean).
+pub fn overlay_is_clean(state_dir: &Path) -> bool {
+    let path = overlay_meta_path(state_dir);
+    if !path.exists() {
+        return true;
+    }
+    load_overlay_meta(state_dir)
+        .map(|overlay| {
+            overlay.dirty.is_empty() && overlay.deletions.is_empty() && overlay.renames.is_empty()
+        })
+        .unwrap_or(true)
+}
+
+/// Commits on the mount's virtual branch not yet recorded in `pushed-head`.
+///
+/// Uses cheap count/head queries first; walks commit history only when the
+/// branch has local commits whose head differs from the last push marker.
+/// Unreadable state counts as 0 so teardown of a broken mount stays possible.
+pub fn unpushed_commit_count(state_dir: &Path) -> usize {
+    let Ok(cfg) = load_config(state_dir) else {
+        return 0;
+    };
+    let Ok(cache) = SqliteRepository::open_relaxed(&cache_db_path(state_dir)) else {
+        return 0;
+    };
+
+    let Ok(count) = cache.count_commits_for_branch(&cfg.virtual_branch) else {
+        return 0;
+    };
+    if count == 0 {
+        return 0;
+    }
+
+    if let Some(pushed) = load_pushed_head(state_dir) {
+        if cache
+            .get_branch_head(&cfg.virtual_branch)
+            .ok()
+            .flatten()
+            .is_some_and(|head| head.as_str() == pushed)
+        {
+            return 0;
+        }
+    }
+
+    let since = load_pushed_head(state_dir).map(Hash);
+    cache
+        .get_commits_since(&cfg.virtual_branch, since.as_ref())
+        .map(|commits| commits.len())
+        .unwrap_or(0)
 }
 
 /// Canonicalize a mount-point path for use as a registry key. Falls back to
@@ -571,6 +622,18 @@ mod tests {
         assert_eq!(load_pushed_head(dir.path()), None);
         save_pushed_head(dir.path(), "abc123").unwrap();
         assert_eq!(load_pushed_head(dir.path()), Some("abc123".to_string()));
+    }
+
+    #[test]
+    fn overlay_is_clean_when_metadata_missing() {
+        let dir = TempDir::new().unwrap();
+        assert!(overlay_is_clean(dir.path()));
+    }
+
+    #[test]
+    fn unpushed_commit_count_empty_without_cache() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(unpushed_commit_count(dir.path()), 0);
     }
 
     #[cfg(unix)]

@@ -1351,6 +1351,7 @@ pub async fn desc(dest: &Path, description: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 pub fn end(dest: &Path, force: bool) -> Result<()> {
+    let piped = !IsTerminal::is_terminal(&std::io::stdout());
     let id = lookup_id_for(dest)?
         .ok_or_else(|| OakError::Server(format!("no mount registered for '{}'", dest.display())))?;
     let state_dir = state_dir_for(&id)?;
@@ -1358,42 +1359,62 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
     // Refuse to end a mount with uncommitted work so the user doesn't
     // silently lose changes. `--force` overrides this for the "yes I want
     // to discard" case.
-    let overlay = load_overlay_meta(&state_dir).unwrap_or_default();
-    let dirty =
-        !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty();
+    let dirty = if piped && !force {
+        // Piped teardown (agents, hooks, benchmarks) only needs a yes/no;
+        // skip parsing overlay JSON when the metadata file is absent.
+        !state::overlay_is_clean(&state_dir)
+    } else {
+        let overlay = load_overlay_meta(&state_dir).unwrap_or_default();
+        let dirty =
+            !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty();
+        if dirty && force && !piped {
+            output::warning(&format!(
+                "Discarding {} dirty / {} deleted / {} renamed entries in overlay.",
+                overlay.dirty.len(),
+                overlay.deletions.len(),
+                overlay.renames.len(),
+            ));
+        }
+        dirty
+    };
     if dirty && !force {
-        return Err(OakError::Server(
+        let msg = if piped {
+            "mount has uncommitted changes (commit+push or --force)".to_string()
+        } else {
             "mount has uncommitted changes; run `oak commit` and `oak push` inside the mount first, \
-             or pass `--force` to discard.".to_string()
-        ));
-    }
-    if dirty && force {
-        output::warning(&format!(
-            "Discarding {} dirty / {} deleted / {} renamed entries in overlay.",
-            overlay.dirty.len(),
-            overlay.deletions.len(),
-            overlay.renames.len(),
-        ));
+             or pass `--force` to discard."
+                .to_string()
+        };
+        return Err(OakError::Server(msg));
     }
 
     // A clean overlay isn't enough: commits made inside the mount live solely
     // in this state dir's cache.db until pushed, so deleting it below would
     // destroy the only copy (the classic "commit succeeded, push failed
     // offline, agent runs `oak mount end`" sequence).
-    let unpushed = unpushed_commits(&state_dir);
+    let unpushed = state::unpushed_commit_count(&state_dir);
     if unpushed > 0 {
         let branch = load_config(&state_dir)
             .map(|c| c.virtual_branch)
             .unwrap_or_else(|_| "<unknown>".to_string());
         if !force {
-            return Err(OakError::Server(format!(
-                "{unpushed} unpushed commit(s) on '{branch}' — run `oak push` inside the mount, \
-                 or `oak mount end --force` to discard."
-            )));
+            let msg = if piped {
+                format!(
+                    "{unpushed} unpushed commit(s) on '{branch}' (oak push or --force)"
+                )
+            } else {
+                format!(
+                    "{unpushed} unpushed commit(s) on '{branch}' — run `oak push` inside the mount, \
+                     or `oak mount end --force` to discard."
+                )
+            };
+            return Err(OakError::Server(msg));
         }
-        output::warning(&format!(
-            "Discarding {unpushed} unpushed commit(s) on '{branch}'."
-        ));
+        if !piped {
+            output::warning(&format!(
+                "Discarding {unpushed} unpushed commit(s) on '{branch}'."
+            ));
+        }
     }
 
     // Windows has no out-of-process unmount (`platform_unmount` is a no-op
@@ -1421,34 +1442,55 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
     }
 
     // Give the kernel a beat to release the mount before we try rm-ing the
-    // (now-empty) mount point. macFUSE in particular sometimes lags here.
+    // (now-empty) mount point. macFUSE in particular sometimes lags here —
+    // poll so a fast release doesn't pay the full grace window.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    std::thread::sleep(std::time::Duration::from_millis(300));
-
-    // The external unmount doesn't stop the detached daemon (its mountpoint
-    // watch is coarse), and deleting the state dir would yank the IPC socket
-    // out from under it — terminate it explicitly so finished tasks don't
-    // each leak a parked process.
+    {
+        let state_for_term = state_dir.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(|| terminate_daemon(&state_for_term));
+            wait_mount_released(dest);
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     terminate_daemon(&state_dir);
 
     // Inline what forget() does to the registry — we want a single combined
     // success message at the end instead of forget()'s "Forgot mount" line
     // plus ours — and also drop the on-disk state, which forget keeps.
-    if state_dir.exists() {
-        fs::remove_dir_all(&state_dir)?;
-    }
     unregister_mount(dest)?;
 
-    if dest.exists() {
-        if let Err(e) = fs::remove_dir_all(dest) {
-            output::warning(&format!(
-                "Could not remove {}: {e}. You may need to remove it manually.",
-                dest.display()
-            ));
+    let state_join = state_dir.exists().then(|| {
+        let state_owned = state_dir.clone();
+        std::thread::spawn(move || fs::remove_dir_all(&state_owned))
+    });
+    let dest_join = dest.exists().then(|| {
+        let dest_owned = dest.to_path_buf();
+        std::thread::spawn(move || fs::remove_dir_all(&dest_owned))
+    });
+    if let Some(join) = state_join {
+        join.join()
+            .map_err(|_| OakError::Server("state dir removal thread panicked".into()))??;
+    }
+    if let Some(join) = dest_join {
+        match join.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if !piped => {
+                output::warning(&format!(
+                    "Could not remove {}: {e}. You may need to remove it manually.",
+                    dest.display()
+                ));
+            }
+            Ok(Err(_)) => {}
+            Err(_) => return Err(OakError::Server("dest dir removal thread panicked".into())),
         }
     }
 
-    output::success(&format!("Ended mount '{}'", dest.display()));
+    if piped {
+        output::print_line(&format!("ended {}", dest.display()));
+    } else {
+        output::success(&format!("Ended mount '{}'", dest.display()));
+    }
     Ok(())
 }
 
@@ -1537,17 +1579,21 @@ pub fn forget(dest: &Path, force: bool) -> Result<()> {
 /// Unreadable state counts as 0 so teardown of a broken or half-created
 /// mount stays possible.
 pub(crate) fn unpushed_commits(state_dir: &Path) -> usize {
-    let Ok(cfg) = load_config(state_dir) else {
-        return 0;
-    };
-    let Ok(cache) = SqliteRepository::open_relaxed(&cache_db_path(state_dir)) else {
-        return 0;
-    };
-    let since = state::load_pushed_head(state_dir).map(Hash);
-    cache
-        .get_commits_since(&cfg.virtual_branch, since.as_ref())
-        .map(|commits| commits.len())
-        .unwrap_or(0)
+    state::unpushed_commit_count(state_dir)
+}
+
+/// Poll until the mountpoint is gone or a short grace window expires.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn wait_mount_released(dest: &Path) {
+    const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+    const MAX: std::time::Duration = std::time::Duration::from_millis(300);
+    let deadline = std::time::Instant::now() + MAX;
+    while std::time::Instant::now() < deadline {
+        if !spawn::is_mountpoint(dest) {
+            return;
+        }
+        std::thread::sleep(STEP);
+    }
 }
 
 /// Stop the detached daemon recorded for this mount, if it's still running:
