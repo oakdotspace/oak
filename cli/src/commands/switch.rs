@@ -384,7 +384,9 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
     if std::io::stdout().is_terminal() {
         output::success(&format!("Created branch '{branch_name}' (parent: 'main')"));
     } else {
-        output::print_line(&format!("Created branch '{branch_name}' from 'main'"));
+        // Branches always parent onto main (the flat model), so "from 'main'"
+        // carries no information for a piped reader — drop it.
+        output::print_line(&format!("Created branch '{branch_name}'"));
     }
 
     Ok(())

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use dialoguer::Confirm;
 use oak_core::{
-    detect_renames_by_content, BranchStatus, ChangeType, FileChange, FileMode, Hash,
+    detect_renames_by_content, BlobSource, BranchStatus, ChangeType, FileChange, FileMode, Hash,
     IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig, Result,
 };
 use oak_core::{Repository, StatCacheEntry};
@@ -87,15 +87,16 @@ fn scan_working_dir_inner(
         mode: FileMode,
     }
 
-    // Phase 1: walk the directory tree (single-threaded, no file reads). This
-    // is cheap relative to hashing — it only stats entries — so it stays serial
-    // and feeds the parallel hashing phase below.
-    fn walk_dir(
-        dir: &Path,
-        root: &Path,
-        ignore: &IgnorePatterns,
-        files: &mut Vec<WalkedFile>,
-    ) -> Result<()> {
+    // Phase 1: walk the directory tree (no file reads — it only stats
+    // entries). Sibling directories are independent, so the recursion fans
+    // out over rayon: on wide trees the per-entry stat + ignore-match cost is
+    // spread across cores instead of paid serially. Results are concatenated
+    // in task-completion order, which is fine — every consumer of the file
+    // list is order-insensitive (`Manifest::new` sorts by path, and the diff
+    // sorts its changes before printing).
+    fn walk_dir(dir: &Path, root: &Path, ignore: &IgnorePatterns) -> Result<Vec<WalkedFile>> {
+        let mut files = Vec::new();
+        let mut subdirs = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -136,7 +137,7 @@ fn scan_working_dir_inner(
                     mode: FileMode::Symlink,
                 });
             } else if is_real_dir {
-                walk_dir(&path, root, ignore, files)?;
+                subdirs.push(path);
             } else if file_type.is_file() {
                 let md = fs::metadata(&path)?;
                 // Stat for the cache: size + mtime + ctime. ctime is the
@@ -176,11 +177,15 @@ fn scan_working_dir_inner(
                 });
             }
         }
-        Ok(())
+        let nested: Vec<Vec<WalkedFile>> = subdirs
+            .par_iter()
+            .map(|d| walk_dir(d, root, ignore))
+            .collect::<Result<_>>()?;
+        files.extend(nested.into_iter().flatten());
+        Ok(files)
     }
 
-    let mut files = Vec::new();
-    walk_dir(root, root, ignore, &mut files)?;
+    let files = walk_dir(root, root, ignore)?;
 
     // Load the working-tree stat cache once. A file whose (mtime, ctime, size)
     // all match a cached row reuses that row's blob hash — no read, no re-hash.
@@ -190,72 +195,97 @@ fn scan_working_dir_inner(
     let cache = repo.load_stat_cache()?;
 
     // Phase 2: resolve each file to a manifest entry. Cache hits are pure
-    // lookups; misses read + hash + store the blob. Misses run in parallel
-    // (rayon) since reading and BLAKE3-hashing dominate the cost. Each miss also
-    // emits a fresh cache row to persist.
+    // lookups; misses read + hash + store the blob, all through one
+    // `put_blob_sources` batch: the backend reads, hashes, and encodes the
+    // files fused per file in parallel and streams them into a single
+    // transaction — instead of one autocommit (WAL append + sync) per changed
+    // file — while bounding in-flight content by the size hints. Each miss
+    // also emits a fresh cache row to persist.
     type ScanItem = (ManifestEntry, Option<(String, StatCacheEntry)>);
-    let scanned: Vec<ScanItem> = files
-        .par_iter()
-        .map(|f| -> Result<ScanItem> {
-            // Trust a cached hash only in cache mode, and only when mtime,
-            // ctime, AND size all match. ctime is the forgery guard: an edit
-            // that reuses an old mtime at the same size still bumps ctime, so
-            // it misses here and gets re-hashed below (see `StatCacheEntry`).
-            // `oak pull/merge --continue` pass `use_cache = false` to force a
-            // re-hash regardless (see `scan_working_dir_no_cache`).
-            if use_cache {
-                if let (Some(mtime_ns), Some(prev)) = (f.mtime_ns, cache.get(&f.rel_path)) {
-                    if prev.mtime_ns == mtime_ns
-                        && prev.ctime_ns == f.ctime_ns
-                        && prev.size == f.size
-                    {
-                        return Ok((
-                            ManifestEntry {
-                                path: f.rel_path.clone(),
-                                blob_hash: prev.blob_hash.clone(),
-                                mode: f.mode,
-                            },
-                            None,
-                        ));
-                    }
+    let mut items: Vec<Option<ScanItem>> = Vec::with_capacity(files.len());
+    let mut misses: Vec<usize> = Vec::new();
+    for (idx, f) in files.iter().enumerate() {
+        // Trust a cached hash only in cache mode, and only when mtime,
+        // ctime, AND size all match. ctime is the forgery guard: an edit
+        // that reuses an old mtime at the same size still bumps ctime, so
+        // it misses here and gets re-hashed below (see `StatCacheEntry`).
+        // `oak pull/merge --continue` pass `use_cache = false` to force a
+        // re-hash regardless (see `scan_working_dir_no_cache`).
+        if use_cache {
+            if let (Some(mtime_ns), Some(prev)) = (f.mtime_ns, cache.get(&f.rel_path)) {
+                if prev.mtime_ns == mtime_ns && prev.ctime_ns == f.ctime_ns && prev.size == f.size
+                {
+                    items.push(Some((
+                        ManifestEntry {
+                            path: f.rel_path.clone(),
+                            blob_hash: prev.blob_hash.clone(),
+                            mode: f.mode,
+                        },
+                        None,
+                    )));
+                    continue;
                 }
             }
+        }
+        items.push(None);
+        misses.push(idx);
+    }
 
-            // Hash and store via the backend so we get its canonical OID. A
-            // symlink's content is its target path (read via `readlink`), never
-            // the bytes it points at — that's what makes it round-trip with the
-            // symlink entry the git import / commit recorded.
-            let content = if f.mode == FileMode::Symlink {
-                symlink_target_bytes(&f.abs_path)?
-            } else {
-                fs::read(&f.abs_path)?
-            };
-            let blob_hash = repo.put_blob(content)?;
-            let upsert = f.mtime_ns.map(|mtime_ns| {
-                (
-                    f.rel_path.clone(),
-                    StatCacheEntry {
-                        mtime_ns,
-                        ctime_ns: f.ctime_ns,
-                        size: f.size,
-                        blob_hash: blob_hash.clone(),
-                    },
-                )
-            });
-            Ok((
-                ManifestEntry {
-                    path: f.rel_path.clone(),
-                    blob_hash,
-                    mode: f.mode,
-                },
-                upsert,
-            ))
+    // Hand the backend deferred readers, not pre-read contents: the backend
+    // fuses read + hash + encode per file and streams the results straight
+    // into its store, so one file's read overlaps another's hashing AND the
+    // already-finished files' inserts (pre-partitioned batches had barriers at
+    // every boundary, which serialized snapshots of a few large files). The
+    // size hint — the walk's stat size — is what lets the backend bound its
+    // in-flight content without those batches. A symlink's content is its
+    // target path (read via `readlink`), never the bytes it points at — that's
+    // what makes it round-trip with the symlink entry the git import / commit
+    // recorded.
+    let sources: Vec<BlobSource> = misses
+        .iter()
+        .map(|&i| {
+            let f = &files[i];
+            let abs_path = f.abs_path.clone();
+            let is_symlink = f.mode == FileMode::Symlink;
+            BlobSource::new(Some(f.size.max(0) as u64), move || {
+                if is_symlink {
+                    symlink_target_bytes(&abs_path)
+                } else {
+                    Ok(fs::read(&abs_path)?)
+                }
+            })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
 
-    let mut entries = Vec::with_capacity(scanned.len());
+    // Store via the backend so we get its canonical OID per blob.
+    let hashes = repo.put_blob_sources(sources)?;
+    for (&i, blob_hash) in misses.iter().zip(hashes) {
+        let f = &files[i];
+        let upsert = f.mtime_ns.map(|mtime_ns| {
+            (
+                f.rel_path.clone(),
+                StatCacheEntry {
+                    mtime_ns,
+                    ctime_ns: f.ctime_ns,
+                    size: f.size,
+                    blob_hash: blob_hash.clone(),
+                },
+            )
+        });
+        items[i] = Some((
+            ManifestEntry {
+                path: f.rel_path.clone(),
+                blob_hash,
+                mode: f.mode,
+            },
+            upsert,
+        ));
+    }
+
+    let mut entries = Vec::with_capacity(items.len());
     let mut upserts = Vec::new();
-    for (entry, upsert) in scanned {
+    for item in items {
+        let (entry, upsert) = item.expect("every walked file resolves to a hit or a stored miss");
         entries.push(entry);
         if let Some(u) = upsert {
             upserts.push(u);

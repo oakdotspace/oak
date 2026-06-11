@@ -32,6 +32,38 @@ pub struct StatCacheEntry {
     pub blob_hash: Hash,
 }
 
+/// A deferred blob content producer for [`Repository::put_blob_sources`]:
+/// `read` is invoked exactly once — possibly on a worker thread — to obtain
+/// the bytes to store (e.g. by reading a file). Boxed so the trait stays
+/// object-safe.
+pub struct BlobSource {
+    /// Content size in bytes when known in advance (e.g. from the directory
+    /// walk's stat), letting a backend bound how much content it keeps in
+    /// flight at once. `None` is treated as "could be huge" and admitted with
+    /// the most conservative charge.
+    pub size_hint: Option<u64>,
+    /// Produces the content. Invoked exactly once.
+    pub read: Box<dyn FnOnce() -> Result<Vec<u8>> + Send>,
+}
+
+impl BlobSource {
+    pub fn new(
+        size_hint: Option<u64>,
+        read: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
+    ) -> Self {
+        Self {
+            size_hint,
+            read: Box::new(read),
+        }
+    }
+
+    /// Wrap content that's already in memory (its size hint is exact).
+    pub fn from_content(content: Vec<u8>) -> Self {
+        let size = content.len() as u64;
+        Self::new(Some(size), move || Ok(content))
+    }
+}
+
 /// Trait defining the storage interface for Oak repositories
 pub trait Repository: Send + Sync {
     /// Advertise which Oak features this backend supports.
@@ -267,6 +299,30 @@ pub trait Repository: Send + Sync {
         let hash = blob.hash.clone();
         self.store_blob(&blob)?;
         Ok(hash)
+    }
+
+    /// Hash and store many blobs, returning each content's canonical hash in
+    /// input order. Semantically identical to a [`Repository::put_blob`] loop
+    /// (which is the default impl); backends with per-call write overhead
+    /// override this to batch the stores into one transaction, so callers with
+    /// many blobs in hand (e.g. the working-dir scan) should prefer it.
+    fn put_blobs(&self, contents: Vec<Vec<u8>>) -> Result<Vec<Hash>> {
+        contents.into_iter().map(|c| self.put_blob(c)).collect()
+    }
+
+    /// [`Repository::put_blobs`] with the contents produced on demand: each
+    /// source's `read` is invoked exactly once, possibly on a worker thread,
+    /// to obtain the bytes to store. Semantically identical to draining every
+    /// source and calling `put_blobs` (which is the default impl), but it lets
+    /// a backend overlap producing one blob's content (e.g. reading a file)
+    /// with hashing/encoding/storing another's instead of forcing
+    /// all-produce-then-all-hash barriers — which is what makes a snapshot of
+    /// a few large files fast.
+    fn put_blob_sources(&self, sources: Vec<BlobSource>) -> Result<Vec<Hash>> {
+        sources
+            .into_iter()
+            .map(|source| self.put_blob((source.read)()?))
+            .collect()
     }
 
     /// Build and store a manifest from the given entries. Returns the backend's

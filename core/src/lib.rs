@@ -51,7 +51,7 @@ pub use git::GitRepository;
 #[cfg(feature = "local-repo")]
 pub use sqlite::{BulkImporter, CompactStats, SqliteRepository};
 #[cfg(feature = "local-repo")]
-pub use traits::{Repository, StatCacheEntry};
+pub use traits::{BlobSource, Repository, StatCacheEntry};
 
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet, VecDeque};

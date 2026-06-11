@@ -3012,6 +3012,7 @@ dependencies = [
  "fastcdc",
  "gix",
  "ignore",
+ "rayon",
  "rusqlite",
  "serde",
  "serde_json",

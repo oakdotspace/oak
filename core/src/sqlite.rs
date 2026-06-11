@@ -9,7 +9,7 @@ use crate::{
     Manifest, ManifestEntry, MetadataKey, OakError, Result, Tag, Tree, TreeEntry, TreeEntryKind,
 };
 
-use crate::traits::{Repository, StatCacheEntry};
+use crate::traits::{BlobSource, Repository, StatCacheEntry};
 
 const MIGRATION_BASELINE: &str = include_str!("migrations/sqlite/0000_baseline.sql");
 const MIGRATION_0001_RELAX_BRANCH_FKS_AND_MESSAGE: &str =
@@ -818,6 +818,73 @@ impl Drop for BulkImporter {
     }
 }
 
+/// How much blob content a [`Repository::put_blob_sources`] pipeline may hold
+/// in memory at once (in-flight reads plus rows queued for insert).
+const BLOB_BATCH_BUDGET_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Below this much total hinted content, `put_blob_sources` skips the
+/// streaming pipeline and stores the batch as one fused parallel pass plus a
+/// single transaction. The pipeline's spawned thread + channel + budget
+/// bookkeeping only pays for itself when there's enough content for reads and
+/// hashes to genuinely overlap the inserts (multi-megabyte batches); on a
+/// few-KB commit it's pure fixed cost per call — measurable as lost snapshot
+/// throughput when many tiny commits contend for the same repository.
+const BLOB_STREAMING_THRESHOLD_BYTES: i64 = 8 * 1024 * 1024;
+
+const BLOB_INSERT_SQL: &str =
+    "INSERT OR IGNORE INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)";
+
+/// What a source counts against the byte budget: its hinted size clamped to
+/// the whole budget (so an oversized file is admitted alone rather than
+/// never); an unknown size is treated as "could be huge".
+fn source_charge(source: &BlobSource) -> i64 {
+    source.size_hint.map_or(BLOB_BATCH_BUDGET_BYTES, |s| {
+        (s.min(i64::MAX as u64) as i64).min(BLOB_BATCH_BUDGET_BYTES)
+    })
+}
+
+/// Byte-budget gate bounding a `put_blob_sources` pipeline's in-flight
+/// content. Workers [`ByteBudget::acquire`] a source's size before reading it
+/// and the insert thread [`ByteBudget::release`]s after the row lands, so the
+/// total stays under the cap without imposing pre-partitioned batches (whose
+/// boundaries serialize — the tail batch overlaps nothing). [`ByteBudget::close`]
+/// unparks every waiter for teardown when the releaser is gone, so an aborted
+/// batch can't deadlock.
+struct ByteBudget {
+    remaining: std::sync::Mutex<i64>,
+    available: std::sync::Condvar,
+}
+
+impl ByteBudget {
+    fn new(cap: i64) -> Self {
+        Self {
+            remaining: std::sync::Mutex::new(cap),
+            available: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Block until `n` bytes fit, then take them. Callers must clamp `n` to
+    /// the cap (a charge larger than the cap would wait forever).
+    fn acquire(&self, n: i64) {
+        let mut remaining = self.remaining.lock().unwrap();
+        while *remaining < n {
+            remaining = self.available.wait(remaining).unwrap();
+        }
+        *remaining -= n;
+    }
+
+    fn release(&self, n: i64) {
+        *self.remaining.lock().unwrap() += n;
+        self.available.notify_all();
+    }
+
+    /// Open the gate unconditionally so every parked `acquire` returns.
+    fn close(&self) {
+        *self.remaining.lock().unwrap() = i64::MAX;
+        self.available.notify_all();
+    }
+}
+
 impl Repository for SqliteRepository {
     fn store_blob(&self, blob: &Blob) -> Result<()> {
         let conn = self.conn.lock().unwrap();
@@ -828,6 +895,153 @@ impl Repository for SqliteRepository {
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    fn put_blobs(&self, contents: Vec<Vec<u8>>) -> Result<Vec<Hash>> {
+        self.put_blob_sources(contents.into_iter().map(BlobSource::from_content).collect())
+    }
+
+    fn put_blob_sources(&self, sources: Vec<BlobSource>) -> Result<Vec<Hash>> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        if sources.len() == 1 {
+            // A one-blob batch gains nothing from an explicit transaction;
+            // keep it a single autocommit insert like `put_blob`.
+            let content = (sources.into_iter().next().unwrap().read)()?;
+            return Ok(vec![self.put_blob(content)?]);
+        }
+
+        use rayon::prelude::*;
+
+        // Small batch (by hinted bytes): read + hash + encode fused per blob
+        // in one parallel pass, then insert everything in one transaction — a
+        // `put_blob` loop would pay an autocommit (WAL append + sync) per
+        // blob. The all-hashed-before-any-insert barrier is harmless at this
+        // size, and skipping the streaming pipeline below keeps a tiny
+        // commit's latency free of its thread/channel setup cost.
+        let total_hinted = sources
+            .iter()
+            .map(source_charge)
+            .fold(0i64, |acc, charge| acc.saturating_add(charge));
+        if total_hinted <= BLOB_STREAMING_THRESHOLD_BYTES {
+            let rows: Vec<(Hash, Vec<u8>, i64, i64)> = sources
+                .into_par_iter()
+                .map(|source| -> Result<(Hash, Vec<u8>, i64, i64)> {
+                    let blob = Blob::new((source.read)()?);
+                    let size = blob.size as i64;
+                    let (encoded, codec) = encode_blob(&blob.content)?;
+                    let stored = match encoded {
+                        std::borrow::Cow::Owned(v) => v,
+                        std::borrow::Cow::Borrowed(_) => blob.content,
+                    };
+                    Ok((blob.hash, stored, size, codec))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn
+                .transaction()
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            {
+                let mut stmt = tx
+                    .prepare(BLOB_INSERT_SQL)
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+                for (hash, stored, size, codec) in &rows {
+                    stmt.execute(params![hash.as_str(), stored, size, codec])
+                        .map_err(|e| OakError::Database(e.to_string()))?;
+                }
+            }
+            tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+            return Ok(rows.into_iter().map(|(hash, _, _, _)| hash).collect());
+        }
+
+        // Big batch: pipeline, not phases. Rayon workers read + hash + encode
+        // each source fused per blob (so one file's read overlaps another's
+        // BLAKE3/zstd) and stream finished rows over a channel to this
+        // thread, which inserts them all inside ONE transaction. There is no
+        // all-read or all-hash barrier anywhere: with a few large files the
+        // insert of the first overlaps the hash of the last, and with
+        // thousands of files the inserts run continuously behind the hashing
+        // instead of after it.
+        //
+        // Memory is bounded by `BLOB_BATCH_BUDGET_BYTES`: a worker admits a
+        // source's charge (see `source_charge`) before reading it, and the
+        // charge is released only after the row has been inserted and dropped.
+        let n = sources.len();
+        let budget = ByteBudget::new(BLOB_BATCH_BUDGET_BYTES);
+        type Row = (usize, Hash, Vec<u8>, i64, i64, i64);
+        let (sender, receiver) = std::sync::mpsc::channel::<Row>();
+
+        let mut hashes: Vec<Option<Hash>> = Vec::with_capacity(n);
+        hashes.resize_with(n, || None);
+
+        let (producer_result, consumer_result) = std::thread::scope(|scope| {
+            let budget_ref = &budget;
+            let producer = scope.spawn(move || -> Result<()> {
+                sources
+                    .into_par_iter()
+                    .enumerate()
+                    .try_for_each(|(idx, source)| -> Result<()> {
+                        let charge = source_charge(&source);
+                        budget_ref.acquire(charge);
+                        let blob = Blob::new((source.read)()?);
+                        let size = blob.size as i64;
+                        let (encoded, codec) = encode_blob(&blob.content)?;
+                        let stored = match encoded {
+                            std::borrow::Cow::Owned(v) => v,
+                            std::borrow::Cow::Borrowed(_) => blob.content,
+                        };
+                        sender
+                            .send((idx, blob.hash, stored, size, codec, charge))
+                            .map_err(|_| {
+                                OakError::Database("blob batch insert aborted".to_string())
+                            })
+                    })
+            });
+
+            let consumer_result = (|| -> Result<()> {
+                let mut conn = self.conn.lock().unwrap();
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+                {
+                    let mut stmt = tx
+                        .prepare(BLOB_INSERT_SQL)
+                        .map_err(|e| OakError::Database(e.to_string()))?;
+                    for (idx, hash, stored, size, codec, charge) in &receiver {
+                        let inserted = stmt
+                            .execute(params![hash.as_str(), stored, size, codec])
+                            .map_err(|e| OakError::Database(e.to_string()));
+                        drop(stored);
+                        budget_ref.release(charge);
+                        inserted?;
+                        hashes[idx] = Some(hash);
+                    }
+                }
+                tx.commit().map_err(|e| OakError::Database(e.to_string()))
+            })();
+
+            // Teardown for the error path: this thread is the only budget
+            // releaser, so a worker could be parked in `acquire` forever once
+            // the insert loop has bailed. Closing the channel fails the sends
+            // and opening the budget unparks the waiters, so the producer
+            // drains with errors instead of deadlocking. Both are no-ops when
+            // everything succeeded (the producer already finished — that's
+            // what ended the insert loop).
+            drop(receiver);
+            budget.close();
+            (
+                producer.join().expect("blob batch producer panicked"),
+                consumer_result,
+            )
+        });
+        consumer_result?;
+        producer_result?;
+        Ok(hashes
+            .into_iter()
+            .map(|h| h.expect("every source yields exactly one inserted row"))
+            .collect())
     }
 
     fn get_blob(&self, hash: &Hash) -> Result<Option<Blob>> {
@@ -2610,6 +2824,50 @@ mod tests {
         let retrieved = repo.get_blob(&blob.hash).unwrap().unwrap();
         assert!(retrieved.content.is_empty());
         assert_eq!(retrieved.size, 0);
+    }
+
+    #[test]
+    fn test_put_blobs_matches_put_blob() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let contents: Vec<Vec<u8>> = vec![
+            b"alpha".to_vec(),
+            Vec::new(),
+            b"alpha".to_vec(), // duplicate within one batch
+            vec![0u8; 64 * 1024],
+        ];
+
+        let hashes = repo.put_blobs(contents.clone()).unwrap();
+        assert_eq!(hashes.len(), contents.len());
+        for (content, hash) in contents.iter().zip(&hashes) {
+            // Same canonical hash as the one-at-a-time path...
+            assert_eq!(hash, &repo.put_blob(content.clone()).unwrap());
+            // ...and the content round-trips.
+            let retrieved = repo.get_blob(hash).unwrap().unwrap();
+            assert_eq!(&retrieved.content, content);
+        }
+        assert_eq!(hashes[0], hashes[2]);
+
+        assert!(repo.put_blobs(Vec::new()).unwrap().is_empty());
+
+        // The deferred-source entry point yields the same canonical hashes,
+        // in input order, with or without size hints.
+        let sources: Vec<BlobSource> = contents
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, c)| {
+                let hint = if i % 2 == 0 { Some(c.len() as u64) } else { None };
+                BlobSource::new(hint, move || Ok(c))
+            })
+            .collect();
+        assert_eq!(repo.put_blob_sources(sources).unwrap(), hashes);
+        assert!(repo.put_blob_sources(Vec::new()).unwrap().is_empty());
+        // Single-source fast path (autocommit, no transaction) agrees too.
+        let single = vec![BlobSource::new(None, || Ok(b"alpha".to_vec()))];
+        assert_eq!(
+            repo.put_blob_sources(single).unwrap(),
+            vec![hashes[0].clone()]
+        );
     }
 
     #[test]

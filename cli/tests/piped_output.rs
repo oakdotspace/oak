@@ -134,9 +134,11 @@ fn piped_branch_create_is_one_short_line() {
     let text = stdout(&out);
     assert_no_ansi("switch -c", &text);
 
-    assert_eq!(text, "Created branch 'exp1' from 'main'\n", "got: {text}");
-    // Byte budget: stay at or under git's `Switched to a new branch 'exp1'`.
-    assert!(text.len() <= 38, "branch create output grew: {text:?}");
+    // No "from 'main'": every oak branch parents onto main, so the suffix is
+    // constant information a piped reader never needs.
+    assert_eq!(text, "Created branch 'exp1'\n", "got: {text}");
+    // Byte budget: stay under git's `Switched to a new branch 'exp1'` (38).
+    assert!(text.len() <= 28, "branch create output grew: {text:?}");
 }
 
 // ---------------------------------------------------------------------------
