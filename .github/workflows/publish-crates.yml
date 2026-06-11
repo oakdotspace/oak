@@ -127,8 +127,13 @@ jobs:
             exit 1
           fi
           # Idempotency: if this exact version is already on the index (e.g. a
-          # rerun after the CLI step failed), skip republishing core.
-          if cargo info "oakvcs-core@${VERSION}" >/dev/null 2>&1; then
+          # rerun after the CLI step failed), skip republishing core. Query the
+          # crates.io API directly — `cargo info` inside the workspace resolves
+          # the LOCAL ./core member and always "finds" the version, a false
+          # positive that skips the core publish (bit the v0.96.0 release).
+          # (crates.io 403s curl's default User-Agent — identify per their policy.)
+          if curl -fsSL -A "oak-publish-workflow (https://oak.space)" \
+              "https://crates.io/api/v1/crates/oakvcs-core/${VERSION}" >/dev/null 2>&1; then
             echo "oakvcs-core ${VERSION} already on crates.io — skipping core publish."
           else
             echo "::group::cargo publish -p oakvcs-core"
