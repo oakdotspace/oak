@@ -132,11 +132,17 @@ pub async fn resolve_branch_head(
         return Ok((info.name, head));
     }
 
+    // The repo head and the branch list are independent reads — issue them
+    // concurrently so this phase costs one round trip instead of two. The
+    // branch list only refines which branch name owns the head.
     let repo_url = format!("{remote_url}/api/{owner}/{repo}");
-    let resp = auth(client.get(&repo_url), token)
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+    let list_url = format!("{remote_url}/api/{owner}/{repo}/branches");
+    let (repo_resp, list_resp) = tokio::join!(
+        auth(client.get(&repo_url), token).send(),
+        auth(client.get(&list_url), token).send(),
+    );
+
+    let resp = repo_resp.map_err(|e| OakError::Http(e.to_string()))?;
     if !resp.status().is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(OakError::Server(body));
@@ -149,11 +155,7 @@ pub async fn resolve_branch_head(
         .head
         .ok_or_else(|| OakError::Server("repository has no commits — nothing to mount".into()))?;
 
-    let list_url = format!("{remote_url}/api/{owner}/{repo}/branches");
-    let resp = auth(client.get(&list_url), token)
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+    let resp = list_resp.map_err(|e| OakError::Http(e.to_string()))?;
     let list: BranchListResp = resp
         .json()
         .await

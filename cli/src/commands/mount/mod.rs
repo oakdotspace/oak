@@ -33,6 +33,7 @@ pub mod fuse_fs;
 pub mod projfs_fs;
 pub mod pull;
 pub mod remote;
+pub mod repo_cache;
 pub mod spawn;
 pub mod state;
 pub mod worktree;
@@ -566,18 +567,36 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
     };
     cache.store_branch(&base_branch_obj)?;
 
-    // Fetch the head commit + manifest into the cache (no blobs yet).
-    output::info("Fetching head commit + manifest...");
+    // Remount fast path: if the per-repo cache already holds this exact head
+    // commit (manifest + blob metadata), seed the mount cache locally and skip
+    // the commits/info and blobs/info round trips. Keyed strictly by the
+    // commit hash the live head request just returned, so a hit can never be
+    // stale. Any cache error degrades to the normal fetch path.
     let head_hash = Hash(base_commit.clone());
-    remote::fetch_commit_into_cache(
-        cache.as_ref(),
-        remote,
-        &owner,
-        &name,
-        &head_hash,
-        token.as_deref(),
-    )
-    .await?;
+    let cached_sizes =
+        match repo_cache::try_seed(cache.as_ref(), remote, &owner, &name, &head_hash) {
+            Ok(seeded) => seeded,
+            Err(e) => {
+                output::warning(&format!("repo cache unavailable ({e}); fetching instead"));
+                None
+            }
+        };
+
+    if cached_sizes.is_some() {
+        output::info("Reusing cached head commit + manifest (head unchanged)...");
+    } else {
+        // Fetch the head commit + manifest into the cache (no blobs yet).
+        output::info("Fetching head commit + manifest...");
+        remote::fetch_commit_into_cache(
+            cache.as_ref(),
+            remote,
+            &owner,
+            &name,
+            &head_hash,
+            token.as_deref(),
+        )
+        .await?;
+    }
 
     cache.set_branch_head(&base_branch, &head_hash)?;
 
@@ -638,27 +657,41 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         .get_manifest(&head_commit_obj.manifest_hash)?
         .ok_or_else(|| OakError::Server("manifest missing after fetch".into()))?;
 
-    let unique_hashes: Vec<String> = {
-        let mut set = std::collections::HashSet::new();
-        for e in &manifest.entries {
-            set.insert(e.blob_hash.as_str().to_string());
+    let sizes: HashMap<String, u64> = match cached_sizes {
+        Some(sizes) => sizes,
+        None => {
+            let unique_hashes: Vec<String> = {
+                let mut set = std::collections::HashSet::new();
+                for e in &manifest.entries {
+                    set.insert(e.blob_hash.as_str().to_string());
+                }
+                set.into_iter().collect()
+            };
+            output::info(&format!(
+                "Fetching metadata for {} blob(s) (sizes only, no content)...",
+                unique_hashes.len()
+            ));
+            let sizes_vec = remote::fetch_blob_sizes(
+                &cache,
+                remote,
+                &owner,
+                &name,
+                &unique_hashes,
+                token.as_deref(),
+            )
+            .await?;
+            let sizes: HashMap<String, u64> = sizes_vec.into_iter().collect();
+            // Record the fetched head so the next mount of this repo at the
+            // same head skips both fetches. Best-effort: a failure only means
+            // the next mount pays the round trips again.
+            if let Err(e) =
+                repo_cache::populate(cache.as_ref(), remote, &owner, &name, &head_hash, &sizes)
+            {
+                output::warning(&format!("couldn't record the repo cache: {e}"));
+            }
+            sizes
         }
-        set.into_iter().collect()
     };
-    output::info(&format!(
-        "Fetching metadata for {} blob(s) (sizes only, no content)...",
-        unique_hashes.len()
-    ));
-    let sizes_vec = remote::fetch_blob_sizes(
-        &cache,
-        remote,
-        &owner,
-        &name,
-        &unique_hashes,
-        token.as_deref(),
-    )
-    .await?;
-    let sizes: HashMap<String, u64> = sizes_vec.into_iter().collect();
 
     // Hand off to the FUSE layer (blocks until unmount).
     output::success(&format!(
