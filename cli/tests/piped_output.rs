@@ -27,6 +27,29 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
         .expect("oak binary should run")
 }
 
+fn oak_with_stdin(dir: &Path, args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(args)
+        .current_dir(dir)
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_AUTHOR", "tester")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("oak binary should spawn");
+
+    {
+        let mut child_stdin = child.stdin.take().expect("stdin should be piped");
+        std::io::Write::write_all(&mut child_stdin, stdin.as_bytes())
+            .expect("stdin should be writable");
+    }
+
+    child.wait_with_output().expect("oak binary should run")
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -89,6 +112,22 @@ fn assert_no_ansi(label: &str, s: &str) {
     );
 }
 
+fn current_description(dir: &Path) -> String {
+    let out = oak(dir, &["branch", "list", "--json"]);
+    assert!(out.status.success(), "branch list failed: {}", stderr(&out));
+    let rows: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("branch list should emit JSON");
+    rows.as_array()
+        .and_then(|branches| {
+            branches
+                .iter()
+                .find(|branch| branch["current"].as_bool() == Some(true))
+        })
+        .and_then(|branch| branch["description"].as_str())
+        .expect("current branch should have a description")
+        .to_string()
+}
+
 // ---------------------------------------------------------------------------
 // status
 // ---------------------------------------------------------------------------
@@ -120,6 +159,43 @@ fn piped_status_omits_branch_description_noise() {
         text.contains("M docs/x.md") && text.contains("M src/a.txt"),
         "changed-path rows missing: {text}"
     );
+}
+
+#[test]
+fn desc_file_reads_multiline_markdown_exactly() {
+    let temp = fixture_repo();
+    let description = "# Summary\n\n- preserves `inline code`\n\n```rust\nfn main() {}\n```\n";
+    std::fs::write(temp.path().join("description.md"), description).unwrap();
+
+    let out = oak(temp.path(), &["desc", "--file", "description.md"]);
+    assert!(out.status.success(), "desc failed: {}", stderr(&out));
+
+    assert_eq!(current_description(temp.path()), description);
+}
+
+#[test]
+fn desc_file_dash_reads_stdin_multiline_markdown_exactly() {
+    let temp = fixture_repo();
+    let description =
+        "Subject line\n\nBody with `backticks`.\n\n```md\n# fenced markdown\n```\nno trailing newline";
+
+    let out = oak_with_stdin(temp.path(), &["desc", "--file", "-"], description);
+    assert!(out.status.success(), "desc failed: {}", stderr(&out));
+
+    assert_eq!(current_description(temp.path()), description);
+}
+
+#[test]
+fn desc_file_rejects_positional_description_too() {
+    let temp = fixture_repo();
+    std::fs::write(temp.path().join("description.md"), "from file").unwrap();
+
+    let out = oak(temp.path(), &["desc", "inline", "--file", "description.md"]);
+    assert!(
+        !out.status.success(),
+        "ambiguous desc unexpectedly succeeded"
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
 }
 
 // ---------------------------------------------------------------------------

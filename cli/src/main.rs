@@ -1,6 +1,7 @@
 use oak_cli::commands;
 use oak_cli::output;
 
+use std::io::Read;
 use std::path::PathBuf;
 
 use clap::builder::styling::{AnsiColor, Styles};
@@ -107,7 +108,12 @@ enum Commands {
     /// Set the current branch description
     Desc {
         /// New description
-        description: String,
+        #[arg(conflicts_with = "file")]
+        description: Option<String>,
+
+        /// Read description from a UTF-8 file, or '-' for stdin
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
     },
 
     /// Manage branches
@@ -856,6 +862,24 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
     }
 }
 
+fn read_desc_input(description: Option<String>, file: Option<String>) -> oak_core::Result<String> {
+    match (description, file) {
+        (Some(description), None) => Ok(description),
+        (None, Some(file)) if file == "-" => {
+            let mut description = String::new();
+            std::io::stdin().read_to_string(&mut description)?;
+            Ok(description)
+        }
+        (None, Some(file)) => std::fs::read_to_string(file).map_err(oak_core::OakError::Io),
+        (None, None) => Err(oak_core::OakError::InvalidArgument(
+            "oak desc requires a description or --file <file>".to_string(),
+        )),
+        (Some(_), Some(_)) => Err(oak_core::OakError::InvalidArgument(
+            "oak desc accepts either a description or --file, not both".to_string(),
+        )),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() <= 1 || (args.len() == 2 && (args[1] == "--help" || args[1] == "-h")) {
@@ -964,17 +988,19 @@ fn main() {
             });
             commands::branch::close_branch(&cwd, &name)
         }
-        Commands::Desc { description } => {
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                // Inside a mount, set the description on the virtual branch
-                // in the mount cache db (and best-effort-push it to the
-                // server). The regular `edit_current_branch` path can't see
-                // the virtual branch because it opens the local-repo SQLite
-                // rather than the mount cache.
-                rt.block_on(commands::mount::desc(&dest, &description))
-            } else {
-                rt.block_on(commands::branch::edit_current_branch(&cwd, &description))
-            }
+        Commands::Desc { description, file } => {
+            read_desc_input(description, file).and_then(|description| {
+                if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                    // Inside a mount, set the description on the virtual branch
+                    // in the mount cache db (and best-effort-push it to the
+                    // server). The regular `edit_current_branch` path can't see
+                    // the virtual branch because it opens the local-repo SQLite
+                    // rather than the mount cache.
+                    rt.block_on(commands::mount::desc(&dest, &description))
+                } else {
+                    rt.block_on(commands::branch::edit_current_branch(&cwd, &description))
+                }
+            })
         }
         Commands::Branch { json, action } => match action {
             None => {
