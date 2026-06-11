@@ -51,6 +51,18 @@ description text to a temp file and run `oak desc --file <file>` instead.
 `OWNER` is an **organization** (your personal account or a shared org) — the
 left side of `owner/repo`, e.g. `oak/oak`.
 
+Headless first-push recipe:
+
+```bash
+oak init
+oak commit
+oak push --repo <org>/<repo>
+```
+
+`oak push --repo` persists the local repo identity and creates the server repo
+on first push if needed, so agents do not need the interactive organization
+picker.
+
 ## Creating & moving repos
 
 | Command | What it does |

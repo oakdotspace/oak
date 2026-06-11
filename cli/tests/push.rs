@@ -1,10 +1,11 @@
 use chrono::Utc;
 use oak_cli::output;
 use oak_core::{
-    Branch, ChangeType, FileChange, FileMode, ManifestEntry, OakError, Repository, SqliteRepository,
+    Branch, ChangeType, FileChange, FileMode, ManifestEntry, MetadataKey, OakError, Repository,
+    SqliteRepository,
 };
 use tempfile::TempDir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn seed_one_commit(repo: &SqliteRepository, branch_name: &str) {
@@ -46,6 +47,89 @@ fn seed_one_commit(repo: &SqliteRepository, branch_name: &str) {
         .unwrap();
     repo.set_branch_head(branch_name, &commit_hash).unwrap();
     repo.set_head(&commit_hash).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn push_repo_flag_links_and_creates_repo_non_interactively() {
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    std::fs::write(temp.path().join("hello.txt"), "hello agents\n").unwrap();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let branch_name = repo.get_current_branch_name().unwrap().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/agents/widget"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/agents/widget/branches/{branch_name}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/repos"))
+        .and(body_json(serde_json::json!({
+            "name": "widget",
+            "description": null,
+            "organization_slug": "agents"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "widget"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/agents/widget/blobs/check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "missing": []
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/agents/widget/push"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    output::begin_capture();
+    oak_cli::commands::push::run(temp.path(), &server.uri(), false, Some("agents/widget"))
+        .await
+        .unwrap();
+    let captured = output::end_capture();
+
+    assert!(
+        captured.contains(&format!("Pushed to {}", server.uri())),
+        "expected push result, got: {captured:?}"
+    );
+    assert!(
+        captured.contains("Run `oak merge` to land this on main"),
+        "expected headless next-step guidance after creating a remote repo, got: {captured:?}"
+    );
+
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    assert_eq!(
+        repo.get_metadata(MetadataKey::RepoOwner)
+            .unwrap()
+            .as_deref(),
+        Some("agents")
+    );
+    assert_eq!(
+        repo.get_metadata(MetadataKey::RepoName).unwrap().as_deref(),
+        Some("widget")
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

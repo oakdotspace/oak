@@ -80,6 +80,10 @@ oak commit               # record a snapshot
 oak push --repo <org>/<name>   # publish your branch to the server
 ```
 
+For headless agents or CI, `oak push --repo <org>/<name>` is the
+non-interactive repo creation path. It links the local repo to that org/name
+and creates the server repo on first push if it does not already exist.
+
 Run `oak --help` for the full command list, or `oak <command> --help` for
 details on any command. Docs live at <https://oak.space/docs>.
 

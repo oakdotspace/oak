@@ -1569,7 +1569,7 @@ fn print_help() {
         "  {BRIGHT_GREEN}oak commit{RESET}   Record a snapshot of your work"
     ));
     help_line(&format!(
-        "  {BRIGHT_GREEN}oak push{RESET}     Publish your branch to the Oak server"
+        "  {BRIGHT_GREEN}oak push --repo ORG/REPO{RESET}  Publish to a specific org/repo"
     ));
 
     // Full command reference, grouped by intent. `print_group` prefixes each

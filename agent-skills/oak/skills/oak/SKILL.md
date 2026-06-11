@@ -52,6 +52,7 @@ oak log                    # commit history (-n N to limit, -v for detail)
 oak log --json             # machine-readable log
 
 oak push                   # publish the current branch to the server
+oak push --repo org/repo   # headless first push: link/create this remote repo
 oak pull                   # fetch + bring the current branch up to date
 
 oak switch -c              # create a generated branch from latest available main (keeps dirty files)
@@ -91,6 +92,18 @@ Two rules that trip up agents coming from Git:
    existing branch; it discards current working-tree changes. Bare `oak switch`
    is the human branch picker, so avoid it in headless agent runs. The model
    is flat by design.
+
+To create and publish a brand-new repo non-interactively, use:
+
+```bash
+oak init
+oak commit
+oak push --repo <org>/<repo>
+```
+
+`--repo` links the local checkout to the target organization/repo and creates
+the server repo on first push if it does not already exist. The left side must
+be an existing Oak organization slug, including a user's personal organization.
 
 For automation, prefer structured surfaces: `oak status --porcelain` for a
 stable compact status stream, `oak status --json` for full machine-readable
