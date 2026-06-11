@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -375,11 +375,15 @@ pub(crate) fn refresh_stat_cache_after_materialize(
 /// Kept as a struct (not extra `run_*` variants) so callsites that don't care
 /// — primarily tests — stay on the simpler [`run`] entry point and aren't
 /// disturbed when we add new toggles.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct CommitOptions {
     /// Skip both `pre-commit` and `post-commit` hooks. Mirrors `git commit
     /// --no-verify`.
     pub no_verify: bool,
+
+    /// Commit only changes under these paths (files or directories, absolute
+    /// or cwd-relative). Empty — the default — commits every change.
+    pub paths: Vec<PathBuf>,
 }
 
 /// Create a commit within the current branch using default options.
@@ -490,6 +494,32 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         return Ok(());
     }
 
+    // Scope the commit to the user's paths, if any were given. Selection uses
+    // the exact filter `oak diff <paths>` applies, so a scoped diff and a
+    // scoped commit always agree on which files are in. Whatever isn't
+    // selected keeps its parent-commit state in the new manifest and stays a
+    // working-tree change for a later commit.
+    let filters = super::diff::resolve_filters(path, &work_tree, &opts.paths)?;
+    let unselected = {
+        let total = changes.len();
+        changes = super::diff::filter_changes(changes, &filters);
+        total - changes.len()
+    };
+    if changes.is_empty() {
+        output::info("No changes to commit in the given paths");
+        return Ok(());
+    }
+
+    // Tracked files dropped solely because they're now ignored get a loud
+    // callout: in the change list they look like ordinary deletions, and on a
+    // big commit an over-broad ignore pattern can silently sweep thousands of
+    // real files off the branch.
+    warn_tracked_now_ignored(
+        &changes,
+        &work_tree,
+        "will be removed from the branch by this commit",
+    );
+
     // No commit message: under the new model, branch descriptions are the
     // source of truth for "what happened." A real message only gets
     // attached when the server squash-merges a feature branch into main.
@@ -497,8 +527,14 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // Store the manifest using the backend's canonical hash (BLAKE3 for sqlite,
     // tree OID for git). Pulling out the entries for `put_manifest` lets the git
     // backend rebuild a nested tree; the diff above used a pre-built `new_manifest`
-    // for change detection only.
-    let manifest_hash = repo.put_manifest(new_manifest.entries.clone())?;
+    // for change detection only. A scoped commit stores the parent manifest with
+    // only the selected changes applied, not the full working-tree snapshot.
+    let entries = if unselected == 0 {
+        new_manifest.entries.clone()
+    } else {
+        scoped_manifest_entries(&old_manifest, &new_manifest, &changes)
+    };
+    let manifest_hash = repo.put_manifest(entries)?;
     output::vlog("commit: stored manifest");
 
     let files: Vec<FileChange> = changes
@@ -568,6 +604,13 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         }
     }
 
+    if unselected > 0 {
+        output::info(&format!(
+            "{unselected} other change{} left uncommitted (see `oak status`)",
+            if unselected == 1 { "" } else { "s" },
+        ));
+    }
+
     // Post-commit hook (non-blocking — the commit already landed, so a hook
     // failure here only warns).
     if !no_verify {
@@ -598,6 +641,39 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Manifest entries for a path-scoped commit: the parent commit's entries
+/// with only the selected changes applied. Unselected paths keep their
+/// parent-commit state — the working tree still differs from the new head
+/// there, so `oak status` keeps reporting them after the commit.
+fn scoped_manifest_entries(
+    old_manifest: &Manifest,
+    new_manifest: &Manifest,
+    selected: &[FileChange],
+) -> Vec<ManifestEntry> {
+    let new_by_path: HashMap<&str, &ManifestEntry> = new_manifest
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+    let mut merged: BTreeMap<String, ManifestEntry> = old_manifest
+        .entries
+        .iter()
+        .map(|e| (e.path.clone(), e.clone()))
+        .collect();
+    for change in selected {
+        // A rename retires its old path along with landing the new one.
+        if let Some(old) = change.old_path.as_deref() {
+            merged.remove(old);
+        }
+        if change.change_type == ChangeType::Deleted {
+            merged.remove(&change.path);
+        } else if let Some(entry) = new_by_path.get(change.path.as_str()) {
+            merged.insert(entry.path.clone(), (*entry).clone());
+        }
+    }
+    merged.into_values().collect()
 }
 
 /// `oak commit` was run somewhere with no Oak repository. Explain the situation
@@ -691,6 +767,116 @@ pub(crate) fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Resul
 /// and would also force a network round-trip on the prompt's hot path.
 pub(crate) fn unmerged_commit_count(repo: &dyn Repository, branch_name: &str) -> Result<usize> {
     repo.count_commits_for_branch(branch_name)
+}
+
+/// Tracked paths this change set records as deletions only because ignore
+/// rules now cover them: the file is still on disk, but the working-tree scan
+/// skipped it, so the manifest diff reads "tracked then, absent now" as a
+/// deletion. Dropping such files is intentional — it's how a branch self-heals
+/// after build artifacts get committed and then ignored — but it's also how an
+/// over-broad pattern silently sweeps real files off the branch, so commit/
+/// status/diff surface these loudly instead of letting them blend into the
+/// change list. Paths gone from disk are excluded: those are genuine deletions
+/// no matter what the ignore rules say.
+pub fn tracked_now_ignored<'a>(
+    changes: &'a [FileChange],
+    work_tree: &Path,
+    ignore: &IgnorePatterns,
+) -> Vec<&'a str> {
+    changes
+        .iter()
+        .filter(|c| c.change_type == ChangeType::Deleted)
+        .filter(|c| ignore.is_path_or_ancestors_ignored(&c.path))
+        // lstat, not stat: a now-ignored symlink still counts even when its
+        // target dangles.
+        .filter(|c| work_tree.join(&c.path).symlink_metadata().is_ok())
+        .map(|c| c.path.as_str())
+        .collect()
+}
+
+/// How many top-level groups the now-ignored warning lists before eliding.
+const NOW_IGNORED_GROUP_LIMIT: usize = 5;
+
+/// Warn (stderr) when `changes` would drop tracked-but-now-ignored files, with
+/// a per-top-level-directory breakdown so a mass drop is legible at a glance.
+/// `fate` finishes the sentence — "will be removed from the branch by this
+/// commit" (commit) vs "… by the next commit" (status/diff). Best-effort: an
+/// unreadable ignore file just suppresses the warning, never fails the command.
+pub fn warn_tracked_now_ignored(changes: &[FileChange], work_tree: &Path, fate: &str) {
+    let Ok(ignore) = IgnorePatterns::new(work_tree) else {
+        return;
+    };
+    let dropped = tracked_now_ignored(changes, work_tree, &ignore);
+    if dropped.is_empty() {
+        return;
+    }
+
+    // Group by top-level path component; files at the repo root group as
+    // themselves.
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for path in &dropped {
+        let key = match path.split_once('/') {
+            Some((top, _)) => format!("{top}/"),
+            None => (*path).to_string(),
+        };
+        *counts.entry(key).or_default() += 1;
+    }
+    let mut groups: Vec<(String, usize)> = counts.into_iter().collect();
+    groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let total = dropped.len();
+    let (count, verb) = if total == 1 {
+        ("1 tracked file".to_string(), "is")
+    } else {
+        (format!("{} tracked files", with_thousands(total)), "are")
+    };
+
+    // Everything under a single top-level directory: one self-contained line
+    // ("1,234 tracked files under target/ are …"). Otherwise a summary line
+    // plus a per-directory breakdown.
+    let msg = if groups.len() == 1 {
+        let (name, _) = &groups[0];
+        if name.ends_with('/') {
+            format!("{count} under {name} {verb} now ignored and {fate}")
+        } else {
+            format!("{count} ({name}) {verb} now ignored and {fate}")
+        }
+    } else {
+        let mut msg = format!("{count} {verb} now ignored and {fate}:");
+        for (name, n) in groups.iter().take(NOW_IGNORED_GROUP_LIMIT) {
+            if name.ends_with('/') {
+                msg.push_str(&format!(
+                    "\n  {name} ({} file{})",
+                    with_thousands(*n),
+                    if *n == 1 { "" } else { "s" }
+                ));
+            } else {
+                msg.push_str(&format!("\n  {name}"));
+            }
+        }
+        if groups.len() > NOW_IGNORED_GROUP_LIMIT {
+            msg.push_str(&format!(
+                "\n  ... and {} more",
+                groups.len() - NOW_IGNORED_GROUP_LIMIT
+            ));
+        }
+        msg
+    };
+    output::warning(&msg);
+}
+
+/// Format a count with thousands separators ("1234567" → "1,234,567") so a
+/// mass drop reads at a glance.
+fn with_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub fn get_status(path: &Path) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {

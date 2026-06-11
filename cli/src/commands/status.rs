@@ -49,7 +49,18 @@ pub fn run(path: &Path) -> Result<()> {
     let (changes, head, branch_name) =
         crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
 
-    print_status(repo.as_ref(), changes, head, branch_name)
+    print_status(repo.as_ref(), &changes, head, branch_name)?;
+
+    // Last line on purpose: tracked files whose deletions above exist only
+    // because ignore rules now cover them are easy to miss inside a big
+    // change list, and this is the user's chance to notice before a commit
+    // makes it real.
+    crate::commands::commit::warn_tracked_now_ignored(
+        &changes,
+        &ctx.work_tree,
+        "will be removed from the branch by the next commit",
+    );
+    Ok(())
 }
 
 /// Show status as one JSON document on stdout.
@@ -104,14 +115,14 @@ fn print_status_json(
 
 fn print_status(
     repo: &dyn oak_core::Repository,
-    changes: Vec<oak_core::FileChange>,
+    changes: &[oak_core::FileChange],
     head: Option<oak_core::Hash>,
     branch_name: Option<String>,
 ) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         if !changes.is_empty() {
-            output::print_line(&output::compact_change_summary(&changes));
-            output::print_compact_change_sample(&changes, 5);
+            output::print_line(&output::compact_change_summary(changes));
+            output::print_compact_change_sample(changes, 5);
         }
         return Ok(());
     }
@@ -213,7 +224,7 @@ fn print_status(
     } else {
         output::header(&format!("Changes ({})", changes.len()));
         output::blank();
-        for change in &changes {
+        for change in changes {
             if change.change_type == oak_core::ChangeType::Renamed {
                 if let Some(ref old_path) = change.old_path {
                     output::item(&output::format_rename(old_path, &change.path));

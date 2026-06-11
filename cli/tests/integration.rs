@@ -559,6 +559,108 @@ fn test_gitignore_respected() {
     assert!(manifest.get("build/output").is_none());
 }
 
+/// Adding an ignore pattern that covers already-tracked files makes the next
+/// commit record them as deletions (the self-heal behavior for accidentally
+/// committed build artifacts). That drop must come with a loud warning — in a
+/// big change list those deletions are otherwise indistinguishable from real
+/// ones.
+#[test]
+fn test_commit_warns_when_tracked_files_become_ignored() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "src/main.rs", "fn main() {}");
+    write_file(temp.path(), "target/debug/app", "bits");
+    write_file(temp.path(), "target/debug/app.d", "deps");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    // Ignore target/ after the fact; the files stay on disk.
+    write_file(temp.path(), ".oakignore", "target/\n");
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let out = oak_cli::output::end_capture();
+    assert!(
+        out.contains("2 tracked files under target/ are now ignored")
+            && out.contains("will be removed from the branch by this commit"),
+        "expected now-ignored warning, got:\n{out}"
+    );
+
+    // The drop itself still happens — the warning is visibility, not a veto.
+    let repo = open_repo(temp.path());
+    let head = repo.get_branch_head(DEFAULT_BRANCH).unwrap().unwrap();
+    let commit = repo.get_commit(&head).unwrap().unwrap();
+    let manifest = repo.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+    assert!(manifest.get("target/debug/app").is_none());
+    assert!(manifest.get("src/main.rs").is_some());
+    assert!(temp.path().join("target/debug/app").exists());
+}
+
+/// The warning breaks the drop down by top-level directory so a multi-root
+/// sweep is legible, and root-level files are listed individually.
+#[test]
+fn test_now_ignored_warning_groups_by_top_level_dir() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "target/a.o", "a");
+    write_file(temp.path(), "target/b.o", "b");
+    write_file(temp.path(), "build/out", "o");
+    write_file(temp.path(), "junk.log", "l");
+    write_file(temp.path(), "src/lib.rs", "pub fn f() {}");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    write_file(temp.path(), ".oakignore", "target/\nbuild/\n*.log\n");
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let out = oak_cli::output::end_capture();
+    assert!(
+        out.contains("4 tracked files are now ignored"),
+        "expected total count, got:\n{out}"
+    );
+    assert!(out.contains("target/ (2 files)"), "got:\n{out}");
+    assert!(out.contains("build/ (1 file)"), "got:\n{out}");
+    assert!(out.contains("junk.log"), "got:\n{out}");
+}
+
+/// A tracked file that is BOTH newly ignored and actually gone from disk is a
+/// genuine deletion — no warning. `oak status` also stays quiet when nothing
+/// is being dropped, and warns when something is.
+#[test]
+fn test_status_warns_on_now_ignored_but_not_on_real_deletions() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "logs/app.log", "log");
+    write_file(temp.path(), "src/main.rs", "fn main() {}");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    // Deleted from disk AND newly ignored: a real deletion, no warning.
+    fs::remove_dir_all(temp.path().join("logs")).unwrap();
+    write_file(temp.path(), ".oakignore", "logs/\n");
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::status::run(temp.path()).unwrap();
+    let out = oak_cli::output::end_capture();
+    assert!(
+        !out.contains("now ignored"),
+        "deleted-from-disk file must not trigger the warning, got:\n{out}"
+    );
+
+    // Still on disk and newly ignored: status warns before any commit.
+    write_file(temp.path(), ".oakignore", "logs/\nsrc/\n");
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::status::run(temp.path()).unwrap();
+    let out = oak_cli::output::end_capture();
+    assert!(
+        out.contains("1 tracked file under src/ is now ignored")
+            && out.contains("will be removed from the branch by the next commit"),
+        "expected status warning, got:\n{out}"
+    );
+}
+
 #[test]
 fn test_git_directory_ignored() {
     let temp = TempDir::new().unwrap();
@@ -2171,4 +2273,158 @@ fn test_commit_rejects_newline_in_directory_name() {
     let err = oak_cli::commands::commit::run(temp.path()).unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("newline"), "error should say why: {msg}");
+}
+
+// ---------------------------------------------------------------------------
+// Path-scoped commits (`oak commit <paths>`)
+// ---------------------------------------------------------------------------
+
+/// A scoped commit lands only the selected changes; everything else keeps its
+/// parent-commit state in the new manifest and stays visible to `oak status`.
+#[test]
+fn test_scoped_commit_lands_only_selected_paths() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "a.txt", "a1");
+    write_file(temp.path(), "src/b.txt", "b1");
+    write_file(temp.path(), "src/c.txt", "c1");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    // Four independent changes: a modify, a modify under src/, a delete, an add.
+    write_file(temp.path(), "a.txt", "a2");
+    write_file(temp.path(), "src/b.txt", "b2");
+    fs::remove_file(temp.path().join("src/c.txt")).unwrap();
+    write_file(temp.path(), "new.txt", "n1");
+
+    // Commit only a.txt.
+    oak_cli::commands::commit::run_with_options(
+        temp.path(),
+        oak_cli::commands::commit::CommitOptions {
+            paths: vec![temp.path().join("a.txt")],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let repo = open_repo(temp.path());
+    let commits = repo.get_commits_for_branch(DEFAULT_BRANCH).unwrap();
+    assert_eq!(commits.len(), 2);
+
+    let head = repo.get_branch_head(DEFAULT_BRANCH).unwrap().unwrap();
+    let commit = repo.get_commit(&head).unwrap().unwrap();
+    assert_eq!(commit.files.len(), 1, "commit should record only a.txt");
+    assert_eq!(commit.files[0].path, "a.txt");
+
+    let manifest = repo.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+    let content = |p: &str| -> String {
+        let e = manifest.entries.iter().find(|e| e.path == p).unwrap();
+        String::from_utf8(repo.get_blob(&e.blob_hash).unwrap().unwrap().content).unwrap()
+    };
+    assert_eq!(content("a.txt"), "a2");
+    // Unselected modify keeps the parent content.
+    assert_eq!(content("src/b.txt"), "b1");
+    // Unselected delete is still tracked; unselected add is absent.
+    assert!(manifest.entries.iter().any(|e| e.path == "src/c.txt"));
+    assert!(!manifest.entries.iter().any(|e| e.path == "new.txt"));
+
+    // Status keeps reporting the remaining changes.
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    let mut paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, vec!["new.txt", "src/b.txt", "src/c.txt"]);
+
+    // A directory filter sweeps up everything beneath it...
+    oak_cli::commands::commit::run_with_options(
+        temp.path(),
+        oak_cli::commands::commit::CommitOptions {
+            paths: vec![temp.path().join("src")],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, vec!["new.txt"]);
+
+    // ...and a default (unscoped) commit converges the tree to clean.
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(changes.is_empty());
+}
+
+/// A scoped commit whose paths match no changes must not create a commit.
+#[test]
+fn test_scoped_commit_with_no_matching_changes_is_a_noop() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "a.txt", "a1");
+    write_file(temp.path(), "b.txt", "b1");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    write_file(temp.path(), "a.txt", "a2");
+
+    // b.txt exists but is unchanged — nothing to commit under that path.
+    oak_cli::commands::commit::run_with_options(
+        temp.path(),
+        oak_cli::commands::commit::CommitOptions {
+            paths: vec![temp.path().join("b.txt")],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let repo = open_repo(temp.path());
+    let commits = repo.get_commits_for_branch(DEFAULT_BRANCH).unwrap();
+    assert_eq!(commits.len(), 1, "no-match scoped commit must be a no-op");
+}
+
+/// A rename selected by either side commits atomically: the old path leaves
+/// the manifest in the same commit that lands the new one.
+#[test]
+fn test_scoped_commit_rename_commits_both_sides() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(
+        temp.path(),
+        "old/file.txt",
+        "enough content to be tracked as a rename by exact hash",
+    );
+    write_file(temp.path(), "other.txt", "o1");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    fs::create_dir_all(temp.path().join("new")).unwrap();
+    fs::rename(
+        temp.path().join("old/file.txt"),
+        temp.path().join("new/file.txt"),
+    )
+    .unwrap();
+    write_file(temp.path(), "other.txt", "o2");
+
+    // Filter names only the destination side of the rename.
+    oak_cli::commands::commit::run_with_options(
+        temp.path(),
+        oak_cli::commands::commit::CommitOptions {
+            paths: vec![temp.path().join("new")],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let repo = open_repo(temp.path());
+    let head = repo.get_branch_head(DEFAULT_BRANCH).unwrap().unwrap();
+    let commit = repo.get_commit(&head).unwrap().unwrap();
+    let manifest = repo.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+    assert!(manifest.entries.iter().any(|e| e.path == "new/file.txt"));
+    assert!(
+        !manifest.entries.iter().any(|e| e.path == "old/file.txt"),
+        "rename source must leave the manifest with the scoped commit"
+    );
+
+    // Only the unselected edit remains.
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, vec!["other.txt"]);
 }

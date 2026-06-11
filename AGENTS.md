@@ -11,6 +11,7 @@ Git**. Do not run `git` commands; use `oak` instead.
 oak status          # show changed files
 oak diff            # show changes vs HEAD
 oak commit          # snapshot the working directory (no message — no -m)
+oak commit <paths>  # commit only the changes under the given files/directories
 oak log             # show commit history
 oak push            # push the current branch to the remote
 oak pull            # bring the current branch up to date

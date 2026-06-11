@@ -612,3 +612,114 @@ fn log_after_commit_includes_new_commit() {
         "should have a commit on virtual branch"
     );
 }
+
+/// `oak commit <paths>` inside a mount lands only the selected overlay
+/// entries; the rest stay dirty (meta and overlay files intact) for a later
+/// commit.
+#[test]
+fn scoped_commit_lands_only_selected_overlay_entries() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    // Two dirty files: an edit of the base README.md and a brand-new file.
+    let overlay_root = mount::state::overlay_dir(&state_dir);
+    let readme_overlay = mount::state::overlay_filename_for("README.md");
+    let notes_overlay = mount::state::overlay_filename_for("docs/notes.md");
+    fs::write(overlay_root.join(&readme_overlay), b"# edited\n").unwrap();
+    fs::write(overlay_root.join(&notes_overlay), b"notes\n").unwrap();
+    let mut overlay = mount::state::load_overlay_meta(&state_dir).unwrap();
+    overlay.dirty.insert(
+        "README.md".into(),
+        mount::state::DirtyEntry {
+            overlay_file: readme_overlay,
+            mode: "regular".into(),
+            in_place: false,
+        },
+    );
+    overlay.dirty.insert(
+        "docs/notes.md".into(),
+        mount::state::DirtyEntry {
+            overlay_file: notes_overlay.clone(),
+            mode: "regular".into(),
+            in_place: false,
+        },
+    );
+    mount::state::save_overlay_meta(&state_dir, &overlay).unwrap();
+
+    // Commit only README.md.
+    mount::commit_paths(dest, dest, &[dest.join("README.md")]).expect("scoped commit");
+
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    let head = cache.get_branch_head(&cfg.virtual_branch).unwrap().unwrap();
+    let commit = cache.get_commit(&head).unwrap().unwrap();
+    assert_ne!(head.as_str(), cfg.base_commit, "head should advance");
+
+    // The new manifest carries the edited README but not the unselected file.
+    let manifest = cache.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+    let paths: Vec<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["README.md"]);
+    let readme = cache
+        .get_blob(&manifest.entries[0].blob_hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(readme.content, b"# edited\n");
+
+    // The unselected entry is still dirty: meta survives, overlay file intact.
+    let post = mount::state::load_overlay_meta(&state_dir).unwrap();
+    assert!(post.dirty.contains_key("docs/notes.md"));
+    assert!(!post.dirty.contains_key("README.md"));
+    assert!(
+        overlay_root.join(&notes_overlay).exists(),
+        "uncommitted overlay file must survive a scoped commit"
+    );
+
+    // A follow-up full commit sweeps the rest and empties the overlay.
+    mount::commit(dest).expect("full commit");
+    let post = mount::state::load_overlay_meta(&state_dir).unwrap();
+    assert!(post.dirty.is_empty());
+    let head2 = cache.get_branch_head(&cfg.virtual_branch).unwrap().unwrap();
+    let commit2 = cache.get_commit(&head2).unwrap().unwrap();
+    let manifest2 = cache.get_manifest(&commit2.manifest_hash).unwrap().unwrap();
+    let mut paths2: Vec<&str> = manifest2.entries.iter().map(|e| e.path.as_str()).collect();
+    paths2.sort();
+    assert_eq!(paths2, vec!["README.md", "docs/notes.md"]);
+}
+
+/// A scoped mount commit whose paths match nothing must not advance the head
+/// or touch the overlay.
+#[test]
+fn scoped_commit_with_no_matching_overlay_is_a_noop() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+
+    let overlay_file = mount::state::overlay_filename_for("README.md");
+    fs::write(
+        mount::state::overlay_dir(&state_dir).join(&overlay_file),
+        b"# edited\n",
+    )
+    .unwrap();
+    let mut overlay = mount::state::load_overlay_meta(&state_dir).unwrap();
+    overlay.dirty.insert(
+        "README.md".into(),
+        mount::state::DirtyEntry {
+            overlay_file,
+            mode: "regular".into(),
+            in_place: false,
+        },
+    );
+    mount::state::save_overlay_meta(&state_dir, &overlay).unwrap();
+
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    let head_before = cache.get_branch_head(&cfg.virtual_branch).unwrap();
+
+    mount::commit_paths(dest, dest, &[dest.join("docs")]).expect("no-match scoped commit");
+
+    let head_after = cache.get_branch_head(&cfg.virtual_branch).unwrap();
+    assert_eq!(head_before, head_after, "branch head should not move");
+    let post = mount::state::load_overlay_meta(&state_dir).unwrap();
+    assert!(post.dirty.contains_key("README.md"), "overlay untouched");
+}

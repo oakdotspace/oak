@@ -59,6 +59,10 @@ enum Commands {
     /// source of truth for "what happened." Set the current branch's
     /// description with `oak desc "..."`.
     Commit {
+        /// Commit only changes under these paths (files or directories).
+        /// With no paths, every change in the working tree is committed.
+        paths: Vec<PathBuf>,
+
         /// Skip pre-commit and post-commit hooks for this commit
         #[arg(long)]
         no_verify: bool,
@@ -889,16 +893,16 @@ fn main() {
             commands::init::run(&target, std::io::IsTerminal::is_terminal(&std::io::stdin()))
         }
 
-        Commands::Commit { no_verify } => {
+        Commands::Commit { paths, no_verify } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 // Mounted commits don't go through the local working tree, so
                 // local hooks (which would run against the wrong files) are
                 // intentionally not invoked here.
-                commands::mount::commit(&dest)
+                commands::mount::commit_paths(&dest, &cwd, &paths)
             } else {
                 commands::commit::run_with_options(
                     &cwd,
-                    commands::commit::CommitOptions { no_verify },
+                    commands::commit::CommitOptions { no_verify, paths },
                 )
             }
         }

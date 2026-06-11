@@ -29,6 +29,13 @@ pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool) -> Result<()> 
 
     let filters = resolve_filters(path, &work_tree, paths)?;
     let (changes, head, _branch) = super::commit::compute_changes(repo.as_ref(), &work_tree)?;
+    // Before filtering, so a path-scoped diff still surfaces a mass drop of
+    // tracked-but-now-ignored files elsewhere in the tree.
+    super::commit::warn_tracked_now_ignored(
+        &changes,
+        &work_tree,
+        "will be removed from the branch by the next commit",
+    );
     let changes = filter_changes(changes, &filters);
     if changes.is_empty() {
         output::info(no_differences_message(&filters));
@@ -72,7 +79,7 @@ fn no_differences_message(filters: &[String]) -> &'static str {
 /// Translate user-supplied CLI paths (absolute or cwd-relative) into
 /// repo-root-relative forward-slash filter strings. Errors if a path lies
 /// outside the repository.
-fn resolve_filters(
+pub(crate) fn resolve_filters(
     cwd: &Path,
     work_tree: &Path,
     paths: &[std::path::PathBuf],
@@ -86,7 +93,7 @@ fn resolve_filters(
 /// Does `path` (repo-relative, forward slashes) match any filter — either
 /// exactly, or as a file under a filter directory? An empty filter (the repo
 /// root itself, e.g. `oak diff .`) matches everything.
-fn path_matches(path: &str, filters: &[String]) -> bool {
+pub(crate) fn path_matches(path: &str, filters: &[String]) -> bool {
     filters.iter().any(|f| {
         let f = f.trim_end_matches('/');
         f.is_empty() || path == f || (path.starts_with(f) && path.as_bytes()[f.len()] == b'/')
@@ -515,6 +522,13 @@ pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
     // restricted to the user's paths exactly like the printed diff.
     let filters = resolve_filters(path, &work_tree, paths)?;
     let (changes, head, _branch) = super::commit::compute_changes(repo.as_ref(), &work_tree)?;
+    // Emitted before the alt-screen TUI takes over; the terminal shows it
+    // again once the browser exits.
+    super::commit::warn_tracked_now_ignored(
+        &changes,
+        &work_tree,
+        "will be removed from the branch by the next commit",
+    );
     let changes = filter_changes(changes, &filters);
     if changes.is_empty() {
         output::info(no_differences_message(&filters));
@@ -534,6 +548,11 @@ fn run_stat_limited(path: &Path, paths: &[std::path::PathBuf], max_rows: usize) 
 
     let filters = resolve_filters(path, &work_tree, paths)?;
     let (changes, head, _branch) = super::commit::compute_changes(repo.as_ref(), &work_tree)?;
+    super::commit::warn_tracked_now_ignored(
+        &changes,
+        &work_tree,
+        "will be removed from the branch by the next commit",
+    );
     let changes = filter_changes(changes, &filters);
     if changes.is_empty() {
         output::info(no_differences_message(&filters));

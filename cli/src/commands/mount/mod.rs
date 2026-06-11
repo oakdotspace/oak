@@ -1023,6 +1023,13 @@ pub fn status(dest: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 pub fn commit(dest: &Path) -> Result<()> {
+    commit_paths(dest, dest, &[])
+}
+
+/// Path-scoped variant of [`commit`]: land only the overlay changes under
+/// `paths` (resolved against `cwd`, like `oak diff <paths>`), leaving the rest
+/// of the overlay dirty for a later commit. Empty `paths` commits everything.
+pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
     let (cfg, state_dir) = config_for_dest(dest)?;
 
     // A pull mid conflict-resolution owns the overlay; committing it directly
@@ -1035,10 +1042,28 @@ pub fn commit(dest: &Path) -> Result<()> {
         ));
     }
 
-    let overlay = load_overlay_meta(&state_dir)?;
+    let full_overlay = load_overlay_meta(&state_dir)?;
 
-    if overlay.dirty.is_empty() && overlay.deletions.is_empty() && overlay.renames.is_empty() {
+    if full_overlay.dirty.is_empty()
+        && full_overlay.deletions.is_empty()
+        && full_overlay.renames.is_empty()
+    {
         output::info("Nothing to commit, mount is clean.");
+        return Ok(());
+    }
+
+    // Canonicalize the mount root before stripping it: user paths get
+    // canonicalized inside `repo_relative_str` (e.g. macOS `/var` →
+    // `/private/var`), so the prefix must be too.
+    let mount_root =
+        fs::canonicalize(&cfg.mount_point).unwrap_or_else(|_| cfg.mount_point.clone());
+    let filters: Vec<String> = paths
+        .iter()
+        .map(|p| crate::pathutil::repo_relative_str(cwd, &mount_root, &p.to_string_lossy()))
+        .collect::<Result<_>>()?;
+    let (overlay, remaining) = split_overlay(&full_overlay, &filters);
+    if overlay.dirty.is_empty() && overlay.deletions.is_empty() && overlay.renames.is_empty() {
+        output::info("No changes to commit in the given paths");
         return Ok(());
     }
 
@@ -1112,17 +1137,30 @@ pub fn commit(dest: &Path) -> Result<()> {
     cache.set_branch_head(&cfg.virtual_branch, &commit_hash)?;
     cache.set_head(&commit_hash)?;
 
-    // Clear the overlay now that the changes are folded into the branch.
-    // Hold the cross-process overlay lock so the daemon's own overlay
-    // persistence (`MountCore::persist_overlay`) can't interleave with the
-    // clear and resurrect just-committed entries.
+    // Clear the committed part of the overlay now that it's folded into the
+    // branch — a scoped commit leaves the unselected entries dirty. Hold the
+    // cross-process overlay lock so the daemon's own overlay persistence
+    // (`MountCore::persist_overlay`) can't interleave with the rewrite and
+    // resurrect just-committed entries.
+    let remaining_count =
+        remaining.dirty.len() + remaining.deletions.len() + remaining.renames.len();
     {
         let _overlay_lock = state::lock_overlay_meta(&state_dir)?;
-        save_overlay_meta(&state_dir, &OverlayMeta::default())?;
-        // Best-effort: wipe overlay files so the next read flows from the cache.
-        if let Ok(rd) = fs::read_dir(&overlay_root) {
-            for ent in rd.flatten() {
-                let _ = fs::remove_file(ent.path());
+        save_overlay_meta(&state_dir, &remaining)?;
+        if remaining_count == 0 {
+            // Best-effort: wipe overlay files so the next read flows from the cache.
+            if let Ok(rd) = fs::read_dir(&overlay_root) {
+                for ent in rd.flatten() {
+                    let _ = fs::remove_file(ent.path());
+                }
+            }
+        } else {
+            // Scoped commit: remove only the files we just committed — the
+            // remaining dirty entries still own theirs.
+            for entry in overlay.dirty.values() {
+                if !entry.in_place {
+                    let _ = fs::remove_file(overlay_root.join(&entry.overlay_file));
+                }
             }
         }
     }
@@ -1132,9 +1170,53 @@ pub fn commit(dest: &Path) -> Result<()> {
         commit_hash.short(),
         cfg.virtual_branch
     ));
+    if remaining_count > 0 {
+        output::info(&format!(
+            "{remaining_count} other change{} left uncommitted (see `oak status`)",
+            if remaining_count == 1 { "" } else { "s" },
+        ));
+    }
     output::info("(Run `oak push` to publish, or remount the dest to see the change reflected.)");
 
     Ok(())
+}
+
+/// Split a mount overlay into the part a path-scoped commit lands (first) and
+/// the part it leaves dirty (second). An empty filter set selects everything.
+/// Renames match on either their old or new path — same as `oak diff` — and a
+/// selected rename drags the dirty content of its destination along with it,
+/// so a rename-with-edit always commits as one unit.
+pub(super) fn split_overlay(overlay: &OverlayMeta, filters: &[String]) -> (OverlayMeta, OverlayMeta) {
+    use super::diff::path_matches;
+
+    if filters.is_empty() {
+        return (overlay.clone(), OverlayMeta::default());
+    }
+    let mut selected = OverlayMeta::default();
+    let mut remaining = OverlayMeta::default();
+
+    for (old, new) in &overlay.renames {
+        if path_matches(old, filters) || path_matches(new, filters) {
+            selected.renames.insert(old.clone(), new.clone());
+        } else {
+            remaining.renames.insert(old.clone(), new.clone());
+        }
+    }
+    for (path, entry) in &overlay.dirty {
+        if path_matches(path, filters) || selected.renames.values().any(|n| n == path) {
+            selected.dirty.insert(path.clone(), entry.clone());
+        } else {
+            remaining.dirty.insert(path.clone(), entry.clone());
+        }
+    }
+    for path in &overlay.deletions {
+        if path_matches(path, filters) {
+            selected.deletions.push(path.clone());
+        } else {
+            remaining.deletions.push(path.clone());
+        }
+    }
+    (selected, remaining)
 }
 
 // ---------------------------------------------------------------------------
