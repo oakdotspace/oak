@@ -100,14 +100,8 @@ fn piped_status_is_compact_and_ansi_free() {
     let text = stdout(&out);
     assert_no_ansi("status", &text);
 
-    assert!(text.contains("2 changes: 2 modified"), "got: {text}");
-    assert!(text.contains("M docs/x.md"), "got: {text}");
-    assert!(text.contains("M src/a.txt"), "got: {text}");
-
-    // Size budget: a two-file dirty status fits in a small, fixed window
-    // (summary + bounded path sample).
-    let lines = text.lines().count();
-    assert!(lines <= 3, "status grew to {lines} lines:\n{text}");
+    // No summary header — the per-file rows are the whole output.
+    assert_eq!(text, "M docs/x.md\nM src/a.txt\n", "got: {text}");
 }
 
 #[test]
@@ -123,9 +117,26 @@ fn piped_status_omits_branch_description_noise() {
         "description leaked into status: {text}"
     );
     assert!(
-        text.contains("2 changes: 2 modified"),
-        "status summary missing: {text}"
+        text.contains("M docs/x.md") && text.contains("M src/a.txt"),
+        "changed-path rows missing: {text}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// switch -c (branch create)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn piped_branch_create_is_one_short_line() {
+    let temp = fixture_repo();
+    let out = oak(temp.path(), &["switch", "-c", "exp1"]);
+    assert!(out.status.success(), "switch -c failed: {}", stderr(&out));
+    let text = stdout(&out);
+    assert_no_ansi("switch -c", &text);
+
+    assert_eq!(text, "Created branch 'exp1' from 'main'\n", "got: {text}");
+    // Byte budget: stay at or under git's `Switched to a new branch 'exp1'`.
+    assert!(text.len() <= 38, "branch create output grew: {text:?}");
 }
 
 // ---------------------------------------------------------------------------

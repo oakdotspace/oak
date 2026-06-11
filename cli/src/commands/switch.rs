@@ -381,7 +381,11 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
     // the normal `(mtime, ctime, size)` guard instead of rehashing everything
     // during branch creation.
 
-    output::success(&format!("Created branch '{branch_name}' (parent: 'main')"));
+    if std::io::stdout().is_terminal() {
+        output::success(&format!("Created branch '{branch_name}' (parent: 'main')"));
+    } else {
+        output::print_line(&format!("Created branch '{branch_name}' from 'main'"));
+    }
 
     Ok(())
 }

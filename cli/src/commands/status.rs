@@ -120,8 +120,9 @@ fn print_status(
     branch_name: Option<String>,
 ) -> Result<()> {
     if !std::io::stdout().is_terminal() {
+        // No summary header: the per-file rows already carry everything a
+        // piped consumer needs, and status is the hottest agent read path.
         if !changes.is_empty() {
-            output::print_line(&output::compact_change_summary(changes));
             output::print_compact_change_sample(changes, 5);
         }
         return Ok(());
