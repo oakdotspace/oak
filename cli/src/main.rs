@@ -842,7 +842,11 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         OakError::InvalidArgument(_) | OakError::InvalidPath(_) => 2,
         OakError::RepoLocked => 3,
         OakError::DirtyWorkingTree(_) | OakError::UncommittedChanges => 4,
-        OakError::ConflictDetected | OakError::MergeConflict(_) | OakError::MergeInProgress => 5,
+        OakError::ConflictDetected
+        | OakError::LocalCommitsNotInRemoteHistory
+        | OakError::RemoteCommitsNotInLocalHistory
+        | OakError::MergeConflict(_)
+        | OakError::MergeInProgress => 5,
         OakError::Http(_)
         | OakError::Server(_)
         | OakError::R2(_)

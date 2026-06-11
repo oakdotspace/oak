@@ -884,9 +884,7 @@ pub async fn pull_async(
     }
 
     if resp.status().as_u16() == 409 {
-        output::error("Conflict detected: local has commits not in remote history.");
-        output::info("Use 'oak pull --force' to discard local commits and sync with remote.");
-        return Err(OakError::ConflictDetected);
+        return Err(OakError::LocalCommitsNotInRemoteHistory);
     }
 
     if force && local_head.is_some() {

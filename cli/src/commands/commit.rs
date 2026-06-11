@@ -624,7 +624,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
         match rt.block_on(push::run(&work_tree, &remote_url, false, None)) {
             Ok(()) => {}
-            Err(OakError::ConflictDetected) => {
+            Err(OakError::ConflictDetected | OakError::RemoteCommitsNotInLocalHistory) => {
                 output::warning("Push failed: conflict detected. Run 'oak pull' to resolve.");
             }
             Err(e) => {

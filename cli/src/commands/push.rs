@@ -503,11 +503,7 @@ async fn push_async_with_endpoint(
                     repo.get_head()?
                 };
                 if local_head.is_some() {
-                    output::error("Conflict detected: remote has commits not in local history.");
-                    output::info(
-                        "Use 'oak pull --force' to discard local commits and sync with remote.",
-                    );
-                    return Err(OakError::ConflictDetected);
+                    return Err(OakError::RemoteCommitsNotInLocalHistory);
                 }
             }
         }

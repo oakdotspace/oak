@@ -47,6 +47,16 @@ pub enum OakError {
     #[error("Conflict detected: remote has diverged. Pull changes first.")]
     ConflictDetected,
 
+    #[error(
+        "Conflict detected: local has commits not in remote history.\nUse 'oak pull --force' to discard local commits and sync with remote."
+    )]
+    LocalCommitsNotInRemoteHistory,
+
+    #[error(
+        "Conflict detected: remote has commits not in local history.\nRun 'oak pull' to bring remote commits into this branch before pushing, or 'oak push --force' to overwrite remote history."
+    )]
+    RemoteCommitsNotInLocalHistory,
+
     #[error("Remote repository not configured")]
     RemoteNotConfigured,
 

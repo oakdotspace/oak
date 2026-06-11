@@ -1,7 +1,7 @@
 use chrono::Utc;
 use oak_cli::output;
 use oak_core::{
-    Branch, ChangeType, FileChange, FileMode, ManifestEntry, Repository, SqliteRepository,
+    Branch, ChangeType, FileChange, FileMode, ManifestEntry, OakError, Repository, SqliteRepository,
 };
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -161,4 +161,68 @@ async fn push_success_without_branch_keeps_plain_output() {
 
     assert!(captured.contains("Push complete"));
     assert!(!captured.contains("/branches/"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn push_remote_commit_conflict_returns_one_actionable_error_without_preprinting() {
+    let temp = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let branch_name = "tester-a71b16";
+    seed_one_commit(&repo, branch_name);
+
+    let remote_head = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/oak/oak/branches/{branch_name}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": remote_head
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/blobs/check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "missing": []
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    output::begin_capture();
+    let err = oak_cli::commands::push::push_async(
+        &repo,
+        temp.path(),
+        &server.uri(),
+        "oak",
+        "oak",
+        Some(branch_name),
+        false,
+        None,
+    )
+    .await
+    .expect_err("push should reject a remote branch head missing locally");
+    let captured = output::end_capture();
+
+    assert!(
+        captured.is_empty(),
+        "push_async should return the user-facing error and leave printing to the CLI entry point, got: {captured:?}"
+    );
+    assert!(
+        matches!(err, OakError::RemoteCommitsNotInLocalHistory),
+        "expected a specific push conflict variant, got: {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "Conflict detected: remote has commits not in local history.\n\
+         Run 'oak pull' to bring remote commits into this branch before pushing, or 'oak push --force' to overwrite remote history."
+    );
 }
