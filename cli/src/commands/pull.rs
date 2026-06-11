@@ -373,24 +373,12 @@ pub async fn fetch_and_store_blobs(
             }
         }
 
-        // Drain the per-chunk GETs (large / fallback chunks).
-        let mut raw_results = Vec::new();
-        while let Some(result) = join_set.join_next().await {
-            raw_results.push(result);
-        }
-        for result in raw_results {
-            let (chunk_hash, chunk_data, _) =
-                result.map_err(|e| OakError::Http(format!("Download task panicked: {e}")))??;
-            let chunk_data = oak_core::chunk_decode(chunk_data, &chunk_hash);
-            bytes_since_flush += chunk_data.len() as u64;
-            repo.store_chunk(&chunk_hash, &chunk_data)?;
-            if bytes_since_flush >= BULK_FLUSH_BYTES {
-                bulk.flush()?;
-                bytes_since_flush = 0;
-            }
-        }
-
-        // Fetch the small chunks in bulk through the CDN Worker batch endpoint.
+        // Spawn the small-chunk batch requests now, BEFORE draining the
+        // per-chunk GETs: the two pipelines are independent (disjoint chunk
+        // sets, separate semaphores), and running them as sequential phases
+        // added the whole batch phase — connection setup to the CDN host
+        // included — onto the tail of the slowest per-chunk GET.
+        let mut batch_set: JoinSet<Result<ChunkBatch>> = JoinSet::new();
         if let Some(batch_url) = batch_url {
             if !batch_hashes.is_empty() {
                 output::vlog(&format!(
@@ -402,7 +390,6 @@ pub async fn fetch_and_store_blobs(
                 // BATCH_DOWNLOAD_SIZE chunks, so modest fan-out saturates.
                 let batch_sem = Arc::new(Semaphore::new(concurrency.min(8)));
                 let batch_urls = Arc::new(batch_urls);
-                let mut batch_set: JoinSet<Result<ChunkBatch>> = JoinSet::new();
                 for group in batch_hashes.chunks(BATCH_DOWNLOAD_SIZE) {
                     let group: Vec<String> = group.to_vec();
                     let client = dl_client.clone();
@@ -515,22 +502,48 @@ pub async fn fetch_and_store_blobs(
                         Ok(decoded)
                     });
                 }
-                while let Some(res) = batch_set.join_next().await {
-                    let decoded =
-                        res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
-                    for (hash, data) in decoded {
-                        let chunk_hash = Hash(hash);
-                        let data = oak_core::chunk_decode(data, &chunk_hash);
-                        bytes_since_flush += data.len() as u64;
-                        repo.store_chunk(&chunk_hash, &data)?;
-                        if bytes_since_flush >= BULK_FLUSH_BYTES {
-                            bulk.flush()?;
-                            bytes_since_flush = 0;
-                        }
-                    }
-                }
             }
         }
+
+        // Drain both pipelines concurrently, storing each chunk as it
+        // lands. Stores stay on this task (SQLite is single-writer here),
+        // so the shared flush counter only needs a `Cell`, not a lock.
+        // `tokio::join!` waits for BOTH drains even when one errors — the
+        // errors are checked afterwards so no spawned task is left running
+        // against a rolled-back transaction.
+        let bytes_cell = std::cell::Cell::new(bytes_since_flush);
+        let store_chunk_flushing = |chunk_hash: Hash, data: Vec<u8>| -> Result<()> {
+            let data = oak_core::chunk_decode(data, &chunk_hash);
+            bytes_cell.set(bytes_cell.get() + data.len() as u64);
+            repo.store_chunk(&chunk_hash, &data)?;
+            if bytes_cell.get() >= BULK_FLUSH_BYTES {
+                bulk.flush()?;
+                bytes_cell.set(0);
+            }
+            Ok(())
+        };
+        let drain_large = async {
+            while let Some(result) = join_set.join_next().await {
+                let (chunk_hash, chunk_data, _) = result
+                    .map_err(|e| OakError::Http(format!("Download task panicked: {e}")))??;
+                store_chunk_flushing(chunk_hash, chunk_data)?;
+            }
+            Ok::<(), OakError>(())
+        };
+        let drain_batches = async {
+            while let Some(res) = batch_set.join_next().await {
+                let decoded =
+                    res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
+                for (hash, data) in decoded {
+                    store_chunk_flushing(Hash(hash), data)?;
+                }
+            }
+            Ok::<(), OakError>(())
+        };
+        let (large_res, batch_res) = tokio::join!(drain_large, drain_batches);
+        large_res?;
+        batch_res?;
+        bytes_since_flush = bytes_cell.get();
 
         // Integrity gate: every chunk we set out to download must now be in
         // local storage before we reassemble blobs from it. The batch endpoint

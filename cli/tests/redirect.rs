@@ -18,6 +18,10 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn seed_one_commit(repo: &SqliteRepository, branch_name: &str) {
+    seed_one_commit_with_content(repo, branch_name, b"hello world\n".to_vec());
+}
+
+fn seed_one_commit_with_content(repo: &SqliteRepository, branch_name: &str, content: Vec<u8>) {
     let branch = Branch::new(
         branch_name.to_string(),
         Some("Test branch".to_string()),
@@ -26,7 +30,7 @@ fn seed_one_commit(repo: &SqliteRepository, branch_name: &str) {
     repo.store_branch(&branch).unwrap();
     repo.set_current_branch(branch_name).unwrap();
 
-    let blob_hash = repo.put_blob(b"hello world\n".to_vec()).unwrap();
+    let blob_hash = repo.put_blob(content).unwrap();
     let manifest_hash = repo
         .put_manifest(vec![ManifestEntry {
             path: "hello.txt".to_string(),
@@ -125,7 +129,10 @@ async fn push_reports_remote_move_instead_of_following_redirect() {
 async fn blobs_check_redirect_is_fatal_not_a_fallback() {
     let temp = TempDir::new().unwrap();
     let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
-    seed_one_commit(&repo, "tester-a71b16");
+    // The payload must exceed the small-push inline threshold: below it the
+    // blobs/check round trip is skipped entirely and the redirect-is-fatal
+    // path under test would never run.
+    seed_one_commit_with_content(&repo, "tester-a71b16", vec![0xA5u8; 128 * 1024]);
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))

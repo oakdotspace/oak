@@ -70,12 +70,14 @@ async fn push_success_output_includes_branch_url() {
         .expect(1)
         .mount(&server)
         .await;
+    // A tiny all-inline payload skips the blobs/check round trip entirely —
+    // the dedup probe costs more latency than just sending the bytes.
     Mock::given(method("POST"))
         .and(path("/api/oak/oak/blobs/check"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "missing": []
         })))
-        .expect(1)
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -125,12 +127,14 @@ async fn push_success_without_branch_keeps_plain_output() {
         .expect(1)
         .mount(&server)
         .await;
+    // Tiny all-inline payload: the blobs/check dedup round trip is skipped
+    // (sending the bytes is cheaper than the probe).
     Mock::given(method("POST"))
         .and(path("/api/oak/oak/blobs/check"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "missing": []
         })))
-        .expect(1)
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))

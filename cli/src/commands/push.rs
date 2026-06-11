@@ -300,15 +300,38 @@ async fn push_async_with_endpoint(
 ) -> Result<()> {
     let client = crate::http::api_client();
 
-    // Get remote head
+    // Get remote head — and, for a branch-scoped push, the branch head in
+    // the same network window. The two GETs are independent reads and each
+    // costs a full server round trip (~100-250ms against oak.space), so
+    // sequencing them doubled the fixed latency of every push. A 404 from
+    // the branch GET (repo or branch not on the server yet) means "no
+    // remote head", same as before.
     output::vlog(&format!(
-        "push: GET {remote}/api/{endpoint_path} (fetch remote head)"
+        "push: GET {remote}/api/{endpoint_path} (fetch remote head{})",
+        if branch_name.is_some() {
+            " + branch head, concurrent"
+        } else {
+            ""
+        }
     ));
     let t0 = std::time::Instant::now();
-    let resp = with_auth(client.get(format!("{remote}/api/{endpoint_path}")), api_key)
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+    let repo_head_fut = with_auth(client.get(format!("{remote}/api/{endpoint_path}")), api_key)
+        .send();
+    let branch_head_fut = async {
+        match branch_name {
+            Some(name) => Some(
+                with_auth(
+                    client.get(format!("{remote}/api/{endpoint_path}/branches/{name}")),
+                    api_key,
+                )
+                .send()
+                .await,
+            ),
+            None => None,
+        }
+    };
+    let (resp, branch_head_resp) = tokio::join!(repo_head_fut, branch_head_fut);
+    let resp = resp.map_err(|e| OakError::Http(e.to_string()))?;
     output::vlog(&format!(
         "push: GET head returned {} in {:.3}s",
         resp.status(),
@@ -461,22 +484,16 @@ async fn push_async_with_endpoint(
         }
     }
 
-    // For a branch-scoped push, resolve `remote_head` against the per-branch
-    // endpoint. 404 means the server doesn't know this branch yet (e.g.
-    // first push of a personal branch) — treat that as `None` so all
-    // commits on the local branch are pushed. For a repo-scoped push
-    // (no branch name) fall back to the repo head.
-    let remote_head: Option<Hash> = if let Some(name) = branch_name {
-        output::vlog(&format!(
-            "push: GET {remote}/api/{endpoint_path}/branches/{name} (fetch branch head)"
-        ));
-        let resp = with_auth(
-            client.get(format!("{remote}/api/{endpoint_path}/branches/{name}")),
-            api_key,
-        )
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+    // For a branch-scoped push, resolve `remote_head` from the per-branch
+    // GET that ran concurrently with the repo GET above. 404 means the
+    // server doesn't know this branch yet (e.g. first push of a personal
+    // branch) — treat that as `None` so all commits on the local branch are
+    // pushed. For a repo-scoped push (no branch name) fall back to the repo
+    // head. The bootstrap pass above only ever pushes `main`, so a
+    // pre-bootstrap snapshot of the *feature* branch's head is still
+    // current here.
+    let remote_head: Option<Hash> = if let Some(resp) = branch_head_resp {
+        let resp = resp.map_err(|e| OakError::Http(e.to_string()))?;
 
         if resp.status().is_success() {
             let body: BranchHeadResponse = resp
@@ -677,7 +694,25 @@ async fn push_async_with_endpoint(
     //
     // Best-effort: any non-200 (e.g. older server without /blobs/check)
     // falls through to "send everything," matching the pre-dedup behavior.
-    if !blobs.is_empty() {
+    //
+    // Skipped entirely when the whole inline payload is smaller than one
+    // network round trip is worth: the check exists to save upload bytes,
+    // and below ~64 KiB the extra sequential round trip (~100-250ms against
+    // oak.space) costs more than just sending the bytes. Chunked (large)
+    // blobs always go through the check — their chunk pipeline depends on
+    // the server knowing what's missing.
+    const BLOB_CHECK_MIN_BYTES: u64 = 64 * 1024;
+    let inline_payload: u64 = blobs.iter().map(|b| b.content.len() as u64).sum();
+    let skip_blob_check = !blobs.is_empty()
+        && all_chunk_data.is_empty()
+        && inline_payload < BLOB_CHECK_MIN_BYTES;
+    if skip_blob_check {
+        output::vlog(&format!(
+            "push: skipping blobs/check ({} blob(s), {inline_payload} inline bytes < {BLOB_CHECK_MIN_BYTES})",
+            blobs.len()
+        ));
+    }
+    if !blobs.is_empty() && !skip_blob_check {
         let blob_hashes: Vec<String> = blobs.iter().map(|b| b.hash.clone()).collect();
         output::vlog(&format!(
             "push: POST {}/api/{}/blobs/check ({} hashes)",
