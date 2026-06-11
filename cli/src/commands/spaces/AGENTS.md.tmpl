@@ -82,6 +82,10 @@ So a space for `{{org}}` might hold:
 - The overlay (uncommitted changes) is the **active commit**. Run
   `oak commit` inside a mount to finalize a commit; the next edit starts
   a new active commit on top.
+- `oak desc "<summary>"` sets the branch description. Then `oak commit`
+  finalizes the active overlay and `oak push` publishes the virtual branch.
+  From the space root, `oak mount end ./<slug>/<repo>` tears down that mount
+  after the push succeeds.
 - Each repo's mount is independent — commit, push, and describe them
   separately, even within one cross-repo task.
 
@@ -89,25 +93,23 @@ So a space for `{{org}}` might hold:
 
 When you finish responding to a prompt, **always** wrap up the task on
 your own — no "should I commit?" check-in first. For **each repo you
-touched**, from inside that repo's mount, in order:
+touched**, run:
 
-1. `cd ./<slug>/<repo> && oak commit` — finalize the active commit.
-   (Skip a repo only if `oak status` shows nothing changed there.)
-2. `cd ./<slug>/<repo> && oak push` — send the virtual branch to the
-   server.
-3. `cd ./<slug>/<repo> && oak desc "<summary>"` — set the squash-merge
-   message on the now-pushed branch. (This pushes a metadata-only
-   update.)
+```
+cd ./<slug>/<repo>
+oak desc "<summary>"
+oak commit
+oak push
+cd ../..
+oak mount end ./<slug>/<repo>
+```
 
-Then, once every repo in the task is pushed:
+This sets the squash-merge message, commits the active overlay, pushes the
+virtual branch, and tears down the mount after the push succeeds. Skip a repo
+only if `oak status` shows nothing changed there and it does not need a new
+description.
 
-4. `oak mount end ./<slug>/<repo>` for each mount — tear them down (run
-   from the space root). Pushing already sent the branches to the
-   server, so ending a mount only drops the local FUSE view — your work
-   is safe. (`oak space clean ./<slug>` does this for the whole task at
-   once.)
-5. Report the branch name(s) and push result for each repo back to the
-   user.
+Report the branch name(s) and push result for each repo back to the user.
 
 Run all of this every time, unattended. The branches are pushed and the
 mounts are gone by the time you hand the turn back.
@@ -123,7 +125,8 @@ oak mount {{org}}/<repo> ./<slug>/<repo>
 
 Reuse the same `<slug>` (and repo subdir names) so the branches stay
 recognizable, then pick up where you left off and finalize again at the
-end (commit → push → desc → `oak mount end`) as above.
+end (`oak desc "<summary>"`, `oak commit`, `oak push`, then `oak mount end`)
+as above.
 
 A remount always branches off the repo's trunk — Oak's flat model
 forbids mounting any other branch — so it starts from the latest trunk,

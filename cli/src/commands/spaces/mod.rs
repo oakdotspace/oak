@@ -52,7 +52,7 @@ const SPACE_MARKER: &str = ".oak-space";
 pub fn parse_org(spec: &str) -> Result<String> {
     let org = spec.trim().split('/').next().unwrap_or("").trim();
     if org.is_empty() {
-        return Err(OakError::Server(format!(
+        return Err(OakError::InvalidArgument(format!(
             "Expected an org slug (e.g. `oak`), got '{spec}'"
         )));
     }
@@ -120,7 +120,7 @@ pub async fn new(spec: &str, dest: Option<&Path>, cwd: &Path, remote_url: &str) 
             .map(|mut entries| entries.next().is_some())
             .unwrap_or(false);
         if non_empty {
-            return Err(OakError::Server(format!(
+            return Err(OakError::InvalidArgument(format!(
                 "{} already exists and isn't empty; pick a different path for the space.",
                 dir.display()
             )));
@@ -174,7 +174,7 @@ pub async fn repos(org: Option<&str>, cwd: &Path, remote_url: &str) -> Result<()
     let org = match org {
         Some(o) => parse_org(o)?,
         None => find_space_org(cwd).ok_or_else(|| {
-            OakError::Server(
+            OakError::InvalidArgument(
                 "no org given and no .oak-space marker found here; run this inside an Oak space, \
                  or pass the org explicitly (`oak space repos <org>`)."
                     .to_string(),

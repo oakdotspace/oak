@@ -6,7 +6,7 @@ This is the macOS mount backend for `oak mount`. It replaces FUSE/macFUSE:
 ## How it fits together
 
 ```
-oak mount start oak/oak ./slug
+oak mount oak/oak ./slug
         │
         ▼
 oak CLI daemon (Rust, unsandboxed)            ← cli/src/commands/mount/fskit/
@@ -57,9 +57,9 @@ open "/Applications/Oak Mount.app"
 Then enable it: **System Settings → General → Login Items & Extensions →
 File System Extensions → OakFS** (the host app has a button that opens this).
 
-Once enabled, `oak mount start …` works exactly as before — same command, same
-flags. The CLI shells out to `/sbin/mount -t OakFS` and the extension connects
-back to the daemon.
+Once enabled, `oak mount <org>/<repo> <dest>` works through the FSKit backend.
+The CLI shells out to `/sbin/mount -t OakFS` and the extension connects back to
+the daemon.
 
 ## Transport: XPC broker → daemon socket
 

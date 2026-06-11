@@ -204,6 +204,22 @@ fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     )
 }
 
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    while let Some(row) = rows.next().map_err(|e| OakError::Database(e.to_string()))? {
+        let name: String = row.get(1).map_err(|e| OakError::Database(e.to_string()))?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Heuristic: has this migration already been applied? A positive result
 /// lets the runner record the version without re-executing its DDL — used
 /// when an existing repository (created under the pre-squash chain) is
@@ -260,6 +276,12 @@ fn migration_already_applied(version: &str, conn: &Connection) -> Result<bool> {
                 .map(|s| !s.contains("FOREIGN KEY (parent_hash)"))
                 .unwrap_or(false))
         }
+        // These migrations are single ADD COLUMN statements. If a repository
+        // was already upgraded but missed the corresponding tracker row, the
+        // column is the authoritative marker; re-running the ALTER would fail
+        // with "duplicate column name" and block opening the repo.
+        "0007_blobs_codec" => column_exists(conn, "blobs", "codec"),
+        "0008_trees_content" => column_exists(conn, "trees", "content"),
         _ => Ok(false),
     }
 }
@@ -1780,6 +1802,52 @@ impl Repository for SqliteRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn delete_migration_row(db_path: &Path, version: &str) {
+        let conn = Connection::open(db_path).unwrap();
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE version = ?1",
+            params![version],
+        )
+        .unwrap();
+    }
+
+    fn migration_succeeded(db_path: &Path, version: &str) -> bool {
+        let conn = Connection::open(db_path).unwrap();
+        conn.query_row(
+            "SELECT succeeded FROM schema_migrations WHERE version = ?1",
+            params![version],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .unwrap()
+            == Some(1)
+    }
+
+    #[test]
+    fn missing_0007_row_with_existing_blob_codec_is_marked_applied() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let db_path = temp.path().join("oak.db");
+        drop(SqliteRepository::open(&db_path).unwrap());
+        delete_migration_row(&db_path, "0007_blobs_codec");
+
+        SqliteRepository::open(&db_path).unwrap();
+
+        assert!(migration_succeeded(&db_path, "0007_blobs_codec"));
+    }
+
+    #[test]
+    fn missing_0008_row_with_existing_tree_content_is_marked_applied() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let db_path = temp.path().join("oak.db");
+        drop(SqliteRepository::open(&db_path).unwrap());
+        delete_migration_row(&db_path, "0008_trees_content");
+
+        SqliteRepository::open(&db_path).unwrap();
+
+        assert!(migration_succeeded(&db_path, "0008_trees_content"));
+    }
+
     #[test]
     fn test_blob_roundtrip() {
         let repo = SqliteRepository::in_memory().unwrap();
