@@ -3,7 +3,7 @@ use std::io::{self, IsTerminal};
 use std::path::Path;
 
 use oak_core::Repository;
-use oak_core::{Commit, FileDiff, Hash, Result};
+use oak_core::{Commit, FileChange, FileDiff, Hash, Manifest, Result};
 
 use crate::output;
 use crate::resolve::RepoContext;
@@ -18,7 +18,13 @@ use super::switch;
 pub(crate) const DEFAULT_PIPED_LIMIT: usize = 20;
 
 /// Show the commit history for the current branch
-pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
+pub fn run(
+    path: &Path,
+    limit: Option<usize>,
+    verbose: bool,
+    paths: &[String],
+    search: Option<&str>,
+) -> Result<()> {
     let work_path = path.to_path_buf();
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
@@ -27,6 +33,9 @@ pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
     let piped = !io::stdout().is_terminal();
+
+    let path_filters = normalized_path_filters(paths);
+    let filtering = !path_filters.is_empty() || search.is_some();
 
     // Effective limit: explicit `-n` always wins; piped output defaults to
     // a window; the interactive TUI browses everything.
@@ -37,8 +46,13 @@ pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
     };
 
     // Walk one commit past the limit so "is there more?" is answerable
-    // without walking (or loading) the entire history.
-    let walk_cap = effective_limit.map(|n| n.saturating_add(1));
+    // without walking (or loading) the entire history. Filters apply to the
+    // walked commits, so a filtered log walks the whole history first.
+    let walk_cap = if filtering {
+        None
+    } else {
+        effective_limit.map(|n| n.saturating_add(1))
+    };
 
     // Walk the commit graph from the branch's effective head via parent_hash.
     // Filtering by `commits.branch_name` would miss reachable history on a
@@ -57,8 +71,18 @@ pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
         }
     };
 
+    let commits = if filtering {
+        filter_commits(repo.as_ref(), commits, &path_filters, search)?
+    } else {
+        commits
+    };
+
     if commits.is_empty() {
-        output::info("No commits yet");
+        if filtering {
+            output::info("No matching commits");
+        } else {
+            output::info("No commits yet");
+        }
         return Ok(());
     }
 
@@ -66,14 +90,22 @@ pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
     // one-line-per-commit by default, the detailed block with `-v`.
     if piped {
         let shown = effective_limit.unwrap_or(commits.len());
-        let truncated = commits.len() > shown;
+        // The "more" hint exists to teach readers that the *implicit* piped
+        // window truncated their history and how to widen it. An explicit
+        // `-n` is the reader choosing the window — echoing a hint back at
+        // them (as git also doesn't) only costs context.
+        let truncated = limit.is_none() && commits.len() > shown;
+        // The branch being logged is implicit context for every row, so the
+        // formatter omits it on rows that match and parenthesizes the rest
+        // (e.g. parent-branch history reachable from this branch's tip).
+        let current = branch_name.as_deref();
         if verbose {
             for commit in commits.iter().take(shown) {
-                output::print_line(&output::format_commit_compact_verbose(commit));
+                output::print_line(&output::format_commit_compact_verbose(commit, current));
             }
         } else {
             for commit in commits.iter().take(shown) {
-                output::print_line(&output::format_commit_compact(commit));
+                output::print_line(&output::format_commit_compact(commit, current));
             }
         }
         if truncated {
@@ -113,22 +145,40 @@ pub fn run(path: &Path, limit: Option<usize>, verbose: bool) -> Result<()> {
 }
 
 /// Show commit history as one JSON document on stdout.
-pub fn run_json(path: &Path, limit: Option<usize>) -> Result<()> {
+pub fn run_json(
+    path: &Path,
+    limit: Option<usize>,
+    paths: &[String],
+    search: Option<&str>,
+) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
+    let path_filters = normalized_path_filters(paths);
+    let filtering = !path_filters.is_empty() || search.is_some();
+    let walk_cap = if filtering { None } else { limit };
+
     let commits = match &branch_name {
-        Some(name) => walk_history_from_branch(repo.as_ref(), name, limit)?,
+        Some(name) => walk_history_from_branch(repo.as_ref(), name, walk_cap)?,
         None => {
             let mut all = repo.get_all_commits()?;
             all.reverse();
-            if let Some(limit) = limit {
-                all.truncate(limit);
+            if let Some(cap) = walk_cap {
+                all.truncate(cap);
             }
             all
         }
     };
+
+    let mut commits = if filtering {
+        filter_commits(repo.as_ref(), commits, &path_filters, search)?
+    } else {
+        commits
+    };
+    if let Some(limit) = limit {
+        commits.truncate(limit);
+    }
 
     let json: Vec<output::LogCommitJson> = commits
         .iter()
@@ -189,6 +239,115 @@ fn walk_history_from_branch(
         }
     }
     Ok(commits)
+}
+
+/// Normalize CLI path filters: strip leading `./` and trailing `/` so both
+/// file paths and directory prefixes compare against repo-relative paths.
+fn normalized_path_filters(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| {
+            p.trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_string()
+        })
+        .collect()
+}
+
+/// Does this change touch any of the path filters? A filter matches the path
+/// exactly or as a directory prefix; renames match on either side.
+fn change_matches_paths(change: &FileChange, filters: &[String]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let hit = |path: &str| {
+        filters.iter().any(|f| {
+            path == f
+                || (path.starts_with(f.as_str()) && path.as_bytes().get(f.len()) == Some(&b'/'))
+        })
+    };
+    hit(&change.path) || change.old_path.as_deref().is_some_and(hit)
+}
+
+/// Keep only commits that touch one of `filters` and (when `search` is set)
+/// change the number of occurrences of the term — `git log -- <path>` and
+/// `git log -S<term>` semantics, composable.
+fn filter_commits(
+    repo: &dyn Repository,
+    commits: Vec<Commit>,
+    filters: &[String],
+    search: Option<&str>,
+) -> Result<Vec<Commit>> {
+    let mut kept = Vec::new();
+    for commit in commits {
+        if !commit
+            .files
+            .iter()
+            .any(|change| change_matches_paths(change, filters))
+        {
+            continue;
+        }
+        if let Some(term) = search {
+            if !commit_changes_term_count(repo, &commit, term, filters)? {
+                continue;
+            }
+        }
+        kept.push(commit);
+    }
+    Ok(kept)
+}
+
+/// Pickaxe predicate: did this commit add or remove occurrences of `term`
+/// in any (path-filtered) changed file? Blob hashes come from the commit's
+/// and parent's manifests — the same source `oak log`'s TUI diff uses — so
+/// this works even when the recorded `FileChange` rows carry no blob hashes.
+fn commit_changes_term_count(
+    repo: &dyn Repository,
+    commit: &Commit,
+    term: &str,
+    filters: &[String],
+) -> Result<bool> {
+    let manifest = repo
+        .get_manifest(&commit.manifest_hash)?
+        .unwrap_or_else(Manifest::empty);
+    let parent_manifest = match &commit.parent_hash {
+        Some(parent_hash) => match repo.get_commit(parent_hash)? {
+            Some(parent) => repo
+                .get_manifest(&parent.manifest_hash)?
+                .unwrap_or_else(Manifest::empty),
+            None => Manifest::empty(),
+        },
+        None => Manifest::empty(),
+    };
+    for change in &commit.files {
+        if !change_matches_paths(change, filters) {
+            continue;
+        }
+        let new_count = manifest_term_count(repo, &manifest, &change.path, term)?;
+        let old_path = change.old_path.as_deref().unwrap_or(&change.path);
+        let old_count = manifest_term_count(repo, &parent_manifest, old_path, term)?;
+        if new_count != old_count {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Occurrences of `term` in the blob `path` points at within `manifest`;
+/// zero when the path or blob is absent (added/deleted sides of a change).
+fn manifest_term_count(
+    repo: &dyn Repository,
+    manifest: &Manifest,
+    path: &str,
+    term: &str,
+) -> Result<usize> {
+    let Some(entry) = manifest.entries.iter().find(|e| e.path == path) else {
+        return Ok(0);
+    };
+    match repo.get_blob(&entry.blob_hash)? {
+        Some(blob) => Ok(String::from_utf8_lossy(&blob.content).matches(term).count()),
+        None => Ok(0),
+    }
 }
 
 fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Result<Option<Hash>> {

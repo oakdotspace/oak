@@ -213,16 +213,20 @@ pub fn log(dest: &Path, limit: Option<usize>) -> Result<()> {
     // Same windowing as the regular `oak log`: explicit `-n` wins, piped
     // output defaults to a bounded window, a TTY shows everything.
     let piped = !std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let explicit = limit.is_some();
     let limit = match limit {
         Some(n) => n,
         None if piped => super::log::DEFAULT_PIPED_LIMIT,
         None => commits.len(),
     };
-    let truncated = commits.len() > limit;
+    // Hint only when the implicit piped window did the truncating — an
+    // explicit `-n` is the reader choosing the window (matches `oak log`).
+    let truncated = !explicit && commits.len() > limit;
     for commit in commits.iter().rev().take(limit) {
         // Same one-line format as the regular piped `oak log`, so agents can
-        // parse both identically.
-        output::print_line(&output::format_commit_compact(commit));
+        // parse both identically. Every row here is on the virtual branch, so
+        // the branch column collapses away just like single-branch `oak log`.
+        output::print_line(&output::format_commit_compact(commit, Some(&cfg.virtual_branch)));
     }
     if truncated {
         output::print_line(&output::format_log_more_hint(limit));

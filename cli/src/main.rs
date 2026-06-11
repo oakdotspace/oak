@@ -184,6 +184,15 @@ enum Commands {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+
+        /// Only show commits touching these paths (files or directories)
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
+
+        /// Only show commits whose changes add or remove occurrences of TERM
+        /// (like `git log -S`)
+        #[arg(short = 'S', long = "search", value_name = "TERM")]
+        search: Option<String>,
     },
 
     /// Run a minimal self-hosted Oak server backed by SQLite.
@@ -1048,19 +1057,26 @@ fn main() {
             limit,
             verbose,
             json,
+            paths,
+            search,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak log --json` is not supported inside mounts yet".to_string(),
                     ))
+                } else if !paths.is_empty() || search.is_some() {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak log <path>` / `oak log -S` are not supported inside mounts yet"
+                            .to_string(),
+                    ))
                 } else {
                     commands::mount::log(&dest, limit)
                 }
             } else if json {
-                commands::log::run_json(&cwd, limit)
+                commands::log::run_json(&cwd, limit, &paths, search.as_deref())
             } else {
-                commands::log::run(&cwd, limit, verbose)
+                commands::log::run(&cwd, limit, verbose, &paths, search.as_deref())
             }
         }
 

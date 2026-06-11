@@ -85,7 +85,7 @@ fn log_json_is_an_array_of_commit_objects() {
     assert!(commit["hash"].as_str().unwrap().len() >= 40);
     assert!(commit["timestamp"].as_str().unwrap().contains('T'));
     assert!(commit["branch"].as_str().unwrap().starts_with("tester-"));
-    assert_eq!(commit["description_or_subject"], "1 file changed");
+    assert_eq!(commit["description_or_subject"], "1 file");
     assert_eq!(commit["files_changed"], 1);
 }
 

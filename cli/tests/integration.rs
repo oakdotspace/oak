@@ -725,8 +725,8 @@ fn test_log_output() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Log should succeed
-    oak_cli::commands::log::run(temp.path(), Some(1), false).unwrap();
-    oak_cli::commands::log::run(temp.path(), None, true).unwrap();
+    oak_cli::commands::log::run(temp.path(), Some(1), false, &[], None).unwrap();
+    oak_cli::commands::log::run(temp.path(), None, true, &[], None).unwrap();
 }
 
 #[test]

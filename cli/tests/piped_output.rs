@@ -45,7 +45,9 @@ fn normalize(s: &str) -> String {
             if i > 0 {
                 norm.push(' ');
             }
-            if token.len() == 12 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if (token.len() == 8 || token.len() == 12)
+                && token.bytes().all(|b| b.is_ascii_hexdigit())
+            {
                 norm.push_str("HASH");
             } else if token.len() == 10
                 && token.as_bytes().get(4) == Some(&b'-')
@@ -137,17 +139,12 @@ fn piped_log_is_one_line_per_commit() {
     let text = stdout(&out);
     assert_no_ansi("log", &text);
 
-    // One commit, one line: `<hash12>  <date>  <branch>  <subject>`. The
-    // branch is the auto-generated personal branch, so assert the line's
-    // structure rather than a golden branch name.
+    // One commit, one line: `<hash8> <date> <subject>`. The commit sits on
+    // the branch being logged, so no branch column — repeating the current
+    // branch on every row is pure context cost for piped readers.
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 1, "one commit must be one line:\n{text}");
-    let fields: Vec<&str> = lines[0].split("  ").collect();
-    assert_eq!(fields.len(), 4, "4 double-space fields, got: {}", lines[0]);
-    assert_eq!(normalize(fields[0]).trim(), "HASH", "got: {}", fields[0]);
-    assert_eq!(normalize(fields[1]).trim(), "DATE", "got: {}", fields[1]);
-    assert!(!fields[2].is_empty(), "branch field empty: {}", lines[0]);
-    assert_eq!(fields[3], "2 files changed");
+    assert_eq!(normalize(lines[0]).trim_end(), "HASH DATE 2 files");
 }
 
 #[test]
@@ -171,16 +168,17 @@ fn piped_log_defaults_to_a_bounded_window_with_more_hint() {
     );
     assert_eq!(
         lines.last().copied().unwrap(),
-        "... more commits (oak log -n 40 to see more)"
+        "... more commits: oak log -n 40"
     );
 
-    // Explicit -n always wins over the default window.
+    // Explicit -n always wins over the default window, and gets no hint:
+    // the reader chose the window, so echoing one back is pure context cost.
     let text = stdout(&oak(dir, &["log", "-n", "2"]));
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 3, "2 commits + hint:\n{text}");
-    assert_eq!(
-        lines.last().copied().unwrap(),
-        "... more commits (oak log -n 4 to see more)"
+    assert_eq!(lines.len(), 2, "exactly 2 commits, no hint:\n{text}");
+    assert!(
+        !text.contains("more commits"),
+        "explicit -n must not hint:\n{text}"
     );
 }
 
@@ -190,9 +188,62 @@ fn piped_log_verbose_is_compact_with_files() {
     let text = stdout(&oak(temp.path(), &["log", "-v"]));
     assert_no_ansi("log -v", &text);
     assert!(!text.contains("author: tester"), "got: {text}");
-    assert!(text.contains("files changed"), "got: {text}");
-    assert!(text.contains("[A docs/x.md"), "got: {text}");
-    assert!(text.lines().all(|line| !line.is_empty()), "got: {text}");
+    // Commit row, then one unindented `<letter> <path>` row per file. The
+    // messageless file-count fallback is omitted: the rows below carry it.
+    assert_eq!(normalize(&text), "HASH DATE\nA docs/x.md\nA src/a.txt\n");
+}
+
+#[test]
+fn log_filters_history_by_path() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    // Commit the fixture's dirty edits (touches both files), then one
+    // src-only and one docs-only commit.
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("src/a.txt"), "a\nB\nc\nd\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("docs/x.md"), "x\ny\nz\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    // File path: every commit that touched src/a.txt, not the docs-only one.
+    let text = stdout(&oak(dir, &["log", "src/a.txt"]));
+    let commit_rows = text.lines().filter(|l| normalize(l).starts_with("HASH")).count();
+    assert_eq!(commit_rows, 3, "got:\n{text}");
+    let all = stdout(&oak(dir, &["log"]));
+    assert_eq!(all.lines().count(), 4, "got:\n{all}");
+
+    // Directory prefix works the same way.
+    let by_dir = stdout(&oak(dir, &["log", "src"]));
+    assert_eq!(by_dir, text, "dir prefix and file filter should agree here");
+
+    // No matches is said in one short line.
+    let text = stdout(&oak(dir, &["log", "no/such/path"]));
+    assert_eq!(text, "No matching commits\n");
+}
+
+#[test]
+fn log_pickaxe_finds_commits_changing_term_count() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    // Commit the dirty fixture edits (introduces "B"), then an unrelated one.
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("docs/x.md"), "x\ny\nz\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    // "B" appears only in the second commit's change to src/a.txt.
+    let text = stdout(&oak(dir, &["log", "-v", "-S", "B"]));
+    let commit_rows = text.lines().filter(|l| normalize(l).starts_with("HASH")).count();
+    assert_eq!(commit_rows, 1, "got:\n{text}");
+    assert!(text.contains("M src/a.txt"), "got:\n{text}");
+
+    // A term whose count never changes after its introduction matches only
+    // the commit that introduced it — count deltas, not mere mentions.
+    let text = stdout(&oak(dir, &["log", "-S", "x"]));
+    let commit_rows = text.lines().filter(|l| normalize(l).starts_with("HASH")).count();
+    assert_eq!(commit_rows, 1, "only the introducing commit:\n{text}");
+
+    let text = stdout(&oak(dir, &["log", "-S", "no-such-term"]));
+    assert_eq!(text, "No matching commits\n");
 }
 
 // ---------------------------------------------------------------------------

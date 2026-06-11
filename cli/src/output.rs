@@ -437,57 +437,90 @@ pub fn print_compact_change_sample(changes: &[FileChange], limit: usize) {
     }
 }
 
+/// Hash prefix length on piped log lines. 8 hex chars comfortably
+/// disambiguates within one repository's history (git shows 7 by default)
+/// and costs a third less context than the 12-char `Hash::short`.
+const LOG_HASH_PREFIX: usize = 8;
+
+/// Changed files listed per commit by the piped `oak log -v` before the
+/// remainder is summarized — same bound as `print_compact_change_sample`.
+const LOG_VERBOSE_FILE_SAMPLE: usize = 5;
+
+fn log_hash(commit: &Commit) -> &str {
+    &commit.hash.0[..LOG_HASH_PREFIX.min(commit.hash.0.len())]
+}
+
+/// `<hash8> <date> [(branch)] [<subject>]` — the shared head row of both
+/// piped log formats. The branch appears, parenthesized, only when it differs
+/// from `current_branch`: piped logs are read by agents, and in single-branch
+/// history a branch column repeats the same name on every row without telling
+/// them anything.
+fn format_commit_row(commit: &Commit, current_branch: Option<&str>, subject: Option<&str>) -> String {
+    let mut row = format!("{} {}", log_hash(commit), commit.timestamp.format("%Y-%m-%d"));
+    if current_branch != Some(commit.branch_name.as_str()) {
+        row.push_str(&format!(" ({})", commit.branch_name));
+    }
+    if let Some(subject) = subject {
+        row.push(' ');
+        row.push_str(subject);
+    }
+    row
+}
+
 /// One-line commit summary for piped output:
-/// `<hash12>  <date>  <branch>  <subject>`.
+/// `<hash8> <date> [(branch)] <subject>`.
 ///
 /// The subject is the first non-empty line of the commit message; messageless
 /// commits (the norm in oak — descriptions live on branches) fall back to the
 /// changed-file count so the line still says something useful. Used by the
 /// non-TTY `oak log` and the mount-aware log so both read identically.
-pub fn format_commit_compact(commit: &Commit) -> String {
-    let subject = commit_description_or_subject(commit);
-    format!(
-        "{}  {}  {}  {}",
-        commit.hash.short(),
-        commit.timestamp.format("%Y-%m-%d"),
-        commit.branch_name,
-        subject
+pub fn format_commit_compact(commit: &Commit, current_branch: Option<&str>) -> String {
+    format_commit_row(
+        commit,
+        current_branch,
+        Some(&commit_description_or_subject(commit)),
     )
 }
 
-/// Compact piped verbose log line: one commit row plus a bounded file sample.
-pub fn format_commit_compact_verbose(commit: &Commit) -> String {
-    let mut line = format_commit_compact(commit);
-    if !commit.files.is_empty() {
-        let sample: Vec<String> = commit
-            .files
-            .iter()
-            .take(5)
-            .map(compact_change_line)
-            .collect();
-        line.push_str("  [");
-        line.push_str(&sample.join(", "));
-        if commit.files.len() > sample.len() {
-            line.push_str(&format!(", ... {} more", commit.files.len() - sample.len()));
-        }
-        line.push(']');
+/// Piped verbose log block: the one-line commit row, then one
+/// `<letter> <path>` row per changed file. A bounded sample with no
+/// indentation or blank separators — every byte of piped output is some
+/// agent's context. Messageless commits skip the file-count fallback subject
+/// here: the file rows directly below already carry it.
+pub fn format_commit_compact_verbose(commit: &Commit, current_branch: Option<&str>) -> String {
+    let subject = commit_subject(commit);
+    let mut out = match subject {
+        Some(ref s) => format_commit_row(commit, current_branch, Some(s)),
+        // An empty commit has no file rows to fall back on, so keep the count.
+        None if commit.files.is_empty() => format_commit_compact(commit, current_branch),
+        None => format_commit_row(commit, current_branch, None),
+    };
+    for change in commit.files.iter().take(LOG_VERBOSE_FILE_SAMPLE) {
+        out.push('\n');
+        out.push_str(&compact_change_line(change));
     }
-    line
+    let rest = commit.files.len().saturating_sub(LOG_VERBOSE_FILE_SAMPLE);
+    if rest > 0 {
+        out.push_str(&format!("\n... {rest} more"));
+    }
+    out
+}
+
+/// First meaningful message line, if the commit has one.
+fn commit_subject(commit: &Commit) -> Option<String> {
+    commit
+        .message
+        .as_deref()
+        .and_then(|m| m.lines().find(|l| !l.trim().is_empty()))
+        .map(|line| line.trim().to_string())
 }
 
 /// First meaningful message line, or a file-count fallback for messageless commits.
 pub fn commit_description_or_subject(commit: &Commit) -> String {
-    match commit
-        .message
-        .as_deref()
-        .and_then(|m| m.lines().find(|l| !l.trim().is_empty()))
-    {
-        Some(line) => line.trim().to_string(),
-        None => {
-            let n = commit.files.len();
-            format!("{n} file{} changed", if n == 1 { "" } else { "s" })
-        }
-    }
+    commit_subject(commit).unwrap_or_else(|| {
+        let n = commit.files.len();
+        format!("{n} file{}", if n == 1 { "" } else { "s" })
+    })
 }
 
 /// The "there's more history" trailer printed after a truncated piped log.
@@ -495,7 +528,7 @@ pub fn commit_description_or_subject(commit: &Commit) -> String {
 /// an exploratory extra command.
 pub fn format_log_more_hint(shown: usize) -> String {
     format!(
-        "... more commits (oak log -n {} to see more)",
+        "... more commits: oak log -n {}",
         shown.saturating_mul(2).max(1)
     )
 }
@@ -736,34 +769,71 @@ mod tests {
     #[test]
     fn compact_commit_line_uses_message_subject() {
         let c = test_commit(Some("subject line\nbody detail"), 3);
+        // On the logged branch the branch column is omitted entirely.
         assert_eq!(
-            format_commit_compact(&c),
-            format!("{}  2026-06-09  main  subject line", c.hash.short())
+            format_commit_compact(&c, Some("main")),
+            "abcdef12 2026-06-09 subject line"
+        );
+        // Off-branch commits keep the branch, parenthesized, to disambiguate.
+        assert_eq!(
+            format_commit_compact(&c, Some("feature")),
+            "abcdef12 2026-06-09 (main) subject line"
+        );
+        // Unknown current branch: always show it.
+        assert_eq!(
+            format_commit_compact(&c, None),
+            "abcdef12 2026-06-09 (main) subject line"
         );
     }
 
     #[test]
     fn compact_commit_line_falls_back_to_file_count_when_messageless() {
         let c = test_commit(None, 2);
-        assert!(format_commit_compact(&c).ends_with("main  2 files changed"));
+        assert!(format_commit_compact(&c, Some("main")).ends_with("2 files"));
         let c = test_commit(None, 1);
-        assert!(format_commit_compact(&c).ends_with("main  1 file changed"));
+        assert!(format_commit_compact(&c, Some("main")).ends_with("1 file"));
         // A whitespace-only message is treated as messageless too.
         let c = test_commit(Some("  \n\n"), 1);
-        assert!(format_commit_compact(&c).ends_with("main  1 file changed"));
+        assert!(format_commit_compact(&c, Some("main")).ends_with("1 file"));
+    }
+
+    #[test]
+    fn compact_verbose_block_lists_bounded_file_rows() {
+        if stdout_colors_enabled() {
+            return;
+        }
+        // Messageless: the file rows carry the change info, so no
+        // file-count fallback subject on the head row.
+        let c = test_commit(None, 2);
+        assert_eq!(
+            format_commit_compact_verbose(&c, Some("main")),
+            "abcdef12 2026-06-09\nM f0.txt\nM f1.txt"
+        );
+        // A message subject still appears.
+        let c = test_commit(Some("subject"), 1);
+        assert_eq!(
+            format_commit_compact_verbose(&c, Some("main")),
+            "abcdef12 2026-06-09 subject\nM f0.txt"
+        );
+        // An empty commit has no file rows, so the count fallback stays.
+        let c = test_commit(None, 0);
+        assert_eq!(
+            format_commit_compact_verbose(&c, Some("main")),
+            "abcdef12 2026-06-09 0 files"
+        );
+        // Beyond the sample bound the remainder is summarized, not dropped.
+        let c = test_commit(None, 7);
+        let block = format_commit_compact_verbose(&c, Some("main"));
+        assert!(block.contains("\nM f4.txt\n"), "got: {block}");
+        assert!(block.ends_with("... 2 more"), "got: {block}");
+        assert!(!block.contains("f5.txt"), "got: {block}");
     }
 
     #[test]
     fn log_more_hint_doubles_the_window() {
-        assert_eq!(
-            format_log_more_hint(20),
-            "... more commits (oak log -n 40 to see more)"
-        );
+        assert_eq!(format_log_more_hint(20), "... more commits: oak log -n 40");
         // Degenerate window still suggests something actionable.
-        assert_eq!(
-            format_log_more_hint(0),
-            "... more commits (oak log -n 1 to see more)"
-        );
+        assert_eq!(format_log_more_hint(0), "... more commits: oak log -n 1");
     }
 
     #[test]
