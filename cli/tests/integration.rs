@@ -5,13 +5,14 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use oak_cli::commands::switch::WorktreePolicy;
-use oak_core::{ChangeType, MetadataKey};
+use oak_core::{ChangeType, Manifest, MetadataKey};
 use oak_core::{Repository, SqliteRepository};
 use serde_json::json;
 use tempfile::TempDir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The branch name `oak init` creates locally under the new branch model.
@@ -117,6 +118,19 @@ fn materialize_commit(dir: &Path, repo: &SqliteRepository, hash: &oak_core::Hash
     let commit = repo.get_commit(hash).unwrap().unwrap();
     let manifest = repo.get_manifest(&commit.manifest_hash).unwrap().unwrap();
     update_working_dir(dir, repo, &manifest);
+}
+
+fn oak_bin(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(args)
+        .current_dir(dir)
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_AUTHOR", "tester")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("oak binary should run")
 }
 
 #[test]
@@ -1029,6 +1043,63 @@ fn test_switch_create_without_name_discard_starts_clean() {
 }
 
 #[test]
+fn test_switch_clean_create_without_name_starts_clean() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "file.txt", "content");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    write_file(temp.path(), "dirty.txt", "uncommitted");
+
+    let policy = WorktreePolicy::from_clean_flag(true);
+    oak_cli::commands::switch::fresh(temp.path(), policy).unwrap();
+
+    let repo = open_repo(temp.path());
+    let current = repo.get_current_branch_name().unwrap().unwrap();
+    assert_ne!(current, DEFAULT_BRANCH);
+    assert!(
+        !temp.path().join("dirty.txt").exists(),
+        "--clean should remove dirty files for generated branch creation"
+    );
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(changes.is_empty(), "clean branch should start clean");
+}
+
+#[test]
+fn test_switch_clean_existing_branch_discards_dirty_work() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "file.txt", "base\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    oak_cli::commands::switch::create(temp.path(), "other", WorktreePolicy::Carry).unwrap();
+    write_file(temp.path(), "dirty.txt", "uncommitted\n");
+
+    oak_cli::commands::switch::run_with_policy(
+        temp.path(),
+        Some(DEFAULT_BRANCH),
+        false,
+        WorktreePolicy::from_clean_flag(true),
+    )
+    .unwrap();
+
+    let repo = open_repo(temp.path());
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some(DEFAULT_BRANCH)
+    );
+    assert!(
+        !temp.path().join("dirty.txt").exists(),
+        "--clean should discard dirty files before switching"
+    );
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(
+        changes.is_empty(),
+        "clean switch should leave no dirty work"
+    );
+}
+
+#[test]
 fn test_switch_create_without_name_falls_back_to_local_main_when_remote_unavailable() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
@@ -1269,6 +1340,146 @@ async fn test_switch_fetches_branch_that_exists_only_on_remote() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn test_clone_branch_clones_then_switches_to_remote_branch() {
+    let temp = TempDir::new().unwrap();
+
+    let main_manifest = Manifest::empty();
+    let main_commit = oak_core::Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        main_manifest.hash.clone(),
+        "tester".to_string(),
+        Some("main commit".to_string()),
+        vec![],
+        chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .unwrap();
+
+    let feature_manifest = Manifest::empty();
+    let feature_commit = oak_core::Commit::with_timestamp(
+        "remote-feature".to_string(),
+        None,
+        None,
+        feature_manifest.hash.clone(),
+        "tester".to_string(),
+        Some("feature commit".to_string()),
+        vec![],
+        chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:01Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .unwrap();
+
+    let main_branch = json!({
+        "name": "main",
+        "description": null,
+        "parent_branch": null,
+        "status": "open",
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    let feature_branch = json!({
+        "name": "remote-feature",
+        "description": "made remotely",
+        "parent_branch": "main",
+        "status": "open",
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": main_commit.hash.as_str(),
+            "branch": main_branch.clone(),
+            "branches": [main_branch.clone(), feature_branch.clone()],
+            "commits": [{
+                "hash": main_commit.hash.as_str(),
+                "branch_name": "main",
+                "parent_hash": null,
+                "manifest_hash": main_manifest.hash.as_str(),
+                "author": "tester",
+                "message": "main commit",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "files": []
+            }],
+            "blobs": [],
+            "trees": [{
+                "hash": main_manifest.hash.as_str(),
+                "entries": []
+            }]
+        })))
+        .with_priority(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .and(query_param("branch_name", "remote-feature"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": feature_commit.hash.as_str(),
+            "branch": feature_branch.clone(),
+            "branches": [feature_branch.clone()],
+            "commits": [{
+                "hash": feature_commit.hash.as_str(),
+                "branch_name": "remote-feature",
+                "parent_hash": null,
+                "manifest_hash": feature_manifest.hash.as_str(),
+                "author": "tester",
+                "message": "feature commit",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "files": []
+            }],
+            "blobs": [],
+            "trees": [{
+                "hash": feature_manifest.hash.as_str(),
+                "entries": []
+            }]
+        })))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let remote = server.uri();
+    let out = oak_bin(
+        temp.path(),
+        &[
+            "clone",
+            "--remote",
+            &remote,
+            "--branch",
+            "remote-feature",
+            "oak/oak",
+            "cloned",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "clone --branch failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let clone_dir = temp.path().join("cloned");
+    let repo = open_repo(&clone_dir);
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some("remote-feature")
+    );
+    assert_eq!(
+        repo.get_branch_head("remote-feature").unwrap().as_ref(),
+        Some(&feature_commit.hash)
+    );
+    assert!(
+        !clone_dir.join("README.md").exists(),
+        "switching after clone should leave the worktree on the requested branch"
+    );
+}
+
 /// Switching to a branch the remote has already merged (closed) must not
 /// resurrect it locally.
 #[tokio::test(flavor = "current_thread")]
@@ -1489,7 +1700,7 @@ fn test_switch_without_name_noninteractive_requires_explicit_action() {
         "error should mention explicit branch switching, got {err}"
     );
     assert!(
-        err.contains("oak switch -c --discard"),
+        err.contains("oak switch -c --clean"),
         "error should mention the clean generated-branch path, got {err}"
     );
 

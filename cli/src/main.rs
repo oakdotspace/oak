@@ -92,6 +92,10 @@ enum Commands {
 
         /// Start from latest available main cleanly, discarding current working-tree changes
         #[arg(long)]
+        clean: bool,
+
+        /// Deprecated alias for --clean when creating a branch.
+        #[arg(long, hide = true)]
         discard: bool,
 
         /// Detach HEAD at the given commit (treat name as commit hash)
@@ -306,6 +310,10 @@ enum Commands {
         /// Destination directory. Defaults to the repo name in the current
         /// directory (git-style — `oak clone oak/foo` clones into `./foo`).
         dest: Option<PathBuf>,
+
+        /// After cloning, switch to this remote branch.
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
 
         /// Clone only the most recent commit on the default branch (like
         /// `git clone --depth=1`) instead of the entire history. The working
@@ -972,6 +980,7 @@ fn main() {
         Commands::Switch {
             name,
             create,
+            clean,
             discard,
             detach,
         } => {
@@ -981,7 +990,8 @@ fn main() {
                         "switch -c cannot be combined with --detach",
                     )))
                 } else {
-                    let policy = commands::switch::WorktreePolicy::from_discard_flag(discard);
+                    let policy =
+                        commands::switch::WorktreePolicy::from_clean_flag(clean || discard);
                     match name {
                         Some(name) => commands::switch::create(&cwd, &name, policy),
                         None => commands::switch::fresh(&cwd, policy),
@@ -989,10 +999,11 @@ fn main() {
                 }
             } else if discard {
                 Err(oak_core::OakError::Io(std::io::Error::other(
-                    "switch --discard requires -c",
+                    "switch --discard requires -c; use `oak switch NAME --clean` to require a clean switch to an existing branch",
                 )))
             } else {
-                commands::switch::run(&cwd, name.as_deref(), detach)
+                let policy = commands::switch::WorktreePolicy::from_clean_flag(clean);
+                commands::switch::run_with_policy(&cwd, name.as_deref(), detach, policy)
             }
         }
         Commands::Close { name } => {
@@ -1205,24 +1216,37 @@ fn main() {
             remote,
             name,
             dest,
+            branch,
             shallow,
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
             full: _,
         } => match name {
             None => {
-                if dest.is_some() {
-                    output::warning(
-                        "Destination is ignored when using the interactive clone picker",
-                    );
+                if branch.is_some() {
+                    Err(oak_core::OakError::Io(std::io::Error::other(
+                        "clone --branch requires ORG/REPO",
+                    )))
+                } else {
+                    if dest.is_some() {
+                        output::warning(
+                            "Destination is ignored when using the interactive clone picker",
+                        );
+                    }
+                    rt.block_on(commands::repo::clone_interactive(&remote, &cwd, shallow))
                 }
-                rt.block_on(commands::repo::clone_interactive(&remote, &cwd, shallow))
             }
             Some(name) => {
                 // If `name` looks like a git remote URL, hand off to the git
                 // converter instead of treating it as an oak `owner/repo` spec.
                 if commands::git_clone::looks_like_git_url(&name) {
-                    commands::git_clone::run(&name, dest, &cwd)
+                    if branch.is_some() {
+                        Err(oak_core::OakError::Io(std::io::Error::other(
+                            "clone --branch is only supported for Oak repositories",
+                        )))
+                    } else {
+                        commands::git_clone::run(&name, dest, &cwd)
+                    }
                 } else {
                     // If no destination is given, derive it from the repo name (the
                     // segment after `/` in the spec). Falls back to the spec verbatim
@@ -1237,9 +1261,18 @@ fn main() {
                     } else {
                         cwd.join(dest)
                     };
-                    rt.block_on(commands::repo::clone_repo(
+                    match rt.block_on(commands::repo::clone_repo(
                         &remote, &name, &full_dest, shallow,
-                    ))
+                    )) {
+                        Ok(()) => {
+                            if let Some(branch) = branch {
+                                commands::switch::run(&full_dest, Some(&branch), false)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
             }
         },
@@ -1566,7 +1599,7 @@ fn print_help() {
     );
     print_cmd(
         "switch",
-        "[-c] [NAME] [--discard] [-d]",
+        "[-c] [NAME] [--clean] [-d]",
         "Switch, create, or detach a branch",
         YELLOW,
     );
@@ -1686,6 +1719,31 @@ mod tests {
         }
     }
 
+    fn parse_clone_branch(args: &[&str]) -> Option<String> {
+        match Cli::try_parse_from(args)
+            .expect("args should parse")
+            .command
+        {
+            Commands::Clone { branch, .. } => branch,
+            _ => panic!("expected the Clone subcommand"),
+        }
+    }
+
+    fn parse_switch_policy(args: &[&str]) -> (bool, bool, bool) {
+        match Cli::try_parse_from(args)
+            .expect("args should parse")
+            .command
+        {
+            Commands::Switch {
+                create,
+                clean,
+                discard,
+                ..
+            } => (create, clean, discard),
+            _ => panic!("expected the Switch subcommand"),
+        }
+    }
+
     #[test]
     fn clone_is_full_by_default() {
         // The default: `oak clone <repo>` downloads the full history, so
@@ -1723,5 +1781,38 @@ mod tests {
         // `--full` is retained as a hidden no-op (full is now the default), so
         // old invocations still parse and stay non-shallow.
         assert!(!parse_clone_shallow(&["oak", "clone", "oak/oak", "--full"]));
+    }
+
+    #[test]
+    fn clone_branch_flag_parses_named_remote_branch() {
+        assert_eq!(
+            parse_clone_branch(&["oak", "clone", "--branch", "web-fix", "oak/oak"]).as_deref(),
+            Some("web-fix")
+        );
+        assert_eq!(
+            parse_clone_branch(&["oak", "clone", "oak/oak", "oak-copy", "--branch", "web-fix"])
+                .as_deref(),
+            Some("web-fix")
+        );
+    }
+
+    #[test]
+    fn switch_clean_flag_parses_for_create_and_existing_branch() {
+        assert_eq!(
+            parse_switch_policy(&["oak", "switch", "-c", "--clean"]),
+            (true, true, false)
+        );
+        assert_eq!(
+            parse_switch_policy(&["oak", "switch", "feature", "--clean"]),
+            (false, true, false)
+        );
+    }
+
+    #[test]
+    fn switch_discard_hidden_alias_still_parses_for_compatibility() {
+        assert_eq!(
+            parse_switch_policy(&["oak", "switch", "-c", "--discard"]),
+            (true, false, true)
+        );
     }
 }

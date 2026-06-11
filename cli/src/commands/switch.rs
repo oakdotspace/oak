@@ -20,8 +20,8 @@ pub enum WorktreePolicy {
 }
 
 impl WorktreePolicy {
-    pub fn from_discard_flag(discard: bool) -> Self {
-        if discard {
+    pub fn from_clean_flag(clean: bool) -> Self {
+        if clean {
             Self::Discard
         } else {
             Self::Carry
@@ -33,6 +33,15 @@ impl WorktreePolicy {
 /// `None` (no argument supplied), prompt the user to pick a branch
 /// interactively.
 pub fn run(path: &Path, name: Option<&str>, detach: bool) -> Result<()> {
+    run_with_policy(path, name, detach, WorktreePolicy::Carry)
+}
+
+pub fn run_with_policy(
+    path: &Path,
+    name: Option<&str>,
+    detach: bool,
+    policy: WorktreePolicy,
+) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let root = &ctx.work_tree;
     let repo = ctx.open()?;
@@ -45,13 +54,13 @@ pub fn run(path: &Path, name: Option<&str>, detach: bool) -> Result<()> {
 
     if name.is_none() && !is_interactive() {
         return Err(OakError::Io(std::io::Error::other(
-            "oak switch needs a branch name in non-interactive mode. Use `oak switch -c` to create a generated branch from latest available main, `oak switch -c --discard` to start clean, or `oak switch NAME` to switch to an existing branch.",
+            "oak switch needs a branch name in non-interactive mode. Use `oak switch -c` to create a generated branch from latest available main, `oak switch -c --clean` to start clean, or `oak switch NAME --clean` to switch to an existing branch with a clean working tree.",
         )));
     }
 
     // Check for uncommitted changes first
     let (changes, _, _) = get_status(path)?;
-    if !changes.is_empty() {
+    if !changes.is_empty() && policy != WorktreePolicy::Discard {
         return Err(OakError::UncommittedChanges);
     }
 
