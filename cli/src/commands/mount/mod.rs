@@ -226,7 +226,10 @@ pub fn log(dest: &Path, limit: Option<usize>) -> Result<()> {
         // Same one-line format as the regular piped `oak log`, so agents can
         // parse both identically. Every row here is on the virtual branch, so
         // the branch column collapses away just like single-branch `oak log`.
-        output::print_line(&output::format_commit_compact(commit, Some(&cfg.virtual_branch)));
+        output::print_line(&output::format_commit_compact(
+            commit,
+            Some(&cfg.virtual_branch),
+        ));
     }
     if truncated {
         output::print_line(&output::format_log_more_hint(limit));
@@ -1365,8 +1368,9 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
         !state::overlay_is_clean(&state_dir)
     } else {
         let overlay = load_overlay_meta(&state_dir).unwrap_or_default();
-        let dirty =
-            !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty();
+        let dirty = !overlay.dirty.is_empty()
+            || !overlay.deletions.is_empty()
+            || !overlay.renames.is_empty();
         if dirty && force && !piped {
             output::warning(&format!(
                 "Discarding {} dirty / {} deleted / {} renamed entries in overlay.",
@@ -1399,9 +1403,7 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
             .unwrap_or_else(|_| "<unknown>".to_string());
         if !force {
             let msg = if piped {
-                format!(
-                    "{unpushed} unpushed commit(s) on '{branch}' (oak push or --force)"
-                )
+                format!("{unpushed} unpushed commit(s) on '{branch}' (oak push or --force)")
             } else {
                 format!(
                     "{unpushed} unpushed commit(s) on '{branch}' — run `oak push` inside the mount, \

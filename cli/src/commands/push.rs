@@ -336,8 +336,8 @@ async fn push_async_with_endpoint(
         }
     ));
     let t0 = std::time::Instant::now();
-    let repo_head_fut = with_auth(client.get(format!("{remote}/api/{endpoint_path}")), api_key)
-        .send();
+    let repo_head_fut =
+        with_auth(client.get(format!("{remote}/api/{endpoint_path}")), api_key).send();
     let branch_head_fut = async {
         match branch_name {
             Some(name) => Some(
@@ -728,9 +728,8 @@ async fn push_async_with_endpoint(
     // the server knowing what's missing.
     const BLOB_CHECK_MIN_BYTES: u64 = 64 * 1024;
     let inline_payload: u64 = blobs.iter().map(|b| b.content.len() as u64).sum();
-    let skip_blob_check = !blobs.is_empty()
-        && all_chunk_data.is_empty()
-        && inline_payload < BLOB_CHECK_MIN_BYTES;
+    let skip_blob_check =
+        !blobs.is_empty() && all_chunk_data.is_empty() && inline_payload < BLOB_CHECK_MIN_BYTES;
     if skip_blob_check {
         output::vlog(&format!(
             "push: skipping blobs/check ({} blob(s), {inline_payload} inline bytes < {BLOB_CHECK_MIN_BYTES})",

@@ -2856,7 +2856,11 @@ mod tests {
             .cloned()
             .enumerate()
             .map(|(i, c)| {
-                let hint = if i % 2 == 0 { Some(c.len() as u64) } else { None };
+                let hint = if i % 2 == 0 {
+                    Some(c.len() as u64)
+                } else {
+                    None
+                };
                 BlobSource::new(hint, move || Ok(c))
             })
             .collect();

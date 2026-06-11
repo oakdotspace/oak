@@ -213,8 +213,7 @@ fn scan_working_dir_inner(
         // re-hash regardless (see `scan_working_dir_no_cache`).
         if use_cache {
             if let (Some(mtime_ns), Some(prev)) = (f.mtime_ns, cache.get(&f.rel_path)) {
-                if prev.mtime_ns == mtime_ns && prev.ctime_ns == f.ctime_ns && prev.size == f.size
-                {
+                if prev.mtime_ns == mtime_ns && prev.ctime_ns == f.ctime_ns && prev.size == f.size {
                     items.push(Some((
                         ManifestEntry {
                             path: f.rel_path.clone(),

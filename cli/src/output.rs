@@ -455,8 +455,16 @@ fn log_hash(commit: &Commit) -> &str {
 /// from `current_branch`: piped logs are read by agents, and in single-branch
 /// history a branch column repeats the same name on every row without telling
 /// them anything.
-fn format_commit_row(commit: &Commit, current_branch: Option<&str>, subject: Option<&str>) -> String {
-    let mut row = format!("{} {}", log_hash(commit), commit.timestamp.format("%Y-%m-%d"));
+fn format_commit_row(
+    commit: &Commit,
+    current_branch: Option<&str>,
+    subject: Option<&str>,
+) -> String {
+    let mut row = format!(
+        "{} {}",
+        log_hash(commit),
+        commit.timestamp.format("%Y-%m-%d")
+    );
     if current_branch != Some(commit.branch_name.as_str()) {
         row.push_str(&format!(" ({})", commit.branch_name));
     }

@@ -140,7 +140,9 @@ fn piped_commit_is_hash_only() {
     assert!(
         line.len() == "commit ".len() + 12
             && line.starts_with("commit ")
-            && line["commit ".len()..].bytes().all(|b| b.is_ascii_hexdigit()),
+            && line["commit ".len()..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit()),
         "expected 'commit <hash12>', got: {text:?}"
     );
 }
@@ -243,7 +245,10 @@ fn log_filters_history_by_path() {
 
     // File path: every commit that touched src/a.txt, not the docs-only one.
     let text = stdout(&oak(dir, &["log", "src/a.txt"]));
-    let commit_rows = text.lines().filter(|l| normalize(l).starts_with("HASH")).count();
+    let commit_rows = text
+        .lines()
+        .filter(|l| normalize(l).starts_with("HASH"))
+        .count();
     assert_eq!(commit_rows, 3, "got:\n{text}");
     let all = stdout(&oak(dir, &["log"]));
     assert_eq!(all.lines().count(), 4, "got:\n{all}");
@@ -268,14 +273,20 @@ fn log_pickaxe_finds_commits_changing_term_count() {
 
     // "B" appears only in the second commit's change to src/a.txt.
     let text = stdout(&oak(dir, &["log", "-v", "-S", "B"]));
-    let commit_rows = text.lines().filter(|l| normalize(l).starts_with("HASH")).count();
+    let commit_rows = text
+        .lines()
+        .filter(|l| normalize(l).starts_with("HASH"))
+        .count();
     assert_eq!(commit_rows, 1, "got:\n{text}");
     assert!(text.contains("M src/a.txt"), "got:\n{text}");
 
     // A term whose count never changes after its introduction matches only
     // the commit that introduced it — count deltas, not mere mentions.
     let text = stdout(&oak(dir, &["log", "-S", "x"]));
-    let commit_rows = text.lines().filter(|l| normalize(l).starts_with("HASH")).count();
+    let commit_rows = text
+        .lines()
+        .filter(|l| normalize(l).starts_with("HASH"))
+        .count();
     assert_eq!(commit_rows, 1, "only the introducing commit:\n{text}");
 
     let text = stdout(&oak(dir, &["log", "-S", "no-such-term"]));

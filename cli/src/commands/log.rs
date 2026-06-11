@@ -246,11 +246,7 @@ fn walk_history_from_branch(
 fn normalized_path_filters(paths: &[String]) -> Vec<String> {
     paths
         .iter()
-        .map(|p| {
-            p.trim_start_matches("./")
-                .trim_end_matches('/')
-                .to_string()
-        })
+        .map(|p| p.trim_start_matches("./").trim_end_matches('/').to_string())
         .collect()
 }
 
