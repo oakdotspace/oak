@@ -166,6 +166,17 @@ enum Commands {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+
+        /// Emit stable compact changed-path rows for scripts
+        #[arg(long, conflicts_with = "json")]
+        porcelain: bool,
+    },
+
+    /// Show repository and branch metadata
+    Info {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Print the current HEAD commit hash (bare, for scripting/piping)
@@ -820,9 +831,10 @@ fn init_logging(always_enable: bool) {
     }
 }
 
-fn command_outputs_json(command: &Commands) -> bool {
+fn command_outputs_structured(command: &Commands) -> bool {
     match command {
-        Commands::Status { json } | Commands::Log { json, .. } => *json,
+        Commands::Status { json, porcelain } => *json || *porcelain,
+        Commands::Log { json, .. } | Commands::Info { json } => *json,
         Commands::Branch { json, action } => {
             *json
                 || matches!(
@@ -907,7 +919,7 @@ fn main() {
     // `oak upgrade` already does its own version check; skip the daily notice
     // for it to avoid a redundant prompt.
     let skip_version_notice = matches!(cli.command, Commands::Upgrade { .. });
-    let skip_version_notice = skip_version_notice || command_outputs_json(&cli.command);
+    let skip_version_notice = skip_version_notice || command_outputs_structured(&cli.command);
     // The `WorktreeCreate` hook must emit nothing on stdout but the worktree
     // path, and `WorktreeRemove` runs at session teardown — a stray "new
     // version available" line would corrupt the hook output, so suppress the
@@ -1055,19 +1067,45 @@ fn main() {
             }
         }
 
-        Commands::Status { json } => {
+        Commands::Status { json, porcelain } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak status --json` is not supported inside mounts yet".to_string(),
+                    ))
+                } else if porcelain {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak status --porcelain` is not supported inside mounts yet".to_string(),
                     ))
                 } else {
                     commands::mount::status(&dest)
                 }
             } else if json {
                 commands::status::run_json(&cwd)
+            } else if porcelain {
+                commands::status::run_porcelain(&cwd)
             } else {
                 commands::status::run(&cwd)
+            }
+        }
+
+        Commands::Info { json } => {
+            if let Some(_dest) = mount_dest_for_cwd(&cwd) {
+                if json {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak info --json` is not supported inside mounts yet".to_string(),
+                    ))
+                } else {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak info` currently requires --json".to_string(),
+                    ))
+                }
+            } else if json {
+                commands::status::run_info_json(&cwd)
+            } else {
+                Err(oak_core::OakError::InvalidArgument(
+                    "`oak info` currently requires --json".to_string(),
+                ))
             }
         }
 
@@ -1479,7 +1517,13 @@ fn print_help() {
     print_cmd("clone", "[ORG/REPO]", "Clone a repo, or pick one", GREEN);
 
     print_group("Snapshot changes", GREEN);
-    print_cmd("status", "[--json]", "Show working tree status", GREEN);
+    print_cmd(
+        "status",
+        "[--json|--porcelain]",
+        "Show working tree status",
+        GREEN,
+    );
+    print_cmd("info", "--json", "Show repo/branch metadata", GREEN);
     print_cmd(
         "diff",
         "[PATHS] [--print] [--stat]",

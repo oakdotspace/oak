@@ -128,6 +128,20 @@ pub struct StatusJson {
 }
 
 #[derive(Debug, Serialize)]
+pub struct InfoJson {
+    pub branch: Option<String>,
+    pub branch_description: Option<String>,
+    pub parent: Option<String>,
+    pub head: Option<String>,
+    pub branch_status: Option<String>,
+    pub repo_owner: Option<String>,
+    pub repo_name: Option<String>,
+    pub remote_url: Option<String>,
+    pub merge_in_progress: bool,
+    pub sync_in_progress: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct StatusChangeJson {
     pub path: String,
     pub status: String,
@@ -421,10 +435,16 @@ pub fn compact_change_summary(changes: &[FileChange]) -> String {
 pub fn compact_change_line(change: &FileChange) -> String {
     if change.change_type == ChangeType::Renamed {
         if let Some(old_path) = change.old_path.as_deref() {
-            return format_rename(old_path, &change.path);
+            return format!("R {old_path} -> {}", change.path);
         }
     }
-    format_change_type(change.change_type, &change.path)
+    let prefix = match change.change_type {
+        ChangeType::Added => "A",
+        ChangeType::Modified => "M",
+        ChangeType::Deleted => "D",
+        ChangeType::Renamed => "R",
+    };
+    format!("{prefix} {}", change.path)
 }
 
 /// Print a bounded changed-path sample after a compact summary line.

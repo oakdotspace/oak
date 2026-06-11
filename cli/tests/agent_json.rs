@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use oak_core::{MetadataKey, Repository, SqliteRepository};
 use serde_json::Value;
 
 fn oak(dir: &Path, args: &[&str]) -> Output {
@@ -72,6 +73,35 @@ fn status_json_contains_expected_fields_and_full_description() {
     assert!(changes
         .iter()
         .any(|c| c["path"] == "new.txt" && c["status"] == "added"));
+}
+
+#[test]
+fn info_json_contains_repo_branch_and_progress_metadata() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let desc = "Agent-ready summary\n\nMore detail";
+    assert!(oak(dir, &["desc", desc]).status.success());
+
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "agent-json")
+        .unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
+        .unwrap();
+    std::fs::write(dir.join(".oak/SYNC_HEAD"), "syncing").unwrap();
+
+    let json = json_stdout(&oak(dir, &["info", "--json"]));
+
+    assert!(json["branch"].as_str().unwrap().starts_with("tester-"));
+    assert_eq!(json["branch_description"], desc);
+    assert_eq!(json["parent"], "main");
+    assert!(json["head"].as_str().unwrap().len() >= 40);
+    assert_eq!(json["branch_status"], "open");
+    assert_eq!(json["repo_owner"], "oak");
+    assert_eq!(json["repo_name"], "agent-json");
+    assert_eq!(json["remote_url"], "https://oak.example");
+    assert_eq!(json["merge_in_progress"], false);
+    assert_eq!(json["sync_in_progress"], true);
 }
 
 #[test]

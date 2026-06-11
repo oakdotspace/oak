@@ -50,6 +50,19 @@ fn oak_with_stdin(dir: &Path, args: &[&str], stdin: &str) -> Output {
     child.wait_with_output().expect("oak binary should run")
 }
 
+fn oak_with_forced_color(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(args)
+        .current_dir(dir)
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_AUTHOR", "tester")
+        .env("CLICOLOR_FORCE", "1")
+        .env_remove("NO_COLOR")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("oak binary should run")
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -140,6 +153,20 @@ fn piped_status_is_compact_and_ansi_free() {
     assert_no_ansi("status", &text);
 
     // No summary header — the per-file rows are the whole output.
+    assert_eq!(text, "M docs/x.md\nM src/a.txt\n", "got: {text}");
+}
+
+#[test]
+fn status_porcelain_is_compact_stable_and_ansi_free() {
+    let temp = fixture_repo();
+    let out = oak_with_forced_color(temp.path(), &["status", "--porcelain"]);
+    assert!(
+        out.status.success(),
+        "status --porcelain failed: {}",
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert_no_ansi("status --porcelain", &text);
     assert_eq!(text, "M docs/x.md\nM src/a.txt\n", "got: {text}");
 }
 

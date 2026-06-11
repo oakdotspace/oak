@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 use dialoguer::Confirm;
-use oak_core::{BranchStatus, OakError, Repository, Result};
+use oak_core::{BranchStatus, MetadataKey, OakError, Repository, Result};
 
 use crate::output;
 
@@ -73,6 +73,29 @@ pub fn run_json(path: &Path) -> Result<()> {
     print_status_json(repo.as_ref(), &ctx, changes, head, branch_name)
 }
 
+/// Show status as stable compact rows on stdout, independent of TTY/color state.
+pub fn run_porcelain(path: &Path) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let (changes, _, _) = crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+
+    print_status_porcelain(&changes);
+    Ok(())
+}
+
+/// Show repository/branch metadata as one compact JSON document on stdout.
+pub fn run_info_json(path: &Path) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let branch_name = repo.get_current_branch_name().ok().flatten();
+    let head = match branch_name.as_deref() {
+        Some(name) => crate::commands::commit::resolve_effective_head(repo.as_ref(), name)?,
+        None => repo.get_head()?,
+    };
+
+    print_info_json(repo.as_ref(), &ctx, head, branch_name)
+}
+
 fn print_status_json(
     repo: &dyn Repository,
     ctx: &crate::resolve::RepoContext,
@@ -97,8 +120,7 @@ fn print_status_json(
         })
         .collect();
 
-    let sync_in_progress =
-        ctx.oak_dir.join("SYNC_HEAD").exists() || ctx.work_tree.join(".oak/SYNC_HEAD").exists();
+    let progress = progress_state(ctx);
 
     output::print_json(&output::StatusJson {
         branch: branch_name,
@@ -108,9 +130,54 @@ fn print_status_json(
         branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
         unmerged_commit_count,
         changes,
-        merge_in_progress: ctx.oak_dir.join("MERGE_HEAD").exists(),
-        sync_in_progress,
+        merge_in_progress: progress.merge_in_progress,
+        sync_in_progress: progress.sync_in_progress,
     })
+}
+
+fn print_info_json(
+    repo: &dyn Repository,
+    ctx: &crate::resolve::RepoContext,
+    head: Option<oak_core::Hash>,
+    branch_name: Option<String>,
+) -> Result<()> {
+    let branch = match branch_name.as_deref() {
+        Some(name) => repo.get_branch(name)?,
+        None => None,
+    };
+    let progress = progress_state(ctx);
+
+    output::print_json(&output::InfoJson {
+        branch: branch_name,
+        branch_description: branch.as_ref().and_then(|b| b.description.clone()),
+        parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
+        head: head.map(|h| h.to_string()),
+        branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
+        repo_owner: repo.get_metadata(MetadataKey::RepoOwner)?,
+        repo_name: repo.get_metadata(MetadataKey::RepoName)?,
+        remote_url: repo.get_metadata(MetadataKey::RemoteUrl)?,
+        merge_in_progress: progress.merge_in_progress,
+        sync_in_progress: progress.sync_in_progress,
+    })
+}
+
+struct ProgressState {
+    merge_in_progress: bool,
+    sync_in_progress: bool,
+}
+
+fn progress_state(ctx: &crate::resolve::RepoContext) -> ProgressState {
+    ProgressState {
+        merge_in_progress: ctx.oak_dir.join("MERGE_HEAD").exists(),
+        sync_in_progress: ctx.oak_dir.join("SYNC_HEAD").exists()
+            || ctx.work_tree.join(".oak/SYNC_HEAD").exists(),
+    }
+}
+
+fn print_status_porcelain(changes: &[oak_core::FileChange]) {
+    for change in changes {
+        output::print_line(&output::compact_change_line(change));
+    }
 }
 
 fn print_status(
