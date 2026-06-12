@@ -11,7 +11,7 @@ summary for agents. Oak is **not** Git — none of these take a `-m` message.
 | `oak status --porcelain` | Stable compact changed-path rows for scripts. Works in regular checkouts and mounts. |
 | `oak status --json` | Machine-readable working-tree status. Works in regular checkouts and mounts; mount JSON includes virtual-branch and overlay metadata. |
 | `oak info --json` | Machine-readable repo and current branch metadata. Works in regular checkouts and mounts. |
-| `oak agent state --json` | One compact preflight document for unattended agents: context, repo/branch, dirty changes, conflict/progress state, unpushed count, mount metadata when applicable, and recommended next commands. |
+| `oak agent state --json [--refresh]` | One compact preflight document for unattended agents: context, repo/branch, dirty changes, conflict/progress state, unpushed count, freshness fields, mount metadata when applicable, and recommended next commands. Ordinary reads stay offline; `--refresh` explicitly contacts the remote to populate remote parent/current-branch heads where supported. |
 | `oak diff [PATHS] [--print] [--stat]` | Browse changes in a TUI, `--print` to dump to stdout, `--stat` for per-file `+added -removed` counts. PATHS (files or directories) scope the diff — prefer scoping over full-repo dumps. |
 | `oak commit [--no-verify]` | Snapshot the working tree. **No message** — descriptions carry intent. `--no-verify` skips hooks. |
 | `oak log [-n N] [-v]` | Commit history. Piped output is one line per commit and defaults to the latest 20, ending with a `... more commits` hint; `-n` widens the window, `-v` is verbose. |
@@ -29,8 +29,13 @@ summary for agents. Oak is **not** Git — none of these take a `-m` message.
 | `oak desc "<text>"` | Set the **current branch's description** — the squash-merge message it lands with on `main`. |
 | `oak desc --file <file>` | Set the current branch's description from a UTF-8 file. Prefer this in agent workflows, especially for multiline text. |
 | `oak desc --file -` | Set the current branch's description by reading stdin. Use when piping generated text directly. |
+| `oak finish --desc "<text>" [--json]` | Finish the current checkout or mount: refuses unresolved merge/sync state and empty descriptions, writes the branch description, commits dirty work if needed, pushes committed work, and syncs branch metadata. In a mount it delegates to mount finalization and ends the mount. |
+| `oak finish --desc-file <file> [--json]` | Same as `oak finish --desc`, reading the final description from a UTF-8 file or `-` for stdin. Prefer this for agent-generated multiline summaries. |
 | `oak branch --json` / `oak branch list --json` | Machine-readable branch inventory. Both spellings are accepted. |
 | `oak merge [--continue\|--abort]` | Merge the current branch into `main`. Resume/abort a conflicted merge with the flags. |
+| `oak conflict status --json` | Inspect any in-progress checkout or mount merge/pull conflict: kind, recorded paths, state files, and next commands. |
+| `oak conflict show --json` | Show per-path conflict facts: recorded, exists, marker state, resolution state, and whether `take` is available. |
+| `oak conflict take <path> --ours` / `--theirs` | In regular checkouts, resolve one conflicted path by choosing the branch or parent side of each marker block while preserving already-merged hunks. Mount conflicts still require editing the mounted file manually. |
 | `oak close [NAME]` | Close a branch (defaults to current). |
 
 Branches can only be parented onto `main`. Attempting to parent onto another
@@ -83,7 +88,7 @@ See [spaces.md](spaces.md) for the full workflow. Quick surface:
 | `oak mount` / `oak mount <owner>` | Mount everything you can see / a whole org under `~/oaktree`. |
 | `oak mount list` | List active mounts and their virtual branches. |
 | `oak mount list --json` | Machine-readable active mount inventory, including mount point, repo, virtual branch, base commit, dirty overlay summary, and unpushed commit count. |
-| `oak mount finish [dest] --desc-file <file> [--json]` | Preferred mounted-agent finalization. Reads the branch description from a UTF-8 file or `-` for stdin, commits dirty overlay work if needed, pushes all committed work, then ends the mount without `--force`. `--json` emits one success result with repo, virtual branch, heads, pushed/committed/ended flags, and branch URL. Defaults to the current directory when `dest` is omitted. Failure leaves the mount intact and names the next manual command to run. |
+| `oak mount finish [dest] --desc-file <file> [--json]` | Path-based mounted-agent finalization. Reads the branch description from a UTF-8 file or `-` for stdin, commits dirty overlay work if needed, pushes all committed work, then ends the mount without `--force`. `--json` emits one success result with repo, virtual branch, heads, pushed/committed/ended flags, and branch URL. Defaults to the current directory when `dest` is omitted. Failure leaves the mount intact and names the next manual command to run. |
 | `oak mount end [dest] [-f]` | Unmount, drop local state, remove the dir. `-f` discards uncommitted overlay. No `dest` = end all under `~/oaktree`. |
 | `oak space new <org> [dir]` | Scaffold an Oak space spanning an org's repos. Writes `AGENTS.md`, `CLAUDE.md`, `.claude/settings.json`, and `.oak-space`. A legacy `org/repo` spec is accepted but only the org segment is used. |
 | `oak space repos [org]` | List the repos in a space's org. With no org, reads `.oak-space` from the current directory or an ancestor. |
@@ -100,10 +105,13 @@ Prefer these for automation:
 - `oak status --json` for full machine-readable working-tree status.
 - `oak info --json` for repo and current branch metadata.
 - `oak log --json` for machine-readable commit history.
-- `oak agent state --json` for one preflight document with recommended next commands.
+- `oak agent state --json` for one offline preflight document with recommended next commands.
+- `oak agent state --json --refresh` when you explicitly want remote freshness fields populated.
 - `oak branch --json` / `oak branch list --json` for branch inventory.
 - `oak mount list --json` for active mount inventory.
-- `oak mount finish --json --desc-file <file>` for a parseable mounted-task finalization result.
+- `oak finish --json --desc-file <file>` for parseable checkout or in-mount finalization.
+- `oak mount finish --json --desc-file <file>` for a parseable path-based mounted-task finalization result.
+- `oak conflict status --json` and `oak conflict show --json` for parseable conflict recovery state.
 
 `oak status --json`, `oak status --porcelain`, `oak info --json`, and
 `oak log --json` also work inside mounts. Inside mounts they describe the

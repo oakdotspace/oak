@@ -48,7 +48,7 @@ fn space_repos_without_org_or_marker_is_usage_error() {
 }
 
 #[test]
-fn space_new_scaffolds_org_space_without_finish_references() {
+fn space_new_scaffolds_org_space_with_finish_references() {
     let temp = tempfile::TempDir::new().unwrap();
     let space = temp.path().join("acme-space");
 
@@ -80,7 +80,11 @@ fn space_new_scaffolds_org_space_without_finish_references() {
 
     let agents = std::fs::read_to_string(space.join("AGENTS.md")).unwrap();
     assert!(
-        agents.contains("oak mount finish ./<slug>/<repo> --desc-file \"$DESC_FILE\""),
+        agents.contains("oak finish --desc-file \"$DESC_FILE\""),
+        "AGENTS.md:\n{agents}"
+    );
+    assert!(
+        agents.contains("oak mount finish [path] --desc-file <file>"),
         "AGENTS.md:\n{agents}"
     );
     assert!(
@@ -92,13 +96,10 @@ fn space_new_scaffolds_org_space_without_finish_references() {
         "AGENTS.md:\n{agents}"
     );
     assert!(
-        !agents.contains("oak finish"),
-        "generated AGENTS.md must not reference nonexistent oak finish:\n{agents}"
+        agents.contains("oak agent state --json"),
+        "AGENTS.md:\n{agents}"
     );
 
     let settings = std::fs::read_to_string(space.join(".claude/settings.json")).unwrap();
-    assert!(
-        !settings.contains("oak finish"),
-        "settings should not allow nonexistent oak finish:\n{settings}"
-    );
+    assert!(settings.contains("Bash(oak finish:*)"));
 }

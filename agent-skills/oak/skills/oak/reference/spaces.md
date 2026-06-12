@@ -22,18 +22,19 @@ cat > "$DESC_FILE" <<'DESC'
 Short summary of the change.
 DESC
 oak mount list                 # show active mounts + their virtual branches
+oak finish --desc-file "$DESC_FILE"
 cd ..
-oak mount finish ./blog --desc-file "$DESC_FILE"
 ```
 
 Inside a mount, the everyday commands (`oak status`, `oak diff`, `oak commit`,
 `oak push`, `oak desc`) all just work — they route through the mount onto the
 virtual branch automatically. To wrap up, write the branch description to a
-temp file and run `oak mount finish [path] --desc-file <file>`. It sets the
-description, commits dirty overlay work if needed, pushes all committed work,
-and tears the mount down without `--force`. You never need to know the virtual
-branch name. If `mount finish` fails, it leaves the mount intact and names the
-next manual command to run.
+temp file and run `oak finish --desc-file <file>` from inside the mount. From
+outside the mount, use `oak mount finish [path] --desc-file <file>`. Both set
+the description, commit dirty overlay work if needed, push all committed work,
+and tear the mount down without `--force`. You never need to know the virtual
+branch name. If finish fails, it leaves the mount intact and names the next
+manual command to run.
 
 > Older docs may say `oak mount start ...` or `oak mount status`. Those were
 > removed. Use `oak mount <spec> <dest>` to start one and `oak mount list` to
@@ -74,7 +75,9 @@ DESC_FILE="$(mktemp)"
 cat > "$DESC_FILE" <<'DESC'
 Short summary of the change.
 DESC
-oak mount finish ./<task-slug>/blog --desc-file "$DESC_FILE"
+cd ./<task-slug>/blog
+oak finish --desc-file "$DESC_FILE"
+cd ../..
 ```
 
 When a task is done and merged, reclaim any already-finished mounts with
@@ -96,7 +99,24 @@ those too.
   itself, or in a sibling task.
 - The repo's own instructions live in `./<slug>/<repo>/AGENTS.md` — read it
   after mounting; the space root's cwd won't auto-load it.
-- Commits are still messageless; `oak mount finish [path] --desc-file <file>`
-  sets the virtual branch's merge message from a file, commits if needed,
-  pushes, and ends the mount. Use `oak desc --file <file>` inside the mount
-  only when you need to update the description without finalizing yet.
+- Commits are still messageless; `oak finish --desc-file <file>` inside a
+  mount sets the virtual branch's merge message from a file, commits if
+  needed, pushes, and ends the mount. Use `oak mount finish [path] --desc-file
+  <file>` when you need to finalize by path from outside the mount. Use
+  `oak desc --file <file>` inside the mount only when you need to update the
+  description without finalizing yet.
+
+## Conflict recovery
+
+When a pull, merge, or finish reports a conflict, inspect it before editing:
+
+```bash
+oak conflict status --json
+oak conflict show --json
+```
+
+In a regular checkout, `oak conflict take <path> --ours` or `--theirs` can
+resolve one path by selecting that side inside each marker block while keeping
+already-merged hunks. In a mount, edit the mounted file normally, then run the
+recommended `oak pull --continue`. Do not use a separate JSON patch format for
+conflict resolution.

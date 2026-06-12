@@ -3,8 +3,13 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use oak_core::{MetadataKey, Repository, SqliteRepository};
+use oak_core::{
+    Branch, ChangeType, Commit, FileChange, FileMode, Manifest, ManifestEntry, MetadataKey,
+    Repository, SqliteRepository,
+};
 use serde_json::Value;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn oak(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_oak"))
@@ -36,6 +41,83 @@ fn fixture_repo() -> tempfile::TempDir {
     temp
 }
 
+fn current_branch(dir: &Path) -> String {
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    repo.get_current_branch_name().unwrap().unwrap()
+}
+
+fn seed_local_main_from_current_head(dir: &Path) -> oak_core::Hash {
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+    let head = repo.get_branch_head(&branch).unwrap().unwrap();
+    if repo.get_branch("main").unwrap().is_none() {
+        repo.store_branch(&Branch::new("main".to_string(), None, None))
+            .unwrap();
+    }
+    repo.set_branch_head("main", &head).unwrap();
+    head
+}
+
+fn advance_main_with_tracked_txt(
+    dir: &Path,
+    parent: oak_core::Hash,
+    content: &str,
+) -> oak_core::Hash {
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let parent_commit = repo.get_commit(&parent).unwrap().unwrap();
+    let parent_manifest = repo
+        .get_manifest(&parent_commit.manifest_hash)
+        .unwrap()
+        .unwrap();
+    let old_entry = parent_manifest.get("tracked.txt").unwrap();
+    let new_blob = repo.put_blob(content.as_bytes().to_vec()).unwrap();
+    let manifest = Manifest::new(vec![ManifestEntry {
+        path: "tracked.txt".to_string(),
+        blob_hash: new_blob.clone(),
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&manifest).unwrap();
+    let commit = Commit::new(
+        "main".to_string(),
+        Some(parent),
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        Some("main moved".to_string()),
+        vec![FileChange {
+            path: "tracked.txt".to_string(),
+            change_type: ChangeType::Modified,
+            old_blob_hash: Some(old_entry.blob_hash.clone()),
+            new_blob_hash: Some(new_blob),
+            old_path: None,
+            old_mode: Some(FileMode::Regular),
+            new_mode: Some(FileMode::Regular),
+        }],
+    )
+    .unwrap();
+    repo.store_commit(&commit).unwrap();
+    repo.set_branch_head("main", &commit.hash).unwrap();
+    commit.hash
+}
+
+fn write_sync_conflict_fixture(dir: &Path) {
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "before\n<<<<<<< tester-branch\nours\n=======\ntheirs\n>>>>>>> main\nafter\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".oak/SYNC_HEAD"),
+        "main\ntester-branch\nparenthead\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".oak/SYNC_STATE"),
+        r#"{"merged_manifest_hash":"merged123","conflict_paths":["tracked.txt"]}"#,
+    )
+    .unwrap();
+}
+
 fn json_stdout(out: &Output) -> Value {
     assert!(
         out.status.success(),
@@ -57,6 +139,7 @@ fn status_json_contains_expected_fields_and_full_description() {
 
     let json = json_stdout(&oak(dir, &["status", "--json"]));
 
+    assert_eq!(json["schema_version"], 1);
     assert_eq!(json["branch_description"], desc);
     assert_eq!(json["branch_status"], "open");
     assert_eq!(json["parent"], "main");
@@ -98,6 +181,7 @@ fn info_json_contains_repo_branch_and_progress_metadata() {
 
     let json = json_stdout(&oak(dir, &["info", "--json"]));
 
+    assert_eq!(json["schema_version"], 1);
     assert!(json["branch"].as_str().unwrap().starts_with("tester-"));
     assert_eq!(json["branch_description"], desc);
     assert_eq!(json["parent"], "main");
@@ -118,6 +202,210 @@ fn info_json_contains_repo_branch_and_progress_metadata() {
 }
 
 #[test]
+fn conflict_status_json_inspects_checkout_sync_state() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    write_sync_conflict_fixture(dir);
+
+    let json = json_stdout(&oak(dir, &["conflict", "status", "--json"]));
+
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["context"], "checkout");
+    assert_eq!(json["in_progress"], true);
+    assert_eq!(json["kind"], "sync");
+    assert_eq!(json["conflict_paths"][0], "tracked.txt");
+    assert_eq!(json["recommended_next_commands"][0], "oak pull --continue");
+    assert_eq!(json["state"]["sync_head"]["parent_branch"], "main");
+    assert_eq!(json["state"]["sync_head"]["branch"], "tester-branch");
+    assert_eq!(
+        json["state"]["sync_state"]["merged_manifest_hash"],
+        "merged123"
+    );
+}
+
+#[test]
+fn conflict_show_json_reports_marker_state() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    write_sync_conflict_fixture(dir);
+
+    let json = json_stdout(&oak(dir, &["conflict", "show", "--json"]));
+
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["context"], "checkout");
+    assert_eq!(json["conflicts"][0]["path"], "tracked.txt");
+    assert_eq!(json["conflicts"][0]["recorded"], true);
+    assert_eq!(json["conflicts"][0]["exists"], true);
+    assert_eq!(json["conflicts"][0]["has_conflict_markers"], true);
+    assert_eq!(json["conflicts"][0]["resolution_state"], "unresolved");
+    assert_eq!(json["conflicts"][0]["can_take"], true);
+}
+
+#[test]
+fn conflict_take_ours_rewrites_checkout_marker_file() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    write_sync_conflict_fixture(dir);
+
+    let out = oak(dir, &["conflict", "take", "tracked.txt", "--ours"]);
+
+    assert!(
+        out.status.success(),
+        "command failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "before\nours\nafter\n"
+    );
+
+    let json = json_stdout(&oak(dir, &["conflict", "show", "--json"]));
+    assert_eq!(json["conflicts"][0]["has_conflict_markers"], false);
+    assert_eq!(
+        json["conflicts"][0]["resolution_state"],
+        "resolved_or_binary"
+    );
+    assert_eq!(json["conflicts"][0]["can_take"], false);
+}
+
+#[test]
+fn conflict_take_ours_uses_recorded_blob_when_content_contains_separator_line() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-marker"])
+        .status
+        .success());
+    let ours = "Title\n=======\nours body\n";
+    std::fs::write(dir.join("tracked.txt"), ours).unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_with_tracked_txt(dir, base, "theirs\n");
+    std::fs::write(dir.join(".oak/MERGE_HEAD"), "main\nfeature-marker").unwrap();
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "<<<<<<< ours\nTitle\n=======\nours body\n=======\ntheirs\n>>>>>>> theirs\n",
+    )
+    .unwrap();
+
+    let out = oak(dir, &["conflict", "take", "tracked.txt", "--ours"]);
+
+    assert!(
+        out.status.success(),
+        "command failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("Re-derived 'tracked.txt' from recorded conflict state"),
+        "expected recorded-state fallback warning, got stderr:\n{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        ours
+    );
+}
+
+#[test]
+fn conflict_take_ours_uses_recorded_blob_when_content_contains_theirs_marker_line() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-theirs-marker"])
+        .status
+        .success());
+    let ours = "ours\n";
+    std::fs::write(dir.join("tracked.txt"), ours).unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_with_tracked_txt(dir, base, ">>>>>>> weird content\nB\n");
+    std::fs::write(dir.join(".oak/MERGE_HEAD"), "main\nfeature-theirs-marker").unwrap();
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "<<<<<<< ours\nours\n=======\n>>>>>>> weird content\nB\n>>>>>>> main\n",
+    )
+    .unwrap();
+
+    let out = oak(dir, &["conflict", "take", "tracked.txt", "--ours"]);
+
+    assert!(
+        out.status.success(),
+        "command failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("Re-derived 'tracked.txt' from recorded conflict state"),
+        "expected recorded-state fallback warning, got stderr:\n{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        ours
+    );
+}
+
+#[test]
+fn conflict_take_ours_preserves_cleanly_merged_theirs_hunks() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    setup_hunk_conflict(dir);
+
+    let out = oak(dir, &["conflict", "take", "tracked.txt", "--ours"]);
+
+    assert!(
+        out.status.success(),
+        "command failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "A ours\nB theirs\nC ours\n"
+    );
+}
+
+#[test]
+fn conflict_take_theirs_preserves_cleanly_merged_ours_hunks() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    setup_hunk_conflict(dir);
+
+    let out = oak(dir, &["conflict", "take", "tracked.txt", "--theirs"]);
+
+    assert!(
+        out.status.success(),
+        "command failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "A ours\nB theirs\nC theirs\n"
+    );
+}
+
+fn setup_hunk_conflict(dir: &Path) {
+    std::fs::write(dir.join("tracked.txt"), "A base\nB base\nC base\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    let base = seed_local_main_from_current_head(dir);
+
+    assert!(oak(dir, &["switch", "-c", "feature-hunks"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "A ours\nB base\nC ours\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    advance_main_with_tracked_txt(dir, base, "A base\nB theirs\nC theirs\n");
+    std::fs::write(dir.join(".oak/MERGE_HEAD"), "main\nfeature-hunks").unwrap();
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "A ours\nB theirs\n<<<<<<< feature-hunks\nC ours\n=======\nC theirs\n>>>>>>> main\n",
+    )
+    .unwrap();
+}
+
+#[test]
 fn agent_state_json_contains_regular_preflight_state() {
     let temp = fixture_repo();
     let dir = temp.path();
@@ -125,12 +413,196 @@ fn agent_state_json_contains_regular_preflight_state() {
 
     let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
 
+    assert_eq!(json["schema_version"], 1);
     assert_eq!(json["context"], "checkout");
     assert!(json["branch"].as_str().unwrap().starts_with("tester-"));
     assert_eq!(json["dirty"], true);
     assert_eq!(json["changes"][0]["path"], "tracked.txt");
     assert_eq!(json["recommended_next_commands"][0], "oak commit");
+    assert_eq!(json["local_parent_head"], Value::Null);
+    assert_eq!(json["remote_parent_head"], Value::Null);
+    assert_eq!(json["remote_parent_fetched_at"], Value::Null);
+    assert_eq!(json["current_branch_pushed_head"], Value::Null);
+    assert_eq!(json["current_branch_push_checked"], false);
+    assert_eq!(json["refresh_requested"], false);
+    assert_eq!(json["refresh_supported"], true);
+    assert_eq!(json["refresh_errors"].as_array().unwrap().len(), 0);
+    assert_eq!(json["needs_pull"], false);
+    assert_eq!(json["needs_push"], true);
+    assert_eq!(json["can_finish"], true);
+    assert_eq!(json["blocking_reason"], Value::Null);
+    assert_eq!(json["finish_eligible"], true);
     assert_eq!(json["mount"], Value::Null);
+}
+
+#[tokio::test]
+async fn agent_state_refresh_uses_remote_branch_head_for_push_state() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let branch = current_branch(dir);
+    let head = seed_local_main_from_current_head(dir).to_string();
+    let server = MockServer::start().await;
+
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "agent-json")
+        .unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/agent-json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": head,
+            "name": "agent-json",
+            "is_public": true,
+            "owner": "oak"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/oak/agent-json/branches/{branch}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": head
+        })))
+        .mount(&server)
+        .await;
+
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json", "--refresh"]));
+
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["current_branch_pushed_head"], head);
+    assert_eq!(json["current_branch_push_checked"], true);
+    assert_eq!(json["refresh_requested"], true);
+    assert_eq!(json["refresh_supported"], true);
+    assert_eq!(json["refresh_errors"].as_array().unwrap().len(), 0);
+    assert_eq!(json["needs_push"], false);
+    assert_eq!(json["unpushed_commit_count"], 0);
+    assert!(!json["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|cmd| cmd == "oak push"));
+}
+
+#[tokio::test]
+async fn agent_state_refresh_degrades_when_remote_errors() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let branch = current_branch(dir);
+    seed_local_main_from_current_head(dir);
+    let server = MockServer::start().await;
+
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "agent-json")
+        .unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/agent-json"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/oak/agent-json/branches/{branch}")))
+        .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+        .mount(&server)
+        .await;
+
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json", "--refresh"]));
+
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["context"], "checkout");
+    assert_eq!(json["refresh_requested"], true);
+    assert_eq!(json["refresh_supported"], true);
+    assert_eq!(json["current_branch_push_checked"], false);
+    assert_eq!(json["remote_parent_head"], Value::Null);
+    let errors = json["refresh_errors"].as_array().unwrap();
+    assert!(errors
+        .iter()
+        .any(|e| e.as_str().unwrap().contains("remote_parent_head")));
+    assert!(errors
+        .iter()
+        .any(|e| e.as_str().unwrap().contains("current_branch_pushed_head")));
+}
+
+#[test]
+fn agent_state_json_reports_finish_eligibility() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["context"], "checkout");
+    assert_eq!(json["dirty"], false);
+    assert_eq!(json["unpushed_commit_count"], 0);
+    assert_eq!(json["blocking_reason"], Value::Null);
+    assert_eq!(json["can_finish"], true);
+    assert_eq!(json["finish_eligible"], true);
+}
+
+#[test]
+fn finish_desc_file_json_finishes_clean_unpushed_zero_branch() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    let desc_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(desc_file.path(), "Ship final task\n\nDetails").unwrap();
+
+    let json = json_stdout(&oak(
+        dir,
+        &[
+            "finish",
+            "--desc-file",
+            desc_file.path().to_str().unwrap(),
+            "--json",
+        ],
+    ));
+
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["context"], "checkout");
+    assert_eq!(json["branch_description"], "Ship final task\n\nDetails");
+    assert_eq!(json["committed"], false);
+    assert_eq!(json["pushed"], false);
+    assert_eq!(json["description_synced"], false);
+    assert_eq!(json["unpushed_before"], 0);
+    assert_eq!(json["unpushed_after"], 0);
+}
+
+#[test]
+fn finish_rejects_empty_description_before_push() {
+    let temp = fixture_repo();
+
+    let out = oak(temp.path(), &["finish", "--desc", "   "]);
+
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("oak finish requires a non-empty"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn agent_state_json_error_uses_structured_envelope() {
+    let temp = tempfile::TempDir::new().unwrap();
+
+    let out = oak(temp.path(), &["agent", "state", "--json"]);
+
+    assert!(!out.status.success());
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["error"]["code"], "repo_not_found");
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Repository not found"));
+    assert_eq!(json["error"]["conflict_paths"].as_array().unwrap().len(), 0);
+    assert_eq!(json["error"]["recommended_next_commands"][0], "oak init");
 }
 
 #[test]
@@ -167,6 +639,104 @@ fn branch_list_json_defaults_from_bare_branch_command() {
 
     let bare = json_stdout(&oak(temp.path(), &["branch", "--json"]));
     assert_eq!(bare, json);
+}
+
+#[test]
+fn diff_json_summarizes_working_tree_changes() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
+    std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+
+    let json = json_stdout(&oak(dir, &["diff", "--json"]));
+
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["kind"], "working_tree_diff");
+    assert_eq!(json["changed_file_count"], 2);
+    let files = json["changed_files"].as_array().unwrap();
+    assert!(files.iter().any(|f| {
+        f["path"] == "tracked.txt" && f["status"] == "modified" && f["stats_available"] == true
+    }));
+    assert!(files
+        .iter()
+        .any(|f| f["path"] == "new.txt" && f["status"] == "added"));
+    assert_eq!(json["recommended_next_commands"][0], "oak diff --print");
+}
+
+#[test]
+fn branch_diff_and_review_json_include_changed_files_and_lineage() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-json"]).status.success());
+    std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let diff = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-json",
+            "--against",
+            "main",
+            "--json",
+        ],
+    ));
+
+    assert_eq!(diff["schema_version"], 1);
+    assert_eq!(diff["branch"], "feature-json");
+    assert_eq!(diff["against"], "main");
+    assert_eq!(diff["changed_file_count"], 1);
+    assert_eq!(diff["changed_files"][0]["path"], "tracked.txt");
+    assert_eq!(diff["changed_files"][0]["status"], "modified");
+    assert_eq!(diff["merge_lineage_evidence"]["branch_parent"], "main");
+    assert!(diff["branch_head"].as_str().unwrap().len() >= 40);
+
+    let review = json_stdout(&oak(dir, &["branch", "review", "feature-json", "--json"]));
+    assert_eq!(review["schema_version"], 1);
+    assert_eq!(review["changed_file_count"], 1);
+    assert!(review["merge_preview"].is_null());
+    assert!(review["files_identical_to_against"]["available"]
+        .as_bool()
+        .unwrap());
+}
+
+#[test]
+fn branch_review_merge_preview_json_predicts_local_conflicts() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-conflict"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_with_tracked_txt(dir, base, "main\n");
+
+    let review = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "review",
+            "feature-conflict",
+            "--merge-preview",
+            "--json",
+        ],
+    ));
+
+    let preview = &review["merge_preview"];
+    assert_eq!(preview["schema_version"], 1);
+    assert_eq!(preview["prediction_available"], true);
+    assert_eq!(preview["clean"], false);
+    assert_eq!(preview["conflict_file_count"], 1);
+    assert_eq!(preview["conflict_files"][0]["path"], "tracked.txt");
+    assert_eq!(preview["conflict_files"][0]["conflict_type"], "content");
+
+    let dry_run = json_stdout(&oak(dir, &["merge", "--dry-run", "--json"]));
+    assert_eq!(dry_run["schema_version"], 1);
+    assert_eq!(dry_run["branch"], current_branch(dir));
+    assert_eq!(dry_run["conflict_file_count"], 1);
 }
 
 #[test]

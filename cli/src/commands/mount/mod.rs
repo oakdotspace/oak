@@ -93,7 +93,7 @@ fn dest_slug(dest: &Path) -> String {
 
 /// Look up the mount config from a destination directory; errors with a
 /// helpful message if the destination isn't a known mount.
-pub(super) fn config_for_dest(dest: &Path) -> Result<(MountConfig, std::path::PathBuf)> {
+pub(crate) fn config_for_dest(dest: &Path) -> Result<(MountConfig, std::path::PathBuf)> {
     let id = lookup_id_for(dest)?.ok_or_else(|| {
         OakError::Server(format!(
             "no mount registered for '{}'. Run `oak mount <organization>/<repo>` first.",
@@ -1082,7 +1082,7 @@ fn dirty_overlay_summary(summary: &DirtyOverlayJson) -> String {
 }
 
 #[derive(Debug, Serialize)]
-struct MountContextJson {
+pub(crate) struct MountContextJson {
     id: String,
     mount_point: String,
     repo: MountRepoJson,
@@ -1128,6 +1128,7 @@ struct MountInfoJson {
 
 #[derive(Debug, Serialize)]
 pub struct MountFinishJson {
+    schema_version: u32,
     repo: MountRepoJson,
     remote_url: String,
     mount_point: String,
@@ -1144,7 +1145,7 @@ pub struct MountFinishJson {
     unpushed_after: usize,
 }
 
-fn mount_context_json(cfg: &MountConfig) -> MountContextJson {
+pub(crate) fn mount_context_json(cfg: &MountConfig) -> MountContextJson {
     MountContextJson {
         id: cfg.id.clone(),
         mount_point: cfg.mount_point.display().to_string(),
@@ -1162,7 +1163,7 @@ fn mount_context_json(cfg: &MountConfig) -> MountContextJson {
     }
 }
 
-fn overlay_status_changes(overlay: &OverlayMeta) -> Vec<output::StatusChangeJson> {
+pub(crate) fn overlay_status_changes(overlay: &OverlayMeta) -> Vec<output::StatusChangeJson> {
     let mut changes = Vec::new();
     let mut dirty: Vec<_> = overlay.dirty.keys().cloned().collect();
     dirty.sort();
@@ -1212,7 +1213,7 @@ fn overlay_status_porcelain(overlay: &OverlayMeta) {
     }
 }
 
-fn mount_progress_state(state_dir: &Path) -> Result<output::ProgressStateJson> {
+pub(crate) fn mount_progress_state(state_dir: &Path) -> Result<output::ProgressStateJson> {
     let Some(sync) = load_sync_state(state_dir)? else {
         return Ok(output::ProgressStateJson::default());
     };
@@ -1227,7 +1228,7 @@ fn mount_progress_state(state_dir: &Path) -> Result<output::ProgressStateJson> {
     })
 }
 
-fn branch_snapshot(
+pub(crate) fn branch_snapshot(
     cache: &SqliteRepository,
     cfg: &MountConfig,
 ) -> Result<(
@@ -1510,45 +1511,8 @@ pub fn log_json(dest: &Path, limit: Option<usize>) -> Result<()> {
     output::print_json(&json)
 }
 
-pub fn agent_state_json(dest: &Path) -> Result<()> {
-    let (cfg, state_dir) = config_for_dest(dest)?;
-    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
-    let overlay = load_overlay_meta(&state_dir)?;
-    let changes = overlay_status_changes(&overlay);
-    let progress_state = mount_progress_state(&state_dir)?;
-    let (branch, branch_description, _parent, head, _branch_status) =
-        branch_snapshot(&cache, &cfg)?;
-    let unpushed = state::unpushed_commit_count(&state_dir);
-    let dirty = !changes.is_empty();
-    let mut next = Vec::new();
-    if progress_state.in_progress {
-        next.extend(progress_state.next_commands.clone());
-    } else if dirty {
-        next.push("oak commit".to_string());
-        next.push("oak push".to_string());
-    } else if unpushed > 0 {
-        next.push("oak push".to_string());
-    } else {
-        next.push("oak mount finish --desc-file <file>".to_string());
-    }
-    output::print_json(&output::AgentStateJson {
-        context: "mount".to_string(),
-        repo_owner: Some(cfg.owner.clone()),
-        repo_name: Some(cfg.repo.clone()),
-        remote_url: Some(cfg.remote_url.clone()),
-        branch,
-        branch_description_present: branch_description
-            .as_deref()
-            .is_some_and(|d| !d.trim().is_empty()),
-        branch_description,
-        head,
-        dirty,
-        changes,
-        unpushed_commit_count: unpushed,
-        progress_state,
-        recommended_next_commands: next,
-        mount: Some(serde_json::json!(mount_context_json(&cfg))),
-    })
+pub fn agent_state_json(dest: &Path, refresh: bool) -> Result<()> {
+    output::print_json(&crate::work_state::mount_agent_state_json(dest, refresh)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1983,6 +1947,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
         .map(|h| h.to_string());
     let unpushed_after = state::unpushed_commit_count(&state_dir);
     let result = MountFinishJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
         repo: MountRepoJson {
             spec: format!("{}/{}", cfg.owner, cfg.repo),
             owner: cfg.owner.clone(),

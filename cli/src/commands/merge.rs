@@ -396,8 +396,8 @@ pub(crate) fn create_conflict_content(
 // Conflict markers — kept as concat!() of two halves so that this very file
 // (which contains the find_conflict_markers scanner below) doesn't trip its
 // own naive substring check. The compiler still folds these to constants.
-const OURS_MARKER: &str = concat!("<<<<", "<<<");
-const THEIRS_MARKER: &str = concat!(">>>>", ">>>");
+pub(crate) const OURS_MARKER: &str = concat!("<<<<", "<<<");
+pub(crate) const THEIRS_MARKER: &str = concat!(">>>>", ">>>");
 
 /// Find the LCA manifest between two branches by walking commit parent chains.
 /// When the parent branch is `main` (which has no local branch row), pass its

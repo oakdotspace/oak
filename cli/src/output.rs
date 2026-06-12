@@ -114,8 +114,86 @@ pub fn print_json<T: Serialize>(value: &T) -> oak_core::Result<()> {
     Ok(())
 }
 
+pub fn print_json_error_envelope(value: &JsonErrorEnvelope) -> oak_core::Result<()> {
+    print_json(value)
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonErrorEnvelope {
+    pub schema_version: u32,
+    pub error: JsonErrorBody,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonErrorBody {
+    pub code: String,
+    pub message: String,
+    pub conflict_paths: Vec<String>,
+    pub recommended_next_commands: Vec<String>,
+}
+
+impl JsonErrorEnvelope {
+    pub fn from_error(err: &oak_core::OakError) -> Self {
+        Self::from_error_with_path(err, None)
+    }
+
+    pub fn from_error_with_path(err: &oak_core::OakError, cwd: Option<&std::path::Path>) -> Self {
+        let (code, recommended_next_commands): (&str, Vec<String>) = match err {
+            oak_core::OakError::RepoNotFound => (
+                "repo_not_found",
+                vec!["oak init".to_string(), "oak clone <repo>".to_string()],
+            ),
+            oak_core::OakError::RepoLocked => {
+                ("repo_locked", vec!["oak status --json".to_string()])
+            }
+            oak_core::OakError::MergeInProgress => (
+                "merge_in_progress",
+                vec![
+                    "oak merge --continue".to_string(),
+                    "oak merge --abort".to_string(),
+                ],
+            ),
+            oak_core::OakError::MergeConflict(_) | oak_core::OakError::ConflictDetected => (
+                "conflict_detected",
+                vec![
+                    "oak conflict status --json".to_string(),
+                    "oak conflict show --json".to_string(),
+                    "oak pull --continue".to_string(),
+                    "oak pull --abort".to_string(),
+                ],
+            ),
+            oak_core::OakError::UncommittedChanges | oak_core::OakError::DirtyWorkingTree(_) => {
+                ("dirty_worktree", vec!["oak status --json".to_string()])
+            }
+            oak_core::OakError::InvalidArgument(_) | oak_core::OakError::InvalidPath(_) => {
+                ("invalid_argument", Vec::new())
+            }
+            oak_core::OakError::Http(_)
+            | oak_core::OakError::Server(_)
+            | oak_core::OakError::R2(_)
+            | oak_core::OakError::RemoteRepoNotFound(_)
+            | oak_core::OakError::RemoteRepoAlreadyExists(_) => {
+                ("remote_error", vec!["oak status --json".to_string()])
+            }
+            _ => ("error", Vec::new()),
+        };
+        JsonErrorEnvelope {
+            schema_version: crate::work_state::SCHEMA_VERSION,
+            error: JsonErrorBody {
+                code: code.to_string(),
+                message: err.to_string(),
+                conflict_paths: cwd
+                    .map(crate::work_state::conflict_paths_for_path)
+                    .unwrap_or_default(),
+                recommended_next_commands,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct StatusJson {
+    pub schema_version: u32,
     pub branch: Option<String>,
     pub branch_description: Option<String>,
     pub parent: Option<String>,
@@ -130,6 +208,7 @@ pub struct StatusJson {
 
 #[derive(Debug, Serialize)]
 pub struct InfoJson {
+    pub schema_version: u32,
     pub branch: Option<String>,
     pub branch_description: Option<String>,
     pub parent: Option<String>,
@@ -154,6 +233,7 @@ pub struct ProgressStateJson {
 
 #[derive(Debug, Serialize)]
 pub struct AgentStateJson {
+    pub schema_version: u32,
     pub context: String,
     pub repo_owner: Option<String>,
     pub repo_name: Option<String>,
@@ -162,11 +242,25 @@ pub struct AgentStateJson {
     pub branch_description: Option<String>,
     pub branch_description_present: bool,
     pub head: Option<String>,
+    pub local_parent_head: Option<String>,
+    pub remote_parent_head: Option<String>,
+    pub remote_parent_fetched_at: Option<String>,
+    pub current_branch_pushed_head: Option<String>,
+    pub current_branch_push_checked: bool,
+    pub refresh_requested: bool,
+    pub refresh_supported: bool,
+    pub refresh_errors: Vec<String>,
+    pub needs_pull: bool,
+    pub needs_push: bool,
+    pub can_finish: bool,
     pub dirty: bool,
     pub changes: Vec<StatusChangeJson>,
     pub unpushed_commit_count: usize,
     pub progress_state: ProgressStateJson,
     pub recommended_next_commands: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocking_reason: Option<String>,
+    pub finish_eligible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mount: Option<serde_json::Value>,
 }

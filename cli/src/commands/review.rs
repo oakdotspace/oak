@@ -1,0 +1,682 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
+
+use oak_core::{
+    three_way_merge_manifests, ChangeType, DiffLine, FileChange, FileDiff, Hash, Manifest,
+    ManifestEntry, MergeConflict, OakError, Repository, Result, DEFAULT_BRANCH,
+};
+use serde::Serialize;
+
+use crate::output;
+
+const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
+const MAX_STAT_BYTES: usize = 1024 * 1024;
+const IDENTICAL_SAMPLE_LIMIT: usize = 50;
+
+#[derive(Debug, Serialize)]
+struct DiffJson {
+    schema_version: u32,
+    kind: &'static str,
+    branch: Option<String>,
+    against: Option<String>,
+    branch_head: Option<String>,
+    parent: Option<String>,
+    changed_file_count: usize,
+    changed_files: Vec<FileSummaryJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_identical_to_against: Option<IdenticalFilesJson>,
+    merge_lineage_evidence: LineageJson,
+    caveats: Vec<String>,
+    recommended_next_commands: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReviewJson {
+    schema_version: u32,
+    branch: String,
+    against: String,
+    branch_head: Option<String>,
+    parent: Option<String>,
+    changed_file_count: usize,
+    changed_files: Vec<FileSummaryJson>,
+    files_identical_to_against: IdenticalFilesJson,
+    merge_lineage_evidence: LineageJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge_preview: Option<MergePreviewJson>,
+    caveats: Vec<String>,
+    recommended_next_commands: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct MergePreviewJson {
+    schema_version: u32,
+    branch: String,
+    parent: Option<String>,
+    branch_head: Option<String>,
+    parent_head: Option<String>,
+    prediction_available: bool,
+    prediction_method: &'static str,
+    clean: Option<bool>,
+    conflict_file_count: usize,
+    conflict_files: Vec<ConflictFileJson>,
+    changed_file_count: Option<usize>,
+    changed_files: Vec<FileSummaryJson>,
+    merge_lineage_evidence: LineageJson,
+    caveats: Vec<String>,
+    recommended_next_commands: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct FileSummaryJson {
+    path: String,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_path: Option<String>,
+    additions: Option<usize>,
+    deletions: Option<usize>,
+    binary_or_large: bool,
+    stats_available: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct IdenticalFilesJson {
+    available: bool,
+    against: String,
+    count: usize,
+    files_sample: Vec<String>,
+    caveats: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct LineageJson {
+    branch_parent: Option<String>,
+    branch_own_head: Option<String>,
+    branch_effective_head: Option<String>,
+    against_head: Option<String>,
+    comparison_head: Option<String>,
+    comparison_source: String,
+    fork_point: Option<String>,
+    branch_commit_count: usize,
+    caveats: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ConflictFileJson {
+    path: String,
+    conflict_type: &'static str,
+}
+
+struct BranchComparison {
+    parent: Option<String>,
+    branch_own_head: Option<Hash>,
+    branch_head: Option<Hash>,
+    against_head: Option<Hash>,
+    comparison_head: Option<Hash>,
+    comparison_source: String,
+    fork_point: Option<Hash>,
+    branch_commit_count: usize,
+    branch_manifest: Manifest,
+    comparison_manifest: Manifest,
+    caveats: Vec<String>,
+}
+
+pub fn branch_diff_json(path: &Path, branch: &str, against: &str) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let comparison = branch_comparison(repo.as_ref(), branch, against)?;
+    let changes = comparison
+        .comparison_manifest
+        .diff(&comparison.branch_manifest);
+    let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
+    let identical = identical_files(
+        &comparison.branch_manifest,
+        &comparison.comparison_manifest,
+        against,
+    );
+    let mut caveats = comparison.caveats.clone();
+    caveats.push(
+        "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
+    );
+
+    output::print_json(&DiffJson {
+        schema_version: SCHEMA_VERSION,
+        kind: "branch_diff",
+        branch: Some(branch.to_string()),
+        against: Some(against.to_string()),
+        branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
+        parent: comparison.parent.clone(),
+        changed_file_count: changed_files.len(),
+        changed_files,
+        files_identical_to_against: Some(identical),
+        merge_lineage_evidence: lineage_json(&comparison),
+        caveats,
+        recommended_next_commands: vec![
+            format!("oak branch review {branch} --merge-preview --json"),
+            format!("oak switch {branch}"),
+        ],
+    })
+}
+
+pub fn branch_review_json(
+    path: &Path,
+    branch: &str,
+    merge_preview: bool,
+    against: &str,
+) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let comparison = branch_comparison(repo.as_ref(), branch, against)?;
+    let changes = comparison
+        .comparison_manifest
+        .diff(&comparison.branch_manifest);
+    let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
+    let preview = if merge_preview {
+        Some(merge_preview_for_branch(repo.as_ref(), branch)?)
+    } else {
+        None
+    };
+    let mut caveats = comparison.caveats.clone();
+    caveats.push(
+        "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
+    );
+
+    let mut recommended = Vec::new();
+    if !merge_preview {
+        recommended.push(format!("oak branch review {branch} --merge-preview --json"));
+    }
+    recommended.push(format!("oak switch {branch}"));
+    recommended.push("oak merge --dry-run --json".to_string());
+
+    output::print_json(&ReviewJson {
+        schema_version: SCHEMA_VERSION,
+        branch: branch.to_string(),
+        against: against.to_string(),
+        branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
+        parent: comparison.parent.clone(),
+        changed_file_count: changed_files.len(),
+        changed_files,
+        files_identical_to_against: identical_files(
+            &comparison.branch_manifest,
+            &comparison.comparison_manifest,
+            against,
+        ),
+        merge_lineage_evidence: lineage_json(&comparison),
+        merge_preview: preview,
+        caveats,
+        recommended_next_commands: recommended,
+    })
+}
+
+pub fn worktree_diff_json(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let filters = crate::commands::diff::resolve_filters(path, &ctx.work_tree, paths)?;
+    let (changes, head, branch) =
+        crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+    let changes = crate::commands::diff::filter_changes(changes, &filters);
+    let changed_files = summarize_worktree_changes(repo.as_ref(), &ctx.work_tree, &changes)?;
+    let dirty = !changed_files.is_empty();
+    let mut recommended = Vec::new();
+    if dirty {
+        recommended.push("oak diff --print".to_string());
+        recommended.push("oak commit".to_string());
+    } else {
+        recommended.push("oak status --json".to_string());
+    }
+
+    output::print_json(&DiffJson {
+        schema_version: SCHEMA_VERSION,
+        kind: "working_tree_diff",
+        branch,
+        against: Some("HEAD".to_string()),
+        branch_head: head.as_ref().map(ToString::to_string),
+        parent: None,
+        changed_file_count: changed_files.len(),
+        changed_files,
+        files_identical_to_against: None,
+        merge_lineage_evidence: LineageJson {
+            branch_parent: None,
+            branch_own_head: head.as_ref().map(ToString::to_string),
+            branch_effective_head: head.as_ref().map(ToString::to_string),
+            against_head: head.as_ref().map(ToString::to_string),
+            comparison_head: head.as_ref().map(ToString::to_string),
+            comparison_source: "working_tree_vs_head".to_string(),
+            fork_point: None,
+            branch_commit_count: 0,
+            caveats: Vec::new(),
+        },
+        caveats: vec![
+            "Working-tree diff was computed from local filesystem state only.".to_string(),
+        ],
+        recommended_next_commands: recommended,
+    })
+}
+
+pub fn merge_preview_current_json(path: &Path) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let branch = repo
+        .get_current_branch_name()?
+        .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
+    let preview = merge_preview_for_branch(repo.as_ref(), &branch)?;
+    output::print_json(&preview)
+}
+
+fn merge_preview_for_branch(repo: &dyn Repository, branch: &str) -> Result<MergePreviewJson> {
+    let branch_row = repo
+        .get_branch(branch)?
+        .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?;
+    let parent = branch_row.parent_branch.clone();
+    let branch_head = crate::commands::commit::resolve_effective_head(repo, branch)?;
+    let branch_manifest = manifest_for_head(repo, branch_head.as_ref())?;
+    let parent_head = match parent.as_deref() {
+        Some(name) => repo.get_branch_head(name)?,
+        None => None,
+    };
+    let branch_commit_count = repo.count_commits_for_branch(branch)?;
+    let comparison = branch_comparison(repo, branch, parent.as_deref().unwrap_or(DEFAULT_BRANCH))?;
+    let mut caveats = comparison.caveats.clone();
+    caveats.push("No remote fetch was performed; conflict prediction uses only local commits, manifests, and blobs.".to_string());
+
+    let Some(parent_name) = parent.as_deref() else {
+        return Ok(unavailable_merge_preview(
+            branch,
+            parent,
+            branch_head,
+            parent_head,
+            comparison,
+            "branch has no parent",
+            caveats,
+        ));
+    };
+    let Some(parent_head_hash) = parent_head.as_ref() else {
+        caveats.push(format!(
+            "Parent '{parent_name}' has no local head; remote conflict prediction is unavailable."
+        ));
+        return Ok(unavailable_merge_preview(
+            branch,
+            parent,
+            branch_head,
+            parent_head,
+            comparison,
+            "parent head unavailable locally",
+            caveats,
+        ));
+    };
+
+    let parent_manifest = manifest_for_head(repo, Some(parent_head_hash))?;
+    let base_manifest = crate::commands::merge::find_lca_manifest_with_parent(
+        repo,
+        branch,
+        parent_name,
+        Some(parent_head_hash),
+    )?;
+    let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
+    let conflicts =
+        predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, parent_name)?;
+    let merged_manifest = Manifest::new(outcome.clean_entries);
+    let changes = parent_manifest.diff(&merged_manifest);
+    let changed_files = summarize_manifest_changes(repo, &changes)?;
+    let clean = conflicts.is_empty();
+    let recommended = if clean {
+        vec!["oak merge".to_string()]
+    } else {
+        vec!["oak pull".to_string(), "oak merge".to_string()]
+    };
+
+    Ok(MergePreviewJson {
+        schema_version: SCHEMA_VERSION,
+        branch: branch.to_string(),
+        parent,
+        branch_head: branch_head.as_ref().map(ToString::to_string),
+        parent_head: parent_head.as_ref().map(ToString::to_string),
+        prediction_available: true,
+        prediction_method: "local_manifest_three_way",
+        clean: Some(clean),
+        conflict_file_count: conflicts.len(),
+        conflict_files: conflicts,
+        changed_file_count: Some(changed_files.len()),
+        changed_files,
+        merge_lineage_evidence: lineage_json_with_count(&comparison, branch_commit_count),
+        caveats,
+        recommended_next_commands: recommended,
+    })
+}
+
+fn unavailable_merge_preview(
+    branch: &str,
+    parent: Option<String>,
+    branch_head: Option<Hash>,
+    parent_head: Option<Hash>,
+    comparison: BranchComparison,
+    reason: &str,
+    mut caveats: Vec<String>,
+) -> MergePreviewJson {
+    caveats.push(reason.to_string());
+    MergePreviewJson {
+        schema_version: SCHEMA_VERSION,
+        branch: branch.to_string(),
+        parent,
+        branch_head: branch_head.as_ref().map(ToString::to_string),
+        parent_head: parent_head.as_ref().map(ToString::to_string),
+        prediction_available: false,
+        prediction_method: "local_manifest_three_way",
+        clean: None,
+        conflict_file_count: 0,
+        conflict_files: Vec::new(),
+        changed_file_count: None,
+        changed_files: Vec::new(),
+        merge_lineage_evidence: lineage_json(&comparison),
+        caveats,
+        recommended_next_commands: vec!["oak fetch".to_string(), "oak pull".to_string()],
+    }
+}
+
+fn branch_comparison(
+    repo: &dyn Repository,
+    branch: &str,
+    against: &str,
+) -> Result<BranchComparison> {
+    let branch_row = repo
+        .get_branch(branch)?
+        .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?;
+    let branch_own_head = repo.get_branch_head(branch)?;
+    let branch_head = crate::commands::commit::resolve_effective_head(repo, branch)?;
+    let branch_manifest = manifest_for_head(repo, branch_head.as_ref())?;
+    let against_head = repo.get_branch_head(against)?;
+    let commits = repo.get_commits_for_branch(branch)?;
+    let fork_head = commits.first().and_then(|c| c.parent_hash.clone());
+    let (comparison_head, comparison_source, mut caveats) = if against_head.is_some() {
+        (
+            against_head.clone(),
+            format!("local_branch_head:{against}"),
+            Vec::new(),
+        )
+    } else if let Some(fork) = fork_head.clone() {
+        (
+            Some(fork),
+            "branch_first_commit_parent_fallback".to_string(),
+            vec![format!(
+                "Against branch '{against}' has no local head; compared against the first branch commit's parent instead."
+            )],
+        )
+    } else {
+        (
+            None,
+            "empty_tree_fallback".to_string(),
+            vec![format!(
+                "Against branch '{against}' has no local head and no branch fork point was found; compared against the empty tree."
+            )],
+        )
+    };
+    if against == DEFAULT_BRANCH && against_head.is_none() {
+        caveats.push("Local main may be absent because Oak treats main as server-owned; this command does not fetch it.".to_string());
+    }
+    let comparison_manifest = manifest_for_head(repo, comparison_head.as_ref())?;
+    let fork_point = match (branch_head.as_ref(), comparison_head.as_ref()) {
+        (Some(branch_head), Some(comparison_head)) => {
+            first_common_ancestor(repo, branch_head, comparison_head)?
+        }
+        _ => None,
+    };
+
+    Ok(BranchComparison {
+        parent: branch_row.parent_branch,
+        branch_own_head,
+        branch_head,
+        against_head,
+        comparison_head,
+        comparison_source,
+        fork_point,
+        branch_commit_count: commits.len(),
+        branch_manifest,
+        comparison_manifest,
+        caveats,
+    })
+}
+
+fn manifest_for_head(repo: &dyn Repository, head: Option<&Hash>) -> Result<Manifest> {
+    let Some(head) = head else {
+        return Ok(Manifest::empty());
+    };
+    let commit = repo
+        .get_commit(head)?
+        .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
+    Ok(repo
+        .get_manifest(&commit.manifest_hash)?
+        .unwrap_or_else(Manifest::empty))
+}
+
+fn summarize_manifest_changes(
+    repo: &dyn Repository,
+    changes: &[FileChange],
+) -> Result<Vec<FileSummaryJson>> {
+    changes
+        .iter()
+        .map(|change| {
+            let old_bytes = bytes_for_hash(repo, change.old_blob_hash.as_ref())?;
+            let new_bytes = bytes_for_hash(repo, change.new_blob_hash.as_ref())?;
+            Ok(file_summary(
+                change,
+                old_bytes.as_deref(),
+                new_bytes.as_deref(),
+            ))
+        })
+        .collect()
+}
+
+fn summarize_worktree_changes(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    changes: &[FileChange],
+) -> Result<Vec<FileSummaryJson>> {
+    changes
+        .iter()
+        .map(|change| {
+            let old_bytes = bytes_for_hash(repo, change.old_blob_hash.as_ref())?;
+            let new_bytes = match change.change_type {
+                ChangeType::Deleted => None,
+                _ => Some(fs::read(work_tree.join(&change.path)).unwrap_or_default()),
+            };
+            Ok(file_summary(
+                change,
+                old_bytes.as_deref(),
+                new_bytes.as_deref(),
+            ))
+        })
+        .collect()
+}
+
+fn bytes_for_hash(repo: &dyn Repository, hash: Option<&Hash>) -> Result<Option<Vec<u8>>> {
+    let Some(hash) = hash else {
+        return Ok(None);
+    };
+    Ok(repo.get_blob(hash)?.map(|b| b.content))
+}
+
+fn file_summary(
+    change: &FileChange,
+    old_bytes: Option<&[u8]>,
+    new_bytes: Option<&[u8]>,
+) -> FileSummaryJson {
+    let (additions, deletions, binary_or_large, stats_available) =
+        line_stats(old_bytes.unwrap_or(&[]), new_bytes.unwrap_or(&[]));
+    FileSummaryJson {
+        path: change.path.clone(),
+        status: output::change_type_name(change.change_type),
+        old_path: change.old_path.clone(),
+        additions,
+        deletions,
+        binary_or_large,
+        stats_available,
+    }
+}
+
+fn line_stats(old_bytes: &[u8], new_bytes: &[u8]) -> (Option<usize>, Option<usize>, bool, bool) {
+    if old_bytes.len() > MAX_STAT_BYTES || new_bytes.len() > MAX_STAT_BYTES {
+        return (None, None, true, false);
+    }
+    let (Ok(old), Ok(new)) = (
+        std::str::from_utf8(old_bytes),
+        std::str::from_utf8(new_bytes),
+    ) else {
+        return (None, None, true, false);
+    };
+    let diff = FileDiff::new("", old, new);
+    let additions = diff
+        .lines
+        .iter()
+        .filter(|line| matches!(line, DiffLine::Added(_)))
+        .count();
+    let deletions = diff
+        .lines
+        .iter()
+        .filter(|line| matches!(line, DiffLine::Removed(_)))
+        .count();
+    (Some(additions), Some(deletions), false, true)
+}
+
+fn identical_files(
+    branch_manifest: &Manifest,
+    against_manifest: &Manifest,
+    against: &str,
+) -> IdenticalFilesJson {
+    let against_by_path: HashMap<&str, &ManifestEntry> = against_manifest
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let mut files = Vec::new();
+    for entry in &branch_manifest.entries {
+        if let Some(other) = against_by_path.get(entry.path.as_str()) {
+            if other.blob_hash == entry.blob_hash && other.mode == entry.mode {
+                files.push(entry.path.clone());
+            }
+        }
+    }
+    files.sort();
+    let count = files.len();
+    files.truncate(IDENTICAL_SAMPLE_LIMIT);
+    IdenticalFilesJson {
+        available: true,
+        against: against.to_string(),
+        count,
+        files_sample: files,
+        caveats: vec![format!(
+            "files_sample is capped at {IDENTICAL_SAMPLE_LIMIT} paths."
+        )],
+    }
+}
+
+fn predict_conflicts(
+    repo: &dyn Repository,
+    base_manifest: &Manifest,
+    conflicts: Vec<MergeConflict>,
+    branch_name: &str,
+    parent_name: &str,
+) -> Result<Vec<ConflictFileJson>> {
+    let mut predicted = Vec::new();
+    for MergeConflict {
+        path,
+        branch_entry,
+        parent_entry,
+    } in conflicts
+    {
+        match (branch_entry, parent_entry) {
+            (Some(be), Some(pe)) => {
+                let branch_bytes = bytes_for_hash(repo, Some(&be.blob_hash))?.unwrap_or_default();
+                let parent_bytes = bytes_for_hash(repo, Some(&pe.blob_hash))?.unwrap_or_default();
+                let base_text = base_manifest
+                    .get(&path)
+                    .and_then(|entry| bytes_for_hash(repo, Some(&entry.blob_hash)).ok().flatten())
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_default();
+                match (
+                    String::from_utf8(branch_bytes),
+                    String::from_utf8(parent_bytes),
+                ) {
+                    (Ok(branch_text), Ok(parent_text)) => {
+                        let merged = crate::commands::merge::create_conflict_content(
+                            &base_text,
+                            &branch_text,
+                            &parent_text,
+                            branch_name,
+                            parent_name,
+                        );
+                        if crate::commands::merge::content_has_conflict_markers(&merged) {
+                            predicted.push(ConflictFileJson {
+                                path,
+                                conflict_type: "content",
+                            });
+                        }
+                    }
+                    _ => predicted.push(ConflictFileJson {
+                        path,
+                        conflict_type: "binary",
+                    }),
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => predicted.push(ConflictFileJson {
+                path,
+                conflict_type: "modify_delete",
+            }),
+            (None, None) => {}
+        }
+    }
+    predicted.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(predicted)
+}
+
+fn first_common_ancestor(repo: &dyn Repository, left: &Hash, right: &Hash) -> Result<Option<Hash>> {
+    let left_ancestors = collect_ancestors(repo, left)?;
+    let right_ancestors: HashSet<String> = collect_ancestors(repo, right)?
+        .into_iter()
+        .map(|hash| hash.to_string())
+        .collect();
+    Ok(left_ancestors
+        .into_iter()
+        .find(|hash| right_ancestors.contains(&hash.to_string())))
+}
+
+fn collect_ancestors(repo: &dyn Repository, head: &Hash) -> Result<Vec<Hash>> {
+    let mut out = Vec::new();
+    let mut queue = VecDeque::from([head.clone()]);
+    let mut seen = HashSet::new();
+    while let Some(hash) = queue.pop_front() {
+        if !seen.insert(hash.to_string()) {
+            continue;
+        }
+        out.push(hash.clone());
+        if let Some(commit) = repo.get_commit(&hash)? {
+            if let Some(parent) = commit.parent_hash {
+                queue.push_back(parent);
+            }
+            if let Some(merge_parent) = commit.merge_parent_hash {
+                queue.push_back(merge_parent);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn lineage_json(comparison: &BranchComparison) -> LineageJson {
+    lineage_json_with_count(comparison, comparison.branch_commit_count)
+}
+
+fn lineage_json_with_count(
+    comparison: &BranchComparison,
+    branch_commit_count: usize,
+) -> LineageJson {
+    LineageJson {
+        branch_parent: comparison.parent.clone(),
+        branch_own_head: comparison.branch_own_head.as_ref().map(ToString::to_string),
+        branch_effective_head: comparison.branch_head.as_ref().map(ToString::to_string),
+        against_head: comparison.against_head.as_ref().map(ToString::to_string),
+        comparison_head: comparison.comparison_head.as_ref().map(ToString::to_string),
+        comparison_source: comparison.comparison_source.clone(),
+        fork_point: comparison.fork_point.as_ref().map(ToString::to_string),
+        branch_commit_count,
+        caveats: comparison.caveats.clone(),
+    }
+}

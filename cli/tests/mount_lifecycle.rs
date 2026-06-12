@@ -690,12 +690,23 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     assert!(log[0]["hash"].as_str().unwrap().len() >= 40);
 
     output::begin_capture();
-    mount::agent_state_json(dest).unwrap();
+    mount::agent_state_json(dest, false).unwrap();
     let state: Value = serde_json::from_str(&output::end_capture()).unwrap();
     assert_eq!(state["context"], "mount");
     assert_eq!(state["mount"]["repo"]["name"], "myrepo");
     assert_eq!(state["unpushed_commit_count"], 1);
     assert_eq!(state["recommended_next_commands"][0], "oak push");
+
+    output::begin_capture();
+    mount::agent_state_json(dest, true).unwrap();
+    let refreshed: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(refreshed["refresh_requested"], true);
+    assert_eq!(refreshed["refresh_supported"], false);
+    assert_eq!(refreshed["current_branch_push_checked"], false);
+    assert!(refreshed["refresh_errors"][0]
+        .as_str()
+        .unwrap()
+        .contains("not supported inside mounts"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -712,6 +723,7 @@ async fn mount_finish_json_reports_result_and_ends() {
     let result = mount::finish_json(dest, "finish json work").await.unwrap();
     let json = serde_json::to_value(result).unwrap();
 
+    assert_eq!(json["schema_version"], 1);
     assert_eq!(json["repo"]["spec"], "oak/myrepo");
     assert_eq!(json["virtual_branch"], cfg.virtual_branch);
     assert_eq!(json["committed"], true);

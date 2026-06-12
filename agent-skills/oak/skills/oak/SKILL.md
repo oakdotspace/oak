@@ -63,10 +63,14 @@ oak switch                 # pick a branch interactively (avoid in headless agen
 oak switch my-feature      # switch to an existing branch
 oak desc --file /tmp/desc  # set THIS branch's description (the merge message)
 oak desc --file -          # same, reading description text from stdin
+oak finish --desc-file /tmp/desc # desc + commit-if-needed + push; inside mounts also ends
 oak merge                  # merge the current branch into main
+oak conflict status --json # inspect merge/pull conflict state
+oak conflict show --json   # inspect conflicted paths
+oak conflict take path --ours   # choose one side for a checkout conflict
 
 oak mount list --json      # machine-readable active mount inventory
-oak mount finish [path] --desc-file /tmp/desc # mount: desc + commit-if-needed + push + end
+oak mount finish [path] --desc-file /tmp/desc # path-based mount finalization
 ```
 
 Piped output is compact by design: `oak log` (non-TTY) prints one line per
@@ -107,14 +111,24 @@ be an existing Oak organization slug, including a user's personal organization.
 
 For automation, prefer structured surfaces: `oak status --porcelain` for a
 stable compact status stream, `oak status --json` for full machine-readable
-status, `oak info --json` for repo metadata, `oak log --json` for history,
-`oak branch --json` / `oak branch list --json` for branch inventory, and
-`oak mount list --json` for active mount inventory. `oak status --json`,
-`oak status --porcelain`, `oak info --json`, and `oak log --json` apply to
-regular checkouts, not inside mounts. To finalize mounted work, prefer
-`oak mount finish [path] --desc-file <file>` from the space root or any path
-inside the mount; it sets the description, commits dirty overlay work if
-needed, pushes, and ends the mount.
+status, `oak info --json` for repo metadata, `oak agent state --json` for
+agent preflight state, `oak agent state --json --refresh` when you explicitly
+want remote freshness fields, `oak log --json` for history, `oak branch
+--json` / `oak branch list --json` for branch inventory, and `oak mount list
+--json` for active mount inventory. `oak status --json`, `oak
+status --porcelain`, `oak info --json`, and `oak log --json` apply to regular
+checkouts and mounts. To finalize work, prefer `oak finish --desc-file <file>`
+from inside a checkout or mount; inside mounts it delegates to mount
+finalization and ends the mount. From outside a mount, use `oak mount finish
+[path] --desc-file <file>`.
+
+When `oak pull`, `oak merge`, or `oak finish --json` reports a conflict, run
+`oak conflict status --json` first, then `oak conflict show --json` for
+per-path facts. In regular checkouts, `oak conflict take <path> --ours` and
+`oak conflict take <path> --theirs` resolve a path by choosing one side inside
+each marker block while preserving already-merged hunks.
+Do not invent a JSON patch flow; edit files normally or take a side, then run
+the recommended `oak pull --continue` or `oak merge --continue`.
 
 ## Going further
 

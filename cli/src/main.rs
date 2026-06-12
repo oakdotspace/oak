@@ -78,6 +78,14 @@ enum Commands {
         /// Abort a merge in progress
         #[arg(long)]
         abort: bool,
+
+        /// Preview the merge locally without pushing, fetching, or changing files
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Emit machine-readable JSON for --dry-run
+        #[arg(long)]
+        json: bool,
     },
 
     /// Switch to a branch or detach HEAD at a commit. With no name, pick a
@@ -120,6 +128,21 @@ enum Commands {
         file: Option<String>,
     },
 
+    /// Commit dirty work if needed, push, and sync the branch description.
+    Finish {
+        /// Branch description to save before finishing.
+        #[arg(long, conflicts_with = "desc_file")]
+        desc: Option<String>,
+
+        /// Read branch description from a UTF-8 file, or '-' for stdin.
+        #[arg(long = "desc-file", value_name = "FILE")]
+        desc_file: Option<String>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Manage branches
     Branch {
         /// Emit machine-readable JSON. With no subcommand, lists branches.
@@ -134,6 +157,12 @@ enum Commands {
     Agent {
         #[command(subcommand)]
         action: AgentCommands,
+    },
+
+    /// Inspect and mechanically resolve in-progress conflicts
+    Conflict {
+        #[command(subcommand)]
+        action: ConflictCommands,
     },
 
     /// Detach HEAD at a specific commit (full hash or unique prefix)
@@ -161,6 +190,10 @@ enum Commands {
         /// Limit the diff to these files or directories (repo paths,
         /// absolute, or relative to the current directory)
         paths: Vec<PathBuf>,
+
+        /// Emit machine-readable JSON summary
+        #[arg(long)]
+        json: bool,
 
         /// Print the diff to stdout instead of opening the interactive browser
         #[arg(long)]
@@ -488,6 +521,34 @@ enum BranchCommands {
         json: bool,
     },
 
+    /// Show a checkout-free diff summary for a branch
+    Diff {
+        /// Branch name
+        name: String,
+
+        /// Branch to compare against
+        #[arg(long, default_value = "main")]
+        against: String,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show checkout-free branch review evidence
+    Review {
+        /// Branch name
+        name: String,
+
+        /// Include local merge conflict prediction
+        #[arg(long)]
+        merge_preview: bool,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Rename a branch
     Rename {
         /// Existing branch name
@@ -505,6 +566,41 @@ enum AgentCommands {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+
+        /// Refresh remote freshness fields before printing JSON.
+        #[arg(long)]
+        refresh: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConflictCommands {
+    /// Summarize any in-progress merge, pull sync, or mount pull conflict.
+    Status {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show per-path facts for any in-progress conflict.
+    Show {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Resolve one checkout conflict marker file by taking one side.
+    Take {
+        /// Repo-relative, cwd-relative, or absolute path to a conflicted file.
+        path: PathBuf,
+
+        /// Keep this branch's side of every marker block.
+        #[arg(long, conflicts_with = "theirs")]
+        ours: bool,
+
+        /// Keep the parent/remote side of every marker block.
+        #[arg(long)]
+        theirs: bool,
     },
 }
 
@@ -876,10 +972,16 @@ fn init_logging(always_enable: bool) {
 fn command_outputs_structured(command: &Commands) -> bool {
     match command {
         Commands::Status { json, porcelain } => *json || *porcelain,
-        Commands::Log { json, .. } | Commands::Info { json } => *json,
+        Commands::Log { json, .. } | Commands::Info { json } | Commands::Diff { json, .. } => *json,
+        Commands::Merge { dry_run, json, .. } => *dry_run && *json,
+        Commands::Finish { json, .. } => *json,
         Commands::Agent {
-            action: AgentCommands::State { json },
+            action: AgentCommands::State { json, .. },
         } => *json,
+        Commands::Conflict { action } => matches!(
+            action,
+            ConflictCommands::Status { json: true } | ConflictCommands::Show { json: true }
+        ),
         Commands::Branch { json, action } => {
             *json
                 || matches!(
@@ -887,6 +989,48 @@ fn command_outputs_structured(command: &Commands) -> bool {
                     Some(
                         BranchCommands::List { json: true }
                             | BranchCommands::Show { json: true, .. }
+                            | BranchCommands::Diff { json: true, .. }
+                            | BranchCommands::Review { json: true, .. }
+                    )
+                )
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        Commands::Mount {
+            action:
+                Some(MountCommands::List { json: true } | MountCommands::Finish { json: true, .. }),
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+fn command_outputs_json_error_envelope(command: &Commands) -> bool {
+    match command {
+        Commands::Status { json: true, .. }
+        | Commands::Log { json: true, .. }
+        | Commands::Info { json: true }
+        | Commands::Diff { json: true, .. }
+        | Commands::Finish { json: true, .. } => true,
+        Commands::Merge {
+            dry_run: true,
+            json: true,
+            ..
+        } => true,
+        Commands::Agent {
+            action: AgentCommands::State { json: true, .. },
+        } => true,
+        Commands::Conflict {
+            action: ConflictCommands::Status { json: true } | ConflictCommands::Show { json: true },
+        } => true,
+        Commands::Branch { json, action } => {
+            *json
+                || matches!(
+                    action,
+                    Some(
+                        BranchCommands::List { json: true }
+                            | BranchCommands::Show { json: true, .. }
+                            | BranchCommands::Diff { json: true, .. }
+                            | BranchCommands::Review { json: true, .. }
                     )
                 )
         }
@@ -925,7 +1069,11 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
     }
 }
 
-fn read_desc_input(description: Option<String>, file: Option<String>) -> oak_core::Result<String> {
+fn read_desc_input(
+    command: &str,
+    description: Option<String>,
+    file: Option<String>,
+) -> oak_core::Result<String> {
     match (description, file) {
         (Some(description), None) => Ok(description),
         (None, Some(file)) if file == "-" => {
@@ -934,12 +1082,12 @@ fn read_desc_input(description: Option<String>, file: Option<String>) -> oak_cor
             Ok(description)
         }
         (None, Some(file)) => std::fs::read_to_string(file).map_err(oak_core::OakError::Io),
-        (None, None) => Err(oak_core::OakError::InvalidArgument(
-            "oak desc requires a description or --file <file>".to_string(),
-        )),
-        (Some(_), Some(_)) => Err(oak_core::OakError::InvalidArgument(
-            "oak desc accepts either a description or --file, not both".to_string(),
-        )),
+        (None, None) => Err(oak_core::OakError::InvalidArgument(format!(
+            "{command} requires a description or description file"
+        ))),
+        (Some(_), Some(_)) => Err(oak_core::OakError::InvalidArgument(format!(
+            "{command} accepts either a description or description file, not both"
+        ))),
     }
 }
 
@@ -971,6 +1119,7 @@ fn main() {
     // for it to avoid a redundant prompt.
     let skip_version_notice = matches!(cli.command, Commands::Upgrade { .. });
     let skip_version_notice = skip_version_notice || command_outputs_structured(&cli.command);
+    let json_error_envelope = command_outputs_json_error_envelope(&cli.command);
     // The `WorktreeCreate` hook must emit nothing on stdout but the worktree
     // path, and `WorktreeRemove` runs at session teardown — a stray "new
     // version available" line would corrupt the hook output, so suppress the
@@ -1007,8 +1156,32 @@ fn main() {
             }
         }
 
-        Commands::Merge { r#continue, abort } => {
-            rt.block_on(commands::merge::run(&cwd, r#continue, abort))
+        Commands::Merge {
+            r#continue,
+            abort,
+            dry_run,
+            json,
+        } => {
+            if dry_run {
+                if !json {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak merge --dry-run` currently requires --json".to_string(),
+                    ))
+                } else if r#continue || abort {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak merge --dry-run` cannot be combined with --continue or --abort"
+                            .to_string(),
+                    ))
+                } else {
+                    commands::review::merge_preview_current_json(&cwd)
+                }
+            } else if json {
+                Err(oak_core::OakError::InvalidArgument(
+                    "`oak merge --json` requires --dry-run".to_string(),
+                ))
+            } else {
+                rt.block_on(commands::merge::run(&cwd, r#continue, abort))
+            }
         }
 
         Commands::Switch {
@@ -1055,7 +1228,7 @@ fn main() {
             rt.block_on(commands::branch::close_branch(&cwd, &name))
         }
         Commands::Desc { description, file } => {
-            read_desc_input(description, file).and_then(|description| {
+            read_desc_input("oak desc", description, file).and_then(|description| {
                 if let Some(dest) = mount_dest_for_cwd(&cwd) {
                     // Inside a mount, set the description on the virtual branch
                     // in the mount cache db (and best-effort-push it to the
@@ -1068,6 +1241,25 @@ fn main() {
                 }
             })
         }
+        Commands::Finish {
+            desc,
+            desc_file,
+            json,
+        } => read_desc_input("oak finish", desc, desc_file).and_then(|description| {
+            if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                if json {
+                    rt.block_on(commands::mount::finish_json(&dest, &description))
+                        .and_then(|result| output::print_json(&result))
+                } else {
+                    rt.block_on(commands::mount::finish(&dest, &description))
+                }
+            } else if json {
+                rt.block_on(commands::finish::run_json(&cwd, &description))
+                    .and_then(|result| output::print_json(&result))
+            } else {
+                rt.block_on(commands::finish::run(&cwd, &description))
+            }
+        }),
         Commands::Branch { json, action } => match action {
             None => {
                 if json {
@@ -1093,6 +1285,32 @@ fn main() {
                     commands::branch::show_branch(&cwd, &name)
                 }
             }
+            Some(BranchCommands::Diff {
+                name,
+                against,
+                json: diff_json,
+            }) => {
+                if json || diff_json {
+                    commands::review::branch_diff_json(&cwd, &name, &against)
+                } else {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak branch diff` currently requires --json".to_string(),
+                    ))
+                }
+            }
+            Some(BranchCommands::Review {
+                name,
+                merge_preview,
+                json: review_json,
+            }) => {
+                if json || review_json {
+                    commands::review::branch_review_json(&cwd, &name, merge_preview, "main")
+                } else {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak branch review` currently requires --json".to_string(),
+                    ))
+                }
+            }
             Some(BranchCommands::Rename { old_name, new_name }) => {
                 if json {
                     Err(oak_core::OakError::InvalidArgument(
@@ -1104,15 +1322,98 @@ fn main() {
             }
         },
         Commands::Agent { action } => match action {
-            AgentCommands::State { json } => {
+            AgentCommands::State { json, refresh } => {
                 if !json {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak agent state` currently requires --json".to_string(),
                     ))
                 } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                    commands::mount::agent_state_json(&dest)
+                    commands::mount::agent_state_json(&dest, refresh)
                 } else {
-                    commands::status::run_agent_state_json(&cwd)
+                    rt.block_on(commands::status::run_agent_state_json(&cwd, refresh))
+                }
+            }
+        },
+        Commands::Conflict { action } => match action {
+            ConflictCommands::Status { json } => {
+                if !json {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak conflict status` currently requires --json".to_string(),
+                    ))
+                } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                    {
+                        commands::conflict::status_mount(&dest)
+                    }
+                    #[cfg(not(any(
+                        target_os = "macos",
+                        target_os = "linux",
+                        target_os = "windows"
+                    )))]
+                    {
+                        let _ = dest;
+                        commands::conflict::status_checkout(&cwd)
+                    }
+                } else {
+                    commands::conflict::status_checkout(&cwd)
+                }
+            }
+            ConflictCommands::Show { json } => {
+                if !json {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak conflict show` currently requires --json".to_string(),
+                    ))
+                } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                    {
+                        commands::conflict::show_mount(&dest)
+                    }
+                    #[cfg(not(any(
+                        target_os = "macos",
+                        target_os = "linux",
+                        target_os = "windows"
+                    )))]
+                    {
+                        let _ = dest;
+                        commands::conflict::show_checkout(&cwd)
+                    }
+                } else {
+                    commands::conflict::show_checkout(&cwd)
+                }
+            }
+            ConflictCommands::Take { path, ours, theirs } => {
+                let side = match (ours, theirs) {
+                    (true, false) => Some(commands::conflict::TakeSide::Ours),
+                    (false, true) => Some(commands::conflict::TakeSide::Theirs),
+                    _ => None,
+                };
+                if let Some(side) = side {
+                    if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                        #[cfg(any(
+                            target_os = "macos",
+                            target_os = "linux",
+                            target_os = "windows"
+                        ))]
+                        {
+                            commands::conflict::take_mount(&dest, &path, side)
+                        }
+                        #[cfg(not(any(
+                            target_os = "macos",
+                            target_os = "linux",
+                            target_os = "windows"
+                        )))]
+                        {
+                            let _ = dest;
+                            commands::conflict::take_checkout(&cwd, &path, side)
+                        }
+                    } else {
+                        commands::conflict::take_checkout(&cwd, &path, side)
+                    }
+                } else {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak conflict take` requires exactly one of --ours or --theirs"
+                            .to_string(),
+                    ))
                 }
             }
         },
@@ -1124,9 +1425,22 @@ fn main() {
             force,
         } => commands::restore::run(&cwd, &paths, source.as_deref(), force),
 
-        Commands::Diff { paths, print, stat } => {
+        Commands::Diff {
+            paths,
+            json,
+            print,
+            stat,
+        } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                commands::mount::diff(&dest, print, &paths, stat)
+                if json {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak diff --json` is not supported inside mounts yet".to_string(),
+                    ))
+                } else {
+                    commands::mount::diff(&dest, print, &paths, stat)
+                }
+            } else if json {
+                commands::review::worktree_diff_json(&cwd, &paths)
             } else if print || stat {
                 commands::diff::run(&cwd, &paths, stat)
             } else {
@@ -1439,20 +1753,22 @@ fn main() {
                     dest,
                     desc_file,
                     json,
-                }) => read_desc_input(None, Some(desc_file)).and_then(|description| {
-                    let target = dest.unwrap_or_else(|| cwd.clone());
-                    let abs_dest = if target.is_absolute() {
-                        target
-                    } else {
-                        cwd.join(target)
-                    };
-                    if json {
-                        rt.block_on(commands::mount::finish_json(&abs_dest, &description))
-                            .and_then(|result| output::print_json(&result))
-                    } else {
-                        rt.block_on(commands::mount::finish(&abs_dest, &description))
-                    }
-                }),
+                }) => read_desc_input("oak mount finish", None, Some(desc_file)).and_then(
+                    |description| {
+                        let target = dest.unwrap_or_else(|| cwd.clone());
+                        let abs_dest = if target.is_absolute() {
+                            target
+                        } else {
+                            cwd.join(target)
+                        };
+                        if json {
+                            rt.block_on(commands::mount::finish_json(&abs_dest, &description))
+                                .and_then(|result| output::print_json(&result))
+                        } else {
+                            rt.block_on(commands::mount::finish(&abs_dest, &description))
+                        }
+                    },
+                ),
                 Some(MountCommands::End { dest, force }) => match dest {
                     Some(dest) => {
                         let abs_dest = if dest.is_absolute() {
@@ -1553,7 +1869,14 @@ fn main() {
     };
 
     if let Err(e) = result {
-        output::error(&e.to_string());
+        if json_error_envelope {
+            let envelope = output::JsonErrorEnvelope::from_error_with_path(&e, Some(&cwd));
+            if let Err(print_err) = output::print_json_error_envelope(&envelope) {
+                output::error(&print_err.to_string());
+            }
+        } else {
+            output::error(&e.to_string());
+        }
         std::process::exit(exit_code(&e));
     }
 
@@ -1625,13 +1948,19 @@ fn print_help() {
     print_cmd("info", "--json", "Show repo/branch metadata", GREEN);
     print_cmd(
         "agent state",
-        "--json",
+        "--json [--refresh]",
         "Show agent-oriented preflight state",
         GREEN,
     );
     print_cmd(
+        "conflict",
+        "status|show --json",
+        "Inspect in-progress conflict state",
+        GREEN,
+    );
+    print_cmd(
         "diff",
-        "[PATHS] [--print] [--stat]",
+        "[PATHS] [--json|--print|--stat]",
         "Browse working-tree changes vs HEAD",
         GREEN,
     );
@@ -1656,8 +1985,8 @@ fn print_help() {
     print_group("Branches", YELLOW);
     print_cmd(
         "branch",
-        "[list|show|rename] [--json]",
-        "List, inspect, or rename branches",
+        "[list|show|diff|review|rename] [--json]",
+        "List, inspect, review, or rename branches",
         YELLOW,
     );
     print_cmd(
@@ -1667,10 +1996,16 @@ fn print_help() {
         YELLOW,
     );
     print_cmd("desc", "DESC", "Set current branch description", YELLOW);
+    print_cmd(
+        "finish",
+        "--desc TEXT [--json]",
+        "Commit, push, and sync description",
+        YELLOW,
+    );
     print_cmd("close", "[NAME]", "Close a branch", YELLOW);
     print_cmd(
         "merge",
-        "[--continue|--abort]",
+        "[--continue|--abort|--dry-run --json]",
         "Merge current branch into its parent",
         YELLOW,
     );
