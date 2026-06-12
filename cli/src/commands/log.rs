@@ -60,7 +60,11 @@ pub fn run(
     // commits carry their original branch_name. This walk matches what
     // `oak status` and `oak commit` see at HEAD.
     let commits = match &branch_name {
-        Some(name) => walk_history_from_branch(repo.as_ref(), name, walk_cap)?,
+        Some(name) => {
+            let walk = walk_history_from_branch(repo.as_ref(), name, walk_cap)?;
+            warn_if_history_missing(&walk);
+            walk.commits
+        }
         None => {
             let mut all = repo.get_all_commits()?;
             all.reverse();
@@ -160,7 +164,11 @@ pub fn run_json(
     let walk_cap = if filtering { None } else { limit };
 
     let commits = match &branch_name {
-        Some(name) => walk_history_from_branch(repo.as_ref(), name, walk_cap)?,
+        Some(name) => {
+            let walk = walk_history_from_branch(repo.as_ref(), name, walk_cap)?;
+            warn_if_history_missing(&walk);
+            walk.commits
+        }
         None => {
             let mut all = repo.get_all_commits()?;
             all.reverse();
@@ -202,17 +210,31 @@ pub fn run_json(
 /// `cap` bounds how many commits are collected — callers that only display
 /// `n` commits pass `n + 1` so they learn whether more history exists without
 /// paying for a full walk.
-fn walk_history_from_branch(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HistoryWalkStop {
+    Complete,
+    CapReached,
+    MissingCommit(Hash),
+}
+
+pub(crate) struct HistoryWalk {
+    pub(crate) commits: Vec<Commit>,
+    pub(crate) stop: HistoryWalkStop,
+}
+
+pub(crate) fn walk_history_from_branch(
     repo: &dyn Repository,
     branch_name: &str,
     cap: Option<usize>,
-) -> Result<Vec<Commit>> {
+) -> Result<HistoryWalk> {
     let head = resolve_effective_head(repo, branch_name)?;
     let mut commits = Vec::new();
     let mut seen: HashSet<Hash> = HashSet::new();
     let mut cur = head;
+    let mut stop = HistoryWalkStop::Complete;
     while let Some(hash) = cur {
         if cap.is_some_and(|cap| commits.len() >= cap) {
+            stop = HistoryWalkStop::CapReached;
             break;
         }
         if !seen.insert(hash.clone()) {
@@ -224,21 +246,27 @@ fn walk_history_from_branch(
                 commits.push(commit);
             }
             None => {
-                // Commit in parent chain is missing from local storage — stop
-                // the walk rather than erroring.  This can happen when the
-                // branch head was pinned to a server commit that was never
-                // downloaded (e.g. after a clone of an empty repo that later
-                // received pushes before the first `oak pull`).  Run
-                // `oak pull` to bring local storage up to date.
-                output::warning(&format!(
-                    "History truncated: commit {} not in local storage (run 'oak pull' to sync)",
-                    &hash.0[..12.min(hash.0.len())]
-                ));
+                stop = HistoryWalkStop::MissingCommit(hash);
                 break;
             }
         }
     }
-    Ok(commits)
+    Ok(HistoryWalk { commits, stop })
+}
+
+pub(crate) fn warn_if_history_missing(walk: &HistoryWalk) {
+    let HistoryWalkStop::MissingCommit(hash) = &walk.stop else {
+        return;
+    };
+    // Commit in parent chain is missing from local storage — stop the walk
+    // rather than erroring. This can happen when the branch head was pinned to
+    // a server commit that was never downloaded (e.g. after a clone of an empty
+    // repo that later received pushes before the first `oak pull`). Run
+    // `oak pull` to bring local storage up to date.
+    output::warning(&format!(
+        "History truncated: commit {} not in local storage (run 'oak pull' to sync)",
+        hash.short()
+    ));
 }
 
 /// Normalize CLI path filters to repo-root-relative paths so arguments remain

@@ -11,7 +11,7 @@ use std::path::Path;
 
 use oak_cli::commands::mount;
 use oak_cli::output;
-use oak_core::{Branch, BranchStatus, ManifestEntry, MetadataKey};
+use oak_core::{Branch, BranchStatus, Hash, ManifestEntry, MetadataKey};
 use oak_core::{Repository, SqliteRepository};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -39,6 +39,14 @@ fn build_mount(dest: &Path) -> std::path::PathBuf {
 }
 
 fn build_mount_with_remote(dest: &Path, remote_url: &str) -> std::path::PathBuf {
+    build_mount_with_remote_and_parent(dest, remote_url, None)
+}
+
+fn build_mount_with_remote_and_parent(
+    dest: &Path,
+    remote_url: &str,
+    base_parent: Option<Hash>,
+) -> std::path::PathBuf {
     isolated_root();
     let id = uuid::Uuid::new_v4().simple().to_string();
     let state_dir = mount::state::state_dir_for(&id).unwrap();
@@ -77,7 +85,7 @@ fn build_mount_with_remote(dest: &Path, remote_url: &str) -> std::path::PathBuf 
     let base_commit_hash = cache
         .put_commit(
             "main".into(),
-            None,
+            base_parent,
             None,
             manifest_hash,
             "tester".into(),
@@ -306,6 +314,77 @@ fn log_and_diff_succeed_when_clean() {
     // than trying to open the interactive browser.
     mount::log(dest, Some(10)).expect("log on a clean mount should succeed");
     mount::diff(dest, true, &[], false).expect("diff on a clean mount should succeed");
+}
+
+#[test]
+fn log_walks_from_virtual_head_even_when_cached_commit_is_on_main() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let missing_parent = Hash::from_hex(&"1".repeat(64)).unwrap();
+    let _state_dir =
+        build_mount_with_remote_and_parent(dest, "https://oak.example", Some(missing_parent));
+
+    output::begin_capture();
+    mount::log(dest, Some(10)).expect("log should walk from the virtual branch head");
+    let out = output::end_capture();
+    assert!(
+        out.contains("initial"),
+        "log should include the base commit: {out}"
+    );
+    assert!(
+        out.contains("(older history not cached in this mount)"),
+        "log should explain the mount cache boundary: {out}"
+    );
+
+    output::begin_capture();
+    mount::log_json(dest, Some(10)).expect("JSON log should walk from the virtual branch head");
+    let log: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(log.as_array().unwrap().len(), 1);
+    assert_eq!(log[0]["branch"], "main");
+    assert_eq!(log[0]["description_or_subject"], "initial");
+}
+
+#[test]
+fn log_reports_empty_mount_history() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    cache.delete_branch(&cfg.virtual_branch).unwrap();
+
+    output::begin_capture();
+    mount::log(dest, Some(10)).expect("empty mount log should not error");
+    let out = output::end_capture();
+    assert!(out.contains("No commits yet"), "got: {out}");
+
+    output::begin_capture();
+    mount::log_json(dest, Some(10)).expect("empty JSON mount log should not error");
+    let log: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert!(log.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn explicit_mount_log_limit_does_not_print_truncation_notes() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let missing_parent = Hash::from_hex(&"2".repeat(64)).unwrap();
+    let state_dir =
+        build_mount_with_remote_and_parent(dest, "https://oak.example", Some(missing_parent));
+    dirty_readme(&state_dir);
+    mount::commit(dest).unwrap();
+
+    output::begin_capture();
+    mount::log(dest, Some(1)).expect("limited log should succeed");
+    let out = output::end_capture();
+    assert!(
+        !out.contains("more commits"),
+        "explicit -n should own truncation: {out}"
+    );
+    assert!(
+        !out.contains("older history not cached"),
+        "limit stopped the walk before the cache boundary: {out}"
+    );
 }
 
 // ---------------------------------------------------------------------------
