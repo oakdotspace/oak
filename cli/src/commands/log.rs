@@ -34,7 +34,7 @@ pub fn run(
 
     let piped = !io::stdout().is_terminal();
 
-    let path_filters = normalized_path_filters(paths);
+    let path_filters = normalized_path_filters(&work_path, &ctx.work_tree, paths)?;
     let filtering = !path_filters.is_empty() || search.is_some();
 
     // Effective limit: explicit `-n` always wins; piped output defaults to
@@ -155,7 +155,7 @@ pub fn run_json(
     let repo = ctx.open()?;
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
-    let path_filters = normalized_path_filters(paths);
+    let path_filters = normalized_path_filters(path, &ctx.work_tree, paths)?;
     let filtering = !path_filters.is_empty() || search.is_some();
     let walk_cap = if filtering { None } else { limit };
 
@@ -241,12 +241,14 @@ fn walk_history_from_branch(
     Ok(commits)
 }
 
-/// Normalize CLI path filters: strip leading `./` and trailing `/` so both
-/// file paths and directory prefixes compare against repo-relative paths.
-fn normalized_path_filters(paths: &[String]) -> Vec<String> {
+/// Normalize CLI path filters to repo-root-relative paths so arguments remain
+/// cwd-relative when `oak log` is invoked from a subdirectory.
+fn normalized_path_filters(cwd: &Path, work_tree: &Path, paths: &[String]) -> Result<Vec<String>> {
     paths
         .iter()
-        .map(|p| p.trim_start_matches("./").trim_end_matches('/').to_string())
+        .map(|p| crate::pathutil::repo_relative_str(cwd, work_tree, p))
+        .map(|r| r.map(|p| p.trim_end_matches('/').to_string()))
+        .filter(|r| !matches!(r, Ok(p) if p.is_empty()))
         .collect()
 }
 
@@ -373,10 +375,10 @@ fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Result<Option<Ha
 use std::collections::HashMap;
 
 use crossterm::{
+    ExecutableCommand,
     cursor::Show,
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-    ExecutableCommand,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
     prelude::*,

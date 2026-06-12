@@ -203,8 +203,7 @@ fn desc_file_reads_multiline_markdown_exactly() {
 #[test]
 fn desc_file_dash_reads_stdin_multiline_markdown_exactly() {
     let temp = fixture_repo();
-    let description =
-        "Subject line\n\nBody with `backticks`.\n\n```md\n# fenced markdown\n```\nno trailing newline";
+    let description = "Subject line\n\nBody with `backticks`.\n\n```md\n# fenced markdown\n```\nno trailing newline";
 
     let out = oak_with_stdin(temp.path(), &["desc", "--file", "-"], description);
     assert!(out.status.success(), "desc failed: {}", stderr(&out));
@@ -359,6 +358,12 @@ fn log_filters_history_by_path() {
     // Directory prefix works the same way.
     let by_dir = stdout(&oak(dir, &["log", "src"]));
     assert_eq!(by_dir, text, "dir prefix and file filter should agree here");
+
+    let from_subdir = stdout(&oak(&dir.join("src"), &["log", "a.txt"]));
+    assert_eq!(
+        from_subdir, text,
+        "cwd-relative file filters should resolve to repo-relative paths"
+    );
 
     // No matches is said in one short line.
     let text = stdout(&oak(dir, &["log", "no/such/path"]));
