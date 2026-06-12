@@ -310,12 +310,7 @@ fn conflict_sides(
             }))
         }
         Some("sync") => {
-            let sync_head_path = ctx
-                .work_tree
-                .join(".oak/SYNC_HEAD")
-                .exists()
-                .then(|| ctx.work_tree.join(".oak/SYNC_HEAD"))
-                .unwrap_or_else(|| ctx.oak_dir.join("SYNC_HEAD"));
+            let sync_head_path = state_file_path(ctx, "SYNC_HEAD");
             let sync_head = read_sync_head(&sync_head_path)?;
             let ours = crate::commands::commit::resolve_effective_head(repo, &sync_head.branch)?;
             let theirs = match sync_head.parent_head.as_deref() {
@@ -332,6 +327,17 @@ fn conflict_sides(
             }))
         }
         _ => Ok(None),
+    }
+}
+
+/// Sidecar state files live under `.oak/` in the work tree on mount backends;
+/// fall back to the repo's oak_dir for plain checkouts.
+fn state_file_path(ctx: &crate::resolve::RepoContext, name: &str) -> std::path::PathBuf {
+    let in_tree = ctx.work_tree.join(".oak").join(name);
+    if in_tree.exists() {
+        in_tree
+    } else {
+        ctx.oak_dir.join(name)
     }
 }
 
@@ -377,18 +383,8 @@ struct ConflictSnapshot {
 fn checkout_snapshot(path: &Path) -> Result<ConflictSnapshot> {
     let ctx = crate::resolve::resolve(path)?;
     let merge_head_path = ctx.oak_dir.join("MERGE_HEAD");
-    let sync_head_path = ctx
-        .work_tree
-        .join(".oak/SYNC_HEAD")
-        .exists()
-        .then(|| ctx.work_tree.join(".oak/SYNC_HEAD"))
-        .unwrap_or_else(|| ctx.oak_dir.join("SYNC_HEAD"));
-    let sync_state_path = ctx
-        .work_tree
-        .join(".oak/SYNC_STATE")
-        .exists()
-        .then(|| ctx.work_tree.join(".oak/SYNC_STATE"))
-        .unwrap_or_else(|| ctx.oak_dir.join("SYNC_STATE"));
+    let sync_head_path = state_file_path(&ctx, "SYNC_HEAD");
+    let sync_state_path = state_file_path(&ctx, "SYNC_STATE");
 
     let mut state = ConflictStateFactsJson::default();
     let mut kind = None;

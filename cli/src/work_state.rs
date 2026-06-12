@@ -358,9 +358,7 @@ fn checkout_next_commands(
         vec!["oak commit".to_string()]
     } else if needs_push || unpushed_commit_count > 0 {
         vec!["oak push".to_string(), "oak merge".to_string()]
-    } else if local_work_commit_count > 0 {
-        vec!["oak finish --desc-file <file>".to_string()]
-    } else if finish_eligible {
+    } else if local_work_commit_count > 0 || finish_eligible {
         vec!["oak finish --desc-file <file>".to_string()]
     } else {
         vec!["oak status --json".to_string()]

@@ -255,7 +255,7 @@ mod tests {
 
     // Tree serialization rejects non-hex hashes, so use valid 64-char hex.
     fn hex_hash(seed: char) -> String {
-        std::iter::repeat(seed).take(64).collect()
+        std::iter::repeat_n(seed, 64).collect()
     }
 
     fn entry(path: &str, blob: &str) -> ManifestEntry {

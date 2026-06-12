@@ -1228,16 +1228,19 @@ pub(crate) fn mount_progress_state(state_dir: &Path) -> Result<output::ProgressS
     })
 }
 
+/// (branch, description, parent, head, status) for the mount's virtual branch.
+pub(crate) type BranchSnapshot = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 pub(crate) fn branch_snapshot(
     cache: &SqliteRepository,
     cfg: &MountConfig,
-) -> Result<(
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-)> {
+) -> Result<BranchSnapshot> {
     let branch = cache.get_branch(&cfg.virtual_branch)?;
     let head = cache
         .get_branch_head(&cfg.virtual_branch)?
@@ -2028,12 +2031,10 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
         ));
     }
 
-    if unpushed > 0 {
-        if !piped {
-            output::warning(&format!(
-                "Discarding {unpushed} unpushed commit(s) on '{branch}'."
-            ));
-        }
+    if unpushed > 0 && !piped {
+        output::warning(&format!(
+            "Discarding {unpushed} unpushed commit(s) on '{branch}'."
+        ));
     }
 
     // Windows has no out-of-process unmount (`platform_unmount` is a no-op
