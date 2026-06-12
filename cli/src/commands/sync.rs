@@ -197,65 +197,18 @@ pub(crate) async fn sync_from_parent_for_pull(
 
     if total_conflicts > 0 {
         let merged_manifest = Manifest::new(merged_entries);
-        super::merge::write_manifest_to_workdir(&lock, root, &repo, &merged_manifest)?;
-
-        // Persist the merge result itself (the manifest object plus a
-        // SYNC_STATE record of its hash and the conflicted paths). That's
-        // what lets `sync_continue` commit exactly "3-way merge result +
-        // the user's conflict resolutions" instead of snapshotting the
-        // whole working tree — which used to silently sweep every
-        // unrelated dirty file into the sync commit. Written before
-        // SYNC_HEAD so a crash between the two leaves no SYNC_STATE-less
-        // half-state behind (SYNC_HEAD is what `--continue` keys off).
-        repo.store_manifest(&merged_manifest)?;
-        let state = SyncState {
-            merged_manifest_hash: merged_manifest.hash.0.clone(),
-            conflict_paths: conflict_paths
-                .iter()
-                .chain(binary_conflict_paths.iter())
-                .cloned()
-                .collect(),
-        };
-        let state_json = serde_json::to_string_pretty(&state)
-            .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
-        fs::write(root.join(".oak/SYNC_STATE"), state_json)?;
-
-        // Save sync state (using SYNC_HEAD to distinguish from merge).
-        // The third line records the parent's HEAD at sync time so
-        // `sync --continue` can stamp it as `merge_parent_hash` on the
-        // resolved commit — that's what lets future merges of this branch
-        // back into the parent find a non-trivial LCA. Older SYNC_HEAD
-        // files (two lines) are still handled by `sync_continue` for
-        // backwards compatibility; they just produce a sync commit with
-        // merge_parent_hash = None.
-        let sync_head_path = root.join(".oak/SYNC_HEAD");
-        let sync_msg_path = root.join(".oak/SYNC_MSG");
-        let parent_head_line = parent_head
-            .as_ref()
-            .map(|h| h.0.as_str())
-            .unwrap_or_default();
-        fs::write(
-            &sync_head_path,
-            format!("{parent_name}\n{branch_name}\n{parent_head_line}"),
+        write_sync_conflict_state(
+            &lock,
+            &repo,
+            root,
+            &branch_name,
+            &parent_name,
+            parent_head.as_ref(),
+            None,
+            &merged_manifest,
+            &conflict_paths,
+            &binary_conflict_paths,
         )?;
-        fs::write(
-            &sync_msg_path,
-            format!("Sync branch '{branch_name}' from '{parent_name}'"),
-        )?;
-
-        output::warning(&format!(
-            "Sync conflict: {total_conflicts} file(s) need manual resolution"
-        ));
-        for p in &conflict_paths {
-            output::info(&format!("  CONFLICT (content): {p}"));
-        }
-        for p in &binary_conflict_paths {
-            output::info(&format!("  CONFLICT (binary): {p} - kept branch version"));
-        }
-        output::info("");
-        output::info("Fix the conflicts and then run 'oak pull --continue'");
-        output::info("To abort the sync, run 'oak pull --abort'");
-
         return Err(OakError::MergeConflict(total_conflicts));
     }
 
@@ -378,6 +331,87 @@ fn complete_sync(
     Ok(())
 }
 
+/// Persist a paused (conflicted) sync: write the conflicted tree to the
+/// working directory, record the merge result (manifest + SYNC_STATE) so
+/// `oak pull --continue` commits exactly "merge result + the user's
+/// resolutions", and write SYNC_HEAD/SYNC_MSG. Shared by the parent-sync
+/// phase of `oak pull` and the snapshot re-parent path.
+///
+/// SYNC_HEAD lines: parent branch name, branch name, the parent's HEAD at
+/// sync time (stamped as `merge_parent_hash` on the resolved commit), and —
+/// only for a re-parent — a fourth line holding the branch's old tip. The
+/// fourth line tells `sync_continue` to parent the resolved commit on the
+/// recorded parent head (re-seeding the branch there) and to stamp the old
+/// tip as `merge_parent_hash` instead, so the pre-re-parent history stays
+/// reachable. Older SYNC_HEAD files (two or three lines) keep their existing
+/// behavior.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_sync_conflict_state(
+    lock: &WorkdirLock,
+    repo: &SqliteRepository,
+    root: &Path,
+    branch_name: &str,
+    parent_name: &str,
+    parent_head: Option<&Hash>,
+    reseed_old_tip: Option<&Hash>,
+    merged_manifest: &Manifest,
+    conflict_paths: &[String],
+    binary_conflict_paths: &[String],
+) -> Result<()> {
+    super::merge::write_manifest_to_workdir(lock, root, repo, merged_manifest)?;
+
+    // Persist the merge result itself (the manifest object plus a
+    // SYNC_STATE record of its hash and the conflicted paths). That's
+    // what lets `sync_continue` commit exactly "3-way merge result +
+    // the user's conflict resolutions" instead of snapshotting the
+    // whole working tree — which used to silently sweep every
+    // unrelated dirty file into the sync commit. Written before
+    // SYNC_HEAD so a crash between the two leaves no SYNC_STATE-less
+    // half-state behind (SYNC_HEAD is what `--continue` keys off).
+    repo.store_manifest(merged_manifest)?;
+    let state = SyncState {
+        merged_manifest_hash: merged_manifest.hash.0.clone(),
+        conflict_paths: conflict_paths
+            .iter()
+            .chain(binary_conflict_paths.iter())
+            .cloned()
+            .collect(),
+    };
+    let state_json = serde_json::to_string_pretty(&state)
+        .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+    fs::write(root.join(".oak/SYNC_STATE"), state_json)?;
+
+    let sync_head_path = root.join(".oak/SYNC_HEAD");
+    let sync_msg_path = root.join(".oak/SYNC_MSG");
+    let parent_head_line = parent_head.map(|h| h.0.as_str()).unwrap_or_default();
+    let mut sync_head = format!("{parent_name}\n{branch_name}\n{parent_head_line}");
+    if let Some(old_tip) = reseed_old_tip {
+        sync_head.push('\n');
+        sync_head.push_str(old_tip.as_str());
+    }
+    fs::write(&sync_head_path, sync_head)?;
+    fs::write(
+        &sync_msg_path,
+        format!("Sync branch '{branch_name}' from '{parent_name}'"),
+    )?;
+
+    let total_conflicts = conflict_paths.len() + binary_conflict_paths.len();
+    output::warning(&format!(
+        "Sync conflict: {total_conflicts} file(s) need manual resolution"
+    ));
+    for p in conflict_paths {
+        output::info(&format!("  CONFLICT (content): {p}"));
+    }
+    for p in binary_conflict_paths {
+        output::info(&format!("  CONFLICT (binary): {p} - kept branch version"));
+    }
+    output::info("");
+    output::info("Fix the conflicts and then run 'oak pull --continue'");
+    output::info("To abort the sync, run 'oak pull --abort'");
+
+    Ok(())
+}
+
 /// Continue a sync after conflicts have been resolved.
 /// Called by `oak pull --continue`.
 pub fn sync_continue(path: &Path) -> Result<()> {
@@ -409,6 +443,15 @@ pub fn sync_continue(path: &Path) -> Result<()> {
         .ok_or_else(|| OakError::MergeFailed("corrupt SYNC_HEAD".to_string()))?
         .to_string();
     let merge_parent = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Hash(s.to_string()));
+    // Line 4 (only written by the re-parent path): the branch's pre-re-parent
+    // tip. Its presence means the resolved commit must be parented on the
+    // recorded parent head (line 3) — re-seeding the branch there — with the
+    // old tip stamped as merge_parent so prior history stays reachable.
+    let reseed_old_tip = lines
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -476,14 +519,22 @@ pub fn sync_continue(path: &Path) -> Result<()> {
         _ => (scanned, true),
     };
 
+    // A re-parent sync parents the resolved commit on the recorded parent
+    // head (line 3) and keeps the old tip reachable via merge_parent_hash;
+    // a regular sync parents on the branch's tip as before.
+    let (commit_parent, commit_merge_parent) = match reseed_old_tip {
+        Some(old_tip) => (merge_parent, Some(old_tip)),
+        None => (branch_head, merge_parent),
+    };
+
     complete_sync(
         &lock,
         &repo,
         root,
         &branch_name,
         &parent_name,
-        branch_head,
-        merge_parent,
+        commit_parent,
+        commit_merge_parent,
         &final_manifest,
         update_workdir,
     )?;
@@ -683,6 +734,270 @@ pub fn sync_abort(path: &Path) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Snapshot re-parenting (Invariants 2 + 3).
+//
+// A branch becomes "diverged" when its locally recorded history isn't
+// anchored on the server's branch head — most commonly because the branch's
+// server-side seed moved when `main` advanced under it (no real remote
+// work), or because local `main` once held a synthetic (non-canonical)
+// commit identity. Both `oak pull` (on the server's 409) and `oak push` (on
+// a remote head missing locally) converge through the same move: a per-path
+// 3-way overlay of the branch's changes onto the server's snapshot, recorded
+// as ONE new commit parented on the server's head. Cost is O(changed paths);
+// no commit-graph surgery, and no commit is ever discarded — the old tip
+// stays reachable via the new commit's merge_parent_hash.
+// ---------------------------------------------------------------------------
+
+/// What `prepare_reparent` found out about the diverged branch.
+pub(crate) enum ReparentCheck {
+    /// The server's branch head is already in local history — local is
+    /// simply ahead (unpushed commits). Nothing to re-parent.
+    AlreadyAnchored,
+    /// Re-parenting is possible; apply with [`complete_reparent`] (or route
+    /// the conflicts into the existing `--continue` flow).
+    Ready(Box<ReparentPlan>),
+}
+
+pub(crate) struct ReparentPlan {
+    /// The server's branch head — the commit the re-seeded branch extends.
+    pub seed: Hash,
+    /// `seed`'s snapshot ("theirs" in the 3-way).
+    pub seed_manifest: Manifest,
+    /// Branch name of the `seed` commit as recorded on the server. `"main"`
+    /// for a moved seed (the dominant case); the pushed branch's own name
+    /// when the remote branch holds real foreign commits.
+    pub seed_branch_name: String,
+    /// The branch's local tip before re-parenting (kept reachable).
+    pub old_tip: Hash,
+    /// Overlay result: ours applied onto the seed snapshot.
+    pub merged_entries: Vec<ManifestEntry>,
+    pub conflict_paths: Vec<String>,
+    pub binary_conflict_paths: Vec<String>,
+}
+
+impl ReparentPlan {
+    pub(crate) fn conflict_count(&self) -> usize {
+        self.conflict_paths.len() + self.binary_conflict_paths.len()
+    }
+}
+
+/// Walk `from`'s local ancestry (parent + merge-parent edges) looking for
+/// `target`. Bounded; missing rows just end their chain.
+pub(crate) fn local_history_contains(
+    repo: &dyn Repository,
+    from: &Hash,
+    target: &Hash,
+) -> Result<bool> {
+    const MAX_WALK: usize = 100_000;
+    let mut queue = std::collections::VecDeque::from([from.clone()]);
+    let mut seen = std::collections::HashSet::new();
+    let mut walked = 0usize;
+    while let Some(hash) = queue.pop_front() {
+        if walked >= MAX_WALK || !seen.insert(hash.0.clone()) {
+            continue;
+        }
+        walked += 1;
+        if &hash == target {
+            return Ok(true);
+        }
+        if let Some(commit) = repo.get_commit(&hash)? {
+            if let Some(p) = commit.parent_hash {
+                queue.push_back(p);
+            }
+            if let Some(mp) = commit.merge_parent_hash {
+                queue.push_back(mp);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Fetch the server's branch head, materialize its snapshot locally
+/// (commit row verbatim, tree objects, missing blobs), and compute the
+/// 3-way overlay of the branch's changes onto it.
+///
+/// base = the branch's fork-point snapshot (via the LCA finder, falling back
+/// to the parent of the branch's first own commit), ours = the branch tip's
+/// manifest, theirs = the server head's manifest.
+///
+/// Read-mostly: the only local mutations are content-addressed object
+/// ingestion (commit/trees/blobs of the server head) and — when the head is
+/// a `main` commit — the Invariant-1 reconcile swap. Branch pointers move
+/// only in [`complete_reparent`].
+pub(crate) async fn prepare_reparent(
+    repo: &SqliteRepository,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    branch_name: &str,
+    api_key: Option<&str>,
+) -> Result<ReparentCheck> {
+    let old_tip = repo
+        .get_branch_head(branch_name)?
+        .ok_or(OakError::NoCommits)?;
+
+    // The commit the next push must extend: the server's branch head. A
+    // branch the server doesn't know yet anchors on main's head instead.
+    let client = crate::http::api_client();
+    let endpoint = format!("{owner}/{repo_name}");
+    let seed = match super::push::fetch_remote_branch_head(
+        &client, remote, &endpoint, branch_name, api_key,
+    )
+    .await?
+    {
+        Some(seed) => seed,
+        None => match fetch_parent_from_server(repo, oak_core::DEFAULT_BRANCH).await? {
+            Some(head) => head,
+            // Neither the branch nor main exists remotely — there is no
+            // remote history to diverge from.
+            None => return Ok(ReparentCheck::AlreadyAnchored),
+        },
+    };
+
+    if seed == old_tip || local_history_contains(repo, &old_tip, &seed)? {
+        return Ok(ReparentCheck::AlreadyAnchored);
+    }
+
+    // Materialize the seed commit: server-verbatim row + tree objects via
+    // /commits/info, then any blobs its manifest references.
+    if repo.get_commit(&seed)?.is_none() {
+        super::blob_fetch::ensure_commits_local(
+            repo,
+            remote,
+            owner,
+            repo_name,
+            api_key,
+            std::slice::from_ref(&seed),
+        )
+        .await?;
+    }
+    let seed_commit = repo.get_commit(&seed)?.ok_or_else(|| {
+        OakError::Server(format!(
+            "remote branch head {} could not be fetched from the server",
+            seed.short()
+        ))
+    })?;
+    let seed_manifest = repo
+        .get_manifest(&seed_commit.manifest_hash)?
+        .ok_or_else(|| OakError::ManifestNotFound(seed_commit.manifest_hash.to_string()))?;
+    let blob_hashes: Vec<Hash> = seed_manifest
+        .entries
+        .iter()
+        .map(|e| e.blob_hash.clone())
+        .collect();
+    super::blob_fetch::ensure_blobs_local(repo, remote, owner, repo_name, api_key, &blob_hashes)
+        .await?;
+
+    // Canonical-main bookkeeping: a moved seed IS a main commit. Record it
+    // as local main's head (when main has none yet) and repoint anything
+    // still anchored on a synthetic duplicate of it.
+    if seed_commit.branch_name == oak_core::DEFAULT_BRANCH {
+        ensure_branch_row(repo, oak_core::DEFAULT_BRANCH)?;
+        if repo.get_branch_head(oak_core::DEFAULT_BRANCH)?.is_none() {
+            repo.set_branch_head(oak_core::DEFAULT_BRANCH, &seed)?;
+        }
+        reconcile_synthetic_main(repo, &seed)?;
+    }
+
+    // 3-way overlay: base = fork-point snapshot, ours = branch tip, theirs
+    // = the seed snapshot. Same merge + conflict policy as `oak merge` and
+    // the parent-sync phase, so a file's merge identity can't drift.
+    let ours_commit = repo
+        .get_commit(&old_tip)?
+        .ok_or_else(|| OakError::CommitNotFound(old_tip.to_string()))?;
+    let ours = repo
+        .get_manifest(&ours_commit.manifest_hash)?
+        .unwrap_or_else(Manifest::empty);
+    let base = super::merge::find_lca_manifest_with_parent(
+        repo,
+        branch_name,
+        oak_core::DEFAULT_BRANCH,
+        Some(&seed),
+    )?;
+    let outcome = three_way_merge_manifests(&base, &ours, &seed_manifest);
+    let mut merged_entries = outcome.clean_entries;
+    let resolution = super::merge::resolve_conflicts_with_markers(
+        repo,
+        &base,
+        outcome.conflicts,
+        branch_name,
+        &seed_commit.branch_name,
+    )?;
+    merged_entries.extend(resolution.entries);
+
+    Ok(ReparentCheck::Ready(Box::new(ReparentPlan {
+        seed,
+        seed_manifest,
+        seed_branch_name: seed_commit.branch_name,
+        old_tip,
+        merged_entries,
+        conflict_paths: resolution.conflict_paths,
+        binary_conflict_paths: resolution.binary_conflict_paths,
+    })))
+}
+
+pub(crate) struct ReparentResult {
+    pub commit: Hash,
+    pub reset_worktree: bool,
+}
+
+/// Apply a conflict-free [`ReparentPlan`]: record the overlay as one new
+/// commit parented on the seed (old tip kept reachable via
+/// `merge_parent_hash`), move the branch there, and — when the working tree
+/// was clean and a workdir lock is held — reset the tree to the overlay.
+/// A dirty tree is left untouched, exactly like `oak switch -c` carrying
+/// dirty files onto a new branch.
+pub(crate) fn complete_reparent(
+    lock: Option<&WorkdirLock>,
+    repo: &SqliteRepository,
+    root: &Path,
+    branch_name: &str,
+    plan: &ReparentPlan,
+    worktree_clean: bool,
+) -> Result<ReparentResult> {
+    let merged = Manifest::new(plan.merged_entries.clone());
+    let changes = plan.seed_manifest.diff(&merged);
+    let file_changes: Vec<FileChange> = changes
+        .iter()
+        .map(|c| FileChange {
+            path: c.path.clone(),
+            change_type: c.change_type,
+            old_blob_hash: c.old_blob_hash.clone(),
+            new_blob_hash: c.new_blob_hash.clone(),
+            old_path: c.old_path.clone(),
+            old_mode: None,
+            new_mode: None,
+        })
+        .collect();
+
+    repo.store_manifest(&merged)?;
+    let commit = Commit::new(
+        branch_name.to_string(),
+        Some(plan.seed.clone()),
+        Some(plan.old_tip.clone()),
+        merged.hash.clone(),
+        super::commit::get_author(),
+        None,
+        file_changes,
+    )?;
+    repo.store_commit(&commit)?;
+    repo.set_branch_head(branch_name, &commit.hash)?;
+    repo.set_head(&commit.hash)?;
+
+    let reset_worktree = worktree_clean && lock.is_some();
+    if reset_worktree {
+        if let Some(lock) = lock {
+            crate::commands::reset::reset_to_manifest(lock, root, repo, &merged)?;
+        }
+    }
+
+    Ok(ReparentResult {
+        commit: commit.hash,
+        reset_worktree,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Server fetch path (used when the parent branch isn't materialized locally,
 // or its local head is stale — both are true for `main` in practice).
 // ---------------------------------------------------------------------------
@@ -778,27 +1093,62 @@ pub(crate) async fn fetch_parent_from_server(
     let head_hash = Hash(head_str.clone());
 
     // If we already have this commit AND the local branch_heads row
-    // already points at it, nothing to fetch. Otherwise normalize the
-    // local pointer to the server's authoritative head.
+    // already points at it, nothing to fetch. Other branch heads may still
+    // sit on a synthetic duplicate of this head (minted by an older binary
+    // or another ingestion path), so run the reconcile swap before the
+    // early return.
     let local_head = repo.get_branch_head(parent_name)?;
     if repo.get_commit(&head_hash)?.is_some() && local_head.as_ref() == Some(&head_hash) {
+        reconcile_synthetic_main(repo, &head_hash)?;
         ensure_branch_row(repo, parent_name)?;
         record_parent_checked(repo, parent_name);
         return Ok(Some(head_hash));
     }
 
-    // 2. Walk parent's tree to enumerate every (path, blob_hash) pair.
-    let entries = walk_remote_tree(
+    // 2. Fetch the head commit's metadata first. Current servers ship the
+    //    commit's manifest hash plus its tree objects with `/commits/info`,
+    //    which lets us reconstruct the manifest with file modes intact and —
+    //    critically for Invariant 1 — store it under the server's manifest
+    //    hash verbatim instead of a locally recomputed one.
+    let meta = fetch_commit_metadata(
         &client,
         &remote,
         &owner,
         &repo_name,
-        &head_str,
+        &head_hash,
         api_key.as_deref(),
     )
-    .await?;
+    .await;
 
-    // 3. Fetch any blob we don't already have.
+    // 3. Resolve the head's manifest entries. Canonical path: rebuild from
+    //    the server's tree objects. Fallback (older server without
+    //    `/commits/info` trees): walk the `tree` endpoint, which loses the
+    //    executable bit and recomputes the root hash locally.
+    let canonical: Option<(Hash, Vec<ManifestEntry>)> = meta
+        .manifest_hash
+        .as_ref()
+        .and_then(|mh| entries_from_trees(mh, &meta.trees).map(|entries| (mh.clone(), entries)));
+    let (head_manifest_hash, entries) = match &canonical {
+        Some((mh, entries)) => (mh.clone(), entries.clone()),
+        None => {
+            let entries = walk_remote_tree(
+                &client,
+                &remote,
+                &owner,
+                &repo_name,
+                &head_str,
+                api_key.as_deref(),
+            )
+            .await?;
+            // `Manifest::new` recomputes the root hash from the entries;
+            // hashing is deterministic and content-addressed, so for repos
+            // without executable/symlink entries this matches the server's
+            // manifest hash for the commit.
+            (Manifest::new(entries.clone()).hash, entries)
+        }
+    };
+
+    // 4. Fetch any blob we don't already have.
     let mut fetched = 0usize;
     for entry in &entries {
         if !repo.has_blob(&entry.blob_hash)? {
@@ -838,30 +1188,18 @@ pub(crate) async fn fetch_parent_from_server(
         output::info(&format!("  downloaded {fetched} new file(s)"));
     }
 
-    // 4. Build + store the manifest from the entries. `Manifest::new`
-    //    recomputes the root hash from the entries; because hashing is
-    //    deterministic and content-addressed, the result will match the
-    //    server's manifest_hash for this commit.
-    let manifest = Manifest::new(entries);
-    repo.store_manifest(&manifest)?;
-
-    // 5. Fetch the parent commit's metadata. The LCA finder walks the
-    //    `parent_hash` / `merge_parent_hash` pointers, so without them a
-    //    feature branch that's been merged once already loses its
-    //    connection to the squash commit's history on the next sync —
-    //    every changed file then becomes a whole-file conflict against an
-    //    empty base manifest. We also pull `author` / `message` /
-    //    `timestamp` so the synthesized row below is faithful to the real
-    //    commit (see step 6).
-    let meta = fetch_commit_metadata(
-        &client,
-        &remote,
-        &owner,
-        &repo_name,
-        &head_hash,
-        api_key.as_deref(),
-    )
-    .await;
+    // 5. Store the manifest. On the canonical path the server's own tree
+    //    objects are stored, so `get_manifest(head_manifest_hash)` resolves
+    //    the exact tree the server has (modes included). On the fallback
+    //    path the tree is rebuilt from the walked entries.
+    match &canonical {
+        Some(_) => {
+            for tree in &meta.trees {
+                repo.store_tree(tree)?;
+            }
+        }
+        None => repo.store_manifest(&Manifest::new(entries))?,
+    }
 
     // 6. Synthesize a local commit row for the parent's HEAD. `hash` is
     //    copied verbatim from the server — that's the commit's
@@ -878,7 +1216,7 @@ pub(crate) async fn fetch_parent_from_server(
         branch_name: parent_name.to_string(),
         parent_hash: meta.parent_hash,
         merge_parent_hash: meta.merge_parent_hash,
-        manifest_hash: manifest.hash.clone(),
+        manifest_hash: head_manifest_hash,
         author: meta.author.unwrap_or_else(|| "<remote>".to_string()),
         message: meta.message,
         timestamp: meta.timestamp.unwrap_or_else(chrono::Utc::now),
@@ -959,12 +1297,106 @@ pub(crate) async fn fetch_parent_from_server(
         ));
     }
 
+    // 6c. Reconcile swap (Invariant 1): a local synthetic `main` commit
+    //     whose manifest equals this canonical head's is the same snapshot
+    //     under a non-canonical identity. Repoint anything still anchored
+    //     on it (branch heads, HEAD) to the canonical hash. The synthetic
+    //     rows themselves are kept — commits are never deleted.
+    reconcile_synthetic_main(repo, &head_hash)?;
+
     // 7. Branch row + head pointer.
     ensure_branch_row(repo, parent_name)?;
     repo.set_branch_head(parent_name, &head_hash)?;
     record_parent_checked(repo, parent_name);
 
     Ok(Some(head_hash))
+}
+
+/// Flatten a commit's tree objects (as shipped by `/commits/info`) into flat
+/// manifest entries. Returns `None` when the root or any referenced subtree
+/// is missing from `trees` — the caller then falls back to walking the remote
+/// `tree` endpoint.
+fn entries_from_trees(root: &Hash, trees: &[oak_core::Tree]) -> Option<Vec<ManifestEntry>> {
+    use std::collections::HashMap;
+    if *root == oak_core::Tree::empty_hash() {
+        return Some(Vec::new());
+    }
+    let by_hash: HashMap<&str, &oak_core::Tree> =
+        trees.iter().map(|t| (t.hash.as_str(), t)).collect();
+    let mut out = Vec::new();
+    let mut stack: Vec<(String, &oak_core::Tree)> =
+        vec![(String::new(), by_hash.get(root.as_str()).copied()?)];
+    while let Some((prefix, tree)) = stack.pop() {
+        for e in &tree.entries {
+            let path = if prefix.is_empty() {
+                e.name.clone()
+            } else {
+                format!("{prefix}/{}", e.name)
+            };
+            match e.kind {
+                oak_core::TreeEntryKind::Tree => {
+                    stack.push((path, by_hash.get(e.hash.as_str()).copied()?))
+                }
+                oak_core::TreeEntryKind::Blob => out.push(ManifestEntry {
+                    path,
+                    blob_hash: e.hash.clone(),
+                    mode: e.mode,
+                }),
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Invariant 1's reconcile pass. Local `main` may only ever point at
+/// server-minted commit hashes — but older binaries (and ingestion paths that
+/// fell back to tree walks) sometimes synthesized a local `main` commit row
+/// for the same snapshot under a different hash. Those duplicates are
+/// detected by content: a local `main` commit whose manifest hash equals the
+/// canonical head's. Every branch head (and HEAD) still pointing at such a
+/// duplicate is repointed to the canonical hash — content-addressed equality
+/// makes the swap safe and silent. The duplicate rows are kept: commits are
+/// never deleted.
+///
+/// Returns the names of the branches whose heads were repointed.
+pub(crate) fn reconcile_synthetic_main(
+    repo: &dyn Repository,
+    canonical: &Hash,
+) -> Result<Vec<String>> {
+    let Some(canon) = repo.get_commit(canonical)? else {
+        return Ok(Vec::new());
+    };
+    let synthetic: std::collections::HashSet<String> = repo
+        .get_commits_for_branch(oak_core::DEFAULT_BRANCH)?
+        .into_iter()
+        .filter(|c| c.hash != *canonical && c.manifest_hash == canon.manifest_hash)
+        .map(|c| c.hash.0)
+        .collect();
+    if synthetic.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut repointed = Vec::new();
+    for br in repo.list_branches()? {
+        if let Some(head) = repo.get_branch_head(&br.name)? {
+            if synthetic.contains(head.as_str()) {
+                repo.set_branch_head(&br.name, canonical)?;
+                repointed.push(br.name);
+            }
+        }
+    }
+    if let Some(h) = repo.get_head()? {
+        if synthetic.contains(h.as_str()) {
+            repo.set_head(canonical)?;
+        }
+    }
+    if !repointed.is_empty() {
+        output::vlog(&format!(
+            "reconciled {} branch head(s) from synthetic main commit(s) onto {}",
+            repointed.len(),
+            canonical.short()
+        ));
+    }
+    Ok(repointed)
 }
 
 fn record_parent_checked(repo: &dyn Repository, parent_name: &str) {
@@ -996,6 +1428,10 @@ struct CommitInfoReq<'a> {
 struct CommitInfoResp {
     #[serde(default)]
     commits: Vec<CommitInfoEntry>,
+    /// Tree objects reachable from the returned commits' root trees.
+    /// Present on current servers; older servers omit the field.
+    #[serde(default)]
+    trees: Vec<oak_core::protocol::TreeData>,
 }
 
 #[derive(Deserialize)]
@@ -1030,6 +1466,12 @@ struct RemoteCommitMeta {
     author: Option<String>,
     message: Option<String>,
     timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    /// Tree objects for the commit, when the server shipped them with
+    /// `/commits/info`. Storing these (instead of re-walking the `tree`
+    /// endpoint) preserves file modes and — critically — makes the local
+    /// manifest hash equal the server's verbatim, so commit identity stays
+    /// canonical (Invariant 1).
+    trees: Vec<oak_core::Tree>,
 }
 
 /// Best-effort fetch of a single commit's metadata from the server.
@@ -1064,6 +1506,11 @@ async fn fetch_commit_metadata(
         Ok(p) => p,
         Err(_) => return RemoteCommitMeta::default(),
     };
+    let trees: Vec<oak_core::Tree> = parsed
+        .trees
+        .iter()
+        .filter_map(|td| oak_core::protocol::tree_data_to_core(td).ok())
+        .collect();
     let entry = match parsed.commits.into_iter().find(|c| c.hash == head.0) {
         Some(e) => e,
         None => return RemoteCommitMeta::default(),
@@ -1079,6 +1526,7 @@ async fn fetch_commit_metadata(
             .as_deref()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&chrono::Utc)),
+        trees,
     }
 }
 
@@ -1148,4 +1596,373 @@ async fn walk_remote_tree(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod canonical_main_tests {
+    use super::*;
+    use oak_core::{FileMode, Repository, SqliteRepository};
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path as urlpath};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn open_linked_repo(temp: &TempDir, remote: &str) -> SqliteRepository {
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        repo.set_metadata(MetadataKey::RemoteUrl, remote).unwrap();
+        repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+        repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+        repo
+    }
+
+    /// Real content-addressed tree fixture: root hash + wire-shaped trees.
+    fn tree_fixture(
+        repo: &SqliteRepository,
+        entries: Vec<ManifestEntry>,
+    ) -> (Hash, Vec<serde_json::Value>) {
+        let root = repo.put_manifest(entries).unwrap();
+        let mut fetch = |h: &Hash| -> Result<oak_core::Tree> {
+            repo.get_tree(h)?
+                .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
+        };
+        let trees = oak_core::collect_tree_objects(&root, &mut fetch).unwrap();
+        let wire = trees
+            .iter()
+            .map(|t| serde_json::to_value(oak_core::protocol::tree_to_wire(t)).unwrap())
+            .collect();
+        (root, wire)
+    }
+
+    /// Invariant 1, canonical path: with `/commits/info` shipping trees, the
+    /// synthesized main row carries the server's commit AND manifest hashes
+    /// verbatim — and file modes survive (the tree-walk fallback loses them).
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_stores_server_hashes_verbatim_via_commit_info_trees() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        let content = b"#!/bin/sh\necho hi\n";
+        let blob_hash = oak_core::hash_bytes(content);
+        // Build the fixture in a scratch repo so the local repo starts
+        // without the blob/trees (forcing the full fetch path).
+        let scratch_dir = TempDir::new().unwrap();
+        let scratch = SqliteRepository::open(&scratch_dir.path().join("s.db")).unwrap();
+        let (root, wire_trees) = tree_fixture(
+            &scratch,
+            vec![ManifestEntry {
+                path: "tool.sh".to_string(),
+                blob_hash: blob_hash.clone(),
+                mode: FileMode::Executable,
+            }],
+        );
+        let head: String = "ab".repeat(32);
+
+        Mock::given(method("GET"))
+            .and(urlpath("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": head
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [{
+                    "hash": head,
+                    "branch_name": "main",
+                    "parent_hash": null,
+                    "manifest_hash": root.to_string(),
+                    "author": "alice",
+                    "message": "squash",
+                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "files": []
+                }],
+                "trees": wire_trees
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(urlpath(format!("/api/oak/oak/raw/{head}/tool.sh")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+            .mount(&server)
+            .await;
+
+        let got = fetch_parent_from_server(&repo, "main").await.unwrap();
+        assert_eq!(got.as_ref().map(|h| h.to_string()), Some(head.clone()));
+
+        let commit = repo.get_commit(&Hash(head.clone())).unwrap().unwrap();
+        assert_eq!(
+            commit.manifest_hash, root,
+            "manifest hash must be the server's, verbatim"
+        );
+        assert_eq!(commit.author, "alice");
+        let manifest = repo.get_manifest(&root).unwrap().unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(
+            manifest.entries[0].mode,
+            FileMode::Executable,
+            "modes must survive the canonical ingestion path"
+        );
+        assert_eq!(
+            repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
+            Some(head)
+        );
+    }
+
+    /// Invariant 1, fallback path (older server without `/commits/info`):
+    /// the tree-walk reconstruction still stores the server's COMMIT hash
+    /// verbatim — never a locally minted one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_fallback_tree_walk_keeps_server_commit_hash() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        let content = b"readme\n";
+        let blob_hash = oak_core::hash_bytes(content);
+        let head: String = "cd".repeat(32);
+
+        Mock::given(method("GET"))
+            .and(urlpath("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": head
+            })))
+            .mount(&server)
+            .await;
+        // No /commits/info mock: wiremock answers 404, like an older server.
+        Mock::given(method("GET"))
+            .and(urlpath(format!("/api/oak/oak/tree/{head}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "name": "README.md",
+                "path": "README.md",
+                "kind": "blob",
+                "blob_hash": blob_hash.to_string()
+            }])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(urlpath(format!("/api/oak/oak/raw/{head}/README.md")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+            .mount(&server)
+            .await;
+
+        let got = fetch_parent_from_server(&repo, "main").await.unwrap();
+        assert_eq!(got.as_ref().map(|h| h.to_string()), Some(head.clone()));
+        let commit = repo.get_commit(&Hash(head.clone())).unwrap().unwrap();
+        assert_eq!(commit.branch_name, "main");
+        assert!(repo.get_manifest(&commit.manifest_hash).unwrap().is_some());
+        assert_eq!(
+            repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
+            Some(head)
+        );
+    }
+
+    /// The reconcile swap, pure-local: branch heads sitting on a synthetic
+    /// main commit (same manifest, different hash) are repointed to the
+    /// canonical hash; the synthetic row itself is kept.
+    #[test]
+    fn reconcile_synthetic_main_repoints_content_equal_heads() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let blob = repo.put_blob(b"hello\n".to_vec()).unwrap();
+        let manifest_hash = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "hello.txt".to_string(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        // Synthetic: locally minted hash for main's snapshot.
+        let synthetic = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                manifest_hash.clone(),
+                "local".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        // Canonical: the server's row for the same snapshot.
+        let canonical = Hash("ef".repeat(32));
+        repo.store_commit(&Commit {
+            hash: canonical.clone(),
+            branch_name: "main".to_string(),
+            parent_hash: None,
+            merge_parent_hash: None,
+            manifest_hash,
+            author: "<remote>".to_string(),
+            message: None,
+            timestamp: chrono::Utc::now(),
+            files: Vec::new(),
+        })
+        .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &synthetic).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &synthetic).unwrap();
+        repo.set_head(&synthetic).unwrap();
+
+        let mut repointed = reconcile_synthetic_main(&repo, &canonical).unwrap();
+        repointed.sort();
+        assert_eq!(repointed, vec!["feature".to_string(), "main".to_string()]);
+        assert_eq!(repo.get_branch_head("main").unwrap(), Some(canonical.clone()));
+        assert_eq!(repo.get_branch_head("feature").unwrap(), Some(canonical.clone()));
+        assert_eq!(repo.get_head().unwrap(), Some(canonical));
+        assert!(
+            repo.get_commit(&synthetic).unwrap().is_some(),
+            "synthetic rows are kept — commits are never deleted"
+        );
+    }
+
+    /// A branch with its own (different-manifest) head is never touched by
+    /// the swap.
+    #[test]
+    fn reconcile_synthetic_main_leaves_real_branch_work_alone() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let blob = repo.put_blob(b"work\n".to_vec()).unwrap();
+        let work_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "work.txt".to_string(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let work_tip = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                work_manifest,
+                "dev".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &work_tip).unwrap();
+
+        let canonical = Hash("ef".repeat(32));
+        let empty_manifest = repo.put_manifest(Vec::new()).unwrap();
+        repo.store_commit(&Commit {
+            hash: canonical.clone(),
+            branch_name: "main".to_string(),
+            parent_hash: None,
+            merge_parent_hash: None,
+            manifest_hash: empty_manifest,
+            author: "<remote>".to_string(),
+            message: None,
+            timestamp: chrono::Utc::now(),
+            files: Vec::new(),
+        })
+        .unwrap();
+
+        let repointed = reconcile_synthetic_main(&repo, &canonical).unwrap();
+        assert!(repointed.is_empty());
+        assert_eq!(repo.get_branch_head("feature").unwrap(), Some(work_tip));
+    }
+
+    /// End-to-end swap through `fetch_parent_from_server`: a branch seeded
+    /// at a synthetic local main lands on the canonical hash once the
+    /// server's head (same content) is fetched.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_repoints_branches_off_synthetic_main() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        let blob_content = b"shared\n";
+        let blob = repo.put_blob(blob_content.to_vec()).unwrap();
+        let (root, wire_trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "shared.txt".to_string(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        // Synthetic local identity for main's snapshot, with a branch on it.
+        let synthetic = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                root.clone(),
+                "local".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &synthetic).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "fresh".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("fresh", &synthetic).unwrap();
+
+        let canonical: String = "fa".repeat(32);
+        Mock::given(method("GET"))
+            .and(urlpath("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": canonical
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [{
+                    "hash": canonical,
+                    "branch_name": "main",
+                    "parent_hash": null,
+                    "manifest_hash": root.to_string(),
+                    "author": "<remote>",
+                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "files": []
+                }],
+                "trees": wire_trees
+            })))
+            .mount(&server)
+            .await;
+
+        let got = fetch_parent_from_server(&repo, "main").await.unwrap();
+        assert_eq!(got.map(|h| h.to_string()), Some(canonical.clone()));
+        assert_eq!(
+            repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
+            Some(canonical.clone()),
+            "main repointed to the canonical hash"
+        );
+        assert_eq!(
+            repo.get_branch_head("fresh").unwrap().map(|h| h.to_string()),
+            Some(canonical),
+            "branch seeded at the synthetic main follows the swap"
+        );
+        assert!(
+            repo.get_commit(&synthetic).unwrap().is_some(),
+            "synthetic row kept"
+        );
+    }
 }

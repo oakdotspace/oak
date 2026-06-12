@@ -48,12 +48,12 @@ pub enum OakError {
     ConflictDetected,
 
     #[error(
-        "Conflict detected: local has commits not in remote history.\nUse 'oak pull --force' to discard local commits and sync with remote."
+        "This branch's local history isn't anchored on the remote's.\nRun 'oak pull' to converge: it re-parents the branch onto the remote and keeps your local commits (overlapping edits open the normal conflict flow).\nIf you want the remote's state instead, 'oak pull --force' re-syncs after parking local commits as '<branch>.orphaned-<timestamp>' — nothing is deleted."
     )]
     LocalCommitsNotInRemoteHistory,
 
     #[error(
-        "Conflict detected: remote has commits not in local history.\nRun 'oak pull' to bring remote commits into this branch before pushing, or 'oak push --force' to overwrite remote history."
+        "The remote branch has commits this clone doesn't have.\nRun 'oak pull' to bring them in and converge (your local commits are kept), then push again."
     )]
     RemoteCommitsNotInLocalHistory,
 

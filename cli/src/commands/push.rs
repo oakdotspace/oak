@@ -534,18 +534,33 @@ async fn push_async_with_endpoint(
         repo_head
     };
 
-    // Check for divergent history
+    // Check for divergent history. The server's branch head not being in
+    // local history is most often NOT real divergence: the branch's
+    // server-side seed moved because `main` advanced under it (no real
+    // remote work). That case self-heals here — re-parent onto the moved
+    // seed and continue the push in this same invocation (Invariant 3).
+    // Only real foreign commits on the remote branch abort, with `oak pull`
+    // (which now converges) as the single instruction.
     if !force {
         if let Some(ref rh) = remote_head {
-            if !repo.has_commit(rh)? {
-                let local_head = if let Some(name) = branch_name {
-                    repo.get_branch_head(name)?
-                } else {
-                    repo.get_head()?
-                };
-                if local_head.is_some() {
-                    return Err(OakError::RemoteCommitsNotInLocalHistory);
-                }
+            // For a branch push, divergence means the branch doesn't EXTEND
+            // the server's head — ancestry, not mere presence. A full clone
+            // holds every server commit (including the moved seed), so
+            // `has_commit` alone would wave the push through to a guaranteed
+            // server-side rejection. The repo-scoped fallback keeps the
+            // legacy presence check.
+            let diverged = match branch_name {
+                Some(name) => match repo.get_branch_head(name)? {
+                    Some(lh) => {
+                        lh != *rh && !super::sync::local_history_contains(repo, &lh, rh)?
+                    }
+                    None => false,
+                },
+                None => repo.get_head()?.is_some() && !repo.has_commit(rh)?,
+            };
+            if diverged {
+                self_heal_diverged_push(repo, work_tree, remote, endpoint_path, branch_name, api_key)
+                    .await?;
             }
         }
     } else {
@@ -1306,6 +1321,96 @@ async fn push_async_with_endpoint(
 fn is_interactive() -> bool {
     use std::io::IsTerminal;
     std::io::stdin().is_terminal()
+}
+
+/// Invariant 3: the server's branch head isn't in local history. Fetch it;
+/// when it's just a moved seed (a `main` commit — the remote branch has no
+/// real work of its own), re-parent the branch onto it and let the push
+/// continue in this same invocation, printing exactly one info line. When
+/// the remote branch holds real foreign commits — or anything about the
+/// self-heal can't be established — fail with `oak pull` as the single
+/// instruction (pull now converges instead of dead-ending).
+async fn self_heal_diverged_push(
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    remote: &str,
+    endpoint_path: &str,
+    branch_name: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let Some(branch) = branch_name.filter(|b| *b != "main") else {
+        return Err(OakError::RemoteCommitsNotInLocalHistory);
+    };
+    let Some((owner, repo_name)) = endpoint_path.split_once('/') else {
+        return Err(OakError::RemoteCommitsNotInLocalHistory);
+    };
+
+    // Probe dirtiness BEFORE any pointer moves: the probe compares the
+    // working tree against the current head.
+    let worktree_clean = super::commit::compute_changes(repo, work_tree)
+        .map(|(changes, _, _)| changes.is_empty())
+        .unwrap_or(false);
+
+    let check =
+        match super::sync::prepare_reparent(repo, remote, owner, repo_name, branch, api_key).await
+        {
+            Ok(check) => check,
+            Err(e) => {
+                // Older server without /commits/info, network blip, …: we
+                // can't establish that the heal is safe. Keep the actionable
+                // error; `oak pull` converges.
+                output::vlog(&format!("push: re-parent self-heal unavailable ({e})"));
+                return Err(OakError::RemoteCommitsNotInLocalHistory);
+            }
+        };
+
+    match check {
+        // Raced: the head landed locally in the meantime — push proceeds.
+        super::sync::ReparentCheck::AlreadyAnchored => Ok(()),
+        super::sync::ReparentCheck::Ready(plan) => {
+            // Real foreign commits on the remote branch, or overlapping
+            // edits: not trivially safe — one instruction, `oak pull`.
+            if plan.seed_branch_name == branch || plan.conflict_count() > 0 {
+                return Err(OakError::RemoteCommitsNotInLocalHistory);
+            }
+            // The overlay can change worktree content (paths main changed),
+            // so a CLEAN tree must be reset to it — which needs the workdir
+            // lock. When someone else holds it (e.g. the commit or merge
+            // flow that initiated this push), bail with the actionable
+            // error rather than leave a clean tree silently out of sync
+            // with its new head; the next standalone `oak push` or
+            // `oak pull` heals fully. A dirty tree is carried untouched
+            // (the `oak switch -c` semantics) and needs no lock.
+            let lock = crate::resolve::resolve(work_tree)
+                .ok()
+                .and_then(|ctx| crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir).ok());
+            if worktree_clean && lock.is_none() {
+                output::vlog(
+                    "push: self-heal needs the workdir lock for the worktree reset; deferring",
+                );
+                return Err(OakError::RemoteCommitsNotInLocalHistory);
+            }
+            super::sync::complete_reparent(
+                lock.as_ref(),
+                repo,
+                work_tree,
+                branch,
+                &plan,
+                worktree_clean,
+            )?;
+            let line = format!(
+                "re-parented onto {}@{} (main advanced since this branch was created)",
+                plan.seed_branch_name,
+                plan.seed.short()
+            );
+            if quiet_stdout() {
+                output::print_line(&line);
+            } else {
+                output::info(&line);
+            }
+            Ok(())
+        }
+    }
 }
 
 /// GET `/api/{endpoint}/branches/{branch}` and pull out the head hash.

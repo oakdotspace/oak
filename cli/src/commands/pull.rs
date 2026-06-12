@@ -897,11 +897,17 @@ pub async fn pull_async(
     }
 
     if resp.status().as_u16() == 409 {
-        return Err(OakError::LocalCommitsNotInRemoteHistory);
+        // The server doesn't know our `since` commit: this branch's local
+        // history isn't anchored on the remote's. Converge by snapshot
+        // re-parenting instead of dead-ending (Invariant 2).
+        return reparent_after_divergence(lock, repo, remote, branch_name, local_head, work_tree, api_key)
+            .await;
     }
 
     if force && local_head.is_some() {
-        output::warning("Force pull: discarding local commits not on remote");
+        output::warning(
+            "Force pull: local-only commits will be parked on an orphaned branch, then re-synced from remote",
+        );
     }
 
     if !resp.status().is_success() {
@@ -1114,6 +1120,26 @@ pub async fn pull_async(
         ));
     }
 
+    // `--force` keepsafe: when the forced sync is about to move this
+    // branch's head to a server state that doesn't contain the local tip,
+    // park the local state as `<branch>.orphaned-<timestamp>` first. The
+    // commits were never deleted even before this; the orphan branch row
+    // keeps them *reachable* (`oak switch <orphan>` recovers them).
+    if force {
+        if let (Some(branch), Some(old_tip)) = (branch_name, local_head) {
+            if let Some(new_head) = branch_heads_seen.get(branch) {
+                if new_head != old_tip
+                    && !super::sync::local_history_contains(repo, new_head, old_tip)?
+                {
+                    let orphan = park_orphaned_branch(repo, branch, old_tip)?;
+                    output::info(&format!(
+                        "Parked local commits as '{orphan}' (recover with `oak switch {orphan}`)"
+                    ));
+                }
+            }
+        }
+    }
+
     // Persist branch heads for every branch we actually saw a commit on.
     for (br_name, br_head) in &branch_heads_seen {
         repo.set_branch_head(br_name, br_head)?;
@@ -1142,6 +1168,110 @@ pub async fn pull_async(
     output::success(&format!("Pulled {} commit(s)", pull_resp.commits.len()));
 
     Ok(())
+}
+
+/// Converge a diverged branch after the server rejected our `since` (HTTP
+/// 409): snapshot re-parenting per Invariant 2. The branch's changes are
+/// overlaid onto the server's current snapshot as one new commit; overlapping
+/// edits route into the EXISTING `oak pull --continue` / `--abort` conflict
+/// flow. Local commits are never discarded — the old tip stays reachable via
+/// the new commit's `merge_parent_hash`.
+async fn reparent_after_divergence(
+    lock: &WorkdirLock,
+    repo: &SqliteRepository,
+    remote: &str,
+    branch_name: Option<&str>,
+    local_head: Option<&Hash>,
+    work_tree: &Path,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let (Some(branch), Some(_old_tip)) = (branch_name, local_head) else {
+        return Err(OakError::LocalCommitsNotInRemoteHistory);
+    };
+    // Only re-parent the checked-out branch: every mutation below (heads,
+    // conflict write-out, worktree reset) assumes it.
+    if repo.get_current_branch_name()?.as_deref() != Some(branch) {
+        return Err(OakError::LocalCommitsNotInRemoteHistory);
+    }
+    let (owner, repo_name) = super::read_repo_identity(repo)?;
+
+    // Refresh canonical main first: stores the server's main head verbatim,
+    // backfills ancestry for the LCA finder, and repoints anything still
+    // anchored on a synthetic main duplicate (Invariant 1). Best-effort —
+    // the re-parent itself fetches what it needs.
+    if let Err(e) = super::sync::fetch_parent_from_server(repo, oak_core::DEFAULT_BRANCH).await {
+        output::vlog(&format!("pull: main refresh before re-parent failed: {e}"));
+    }
+
+    // Probe dirtiness BEFORE moving any pointers — the probe compares the
+    // working tree against the current head.
+    let worktree_clean = super::commit::compute_changes(repo, work_tree)?.0.is_empty();
+
+    match super::sync::prepare_reparent(repo, remote, &owner, &repo_name, branch, api_key).await? {
+        super::sync::ReparentCheck::AlreadyAnchored => {
+            output::info("Already up to date (local commits not pushed yet)");
+            Ok(())
+        }
+        super::sync::ReparentCheck::Ready(plan) => {
+            if plan.conflict_count() > 0 {
+                let merged = Manifest::new(plan.merged_entries.clone());
+                super::sync::write_sync_conflict_state(
+                    lock,
+                    repo,
+                    work_tree,
+                    branch,
+                    &plan.seed_branch_name,
+                    Some(&plan.seed),
+                    Some(&plan.old_tip),
+                    &merged,
+                    &plan.conflict_paths,
+                    &plan.binary_conflict_paths,
+                )?;
+                return Err(OakError::MergeConflict(plan.conflict_count()));
+            }
+            let result = super::sync::complete_reparent(
+                Some(lock),
+                repo,
+                work_tree,
+                branch,
+                &plan,
+                worktree_clean,
+            )?;
+            output::success(&format!(
+                "Re-parented '{branch}' onto {}@{} (local commits kept)",
+                plan.seed_branch_name,
+                plan.seed.short()
+            ));
+            output::item(&format!("commit {}", result.commit.short()));
+            if !result.reset_worktree {
+                output::warning("Preserved uncommitted changes in the working tree.");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Create the keepsafe branch row for `oak pull --force`: an open branch
+/// named `<branch>.orphaned-<timestamp>` whose head is the local tip being
+/// replaced, so the parked commits stay reachable.
+fn park_orphaned_branch(repo: &SqliteRepository, branch: &str, tip: &Hash) -> Result<String> {
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let mut orphan = format!("{branch}.orphaned-{ts}");
+    let mut n = 2;
+    while repo.get_branch(&orphan)?.is_some() {
+        orphan = format!("{branch}.orphaned-{ts}-{n}");
+        n += 1;
+    }
+    let row = Branch::new(
+        orphan.clone(),
+        Some(format!(
+            "local commits parked by `oak pull --force` from '{branch}'"
+        )),
+        Some(oak_core::DEFAULT_BRANCH.to_string()),
+    );
+    repo.store_branch(&row)?;
+    repo.set_branch_head(&orphan, tip)?;
+    Ok(orphan)
 }
 
 /// Update working directory to match the given commit, treating the pull as a
