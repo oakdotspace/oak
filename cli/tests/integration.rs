@@ -39,6 +39,14 @@ fn run_sync(path: &Path, continue_sync: bool, abort_sync: bool) -> oak_core::Res
     }
 }
 
+fn run_close_branch(path: &Path, name: &str) -> oak_core::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(oak_cli::commands::branch::close_branch(path, name))
+}
+
 /// Helper: initialize an oak repo in the given directory.
 ///
 /// `oak init` now generates a per-clone random suffix (`tester-<rand6hex>`)
@@ -720,7 +728,7 @@ fn test_branch_close() {
     oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
 
     // Close it
-    oak_cli::commands::branch::close_branch(temp.path(), "feature").unwrap();
+    run_close_branch(temp.path(), "feature").unwrap();
 
     let repo = open_repo(temp.path());
     let branch = repo.get_branch("feature").unwrap().unwrap();
@@ -2038,7 +2046,7 @@ fn test_commit_on_closed_branch_fails() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Close the branch
-    oak_cli::commands::branch::close_branch(temp.path(), "feature").unwrap();
+    run_close_branch(temp.path(), "feature").unwrap();
 
     // Try to commit - should fail
     write_file(temp.path(), "file2.txt", "more content");

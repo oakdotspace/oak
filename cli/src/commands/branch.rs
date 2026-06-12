@@ -183,8 +183,11 @@ pub fn list_branches_json(path: &Path) -> Result<()> {
     output::print_json(&branches)
 }
 
-/// Close a branch, preventing further commits
-pub fn close_branch(path: &Path, name: &str) -> Result<()> {
+/// Close a branch, preventing further commits.
+///
+/// If the repo is linked to a remote, best-effort sync the branch row so the
+/// server sees the status-only change even when there are no commits to push.
+pub async fn close_branch(path: &Path, name: &str) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
 
@@ -196,6 +199,14 @@ pub fn close_branch(path: &Path, name: &str) -> Result<()> {
     repo.update_branch_status(name, BranchStatus::Closed)?;
 
     output::success(&format!("Closed branch '{name}'"));
+
+    sync_branch_metadata_to_server(
+        repo.as_ref(),
+        name,
+        "Branch status synced to server",
+        "couldn't sync branch status to server",
+    )
+    .await;
 
     Ok(())
 }
@@ -375,20 +386,28 @@ pub async fn edit_current_branch(path: &Path, description: &str) -> Result<()> {
 
     output::success(&format!("Updated description for branch '{name}'"));
 
-    sync_description_to_server(repo.as_ref(), &name).await;
+    sync_branch_metadata_to_server(
+        repo.as_ref(),
+        &name,
+        "Description synced to server",
+        "couldn't sync to server",
+    )
+    .await;
 
     Ok(())
 }
 
-/// Best-effort sync of a branch's row to the server, mirroring what
-/// `oak desc` inside a mount already does. Without this, a description
-/// set after the last push never leaves the machine: a commit-less
-/// `oak push` returns "Already up to date" before sending branch
-/// metadata, so the squash-merge message would silently be missing
-/// server-side. No-op when the repo has no remote configured; warns
-/// (never errors) on network/auth failure so the local update always
-/// sticks.
-async fn sync_description_to_server(repo: &dyn oak_core::Repository, branch_name: &str) {
+/// Best-effort sync of a branch's row to the server. Without this, metadata
+/// set after the last push never leaves the machine: a commit-less `oak push`
+/// returns "Already up to date" before sending branch metadata. No-op when
+/// the repo has no remote configured; warns (never errors) on network/auth
+/// failure so the local update always sticks.
+async fn sync_branch_metadata_to_server(
+    repo: &dyn oak_core::Repository,
+    branch_name: &str,
+    success_message: &str,
+    warning_action: &str,
+) {
     let Ok(Some(remote)) = repo.get_metadata(MetadataKey::RemoteUrl) else {
         return;
     };
@@ -413,9 +432,9 @@ async fn sync_description_to_server(repo: &dyn oak_core::Repository, branch_name
     )
     .await
     {
-        Ok(()) => output::success("Description synced to server"),
+        Ok(()) => output::success(success_message),
         Err(e) => output::warning(&format!(
-            "Saved locally but couldn't sync to server: {e}. Run `oak push` to retry."
+            "Saved locally but {warning_action}: {e}. Run `oak push` to retry."
         )),
     }
 }

@@ -1028,7 +1028,7 @@ fn main() {
                 eprintln!("No branch name provided and no current branch set");
                 std::process::exit(1);
             });
-            commands::branch::close_branch(&cwd, &name)
+            rt.block_on(commands::branch::close_branch(&cwd, &name))
         }
         Commands::Desc { description, file } => {
             read_desc_input(description, file).and_then(|description| {

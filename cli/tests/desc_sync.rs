@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use oak_core::{Branch, MetadataKey, Repository, SqliteRepository};
+use oak_core::{Branch, BranchStatus, MetadataKey, Repository, SqliteRepository};
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -134,4 +134,82 @@ async fn desc_sync_rejection_warns_and_keeps_local_update() {
     );
     let br = repo.get_branch("tester-b1").unwrap().unwrap();
     assert_eq!(br.description.as_deref(), Some("rejected upstream"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn close_syncs_to_server_as_metadata_only_push() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = fixture_repo(temp.path(), None);
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .and(body_partial_json(serde_json::json!({
+            "branch": { "name": "tester-b1", "status": "closed" },
+            "commits": [],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::branch::close_branch(temp.path(), "tester-b1")
+        .await
+        .unwrap();
+    let captured = oak_cli::output::end_capture();
+
+    assert!(
+        captured.contains("Branch status synced to server"),
+        "got: {captured}"
+    );
+    let br = repo.get_branch("tester-b1").unwrap().unwrap();
+    assert_eq!(br.status, BranchStatus::Closed);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn close_sync_rejection_warns_and_keeps_local_update() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = fixture_repo(temp.path(), None);
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": false,
+            "new_head": null,
+            "message": "Conflict: remote head has changed. Pull first."
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::branch::close_branch(temp.path(), "tester-b1")
+        .await
+        .unwrap();
+    let captured = oak_cli::output::end_capture();
+
+    assert!(
+        captured.contains("couldn't sync branch status to server"),
+        "got: {captured}"
+    );
+    assert!(
+        !captured.contains("Branch status synced to server"),
+        "success:false must not read as synced: {captured}"
+    );
+    let br = repo.get_branch("tester-b1").unwrap().unwrap();
+    assert_eq!(br.status, BranchStatus::Closed);
 }
