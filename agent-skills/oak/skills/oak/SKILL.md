@@ -133,7 +133,8 @@ the recommended `oak pull --continue` or `oak merge --continue`.
 ## Going further
 
 - For the **full command reference** (clone, init, reset/restore, checkout,
-  histedit, export to git, mounts, releases, self-hosting), read
+  split — headless commit splitting via `oak split --plan`, export to git,
+  mounts, releases, self-hosting), read
   [reference/commands.md](reference/commands.md).
 - For **Oak spaces and mounts** — the agent workflow where you mount a repo
   once per task instead of cloning, used for parallel/isolated tasks — read

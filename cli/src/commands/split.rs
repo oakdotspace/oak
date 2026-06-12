@@ -1,11 +1,11 @@
-//! `oak histedit` — reorder a branch's commits and split them into branches.
+//! `oak split` — split a branch's commits into independent branches.
 //!
 //! This is Oak's answer to `git rebase -i` / `sl histedit`, plus a split step.
 //! You take the commits a branch has accumulated on top of `main` and:
 //!
-//!   * **reorder** them,
-//!   * **drop** ones you don't want, and
-//!   * **split** the sequence into several branches.
+//!   * **split** the sequence into several branches,
+//!   * **reorder** them, and
+//!   * **drop** ones you don't want.
 //!
 //! Oak uses a flat branch model — every branch parents onto the trunk
 //! (`main`), never onto another branch — so a split produces **independent
@@ -13,13 +13,13 @@
 //! commits replayed onto the branch's original base. Because the segments are
 //! independent, a later segment that actually depends on an earlier one (it
 //! edits a file the earlier segment introduced) will **conflict** on replay;
-//! histedit reports the conflicting paths and changes nothing rather than
+//! split reports the conflicting paths and changes nothing rather than
 //! producing a branch that can't stand on its own.
 //!
 //! Two front ends share one engine:
 //!
-//!   * **Interactive** (`oak histedit`) — a TUI to reorder / drop / split.
-//!   * **Scriptable** (`oak histedit --plan <file|->`) — a `rebase -i`-style
+//!   * **Interactive** (`oak split`) — a TUI to reorder / drop / split.
+//!   * **Scriptable** (`oak split --plan <file|->`) — a `rebase -i`-style
 //!     todo list, so a coding agent can drive it without a terminal.
 //!     `--dry-run` prints the resulting structure without writing anything.
 
@@ -56,7 +56,7 @@ struct Segment {
 // Branch history
 // ---------------------------------------------------------------------------
 
-/// The slice of history `histedit` operates on: the branch's own commits
+/// The slice of history `split` operates on: the branch's own commits
 /// (oldest first) and the commit/manifest they fork from on `main`.
 struct BranchHistory {
     /// The commit on `main` this branch forked from, if any. `None` for a root
@@ -409,7 +409,7 @@ fn apply_plan(
 /// Print what a plan would do, for `--dry-run`.
 fn print_plan_summary(source_branch: &str, history: &BranchHistory, plan: &Plan) {
     output::info(&format!(
-        "histedit of '{source_branch}' ({} commit(s) on base {})",
+        "split of '{source_branch}' ({} commit(s) on base {})",
         history.commits.len(),
         history
             .base_commit
@@ -443,7 +443,7 @@ fn print_plan_summary(source_branch: &str, history: &BranchHistory, plan: &Plan)
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// `oak histedit` — see module docs.
+/// `oak split` — see module docs.
 pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let root = ctx.work_tree.clone();
@@ -485,7 +485,7 @@ pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bo
         None => match tui::edit_plan(&branch, &history)? {
             Some(text) => text,
             None => {
-                output::info("Histedit cancelled — nothing changed.");
+                output::info("Split cancelled — nothing changed.");
                 return Ok(());
             }
         },
@@ -711,7 +711,7 @@ mod tui {
             .split(f.area());
 
         let header = Paragraph::new(format!(
-            "histedit {}  —  {} commit(s) on base {}",
+            "split {}  —  {} commit(s) on base {}",
             ed.source,
             ed.history_len,
             history

@@ -432,12 +432,35 @@ enum Commands {
     /// Open the project in the web browser
     Open,
 
-    /// Reorder a branch's commits and split them into independent branches.
+    /// Split a branch's commits into independent branches (and reorder/drop).
     ///
     /// Like `git rebase -i` / `sl histedit`, plus a split step. Opens an
     /// interactive editor by default; pass `--plan` to drive it from a
     /// todo-list file (or `-` for stdin) so an agent can run it headless.
-    Histedit {
+    ///
+    /// A plan is one directive per line (`#` starts a comment). Every commit
+    /// on the branch must appear exactly once as `pick` or `drop`:
+    ///
+    ///   pick <commit>     replay this commit (prefix of the hash is fine)
+    ///   drop <commit>     leave this commit out
+    ///   split <branch>    start a new branch off main; later picks go there
+    ///
+    /// Picks before the first `split` rewrite the source branch in place.
+    /// Branches are flat in Oak, so each split segment must stand alone on
+    /// `main`; a segment that depends on another conflicts and nothing is
+    /// written. Use `--dry-run` to preview the resulting structure.
+    ///
+    /// Example — keep two commits, carve two off into a new branch:
+    ///
+    ///   oak split --plan - <<'EOF'
+    ///   pick a1b2c3
+    ///   pick d4e5f6
+    ///   split my-feature-docs
+    ///   pick 778899
+    ///   pick aabbcc
+    ///   EOF
+    #[command(alias = "histedit", verbatim_doc_comment)]
+    Split {
         /// Edit this branch instead of the current one.
         #[arg(long, value_name = "BRANCH")]
         from: Option<String>,
@@ -1732,11 +1755,11 @@ fn main() {
 
         Commands::Open => commands::open::run(&cwd),
 
-        Commands::Histedit {
+        Commands::Split {
             from,
             plan,
             dry_run,
-        } => commands::histedit::run(&cwd, from.as_deref(), plan.as_deref(), dry_run),
+        } => commands::split::run(&cwd, from.as_deref(), plan.as_deref(), dry_run),
 
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         Commands::Mount {
@@ -2003,6 +2026,12 @@ fn print_help() {
         YELLOW,
     );
     print_cmd("close", "[NAME]", "Close a branch", YELLOW);
+    print_cmd(
+        "split",
+        "[--plan FILE|-] [--dry-run]",
+        "Split a branch's commits into independent branches",
+        YELLOW,
+    );
     print_cmd(
         "merge",
         "[--continue|--abort|--dry-run --json]",

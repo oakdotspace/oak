@@ -226,7 +226,6 @@ pub mod fetch;
 pub mod finish;
 pub mod git_clone;
 pub mod hash;
-pub mod histedit;
 pub mod hooks;
 pub mod init;
 pub mod log;
@@ -247,6 +246,7 @@ pub mod serve;
 pub mod site;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod spaces;
+pub mod split;
 pub mod status;
 pub mod switch;
 pub mod sync;

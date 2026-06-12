@@ -37,10 +37,34 @@ summary for agents. Oak is **not** Git — none of these take a `-m` message.
 | `oak conflict show --json` | Show per-path conflict facts: recorded, exists, marker state, resolution state, and whether `take` is available. |
 | `oak conflict take <path> --ours` / `--theirs` | In regular checkouts, resolve one conflicted path by choosing the branch or parent side of each marker block while preserving already-merged hunks. Mount conflicts still require editing the mounted file manually. |
 | `oak close [NAME]` | Close a branch (defaults to current). |
+| `oak split [--from BRANCH] [--plan FILE\|-] [--dry-run]` | Split a branch's commits into independent branches off `main` (and reorder/drop) — like `git rebase -i` + split. Interactive TUI by default; **agents must pass `--plan`** to run it headless. |
 
 Branches can only be parented onto `main`. Attempting to parent onto another
 branch is rejected — Oak is deliberately flat (branch-per-task, each merges
 back into `main`).
+
+### Splitting commits headlessly (`oak split --plan`)
+
+A plan is one directive per line (`#` comments allowed). Every commit on the
+branch must appear exactly once as `pick` or `drop`; hash prefixes are fine
+(get them from `oak log --json`). Picks before the first `split` rewrite the
+source branch in place; each `split <name>` starts a new branch off `main`
+that collects the picks after it.
+
+```bash
+oak split --dry-run --plan - <<'EOF'   # preview first; drop --dry-run to apply
+pick a1b2c3        # stays on the current branch
+drop d4e5f6        # discarded
+split fix-typos    # new branch off main with the picks below
+pick 778899
+EOF
+```
+
+Because branches are flat, every split segment must stand alone on `main`. If
+a segment depends on changes in another (it edits a file another segment
+introduced), the replay conflicts and **nothing is written** — keep dependent
+commits in the same segment. The working tree must be clean, and the
+rewritten source branch needs `oak push --force` afterward.
 
 Avoid shell-quoted multiline branch descriptions in agent workflows. Write the
 description text to a temp file and run `oak desc --file <file>` instead.
@@ -121,7 +145,6 @@ virtual branch and overlay state instead of a `.oak/` checkout.
 
 | Command | What it does |
 | --- | --- |
-| `oak histedit [--from BRANCH] [--plan FILE\|-] [--dry-run]` | Reorder commits and split into independent branches (like `git rebase -i` + split). `--plan` for headless use. |
 | `oak open` | Open the project on oakvcs.com in a browser. |
 | `oak upgrade [-f] [--canary]` | Upgrade the CLI. `--canary` tracks pre-release. |
 | `oak maintenance compact` | Compact the local database (VACUUM + compact format). |
