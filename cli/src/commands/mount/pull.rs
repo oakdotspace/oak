@@ -28,24 +28,15 @@ use oak_core::{Blob, FileChange, FileMode, Hash, Manifest, ManifestEntry, OakErr
 use oak_core::{Repository, SqliteRepository};
 
 use super::state::{
-    MountConfig, MountSyncState, OverlayMeta, cache_db_path, clear_sync_state, load_overlay_meta,
-    load_sync_state, overlay_dir, save_overlay_meta, save_sync_state,
+    cache_db_path, clear_sync_state, load_overlay_meta, load_sync_state, overlay_dir,
+    save_overlay_meta, save_sync_state, MountConfig, MountSyncState, OverlayMeta,
 };
-use super::{build_committed_manifest, config_for_dest, token_for};
+use super::{build_committed_manifest, config_for_dest, split_overlay, token_for};
 use crate::output;
-
-/// Conflict markers built from repeated chars so this source file never holds a
-/// full 7-character marker (which the marker scanner / CI check would trip on).
-fn marker_lt() -> String {
-    "<".repeat(7)
-}
-fn marker_gt() -> String {
-    ">".repeat(7)
-}
 
 /// Does `s` still contain unresolved conflict markers?
 fn has_markers(s: &str) -> bool {
-    s.contains(&marker_lt()) || s.contains(&marker_gt()) || s.lines().any(|l| l == "=======")
+    crate::commands::merge::content_has_conflict_markers(s)
 }
 
 /// Entry point for `oak pull` when the cwd is inside a mount.
@@ -295,6 +286,22 @@ fn same_manifest_entry(left: Option<&ManifestEntry>, right: Option<&ManifestEntr
     }
 }
 
+fn merge_text_mode(
+    base: Option<&ManifestEntry>,
+    branch: &ManifestEntry,
+    parent: &ManifestEntry,
+) -> Option<FileMode> {
+    let base_mode = base.map(|e| e.mode);
+    let branch_changed = Some(branch.mode) != base_mode;
+    let parent_changed = Some(parent.mode) != base_mode;
+    match (branch_changed, parent_changed) {
+        (false, false) | (true, false) => Some(branch.mode),
+        (false, true) => Some(parent.mode),
+        (true, true) if branch.mode == parent.mode => Some(branch.mode),
+        (true, true) => None,
+    }
+}
+
 /// Run the 3-way manifest merge against the cache. Mirrors the non-mount
 /// `sync_from_parent` merge loop, but returns a plan instead of writing a
 /// working tree, and fetches conflicting blobs lazily.
@@ -424,6 +431,12 @@ async fn plan_merge(
                             let parent_text = String::from_utf8(pb.content.clone());
                             match (branch_text, parent_text) {
                                 (Ok(bt), Ok(pt)) => {
+                                    let Some(merged_mode) = merge_text_mode(base_entry, be, pe)
+                                    else {
+                                        merged_entries.push(be.clone());
+                                        structural_conflicts.push(path.to_string());
+                                        continue;
+                                    };
                                     let merged = crate::commands::merge::create_conflict_content(
                                         &base_text,
                                         &bt,
@@ -443,10 +456,14 @@ async fn plan_merge(
                                     merged_entries.push(ManifestEntry {
                                         path: path.to_string(),
                                         blob_hash: blob.hash,
-                                        mode: be.mode,
+                                        mode: merged_mode,
                                     });
                                     if had_conflict {
-                                        text_conflicts.push((path.to_string(), merged, be.mode));
+                                        text_conflicts.push((
+                                            path.to_string(),
+                                            merged,
+                                            merged_mode,
+                                        ));
                                     }
                                 }
                                 _ => {
@@ -495,12 +512,14 @@ fn finalize_sync(
 ) -> Result<Hash> {
     let overlay = load_overlay_meta(state_dir)?;
     let overlay_root = overlay_dir(state_dir);
-    let mut commit_overlay = overlay.clone();
-    if let Some(paths) = overlay_paths {
-        commit_overlay.dirty.retain(|path, _| paths.contains(path));
-        commit_overlay.deletions.clear();
-        commit_overlay.renames.clear();
-    }
+    let scoped = overlay_paths.map(|paths| {
+        let filters: Vec<String> = paths.iter().cloned().collect();
+        split_overlay(&overlay, &filters)
+    });
+    let commit_overlay = scoped
+        .as_ref()
+        .map(|(selected, _remaining)| selected.clone())
+        .unwrap_or_else(|| overlay.clone());
 
     let mut dirty_blobs: HashMap<String, Hash> = HashMap::new();
     for (path, dirty) in &commit_overlay.dirty {
@@ -550,18 +569,11 @@ fn finalize_sync(
     cache.set_branch_head(&cfg.virtual_branch, &commit_hash)?;
     cache.set_head(&commit_hash)?;
 
-    if let Some(paths) = overlay_paths {
-        let mut remaining = overlay;
-        for path in paths {
-            if let Some(dirty) = remaining.dirty.remove(path) {
-                if !dirty.in_place && !dirty.overlay_file.is_empty() {
-                    let _ = fs::remove_file(overlay_root.join(dirty.overlay_file));
-                }
+    if let Some((_selected, remaining)) = scoped {
+        for dirty in commit_overlay.dirty.values() {
+            if !dirty.in_place && !dirty.overlay_file.is_empty() {
+                let _ = fs::remove_file(overlay_root.join(&dirty.overlay_file));
             }
-            remaining.deletions.retain(|p| p != path);
-            remaining
-                .renames
-                .retain(|old, new| old != path && new != path);
         }
         save_overlay_meta(state_dir, &remaining)?;
     } else {
@@ -598,6 +610,9 @@ fn read_current(
     merged: &Manifest,
     path: &str,
 ) -> Result<String> {
+    if overlay.deletions.iter().any(|deleted| deleted == path) {
+        return Ok(String::new());
+    }
     if let Some(dirty) = overlay.dirty.get(path) {
         let read_from = if dirty.in_place {
             cfg.mount_point.join(path)
@@ -753,6 +768,19 @@ mod tests {
         assert!(has_markers(&conflicted));
     }
 
+    #[test]
+    fn marker_detection_ignores_embedded_marker_text() {
+        let embedded = format!(
+            "docs mention {} and {} as strings\n",
+            "<".repeat(7),
+            ">".repeat(7)
+        );
+        assert!(!has_markers(&embedded));
+
+        let only_separator = "generated text\n=======\nnot a conflict\n";
+        assert!(!has_markers(only_separator));
+    }
+
     #[tokio::test]
     async fn clean_parent_change_folds_in() {
         let tmp = TempDir::new().unwrap();
@@ -841,6 +869,76 @@ mod tests {
         assert_eq!(plan.structural_conflicts, vec!["link-or-script"]);
         assert_eq!(plan.merged.entries.len(), 1);
         assert_eq!(plan.merged.entries[0].mode, FileMode::Executable);
+    }
+
+    #[tokio::test]
+    async fn branch_content_and_parent_mode_merge_preserves_parent_mode() {
+        let tmp = TempDir::new().unwrap();
+        let repo = open_cache(&tmp);
+        let base_h = store(&repo, "#!/bin/sh\necho base\n");
+        let branch_h = store(&repo, "#!/bin/sh\necho branch\n");
+        let base = Manifest::new(vec![entry_with_mode(
+            "run.sh",
+            base_h.clone(),
+            FileMode::Regular,
+        )]);
+        let branch = Manifest::new(vec![entry_with_mode("run.sh", branch_h, FileMode::Regular)]);
+        let parent = Manifest::new(vec![entry_with_mode(
+            "run.sh",
+            base_h,
+            FileMode::Executable,
+        )]);
+
+        let plan = plan_merge(&repo, &test_cfg(), None, "main", &base, &branch, &parent)
+            .await
+            .unwrap();
+
+        assert!(plan.text_conflicts.is_empty());
+        assert!(plan.structural_conflicts.is_empty());
+        assert_eq!(plan.merged.entries.len(), 1);
+        assert_eq!(
+            plan.merged.entries[0].mode,
+            FileMode::Executable,
+            "parent chmod must survive a clean text merge with branch content"
+        );
+        let blob = repo
+            .get_blob(&plan.merged.entries[0].blob_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(blob.content).unwrap(),
+            "#!/bin/sh\necho branch\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn both_sides_change_mode_differently_stays_structural_conflict() {
+        let tmp = TempDir::new().unwrap();
+        let repo = open_cache(&tmp);
+        let base_h = store(&repo, "target\n");
+        let branch_h = store(&repo, "branch target\n");
+        let base = Manifest::new(vec![entry_with_mode(
+            "link-or-script",
+            base_h.clone(),
+            FileMode::Regular,
+        )]);
+        let branch = Manifest::new(vec![entry_with_mode(
+            "link-or-script",
+            branch_h,
+            FileMode::Executable,
+        )]);
+        let parent = Manifest::new(vec![entry_with_mode(
+            "link-or-script",
+            base_h,
+            FileMode::Symlink,
+        )]);
+
+        let plan = plan_merge(&repo, &test_cfg(), None, "main", &base, &branch, &parent)
+            .await
+            .unwrap();
+
+        assert!(plan.text_conflicts.is_empty());
+        assert_eq!(plan.structural_conflicts, vec!["link-or-script"]);
     }
 
     #[tokio::test]
@@ -1043,6 +1141,36 @@ mod tests {
         let blob = cache.get_blob(&e.blob_hash).unwrap().unwrap();
         assert_eq!(String::from_utf8(blob.content).unwrap(), "resolved!\n");
         assert!(!has_markers("resolved!\n"));
+    }
+
+    #[test]
+    fn continue_accepts_deleted_conflict_resolution() {
+        let dir = TempDir::new().unwrap();
+        let (cache, cfg, base) = setup_state(&dir);
+        stage_conflict(&cache, dir.path(), &base, "resolved!\n");
+
+        let overlay_root = overlay_dir(dir.path());
+        let mut meta = load_overlay_meta(dir.path()).unwrap();
+        let dirty = meta.dirty.remove("shared.txt").unwrap();
+        fs::remove_file(overlay_root.join(dirty.overlay_file)).unwrap();
+        meta.deletions.push("shared.txt".into());
+        save_overlay_meta(dir.path(), &meta).unwrap();
+
+        continue_pull(&cfg, dir.path()).unwrap();
+
+        let head = cache.get_branch_head(&cfg.virtual_branch).unwrap().unwrap();
+        let commit = cache.get_commit(&head).unwrap().unwrap();
+        let manifest = cache.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+        assert!(
+            !manifest.entries.iter().any(|e| e.path == "shared.txt"),
+            "deleting a conflict path should commit the deletion resolution"
+        );
+        let remaining = load_overlay_meta(dir.path()).unwrap();
+        assert!(
+            !remaining.deletions.contains(&"shared.txt".to_string()),
+            "the consumed conflict deletion should not stay dirty"
+        );
+        assert!(load_sync_state(dir.path()).unwrap().is_none());
     }
 
     #[test]
