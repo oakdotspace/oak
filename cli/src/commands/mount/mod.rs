@@ -996,21 +996,21 @@ struct MountListEntryJson {
     config_error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct MountRepoJson {
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MountRepoJson {
     spec: String,
     owner: String,
     name: String,
 }
 
-#[derive(Debug, Serialize)]
-struct MountBaseJson {
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MountBaseJson {
     branch: String,
     commit: String,
 }
 
-#[derive(Debug, Default, Serialize)]
-struct DirtyOverlayJson {
+#[derive(Debug, Default, Clone, Serialize)]
+pub(crate) struct DirtyOverlayJson {
     clean: bool,
     modified_or_created: usize,
     deleted: usize,
@@ -1020,13 +1020,13 @@ struct DirtyOverlayJson {
     renamed_paths: Vec<RenameJson>,
 }
 
-#[derive(Debug, Serialize)]
-struct RenameJson {
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RenameJson {
     from: String,
     to: String,
 }
 
-fn dirty_overlay_json(overlay: &OverlayMeta) -> DirtyOverlayJson {
+pub(crate) fn dirty_overlay_json(overlay: &OverlayMeta) -> DirtyOverlayJson {
     let mut modified_or_created_paths: Vec<String> = overlay.dirty.keys().cloned().collect();
     modified_or_created_paths.sort();
     let mut deleted_paths = overlay.deletions.clone();
@@ -1079,6 +1079,175 @@ fn dirty_overlay_summary(summary: &DirtyOverlayJson) -> String {
         parts.push(format!("renamed: {renames}"));
     }
     parts.join("; ")
+}
+
+#[derive(Debug, Serialize)]
+struct MountContextJson {
+    id: String,
+    mount_point: String,
+    repo: MountRepoJson,
+    remote_url: String,
+    virtual_branch: String,
+    base: MountBaseJson,
+}
+
+#[derive(Debug, Serialize)]
+struct MountStatusJson {
+    branch: Option<String>,
+    branch_description: Option<String>,
+    parent: Option<String>,
+    head: Option<String>,
+    branch_status: Option<String>,
+    unmerged_commit_count: usize,
+    changes: Vec<output::StatusChangeJson>,
+    merge_in_progress: bool,
+    sync_in_progress: bool,
+    progress_state: output::ProgressStateJson,
+    mount: MountContextJson,
+    dirty_overlay: DirtyOverlayJson,
+    unpushed_commit_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct MountInfoJson {
+    branch: Option<String>,
+    branch_description: Option<String>,
+    parent: Option<String>,
+    head: Option<String>,
+    branch_status: Option<String>,
+    repo_owner: Option<String>,
+    repo_name: Option<String>,
+    remote_url: Option<String>,
+    merge_in_progress: bool,
+    sync_in_progress: bool,
+    progress_state: output::ProgressStateJson,
+    mount: MountContextJson,
+    dirty_overlay: DirtyOverlayJson,
+    unpushed_commit_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MountFinishJson {
+    repo: MountRepoJson,
+    remote_url: String,
+    mount_point: String,
+    virtual_branch: String,
+    base: MountBaseJson,
+    branch_url: String,
+    head_before: Option<String>,
+    head_after: Option<String>,
+    committed: bool,
+    pushed: bool,
+    ended: bool,
+    dirty_overlay: DirtyOverlayJson,
+    unpushed_before: usize,
+    unpushed_after: usize,
+}
+
+fn mount_context_json(cfg: &MountConfig) -> MountContextJson {
+    MountContextJson {
+        id: cfg.id.clone(),
+        mount_point: cfg.mount_point.display().to_string(),
+        repo: MountRepoJson {
+            spec: format!("{}/{}", cfg.owner, cfg.repo),
+            owner: cfg.owner.clone(),
+            name: cfg.repo.clone(),
+        },
+        remote_url: cfg.remote_url.clone(),
+        virtual_branch: cfg.virtual_branch.clone(),
+        base: MountBaseJson {
+            branch: cfg.base_branch.clone(),
+            commit: cfg.base_commit.clone(),
+        },
+    }
+}
+
+fn overlay_status_changes(overlay: &OverlayMeta) -> Vec<output::StatusChangeJson> {
+    let mut changes = Vec::new();
+    let mut dirty: Vec<_> = overlay.dirty.keys().cloned().collect();
+    dirty.sort();
+    for path in dirty {
+        changes.push(output::StatusChangeJson {
+            path,
+            status: "modified_or_created".to_string(),
+            old_path: None,
+        });
+    }
+    let mut deleted = overlay.deletions.clone();
+    deleted.sort();
+    for path in deleted {
+        changes.push(output::StatusChangeJson {
+            path,
+            status: "deleted".to_string(),
+            old_path: None,
+        });
+    }
+    let mut renamed: Vec<_> = overlay.renames.iter().collect();
+    renamed.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    for (old, new) in renamed {
+        changes.push(output::StatusChangeJson {
+            path: new.clone(),
+            status: "renamed".to_string(),
+            old_path: Some(old.clone()),
+        });
+    }
+    changes
+}
+
+fn overlay_status_porcelain(overlay: &OverlayMeta) {
+    let mut dirty: Vec<_> = overlay.dirty.keys().cloned().collect();
+    dirty.sort();
+    for path in dirty {
+        output::print_line(&format!("M {path}"));
+    }
+    let mut deleted = overlay.deletions.clone();
+    deleted.sort();
+    for path in deleted {
+        output::print_line(&format!("D {path}"));
+    }
+    let mut renamed: Vec<_> = overlay.renames.iter().collect();
+    renamed.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    for (old, new) in renamed {
+        output::print_line(&format!("R {old} -> {new}"));
+    }
+}
+
+fn mount_progress_state(state_dir: &Path) -> Result<output::ProgressStateJson> {
+    let Some(sync) = load_sync_state(state_dir)? else {
+        return Ok(output::ProgressStateJson::default());
+    };
+    Ok(output::ProgressStateJson {
+        in_progress: true,
+        kind: Some("mount_sync".to_string()),
+        conflict_paths: sync.conflicts,
+        next_commands: vec![
+            "oak pull --continue".to_string(),
+            "oak pull --abort".to_string(),
+        ],
+    })
+}
+
+fn branch_snapshot(
+    cache: &SqliteRepository,
+    cfg: &MountConfig,
+) -> Result<(
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
+    let branch = cache.get_branch(&cfg.virtual_branch)?;
+    let head = cache
+        .get_branch_head(&cfg.virtual_branch)?
+        .map(|h| h.to_string());
+    Ok((
+        Some(cfg.virtual_branch.clone()),
+        branch.as_ref().and_then(|b| b.description.clone()),
+        branch.as_ref().and_then(|b| b.parent_branch.clone()),
+        head,
+        branch.as_ref().map(|b| b.status.as_str().to_string()),
+    ))
 }
 
 fn mount_end_force_command(dest: &Path) -> String {
@@ -1262,6 +1431,123 @@ pub fn status(dest: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn status_json(dest: &Path) -> Result<()> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let overlay = load_overlay_meta(&state_dir)?;
+    let dirty_overlay = dirty_overlay_json(&overlay);
+    let progress_state = mount_progress_state(&state_dir)?;
+    let (branch, branch_description, parent, head, branch_status) = branch_snapshot(&cache, &cfg)?;
+    output::print_json(&MountStatusJson {
+        branch,
+        branch_description,
+        parent,
+        head,
+        branch_status,
+        unmerged_commit_count: state::unpushed_commit_count(&state_dir),
+        changes: overlay_status_changes(&overlay),
+        merge_in_progress: false,
+        sync_in_progress: progress_state.in_progress,
+        progress_state,
+        mount: mount_context_json(&cfg),
+        dirty_overlay,
+        unpushed_commit_count: state::unpushed_commit_count(&state_dir),
+    })
+}
+
+pub fn status_porcelain(dest: &Path) -> Result<()> {
+    let (_cfg, state_dir) = config_for_dest(dest)?;
+    let overlay = load_overlay_meta(&state_dir)?;
+    overlay_status_porcelain(&overlay);
+    Ok(())
+}
+
+pub fn info_json(dest: &Path) -> Result<()> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let overlay = load_overlay_meta(&state_dir)?;
+    let dirty_overlay = dirty_overlay_json(&overlay);
+    let progress_state = mount_progress_state(&state_dir)?;
+    let (branch, branch_description, parent, head, branch_status) = branch_snapshot(&cache, &cfg)?;
+    output::print_json(&MountInfoJson {
+        branch,
+        branch_description,
+        parent,
+        head,
+        branch_status,
+        repo_owner: Some(cfg.owner.clone()),
+        repo_name: Some(cfg.repo.clone()),
+        remote_url: Some(cfg.remote_url.clone()),
+        merge_in_progress: false,
+        sync_in_progress: progress_state.in_progress,
+        progress_state,
+        mount: mount_context_json(&cfg),
+        dirty_overlay,
+        unpushed_commit_count: state::unpushed_commit_count(&state_dir),
+    })
+}
+
+pub fn log_json(dest: &Path, limit: Option<usize>) -> Result<()> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let mut commits = cache.get_commits_for_branch(&cfg.virtual_branch)?;
+    commits.reverse();
+    if let Some(limit) = limit {
+        commits.truncate(limit);
+    }
+    let json: Vec<output::LogCommitJson> = commits
+        .iter()
+        .map(|commit| output::LogCommitJson {
+            hash: commit.hash.to_string(),
+            timestamp: commit.timestamp.to_rfc3339(),
+            branch: commit.branch_name.clone(),
+            description_or_subject: output::commit_description_or_subject(commit),
+            files_changed: commit.files.len(),
+        })
+        .collect();
+    output::print_json(&json)
+}
+
+pub fn agent_state_json(dest: &Path) -> Result<()> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let overlay = load_overlay_meta(&state_dir)?;
+    let changes = overlay_status_changes(&overlay);
+    let progress_state = mount_progress_state(&state_dir)?;
+    let (branch, branch_description, _parent, head, _branch_status) = branch_snapshot(&cache, &cfg)?;
+    let unpushed = state::unpushed_commit_count(&state_dir);
+    let dirty = !changes.is_empty();
+    let mut next = Vec::new();
+    if progress_state.in_progress {
+        next.extend(progress_state.next_commands.clone());
+    } else if dirty {
+        next.push("oak commit".to_string());
+        next.push("oak push".to_string());
+    } else if unpushed > 0 {
+        next.push("oak push".to_string());
+    } else {
+        next.push("oak mount finish --desc-file <file>".to_string());
+    }
+    output::print_json(&output::AgentStateJson {
+        context: "mount".to_string(),
+        repo_owner: Some(cfg.owner.clone()),
+        repo_name: Some(cfg.repo.clone()),
+        remote_url: Some(cfg.remote_url.clone()),
+        branch,
+        branch_description_present: branch_description
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty()),
+        branch_description,
+        head,
+        dirty,
+        changes,
+        unpushed_commit_count: unpushed,
+        progress_state,
+        recommended_next_commands: next,
+        mount: Some(serde_json::json!(mount_context_json(&cfg))),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1600,6 +1886,17 @@ async fn sync_description_to_server(cfg: &MountConfig, state_dir: &Path) -> Resu
 /// commit any active overlay edits, push all committed work, then end the
 /// mount without `--force`. Every failure path leaves the mount state intact.
 pub async fn finish(path: &Path, description: &str) -> Result<()> {
+    finish_inner(path, description).await.map(|_| ())
+}
+
+pub async fn finish_json(path: &Path, description: &str) -> Result<MountFinishJson> {
+    output::begin_capture();
+    let result = finish_inner(path, description).await;
+    let _captured = output::end_capture();
+    result
+}
+
+async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson> {
     let dest = mount_dest_for(path)?.ok_or_else(|| {
         OakError::Server(format!(
             "no mount registered for '{}'. Run `oak mount list` to find active mounts.",
@@ -1620,6 +1917,13 @@ pub async fn finish(path: &Path, description: &str) -> Result<()> {
     let dirty_overlay = dirty_overlay_json(&overlay);
     let was_dirty = !dirty_overlay.clean;
     let dirty_summary = dirty_overlay_summary(&dirty_overlay);
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let head_before = cache
+        .get_branch_head(&cfg.virtual_branch)?
+        .map(|h| h.to_string());
+    let unpushed_before = state::unpushed_commit_count(&state_dir);
+    let mut committed = false;
+    let mut pushed = false;
 
     update_description_local(&cfg, &state_dir, description)?;
 
@@ -1630,6 +1934,7 @@ pub async fn finish(path: &Path, description: &str) -> Result<()> {
                  Run `oak commit` inside the mount, then `oak push`."
             ))
         })?;
+        committed = true;
 
         let post_commit_overlay = load_overlay_meta(&state_dir)?;
         let post_commit_dirty = dirty_overlay_json(&post_commit_overlay);
@@ -1651,6 +1956,7 @@ pub async fn finish(path: &Path, description: &str) -> Result<()> {
                 cfg.virtual_branch
             ))
         })?;
+        pushed = true;
 
         let remaining = state::unpushed_commit_count(&state_dir);
         if remaining > 0 {
@@ -1671,12 +1977,45 @@ pub async fn finish(path: &Path, description: &str) -> Result<()> {
             })?;
     }
 
+    let head_after = cache
+        .get_branch_head(&cfg.virtual_branch)?
+        .map(|h| h.to_string());
+    let unpushed_after = state::unpushed_commit_count(&state_dir);
+    let result = MountFinishJson {
+        repo: MountRepoJson {
+            spec: format!("{}/{}", cfg.owner, cfg.repo),
+            owner: cfg.owner.clone(),
+            name: cfg.repo.clone(),
+        },
+        remote_url: cfg.remote_url.clone(),
+        mount_point: dest.display().to_string(),
+        virtual_branch: cfg.virtual_branch.clone(),
+        base: MountBaseJson {
+            branch: cfg.base_branch.clone(),
+            commit: cfg.base_commit.clone(),
+        },
+        branch_url: super::branch_web_url(
+            &cfg.remote_url,
+            &format!("{}/{}", cfg.owner, cfg.repo),
+            &cfg.virtual_branch,
+        ),
+        head_before,
+        head_after,
+        committed,
+        pushed,
+        ended: true,
+        dirty_overlay,
+        unpushed_before,
+        unpushed_after,
+    };
+
     end(&dest, false).map_err(|e| {
         OakError::Server(format!(
             "mount finish refused to end '{}': {e}. Run the next command named in that error.",
             dest.display()
         ))
-    })
+    })?;
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------

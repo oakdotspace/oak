@@ -63,6 +63,7 @@ fn status_json_contains_expected_fields_and_full_description() {
     assert_eq!(json["unmerged_commit_count"], 1);
     assert_eq!(json["merge_in_progress"], false);
     assert_eq!(json["sync_in_progress"], false);
+    assert_eq!(json["progress_state"]["in_progress"], false);
     assert!(json["branch"].as_str().unwrap().starts_with("tester-"));
     assert!(json["head"].as_str().unwrap().len() >= 40);
 
@@ -89,6 +90,11 @@ fn info_json_contains_repo_branch_and_progress_metadata() {
     repo.set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
         .unwrap();
     std::fs::write(dir.join(".oak/SYNC_HEAD"), "syncing").unwrap();
+    std::fs::write(
+        dir.join(".oak/SYNC_STATE"),
+        r#"{"merged_manifest_hash":"abc","conflict_paths":["tracked.txt"]}"#,
+    )
+    .unwrap();
 
     let json = json_stdout(&oak(dir, &["info", "--json"]));
 
@@ -102,6 +108,26 @@ fn info_json_contains_repo_branch_and_progress_metadata() {
     assert_eq!(json["remote_url"], "https://oak.example");
     assert_eq!(json["merge_in_progress"], false);
     assert_eq!(json["sync_in_progress"], true);
+    assert_eq!(json["progress_state"]["in_progress"], true);
+    assert_eq!(json["progress_state"]["kind"], "sync");
+    assert_eq!(json["progress_state"]["conflict_paths"][0], "tracked.txt");
+    assert_eq!(json["progress_state"]["next_commands"][0], "oak pull --continue");
+}
+
+#[test]
+fn agent_state_json_contains_regular_preflight_state() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
+
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+
+    assert_eq!(json["context"], "checkout");
+    assert!(json["branch"].as_str().unwrap().starts_with("tester-"));
+    assert_eq!(json["dirty"], true);
+    assert_eq!(json["changes"][0]["path"], "tracked.txt");
+    assert_eq!(json["recommended_next_commands"][0], "oak commit");
+    assert_eq!(json["mount"], Value::Null);
 }
 
 #[test]

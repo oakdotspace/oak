@@ -130,6 +130,12 @@ enum Commands {
         action: Option<BranchCommands>,
     },
 
+    /// Agent-oriented machine-readable state
+    Agent {
+        #[command(subcommand)]
+        action: AgentCommands,
+    },
+
     /// Detach HEAD at a specific commit (full hash or unique prefix)
     Checkout {
         /// Commit hash, or a unique short prefix (≥ 4 hex chars)
@@ -492,6 +498,16 @@ enum BranchCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum AgentCommands {
+    /// Print one compact JSON document with the next useful agent actions.
+    State {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Subcommand)]
 enum SpaceCommands {
@@ -557,6 +573,10 @@ enum MountCommands {
         /// Read the final branch description from a UTF-8 file, or '-' for stdin.
         #[arg(long = "desc-file", value_name = "FILE")]
         desc_file: String,
+
+        /// Emit one machine-readable JSON result on success.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Unmount, drop local state, and remove the mount directory. With no
@@ -857,6 +877,9 @@ fn command_outputs_structured(command: &Commands) -> bool {
     match command {
         Commands::Status { json, porcelain } => *json || *porcelain,
         Commands::Log { json, .. } | Commands::Info { json } => *json,
+        Commands::Agent {
+            action: AgentCommands::State { json },
+        } => *json,
         Commands::Branch { json, action } => {
             *json
                 || matches!(
@@ -869,7 +892,8 @@ fn command_outputs_structured(command: &Commands) -> bool {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         Commands::Mount {
-            action: Some(MountCommands::List { json: true }),
+            action:
+                Some(MountCommands::List { json: true } | MountCommands::Finish { json: true, .. }),
             ..
         } => true,
         _ => false,
@@ -1079,6 +1103,19 @@ fn main() {
                 }
             }
         },
+        Commands::Agent { action } => match action {
+            AgentCommands::State { json } => {
+                if !json {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak agent state` currently requires --json".to_string(),
+                    ))
+                } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                    commands::mount::agent_state_json(&dest)
+                } else {
+                    commands::status::run_agent_state_json(&cwd)
+                }
+            }
+        },
         Commands::Checkout { reference } => commands::checkout::run(&cwd, &reference),
 
         Commands::Restore {
@@ -1100,13 +1137,9 @@ fn main() {
         Commands::Status { json, porcelain } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak status --json` is not supported inside mounts yet".to_string(),
-                    ))
+                    commands::mount::status_json(&dest)
                 } else if porcelain {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak status --porcelain` is not supported inside mounts yet".to_string(),
-                    ))
+                    commands::mount::status_porcelain(&dest)
                 } else {
                     commands::mount::status(&dest)
                 }
@@ -1120,11 +1153,9 @@ fn main() {
         }
 
         Commands::Info { json } => {
-            if let Some(_dest) = mount_dest_for_cwd(&cwd) {
+            if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak info --json` is not supported inside mounts yet".to_string(),
-                    ))
+                    commands::mount::info_json(&dest)
                 } else {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak info` currently requires --json".to_string(),
@@ -1160,9 +1191,7 @@ fn main() {
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak log --json` is not supported inside mounts yet".to_string(),
-                    ))
+                    commands::mount::log_json(&dest, limit)
                 } else if !paths.is_empty() || search.is_some() {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak log <path>` / `oak log -S` are not supported inside mounts yet"
@@ -1406,7 +1435,11 @@ fn main() {
             // `OAK_FEATURES=mount` gate.
             match action {
                 Some(MountCommands::List { json }) => commands::mount::list(json),
-                Some(MountCommands::Finish { dest, desc_file }) => {
+                Some(MountCommands::Finish {
+                    dest,
+                    desc_file,
+                    json,
+                }) => {
                     read_desc_input(None, Some(desc_file)).and_then(|description| {
                         let target = dest.unwrap_or_else(|| cwd.clone());
                         let abs_dest = if target.is_absolute() {
@@ -1414,7 +1447,12 @@ fn main() {
                         } else {
                             cwd.join(target)
                         };
-                        rt.block_on(commands::mount::finish(&abs_dest, &description))
+                        if json {
+                            rt.block_on(commands::mount::finish_json(&abs_dest, &description))
+                                .and_then(|result| output::print_json(&result))
+                        } else {
+                            rt.block_on(commands::mount::finish(&abs_dest, &description))
+                        }
                     })
                 }
                 Some(MountCommands::End { dest, force }) => match dest {
@@ -1588,6 +1626,12 @@ fn print_help() {
     );
     print_cmd("info", "--json", "Show repo/branch metadata", GREEN);
     print_cmd(
+        "agent state",
+        "--json",
+        "Show agent-oriented preflight state",
+        GREEN,
+    );
+    print_cmd(
         "diff",
         "[PATHS] [--print] [--stat]",
         "Browse working-tree changes vs HEAD",
@@ -1662,6 +1706,7 @@ fn print_help() {
             MAGENTA,
         );
         print_sub("list", "List active mounts");
+        print_sub("finish [DEST] --desc-file FILE [--json]", "Commit, push, describe, and end");
         print_sub("end [DEST] [-f]", "Unmount, drop state, and remove the dir");
         print_cmd(
             "space",

@@ -3,6 +3,7 @@ use std::path::Path;
 
 use dialoguer::Confirm;
 use oak_core::{BranchStatus, MetadataKey, OakError, Repository, Result};
+use serde::Deserialize;
 
 use crate::output;
 
@@ -96,6 +97,63 @@ pub fn run_info_json(path: &Path) -> Result<()> {
     print_info_json(repo.as_ref(), &ctx, head, branch_name)
 }
 
+/// Show the single preflight document agents can use before acting.
+pub fn run_agent_state_json(path: &Path) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let (changes, head, branch_name) =
+        crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+    let branch = match branch_name.as_deref() {
+        Some(name) => repo.get_branch(name)?,
+        None => None,
+    };
+    let unmerged_commit_count = match branch_name.as_deref() {
+        Some(name) => crate::commands::commit::unmerged_commit_count(repo.as_ref(), name)?,
+        None => 0,
+    };
+    let changes: Vec<output::StatusChangeJson> = changes
+        .into_iter()
+        .map(|change| output::StatusChangeJson {
+            path: change.path,
+            status: output::change_type_name(change.change_type).to_string(),
+            old_path: change.old_path,
+        })
+        .collect();
+    let progress = progress_state(&ctx);
+    let dirty = !changes.is_empty();
+    let branch_description = branch.as_ref().and_then(|b| b.description.clone());
+    let mut recommended_next_commands = Vec::new();
+    if progress.json.in_progress {
+        recommended_next_commands.extend(progress.json.next_commands.clone());
+    } else if dirty {
+        recommended_next_commands.push("oak commit".to_string());
+    } else if unmerged_commit_count > 0 {
+        recommended_next_commands.push("oak push".to_string());
+        recommended_next_commands.push("oak merge".to_string());
+    } else {
+        recommended_next_commands.push("oak status --json".to_string());
+    }
+
+    output::print_json(&output::AgentStateJson {
+        context: "checkout".to_string(),
+        repo_owner: repo.get_metadata(MetadataKey::RepoOwner)?,
+        repo_name: repo.get_metadata(MetadataKey::RepoName)?,
+        remote_url: repo.get_metadata(MetadataKey::RemoteUrl)?,
+        branch: branch_name,
+        branch_description_present: branch_description
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty()),
+        branch_description,
+        head: head.map(|h| h.to_string()),
+        dirty,
+        changes,
+        unpushed_commit_count: unmerged_commit_count,
+        progress_state: progress.json,
+        recommended_next_commands,
+        mount: None,
+    })
+}
+
 fn print_status_json(
     repo: &dyn Repository,
     ctx: &crate::resolve::RepoContext,
@@ -132,6 +190,7 @@ fn print_status_json(
         changes,
         merge_in_progress: progress.merge_in_progress,
         sync_in_progress: progress.sync_in_progress,
+        progress_state: progress.json,
     })
 }
 
@@ -158,20 +217,58 @@ fn print_info_json(
         remote_url: repo.get_metadata(MetadataKey::RemoteUrl)?,
         merge_in_progress: progress.merge_in_progress,
         sync_in_progress: progress.sync_in_progress,
+        progress_state: progress.json,
     })
 }
 
 struct ProgressState {
     merge_in_progress: bool,
     sync_in_progress: bool,
+    json: output::ProgressStateJson,
 }
 
 fn progress_state(ctx: &crate::resolve::RepoContext) -> ProgressState {
-    ProgressState {
-        merge_in_progress: ctx.oak_dir.join("MERGE_HEAD").exists(),
-        sync_in_progress: ctx.oak_dir.join("SYNC_HEAD").exists()
-            || ctx.work_tree.join(".oak/SYNC_HEAD").exists(),
+    let merge_in_progress = ctx.oak_dir.join("MERGE_HEAD").exists();
+    let sync_in_progress =
+        ctx.oak_dir.join("SYNC_HEAD").exists() || ctx.work_tree.join(".oak/SYNC_HEAD").exists();
+    let mut json = output::ProgressStateJson::default();
+    if merge_in_progress {
+        json.in_progress = true;
+        json.kind = Some("merge".to_string());
+        json.next_commands = vec![
+            "oak merge --continue".to_string(),
+            "oak merge --abort".to_string(),
+        ];
+    } else if sync_in_progress {
+        json.in_progress = true;
+        json.kind = Some("sync".to_string());
+        json.conflict_paths = sync_conflict_paths(&ctx.work_tree);
+        json.next_commands = vec![
+            "oak pull --continue".to_string(),
+            "oak pull --abort".to_string(),
+        ];
     }
+    ProgressState {
+        merge_in_progress,
+        sync_in_progress,
+        json,
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncStateJson {
+    #[serde(default)]
+    conflict_paths: Vec<String>,
+}
+
+fn sync_conflict_paths(work_tree: &Path) -> Vec<String> {
+    let path = work_tree.join(".oak/SYNC_STATE");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<SyncStateJson>(&raw)
+        .map(|state| state.conflict_paths)
+        .unwrap_or_default()
 }
 
 fn print_status_porcelain(changes: &[oak_core::FileChange]) {

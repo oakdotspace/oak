@@ -653,6 +653,75 @@ fn mount_list_json_parses_and_reports_mount_state() {
 }
 
 #[test]
+fn mount_structured_status_info_log_and_agent_state_parse() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    dirty_readme(&state_dir);
+
+    output::begin_capture();
+    mount::status_json(dest).unwrap();
+    let status: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(status["branch"].as_str().unwrap(), status["mount"]["virtual_branch"]);
+    assert_eq!(status["dirty_overlay"]["modified_or_created"], 1);
+    assert_eq!(status["changes"][0]["path"], "README.md");
+    assert_eq!(status["progress_state"]["in_progress"], false);
+
+    output::begin_capture();
+    mount::status_porcelain(dest).unwrap();
+    let porcelain = output::end_capture();
+    assert!(porcelain.contains("M README.md"), "porcelain: {porcelain}");
+
+    output::begin_capture();
+    mount::info_json(dest).unwrap();
+    let info: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(info["repo_owner"], "oak");
+    assert_eq!(info["repo_name"], "myrepo");
+    assert_eq!(info["mount"]["repo"]["spec"], "oak/myrepo");
+
+    mount::commit(dest).unwrap();
+    output::begin_capture();
+    mount::log_json(dest, Some(1)).unwrap();
+    let log: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(log.as_array().unwrap().len(), 1);
+    assert!(log[0]["hash"].as_str().unwrap().len() >= 40);
+
+    output::begin_capture();
+    mount::agent_state_json(dest).unwrap();
+    let state: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(state["context"], "mount");
+    assert_eq!(state["mount"]["repo"]["name"], "myrepo");
+    assert_eq!(state["unpushed_commit_count"], 1);
+    assert_eq!(state["recommended_next_commands"][0], "oak push");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mount_finish_json_reports_result_and_ends() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    dirty_readme(&state_dir);
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+
+    expect_mount_commit_push(&server, &cfg).await;
+
+    let result = mount::finish_json(dest, "finish json work").await.unwrap();
+    let json = serde_json::to_value(result).unwrap();
+
+    assert_eq!(json["repo"]["spec"], "oak/myrepo");
+    assert_eq!(json["virtual_branch"], cfg.virtual_branch);
+    assert_eq!(json["committed"], true);
+    assert_eq!(json["pushed"], true);
+    assert_eq!(json["ended"], true);
+    assert_eq!(json["dirty_overlay"]["modified_or_created"], 1);
+    assert_eq!(json["unpushed_after"], 0);
+    assert!(json["branch_url"].as_str().unwrap().contains("/branches/"));
+    assert!(!state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
+}
+
+#[test]
 fn mount_end_refusal_dirty_overlay_diagnostics() {
     let temp_mnt = TempDir::new().unwrap();
     let dest = temp_mnt.path();

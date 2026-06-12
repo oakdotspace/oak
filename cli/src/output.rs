@@ -125,6 +125,7 @@ pub struct StatusJson {
     pub changes: Vec<StatusChangeJson>,
     pub merge_in_progress: bool,
     pub sync_in_progress: bool,
+    pub progress_state: ProgressStateJson,
 }
 
 #[derive(Debug, Serialize)]
@@ -139,6 +140,35 @@ pub struct InfoJson {
     pub remote_url: Option<String>,
     pub merge_in_progress: bool,
     pub sync_in_progress: bool,
+    pub progress_state: ProgressStateJson,
+}
+
+#[derive(Debug, Default, Serialize, Clone)]
+pub struct ProgressStateJson {
+    pub in_progress: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub conflict_paths: Vec<String>,
+    pub next_commands: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentStateJson {
+    pub context: String,
+    pub repo_owner: Option<String>,
+    pub repo_name: Option<String>,
+    pub remote_url: Option<String>,
+    pub branch: Option<String>,
+    pub branch_description: Option<String>,
+    pub branch_description_present: bool,
+    pub head: Option<String>,
+    pub dirty: bool,
+    pub changes: Vec<StatusChangeJson>,
+    pub unpushed_commit_count: usize,
+    pub progress_state: ProgressStateJson,
+    pub recommended_next_commands: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
