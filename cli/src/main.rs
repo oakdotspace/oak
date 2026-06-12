@@ -1439,22 +1439,20 @@ fn main() {
                     dest,
                     desc_file,
                     json,
-                }) => {
-                    read_desc_input(None, Some(desc_file)).and_then(|description| {
-                        let target = dest.unwrap_or_else(|| cwd.clone());
-                        let abs_dest = if target.is_absolute() {
-                            target
-                        } else {
-                            cwd.join(target)
-                        };
-                        if json {
-                            rt.block_on(commands::mount::finish_json(&abs_dest, &description))
-                                .and_then(|result| output::print_json(&result))
-                        } else {
-                            rt.block_on(commands::mount::finish(&abs_dest, &description))
-                        }
-                    })
-                }
+                }) => read_desc_input(None, Some(desc_file)).and_then(|description| {
+                    let target = dest.unwrap_or_else(|| cwd.clone());
+                    let abs_dest = if target.is_absolute() {
+                        target
+                    } else {
+                        cwd.join(target)
+                    };
+                    if json {
+                        rt.block_on(commands::mount::finish_json(&abs_dest, &description))
+                            .and_then(|result| output::print_json(&result))
+                    } else {
+                        rt.block_on(commands::mount::finish(&abs_dest, &description))
+                    }
+                }),
                 Some(MountCommands::End { dest, force }) => match dest {
                     Some(dest) => {
                         let abs_dest = if dest.is_absolute() {
@@ -1706,7 +1704,10 @@ fn print_help() {
             MAGENTA,
         );
         print_sub("list", "List active mounts");
-        print_sub("finish [DEST] --desc-file FILE [--json]", "Commit, push, describe, and end");
+        print_sub(
+            "finish [DEST] --desc-file FILE [--json]",
+            "Commit, push, describe, and end",
+        );
         print_sub("end [DEST] [-f]", "Unmount, drop state, and remove the dir");
         print_cmd(
             "space",

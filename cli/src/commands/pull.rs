@@ -900,8 +900,16 @@ pub async fn pull_async(
         // The server doesn't know our `since` commit: this branch's local
         // history isn't anchored on the remote's. Converge by snapshot
         // re-parenting instead of dead-ending (Invariant 2).
-        return reparent_after_divergence(lock, repo, remote, branch_name, local_head, work_tree, api_key)
-            .await;
+        return reparent_after_divergence(
+            lock,
+            repo,
+            remote,
+            branch_name,
+            local_head,
+            work_tree,
+            api_key,
+        )
+        .await;
     }
 
     if force && local_head.is_some() {
@@ -1205,7 +1213,9 @@ async fn reparent_after_divergence(
 
     // Probe dirtiness BEFORE moving any pointers — the probe compares the
     // working tree against the current head.
-    let worktree_clean = super::commit::compute_changes(repo, work_tree)?.0.is_empty();
+    let worktree_clean = super::commit::compute_changes(repo, work_tree)?
+        .0
+        .is_empty();
 
     match super::sync::prepare_reparent(repo, remote, &owner, &repo_name, branch, api_key).await? {
         super::sync::ReparentCheck::AlreadyAnchored => {

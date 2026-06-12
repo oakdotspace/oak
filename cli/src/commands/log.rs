@@ -375,10 +375,10 @@ fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Result<Option<Ha
 use std::collections::HashMap;
 
 use crossterm::{
-    ExecutableCommand,
     cursor::Show,
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    ExecutableCommand,
 };
 use ratatui::{
     prelude::*,

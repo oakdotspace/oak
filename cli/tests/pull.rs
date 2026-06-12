@@ -98,7 +98,8 @@ fn seed_diverged_workdir(temp: &TempDir, server_uri: &str) -> (SqliteRepository,
     let oak_dir = temp.path().join(".oak");
     std::fs::create_dir_all(&oak_dir).unwrap();
     let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
-    repo.set_metadata(MetadataKey::RemoteUrl, server_uri).unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, server_uri)
+        .unwrap();
     repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
     repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
 
@@ -217,7 +218,15 @@ async fn pull_409_reparents_branch_onto_moved_seed() {
         mode: FileMode::Regular,
     }]);
     let seed: String = "e".repeat(64);
-    mount_moved_seed_server(&server, &seed, &root, &wire_trees, "theirs.txt", theirs_content).await;
+    mount_moved_seed_server(
+        &server,
+        &seed,
+        &root,
+        &wire_trees,
+        "theirs.txt",
+        theirs_content,
+    )
+    .await;
 
     let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
     output::begin_capture();
@@ -297,7 +306,15 @@ async fn pull_409_overlapping_edits_route_to_existing_conflict_flow() {
         mode: FileMode::Regular,
     }]);
     let seed: String = "d".repeat(64);
-    mount_moved_seed_server(&server, &seed, &root, &wire_trees, "ours.txt", theirs_content).await;
+    mount_moved_seed_server(
+        &server,
+        &seed,
+        &root,
+        &wire_trees,
+        "ours.txt",
+        theirs_content,
+    )
+    .await;
 
     let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
     output::begin_capture();
@@ -330,7 +347,11 @@ async fn pull_409_overlapping_edits_route_to_existing_conflict_flow() {
     assert_eq!(lines[0], "main");
     assert_eq!(lines[1], "tester");
     assert_eq!(lines[2], seed);
-    assert_eq!(lines[3], old_tip.as_str(), "re-parent pause records the old tip");
+    assert_eq!(
+        lines[3],
+        old_tip.as_str(),
+        "re-parent pause records the old tip"
+    );
     let conflicted = std::fs::read_to_string(temp.path().join("ours.txt")).unwrap();
     assert!(
         conflicted.contains("ours") && conflicted.contains("theirs version"),
@@ -434,10 +455,7 @@ async fn pull_409_when_local_is_ahead_is_a_noop() {
     .expect("ahead-of-remote 409 is benign");
     let captured = output::end_capture();
 
-    assert!(
-        captured.contains("Already up to date"),
-        "got: {captured:?}"
-    );
+    assert!(captured.contains("Already up to date"), "got: {captured:?}");
     assert_eq!(repo.get_branch_head("tester").unwrap(), Some(tip2));
 }
 
@@ -508,7 +526,9 @@ async fn pull_force_parks_local_commits_instead_of_discarding() {
 
     // The branch followed the remote; the orphan keeps the old tip reachable.
     assert_eq!(
-        repo.get_branch_head("tester").unwrap().map(|h| h.to_string()),
+        repo.get_branch_head("tester")
+            .unwrap()
+            .map(|h| h.to_string()),
         Some(remote_commit)
     );
     let orphan = repo
@@ -517,6 +537,9 @@ async fn pull_force_parks_local_commits_instead_of_discarding() {
         .into_iter()
         .find(|b| b.name.starts_with("tester.orphaned-"))
         .expect("orphan branch row must exist");
-    assert_eq!(repo.get_branch_head(&orphan.name).unwrap(), Some(old_tip.clone()));
+    assert_eq!(
+        repo.get_branch_head(&orphan.name).unwrap(),
+        Some(old_tip.clone())
+    );
     assert!(repo.get_commit(&old_tip).unwrap().is_some());
 }

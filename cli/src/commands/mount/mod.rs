@@ -573,14 +573,14 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
     // commit hash the live head request just returned, so a hit can never be
     // stale. Any cache error degrades to the normal fetch path.
     let head_hash = Hash(base_commit.clone());
-    let cached_sizes =
-        match repo_cache::try_seed(cache.as_ref(), remote, &owner, &name, &head_hash) {
-            Ok(seeded) => seeded,
-            Err(e) => {
-                output::warning(&format!("repo cache unavailable ({e}); fetching instead"));
-                None
-            }
-        };
+    let cached_sizes = match repo_cache::try_seed(cache.as_ref(), remote, &owner, &name, &head_hash)
+    {
+        Ok(seeded) => seeded,
+        Err(e) => {
+            output::warning(&format!("repo cache unavailable ({e}); fetching instead"));
+            None
+        }
+    };
 
     if cached_sizes.is_some() {
         output::info("Reusing cached head commit + manifest (head unchanged)...");
@@ -1516,7 +1516,8 @@ pub fn agent_state_json(dest: &Path) -> Result<()> {
     let overlay = load_overlay_meta(&state_dir)?;
     let changes = overlay_status_changes(&overlay);
     let progress_state = mount_progress_state(&state_dir)?;
-    let (branch, branch_description, _parent, head, _branch_status) = branch_snapshot(&cache, &cfg)?;
+    let (branch, branch_description, _parent, head, _branch_status) =
+        branch_snapshot(&cache, &cfg)?;
     let unpushed = state::unpushed_commit_count(&state_dir);
     let dirty = !changes.is_empty();
     let mut next = Vec::new();

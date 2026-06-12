@@ -662,7 +662,10 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     output::begin_capture();
     mount::status_json(dest).unwrap();
     let status: Value = serde_json::from_str(&output::end_capture()).unwrap();
-    assert_eq!(status["branch"].as_str().unwrap(), status["mount"]["virtual_branch"]);
+    assert_eq!(
+        status["branch"].as_str().unwrap(),
+        status["mount"]["virtual_branch"]
+    );
     assert_eq!(status["dirty_overlay"]["modified_or_created"], 1);
     assert_eq!(status["changes"][0]["path"], "README.md");
     assert_eq!(status["progress_state"]["in_progress"], false);

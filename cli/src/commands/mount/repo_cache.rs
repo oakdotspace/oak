@@ -270,7 +270,10 @@ mod tests {
     /// the way `serve()`'s fetch phase leaves it.
     fn seed_source_cache(dir: &Path) -> (SqliteRepository, Commit, HashMap<String, u64>) {
         let cache = SqliteRepository::open_relaxed(&dir.join("cache.db")).unwrap();
-        let entries = vec![entry("a.txt", &hex_hash('a')), entry("src/b.rs", &hex_hash('b'))];
+        let entries = vec![
+            entry("a.txt", &hex_hash('a')),
+            entry("src/b.rs", &hex_hash('b')),
+        ];
         let manifest_hash = cache.put_manifest(entries.clone()).unwrap();
         let commit = Commit {
             hash: Hash(hex_hash('d')),
@@ -295,10 +298,9 @@ mod tests {
                 }],
             )
             .unwrap();
-        let sizes: HashMap<String, u64> =
-            [(hex_hash('a'), 3u64), (hex_hash('b'), 9u64)]
-                .into_iter()
-                .collect();
+        let sizes: HashMap<String, u64> = [(hex_hash('a'), 3u64), (hex_hash('b'), 9u64)]
+            .into_iter()
+            .collect();
         (cache, commit, sizes)
     }
 
@@ -318,7 +320,10 @@ mod tests {
             .expect("cached head should hit");
         assert_eq!(seeded, sizes);
 
-        let got = dst.get_commit(&commit.hash).unwrap().expect("commit seeded");
+        let got = dst
+            .get_commit(&commit.hash)
+            .unwrap()
+            .expect("commit seeded");
         assert_eq!(got.manifest_hash.as_str(), commit.manifest_hash.as_str());
         let manifest: Manifest = dst
             .get_manifest(&commit.manifest_hash)
@@ -400,10 +405,7 @@ mod tests {
 
     #[test]
     fn sanitize_component_flattens_urls() {
-        assert_eq!(
-            sanitize_component("https://oak.space"),
-            "https---oak-space"
-        );
+        assert_eq!(sanitize_component("https://oak.space"), "https---oak-space");
         assert_eq!(sanitize_component(""), "-");
         assert_eq!(sanitize_component("owner"), "owner");
     }

@@ -551,16 +551,21 @@ async fn push_async_with_endpoint(
             // legacy presence check.
             let diverged = match branch_name {
                 Some(name) => match repo.get_branch_head(name)? {
-                    Some(lh) => {
-                        lh != *rh && !super::sync::local_history_contains(repo, &lh, rh)?
-                    }
+                    Some(lh) => lh != *rh && !super::sync::local_history_contains(repo, &lh, rh)?,
                     None => false,
                 },
                 None => repo.get_head()?.is_some() && !repo.has_commit(rh)?,
             };
             if diverged {
-                self_heal_diverged_push(repo, work_tree, remote, endpoint_path, branch_name, api_key)
-                    .await?;
+                self_heal_diverged_push(
+                    repo,
+                    work_tree,
+                    remote,
+                    endpoint_path,
+                    branch_name,
+                    api_key,
+                )
+                .await?;
             }
         }
     } else {
@@ -1351,18 +1356,18 @@ async fn self_heal_diverged_push(
         .map(|(changes, _, _)| changes.is_empty())
         .unwrap_or(false);
 
-    let check =
-        match super::sync::prepare_reparent(repo, remote, owner, repo_name, branch, api_key).await
-        {
-            Ok(check) => check,
-            Err(e) => {
-                // Older server without /commits/info, network blip, …: we
-                // can't establish that the heal is safe. Keep the actionable
-                // error; `oak pull` converges.
-                output::vlog(&format!("push: re-parent self-heal unavailable ({e})"));
-                return Err(OakError::RemoteCommitsNotInLocalHistory);
-            }
-        };
+    let check = match super::sync::prepare_reparent(repo, remote, owner, repo_name, branch, api_key)
+        .await
+    {
+        Ok(check) => check,
+        Err(e) => {
+            // Older server without /commits/info, network blip, …: we
+            // can't establish that the heal is safe. Keep the actionable
+            // error; `oak pull` converges.
+            output::vlog(&format!("push: re-parent self-heal unavailable ({e})"));
+            return Err(OakError::RemoteCommitsNotInLocalHistory);
+        }
+    };
 
     match check {
         // Raced: the head landed locally in the meantime — push proceeds.

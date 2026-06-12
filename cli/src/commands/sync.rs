@@ -377,8 +377,8 @@ pub(crate) fn write_sync_conflict_state(
             .cloned()
             .collect(),
     };
-    let state_json = serde_json::to_string_pretty(&state)
-        .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+    let state_json =
+        serde_json::to_string_pretty(&state).map_err(|e| OakError::Io(std::io::Error::other(e)))?;
     fs::write(root.join(".oak/SYNC_STATE"), state_json)?;
 
     let sync_head_path = root.join(".oak/SYNC_HEAD");
@@ -841,7 +841,11 @@ pub(crate) async fn prepare_reparent(
     let client = crate::http::api_client();
     let endpoint = format!("{owner}/{repo_name}");
     let seed = match super::push::fetch_remote_branch_head(
-        &client, remote, &endpoint, branch_name, api_key,
+        &client,
+        remote,
+        &endpoint,
+        branch_name,
+        api_key,
     )
     .await?
     {
@@ -1732,12 +1736,14 @@ mod canonical_main_tests {
         // No /commits/info mock: wiremock answers 404, like an older server.
         Mock::given(method("GET"))
             .and(urlpath(format!("/api/oak/oak/tree/{head}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
-                "name": "README.md",
-                "path": "README.md",
-                "kind": "blob",
-                "blob_hash": blob_hash.to_string()
-            }])))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "name": "README.md",
+                    "path": "README.md",
+                    "kind": "blob",
+                    "blob_hash": blob_hash.to_string()
+                }])),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -1816,8 +1822,14 @@ mod canonical_main_tests {
         let mut repointed = reconcile_synthetic_main(&repo, &canonical).unwrap();
         repointed.sort();
         assert_eq!(repointed, vec!["feature".to_string(), "main".to_string()]);
-        assert_eq!(repo.get_branch_head("main").unwrap(), Some(canonical.clone()));
-        assert_eq!(repo.get_branch_head("feature").unwrap(), Some(canonical.clone()));
+        assert_eq!(
+            repo.get_branch_head("main").unwrap(),
+            Some(canonical.clone())
+        );
+        assert_eq!(
+            repo.get_branch_head("feature").unwrap(),
+            Some(canonical.clone())
+        );
         assert_eq!(repo.get_head().unwrap(), Some(canonical));
         assert!(
             repo.get_commit(&synthetic).unwrap().is_some(),
@@ -1956,7 +1968,9 @@ mod canonical_main_tests {
             "main repointed to the canonical hash"
         );
         assert_eq!(
-            repo.get_branch_head("fresh").unwrap().map(|h| h.to_string()),
+            repo.get_branch_head("fresh")
+                .unwrap()
+                .map(|h| h.to_string()),
             Some(canonical),
             "branch seeded at the synthetic main follows the swap"
         );

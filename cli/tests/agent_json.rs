@@ -111,7 +111,10 @@ fn info_json_contains_repo_branch_and_progress_metadata() {
     assert_eq!(json["progress_state"]["in_progress"], true);
     assert_eq!(json["progress_state"]["kind"], "sync");
     assert_eq!(json["progress_state"]["conflict_paths"][0], "tracked.txt");
-    assert_eq!(json["progress_state"]["next_commands"][0], "oak pull --continue");
+    assert_eq!(
+        json["progress_state"]["next_commands"][0],
+        "oak pull --continue"
+    );
 }
 
 #[test]
