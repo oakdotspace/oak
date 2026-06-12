@@ -832,7 +832,8 @@ pub(crate) async fn merge_to_main_via_server(
     // see `build_api_routes` in oak-server/src/lib.rs. The trailing-slash trim
     // keeps a `https://oak.space/` remote from producing a `//api/...` URL.
     let url = format!(
-        "{remote}/api/{owner}/{repo_name}/branches/{branch_name}/merge",
+        "{remote}/api/{owner}/{repo_name}/branches/{}/merge",
+        super::branch_api_segment(branch_name),
         remote = remote.trim_end_matches('/'),
     );
 

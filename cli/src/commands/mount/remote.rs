@@ -106,7 +106,10 @@ pub async fn resolve_branch_head(
     let client = crate::http::api_client();
 
     if let Some(branch_name) = branch {
-        let url = format!("{remote_url}/api/{owner}/{repo}/branches/{branch_name}");
+        let url = format!(
+            "{remote_url}/api/{owner}/{repo}/branches/{}",
+            crate::commands::branch_api_segment(branch_name)
+        );
         let resp = auth(client.get(&url), token)
             .send()
             .await

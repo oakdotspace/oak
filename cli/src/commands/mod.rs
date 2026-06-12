@@ -184,8 +184,12 @@ pub fn branch_web_url(remote: &str, repo_path: &str, branch: &str) -> String {
     format!(
         "{}/branches/{}",
         repo_web_url(remote, repo_path),
-        urlencoding::encode(branch)
+        branch_api_segment(branch)
     )
+}
+
+pub fn branch_api_segment(branch: &str) -> String {
+    urlencoding::encode(branch).into_owned()
 }
 
 #[cfg(test)]

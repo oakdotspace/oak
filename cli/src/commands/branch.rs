@@ -504,7 +504,7 @@ async fn rename_remote(
         remote.trim_end_matches('/'),
         owner,
         repo_name,
-        old_name
+        super::branch_api_segment(old_name)
     );
 
     let client = crate::http::api_client();

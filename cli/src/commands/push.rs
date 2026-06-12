@@ -340,14 +340,17 @@ async fn push_async_with_endpoint(
         with_auth(client.get(format!("{remote}/api/{endpoint_path}")), api_key).send();
     let branch_head_fut = async {
         match branch_name {
-            Some(name) => Some(
-                with_auth(
-                    client.get(format!("{remote}/api/{endpoint_path}/branches/{name}")),
-                    api_key,
+            Some(name) => {
+                let branch = super::branch_api_segment(name);
+                Some(
+                    with_auth(
+                        client.get(format!("{remote}/api/{endpoint_path}/branches/{branch}")),
+                        api_key,
+                    )
+                    .send()
+                    .await,
                 )
-                .send()
-                .await,
-            ),
+            }
             None => None,
         }
     };
@@ -1319,7 +1322,10 @@ pub(crate) async fn fetch_remote_branch_head(
     api_key: Option<&str>,
 ) -> Result<Option<Hash>> {
     let resp = with_auth(
-        client.get(format!("{remote}/api/{endpoint_path}/branches/{branch}")),
+        client.get(format!(
+            "{remote}/api/{endpoint_path}/branches/{}",
+            super::branch_api_segment(branch)
+        )),
         api_key,
     )
     .send()

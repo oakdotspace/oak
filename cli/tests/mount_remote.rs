@@ -44,6 +44,36 @@ async fn resolve_branch_head_explicit_branch() {
 }
 
 #[tokio::test]
+async fn resolve_branch_head_encodes_explicit_branch_path_segment() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo/branches/feature%2Fone%20two"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "feature/one two",
+            "description": null,
+            "parent_branch": "main",
+            "status": "open",
+            "created_at": "2026-04-01T00:00:00Z",
+            "head": "abc123def456"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (branch, head) = remote::resolve_branch_head(
+        &server.uri(),
+        "oak",
+        "myrepo",
+        Some("feature/one two"),
+        None,
+    )
+    .await
+    .expect("should resolve explicit branch");
+    assert_eq!(branch, "feature/one two");
+    assert_eq!(head, "abc123def456");
+}
+
+#[tokio::test]
 async fn resolve_branch_head_default_picks_main() {
     let server = MockServer::start().await;
 

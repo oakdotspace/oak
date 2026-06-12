@@ -201,6 +201,55 @@ async fn push_success_output_includes_branch_url() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn push_encodes_branch_name_in_api_path() {
+    let temp = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let branch_name = "feature/foo bar";
+    seed_one_commit(&repo, branch_name);
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/branches/feature%2Ffoo%20bar"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    output::begin_capture();
+    oak_cli::commands::push::push_async(
+        &repo,
+        temp.path(),
+        &server.uri(),
+        "oak",
+        "oak",
+        Some(branch_name),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    output::end_capture();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn push_success_without_branch_keeps_plain_output() {
     let temp = TempDir::new().unwrap();
     let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
