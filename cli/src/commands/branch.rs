@@ -392,6 +392,7 @@ fn branch_json_rows(repo: &dyn oak_core::Repository) -> Result<Vec<output::Branc
         .map(|br| {
             let head = repo.get_branch_head(&br.name)?.map(|h| h.to_string());
             Ok(output::BranchJson {
+                schema_version: crate::work_state::SCHEMA_VERSION,
                 current: current.as_deref() == Some(&br.name),
                 name: br.name,
                 head,

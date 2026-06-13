@@ -284,6 +284,7 @@ pub struct LogCommitJson {
 
 #[derive(Debug, Serialize)]
 pub struct BranchJson {
+    pub schema_version: u32,
     pub name: String,
     pub head: Option<String>,
     pub description: Option<String>,

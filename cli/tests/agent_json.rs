@@ -714,6 +714,7 @@ fn branch_list_json_defaults_from_bare_branch_command() {
         .expect("branch list JSON should be an array");
     assert_eq!(branches.len(), 1);
     let branch = &branches[0];
+    assert_eq!(branch["schema_version"], 1);
     assert!(branch["name"].as_str().unwrap().starts_with("tester-"));
     assert!(branch["head"].as_str().unwrap().len() >= 40);
     assert_eq!(branch["description"], Value::Null);
@@ -723,6 +724,15 @@ fn branch_list_json_defaults_from_bare_branch_command() {
 
     let bare = json_stdout(&oak(temp.path(), &["branch", "--json"]));
     assert_eq!(bare, json);
+
+    let show = json_stdout(&oak(
+        temp.path(),
+        &["branch", "show", branch["name"].as_str().unwrap(), "--json"],
+    ));
+    assert_eq!(show["schema_version"], 1);
+    assert_eq!(show["name"], branch["name"]);
+    assert_eq!(show["head"], branch["head"]);
+    assert_eq!(show["current"], true);
 }
 
 #[tokio::test(flavor = "current_thread")]
