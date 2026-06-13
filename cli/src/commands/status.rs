@@ -185,9 +185,7 @@ fn print_status(
     if !std::io::stdout().is_terminal() {
         // No summary header: the per-file rows already carry everything a
         // piped consumer needs, and status is the hottest agent read path.
-        if !changes.is_empty() {
-            output::print_compact_change_sample(changes, 5);
-        }
+        print_status_porcelain(changes);
         return Ok(());
     }
 

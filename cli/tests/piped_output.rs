@@ -116,6 +116,21 @@ fn fixture_repo() -> tempfile::TempDir {
     temp
 }
 
+fn many_dirty_files_repo(count: usize) -> tempfile::TempDir {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::create_dir_all(dir.join("bulk")).unwrap();
+    for i in 0..count {
+        std::fs::write(dir.join(format!("bulk/file-{i:02}.txt")), "before\n").unwrap();
+    }
+    assert!(oak(dir, &["commit"]).status.success());
+    for i in 0..count {
+        std::fs::write(dir.join(format!("bulk/file-{i:02}.txt")), "before\nafter\n").unwrap();
+    }
+    temp
+}
+
 /// Every piped output must be free of ANSI escapes — that contract comes from
 /// the render-time color gating and this is its end-to-end check.
 fn assert_no_ansi(label: &str, s: &str) {
@@ -186,6 +201,22 @@ fn piped_status_omits_branch_description_noise() {
         text.contains("M docs/x.md") && text.contains("M src/a.txt"),
         "changed-path rows missing: {text}"
     );
+}
+
+#[test]
+fn piped_status_lists_every_changed_path() {
+    let temp = many_dirty_files_repo(8);
+    let text = stdout(&oak(temp.path(), &["status"]));
+
+    assert_no_ansi("status", &text);
+    assert!(
+        !text.contains("..."),
+        "piped status must not replace path evidence with a summary: {text}"
+    );
+    for i in 0..8 {
+        let path = format!("M bulk/file-{i:02}.txt");
+        assert!(text.contains(&path), "missing {path}: {text}");
+    }
 }
 
 #[test]
@@ -451,6 +482,26 @@ fn diff_stat_summarizes_per_file_counts() {
         "M docs/x.md  +1 -0\n\
          M src/a.txt  +2 -1\n\
          2 files changed, +3 -1\n"
+    );
+}
+
+#[test]
+fn piped_diff_lists_every_changed_path() {
+    let temp = many_dirty_files_repo(8);
+    let text = stdout(&oak(temp.path(), &["diff"]));
+
+    assert_no_ansi("diff", &text);
+    assert!(
+        !text.contains("..."),
+        "piped diff must not replace path evidence with a summary: {text}"
+    );
+    for i in 0..8 {
+        let path = format!("M bulk/file-{i:02}.txt  +1 -0");
+        assert!(text.contains(&path), "missing {path}: {text}");
+    }
+    assert!(
+        text.contains("8 files changed, +8 -0"),
+        "missing totals line: {text}"
     );
 }
 

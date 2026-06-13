@@ -514,7 +514,7 @@ pub(crate) fn build_entries(
 /// need patches can still request them explicitly with `oak diff --print`.
 pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
     if !io::stdout().is_terminal() {
-        return run_stat_limited(path, paths, 5);
+        return run_stat_with_row_limit(path, paths, None);
     }
 
     let ctx = crate::resolve::resolve(path)?;
@@ -544,7 +544,11 @@ pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
     run_tui_entries(entries, "working tree")
 }
 
-fn run_stat_limited(path: &Path, paths: &[std::path::PathBuf], max_rows: usize) -> Result<()> {
+fn run_stat_with_row_limit(
+    path: &Path,
+    paths: &[std::path::PathBuf],
+    max_rows: Option<usize>,
+) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
@@ -564,13 +568,8 @@ fn run_stat_limited(path: &Path, paths: &[std::path::PathBuf], max_rows: usize) 
 
     let head_manifest = head_manifest_for(repo.as_ref(), &head)?;
     let head_files = manifest_file_map(&head_manifest);
-    for line in render_stat_with_limit(
-        repo.as_ref(),
-        &work_tree,
-        &head_files,
-        &changes,
-        Some(max_rows),
-    )? {
+    for line in render_stat_with_limit(repo.as_ref(), &work_tree, &head_files, &changes, max_rows)?
+    {
         output::print_line(&line);
     }
     Ok(())

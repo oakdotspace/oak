@@ -571,23 +571,14 @@ pub fn compact_change_line(change: &FileChange) -> String {
     format!("{prefix} {}", change.path)
 }
 
-/// Print a bounded changed-path sample after a compact summary line.
-pub fn print_compact_change_sample(changes: &[FileChange], limit: usize) {
-    for change in changes.iter().take(limit) {
-        print_line(&compact_change_line(change));
-    }
-    if changes.len() > limit {
-        print_line(&format!("... {} more", changes.len() - limit));
-    }
-}
-
 /// Hash prefix length on piped log lines. 8 hex chars comfortably
 /// disambiguates within one repository's history (git shows 7 by default)
 /// and costs a third less context than the 12-char `Hash::short`.
 const LOG_HASH_PREFIX: usize = 8;
 
 /// Changed files listed per commit by the piped `oak log -v` before the
-/// remainder is summarized — same bound as `print_compact_change_sample`.
+/// remainder is summarized. Log can span many commits, so it keeps a
+/// per-commit file sample even though dirty status/diff list every path.
 const LOG_VERBOSE_FILE_SAMPLE: usize = 5;
 
 fn log_hash(commit: &Commit) -> &str {
