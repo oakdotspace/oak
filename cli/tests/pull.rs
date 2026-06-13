@@ -68,6 +68,101 @@ async fn pull_409_returns_one_actionable_conflict_error_without_preprinting() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn pull_skips_rename_when_target_exists_as_orphan_branch_head() {
+    let temp = TempDir::new().unwrap();
+    let oak_dir = temp.path().join(".oak");
+    std::fs::create_dir_all(&oak_dir).unwrap();
+    let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&oak_dir).unwrap();
+    let manifest = repo.put_manifest(Vec::new()).unwrap();
+
+    repo.store_branch(&Branch::new("old".to_string(), None, None))
+        .unwrap();
+    repo.set_current_branch("old").unwrap();
+
+    let old_head = repo
+        .put_commit(
+            "old".to_string(),
+            None,
+            None,
+            manifest.clone(),
+            "tester".to_string(),
+            Some("old".to_string()),
+            Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    let target_head = repo
+        .put_commit(
+            "target".to_string(),
+            None,
+            None,
+            manifest,
+            "tester".to_string(),
+            Some("target".to_string()),
+            Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("old", &old_head).unwrap();
+    // This mirrors fresh clones of repos that have remote-only branch heads:
+    // the target name is reserved in branch_heads even though no branch row
+    // exists locally.
+    repo.set_branch_head("target", &target_head).unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null,
+            "branch": null,
+            "branches": [],
+            "commits": [],
+            "blobs": [],
+            "trees": [],
+            "renames": [{
+                "id": 7,
+                "old_name": "old",
+                "new_name": "target",
+                "renamed_at": Utc::now().to_rfc3339()
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    output::begin_capture();
+    oak_cli::commands::pull::pull_async(
+        &lock,
+        &repo,
+        &server.uri(),
+        "oak/oak/pull",
+        Some("old"),
+        Some(&old_head),
+        false,
+        temp.path(),
+        None,
+    )
+    .await
+    .expect("rename replay should skip reserved target names");
+    let captured = output::end_capture();
+
+    assert!(
+        captured.contains("Skipping rename 'old' -> 'target'"),
+        "expected skipped-rename warning, got: {captured:?}"
+    );
+    assert!(captured.contains("Already up to date"), "got: {captured:?}");
+    assert_eq!(repo.get_branch_head("old").unwrap(), Some(old_head));
+    assert_eq!(repo.get_branch_head("target").unwrap(), Some(target_head));
+    assert_eq!(
+        repo.get_metadata(MetadataKey::LastRenameId)
+            .unwrap()
+            .as_deref(),
+        Some("7")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Snapshot re-parenting (Invariant 2) + --force keepsafe
 // ---------------------------------------------------------------------------

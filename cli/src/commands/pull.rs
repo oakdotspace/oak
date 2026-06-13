@@ -947,7 +947,9 @@ pub async fn pull_async(
             if !has_old {
                 continue;
             }
-            if repo.get_branch(&rn.new_name)?.is_some() {
+            if repo.get_branch(&rn.new_name)?.is_some()
+                || repo.get_branch_head(&rn.new_name)?.is_some()
+            {
                 output::warning(&format!(
                     "Skipping rename '{}' -> '{}': target name already exists locally",
                     rn.old_name, rn.new_name

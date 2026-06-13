@@ -1321,7 +1321,9 @@ impl Repository for SqliteRepository {
 
         let conflict: bool = tx
             .query_row(
-                "SELECT 1 FROM branches WHERE name = ?1",
+                "SELECT 1 FROM branches WHERE name = ?1
+                 UNION
+                 SELECT 1 FROM branch_heads WHERE branch_name = ?1",
                 params![new_name],
                 |_| Ok(true),
             )
@@ -3004,6 +3006,55 @@ mod tests {
         let repo = SqliteRepository::in_memory().unwrap();
         let result = repo.get_branch_head("nonexistent").unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_rename_branch_rejects_orphan_target_head() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let manifest = Manifest::empty();
+        repo.store_manifest(&manifest).unwrap();
+
+        repo.store_branch(&Branch::new("old".to_string(), None, None))
+            .unwrap();
+
+        let old_commit = Commit::new(
+            "old".to_string(),
+            None,
+            None,
+            manifest.hash.clone(),
+            "author".to_string(),
+            Some("old".to_string()),
+            vec![],
+        )
+        .unwrap();
+        let target_commit = Commit::new(
+            "target".to_string(),
+            None,
+            None,
+            manifest.hash.clone(),
+            "author".to_string(),
+            Some("target".to_string()),
+            vec![],
+        )
+        .unwrap();
+        repo.store_commit(&old_commit).unwrap();
+        repo.store_commit(&target_commit).unwrap();
+        repo.set_branch_head("old", &old_commit.hash).unwrap();
+        repo.set_branch_head("target", &target_commit.hash).unwrap();
+
+        let err = repo.rename_branch("old", "target").unwrap_err();
+        assert!(
+            matches!(err, OakError::BranchAlreadyExists(ref name) if name == "target"),
+            "expected BranchAlreadyExists, got {err:?}"
+        );
+        assert_eq!(
+            repo.get_branch_head("old").unwrap(),
+            Some(old_commit.hash.clone())
+        );
+        assert_eq!(
+            repo.get_branch_head("target").unwrap(),
+            Some(target_commit.hash.clone())
+        );
     }
 
     // ============================================================
