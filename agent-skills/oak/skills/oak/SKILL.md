@@ -114,8 +114,12 @@ stable compact status stream, `oak status --json` for full machine-readable
 status, `oak info --json` for repo metadata, `oak agent state --json` for
 agent preflight state, `oak agent state --json --refresh` when you explicitly
 want remote freshness fields, `oak log --json` for history, `oak branch
---json` / `oak branch list --json` for branch inventory, and `oak mount list
---json` for active mount inventory. `oak status --json`, `oak
+--json` / `oak branch list --json` for local branch inventory,
+`oak branch list --remote --json` for remote branch inventory, and
+`oak mount list --json` for active mount inventory. Use
+`oak branch show|diff|review <branch> --remote --json` to inspect a remote
+branch without switching or materializing its files. Close an unneeded remote
+branch with `oak close <branch> --remote --json`. `oak status --json`, `oak
 status --porcelain`, `oak info --json`, and `oak log --json` apply to regular
 checkouts and mounts. To finalize work, prefer `oak finish --desc-file <file>`
 from inside a checkout or mount; inside mounts it delegates to mount

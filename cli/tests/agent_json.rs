@@ -100,6 +100,90 @@ fn advance_main_with_tracked_txt(
     commit.hash
 }
 
+fn seed_remote_only_feature_commit(dir: &Path, parent: oak_core::Hash) -> oak_core::Hash {
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let parent_commit = repo.get_commit(&parent).unwrap().unwrap();
+    let parent_manifest = repo
+        .get_manifest(&parent_commit.manifest_hash)
+        .unwrap()
+        .unwrap();
+    let old_entry = parent_manifest.get("tracked.txt").unwrap();
+    let new_blob = repo.put_blob(b"remote feature\n".to_vec()).unwrap();
+    let manifest = Manifest::new(vec![ManifestEntry {
+        path: "tracked.txt".to_string(),
+        blob_hash: new_blob.clone(),
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&manifest).unwrap();
+    let commit = Commit::new(
+        "remote-feature".to_string(),
+        Some(parent),
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        Some("remote branch work".to_string()),
+        vec![FileChange {
+            path: "tracked.txt".to_string(),
+            change_type: ChangeType::Modified,
+            old_blob_hash: Some(old_entry.blob_hash.clone()),
+            new_blob_hash: Some(new_blob),
+            old_path: None,
+            old_mode: Some(FileMode::Regular),
+            new_mode: Some(FileMode::Regular),
+        }],
+    )
+    .unwrap();
+    repo.store_commit(&commit).unwrap();
+    commit.hash
+}
+
+async fn mount_remote_branch_list(
+    server: &MockServer,
+    main_head: &oak_core::Hash,
+    feature_head: &oak_core::Hash,
+) {
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/branches"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "branches": [
+                {
+                    "name": "main",
+                    "head": main_head.as_str(),
+                    "description": null,
+                    "parent_branch": null,
+                    "status": "open",
+                    "created_at": "2026-01-01T00:00:00Z"
+                },
+                {
+                    "name": "remote-feature",
+                    "head": feature_head.as_str(),
+                    "description": "Remote feature subject\n\nDetails",
+                    "parent_branch": "main",
+                    "status": "open",
+                    "created_at": "2026-01-02T00:00:00Z"
+                },
+                {
+                    "name": "old-closed",
+                    "head": main_head.as_str(),
+                    "description": "Already closed",
+                    "parent_branch": "main",
+                    "status": "closed",
+                    "created_at": "2026-01-03T00:00:00Z"
+                }
+            ]
+        })))
+        .mount(server)
+        .await;
+}
+
+fn link_remote(dir: &Path, server: &MockServer) {
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+}
+
 fn write_sync_conflict_fixture(dir: &Path) {
     std::fs::write(
         dir.join("tracked.txt"),
@@ -639,6 +723,116 @@ fn branch_list_json_defaults_from_bare_branch_command() {
 
     let bare = json_stdout(&oak(temp.path(), &["branch", "--json"]));
     assert_eq!(bare, json);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remote_branch_list_show_diff_review_do_not_switch_checkout() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let main_head = seed_local_main_from_current_head(dir);
+    let feature_head = seed_remote_only_feature_commit(dir, main_head.clone());
+    let original_branch = current_branch(dir);
+
+    let server = MockServer::start().await;
+    mount_remote_branch_list(&server, &main_head, &feature_head).await;
+    link_remote(dir, &server);
+
+    let list = json_stdout(&oak(
+        dir,
+        &["branch", "list", "--remote", "--status", "open", "--json"],
+    ));
+    let branches = list.as_array().unwrap();
+    assert_eq!(branches.len(), 2, "closed branch should be filtered out");
+    assert!(branches
+        .iter()
+        .any(|branch| branch["name"] == "remote-feature" && branch["remote"] == true));
+    assert_eq!(current_branch(dir), original_branch);
+
+    let show = json_stdout(&oak(
+        dir,
+        &["branch", "show", "remote-feature", "--remote", "--json"],
+    ));
+    assert_eq!(show["schema_version"], 1);
+    assert_eq!(show["name"], "remote-feature");
+    assert_eq!(show["head"], feature_head.as_str());
+    assert_eq!(show["current"], false);
+    assert_eq!(current_branch(dir), original_branch);
+
+    let diff = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "remote-feature",
+            "--remote",
+            "--against",
+            "main",
+            "--json",
+        ],
+    ));
+    assert_eq!(diff["schema_version"], 1);
+    assert_eq!(diff["kind"], "remote_branch_diff");
+    assert_eq!(diff["branch"], "remote-feature");
+    assert_eq!(diff["changed_file_count"], 1);
+    assert_eq!(diff["changed_files"][0]["path"], "tracked.txt");
+    assert_eq!(current_branch(dir), original_branch);
+
+    let review = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "review",
+            "remote-feature",
+            "--remote",
+            "--merge-preview",
+            "--json",
+        ],
+    ));
+    assert_eq!(review["schema_version"], 1);
+    assert_eq!(review["branch"], "remote-feature");
+    assert!(review["merge_preview"]["prediction_available"]
+        .as_bool()
+        .unwrap());
+    assert_eq!(current_branch(dir), original_branch);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "base\n",
+        "remote review must not rewrite the worktree"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn close_remote_branch_json_does_not_switch_checkout() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let main_head = seed_local_main_from_current_head(dir);
+    let feature_head = seed_remote_only_feature_commit(dir, main_head.clone());
+    let original_branch = current_branch(dir);
+
+    let server = MockServer::start().await;
+    mount_remote_branch_list(&server, &main_head, &feature_head).await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    link_remote(dir, &server);
+
+    let closed = json_stdout(&oak(
+        dir,
+        &["close", "remote-feature", "--remote", "--json"],
+    ));
+
+    assert_eq!(closed["schema_version"], 1);
+    assert_eq!(closed["branch"], "remote-feature");
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["remote"], true);
+    assert_eq!(current_branch(dir), original_branch);
 }
 
 #[test]

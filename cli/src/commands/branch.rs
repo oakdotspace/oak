@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use oak_core::{Branch, BranchStatus, MetadataKey, OakError, Result};
-use serde::Deserialize;
+use oak_core::{Branch, BranchStatus, MetadataKey, OakError, Repository, Result, SqliteRepository};
+use serde::{Deserialize, Serialize};
 
 use crate::output;
 
@@ -183,6 +183,24 @@ pub fn list_branches_json(path: &Path) -> Result<()> {
     output::print_json(&branches)
 }
 
+/// List branch metadata directly from the configured remote without switching
+/// or materializing any worktree files.
+pub async fn list_remote_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let remote = RemoteIdentity::from_repo(repo.as_ref())?;
+    let mut branches = fetch_remote_branches(&remote).await?;
+    if let Some(status) = status {
+        branches.retain(|branch| branch.status == status);
+    }
+    output::print_json(
+        &branches
+            .into_iter()
+            .map(RemoteBranchJson::from)
+            .collect::<Vec<_>>(),
+    )
+}
+
 /// Close a branch, preventing further commits.
 ///
 /// If the repo is linked to a remote, best-effort sync the branch row so the
@@ -209,6 +227,30 @@ pub async fn close_branch(path: &Path, name: &str) -> Result<()> {
     .await;
 
     Ok(())
+}
+
+/// Close a branch on the configured remote without switching to it.
+///
+/// This mirrors the remote branch row into local metadata so the existing
+/// metadata-only push path can sync the closed status. It intentionally does
+/// not set the current branch, HEAD, or materialize files.
+pub async fn close_remote_branch_json(path: &Path, name: &str) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let remote = RemoteIdentity::from_repo(&repo)?;
+    let mut branches = fetch_remote_branches(&remote).await?;
+    store_remote_branch_metadata(&repo, &mut branches, name, Some(BranchStatus::Closed))?;
+
+    push_branch_metadata(&repo, &remote, name, "couldn't close remote branch").await?;
+
+    output::print_json(&serde_json::json!({
+        "schema_version": crate::work_state::SCHEMA_VERSION,
+        "branch": name,
+        "status": "closed",
+        "remote": true,
+        "current_branch": repo.get_current_branch_name()?,
+        "recommended_next_commands": ["oak branch list --remote --status open --json"]
+    }))
 }
 
 /// Show detailed information about a branch
@@ -328,6 +370,19 @@ pub fn show_branch_json(path: &Path, name: &str) -> Result<()> {
     output::print_json(&branch)
 }
 
+/// Show one branch from the configured remote without switching to it.
+pub async fn show_remote_branch_json(path: &Path, name: &str) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let remote = RemoteIdentity::from_repo(repo.as_ref())?;
+    let branches = fetch_remote_branches(&remote).await?;
+    let branch = branches
+        .into_iter()
+        .find(|branch| branch.name == name)
+        .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
+    output::print_json(&RemoteBranchJson::from(branch))
+}
+
 fn branch_json_rows(repo: &dyn oak_core::Repository) -> Result<Vec<output::BranchJson>> {
     let branches = repo.list_branches()?;
     let current = repo.get_current_branch_name()?;
@@ -346,6 +401,194 @@ fn branch_json_rows(repo: &dyn oak_core::Repository) -> Result<Vec<output::Branc
             })
         })
         .collect()
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteIdentity {
+    pub remote_url: String,
+    pub owner: String,
+    pub repo_name: String,
+    pub token: Option<String>,
+}
+
+impl RemoteIdentity {
+    pub(crate) fn from_repo(repo: &dyn Repository) -> Result<Self> {
+        let remote_url = repo
+            .get_metadata(MetadataKey::RemoteUrl)?
+            .ok_or_else(|| OakError::Server("Repository has no remote configured.".to_string()))?;
+        let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
+            OakError::Server("Repository metadata is missing remote owner.".to_string())
+        })?;
+        let repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
+            OakError::Server("Repository metadata is missing remote repo name.".to_string())
+        })?;
+        let token = std::env::var("OAK_API_KEY")
+            .ok()
+            .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
+            .or_else(|| super::credentials::get_token_for_server(&remote_url));
+        Ok(Self {
+            remote_url: remote_url.trim_end_matches('/').to_string(),
+            owner,
+            repo_name,
+            token,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RemoteBranchData {
+    pub name: String,
+    #[serde(default)]
+    pub head: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub parent_branch: Option<String>,
+    #[serde(default = "default_branch_status")]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+fn default_branch_status() -> String {
+    "open".to_string()
+}
+
+#[derive(Deserialize)]
+struct RemoteBranchList {
+    branches: Vec<RemoteBranchData>,
+}
+
+#[derive(Debug, Serialize)]
+struct RemoteBranchJson {
+    schema_version: u32,
+    name: String,
+    head: Option<String>,
+    description: Option<String>,
+    parent_branch: Option<String>,
+    status: String,
+    created_at: Option<String>,
+    current: bool,
+    remote: bool,
+}
+
+impl From<RemoteBranchData> for RemoteBranchJson {
+    fn from(branch: RemoteBranchData) -> Self {
+        Self {
+            schema_version: crate::work_state::SCHEMA_VERSION,
+            name: branch.name,
+            head: branch.head,
+            description: branch.description,
+            parent_branch: branch.parent_branch,
+            status: branch.status,
+            created_at: branch.created_at,
+            current: false,
+            remote: true,
+        }
+    }
+}
+
+pub(crate) async fn fetch_remote_branches(
+    remote: &RemoteIdentity,
+) -> Result<Vec<RemoteBranchData>> {
+    let client = crate::http::api_client();
+    let url = format!(
+        "{}/api/{}/{}/branches",
+        remote.remote_url, remote.owner, remote.repo_name
+    );
+    let mut req = client.get(&url);
+    if let Some(token) = remote.token.as_deref() {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(crate::http::server_error(resp).await);
+    }
+    let list: RemoteBranchList = resp
+        .json()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    Ok(list.branches)
+}
+
+pub(crate) fn store_remote_branch_metadata(
+    repo: &SqliteRepository,
+    branches: &mut [RemoteBranchData],
+    branch_name: &str,
+    status_override: Option<BranchStatus>,
+) -> Result<()> {
+    branches.sort_by_key(|branch| {
+        if branch.name == branch_name {
+            1
+        } else if branch.name == oak_core::DEFAULT_BRANCH {
+            0
+        } else {
+            2
+        }
+    });
+
+    for branch in branches {
+        if branch.name != branch_name && branch.name != oak_core::DEFAULT_BRANCH {
+            continue;
+        }
+        let status = if branch.name == branch_name {
+            status_override.unwrap_or_else(|| BranchStatus::from_db_str(&branch.status))
+        } else {
+            BranchStatus::from_db_str(&branch.status)
+        };
+        let created_at = branch
+            .created_at
+            .as_deref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&chrono::Utc))
+            .unwrap_or_else(chrono::Utc::now);
+        let parent_branch = if branch.parent_branch.as_deref() == Some(&branch.name) {
+            None
+        } else {
+            branch.parent_branch.clone()
+        };
+        repo.store_branch(&Branch {
+            name: branch.name.clone(),
+            description: branch.description.clone(),
+            parent_branch,
+            status,
+            created_at,
+        })?;
+        if let Some(head) = branch.head.as_deref() {
+            if let Ok(hash) = oak_core::Hash::from_hex(head) {
+                if repo.get_commit(&hash)?.is_some() {
+                    repo.set_branch_head(&branch.name, &hash)?;
+                }
+            }
+        }
+    }
+
+    if repo.get_branch(branch_name)?.is_none() {
+        return Err(OakError::BranchNotFound(branch_name.to_string()));
+    }
+    Ok(())
+}
+
+async fn push_branch_metadata(
+    repo: &dyn Repository,
+    remote: &RemoteIdentity,
+    branch_name: &str,
+    error_action: &str,
+) -> Result<()> {
+    super::push::push_branch_metadata(
+        repo,
+        &remote.remote_url,
+        &remote.owner,
+        &remote.repo_name,
+        branch_name,
+        remote.token.as_deref(),
+    )
+    .await
+    .map_err(|e| OakError::Server(format!("{error_action}: {e}")))?;
+    Ok(())
 }
 
 /// Edit a branch's description

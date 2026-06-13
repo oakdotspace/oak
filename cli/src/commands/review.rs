@@ -4,7 +4,7 @@ use std::path::Path;
 
 use oak_core::{
     three_way_merge_manifests, ChangeType, DiffLine, FileChange, FileDiff, Hash, Manifest,
-    ManifestEntry, MergeConflict, OakError, Repository, Result, DEFAULT_BRANCH,
+    ManifestEntry, MergeConflict, OakError, Repository, Result, SqliteRepository, DEFAULT_BRANCH,
 };
 use serde::Serialize;
 
@@ -158,6 +158,44 @@ pub fn branch_diff_json(path: &Path, branch: &str, against: &str) -> Result<()> 
     })
 }
 
+pub async fn remote_branch_diff_json(path: &Path, branch: &str, against: &str) -> Result<()> {
+    prepare_remote_branch_review(path, branch, against).await?;
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let comparison = branch_comparison(repo.as_ref(), branch, against)?;
+    let changes = comparison
+        .comparison_manifest
+        .diff(&comparison.branch_manifest);
+    let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
+    let mut caveats = comparison.caveats.clone();
+    caveats.push(
+        "Remote branch metadata and manifests were refreshed without switching the checkout."
+            .to_string(),
+    );
+
+    output::print_json(&DiffJson {
+        schema_version: SCHEMA_VERSION,
+        kind: "remote_branch_diff",
+        branch: Some(branch.to_string()),
+        against: Some(against.to_string()),
+        branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
+        parent: comparison.parent.clone(),
+        changed_file_count: changed_files.len(),
+        changed_files,
+        files_identical_to_against: Some(identical_files(
+            &comparison.branch_manifest,
+            &comparison.comparison_manifest,
+            against,
+        )),
+        merge_lineage_evidence: lineage_json(&comparison),
+        caveats,
+        recommended_next_commands: vec![
+            format!("oak branch review {branch} --remote --merge-preview --json"),
+            format!("oak switch {branch}"),
+        ],
+    })
+}
+
 pub fn branch_review_json(
     path: &Path,
     branch: &str,
@@ -206,6 +244,97 @@ pub fn branch_review_json(
         caveats,
         recommended_next_commands: recommended,
     })
+}
+
+pub async fn remote_branch_review_json(
+    path: &Path,
+    branch: &str,
+    merge_preview: bool,
+    against: &str,
+) -> Result<()> {
+    prepare_remote_branch_review(path, branch, against).await?;
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let comparison = branch_comparison(repo.as_ref(), branch, against)?;
+    let changes = comparison
+        .comparison_manifest
+        .diff(&comparison.branch_manifest);
+    let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
+    let preview = if merge_preview {
+        Some(merge_preview_for_branch(repo.as_ref(), branch)?)
+    } else {
+        None
+    };
+    let mut caveats = comparison.caveats.clone();
+    caveats.push(
+        "Remote branch metadata and manifests were refreshed without switching the checkout."
+            .to_string(),
+    );
+
+    let mut recommended = Vec::new();
+    if !merge_preview {
+        recommended.push(format!(
+            "oak branch review {branch} --remote --merge-preview --json"
+        ));
+    }
+    recommended.push(format!("oak switch {branch}"));
+    recommended.push("oak merge --dry-run --json".to_string());
+
+    output::print_json(&ReviewJson {
+        schema_version: SCHEMA_VERSION,
+        branch: branch.to_string(),
+        against: against.to_string(),
+        branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
+        parent: comparison.parent.clone(),
+        changed_file_count: changed_files.len(),
+        changed_files,
+        files_identical_to_against: identical_files(
+            &comparison.branch_manifest,
+            &comparison.comparison_manifest,
+            against,
+        ),
+        merge_lineage_evidence: lineage_json(&comparison),
+        merge_preview: preview,
+        caveats,
+        recommended_next_commands: recommended,
+    })
+}
+
+async fn prepare_remote_branch_review(path: &Path, branch: &str, against: &str) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let remote = crate::commands::branch::RemoteIdentity::from_repo(&repo)?;
+    let mut branches = crate::commands::branch::fetch_remote_branches(&remote).await?;
+    let branch_head = branches
+        .iter()
+        .find(|candidate| candidate.name == branch)
+        .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?
+        .head
+        .clone()
+        .ok_or_else(|| OakError::Server(format!("remote branch '{branch}' has no head")))?;
+    let against_head = branches
+        .iter()
+        .find(|candidate| candidate.name == against)
+        .and_then(|candidate| candidate.head.clone());
+
+    let mut heads = vec![Hash::from_hex(&branch_head)?];
+    if let Some(head) = against_head.as_deref() {
+        heads.push(Hash::from_hex(head)?);
+    }
+    crate::commands::blob_fetch::ensure_commits_local(
+        &repo,
+        &remote.remote_url,
+        &remote.owner,
+        &remote.repo_name,
+        remote.token.as_deref(),
+        &heads,
+    )
+    .await?;
+    crate::commands::branch::store_remote_branch_metadata(&repo, &mut branches, branch, None)?;
+    if against != branch && branches.iter().any(|candidate| candidate.name == against) {
+        crate::commands::branch::store_remote_branch_metadata(&repo, &mut branches, against, None)?;
+    }
+    Ok(())
 }
 
 pub fn worktree_diff_json(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
@@ -500,6 +629,20 @@ fn file_summary(
     old_bytes: Option<&[u8]>,
     new_bytes: Option<&[u8]>,
 ) -> FileSummaryJson {
+    let missing_blob = (change.old_blob_hash.is_some() && old_bytes.is_none())
+        || (change.new_blob_hash.is_some() && new_bytes.is_none());
+    if missing_blob {
+        return FileSummaryJson {
+            path: change.path.clone(),
+            status: output::change_type_name(change.change_type),
+            old_path: change.old_path.clone(),
+            additions: None,
+            deletions: None,
+            binary_or_large: true,
+            stats_available: false,
+        };
+    }
+
     let (additions, deletions, binary_or_large, stats_available) =
         line_stats(old_bytes.unwrap_or(&[]), new_bytes.unwrap_or(&[]));
     FileSummaryJson {

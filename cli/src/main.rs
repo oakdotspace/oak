@@ -115,6 +115,14 @@ enum Commands {
     Close {
         /// Branch name
         name: Option<String>,
+
+        /// Close the branch on the configured remote without switching to it
+        #[arg(long)]
+        remote: bool,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Set the current branch description
@@ -532,6 +540,14 @@ enum BranchCommands {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+
+        /// Read branch metadata from the configured remote
+        #[arg(long)]
+        remote: bool,
+
+        /// Filter by branch status, e.g. open or closed
+        #[arg(long)]
+        status: Option<String>,
     },
 
     /// Show one branch
@@ -542,6 +558,10 @@ enum BranchCommands {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+
+        /// Read branch metadata from the configured remote
+        #[arg(long)]
+        remote: bool,
     },
 
     /// Show a checkout-free diff summary for a branch
@@ -556,6 +576,10 @@ enum BranchCommands {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+
+        /// Review the configured remote branch without switching to it
+        #[arg(long)]
+        remote: bool,
     },
 
     /// Show checkout-free branch review evidence
@@ -570,6 +594,10 @@ enum BranchCommands {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+
+        /// Review the configured remote branch without switching to it
+        #[arg(long)]
+        remote: bool,
     },
 
     /// Rename a branch
@@ -996,6 +1024,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
     match command {
         Commands::Status { json, porcelain } => *json || *porcelain,
         Commands::Log { json, .. } | Commands::Info { json } | Commands::Diff { json, .. } => *json,
+        Commands::Close { json, .. } => *json,
         Commands::Merge { dry_run, json, .. } => *dry_run && *json,
         Commands::Finish { json, .. } => *json,
         Commands::Agent {
@@ -1010,7 +1039,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
                 || matches!(
                     action,
                     Some(
-                        BranchCommands::List { json: true }
+                        BranchCommands::List { json: true, .. }
                             | BranchCommands::Show { json: true, .. }
                             | BranchCommands::Diff { json: true, .. }
                             | BranchCommands::Review { json: true, .. }
@@ -1033,6 +1062,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Log { json: true, .. }
         | Commands::Info { json: true }
         | Commands::Diff { json: true, .. }
+        | Commands::Close { json: true, .. }
         | Commands::Finish { json: true, .. } => true,
         Commands::Merge {
             dry_run: true,
@@ -1050,7 +1080,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
                 || matches!(
                     action,
                     Some(
-                        BranchCommands::List { json: true }
+                        BranchCommands::List { json: true, .. }
                             | BranchCommands::Show { json: true, .. }
                             | BranchCommands::Diff { json: true, .. }
                             | BranchCommands::Review { json: true, .. }
@@ -1236,7 +1266,7 @@ fn main() {
                 commands::switch::run_with_policy(&cwd, name.as_deref(), detach, policy)
             }
         }
-        Commands::Close { name } => {
+        Commands::Close { name, remote, json } => {
             let name = name.unwrap_or_else(|| {
                 if let Ok(ctx) = oak_cli::resolve::resolve(&cwd) {
                     if let Ok(repo) = ctx.open() {
@@ -1248,7 +1278,21 @@ fn main() {
                 eprintln!("No branch name provided and no current branch set");
                 std::process::exit(1);
             });
-            rt.block_on(commands::branch::close_branch(&cwd, &name))
+            if remote {
+                if json {
+                    rt.block_on(commands::branch::close_remote_branch_json(&cwd, &name))
+                } else {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak close --remote` currently requires --json".to_string(),
+                    ))
+                }
+            } else if json {
+                Err(oak_core::OakError::InvalidArgument(
+                    "`oak close --json` requires --remote".to_string(),
+                ))
+            } else {
+                rt.block_on(commands::branch::close_branch(&cwd, &name))
+            }
         }
         Commands::Desc { description, file } => {
             read_desc_input("oak desc", description, file).and_then(|description| {
@@ -1291,8 +1335,23 @@ fn main() {
                     commands::branch::list_branches(&cwd)
                 }
             }
-            Some(BranchCommands::List { json: list_json }) => {
-                if json || list_json {
+            Some(BranchCommands::List {
+                json: list_json,
+                remote,
+                status,
+            }) => {
+                if remote {
+                    if json || list_json {
+                        rt.block_on(commands::branch::list_remote_branches_json(
+                            &cwd,
+                            status.as_deref(),
+                        ))
+                    } else {
+                        Err(oak_core::OakError::InvalidArgument(
+                            "`oak branch list --remote` currently requires --json".to_string(),
+                        ))
+                    }
+                } else if json || list_json {
                     commands::branch::list_branches_json(&cwd)
                 } else {
                     commands::branch::list_branches(&cwd)
@@ -1301,8 +1360,17 @@ fn main() {
             Some(BranchCommands::Show {
                 name,
                 json: show_json,
+                remote,
             }) => {
-                if json || show_json {
+                if remote {
+                    if json || show_json {
+                        rt.block_on(commands::branch::show_remote_branch_json(&cwd, &name))
+                    } else {
+                        Err(oak_core::OakError::InvalidArgument(
+                            "`oak branch show --remote` currently requires --json".to_string(),
+                        ))
+                    }
+                } else if json || show_json {
                     commands::branch::show_branch_json(&cwd, &name)
                 } else {
                     commands::branch::show_branch(&cwd, &name)
@@ -1312,8 +1380,19 @@ fn main() {
                 name,
                 against,
                 json: diff_json,
+                remote,
             }) => {
-                if json || diff_json {
+                if remote {
+                    if json || diff_json {
+                        rt.block_on(commands::review::remote_branch_diff_json(
+                            &cwd, &name, &against,
+                        ))
+                    } else {
+                        Err(oak_core::OakError::InvalidArgument(
+                            "`oak branch diff --remote` currently requires --json".to_string(),
+                        ))
+                    }
+                } else if json || diff_json {
                     commands::review::branch_diff_json(&cwd, &name, &against)
                 } else {
                     Err(oak_core::OakError::InvalidArgument(
@@ -1325,8 +1404,22 @@ fn main() {
                 name,
                 merge_preview,
                 json: review_json,
+                remote,
             }) => {
-                if json || review_json {
+                if remote {
+                    if json || review_json {
+                        rt.block_on(commands::review::remote_branch_review_json(
+                            &cwd,
+                            &name,
+                            merge_preview,
+                            "main",
+                        ))
+                    } else {
+                        Err(oak_core::OakError::InvalidArgument(
+                            "`oak branch review --remote` currently requires --json".to_string(),
+                        ))
+                    }
+                } else if json || review_json {
                     commands::review::branch_review_json(&cwd, &name, merge_preview, "main")
                 } else {
                     Err(oak_core::OakError::InvalidArgument(

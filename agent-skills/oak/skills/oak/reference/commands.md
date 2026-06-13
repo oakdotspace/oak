@@ -32,11 +32,16 @@ summary for agents. Oak is **not** Git — none of these take a `-m` message.
 | `oak finish --desc "<text>" [--json]` | Finish the current checkout or mount: refuses unresolved merge/sync state and empty descriptions, writes the branch description, commits dirty work if needed, pushes committed work, and syncs branch metadata. In a mount it delegates to mount finalization and ends the mount. |
 | `oak finish --desc-file <file> [--json]` | Same as `oak finish --desc`, reading the final description from a UTF-8 file or `-` for stdin. Prefer this for agent-generated multiline summaries. |
 | `oak branch --json` / `oak branch list --json` | Machine-readable branch inventory. Both spellings are accepted. |
+| `oak branch list --remote --json [--status open\|closed]` | Read branch metadata directly from the configured remote without switching branches. Use this for triage queues. |
+| `oak branch show <NAME> --remote --json` | Show one remote branch's metadata without switching to it. |
+| `oak branch diff <NAME> --remote --against main --json` | Checkout-free changed-file evidence for a remote branch. The command refreshes remote branch metadata/manifests but does not materialize files. |
+| `oak branch review <NAME> --remote --merge-preview --json` | Checkout-free branch review with changed files, lineage, identical-file sample, caveats, recommendations, and optional merge preview. |
 | `oak merge [--continue\|--abort]` | Merge the current branch into `main`. Resume/abort a conflicted merge with the flags. |
 | `oak conflict status --json` | Inspect any in-progress checkout or mount merge/pull conflict: kind, recorded paths, state files, and next commands. |
 | `oak conflict show --json` | Show per-path conflict facts: recorded, exists, marker state, resolution state, and whether `take` is available. |
 | `oak conflict take <path> --ours` / `--theirs` | In regular checkouts, resolve one conflicted path by choosing the branch or parent side of each marker block while preserving already-merged hunks. Mount conflicts still require editing the mounted file manually. |
 | `oak close [NAME]` | Close a branch (defaults to current). |
+| `oak close <NAME> --remote --json` | Close a remote branch without switching to it. Use this to clean up stale remote-only branches during triage. |
 | `oak split [--from BRANCH] [--plan FILE\|-] [--dry-run]` | Split a branch's commits into independent branches off `main` (and reorder/drop) — like `git rebase -i` + split. Interactive TUI by default; **agents must pass `--plan`** to run it headless. |
 
 Branches can only be parented onto `main`. Attempting to parent onto another
@@ -132,6 +137,8 @@ Prefer these for automation:
 - `oak agent state --json` for one offline preflight document with recommended next commands.
 - `oak agent state --json --refresh` when you explicitly want remote freshness fields populated.
 - `oak branch --json` / `oak branch list --json` for branch inventory.
+- `oak branch list --remote --json` and `oak branch show|diff|review <branch> --remote --json` for checkout-free remote branch triage.
+- `oak close <branch> --remote --json` to close a remote branch without switching.
 - `oak mount list --json` for active mount inventory.
 - `oak finish --json --desc-file <file>` for parseable checkout or in-mount finalization.
 - `oak mount finish --json --desc-file <file>` for a parseable path-based mounted-task finalization result.

@@ -831,6 +831,12 @@ const NOW_IGNORED_GROUP_LIMIT: usize = 5;
 /// commit" (commit) vs "… by the next commit" (status/diff). Best-effort: an
 /// unreadable ignore file just suppresses the warning, never fails the command.
 pub fn warn_tracked_now_ignored(changes: &[FileChange], work_tree: &Path, fate: &str) {
+    if !changes
+        .iter()
+        .any(|change| change.change_type == ChangeType::Deleted)
+    {
+        return;
+    }
     let Ok(ignore) = IgnorePatterns::new(work_tree) else {
         return;
     };

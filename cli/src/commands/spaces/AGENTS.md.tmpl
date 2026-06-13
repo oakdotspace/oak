@@ -166,6 +166,10 @@ space root, or `oak space clean <path>` to clean one task.
 - Inside a repo mount, `oak agent state --json` prints a compact preflight
   document; add `--refresh` only when you explicitly want remote freshness
   fields and accept the network call.
+- `oak branch list --remote --json` lists remote branches without switching
+  your current checkout or mount. Use `oak branch show|diff|review <branch>
+  --remote --json` to triage a remote branch, and `oak close <branch>
+  --remote --json` to close stale remote work.
 - `oak space repos` re-lists the org's repos whenever you need to find
   another one to mount.
 
