@@ -519,7 +519,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
 
     // Check if there are any changes
     if changes.is_empty() {
-        output::info("Nothing to commit, working directory clean");
+        output::info("Nothing to commit");
         return Ok(());
     }
 

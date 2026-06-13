@@ -241,7 +241,7 @@ fn print_status(
 
             // Commits authored here that haven't been squash-merged
             // into the parent yet. Quiet when there's nothing pending,
-            // like the "working directory clean" path below.
+            // like the "Nothing to commit" path below.
             if let Ok(n) = crate::commands::commit::unmerged_commit_count(repo, name) {
                 if n > 0 {
                     let target = branch.parent_branch.as_deref().unwrap_or("its parent");
@@ -282,7 +282,7 @@ fn print_status(
     output::blank();
 
     if changes.is_empty() {
-        output::success("Nothing to commit, working directory clean");
+        output::success("Nothing to commit");
     } else {
         output::header(&format!("Changes ({})", changes.len()));
         output::blank();
