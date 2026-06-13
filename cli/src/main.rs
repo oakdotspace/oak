@@ -437,6 +437,20 @@ enum Commands {
         remote: String,
     },
 
+    /// Log out of an Oak server
+    Logout {
+        /// Remote server URL
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
+        remote: String,
+    },
+
+    /// Print the logged-in username for an Oak server
+    Whoami {
+        /// Remote server URL
+        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
+        remote: String,
+    },
+
     /// Open the project in the web browser
     Open,
 
@@ -1846,6 +1860,10 @@ fn main() {
 
         Commands::Login { remote } => commands::login::run(&remote),
 
+        Commands::Logout { remote } => commands::logout::run(&remote),
+
+        Commands::Whoami { remote } => commands::whoami::run(&remote),
+
         Commands::Open => commands::open::run(&cwd),
 
         Commands::Split {
@@ -2133,6 +2151,8 @@ fn print_help() {
     );
     print_group("Sync with the server", BLUE);
     print_cmd("login", "[-r URL]", "Log in to an Oak server", BLUE);
+    print_cmd("logout", "[-r URL]", "Log out of an Oak server", BLUE);
+    print_cmd("whoami", "[-r URL]", "Show the logged-in username", BLUE);
     print_cmd(
         "push",
         "[-r URL] [-f] [--repo ORG/REPO]",

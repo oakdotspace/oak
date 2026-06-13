@@ -3,6 +3,41 @@ use similar::{ChangeTag, TextDiff};
 /// Default number of context lines to show around changes
 pub const DEFAULT_CONTEXT_LINES: usize = 3;
 
+/// Maximum byte length for either side of a text diff. Past this, content is
+/// treated as non-text: the line differ's cost grows superlinearly and the
+/// result is unreadable, so callers emit a notice instead of diffing. Mirrors
+/// the spirit of git's `core.bigFileThreshold`.
+pub const MAX_TEXT_DIFF_BYTES: usize = 1024 * 1024;
+
+/// A file is treated as binary if it contains a NUL byte — the same heuristic
+/// git uses to decide whether to print a textual diff or "Binary files differ".
+pub fn is_binary(bytes: &[u8]) -> bool {
+    bytes.contains(&0)
+}
+
+/// Returns a stand-in notice when two blobs should not be rendered as a text
+/// diff — either side is binary, or either exceeds [`MAX_TEXT_DIFF_BYTES`].
+/// `None` means it's safe (and worthwhile) to run [`FileDiff::new`].
+///
+/// Every diff-rendering path should gate on this *before* reading blobs into
+/// strings and calling the line differ: a NUL-laden or multi-megabyte blob (an
+/// asset, a packfile, a binary in an import commit) makes `TextDiff` both
+/// useless and pathologically slow, which is what otherwise freezes `oak log`
+/// on large repos.
+pub fn binary_or_large_notice(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> Option<String> {
+    if is_binary(old_bytes) || is_binary(new_bytes) {
+        return Some(format!("Binary files a/{path} and b/{path} differ"));
+    }
+    if old_bytes.len() > MAX_TEXT_DIFF_BYTES || new_bytes.len() > MAX_TEXT_DIFF_BYTES {
+        return Some(format!(
+            "Binary files a/{path} and b/{path} differ ({} -> {} bytes; text diff omitted)",
+            old_bytes.len(),
+            new_bytes.len()
+        ));
+    }
+    None
+}
+
 /// Represents a line change in a diff
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffLine {
@@ -452,6 +487,35 @@ mod tests {
         // CRLF and LF should be treated as different content
         let diff = FileDiff::new("f.txt", "line\r\n", "line\n");
         assert!(diff.has_changes);
+    }
+
+    #[test]
+    fn test_is_binary_detects_nul() {
+        assert!(is_binary(b"abc\0def"));
+        assert!(!is_binary(b"plain text\n"));
+        assert!(!is_binary(b""));
+    }
+
+    #[test]
+    fn test_binary_notice_for_nul_content() {
+        let notice = binary_or_large_notice("a.bin", b"\0\0", b"\0\x01");
+        assert_eq!(
+            notice.as_deref(),
+            Some("Binary files a/a.bin and b/a.bin differ")
+        );
+    }
+
+    #[test]
+    fn test_large_text_gets_notice() {
+        let big = vec![b'a'; MAX_TEXT_DIFF_BYTES + 1];
+        let notice = binary_or_large_notice("big.txt", b"small", &big);
+        assert!(notice.is_some());
+        assert!(notice.unwrap().contains("text diff omitted"));
+    }
+
+    #[test]
+    fn test_normal_text_no_notice() {
+        assert!(binary_or_large_notice("f.txt", b"old\n", b"new\n").is_none());
     }
 
     #[test]

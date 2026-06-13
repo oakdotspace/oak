@@ -65,6 +65,35 @@ pub fn save_credential(cred: Credential) -> Result<()> {
     Ok(())
 }
 
+/// Remove the stored credential for a given server URL, rewriting the
+/// credentials file. Returns whether an entry was actually removed (so the
+/// caller can tell "logged out" from "wasn't logged in"). Other servers'
+/// credentials are left untouched.
+pub fn remove_credential(server: &str) -> Result<bool> {
+    let path = credentials_path()?;
+    let mut creds = load_credentials()?;
+
+    let normalized = server.trim_end_matches('/');
+    let before = creds.len();
+    creds.retain(|c| c.server.trim_end_matches('/') != normalized);
+    if creds.len() == before {
+        return Ok(false);
+    }
+
+    let json = serde_json::to_string_pretty(&creds)
+        .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
+    fs::write(&path, json)?;
+
+    // Preserve restrictive permissions on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok(true)
+}
+
 /// Get the token for a given server URL
 pub fn get_token_for_server(server: &str) -> Option<String> {
     let creds = load_credentials().ok()?;

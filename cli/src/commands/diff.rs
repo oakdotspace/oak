@@ -9,8 +9,6 @@ use oak_core::{ChangeType, FileChange, FileDiff, FileMode, Hash, ManifestEntry, 
 
 use crate::output;
 
-const MAX_TEXT_DIFF_BYTES: usize = 1024 * 1024;
-
 /// Show diff between working directory and HEAD.
 ///
 /// The set of paths shown here is computed by [`super::commit::compute_changes`]
@@ -376,7 +374,7 @@ pub(crate) fn render_change_lines(
     // Binary or very large content can't be shown usefully as an inline text
     // diff. Emit a notice so the path still appears — status and commit count
     // it, so diff must too.
-    if let Some(notice) = non_text_diff_notice(path, &old_bytes, &new_bytes) {
+    if let Some(notice) = oak_core::binary_or_large_notice(path, &old_bytes, &new_bytes) {
         lines.push(format!("diff --oak a/{path} b/{path}"));
         if let Some(h) = &rename_header {
             lines.extend(h.lines().map(str::to_string));
@@ -419,29 +417,6 @@ pub(crate) fn render_change_lines(
         }
     }
     Ok(lines)
-}
-
-/// A file is treated as binary if it contains a NUL byte — the same heuristic
-/// git uses to decide whether to print a textual diff or "Binary files differ".
-fn is_binary(bytes: &[u8]) -> bool {
-    bytes.contains(&0)
-}
-
-fn non_text_diff_notice(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> Option<String> {
-    if is_binary(old_bytes) || is_binary(new_bytes) {
-        return Some(format!("Binary files a/{path} and b/{path} differ"));
-    }
-    // Over the text-diff cap, emit the same standard notice git uses past
-    // core.bigFileThreshold ("Binary files ... differ"), so diff-consuming
-    // tooling recognizes the line; the suffix keeps the why visible.
-    if old_bytes.len() > MAX_TEXT_DIFF_BYTES || new_bytes.len() > MAX_TEXT_DIFF_BYTES {
-        return Some(format!(
-            "Binary files a/{path} and b/{path} differ ({} -> {} bytes; text diff omitted)",
-            old_bytes.len(),
-            new_bytes.len()
-        ));
-    }
-    None
 }
 
 fn mode_octal(mode: FileMode) -> &'static str {

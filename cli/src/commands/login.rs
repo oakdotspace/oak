@@ -38,7 +38,17 @@ pub fn run(remote: &str) -> Result<()> {
     let remote = remote.trim_end_matches('/').to_string();
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Io(std::io::Error::other(e)))?;
-    let (token, username) = rt.block_on(run_browser_login(&remote))?;
+    rt.block_on(login_and_save(&remote))?;
+    Ok(())
+}
+
+/// Run the browser login flow for `remote`, persist the credential, and
+/// report success. Returns the logged-in username. Callers already inside a
+/// tokio runtime (e.g. the interactive push flow) use this directly instead
+/// of [`run`], which spins up its own runtime and would panic if nested.
+pub async fn login_and_save(remote: &str) -> Result<String> {
+    let remote = remote.trim_end_matches('/').to_string();
+    let (token, username) = run_browser_login(&remote).await?;
 
     save_credential(Credential {
         server: remote.clone(),
@@ -47,7 +57,7 @@ pub fn run(remote: &str) -> Result<()> {
     })?;
 
     output::success(&format!("Logged in as '{username}' on {remote}"));
-    Ok(())
+    Ok(username)
 }
 
 async fn run_browser_login(remote: &str) -> Result<(String, String)> {

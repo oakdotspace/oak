@@ -1546,11 +1546,25 @@ async fn setup_remote_identity(
     let token = match token {
         Some(t) => t,
         None => {
-            output::error("You're not logged in to this server.");
-            output::info(&format!("Run: oak login -r {remote}"));
-            return Err(OakError::Server(
-                "Authentication required to push a new repo".to_string(),
-            ));
+            output::blank();
+            output::info(&format!("You're not logged in to {remote}."));
+            let login_now = Confirm::new()
+                .with_prompt("Log in now?")
+                .default(true)
+                .interact()
+                .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+            if !login_now {
+                return Err(OakError::Server(format!(
+                    "Authentication required to push a new repo. Run `oak login -r {remote}` and try again."
+                )));
+            }
+            super::login::login_and_save(remote).await?;
+            super::credentials::get_token_for_server(remote).ok_or_else(|| {
+                OakError::Server(
+                    "Login completed but no credential was saved. Try `oak login` again."
+                        .to_string(),
+                )
+            })?
         }
     };
 

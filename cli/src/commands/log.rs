@@ -653,35 +653,49 @@ fn compute_diff_lines(ctx: &RepoContext, commit: &Commit) -> Result<Vec<Line<'st
     all_paths.sort();
     all_paths.dedup();
 
-    let mut file_diffs = Vec::new();
+    // A changed file is rendered either as a textual unified diff or, when it's
+    // binary or too large, as a one-line notice. Diffing a NUL-laden or
+    // multi-megabyte blob (assets, packfiles, the binaries in an import commit)
+    // is both useless and pathologically slow — running the line differ over a
+    // whole tree of them is what otherwise freezes `oak log` on large repos.
+    enum FileBlock {
+        Text(FileDiff),
+        Notice { path: String, notice: String },
+    }
+
+    let read_bytes = |hash: Option<&Hash>| -> Result<Vec<u8>> {
+        match hash {
+            Some(hash) => Ok(repo.get_blob(hash)?.map(|b| b.content).unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
+    };
+
+    let mut blocks = Vec::new();
     for path in all_paths {
         let old_hash = old_entries.get(path).map(|e| &e.blob_hash);
         let new_hash = new_entries.get(path).map(|e| &e.blob_hash);
         if old_hash == new_hash {
             continue;
         }
-        let old_content = if let Some(hash) = old_hash {
-            repo.get_blob(hash)?
-                .map(|b| String::from_utf8_lossy(&b.content).into_owned())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let new_content = if let Some(hash) = new_hash {
-            repo.get_blob(hash)?
-                .map(|b| String::from_utf8_lossy(&b.content).into_owned())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let old_bytes = read_bytes(old_hash)?;
+        let new_bytes = read_bytes(new_hash)?;
+        if let Some(notice) = oak_core::binary_or_large_notice(path, &old_bytes, &new_bytes) {
+            blocks.push(FileBlock::Notice {
+                path: path.to_string(),
+                notice,
+            });
+            continue;
+        }
+        let old_content = String::from_utf8_lossy(&old_bytes);
+        let new_content = String::from_utf8_lossy(&new_bytes);
         let diff = FileDiff::new(path, &old_content, &new_content);
         if diff.has_changes {
-            file_diffs.push(diff);
+            blocks.push(FileBlock::Text(diff));
         }
     }
 
     let mut lines = Vec::new();
-    if file_diffs.is_empty() {
+    if blocks.is_empty() {
         lines.push(Line::from(Span::styled(
             "No differences to display",
             Style::default().fg(Color::DarkGray),
@@ -689,12 +703,26 @@ fn compute_diff_lines(ctx: &RepoContext, commit: &Commit) -> Result<Vec<Line<'st
         return Ok(lines);
     }
 
-    for diff in &file_diffs {
-        for line in diff.to_unified().lines() {
-            lines.push(Line::from(Span::styled(
-                line.to_string(),
-                style_diff_line(line),
-            )));
+    for block in &blocks {
+        match block {
+            FileBlock::Text(diff) => {
+                for line in diff.to_unified().lines() {
+                    lines.push(Line::from(Span::styled(
+                        line.to_string(),
+                        style_diff_line(line),
+                    )));
+                }
+            }
+            FileBlock::Notice { path, notice } => {
+                lines.push(Line::from(Span::styled(
+                    format!("diff --oak a/{path} b/{path}"),
+                    style_diff_line("diff --oak"),
+                )));
+                lines.push(Line::from(Span::styled(
+                    notice.clone(),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
         }
         lines.push(Line::from(""));
     }
