@@ -498,13 +498,32 @@ fn is_interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// Branches the interactive picker should offer: everything except `main`.
+/// `main` only exists on the server and `oak switch main` is always rejected
+/// (see `run_with_policy`), so listing it only invites a guaranteed error and
+/// pads the picker with a row that "looks open" but can't be selected.
+fn pickable_branches(branches: Vec<oak_core::Branch>) -> Vec<oak_core::Branch> {
+    branches
+        .into_iter()
+        .filter(|b| b.name != oak_core::DEFAULT_BRANCH)
+        .collect()
+}
+
 /// Prompt the user to pick a branch with `dialoguer::Select`. Used when
 /// `oak switch` is invoked without a name argument in an interactive terminal.
 fn select_branch_interactive(repo: &dyn Repository) -> Result<String> {
-    let branches = repo.list_branches()?;
+    // Reap branches already merged into the *local* `main` first, so the picker
+    // doesn't list phantom rows that still read `[open]` for work that's
+    // actually landed — the same cleanup `oak pull` performs. This is offline
+    // and idempotent; branches merged on the server but not yet pulled keep
+    // showing until the next `oak pull` learns main moved.
+    let pruned = super::merge::prune_merged_branches(repo)?;
+    super::merge::print_pruned_branches(&pruned);
+
+    let branches = pickable_branches(repo.list_branches()?);
     if branches.is_empty() {
         return Err(OakError::Io(std::io::Error::other(
-            "no branches in this repository",
+            "no branches to switch to (only `main` exists, which lives on the server)",
         )));
     }
     let current = repo.get_current_branch_name().ok().flatten();
@@ -647,4 +666,40 @@ pub fn update_working_dir(
         crate::materialize::ApplyOpts::default(),
     )
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oak_core::Branch;
+
+    fn feature(name: &str) -> Branch {
+        Branch::new(name.to_string(), None, Some("main".to_string()))
+    }
+
+    #[test]
+    fn pickable_branches_drops_main() {
+        let branches = vec![
+            Branch::new("main".to_string(), None, None),
+            feature("zdgeier-aaa111"),
+            feature("zdgeier-bbb222"),
+        ];
+        let names: Vec<String> = pickable_branches(branches)
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        assert_eq!(names, vec!["zdgeier-aaa111", "zdgeier-bbb222"]);
+    }
+
+    #[test]
+    fn pickable_branches_keeps_features_without_main_row() {
+        let branches = vec![feature("zdgeier-aaa111")];
+        assert_eq!(pickable_branches(branches).len(), 1);
+    }
+
+    #[test]
+    fn pickable_branches_empty_when_only_main() {
+        let branches = vec![Branch::new("main".to_string(), None, None)];
+        assert!(pickable_branches(branches).is_empty());
+    }
 }
