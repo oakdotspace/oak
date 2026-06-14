@@ -818,6 +818,26 @@ fn log_json_is_an_array_of_commit_objects() {
 }
 
 #[test]
+fn log_json_path_filter_respects_explicit_limit() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    for i in 0..5 {
+        std::fs::write(dir.join("tracked.txt"), format!("tracked {i}\n")).unwrap();
+        assert!(oak(dir, &["commit"]).status.success());
+        std::fs::write(dir.join(format!("other-{i}.txt")), format!("other {i}\n")).unwrap();
+        assert!(oak(dir, &["commit"]).status.success());
+    }
+
+    let json = json_stdout(&oak(dir, &["log", "--json", "-n", "2", "tracked.txt"]));
+    let commits = json.as_array().expect("log JSON should be an array");
+
+    assert_eq!(commits.len(), 2);
+    assert!(commits
+        .iter()
+        .all(|commit| commit["files_changed"].as_u64() == Some(1)));
+}
+
+#[test]
 fn branch_list_json_defaults_from_bare_branch_command() {
     let temp = fixture_repo();
 

@@ -449,6 +449,53 @@ fn log_filters_history_by_path() {
 }
 
 #[test]
+fn path_filtered_log_limit_returns_latest_matches_without_full_history_hint() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+
+    for i in 0..5 {
+        std::fs::write(dir.join("src/a.txt"), format!("src {i}\n")).unwrap();
+        assert!(oak(dir, &["commit"]).status.success());
+        std::fs::write(dir.join("docs/x.md"), format!("docs {i}\n")).unwrap();
+        assert!(oak(dir, &["commit"]).status.success());
+    }
+
+    let text = stdout(&oak(dir, &["log", "src/a.txt", "-n", "2"]));
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(rows.len(), 2, "explicit path-filtered limit:\n{text}");
+    assert!(
+        !text.contains("more commits"),
+        "explicit filtered limit must not emit implicit-window hint:\n{text}"
+    );
+}
+
+#[test]
+fn path_filtered_piped_log_keeps_more_hint_when_matches_exceed_default_window() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+
+    for i in 0..21 {
+        std::fs::write(dir.join("src/a.txt"), format!("src {i}\n")).unwrap();
+        assert!(oak(dir, &["commit"]).status.success());
+        std::fs::write(dir.join("docs/x.md"), format!("docs {i}\n")).unwrap();
+        assert!(oak(dir, &["commit"]).status.success());
+    }
+
+    let text = stdout(&oak(dir, &["log", "src/a.txt"]));
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        rows.len(),
+        21,
+        "expected 20 matching commits plus hint, got {} rows:\n{text}",
+        rows.len()
+    );
+    assert_eq!(
+        rows.last().copied().unwrap(),
+        "... more commits: oak log -n 40"
+    );
+}
+
+#[test]
 fn log_pickaxe_finds_commits_changing_term_count() {
     let temp = fixture_repo();
     let dir = temp.path();

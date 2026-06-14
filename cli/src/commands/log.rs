@@ -36,7 +36,9 @@ pub fn run(
     let piped = !io::stdout().is_terminal();
 
     let path_filters = normalized_path_filters(&work_path, &ctx.work_tree, paths)?;
+    let path_only_filtering = !path_filters.is_empty() && search.is_none();
     let filtering = !path_filters.is_empty() || search.is_some();
+    let path_filter_applied_during_walk = path_only_filtering && branch_name.is_some();
 
     // Effective limit: explicit `-n` always wins; piped output defaults to
     // a window; `--oneline` uses the same compact-script window; the
@@ -47,13 +49,23 @@ pub fn run(
         None => None,
     };
 
-    // Walk one commit past the limit so "is there more?" is answerable
-    // without walking (or loading) the entire history. Filters apply to the
-    // walked commits, so a filtered log walks the whole history first.
+    // Walk one commit past an implicit piped/oneline limit so "is there more?"
+    // is answerable without walking (or loading) the entire history. Pickaxe
+    // searches still need the full history, but path-only filters can apply the
+    // same cap after matching commits are collected.
     let walk_cap = if filtering {
         None
     } else {
         effective_limit.map(|n| n.saturating_add(1))
+    };
+    let matching_walk_cap = if path_only_filtering {
+        match (effective_limit, limit.is_none() && (piped || oneline)) {
+            (Some(n), true) => Some(n.saturating_add(1)),
+            (Some(n), false) => Some(n),
+            (None, _) => None,
+        }
+    } else {
+        None
     };
 
     // Walk the commit graph from the branch's effective head via parent_hash.
@@ -63,7 +75,16 @@ pub fn run(
     // `oak status` and `oak commit` see at HEAD.
     let commits = match &branch_name {
         Some(name) => {
-            let walk = walk_history_from_branch(repo.as_ref(), name, walk_cap)?;
+            let walk = if path_only_filtering {
+                walk_history_from_branch_matching_paths(
+                    repo.as_ref(),
+                    name,
+                    &path_filters,
+                    matching_walk_cap,
+                )?
+            } else {
+                walk_history_from_branch(repo.as_ref(), name, walk_cap)?
+            };
             warn_if_history_missing(&walk);
             walk.commits
         }
@@ -77,7 +98,7 @@ pub fn run(
         }
     };
 
-    let commits = if filtering {
+    let commits = if filtering && !path_filter_applied_during_walk {
         filter_commits(repo.as_ref(), commits, &path_filters, search)?
     } else {
         commits
@@ -163,12 +184,24 @@ pub fn run_json(
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
     let path_filters = normalized_path_filters(path, &ctx.work_tree, paths)?;
+    let path_only_filtering = !path_filters.is_empty() && search.is_none();
     let filtering = !path_filters.is_empty() || search.is_some();
+    let path_filter_applied_during_walk = path_only_filtering && branch_name.is_some();
     let walk_cap = if filtering { None } else { limit };
+    let matching_walk_cap = if path_only_filtering { limit } else { None };
 
     let commits = match &branch_name {
         Some(name) => {
-            let walk = walk_history_from_branch(repo.as_ref(), name, walk_cap)?;
+            let walk = if path_only_filtering {
+                walk_history_from_branch_matching_paths(
+                    repo.as_ref(),
+                    name,
+                    &path_filters,
+                    matching_walk_cap,
+                )?
+            } else {
+                walk_history_from_branch(repo.as_ref(), name, walk_cap)?
+            };
             warn_if_history_missing(&walk);
             walk.commits
         }
@@ -182,7 +215,7 @@ pub fn run_json(
         }
     };
 
-    let mut commits = if filtering {
+    let mut commits = if filtering && !path_filter_applied_during_walk {
         filter_commits(repo.as_ref(), commits, &path_filters, search)?
     } else {
         commits
@@ -247,6 +280,45 @@ pub(crate) fn walk_history_from_branch(
             Some(commit) => {
                 cur = commit.parent_hash.clone();
                 commits.push(commit);
+            }
+            None => {
+                stop = HistoryWalkStop::MissingCommit(hash);
+                break;
+            }
+        }
+    }
+    Ok(HistoryWalk { commits, stop })
+}
+
+fn walk_history_from_branch_matching_paths(
+    repo: &dyn Repository,
+    branch_name: &str,
+    filters: &[String],
+    cap: Option<usize>,
+) -> Result<HistoryWalk> {
+    let head = resolve_effective_head(repo, branch_name)?;
+    let mut commits = Vec::new();
+    let mut seen: HashSet<Hash> = HashSet::new();
+    let mut cur = head;
+    let mut stop = HistoryWalkStop::Complete;
+    while let Some(hash) = cur {
+        if cap.is_some_and(|cap| commits.len() >= cap) {
+            stop = HistoryWalkStop::CapReached;
+            break;
+        }
+        if !seen.insert(hash.clone()) {
+            break;
+        }
+        match repo.get_commit(&hash)? {
+            Some(commit) => {
+                cur = commit.parent_hash.clone();
+                if commit
+                    .files
+                    .iter()
+                    .any(|change| change_matches_paths(change, filters))
+                {
+                    commits.push(commit);
+                }
             }
             None => {
                 stop = HistoryWalkStop::MissingCommit(hash);
