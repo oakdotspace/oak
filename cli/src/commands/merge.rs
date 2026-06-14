@@ -63,7 +63,7 @@ async fn run_once(path: &Path, continue_merge: bool, abort_merge: bool) -> Resul
     // uncommitted edits.
     let (changes, _, _) = super::commit::get_status(path)?;
     if !changes.is_empty() {
-        return Err(OakError::MergeFailed(
+        return Err(OakError::DirtyWorkingTree(
             "working tree has uncommitted changes — run `oak commit` to keep them \
              (or `oak reset` to discard them) before merging"
                 .to_string(),

@@ -2739,3 +2739,30 @@ fn test_scoped_commit_rename_commits_both_sides() {
     let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
     assert_eq!(paths, vec!["other.txt"]);
 }
+
+#[test]
+fn test_merge_dirty_tree_exits_with_documented_dirty_code() {
+    // A dirty-tree merge refusal is a "dirty working tree blocked the
+    // operation" condition (exit 4 in `oak --help`), not a generic failure
+    // (exit 1). Agents that branch on the documented exit-code taxonomy must
+    // see 4 so they commit/reset rather than retry or escalate.
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    write_file(temp.path(), "a.txt", "one\n");
+    assert!(oak_bin(temp.path(), &["commit"]).status.success());
+
+    // Leave an uncommitted edit, then attempt to merge.
+    write_file(temp.path(), "a.txt", "one\ntwo\n");
+    let out = oak_bin(temp.path(), &["merge"]);
+
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "dirty-tree merge must exit 4; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("uncommitted changes"),
+        "expected the uncommitted-changes remediation text"
+    );
+}
