@@ -531,6 +531,51 @@ fn agent_state_json_contains_regular_preflight_state() {
 }
 
 #[test]
+fn agent_state_json_compact_omits_null_defaults_and_duplicate_finish_alias() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
+
+    let full_out = oak(dir, &["agent", "state", "--json"]);
+    assert!(full_out.status.success(), "stderr: {}", stderr(&full_out));
+    let compact_out = oak(dir, &["agent", "state", "--json", "--compact"]);
+    assert!(
+        compact_out.status.success(),
+        "stderr: {}",
+        stderr(&compact_out)
+    );
+    let compact: Value =
+        serde_json::from_str(&stdout(&compact_out)).expect("compact stdout should be JSON");
+
+    assert!(
+        stdout(&compact_out).len() < stdout(&full_out).len(),
+        "compact output should be smaller\nfull: {}\ncompact: {}",
+        stdout(&full_out),
+        stdout(&compact_out)
+    );
+    assert_eq!(compact["schema_version"], 1);
+    assert_eq!(compact["context"], "checkout");
+    assert_eq!(compact["dirty"], true);
+    assert_eq!(compact["changes"][0]["path"], "tracked.txt");
+    assert_eq!(compact["finish_eligible"], false);
+    assert_eq!(compact["blocking_reason"], "no_remote_configured");
+    assert_eq!(compact["recommended_next_commands"][0], "oak commit");
+
+    assert!(compact.get("can_finish").is_none());
+    assert!(compact.get("repo_owner").is_none());
+    assert!(compact.get("remote_url").is_none());
+    assert!(compact.get("local_parent_head").is_none());
+    assert!(compact.get("remote_parent_head").is_none());
+    assert!(compact.get("remote_parent_fetched_at").is_none());
+    assert!(compact.get("current_branch_pushed_head").is_none());
+    assert!(compact.get("current_branch_push_checked").is_none());
+    assert!(compact.get("refresh_requested").is_none());
+    assert!(compact.get("refresh_supported").is_none());
+    assert!(compact.get("refresh_errors").is_none());
+    assert!(compact.get("mount").is_none());
+}
+
+#[test]
 fn agent_state_json_recommends_finish_first_for_linked_dirty_checkout() {
     let temp = fixture_repo();
     let dir = temp.path();

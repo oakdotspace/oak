@@ -1532,8 +1532,13 @@ pub fn log_json(dest: &Path, limit: Option<usize>) -> Result<()> {
     output::print_json(&json)
 }
 
-pub fn agent_state_json(dest: &Path, refresh: bool) -> Result<()> {
-    output::print_json(&crate::work_state::mount_agent_state_json(dest, refresh)?)
+pub fn agent_state_json(dest: &Path, refresh: bool, compact: bool) -> Result<()> {
+    let state = crate::work_state::mount_agent_state_json(dest, refresh)?;
+    if compact {
+        output::print_json(&output::AgentStateCompactJson::from(state))
+    } else {
+        output::print_json(&state)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -100,8 +100,13 @@ pub fn run_info_json(path: &Path) -> Result<()> {
 }
 
 /// Show the single preflight document agents can use before acting.
-pub async fn run_agent_state_json(path: &Path, refresh: bool) -> Result<()> {
-    output::print_json(&crate::work_state::checkout_agent_state_json(path, refresh).await?)
+pub async fn run_agent_state_json(path: &Path, refresh: bool, compact: bool) -> Result<()> {
+    let state = crate::work_state::checkout_agent_state_json(path, refresh).await?;
+    if compact {
+        output::print_json(&output::AgentStateCompactJson::from(state))
+    } else {
+        output::print_json(&state)
+    }
 }
 
 fn print_status_json(

@@ -769,7 +769,7 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     assert!(log[0]["hash"].as_str().unwrap().len() >= 40);
 
     output::begin_capture();
-    mount::agent_state_json(dest, false).unwrap();
+    mount::agent_state_json(dest, false, false).unwrap();
     let state: Value = serde_json::from_str(&output::end_capture()).unwrap();
     assert_eq!(state["context"], "mount");
     assert_eq!(state["mount"]["repo"]["name"], "myrepo");
@@ -777,7 +777,7 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     assert_eq!(state["recommended_next_commands"][0], "oak push");
 
     output::begin_capture();
-    mount::agent_state_json(dest, true).unwrap();
+    mount::agent_state_json(dest, true, false).unwrap();
     let refreshed: Value = serde_json::from_str(&output::end_capture()).unwrap();
     assert_eq!(refreshed["refresh_requested"], true);
     assert_eq!(refreshed["refresh_supported"], false);

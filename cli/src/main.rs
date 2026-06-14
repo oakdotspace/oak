@@ -635,6 +635,10 @@ enum AgentCommands {
         /// Refresh remote freshness fields before printing JSON.
         #[arg(long)]
         refresh: bool,
+
+        /// Omit null/default fields and redundant aliases from JSON output.
+        #[arg(long)]
+        compact: bool,
     },
 }
 
@@ -1452,15 +1456,21 @@ fn main() {
             }
         },
         Commands::Agent { action } => match action {
-            AgentCommands::State { json, refresh } => {
+            AgentCommands::State {
+                json,
+                refresh,
+                compact,
+            } => {
                 if !json {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak agent state` currently requires --json".to_string(),
                     ))
                 } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                    commands::mount::agent_state_json(&dest, refresh)
+                    commands::mount::agent_state_json(&dest, refresh, compact)
                 } else {
-                    rt.block_on(commands::status::run_agent_state_json(&cwd, refresh))
+                    rt.block_on(commands::status::run_agent_state_json(
+                        &cwd, refresh, compact,
+                    ))
                 }
             }
         },

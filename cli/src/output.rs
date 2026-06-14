@@ -268,6 +268,104 @@ pub struct AgentStateJson {
 }
 
 #[derive(Debug, Serialize)]
+pub struct AgentStateCompactJson {
+    pub schema_version: u32,
+    pub context: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_description: Option<String>,
+    #[serde(skip_serializing_if = "bool_is_false")]
+    pub branch_description_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_parent_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_parent_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_parent_fetched_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_branch_pushed_head: Option<String>,
+    #[serde(skip_serializing_if = "bool_is_false")]
+    pub current_branch_push_checked: bool,
+    #[serde(skip_serializing_if = "bool_is_false")]
+    pub refresh_requested: bool,
+    #[serde(skip_serializing_if = "bool_is_true")]
+    pub refresh_supported: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refresh_errors: Vec<String>,
+    #[serde(skip_serializing_if = "bool_is_false")]
+    pub needs_pull: bool,
+    #[serde(skip_serializing_if = "bool_is_false")]
+    pub needs_push: bool,
+    pub finish_eligible: bool,
+    pub dirty: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<StatusChangeJson>,
+    #[serde(skip_serializing_if = "usize_is_zero")]
+    pub unpushed_commit_count: usize,
+    pub progress_state: ProgressStateJson,
+    pub recommended_next_commands: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocking_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount: Option<serde_json::Value>,
+}
+
+impl From<AgentStateJson> for AgentStateCompactJson {
+    fn from(state: AgentStateJson) -> Self {
+        Self {
+            schema_version: state.schema_version,
+            context: state.context,
+            repo_owner: state.repo_owner,
+            repo_name: state.repo_name,
+            remote_url: state.remote_url,
+            branch: state.branch,
+            branch_description: state.branch_description,
+            branch_description_present: state.branch_description_present,
+            head: state.head,
+            local_parent_head: state.local_parent_head,
+            remote_parent_head: state.remote_parent_head,
+            remote_parent_fetched_at: state.remote_parent_fetched_at,
+            current_branch_pushed_head: state.current_branch_pushed_head,
+            current_branch_push_checked: state.current_branch_push_checked,
+            refresh_requested: state.refresh_requested,
+            refresh_supported: state.refresh_supported,
+            refresh_errors: state.refresh_errors,
+            needs_pull: state.needs_pull,
+            needs_push: state.needs_push,
+            finish_eligible: state.finish_eligible,
+            dirty: state.dirty,
+            changes: state.changes,
+            unpushed_commit_count: state.unpushed_commit_count,
+            progress_state: state.progress_state,
+            recommended_next_commands: state.recommended_next_commands,
+            blocking_reason: state.blocking_reason,
+            mount: state.mount,
+        }
+    }
+}
+
+fn bool_is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn bool_is_true(value: &bool) -> bool {
+    *value
+}
+
+fn usize_is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+#[derive(Debug, Serialize)]
 pub struct StatusChangeJson {
     pub path: String,
     pub status: String,
