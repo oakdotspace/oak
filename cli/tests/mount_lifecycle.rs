@@ -736,6 +736,17 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     let temp_mnt = TempDir::new().unwrap();
     let dest = temp_mnt.path();
     let state_dir = build_mount(dest);
+
+    output::begin_capture();
+    mount::agent_state_json(dest, false, false).unwrap();
+    let clean_state: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(clean_state["context"], "mount");
+    assert_eq!(clean_state["dirty"], false);
+    assert_eq!(
+        clean_state["recommended_next_commands"][0],
+        "oak finish --desc-file <file> --json"
+    );
+
     dirty_readme(&state_dir);
 
     output::begin_capture();
@@ -761,6 +772,17 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     assert_eq!(info["repo_name"], "myrepo");
     assert_eq!(info["mount"]["repo"]["spec"], "oak/myrepo");
 
+    output::begin_capture();
+    mount::agent_state_json(dest, false, false).unwrap();
+    let dirty_state: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(dirty_state["context"], "mount");
+    assert_eq!(dirty_state["dirty"], true);
+    assert_eq!(
+        dirty_state["recommended_next_commands"][0],
+        "oak finish --desc-file <file> --json"
+    );
+    assert_eq!(dirty_state["recommended_next_commands"][1], "oak commit");
+
     mount::commit(dest).unwrap();
     output::begin_capture();
     mount::log_json(dest, Some(1)).unwrap();
@@ -774,7 +796,11 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     assert_eq!(state["context"], "mount");
     assert_eq!(state["mount"]["repo"]["name"], "myrepo");
     assert_eq!(state["unpushed_commit_count"], 1);
-    assert_eq!(state["recommended_next_commands"][0], "oak push");
+    assert_eq!(
+        state["recommended_next_commands"][0],
+        "oak finish --desc-file <file> --json"
+    );
+    assert_eq!(state["recommended_next_commands"][1], "oak push");
 
     output::begin_capture();
     mount::agent_state_json(dest, true, false).unwrap();

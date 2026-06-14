@@ -428,12 +428,21 @@ fn mount_next_commands(
 ) -> Vec<String> {
     if in_progress {
         progress_next_commands.to_vec()
+    } else if finish_eligible && (dirty || unpushed_commit_count > 0) {
+        let mut commands = vec!["oak finish --desc-file <file> --json".to_string()];
+        if dirty {
+            commands.push("oak commit".to_string());
+        }
+        if unpushed_commit_count > 0 {
+            commands.push("oak push".to_string());
+        }
+        commands
     } else if dirty {
         vec!["oak commit".to_string(), "oak push".to_string()]
     } else if unpushed_commit_count > 0 {
         vec!["oak push".to_string()]
     } else if finish_eligible {
-        vec!["oak mount finish --desc-file <file>".to_string()]
+        vec!["oak finish --desc-file <file> --json".to_string()]
     } else {
         vec!["oak status --json".to_string()]
     }
