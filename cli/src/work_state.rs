@@ -212,9 +212,19 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
     } else {
         local_work_commit_count > 0
     };
-    let can_finish = can_finish(&progress.json, branch_name.as_deref(), needs_pull);
+    let can_finish = can_finish(
+        &progress.json,
+        branch_name.as_deref(),
+        needs_pull,
+        remote_configured,
+    );
     let finish_eligible = can_finish;
-    let blocking_reason = blocking_reason(&progress.json, branch_name.as_deref(), needs_pull);
+    let blocking_reason = blocking_reason(
+        &progress.json,
+        branch_name.as_deref(),
+        needs_pull,
+        remote_configured,
+    );
     let recommended_next_commands = checkout_next_commands(
         can_finish,
         progress.json.in_progress,
@@ -269,9 +279,11 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
     let dirty = !changes.is_empty();
     let branch_description_present = description_present(branch_description.as_deref());
     let needs_push = unpushed_commit_count > 0;
-    let can_finish = can_finish(&progress_state, branch.as_deref(), false);
+    // Mounts are always remote-backed: cfg.owner/cfg.repo/cfg.remote_url are always
+    // Some, so a mount always has a configured remote.
+    let can_finish = can_finish(&progress_state, branch.as_deref(), false, true);
     let finish_eligible = can_finish;
-    let blocking_reason = blocking_reason(&progress_state, branch.as_deref(), false);
+    let blocking_reason = blocking_reason(&progress_state, branch.as_deref(), false, true);
 
     Ok(AgentWorkState {
         context: WorkContext::Mount,
@@ -435,14 +447,16 @@ fn can_finish(
     progress_state: &output::ProgressStateJson,
     branch_name: Option<&str>,
     needs_pull: bool,
+    remote_configured: bool,
 ) -> bool {
-    blocking_reason(progress_state, branch_name, needs_pull).is_none()
+    blocking_reason(progress_state, branch_name, needs_pull, remote_configured).is_none()
 }
 
 fn blocking_reason(
     progress_state: &output::ProgressStateJson,
     branch_name: Option<&str>,
     needs_pull: bool,
+    remote_configured: bool,
 ) -> Option<String> {
     if progress_state.in_progress {
         return Some(
@@ -456,6 +470,12 @@ fn blocking_reason(
     }
     if branch_name.is_none() {
         return Some("no_current_branch".to_string());
+    }
+    // `oak finish` commits and then pushes; with no remote the push fails after the
+    // commit has already mutated the branch. Block finish honestly when there is no
+    // remote (a repo with no remote can't have needs_pull, so this check precedes it).
+    if !remote_configured {
+        return Some("no_remote_configured".to_string());
     }
     if needs_pull {
         return Some("needs_pull".to_string());

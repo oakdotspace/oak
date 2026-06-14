@@ -513,9 +513,12 @@ fn agent_state_json_contains_regular_preflight_state() {
     assert_eq!(json["refresh_errors"].as_array().unwrap().len(), 0);
     assert_eq!(json["needs_pull"], false);
     assert_eq!(json["needs_push"], true);
-    assert_eq!(json["can_finish"], true);
-    assert_eq!(json["blocking_reason"], Value::Null);
-    assert_eq!(json["finish_eligible"], true);
+    // This fixture is an UNLINKED checkout (no RepoOwner/RepoName/RemoteUrl), so
+    // `oak finish` would push to a remote that does not exist and fail after the
+    // commit already mutated the branch. Finish must be blocked honestly.
+    assert_eq!(json["can_finish"], false);
+    assert_eq!(json["blocking_reason"], "no_remote_configured");
+    assert_eq!(json["finish_eligible"], false);
     assert_eq!(json["mount"], Value::Null);
 }
 
@@ -637,6 +640,14 @@ fn agent_state_json_reports_finish_eligibility() {
     let temp = tempfile::TempDir::new().unwrap();
     let dir = temp.path();
     assert!(oak(dir, &["init", "."]).status.success());
+    // Link a remote so this clean checkout is genuinely finish-eligible. Without a
+    // remote, `oak finish` would commit and then fail on push, so finish is blocked.
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "agent-json")
+        .unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
+        .unwrap();
 
     let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
 
@@ -651,6 +662,31 @@ fn agent_state_json_reports_finish_eligibility() {
         json["recommended_next_commands"][0],
         "oak finish --desc-file <file> --json"
     );
+}
+
+#[test]
+fn agent_state_json_blocks_finish_for_unlinked_dirty_checkout() {
+    // Regression: an UNLINKED checkout (no RepoOwner/RepoName/RemoteUrl) with work to
+    // finish must NOT report finish_eligible. `oak finish` commits and then pushes;
+    // with no remote the push fails (exit 6) AFTER the commit mutated the branch, so an
+    // agent trusting finish_eligible would get a mutate-then-fail. This mirrors
+    // `agent_state_json_recommends_finish_first_for_linked_dirty_checkout` but unlinked.
+    let temp = fixture_repo();
+    let dir = temp.path();
+    std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
+
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+
+    assert_eq!(json["dirty"], true);
+    assert_eq!(json["can_finish"], false);
+    assert_eq!(json["finish_eligible"], false);
+    assert_eq!(json["blocking_reason"], "no_remote_configured");
+    // No remote → recommend committing, never `oak finish`.
+    let commands = json["recommended_next_commands"].as_array().unwrap();
+    assert_eq!(commands[0], "oak commit");
+    assert!(!commands
+        .iter()
+        .any(|cmd| cmd.as_str().unwrap().starts_with("oak finish")));
 }
 
 #[test]
