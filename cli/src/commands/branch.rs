@@ -362,11 +362,11 @@ pub fn show_branch(path: &Path, name: &str) -> Result<()> {
 pub fn show_branch_json(path: &Path, name: &str) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
-    let branches = branch_json_rows(repo.as_ref())?;
-    let branch = branches
-        .into_iter()
-        .find(|br| br.name == name)
+    let branch = repo
+        .get_branch(name)?
         .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
+    let current = repo.get_current_branch_name()?;
+    let branch = branch_json_row(repo.as_ref(), branch, current.as_deref())?;
     output::print_json(&branch)
 }
 
@@ -389,19 +389,25 @@ fn branch_json_rows(repo: &dyn oak_core::Repository) -> Result<Vec<output::Branc
 
     branches
         .into_iter()
-        .map(|br| {
-            let head = repo.get_branch_head(&br.name)?.map(|h| h.to_string());
-            Ok(output::BranchJson {
-                schema_version: crate::work_state::SCHEMA_VERSION,
-                current: current.as_deref() == Some(&br.name),
-                name: br.name,
-                head,
-                description: br.description,
-                status: br.status.as_str().to_string(),
-                created_at: br.created_at.to_rfc3339(),
-            })
-        })
+        .map(|br| branch_json_row(repo, br, current.as_deref()))
         .collect()
+}
+
+fn branch_json_row(
+    repo: &dyn oak_core::Repository,
+    branch: Branch,
+    current: Option<&str>,
+) -> Result<output::BranchJson> {
+    let head = repo.get_branch_head(&branch.name)?.map(|h| h.to_string());
+    Ok(output::BranchJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        current: current == Some(branch.name.as_str()),
+        name: branch.name,
+        head,
+        description: branch.description,
+        status: branch.status.as_str().to_string(),
+        created_at: branch.created_at.to_rfc3339(),
+    })
 }
 
 #[derive(Debug, Clone)]

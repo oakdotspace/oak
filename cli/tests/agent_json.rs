@@ -376,7 +376,7 @@ fn conflict_take_ours_uses_recorded_blob_when_content_contains_separator_line() 
     std::fs::write(dir.join(".oak/MERGE_HEAD"), "main\nfeature-marker").unwrap();
     std::fs::write(
         dir.join("tracked.txt"),
-        "<<<<<<< ours\nTitle\n=======\nours body\n=======\ntheirs\n>>>>>>> theirs\n",
+        "<<<<<<< mrmrs-f7276c\nTitle\n=======\nours body\n=======\ntheirs\n>>>>>>> main\n",
     )
     .unwrap();
 
@@ -414,7 +414,7 @@ fn conflict_take_ours_uses_recorded_blob_when_content_contains_theirs_marker_lin
     std::fs::write(dir.join(".oak/MERGE_HEAD"), "main\nfeature-theirs-marker").unwrap();
     std::fs::write(
         dir.join("tracked.txt"),
-        "<<<<<<< ours\nours\n=======\n>>>>>>> weird content\nB\n>>>>>>> main\n",
+        "<<<<<<< mrmrs-f7276c\nours\n=======\n>>>>>>> weird content\nB\n>>>>>>> main\n",
     )
     .unwrap();
 
@@ -866,6 +866,52 @@ fn branch_list_json_defaults_from_bare_branch_command() {
     assert_eq!(show["name"], branch["name"]);
     assert_eq!(show["head"], branch["head"]);
     assert_eq!(show["current"], true);
+}
+
+#[test]
+fn branch_show_json_matches_list_row_without_requiring_current_branch() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    assert!(oak(dir, &["switch", "-c", "feature-show-json"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "feature\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    assert!(oak(dir, &["switch", "-c", "other-current"])
+        .status
+        .success());
+
+    let list = json_stdout(&oak(dir, &["branch", "list", "--json"]));
+    let branches = list.as_array().unwrap();
+    let listed = branches
+        .iter()
+        .find(|branch| branch["name"] == "feature-show-json")
+        .expect("feature branch should be listed");
+
+    let show = json_stdout(&oak(
+        dir,
+        &["branch", "show", "feature-show-json", "--json"],
+    ));
+
+    assert_eq!(&show, listed);
+    assert_eq!(show["current"], false);
+    assert!(show["head"].as_str().unwrap().len() >= 40);
+}
+
+#[test]
+fn branch_show_json_reports_missing_branch() {
+    let temp = fixture_repo();
+
+    let out = oak(temp.path(), &["branch", "show", "missing", "--json"]);
+
+    assert!(!out.status.success());
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["error"]["code"], "error");
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Branch not found"));
 }
 
 #[tokio::test(flavor = "current_thread")]
