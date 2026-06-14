@@ -629,6 +629,10 @@ enum BranchCommands {
         #[arg(long, default_value = "main")]
         against: String,
 
+        /// Limit the number of changed file summaries in JSON output
+        #[arg(long = "changed-files-limit")]
+        changed_files_limit: Option<usize>,
+
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -646,6 +650,10 @@ enum BranchCommands {
         /// Include local merge conflict prediction
         #[arg(long)]
         merge_preview: bool,
+
+        /// Limit the number of changed file summaries in JSON output
+        #[arg(long = "changed-files-limit")]
+        changed_files_limit: Option<usize>,
 
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -1480,13 +1488,17 @@ fn main() {
                     Some(BranchCommands::Diff {
                         name,
                         against,
+                        changed_files_limit,
                         json: diff_json,
                         remote,
                     }) => {
                         if remote {
                             if json || diff_json {
                                 rt.block_on(commands::review::remote_branch_diff_json(
-                                    &cwd, &name, &against,
+                                    &cwd,
+                                    &name,
+                                    &against,
+                                    changed_files_limit,
                                 ))
                             } else {
                                 Err(oak_core::OakError::InvalidArgument(
@@ -1495,7 +1507,12 @@ fn main() {
                                 ))
                             }
                         } else if json || diff_json {
-                            commands::review::branch_diff_json(&cwd, &name, &against)
+                            commands::review::branch_diff_json(
+                                &cwd,
+                                &name,
+                                &against,
+                                changed_files_limit,
+                            )
                         } else {
                             Err(oak_core::OakError::InvalidArgument(
                                 "`oak branch diff` currently requires --json".to_string(),
@@ -1505,6 +1522,7 @@ fn main() {
                     Some(BranchCommands::Review {
                         name,
                         merge_preview,
+                        changed_files_limit,
                         json: review_json,
                         remote,
                     }) => {
@@ -1515,6 +1533,7 @@ fn main() {
                                     &name,
                                     merge_preview,
                                     "main",
+                                    changed_files_limit,
                                 ))
                             } else {
                                 Err(oak_core::OakError::InvalidArgument(
@@ -1523,7 +1542,13 @@ fn main() {
                                 ))
                             }
                         } else if json || review_json {
-                            commands::review::branch_review_json(&cwd, &name, merge_preview, "main")
+                            commands::review::branch_review_json(
+                                &cwd,
+                                &name,
+                                merge_preview,
+                                "main",
+                                changed_files_limit,
+                            )
                         } else {
                             Err(oak_core::OakError::InvalidArgument(
                                 "`oak branch review` currently requires --json".to_string(),

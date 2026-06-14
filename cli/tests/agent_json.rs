@@ -1338,6 +1338,52 @@ fn branch_diff_and_review_json_include_changed_files_and_lineage() {
 }
 
 #[test]
+fn branch_diff_json_limit_reports_omitted_files_without_changing_total() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-json-limit"])
+        .status
+        .success());
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    std::fs::write(dir.join("c.txt"), "c\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let full = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-json-limit",
+            "--against",
+            "main",
+            "--json",
+        ],
+    ));
+    assert_eq!(full["changed_file_count"], 3);
+    assert_eq!(full["changed_files"].as_array().unwrap().len(), 3);
+    assert!(full.get("changed_files_omitted").is_none());
+
+    let limited = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-json-limit",
+            "--against",
+            "main",
+            "--changed-files-limit",
+            "1",
+            "--json",
+        ],
+    ));
+    assert_eq!(limited["changed_file_count"], 3);
+    assert_eq!(limited["changed_files"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["changed_files_omitted"], 2);
+}
+
+#[test]
 fn branch_review_merge_preview_json_predicts_local_conflicts() {
     let temp = fixture_repo();
     let dir = temp.path();
@@ -1387,6 +1433,46 @@ fn branch_review_merge_preview_json_predicts_local_conflicts() {
         review["recommended_next_commands"],
         serde_json::json!(["oak switch feature-conflict", "oak pull", "oak merge"])
     );
+}
+
+#[test]
+fn branch_review_merge_preview_json_limit_preserves_distinct_preview_metadata() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-preview-limit"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
+    std::fs::write(dir.join("branch-only-a.txt"), "a\n").unwrap();
+    std::fs::write(dir.join("branch-only-b.txt"), "b\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_with_tracked_txt(dir, base, "main\n");
+
+    let review = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "review",
+            "feature-preview-limit",
+            "--merge-preview",
+            "--changed-files-limit",
+            "1",
+            "--json",
+        ],
+    ));
+
+    assert_eq!(review["changed_file_count"], 3);
+    assert_eq!(review["changed_files"].as_array().unwrap().len(), 1);
+    assert_eq!(review["changed_files_omitted"], 2);
+
+    let preview = &review["merge_preview"];
+    assert_eq!(preview["prediction_available"], true);
+    assert_eq!(preview["clean"], false);
+    assert_eq!(preview["changed_file_count"], 3);
+    assert_eq!(preview["changed_files"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["changed_files_omitted"], 2);
+    assert_eq!(preview["conflict_files"][0]["path"], "tracked.txt");
 }
 
 #[test]
