@@ -346,6 +346,44 @@ fn piped_commit_is_hash_only() {
     );
 }
 
+#[test]
+fn commit_message_flag_explains_branch_descriptions() {
+    let temp = fixture_repo();
+
+    for args in [
+        ["commit", "-m", "message"].as_slice(),
+        ["commit", "--message", "message"].as_slice(),
+    ] {
+        let out = oak(temp.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} should be a usage error, stderr: {}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "", "usage errors should not print stdout");
+        let err = stderr(&out);
+        assert!(
+            err.contains("oak commit does not take a message"),
+            "stderr: {err}"
+        );
+        assert!(
+            err.contains("oak desc --file <file>"),
+            "stderr should name the branch-description path: {err}"
+        );
+    }
+
+    let log = oak(temp.path(), &["log", "--json"]);
+    assert!(log.status.success(), "log failed: {}", stderr(&log));
+    let commits: serde_json::Value =
+        serde_json::from_slice(&log.stdout).expect("log should emit JSON");
+    assert_eq!(
+        commits.as_array().unwrap().len(),
+        1,
+        "refused commit -m must not create a commit"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // switch -c (branch create)
 // ---------------------------------------------------------------------------

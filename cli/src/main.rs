@@ -64,6 +64,10 @@ enum Commands {
         /// With no paths, every change in the working tree is committed.
         paths: Vec<PathBuf>,
 
+        /// Refused compatibility flag: Oak commits are messageless; use `oak desc --file`.
+        #[arg(short = 'm', long = "message", value_name = "TEXT")]
+        message: Option<String>,
+
         /// Skip pre-commit and post-commit hooks for this commit
         #[arg(long)]
         no_verify: bool,
@@ -1256,8 +1260,17 @@ fn main() {
             commands::init::run(&target, std::io::IsTerminal::is_terminal(&std::io::stdin()))
         }
 
-        Commands::Commit { paths, no_verify } => {
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
+        Commands::Commit {
+            paths,
+            message,
+            no_verify,
+        } => {
+            if message.is_some() {
+                Err(oak_core::OakError::InvalidArgument(
+                    "oak commit does not take a message. Oak commits are messageless; write the branch narrative with `oak desc --file <file>` before finishing."
+                        .to_string(),
+                ))
+            } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 // Mounted commits don't go through the local working tree, so
                 // local hooks (which would run against the wrong files) are
                 // intentionally not invoked here.
