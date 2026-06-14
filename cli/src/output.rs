@@ -771,8 +771,14 @@ pub fn commit_description_or_subject(commit: &Commit) -> String {
 /// Always tells the reader how to widen the window, so truncation never costs
 /// an exploratory extra command.
 pub fn format_log_more_hint(shown: usize) -> String {
+    format_log_more_hint_with_mode(shown, false)
+}
+
+pub fn format_log_more_hint_with_mode(shown: usize, oneline: bool) -> String {
+    let mode = if oneline { " --oneline" } else { "" };
     format!(
-        "... more commits: oak log -n {}",
+        "... more commits: oak log{} -n {}",
+        mode,
         shown.saturating_mul(2).max(1)
     )
 }
@@ -1076,6 +1082,10 @@ mod tests {
     #[test]
     fn log_more_hint_doubles_the_window() {
         assert_eq!(format_log_more_hint(20), "... more commits: oak log -n 40");
+        assert_eq!(
+            format_log_more_hint_with_mode(20, true),
+            "... more commits: oak log --oneline -n 40"
+        );
         // Degenerate window still suggests something actionable.
         assert_eq!(format_log_more_hint(0), "... more commits: oak log -n 1");
     }

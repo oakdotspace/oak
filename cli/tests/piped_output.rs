@@ -351,6 +351,42 @@ fn piped_log_defaults_to_a_bounded_window_with_more_hint() {
 }
 
 #[test]
+fn log_oneline_is_compact_and_accepts_explicit_limit() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    std::fs::write(dir.join("churn.txt"), "one\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("churn.txt"), "two\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let text = stdout(&oak(dir, &["log", "--oneline", "-n", "2"]));
+    assert_no_ansi("log --oneline", &text);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "exactly 2 compact commits:\n{text}");
+    assert_eq!(normalize(lines[0]).trim_end(), "HASH DATE 1 file");
+    assert_eq!(normalize(lines[1]).trim_end(), "HASH DATE 3 files");
+    assert!(
+        !text.contains("more commits"),
+        "explicit -n must not hint:\n{text}"
+    );
+}
+
+#[test]
+fn log_oneline_rejects_ambiguous_modes() {
+    let temp = fixture_repo();
+    let json = oak(temp.path(), &["log", "--oneline", "--json"]);
+    assert_eq!(json.status.code(), Some(2), "stderr: {}", stderr(&json));
+
+    let verbose = oak(temp.path(), &["log", "--oneline", "-v"]);
+    assert_eq!(
+        verbose.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr(&verbose)
+    );
+}
+
+#[test]
 fn piped_log_verbose_is_compact_with_files() {
     let temp = fixture_repo();
     let text = stdout(&oak(temp.path(), &["log", "-v"]));

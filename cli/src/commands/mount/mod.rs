@@ -191,7 +191,7 @@ pub fn mount_dest_for(path: &Path) -> Result<Option<std::path::PathBuf>> {
 /// `oak log` inside a mount: print commits on the virtual branch, plus a
 /// "(active commit)" line when the overlay has uncommitted edits to surface
 /// the lazy-amend model in the log output.
-pub fn log(dest: &Path, limit: Option<usize>) -> Result<()> {
+pub fn log(dest: &Path, limit: Option<usize>, oneline: bool) -> Result<()> {
     let (cfg, state_dir) = config_for_dest(dest)?;
     let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
     let overlay = load_overlay_meta(&state_dir)?;
@@ -212,24 +212,25 @@ pub fn log(dest: &Path, limit: Option<usize>) -> Result<()> {
     }
 
     // Same windowing as the regular `oak log`: explicit `-n` wins, piped
-    // output defaults to a bounded window, a TTY shows everything.
+    // output and `--oneline` default to a bounded window, a TTY without
+    // `--oneline` shows everything.
     let piped = !std::io::IsTerminal::is_terminal(&std::io::stdout());
     let explicit = limit.is_some();
     let shown = match limit {
         Some(n) => n,
-        None if piped => super::log::DEFAULT_PIPED_LIMIT,
+        None if piped || oneline => super::log::DEFAULT_PIPED_LIMIT,
         None => usize::MAX,
     };
     let walk_cap = match limit {
         Some(n) => Some(n),
-        None if piped => Some(super::log::DEFAULT_PIPED_LIMIT.saturating_add(1)),
+        None if piped || oneline => Some(super::log::DEFAULT_PIPED_LIMIT.saturating_add(1)),
         None => None,
     };
     let walk = super::log::walk_history_from_branch(&cache, &cfg.virtual_branch, walk_cap)?;
     let commits = &walk.commits;
     // Hint only when the implicit piped window did the truncating — an
     // explicit `-n` is the reader choosing the window (matches `oak log`).
-    let truncated = !explicit && commits.len() > shown;
+    let truncated = !explicit && (piped || oneline) && commits.len() > shown;
     if commits.is_empty() {
         output::info("No commits yet");
     }
@@ -243,7 +244,7 @@ pub fn log(dest: &Path, limit: Option<usize>) -> Result<()> {
         ));
     }
     if truncated {
-        output::print_line(&output::format_log_more_hint(shown));
+        output::print_line(&output::format_log_more_hint_with_mode(shown, oneline));
     } else if mount_history_bottomed_out_below_base(&walk, &cfg) {
         output::print_line("(older history not cached in this mount)");
     }

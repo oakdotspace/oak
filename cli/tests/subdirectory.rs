@@ -138,7 +138,7 @@ fn status_log_diff_from_subdirectory() {
 
     // None of these should fail (or panic) when invoked from a subdirectory.
     oak_cli::commands::status::run(&nested).unwrap();
-    oak_cli::commands::log::run(&nested, None, false, &[], None).unwrap();
+    oak_cli::commands::log::run(&nested, None, false, false, &[], None).unwrap();
     oak_cli::commands::diff::run(&nested, &[], false).unwrap();
 }
 

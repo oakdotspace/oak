@@ -312,7 +312,7 @@ fn log_and_diff_succeed_when_clean() {
     // but the surface contract is "doesn't error". They exercise the same
     // cache-open path. `print = true` keeps diff on its plain-text path rather
     // than trying to open the interactive browser.
-    mount::log(dest, Some(10)).expect("log on a clean mount should succeed");
+    mount::log(dest, Some(10), false).expect("log on a clean mount should succeed");
     mount::diff(dest, true, &[], false).expect("diff on a clean mount should succeed");
 }
 
@@ -325,7 +325,7 @@ fn log_walks_from_virtual_head_even_when_cached_commit_is_on_main() {
         build_mount_with_remote_and_parent(dest, "https://oak.example", Some(missing_parent));
 
     output::begin_capture();
-    mount::log(dest, Some(10)).expect("log should walk from the virtual branch head");
+    mount::log(dest, Some(10), false).expect("log should walk from the virtual branch head");
     let out = output::end_capture();
     assert!(
         out.contains("initial"),
@@ -354,7 +354,7 @@ fn log_reports_empty_mount_history() {
     cache.delete_branch(&cfg.virtual_branch).unwrap();
 
     output::begin_capture();
-    mount::log(dest, Some(10)).expect("empty mount log should not error");
+    mount::log(dest, Some(10), false).expect("empty mount log should not error");
     let out = output::end_capture();
     assert!(out.contains("No commits yet"), "got: {out}");
 
@@ -375,7 +375,7 @@ fn explicit_mount_log_limit_does_not_print_truncation_notes() {
     mount::commit(dest).unwrap();
 
     output::begin_capture();
-    mount::log(dest, Some(1)).expect("limited log should succeed");
+    mount::log(dest, Some(1), false).expect("limited log should succeed");
     let out = output::end_capture();
     assert!(
         !out.contains("more commits"),
@@ -1081,7 +1081,7 @@ fn log_after_commit_includes_new_commit() {
     mount::state::save_overlay_meta(&state_dir, &overlay).unwrap();
 
     mount::commit(dest).unwrap();
-    mount::log(dest, None).unwrap();
+    mount::log(dest, None, false).unwrap();
 
     // After commit, log should run and the cache should have at least one
     // commit object on the virtual branch.

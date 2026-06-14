@@ -22,6 +22,7 @@ pub fn run(
     path: &Path,
     limit: Option<usize>,
     verbose: bool,
+    oneline: bool,
     paths: &[String],
     search: Option<&str>,
 ) -> Result<()> {
@@ -38,10 +39,11 @@ pub fn run(
     let filtering = !path_filters.is_empty() || search.is_some();
 
     // Effective limit: explicit `-n` always wins; piped output defaults to
-    // a window; the interactive TUI browses everything.
+    // a window; `--oneline` uses the same compact-script window; the
+    // interactive TUI browses everything.
     let effective_limit = match limit {
         Some(n) => Some(n),
-        None if piped => Some(DEFAULT_PIPED_LIMIT),
+        None if piped || oneline => Some(DEFAULT_PIPED_LIMIT),
         None => None,
     };
 
@@ -92,13 +94,14 @@ pub fn run(
 
     // If stdout is not a TTY, fall back to plain-text output: compact
     // one-line-per-commit by default, the detailed block with `-v`.
-    if piped {
+    // `--oneline` requests the same compact rows even on a TTY.
+    if piped || oneline {
         let shown = effective_limit.unwrap_or(commits.len());
         // The "more" hint exists to teach readers that the *implicit* piped
         // window truncated their history and how to widen it. An explicit
         // `-n` is the reader choosing the window — echoing a hint back at
         // them (as git also doesn't) only costs context.
-        let truncated = limit.is_none() && commits.len() > shown;
+        let truncated = limit.is_none() && (piped || oneline) && commits.len() > shown;
         // The branch being logged is implicit context for every row, so the
         // formatter omits it on rows that match and parenthesizes the rest
         // (e.g. parent-branch history reachable from this branch's tip).
@@ -113,7 +116,7 @@ pub fn run(
             }
         }
         if truncated {
-            output::print_line(&output::format_log_more_hint(shown));
+            output::print_line(&output::format_log_more_hint_with_mode(shown, oneline));
         }
         return Ok(());
     }

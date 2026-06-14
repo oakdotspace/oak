@@ -246,8 +246,12 @@ enum Commands {
         limit: Option<usize>,
 
         /// Show verbose output including changed files
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "oneline")]
         verbose: bool,
+
+        /// Show one compact commit per line
+        #[arg(long, conflicts_with = "json")]
+        oneline: bool,
 
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -1639,6 +1643,7 @@ fn main() {
         Commands::Log {
             limit,
             verbose,
+            oneline,
             json,
             paths,
             search,
@@ -1652,12 +1657,12 @@ fn main() {
                             .to_string(),
                     ))
                 } else {
-                    commands::mount::log(&dest, limit)
+                    commands::mount::log(&dest, limit, oneline)
                 }
             } else if json {
                 commands::log::run_json(&cwd, limit, &paths, search.as_deref())
             } else {
-                commands::log::run(&cwd, limit, verbose, &paths, search.as_deref())
+                commands::log::run(&cwd, limit, verbose, oneline, &paths, search.as_deref())
             }
         }
 
@@ -2123,7 +2128,12 @@ fn print_help() {
     print_cmd("reset", "[PATH] [-f]", "Discard uncommitted changes", GREEN);
 
     print_group("History", CYAN);
-    print_cmd("log", "[-n N] [-v] [--json]", "Show commit history", CYAN);
+    print_cmd(
+        "log",
+        "[-n N] [-v|--oneline] [--json]",
+        "Show commit history",
+        CYAN,
+    );
     print_cmd("hash", "", "Print the current HEAD commit hash", CYAN);
 
     print_group("Branches", YELLOW);
