@@ -267,16 +267,13 @@ fn piped_commit_is_hash_only() {
     let text = stdout(&out);
     assert_no_ansi("commit", &text);
 
-    // One line, hash only: the committer just chose what to commit, so the
-    // change counts are redundant for a piped reader.
+    // One line, hash only: the committer just chose what to commit, and the
+    // exit code carries success/failure, so the command prefix and change
+    // counts are redundant for a piped reader.
     let line = text.trim_end();
     assert!(
-        line.len() == "commit ".len() + 12
-            && line.starts_with("commit ")
-            && line["commit ".len()..]
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit()),
-        "expected 'commit <hash12>', got: {text:?}"
+        line.len() == 12 && line.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected '<hash12>', got: {text:?}"
     );
 }
 

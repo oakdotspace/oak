@@ -599,9 +599,9 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // interactive terminals keep the full changed-file list.
     if !std::io::stdout().is_terminal() {
         // The hash is the only information a piped reader can't already
-        // know — it just chose what to commit, so the change counts are
-        // redundant context-spend.
-        output::print_line(&format!("commit {}", commit_hash.short()));
+        // know. The command name and success state are already present in the
+        // tool call and exit code, so repeat neither on the data channel.
+        output::print_line(&commit_hash.short());
     } else {
         output::success(&format!(
             "Created commit {}{}{} on branch {}{}{}",
