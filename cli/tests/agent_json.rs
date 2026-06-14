@@ -231,6 +231,14 @@ fn status_json_contains_expected_fields_and_full_description() {
     assert_eq!(json["merge_in_progress"], false);
     assert_eq!(json["sync_in_progress"], false);
     assert_eq!(json["progress_state"]["in_progress"], false);
+    assert!(
+        json["progress_state"].get("conflict_paths").is_none(),
+        "empty conflict_paths should be omitted"
+    );
+    assert!(
+        json["progress_state"].get("next_commands").is_none(),
+        "empty next_commands should be omitted"
+    );
     assert!(json["branch"].as_str().unwrap().starts_with("tester-"));
     assert!(json["head"].as_str().unwrap().len() >= 40);
 
@@ -919,7 +927,11 @@ fn diff_json_summarizes_working_tree_changes() {
     assert_eq!(json["changed_file_count"], 2);
     let files = json["changed_files"].as_array().unwrap();
     assert!(files.iter().any(|f| {
-        f["path"] == "tracked.txt" && f["status"] == "modified" && f["stats_available"] == true
+        f["path"] == "tracked.txt"
+            && f["status"] == "modified"
+            && f["additions"].is_number()
+            && f["deletions"].is_number()
+            && f.get("stats_available").is_none()
     }));
     assert!(files
         .iter()
@@ -975,6 +987,7 @@ fn branch_review_merge_preview_json_predicts_local_conflicts() {
         .status
         .success());
     std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
+    std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, "main\n");
 
@@ -996,11 +1009,21 @@ fn branch_review_merge_preview_json_predicts_local_conflicts() {
     assert_eq!(preview["conflict_file_count"], 1);
     assert_eq!(preview["conflict_files"][0]["path"], "tracked.txt");
     assert_eq!(preview["conflict_files"][0]["conflict_type"], "content");
+    assert!(
+        preview["changed_files"].is_array(),
+        "embedded preview changed_files must be kept when it differs from the review summary"
+    );
 
     let dry_run = json_stdout(&oak(dir, &["merge", "--dry-run", "--json"]));
     assert_eq!(dry_run["schema_version"], 1);
     assert_eq!(dry_run["branch"], current_branch(dir));
     assert_eq!(dry_run["conflict_file_count"], 1);
+    assert_eq!(preview["changed_file_count"], dry_run["changed_file_count"]);
+    assert_eq!(preview["changed_files"], dry_run["changed_files"]);
+    assert_ne!(
+        review["changed_files"], preview["changed_files"],
+        "review and embedded preview represent different diffs in this conflict case"
+    );
 }
 
 #[test]

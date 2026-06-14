@@ -24,8 +24,10 @@ pub fn run(path: &Path) -> Result<()> {
     )? {
         match crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir) {
             Ok(lock) => {
-                let (changes, _, _) =
-                    crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+                let (changes, _, _) = crate::commands::commit::compute_changes_for_status(
+                    repo.as_ref(),
+                    &ctx.work_tree,
+                )?;
                 if let Some(reconciled) = crate::commands::merge::apply_remote_merge_reconcile(
                     &lock,
                     repo.as_ref(),
@@ -47,7 +49,7 @@ pub fn run(path: &Path) -> Result<()> {
     }
 
     let (changes, head, branch_name) =
-        crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+        crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
 
     print_status(repo.as_ref(), &changes, head, branch_name)?;
 
@@ -68,7 +70,7 @@ pub fn run_json(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let (changes, head, branch_name) =
-        crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+        crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
 
     print_status_json(repo.as_ref(), &ctx, changes, head, branch_name)
 }
@@ -77,7 +79,8 @@ pub fn run_json(path: &Path) -> Result<()> {
 pub fn run_porcelain(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
-    let (changes, _, _) = crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+    let (changes, _, _) =
+        crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
 
     print_status_porcelain(&changes);
     Ok(())

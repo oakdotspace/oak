@@ -1205,11 +1205,8 @@ async fn test_branch_rename_local_only_branch_when_remote_404s() {
     let repo_path = temp.path().to_path_buf();
     let rename = tokio::task::spawn_blocking(move || {
         oak_cli::output::begin_capture();
-        let result = oak_cli::commands::branch::rename_branch(
-            &repo_path,
-            "tester",
-            "renamed-local",
-        );
+        let result =
+            oak_cli::commands::branch::rename_branch(&repo_path, "tester", "renamed-local");
         let output = oak_cli::output::end_capture();
         (result, output)
     })
@@ -2738,6 +2735,37 @@ fn test_scoped_commit_rename_commits_both_sides() {
     let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
     let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
     assert_eq!(paths, vec!["other.txt"]);
+}
+
+#[test]
+fn test_status_does_not_store_dirty_file_blob() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "tracked.txt", "clean\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let dirty_content = "dirty content unique to status no-store regression\n";
+    let dirty_hash = oak_core::hash_bytes(dirty_content.as_bytes());
+    let repo = open_repo(temp.path());
+    assert!(
+        !repo.has_blob(&dirty_hash).unwrap(),
+        "test setup should start without the dirty blob"
+    );
+
+    write_file(temp.path(), "tracked.txt", dirty_content);
+    oak_cli::commands::status::run(temp.path()).unwrap();
+
+    assert!(
+        !repo.has_blob(&dirty_hash).unwrap(),
+        "oak status must not persist dirty working-tree content"
+    );
+
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    assert!(
+        repo.has_blob(&dirty_hash).unwrap(),
+        "oak commit must still persist dirty working-tree content"
+    );
 }
 
 #[test]

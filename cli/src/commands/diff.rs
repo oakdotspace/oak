@@ -11,15 +11,15 @@ use crate::output;
 
 /// Show diff between working directory and HEAD.
 ///
-/// The set of paths shown here is computed by [`super::commit::compute_changes`]
-/// — the exact same function `oak status` uses and the same scan/diff logic
-/// `oak commit` records with. So `oak status`, `oak diff`, and `oak commit`
-/// always agree on *which* files changed; `oak diff` only adds the rendering of
-/// the contents. In particular, diff must never silently omit a path in that
-/// set just because it can't render a textual hunk for it (binary files, a
-/// trailing-newline-only change, a pure mode change): it emits a "differ"
-/// notice instead. (It used to gate every file on `FileDiff::has_changes`,
-/// which dropped binary edits that status/commit still counted.)
+/// The set of paths shown here is computed by the same scan/diff pipeline that
+/// `oak status` uses and `oak commit` records with. `oak diff` takes the
+/// persisting path because it needs local dirty blobs for rendering; status
+/// takes the non-persisting path because it only reports paths/kinds. They must
+/// still agree on *which* files changed. In particular, diff must never silently
+/// omit a path just because it can't render a textual hunk for it (binary files,
+/// a trailing-newline-only change, a pure mode change): it emits a "differ"
+/// notice instead. (It used to gate every file on `FileDiff::has_changes`, which
+/// dropped binary edits that status/commit still counted.)
 pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();

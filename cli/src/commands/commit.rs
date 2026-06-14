@@ -33,14 +33,15 @@ pub fn get_author() -> String {
 ///
 /// Scan the working tree, trusting the working-tree stat cache for files whose
 /// `(mtime, ctime, size)` are unchanged. This is the fast path used by
-/// `oak status`, `oak diff`, and ordinary `oak commit`.
+/// ordinary `oak commit` and `oak diff`; status uses a non-persisting scan
+/// below.
 pub fn scan_working_dir(
     root: &Path,
     work_tree: &Path,
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
 ) -> Result<Vec<ManifestEntry>> {
-    scan_working_dir_inner(root, work_tree, repo, ignore, true)
+    Ok(scan_working_dir_inner(root, work_tree, repo, ignore, true, true)?.entries)
 }
 
 /// Scan WITHOUT trusting the stat cache: every file is re-read and re-hashed,
@@ -58,20 +59,37 @@ pub fn scan_working_dir_no_cache(
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
 ) -> Result<Vec<ManifestEntry>> {
-    scan_working_dir_inner(root, work_tree, repo, ignore, false)
+    Ok(scan_working_dir_inner(root, work_tree, repo, ignore, false, true)?.entries)
+}
+
+struct WorkingDirScan {
+    entries: Vec<ManifestEntry>,
+    /// Content read for cache misses when the scan intentionally did not store
+    /// those blobs. Status needs this only for rename-with-edit detection.
+    ephemeral_blobs: HashMap<Hash, Vec<u8>>,
+}
+
+fn scan_working_dir_for_changes(
+    root: &Path,
+    work_tree: &Path,
+    repo: &dyn Repository,
+    ignore: &IgnorePatterns,
+) -> Result<WorkingDirScan> {
+    scan_working_dir_inner(root, work_tree, repo, ignore, true, false)
 }
 
 /// Shared implementation. `use_cache` gates only whether an unchanged
-/// `(mtime, ctime, size)` may *reuse* a cached blob hash; cache writes (fresh
-/// rows for re-hashed files, pruning of vanished paths) happen in both modes,
-/// so a `use_cache = false` scan also repairs a stale cache as a side effect.
+/// `(mtime, ctime, size)` may *reuse* a cached blob hash. `store_misses` gates
+/// whether freshly read files are persisted and written back to the stat cache.
+/// Vanished paths are still pruned from the cache.
 fn scan_working_dir_inner(
     root: &Path,
     _work_tree: &Path,
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
     use_cache: bool,
-) -> Result<Vec<ManifestEntry>> {
+    store_misses: bool,
+) -> Result<WorkingDirScan> {
     // One file the walk found: enough metadata to consult the stat cache
     // without touching contents. `mtime_ns` is `None` when the platform can't
     // report a modification time, in which case the file is always re-hashed
@@ -256,21 +274,45 @@ fn scan_working_dir_inner(
         })
         .collect();
 
-    // Store via the backend so we get its canonical OID per blob.
-    let hashes = repo.put_blob_sources(sources)?;
+    // Commit stores misses through the backend so it gets canonical OIDs and
+    // durable blobs. Status only needs hashes for classification, so it hashes
+    // the read bytes in memory and keeps them available for rename scoring.
+    let mut ephemeral_blobs = HashMap::new();
+    let hashes: Vec<Hash> = if store_misses {
+        repo.put_blob_sources(sources)?
+    } else {
+        sources
+            .into_par_iter()
+            .map(|source| -> Result<(Hash, Vec<u8>)> {
+                let content = (source.read)()?;
+                let hash = oak_core::hash_bytes(&content);
+                Ok((hash, content))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .map(|(hash, content)| {
+                ephemeral_blobs.entry(hash.clone()).or_insert(content);
+                hash
+            })
+            .collect()
+    };
     for (&i, blob_hash) in misses.iter().zip(hashes) {
         let f = &files[i];
-        let upsert = f.mtime_ns.map(|mtime_ns| {
-            (
-                f.rel_path.clone(),
-                StatCacheEntry {
-                    mtime_ns,
-                    ctime_ns: f.ctime_ns,
-                    size: f.size,
-                    blob_hash: blob_hash.clone(),
-                },
-            )
-        });
+        let upsert = if store_misses {
+            f.mtime_ns.map(|mtime_ns| {
+                (
+                    f.rel_path.clone(),
+                    StatCacheEntry {
+                        mtime_ns,
+                        ctime_ns: f.ctime_ns,
+                        size: f.size,
+                        blob_hash: blob_hash.clone(),
+                    },
+                )
+            })
+        } else {
+            None
+        };
         items[i] = Some((
             ManifestEntry {
                 path: f.rel_path.clone(),
@@ -300,7 +342,10 @@ fn scan_working_dir_inner(
         .collect();
     repo.update_stat_cache(&upserts, &removed)?;
 
-    Ok(entries)
+    Ok(WorkingDirScan {
+        entries,
+        ephemeral_blobs,
+    })
 }
 
 /// Read a symlink's target as the bytes oak stores for it — the raw target
@@ -917,26 +962,48 @@ pub fn get_status(path: &Path) -> Result<(Vec<FileChange>, Option<Hash>, Option<
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
-    compute_changes(repo.as_ref(), &work_tree)
+    compute_changes_for_status(repo.as_ref(), &work_tree)
 }
 
 /// Compute the working-tree change set against the effective head, honoring the
 /// active project/team scope.
 ///
-/// This is the single source of truth for "what changed" — `oak status` and
-/// `oak diff` both call it, so the two can never report different path sets. It
-/// mirrors the scan + manifest-diff + rename-detection that [`run_with_options`]
-/// performs before committing, so all three commands agree by construction
-/// (the regression test in `tests/` pins this down). Returns `(changes,
-/// effective_head, current_branch_name)`.
+/// This shares the same scan + manifest-diff + rename-detection pipeline that
+/// `oak status` uses, but persists dirty cache misses for callers that also
+/// need those blobs available locally (notably `oak diff`). It mirrors what
+/// [`run_with_options`] performs before committing, so status, diff, and commit
+/// agree by construction (the regression test in `tests/` pins this down).
+/// Returns `(changes, effective_head, current_branch_name)`.
 pub fn compute_changes(
     repo: &dyn Repository,
     work_tree: &Path,
 ) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
+    compute_changes_inner(repo, work_tree, true)
+}
+
+/// Compute the same working-tree change set without persisting dirty blobs.
+/// Used by `oak status`, whose output only needs paths/kinds and must not
+/// mutate the object store on the read path.
+pub(crate) fn compute_changes_for_status(
+    repo: &dyn Repository,
+    work_tree: &Path,
+) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
+    compute_changes_inner(repo, work_tree, false)
+}
+
+fn compute_changes_inner(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    store_misses: bool,
+) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
     let ignore = IgnorePatterns::new(work_tree)?;
 
-    // Scan working directory
-    let entries = scan_working_dir(work_tree, work_tree, repo, &ignore)?;
+    let scan = if store_misses {
+        scan_working_dir_inner(work_tree, work_tree, repo, &ignore, true, true)?
+    } else {
+        // Status hashes dirty cache misses without writing their blobs.
+        scan_working_dir_for_changes(work_tree, work_tree, repo, &ignore)?
+    };
 
     // Determine the current head: prefer DB branch, fall back to legacy head.
     // For a branch with no commits of its own, walk parent_branch so status
@@ -961,14 +1028,20 @@ pub fn compute_changes(
         Manifest::empty()
     };
 
-    let new_manifest = Manifest::new(entries);
+    let new_manifest = Manifest::new(scan.entries);
 
     // Compute file changes. Same two-pass logic as commit: exact-hash
     // renames here, then content-similarity to catch rename-with-edit.
     let mut changes = old_manifest.diff(&new_manifest);
     detect_renames_by_content(
         &mut changes,
-        |h| Ok(repo.get_blob(h)?.map(|b| b.content)),
+        |h| {
+            if let Some(content) = scan.ephemeral_blobs.get(h) {
+                Ok(Some(content.clone()))
+            } else {
+                Ok(repo.get_blob(h)?.map(|b| b.content))
+            }
+        },
         &RenameConfig::default(),
     )?;
 

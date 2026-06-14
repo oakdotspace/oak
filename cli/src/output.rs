@@ -227,7 +227,9 @@ pub struct ProgressStateJson {
     pub in_progress: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflict_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next_commands: Vec<String>,
 }
 

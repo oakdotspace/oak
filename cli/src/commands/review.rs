@@ -43,7 +43,7 @@ struct ReviewJson {
     files_identical_to_against: IdenticalFilesJson,
     merge_lineage_evidence: LineageJson,
     #[serde(skip_serializing_if = "Option::is_none")]
-    merge_preview: Option<MergePreviewJson>,
+    merge_preview: Option<ReviewMergePreviewJson>,
     caveats: Vec<String>,
     recommended_next_commands: Vec<String>,
 }
@@ -68,15 +68,48 @@ pub(crate) struct MergePreviewJson {
 }
 
 #[derive(Debug, Serialize)]
+struct ReviewMergePreviewJson {
+    schema_version: u32,
+    branch: String,
+    parent: Option<String>,
+    branch_head: Option<String>,
+    parent_head: Option<String>,
+    prediction_available: bool,
+    prediction_method: &'static str,
+    clean: Option<bool>,
+    conflict_file_count: usize,
+    conflict_files: Vec<ConflictFileJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed_file_count: Option<Option<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed_files: Option<Vec<FileSummaryJson>>,
+    merge_lineage_evidence: LineageJson,
+    caveats: Vec<String>,
+    recommended_next_commands: Vec<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq, Clone)]
 struct FileSummaryJson {
     path: String,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     old_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     additions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     deletions: Option<usize>,
+    #[serde(skip_serializing_if = "is_false")]
     binary_or_large: bool,
+    #[serde(skip_serializing_if = "is_true")]
     stats_available: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Debug, Serialize)]
@@ -210,7 +243,8 @@ pub fn branch_review_json(
         .diff(&comparison.branch_manifest);
     let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
     let preview = if merge_preview {
-        Some(merge_preview_for_branch(repo.as_ref(), branch)?)
+        let preview = merge_preview_for_branch(repo.as_ref(), branch)?;
+        Some(review_merge_preview_json(preview, &changed_files))
     } else {
         None
     };
@@ -261,7 +295,8 @@ pub async fn remote_branch_review_json(
         .diff(&comparison.branch_manifest);
     let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
     let preview = if merge_preview {
-        Some(merge_preview_for_branch(repo.as_ref(), branch)?)
+        let preview = merge_preview_for_branch(repo.as_ref(), branch)?;
+        Some(review_merge_preview_json(preview, &changed_files))
     } else {
         None
     };
@@ -471,6 +506,31 @@ fn merge_preview_for_branch(repo: &dyn Repository, branch: &str) -> Result<Merge
         caveats,
         recommended_next_commands: recommended,
     })
+}
+
+fn review_merge_preview_json(
+    preview: MergePreviewJson,
+    review_changed_files: &[FileSummaryJson],
+) -> ReviewMergePreviewJson {
+    let duplicate_changed_files = preview.changed_file_count == Some(review_changed_files.len())
+        && preview.changed_files == review_changed_files;
+    ReviewMergePreviewJson {
+        schema_version: preview.schema_version,
+        branch: preview.branch,
+        parent: preview.parent,
+        branch_head: preview.branch_head,
+        parent_head: preview.parent_head,
+        prediction_available: preview.prediction_available,
+        prediction_method: preview.prediction_method,
+        clean: preview.clean,
+        conflict_file_count: preview.conflict_file_count,
+        conflict_files: preview.conflict_files,
+        changed_file_count: (!duplicate_changed_files).then_some(preview.changed_file_count),
+        changed_files: (!duplicate_changed_files).then_some(preview.changed_files),
+        merge_lineage_evidence: preview.merge_lineage_evidence,
+        caveats: preview.caveats,
+        recommended_next_commands: preview.recommended_next_commands,
+    }
 }
 
 fn unavailable_merge_preview(
