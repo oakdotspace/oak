@@ -71,6 +71,29 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+#[test]
+fn top_level_help_prefers_file_based_description_flow() {
+    let temp = tempfile::TempDir::new().unwrap();
+
+    let out = oak(temp.path(), &["--help"]);
+
+    assert!(
+        out.status.success(),
+        "help should exit successfully\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let help = stdout(&out);
+    assert!(help.contains("desc"));
+    assert!(help.contains("--file FILE"));
+    assert!(help.contains("finish"));
+    assert!(help.contains("--desc-file FILE [--json]"));
+    assert!(
+        !help.contains("--desc TEXT [--json]"),
+        "top-level help should steer agents away from shell-quoted descriptions:\n{help}"
+    );
+}
+
 /// Replace run-dependent values (commit hashes, dates) with placeholders so
 /// outputs can be compared against golden text.
 fn normalize(s: &str) -> String {

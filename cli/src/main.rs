@@ -2191,10 +2191,15 @@ fn print_help() {
         "Switch, create, or detach a branch",
         YELLOW,
     );
-    print_cmd("desc", "DESC", "Set current branch description", YELLOW);
+    print_cmd(
+        "desc",
+        "--file FILE",
+        "Set current branch description",
+        YELLOW,
+    );
     print_cmd(
         "finish",
-        "--desc TEXT [--json]",
+        "--desc-file FILE [--json]",
         "Commit, push, and sync description",
         YELLOW,
     );
