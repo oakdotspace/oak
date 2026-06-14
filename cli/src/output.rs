@@ -170,6 +170,9 @@ impl JsonErrorEnvelope {
             oak_core::OakError::InvalidArgument(_) | oak_core::OakError::InvalidPath(_) => {
                 ("invalid_argument", Vec::new())
             }
+            oak_core::OakError::Config(_) | oak_core::OakError::RemoteNotConfigured => {
+                ("configuration_error", vec!["oak info --json".to_string()])
+            }
             oak_core::OakError::Http(_)
             | oak_core::OakError::Server(_)
             | oak_core::OakError::R2(_)
@@ -1176,6 +1179,24 @@ mod tests {
         );
         // Degenerate window still suggests something actionable.
         assert_eq!(format_log_more_hint(0), "... more commits: oak log -n 1");
+    }
+
+    #[test]
+    fn json_error_envelope_classifies_configuration_errors() {
+        let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::Config(
+            "repo is local-only".to_string(),
+        ));
+
+        assert_eq!(envelope.error.code, "configuration_error");
+        assert_eq!(
+            envelope.error.message,
+            "Configuration error: repo is local-only"
+        );
+        assert_eq!(envelope.error.conflict_paths, Vec::<String>::new());
+        assert_eq!(
+            envelope.error.recommended_next_commands,
+            vec!["oak info --json".to_string()]
+        );
     }
 
     #[test]

@@ -133,6 +133,42 @@ async fn push_repo_flag_links_and_creates_repo_non_interactively() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn push_unlinked_noninteractive_is_local_configuration_error() {
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    std::fs::write(temp.path().join("hello.txt"), "hello agents\n").unwrap();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let server = MockServer::start().await;
+
+    output::begin_capture();
+    let err = oak_cli::commands::push::run(temp.path(), &server.uri(), false, None)
+        .await
+        .unwrap_err();
+    let captured = output::end_capture();
+
+    let msg = err.to_string();
+    assert!(
+        matches!(err, OakError::Config(_)),
+        "expected local configuration error, got: {msg}"
+    );
+    assert!(
+        msg.contains("This repository isn't linked to a remote"),
+        "error: {msg}"
+    );
+    assert!(msg.contains("oak push --repo <org>/<repo>"), "error: {msg}");
+    assert!(
+        !msg.contains("Server error"),
+        "local setup error should not look like a server failure: {msg}"
+    );
+    assert!(
+        captured.is_empty(),
+        "unexpected captured output: {captured}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn push_success_output_includes_branch_url() {
     let temp = TempDir::new().unwrap();
     let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();

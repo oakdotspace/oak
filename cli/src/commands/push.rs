@@ -164,7 +164,7 @@ async fn run_once(
     let owner_meta = repo.get_metadata(MetadataKey::RepoOwner)?;
     let (owner, repo_name) = if let Some(owner) = owner_meta {
         let name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
-            OakError::Server(
+            OakError::Config(
                 "Repository metadata missing repo name; re-clone with `oak clone <org>/<repo>`"
                     .to_string(),
             )
@@ -1477,7 +1477,7 @@ fn link_remote_identity(
     spec: &str,
 ) -> Result<(String, String)> {
     let (owner, name) = spec.split_once('/').ok_or_else(|| {
-        OakError::Server(format!(
+        OakError::InvalidArgument(format!(
             "--repo expects ORG/REPO (got '{spec}'). Example: --repo my-org/my-repo"
         ))
     })?;
@@ -1490,7 +1490,7 @@ fn link_remote_identity(
         || name.contains('\\')
         || owner.contains(' ')
     {
-        return Err(OakError::Server(format!(
+        return Err(OakError::InvalidArgument(format!(
             "Invalid --repo value '{spec}'. Use ORG/REPO with no spaces; REPO may not contain '/' or '\\'."
         )));
     }
@@ -1513,7 +1513,7 @@ async fn setup_remote_identity(
     // re-run with, so scripted / agent pushes get an actionable error instead
     // of a stuck prompt.
     if !is_interactive() {
-        return Err(OakError::Server(format!(
+        return Err(OakError::Config(format!(
             "This repository isn't linked to a remote, and there's no terminal for the \
              interactive org picker. Re-run with `oak push --repo <org>/<repo>` (or set \
              OAK_REPO=<org>/<repo>), where <org> is an existing organization slug on \

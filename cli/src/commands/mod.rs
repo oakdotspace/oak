@@ -66,19 +66,19 @@ impl Drop for BulkTxn<'_> {
 pub fn parse_owner_repo(spec: &str) -> Result<(String, String)> {
     let spec = spec.trim();
     let (owner, name) = spec.split_once('/').ok_or_else(|| {
-        OakError::Server(format!(
+        OakError::InvalidArgument(format!(
             "Expected org/repo format (e.g. oak/testrepo), got '{spec}'"
         ))
     })?;
     let owner = owner.trim();
     let name = name.trim();
     if owner.is_empty() || name.is_empty() {
-        return Err(OakError::Server(format!(
+        return Err(OakError::InvalidArgument(format!(
             "Invalid org/repo spec '{spec}': both segments are required"
         )));
     }
     if name.contains('/') {
-        return Err(OakError::Server(format!(
+        return Err(OakError::InvalidArgument(format!(
             "Invalid org/repo spec '{spec}': repo name cannot contain '/'"
         )));
     }
@@ -127,15 +127,10 @@ where
 /// was created before this version and needs to be re-cloned.
 pub fn read_repo_identity(repo: &dyn Repository) -> Result<(String, String)> {
     let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
-        OakError::Server(
-            "Repository metadata missing owner; re-clone with `oak clone <org>/<repo>`".to_string(),
-        )
+        OakError::Config("This repository is not linked to an Oak remote. Run `oak push --repo <org>/<repo>` to link and publish it, or re-clone with `oak clone <org>/<repo>`.".to_string())
     })?;
     let name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
-        OakError::Server(
-            "Repository metadata missing repo name; re-clone with `oak clone <org>/<repo>`"
-                .to_string(),
-        )
+        OakError::Config("This repository is missing remote repo metadata. Run `oak push --repo <org>/<repo>` to repair and publish it, or re-clone with `oak clone <org>/<repo>`.".to_string())
     })?;
     Ok((owner, name))
 }

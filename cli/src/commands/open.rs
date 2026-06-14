@@ -55,3 +55,27 @@ fn branch_is_viewable(repo: &SqliteRepository, branch: &str) -> bool {
     }
     matches!(repo.get_commits_for_branch(branch), Ok(commits) if !commits.is_empty())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlinked_repo_errors_before_opening_browser() {
+        let temp = tempfile::TempDir::new().unwrap();
+        crate::commands::init::run(temp.path(), false).unwrap();
+
+        let err = run(temp.path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, OakError::Config(_)),
+            "expected local configuration error, got: {msg}"
+        );
+        assert!(msg.contains("not linked to an Oak remote"), "error: {msg}");
+        assert!(msg.contains("oak push --repo <org>/<repo>"), "error: {msg}");
+        assert!(
+            !msg.contains("Server error"),
+            "local setup error should not look like a server failure: {msg}"
+        );
+    }
+}
