@@ -1352,9 +1352,8 @@ async fn self_heal_diverged_push(
 
     // Probe dirtiness BEFORE any pointer moves: the probe compares the
     // working tree against the current head.
-    let worktree_clean = super::commit::compute_changes(repo, work_tree)
-        .map(|(changes, _, _)| changes.is_empty())
-        .unwrap_or(false);
+    let worktree_clean =
+        super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree).unwrap_or(false);
 
     let check = match super::sync::prepare_reparent(repo, remote, owner, repo_name, branch, api_key)
         .await

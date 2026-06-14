@@ -1215,9 +1215,7 @@ async fn reparent_after_divergence(
 
     // Probe dirtiness BEFORE moving any pointers — the probe compares the
     // working tree against the current head.
-    let worktree_clean = super::commit::compute_changes(repo, work_tree)?
-        .0
-        .is_empty();
+    let worktree_clean = super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree)?;
 
     match super::sync::prepare_reparent(repo, remote, &owner, &repo_name, branch, api_key).await? {
         super::sync::ReparentCheck::AlreadyAnchored => {

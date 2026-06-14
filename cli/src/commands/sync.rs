@@ -129,12 +129,13 @@ pub(crate) async fn sync_from_parent_for_pull(
                 branch_open_at_start: branch_open_at_pull_start,
             },
         )? {
-            let (changes, _, _) = super::commit::compute_changes(&repo, root)?;
+            let worktree_clean =
+                super::commit::worktree_is_clean_without_storing_blobs(&repo, root)?;
             if let Some(reconciled) = super::merge::apply_remote_merge_reconcile(
                 &lock,
                 &repo,
                 root,
-                changes.is_empty(),
+                worktree_clean,
                 plan,
             )? {
                 return Ok(Some(reconciled));

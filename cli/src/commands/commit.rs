@@ -992,6 +992,16 @@ pub(crate) fn compute_changes_for_status(
     compute_changes_inner(repo, work_tree, false)
 }
 
+/// Check cleanliness using the read-only status scan. This is for callers that
+/// only need a boolean guard before moving refs or resetting the worktree; it
+/// must not populate the blob store with dirty worktree content.
+pub fn worktree_is_clean_without_storing_blobs(
+    repo: &dyn Repository,
+    work_tree: &Path,
+) -> Result<bool> {
+    Ok(compute_changes_for_status(repo, work_tree)?.0.is_empty())
+}
+
 fn compute_changes_inner(
     repo: &dyn Repository,
     work_tree: &Path,

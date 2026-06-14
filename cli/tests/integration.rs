@@ -2864,6 +2864,34 @@ fn test_status_does_not_store_dirty_file_blob() {
 }
 
 #[test]
+fn test_read_only_clean_probe_does_not_store_dirty_file_blob() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "tracked.txt", "clean\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let dirty_content = "dirty content unique to clean-probe no-store regression\n";
+    let dirty_hash = oak_core::hash_bytes(dirty_content.as_bytes());
+    let repo = open_repo(temp.path());
+    assert!(
+        !repo.has_blob(&dirty_hash).unwrap(),
+        "test setup should start without the dirty blob"
+    );
+
+    write_file(temp.path(), "tracked.txt", dirty_content);
+    let clean =
+        oak_cli::commands::commit::worktree_is_clean_without_storing_blobs(&repo, temp.path())
+            .unwrap();
+
+    assert!(!clean, "dirty worktree should be reported as dirty");
+    assert!(
+        !repo.has_blob(&dirty_hash).unwrap(),
+        "read-only clean probes must not persist dirty working-tree content"
+    );
+}
+
+#[test]
 fn test_merge_dirty_tree_exits_with_documented_dirty_code() {
     // A dirty-tree merge refusal is a "dirty working tree blocked the
     // operation" condition (exit 4 in `oak --help`), not a generic failure

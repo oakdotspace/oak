@@ -61,12 +61,13 @@ async fn run_once(path: &Path) -> Result<()> {
     };
 
     if let Some(plan) = plan {
-        let (changes, _, _) = super::commit::compute_changes(&repo, &ctx.work_tree)?;
+        let worktree_clean =
+            super::commit::worktree_is_clean_without_storing_blobs(&repo, &ctx.work_tree)?;
         if let Some(reconciled) = super::merge::apply_remote_merge_reconcile(
             &lock,
             &repo,
             &ctx.work_tree,
-            changes.is_empty(),
+            worktree_clean,
             plan,
         )? {
             super::merge::print_remote_merge_reconcile(&reconciled);
