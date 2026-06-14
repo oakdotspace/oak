@@ -223,7 +223,7 @@ oak pull            # pull latest commits from the remote server
 ```bash
 oak switch -c               # create a generated branch from latest available main (keeps dirty files)
 oak switch -c my-feature    # create a named branch from latest available main (keeps dirty files)
-oak switch -c --discard     # create a clean generated branch, discarding dirty files
+oak switch -c --clean       # create a clean generated branch, discarding dirty files
 oak desc "what this branch does"   # set the current branch's description
 oak switch                  # pick a branch interactively
 oak switch my-feature       # switch to an existing branch (fetched from the remote when not local)
@@ -295,4 +295,18 @@ pub fn random_branch_suffix() -> String {
     let id = uuid::Uuid::new_v4();
     let bytes = id.as_bytes();
     format!("{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::oak_agents_md_contents;
+
+    #[test]
+    fn agents_md_uses_surfaced_clean_flag_not_hidden_discard_alias() {
+        let contents = oak_agents_md_contents("agent-branch");
+
+        assert!(contents.contains("oak switch -c --clean"));
+        assert!(!contents.contains("oak switch -c --discard"));
+        assert_eq!(contents.matches("\noak merge ").count(), 1);
+    }
 }
