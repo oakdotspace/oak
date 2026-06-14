@@ -257,6 +257,38 @@ fn piped_status_lists_every_changed_path() {
 }
 
 #[test]
+fn git_head_aliases_are_low_token_and_stable() {
+    let temp = fixture_repo();
+    let hash = stdout(&oak(temp.path(), &["hash"]));
+    let hash = hash.trim_end();
+
+    let rev_parse = stdout(&oak(temp.path(), &["rev-parse", "HEAD"]));
+    assert_eq!(rev_parse.trim_end(), hash);
+
+    let short = stdout(&oak(temp.path(), &["rev-parse", "--short", "HEAD"]));
+    let short = short.trim_end();
+    assert_eq!(short.len(), 12);
+    assert!(hash.starts_with(short));
+
+    let branch = stdout(&oak(temp.path(), &["branch", "--show-current"]));
+    assert!(branch.trim_end().starts_with("tester-"), "branch: {branch}");
+}
+
+#[test]
+fn rev_parse_refuses_unsupported_revs_without_guessing() {
+    let temp = fixture_repo();
+    let out = oak(temp.path(), &["rev-parse", "main"]);
+
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains("supports only HEAD"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn desc_file_reads_multiline_markdown_exactly() {
     let temp = fixture_repo();
     let description = "# Summary\n\n- preserves `inline code`\n\n```rust\nfn main() {}\n```\n";

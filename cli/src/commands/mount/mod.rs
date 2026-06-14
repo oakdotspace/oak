@@ -269,15 +269,33 @@ fn mount_history_bottomed_out_below_base(
 /// so a dirty overlay doesn't change the output. Bare stdout line, matching the
 /// non-mount `oak hash` so callers can pipe it identically.
 pub fn hash(dest: &Path) -> Result<()> {
+    let head = current_head(dest)?;
+    output::print_line(head.as_str());
+    Ok(())
+}
+
+pub fn rev_parse_head(dest: &Path, short: bool) -> Result<()> {
+    let head = current_head(dest)?;
+    if short {
+        output::print_line(&head.short());
+    } else {
+        output::print_line(head.as_str());
+    }
+    Ok(())
+}
+
+fn current_head(dest: &Path) -> Result<Hash> {
     let (cfg, state_dir) = config_for_dest(dest)?;
     let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
-    match cache.get_branch_head(&cfg.virtual_branch)? {
-        Some(h) => {
-            println!("{}", h.as_str());
-            Ok(())
-        }
-        None => Err(OakError::NoCommits),
-    }
+    cache
+        .get_branch_head(&cfg.virtual_branch)?
+        .ok_or(OakError::NoCommits)
+}
+
+pub fn show_current_branch(dest: &Path) -> Result<()> {
+    let (cfg, _) = config_for_dest(dest)?;
+    output::print_line(&cfg.virtual_branch);
+    Ok(())
 }
 
 /// `oak diff` inside a mount: render per-file unified hunks of the active

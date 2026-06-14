@@ -157,6 +157,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
 
+        /// Print the current branch name, compatible with git branch --show-current
+        #[arg(long)]
+        show_current: bool,
+
         #[command(subcommand)]
         action: Option<BranchCommands>,
     },
@@ -252,6 +256,16 @@ enum Commands {
 
     /// Print the current HEAD commit hash (bare, for scripting/piping)
     Hash,
+
+    /// Compatibility alias for `oak hash`.
+    RevParse {
+        /// Print a short hash, compatible with git rev-parse --short HEAD
+        #[arg(long)]
+        short: bool,
+
+        /// Revision to resolve. Oak currently supports HEAD here.
+        rev: String,
+    },
 
     /// Local database maintenance (compaction, etc.)
     Maintenance {
@@ -1081,7 +1095,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
             action,
             ConflictCommands::Status { json: true } | ConflictCommands::Show { json: true }
         ),
-        Commands::Branch { json, action } => {
+        Commands::Branch { json, action, .. } => {
             *json
                 || matches!(
                     action,
@@ -1122,7 +1136,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         Commands::Conflict {
             action: ConflictCommands::Status { json: true } | ConflictCommands::Show { json: true },
         } => true,
-        Commands::Branch { json, action } => {
+        Commands::Branch { json, action, .. } => {
             *json
                 || matches!(
                     action,
@@ -1374,116 +1388,138 @@ fn main() {
                 rt.block_on(commands::finish::run(&cwd, &description))
             }
         }),
-        Commands::Branch { json, action } => match action {
-            None => {
-                if json {
-                    commands::branch::list_branches_json(&cwd)
-                } else {
-                    commands::branch::list_branches(&cwd)
-                }
-            }
-            Some(BranchCommands::List {
-                json: list_json,
-                remote,
-                status,
-            }) => {
-                if remote {
-                    if json || list_json {
-                        rt.block_on(commands::branch::list_remote_branches_json(
-                            &cwd,
-                            status.as_deref(),
-                        ))
-                    } else {
-                        Err(oak_core::OakError::InvalidArgument(
-                            "`oak branch list --remote` currently requires --json".to_string(),
-                        ))
-                    }
-                } else if json || list_json {
-                    commands::branch::list_branches_json(&cwd)
-                } else {
-                    commands::branch::list_branches(&cwd)
-                }
-            }
-            Some(BranchCommands::Show {
-                name,
-                json: show_json,
-                remote,
-            }) => {
-                if remote {
-                    if json || show_json {
-                        rt.block_on(commands::branch::show_remote_branch_json(&cwd, &name))
-                    } else {
-                        Err(oak_core::OakError::InvalidArgument(
-                            "`oak branch show --remote` currently requires --json".to_string(),
-                        ))
-                    }
-                } else if json || show_json {
-                    commands::branch::show_branch_json(&cwd, &name)
-                } else {
-                    commands::branch::show_branch(&cwd, &name)
-                }
-            }
-            Some(BranchCommands::Diff {
-                name,
-                against,
-                json: diff_json,
-                remote,
-            }) => {
-                if remote {
-                    if json || diff_json {
-                        rt.block_on(commands::review::remote_branch_diff_json(
-                            &cwd, &name, &against,
-                        ))
-                    } else {
-                        Err(oak_core::OakError::InvalidArgument(
-                            "`oak branch diff --remote` currently requires --json".to_string(),
-                        ))
-                    }
-                } else if json || diff_json {
-                    commands::review::branch_diff_json(&cwd, &name, &against)
-                } else {
+        Commands::Branch {
+            json,
+            show_current,
+            action,
+        } => {
+            if show_current {
+                if json || action.is_some() {
                     Err(oak_core::OakError::InvalidArgument(
-                        "`oak branch diff` currently requires --json".to_string(),
+                        "`oak branch --show-current` cannot be combined with --json or branch subcommands".to_string(),
                     ))
+                } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                    commands::mount::show_current_branch(&dest)
+                } else {
+                    commands::branch::show_current_branch(&cwd)
                 }
-            }
-            Some(BranchCommands::Review {
-                name,
-                merge_preview,
-                json: review_json,
-                remote,
-            }) => {
-                if remote {
-                    if json || review_json {
-                        rt.block_on(commands::review::remote_branch_review_json(
-                            &cwd,
-                            &name,
-                            merge_preview,
-                            "main",
-                        ))
-                    } else {
-                        Err(oak_core::OakError::InvalidArgument(
-                            "`oak branch review --remote` currently requires --json".to_string(),
-                        ))
+            } else {
+                match action {
+                    None => {
+                        if json {
+                            commands::branch::list_branches_json(&cwd)
+                        } else {
+                            commands::branch::list_branches(&cwd)
+                        }
                     }
-                } else if json || review_json {
-                    commands::review::branch_review_json(&cwd, &name, merge_preview, "main")
-                } else {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak branch review` currently requires --json".to_string(),
-                    ))
+                    Some(BranchCommands::List {
+                        json: list_json,
+                        remote,
+                        status,
+                    }) => {
+                        if remote {
+                            if json || list_json {
+                                rt.block_on(commands::branch::list_remote_branches_json(
+                                    &cwd,
+                                    status.as_deref(),
+                                ))
+                            } else {
+                                Err(oak_core::OakError::InvalidArgument(
+                                    "`oak branch list --remote` currently requires --json"
+                                        .to_string(),
+                                ))
+                            }
+                        } else if json || list_json {
+                            commands::branch::list_branches_json(&cwd)
+                        } else {
+                            commands::branch::list_branches(&cwd)
+                        }
+                    }
+                    Some(BranchCommands::Show {
+                        name,
+                        json: show_json,
+                        remote,
+                    }) => {
+                        if remote {
+                            if json || show_json {
+                                rt.block_on(commands::branch::show_remote_branch_json(&cwd, &name))
+                            } else {
+                                Err(oak_core::OakError::InvalidArgument(
+                                    "`oak branch show --remote` currently requires --json"
+                                        .to_string(),
+                                ))
+                            }
+                        } else if json || show_json {
+                            commands::branch::show_branch_json(&cwd, &name)
+                        } else {
+                            commands::branch::show_branch(&cwd, &name)
+                        }
+                    }
+                    Some(BranchCommands::Diff {
+                        name,
+                        against,
+                        json: diff_json,
+                        remote,
+                    }) => {
+                        if remote {
+                            if json || diff_json {
+                                rt.block_on(commands::review::remote_branch_diff_json(
+                                    &cwd, &name, &against,
+                                ))
+                            } else {
+                                Err(oak_core::OakError::InvalidArgument(
+                                    "`oak branch diff --remote` currently requires --json"
+                                        .to_string(),
+                                ))
+                            }
+                        } else if json || diff_json {
+                            commands::review::branch_diff_json(&cwd, &name, &against)
+                        } else {
+                            Err(oak_core::OakError::InvalidArgument(
+                                "`oak branch diff` currently requires --json".to_string(),
+                            ))
+                        }
+                    }
+                    Some(BranchCommands::Review {
+                        name,
+                        merge_preview,
+                        json: review_json,
+                        remote,
+                    }) => {
+                        if remote {
+                            if json || review_json {
+                                rt.block_on(commands::review::remote_branch_review_json(
+                                    &cwd,
+                                    &name,
+                                    merge_preview,
+                                    "main",
+                                ))
+                            } else {
+                                Err(oak_core::OakError::InvalidArgument(
+                                    "`oak branch review --remote` currently requires --json"
+                                        .to_string(),
+                                ))
+                            }
+                        } else if json || review_json {
+                            commands::review::branch_review_json(&cwd, &name, merge_preview, "main")
+                        } else {
+                            Err(oak_core::OakError::InvalidArgument(
+                                "`oak branch review` currently requires --json".to_string(),
+                            ))
+                        }
+                    }
+                    Some(BranchCommands::Rename { old_name, new_name }) => {
+                        if json {
+                            Err(oak_core::OakError::InvalidArgument(
+                                "`oak branch rename` does not support --json".to_string(),
+                            ))
+                        } else {
+                            commands::branch::rename_branch(&cwd, &old_name, &new_name)
+                        }
+                    }
                 }
             }
-            Some(BranchCommands::Rename { old_name, new_name }) => {
-                if json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak branch rename` does not support --json".to_string(),
-                    ))
-                } else {
-                    commands::branch::rename_branch(&cwd, &old_name, &new_name)
-                }
-            }
-        },
+        }
         Commands::Agent { action } => match action {
             AgentCommands::State {
                 json,
@@ -1675,6 +1711,18 @@ fn main() {
                 commands::mount::hash(&dest)
             } else {
                 commands::hash::run(&cwd)
+            }
+        }
+
+        Commands::RevParse { short, rev } => {
+            if rev != "HEAD" {
+                Err(oak_core::OakError::InvalidArgument(
+                    "oak rev-parse compatibility currently supports only HEAD; use `oak hash` for the current commit".to_string(),
+                ))
+            } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                commands::mount::rev_parse_head(&dest, short)
+            } else {
+                commands::hash::run_rev_parse_head(&cwd, short)
             }
         }
 

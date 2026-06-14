@@ -784,6 +784,26 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     assert_eq!(dirty_state["recommended_next_commands"][1], "oak commit");
 
     mount::commit(dest).unwrap();
+
+    output::begin_capture();
+    mount::hash(dest).unwrap();
+    let mount_hash = output::end_capture();
+    assert!(mount_hash.trim().len() >= 40);
+
+    output::begin_capture();
+    mount::rev_parse_head(dest, true).unwrap();
+    let short_hash = output::end_capture();
+    assert_eq!(short_hash.trim().len(), 12);
+    assert!(mount_hash.starts_with(short_hash.trim()));
+
+    output::begin_capture();
+    mount::show_current_branch(dest).unwrap();
+    let current_branch = output::end_capture();
+    assert_eq!(
+        current_branch,
+        info["mount"]["virtual_branch"].as_str().unwrap()
+    );
+
     output::begin_capture();
     mount::log_json(dest, Some(1)).unwrap();
     let log: Value = serde_json::from_str(&output::end_capture()).unwrap();

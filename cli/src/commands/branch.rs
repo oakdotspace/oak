@@ -175,6 +175,13 @@ pub fn list_branches(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn show_current_branch(path: &Path) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    output::print_line(repo.get_current_branch_name()?.as_deref().unwrap_or(""));
+    Ok(())
+}
+
 /// List all branches as one JSON document on stdout.
 pub fn list_branches_json(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;

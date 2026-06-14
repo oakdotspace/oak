@@ -3,6 +3,7 @@ use std::path::Path;
 use oak_core::{OakError, Result};
 
 use crate::commands::commit::resolve_effective_head;
+use crate::output;
 
 /// Print the current HEAD commit hash to stdout.
 ///
@@ -17,6 +18,22 @@ use crate::commands::commit::resolve_effective_head;
 /// pointer. Resolving the same way guarantees `oak hash` never disagrees with
 /// what a commit would be parented onto.
 pub fn run(path: &Path) -> Result<()> {
+    let head = current_head(path)?;
+    output::print_line(head.as_str());
+    Ok(())
+}
+
+pub fn run_rev_parse_head(path: &Path, short: bool) -> Result<()> {
+    let head = current_head(path)?;
+    if short {
+        output::print_line(&head.short());
+    } else {
+        output::print_line(head.as_str());
+    }
+    Ok(())
+}
+
+fn current_head(path: &Path) -> Result<oak_core::Hash> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
 
@@ -25,11 +42,5 @@ pub fn run(path: &Path) -> Result<()> {
         None => repo.get_head()?,
     };
 
-    match head {
-        Some(hash) => {
-            println!("{}", hash.as_str());
-            Ok(())
-        }
-        None => Err(OakError::NoCommits),
-    }
+    head.ok_or(OakError::NoCommits)
 }
