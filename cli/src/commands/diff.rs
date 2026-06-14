@@ -13,20 +13,22 @@ use crate::output;
 ///
 /// The set of paths shown here is computed by the same scan/diff pipeline that
 /// `oak status` uses and `oak commit` records with. `oak diff` takes the
-/// persisting path because it needs local dirty blobs for rendering; status
-/// takes the non-persisting path because it only reports paths/kinds. They must
-/// still agree on *which* files changed. In particular, diff must never silently
-/// omit a path just because it can't render a textual hunk for it (binary files,
-/// a trailing-newline-only change, a pure mode change): it emits a "differ"
-/// notice instead. (It used to gate every file on `FileDiff::has_changes`, which
-/// dropped binary edits that status/commit still counted.)
+/// non-persisting path because hunk rendering reads new bytes directly from the
+/// worktree; it only needs committed pre-image blobs from the object store.
+/// Status, diff, and commit must still agree on *which* files changed. In
+/// particular, diff must never silently omit a path just because it can't render
+/// a textual hunk for it (binary files, a trailing-newline-only change, a pure
+/// mode change): it emits a "differ" notice instead. (It used to gate every file
+/// on `FileDiff::has_changes`, which dropped binary edits that status/commit
+/// still counted.)
 pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool, name_only: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
 
     let filters = resolve_filters(path, &work_tree, paths)?;
-    let (changes, head, _branch) = super::commit::compute_changes(repo.as_ref(), &work_tree)?;
+    let (changes, head, _branch) =
+        super::commit::compute_changes_for_status(repo.as_ref(), &work_tree)?;
     // Before filtering, so a path-scoped diff still surfaces a mass drop of
     // tracked-but-now-ignored files elsewhere in the tree.
     super::commit::warn_tracked_now_ignored(
@@ -260,7 +262,7 @@ pub(crate) fn print_formatted(formatted: &str) {
 /// Compute the change set and render it to a formatted (colorized) diff string.
 ///
 /// Shared by [`run`] and exercised directly by tests. The returned `changes`
-/// are exactly what [`super::commit::compute_changes`] (and therefore
+/// are exactly what [`super::commit::compute_changes_for_status`] (and therefore
 /// `oak status`) report, and `formatted` is guaranteed to contain a
 /// `diff --oak a/<path> b/<path>` block for *every* one of them — diff never
 /// drops a path in the set, so `oak status`, `oak diff`, and `oak commit` agree.
@@ -269,7 +271,7 @@ pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange
     // `oak commit` will record (honors the active project/team scope, the
     // parent-branch head walk, and counts by blob hash rather than by whether a
     // textual diff happens to render).
-    let (changes, head, _branch) = super::commit::compute_changes(repo, work_tree)?;
+    let (changes, head, _branch) = super::commit::compute_changes_for_status(repo, work_tree)?;
 
     // Full head manifest, for looking up the pre-image blob of each change.
     // (The change set already restricts which paths we render.)
@@ -510,7 +512,8 @@ pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
     // Same authoritative change set + pre-image lookup `render` builds,
     // restricted to the user's paths exactly like the printed diff.
     let filters = resolve_filters(path, &work_tree, paths)?;
-    let (changes, head, _branch) = super::commit::compute_changes(repo.as_ref(), &work_tree)?;
+    let (changes, head, _branch) =
+        super::commit::compute_changes_for_status(repo.as_ref(), &work_tree)?;
     // Emitted before the alt-screen TUI takes over; the terminal shows it
     // again once the browser exits.
     super::commit::warn_tracked_now_ignored(
@@ -540,7 +543,8 @@ fn run_stat_with_row_limit(
     let repo = ctx.open()?;
 
     let filters = resolve_filters(path, &work_tree, paths)?;
-    let (changes, head, _branch) = super::commit::compute_changes(repo.as_ref(), &work_tree)?;
+    let (changes, head, _branch) =
+        super::commit::compute_changes_for_status(repo.as_ref(), &work_tree)?;
     super::commit::warn_tracked_now_ignored(
         &changes,
         &work_tree,

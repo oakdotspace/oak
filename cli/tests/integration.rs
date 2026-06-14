@@ -334,6 +334,89 @@ fn test_diff_omits_large_text_hunks_but_keeps_path() {
     );
 }
 
+#[test]
+fn test_diff_render_does_not_store_dirty_file_blob() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "tracked.txt", "line one\nline two\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let dirty_content = "line one\nline changed in diff no-store regression\n";
+    let dirty_hash = oak_core::hash_bytes(dirty_content.as_bytes());
+    let repo = open_repo(temp.path());
+    assert!(
+        !repo.has_blob(&dirty_hash).unwrap(),
+        "test setup should start without the dirty blob"
+    );
+
+    write_file(temp.path(), "tracked.txt", dirty_content);
+    let (changes, rendered) = oak_cli::commands::diff::render(&repo, temp.path()).unwrap();
+
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, "tracked.txt");
+    assert!(
+        rendered.contains("diff --oak a/tracked.txt b/tracked.txt")
+            && rendered.contains("+line changed in diff no-store regression"),
+        "diff must still render the dirty worktree hunk:\n{rendered}"
+    );
+    assert!(
+        !repo.has_blob(&dirty_hash).unwrap(),
+        "oak diff must not persist dirty working-tree content"
+    );
+
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    assert!(
+        repo.has_blob(&dirty_hash).unwrap(),
+        "oak commit must still persist content that diff only read"
+    );
+}
+
+#[test]
+fn test_diff_stat_and_name_only_do_not_store_dirty_blobs() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "one.txt", "one\n");
+    write_file(temp.path(), "two.txt", "two\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let one_dirty = "one changed for stat no-store\n";
+    let two_dirty = "two changed for name-only no-store\n";
+    let one_hash = oak_core::hash_bytes(one_dirty.as_bytes());
+    let two_hash = oak_core::hash_bytes(two_dirty.as_bytes());
+    let repo = open_repo(temp.path());
+    assert!(!repo.has_blob(&one_hash).unwrap());
+    assert!(!repo.has_blob(&two_hash).unwrap());
+
+    write_file(temp.path(), "one.txt", one_dirty);
+    write_file(temp.path(), "two.txt", two_dirty);
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::diff::run(temp.path(), &[], true, false).unwrap();
+    let stat = oak_cli::output::end_capture();
+    assert!(
+        stat.contains("M one.txt") && stat.contains("M two.txt"),
+        "stat output should still report both dirty paths:\n{stat}"
+    );
+    assert!(
+        !repo.has_blob(&one_hash).unwrap() && !repo.has_blob(&two_hash).unwrap(),
+        "oak diff --stat must not persist dirty working-tree content"
+    );
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::diff::run(temp.path(), &[], false, true).unwrap();
+    let names = oak_cli::output::end_capture();
+    assert!(
+        names.contains("one.txt") && names.contains("two.txt"),
+        "name-only output should still report both dirty paths:\n{names}"
+    );
+    assert!(
+        !repo.has_blob(&one_hash).unwrap() && !repo.has_blob(&two_hash).unwrap(),
+        "oak diff --name-only must not persist dirty working-tree content"
+    );
+}
+
 /// Regression: `oak status`, `oak diff`, and `oak commit` must report the *same*
 /// set of modified paths — even for edits crafted to slip past an `(mtime,
 /// size)` stat cache: identical byte length plus an mtime reset to the
@@ -410,6 +493,12 @@ fn test_status_diff_commit_agree_under_stat_cache_trap() {
         .iter()
         .map(|s| s.to_string())
         .collect();
+    let dirty_hashes = [
+        oak_core::hash_bytes(b"BBBBB\n"),
+        oak_core::hash_bytes(b"ONE\nTWO\nthree\n"),
+        oak_core::hash_bytes(&[0xFEu8, 0x00, 0x42]),
+        oak_core::hash_bytes(b"brand new\n"),
+    ];
 
     // (1) oak status
     let (status_changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
@@ -433,6 +522,12 @@ fn test_status_diff_commit_agree_under_stat_cache_trap() {
         assert!(
             rendered.contains(&format!("diff --oak a/{p} b/{p}")),
             "oak diff dropped a modified path from its output: {p}"
+        );
+    }
+    for hash in &dirty_hashes {
+        assert!(
+            !repo.has_blob(hash).unwrap(),
+            "oak diff must not persist dirty blobs while preserving status parity"
         );
     }
     drop(repo);

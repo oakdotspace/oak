@@ -969,10 +969,10 @@ pub fn get_status(path: &Path) -> Result<(Vec<FileChange>, Option<Hash>, Option<
 /// active project/team scope.
 ///
 /// This shares the same scan + manifest-diff + rename-detection pipeline that
-/// `oak status` uses, but persists dirty cache misses for callers that also
-/// need those blobs available locally (notably `oak diff`). It mirrors what
-/// [`run_with_options`] performs before committing, so status, diff, and commit
-/// agree by construction (the regression test in `tests/` pins this down).
+/// `oak status` uses, but persists dirty cache misses for callers that need
+/// those blobs available locally. It mirrors what [`run_with_options`] performs
+/// before committing, so status, diff, and commit agree by construction (the
+/// regression test in `tests/` pins this down).
 /// Returns `(changes, effective_head, current_branch_name)`.
 pub fn compute_changes(
     repo: &dyn Repository,
@@ -982,8 +982,9 @@ pub fn compute_changes(
 }
 
 /// Compute the same working-tree change set without persisting dirty blobs.
-/// Used by `oak status`, whose output only needs paths/kinds and must not
-/// mutate the object store on the read path.
+/// Used by read-only paths such as `oak status` and regular `oak diff`, whose
+/// output can be computed from committed pre-image blobs plus current worktree
+/// bytes and must not mutate the object store.
 pub(crate) fn compute_changes_for_status(
     repo: &dyn Repository,
     work_tree: &Path,
