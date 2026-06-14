@@ -273,6 +273,7 @@ fn status_json_compact_bounds_changes_but_preserves_recall_metadata() {
     assert_eq!(compact["change_counts"]["renamed"], 0);
     assert_eq!(compact["changes"].as_array().unwrap().len(), 20);
     assert_eq!(compact["changes_omitted"], 5);
+    assert_eq!(compact["changes_truncated"], true);
     assert_eq!(compact["recommended_next_commands"][0], "oak status --json");
     assert_eq!(
         compact["recommended_next_commands"][1],
@@ -603,6 +604,10 @@ fn agent_state_json_compact_omits_null_defaults_and_duplicate_finish_alias() {
     assert_eq!(compact["schema_version"], 1);
     assert_eq!(compact["context"], "checkout");
     assert_eq!(compact["dirty"], true);
+    assert_eq!(compact["change_count"], 1);
+    assert_eq!(compact["change_counts"]["modified"], 1);
+    assert!(compact.get("changes_omitted").is_none());
+    assert_eq!(compact["changes_truncated"], false);
     assert_eq!(compact["changes"][0]["path"], "tracked.txt");
     assert_eq!(compact["finish_eligible"], false);
     assert_eq!(compact["blocking_reason"], "no_remote_configured");
@@ -620,6 +625,39 @@ fn agent_state_json_compact_omits_null_defaults_and_duplicate_finish_alias() {
     assert!(compact.get("refresh_supported").is_none());
     assert!(compact.get("refresh_errors").is_none());
     assert!(compact.get("mount").is_none());
+}
+
+#[test]
+fn agent_state_json_compact_bounds_changes_but_preserves_recall_metadata() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    for i in 0..25 {
+        std::fs::write(dir.join(format!("new-{i:02}.txt")), format!("new {i}\n")).unwrap();
+    }
+
+    let full = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+    assert_eq!(full["changes"].as_array().unwrap().len(), 25);
+
+    let compact = json_stdout(&oak(dir, &["agent", "state", "--json", "--compact"]));
+
+    assert_eq!(compact["schema_version"], 1);
+    assert_eq!(compact["dirty"], true);
+    assert_eq!(compact["change_count"], 25);
+    assert_eq!(compact["change_counts"]["added"], 25);
+    assert_eq!(compact["change_counts"]["modified"], 0);
+    assert_eq!(compact["change_counts"]["deleted"], 0);
+    assert_eq!(compact["change_counts"]["renamed"], 0);
+    assert_eq!(compact["changes"].as_array().unwrap().len(), 20);
+    assert_eq!(compact["changes_omitted"], 5);
+    assert_eq!(compact["changes_truncated"], true);
+
+    let commands = compact["recommended_next_commands"].as_array().unwrap();
+    assert!(commands
+        .iter()
+        .any(|command| command == "oak agent state --json"));
+    assert!(commands
+        .iter()
+        .any(|command| command == "oak status --porcelain"));
 }
 
 #[test]
@@ -1117,7 +1155,8 @@ fn diff_json_changed_files_can_be_paged_without_losing_total_recall() {
     assert_eq!(first["changed_files_page"]["limit"], 2);
     assert_eq!(first["changed_files_page"]["total"], 5);
     assert_eq!(first["changed_files_page"]["returned"], 2);
-    assert_eq!(first["changed_files_page"]["omitted"], 3);
+    assert_eq!(first["changed_files_page"]["omitted_from_page"], 3);
+    assert!(first["changed_files_page"].get("omitted").is_none());
     assert_eq!(first["changed_files_page"]["next_offset"], 2);
     assert_eq!(first["recommended_next_commands"][0], "oak diff --json");
 

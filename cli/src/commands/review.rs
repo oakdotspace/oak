@@ -39,7 +39,7 @@ struct ChangedFilesPageJson {
     limit: usize,
     total: usize,
     returned: usize,
-    omitted: usize,
+    omitted_from_page: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_offset: Option<usize>,
 }
@@ -412,7 +412,7 @@ pub fn worktree_diff_json(
     let mut recommended = Vec::new();
     if changed_files_page
         .as_ref()
-        .is_some_and(|page| page.omitted > 0)
+        .is_some_and(|page| page.omitted_from_page > 0)
     {
         recommended.push("oak diff --json".to_string());
     }
@@ -464,7 +464,7 @@ fn page_changed_files(
     let start = offset.min(total);
     let end = start.saturating_add(limit).min(total);
     let returned = end.saturating_sub(start);
-    let omitted = total.saturating_sub(returned);
+    let omitted_from_page = total.saturating_sub(returned);
     let next_offset = (end < total).then_some(end);
     (
         changed_files.into_iter().skip(start).take(limit).collect(),
@@ -473,7 +473,7 @@ fn page_changed_files(
             limit,
             total,
             returned,
-            omitted,
+            omitted_from_page,
             next_offset,
         }),
     )

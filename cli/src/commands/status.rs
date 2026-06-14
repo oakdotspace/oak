@@ -6,8 +6,6 @@ use oak_core::{BranchStatus, MetadataKey, OakError, Repository, Result};
 
 use crate::output;
 
-const STATUS_COMPACT_CHANGE_LIMIT: usize = 20;
-
 /// Show the status of the working directory
 pub fn run(path: &Path) -> Result<()> {
     // When there's no repository here, don't bubble up the raw `RepoNotFound`
@@ -139,20 +137,12 @@ fn print_status_json(
     let progress = crate::work_state::checkout_progress_state(ctx);
 
     if compact {
-        let mut counts = output::StatusChangeCountsJson::default();
-        for change in &changes {
-            match change.status.as_str() {
-                "added" => counts.added += 1,
-                "modified" => counts.modified += 1,
-                "deleted" => counts.deleted += 1,
-                "renamed" => counts.renamed += 1,
-                _ => {}
-            }
-        }
+        let counts = output::status_change_counts(&changes);
         let change_count = changes.len();
-        let changes_omitted = change_count.saturating_sub(STATUS_COMPACT_CHANGE_LIMIT);
+        let changes_omitted = change_count.saturating_sub(output::COMPACT_CHANGE_LIMIT);
+        let changes_truncated = changes_omitted > 0;
         let mut recommended_next_commands = Vec::new();
-        if changes_omitted > 0 {
+        if changes_truncated {
             recommended_next_commands.push("oak status --json".to_string());
             recommended_next_commands.push("oak status --porcelain".to_string());
         }
@@ -167,9 +157,10 @@ fn print_status_json(
             change_counts: counts,
             changes: changes
                 .into_iter()
-                .take(STATUS_COMPACT_CHANGE_LIMIT)
+                .take(output::COMPACT_CHANGE_LIMIT)
                 .collect(),
             changes_omitted,
+            changes_truncated,
             merge_in_progress: progress.merge_in_progress,
             sync_in_progress: progress.sync_in_progress,
             progress_state: progress.json,

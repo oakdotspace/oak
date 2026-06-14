@@ -10,6 +10,8 @@ use std::time::Instant;
 use oak_core::{Branch, BranchStatus, ChangeType, Commit, FileChange, FileStatus};
 use serde::Serialize;
 
+pub const COMPACT_CHANGE_LIMIT: usize = 20;
+
 // ---------------------------------------------------------------------------
 // Verbose / timing instrumentation
 // ---------------------------------------------------------------------------
@@ -224,6 +226,7 @@ pub struct StatusCompactJson {
     pub changes: Vec<StatusChangeJson>,
     #[serde(skip_serializing_if = "usize_is_zero")]
     pub changes_omitted: usize,
+    pub changes_truncated: bool,
     #[serde(skip_serializing_if = "bool_is_false")]
     pub merge_in_progress: bool,
     #[serde(skip_serializing_if = "bool_is_false")]
@@ -343,8 +346,13 @@ pub struct AgentStateCompactJson {
     pub needs_push: bool,
     pub finish_eligible: bool,
     pub dirty: bool,
+    pub change_count: usize,
+    pub change_counts: StatusChangeCountsJson,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<StatusChangeJson>,
+    #[serde(skip_serializing_if = "usize_is_zero")]
+    pub changes_omitted: usize,
+    pub changes_truncated: bool,
     #[serde(skip_serializing_if = "usize_is_zero")]
     pub unpushed_commit_count: usize,
     pub progress_state: ProgressStateJson,
@@ -357,6 +365,15 @@ pub struct AgentStateCompactJson {
 
 impl From<AgentStateJson> for AgentStateCompactJson {
     fn from(state: AgentStateJson) -> Self {
+        let change_count = state.changes.len();
+        let change_counts = status_change_counts(&state.changes);
+        let changes_omitted = change_count.saturating_sub(COMPACT_CHANGE_LIMIT);
+        let changes_truncated = changes_omitted > 0;
+        let mut recommended_next_commands = state.recommended_next_commands;
+        if changes_truncated {
+            push_unique_command(&mut recommended_next_commands, "oak agent state --json");
+            push_unique_command(&mut recommended_next_commands, "oak status --porcelain");
+        }
         Self {
             schema_version: state.schema_version,
             context: state.context,
@@ -379,13 +396,41 @@ impl From<AgentStateJson> for AgentStateCompactJson {
             needs_push: state.needs_push,
             finish_eligible: state.finish_eligible,
             dirty: state.dirty,
-            changes: state.changes,
+            change_count,
+            change_counts,
+            changes: state
+                .changes
+                .into_iter()
+                .take(COMPACT_CHANGE_LIMIT)
+                .collect(),
+            changes_omitted,
+            changes_truncated,
             unpushed_commit_count: state.unpushed_commit_count,
             progress_state: state.progress_state,
-            recommended_next_commands: state.recommended_next_commands,
+            recommended_next_commands,
             blocking_reason: state.blocking_reason,
             mount: state.mount,
         }
+    }
+}
+
+pub fn status_change_counts(changes: &[StatusChangeJson]) -> StatusChangeCountsJson {
+    let mut counts = StatusChangeCountsJson::default();
+    for change in changes {
+        match change.status.as_str() {
+            "added" => counts.added += 1,
+            "modified" => counts.modified += 1,
+            "deleted" => counts.deleted += 1,
+            "renamed" => counts.renamed += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn push_unique_command(commands: &mut Vec<String>, command: &str) {
+    if !commands.iter().any(|existing| existing == command) {
+        commands.push(command.to_string());
     }
 }
 
