@@ -99,6 +99,26 @@ fn space_new_scaffolds_org_space_with_finish_references() {
         agents.contains("oak agent state --json"),
         "AGENTS.md:\n{agents}"
     );
+    assert!(
+        agents.contains("oak agent state --json --compact"),
+        "AGENTS.md:\n{agents}"
+    );
+    assert!(
+        agents.contains("oak status --porcelain"),
+        "AGENTS.md:\n{agents}"
+    );
+    assert!(
+        agents.contains("oak status --short"),
+        "AGENTS.md:\n{agents}"
+    );
+    assert!(
+        agents.contains("oak diff --name-only"),
+        "AGENTS.md:\n{agents}"
+    );
+    assert!(
+        agents.contains("oak log --oneline -n N"),
+        "AGENTS.md:\n{agents}"
+    );
 
     let settings = std::fs::read_to_string(space.join(".claude/settings.json")).unwrap();
     assert!(settings.contains("Bash(oak finish:*)"));

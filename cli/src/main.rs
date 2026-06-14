@@ -2139,7 +2139,7 @@ fn print_help() {
     print_cmd("info", "--json", "Show repo/branch metadata", GREEN);
     print_cmd(
         "agent state",
-        "--json [--refresh]",
+        "--json [--compact] [--refresh]",
         "Show agent-oriented preflight state",
         GREEN,
     );

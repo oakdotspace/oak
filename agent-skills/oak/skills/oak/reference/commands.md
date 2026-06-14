@@ -9,12 +9,16 @@ summary for agents. Oak is **not** Git — none of these take a `-m` message.
 | --- | --- |
 | `oak status` | Show working-tree changes. Long branch descriptions show their first line only. |
 | `oak status --porcelain` | Stable compact changed-path rows for scripts. Works in regular checkouts and mounts. |
+| `oak status --short` | Git-compatible spelling for `oak status --porcelain`. |
 | `oak status --json` | Machine-readable working-tree status. Works in regular checkouts and mounts; mount JSON includes virtual-branch and overlay metadata. |
 | `oak info --json` | Machine-readable repo and current branch metadata. Works in regular checkouts and mounts. |
-| `oak agent state --json [--refresh]` | One compact preflight document for unattended agents: context, repo/branch, dirty changes, conflict/progress state, unpushed count, freshness fields, mount metadata when applicable, and recommended next commands. Ordinary reads stay offline; `--refresh` explicitly contacts the remote to populate remote parent/current-branch heads where supported. |
+| `oak agent state --json --compact` | Lowest-token preflight for unattended agents: context, branch, dirty/conflict/progress state, blocked/finish state, and recommended next commands. |
+| `oak agent state --json [--refresh]` | Full preflight document for unattended agents: context, repo/branch, dirty changes, conflict/progress state, unpushed count, freshness fields, mount metadata when applicable, and recommended next commands. Ordinary reads stay offline; `--refresh` explicitly contacts the remote to populate remote parent/current-branch heads where supported. |
 | `oak diff [PATHS] [--print] [--stat]` | Browse changes in a TUI, `--print` to dump to stdout, `--stat` for per-file `+added -removed` counts. PATHS (files or directories) scope the diff — prefer scoping over full-repo dumps. |
+| `oak diff --name-only [PATHS]` | Changed paths only. Use this before requesting full diff text. |
 | `oak commit [--no-verify]` | Snapshot the working tree. **No message** — descriptions carry intent. `--no-verify` skips hooks. |
 | `oak log [-n N] [-v]` | Commit history. Piped output is one line per commit and defaults to the latest 20, ending with a `... more commits` hint; `-n` widens the window, `-v` is verbose. |
+| `oak log --oneline [-n N]` | Explicit compact commit history, one row per commit. |
 | `oak log --json` | Machine-readable commit history. Works in regular checkouts and mounts. |
 | `oak hash` | Print the current HEAD commit hash (bare, for scripting). |
 | `oak restore [PATHS] [-s HASH] [-f]` | Restore files from HEAD (or `-s <commit>`). |
@@ -130,11 +134,14 @@ See [spaces.md](spaces.md) for the full workflow. Quick surface:
 
 Prefer these for automation:
 
-- `oak status --porcelain` for compact, stable changed-path rows.
+- `oak agent state --json --compact` for the lowest-token preflight document with recommended next commands.
+- `oak status --porcelain` or `oak status --short` for compact, stable changed-path rows.
+- `oak diff --name-only` for changed paths only; widen to `oak diff --stat` or scoped `oak diff --print PATH` only when needed.
+- `oak log --oneline -n N` for compact history.
 - `oak status --json` for full machine-readable working-tree status.
 - `oak info --json` for repo and current branch metadata.
 - `oak log --json` for machine-readable commit history.
-- `oak agent state --json` for one offline preflight document with recommended next commands.
+- `oak agent state --json` for one full offline preflight document with recommended next commands.
 - `oak agent state --json --refresh` when you explicitly want remote freshness fields populated.
 - `oak branch --json` / `oak branch list --json` for branch inventory.
 - `oak branch list --remote --json` and `oak branch show|diff|review <branch> --remote --json` for checkout-free remote branch triage.

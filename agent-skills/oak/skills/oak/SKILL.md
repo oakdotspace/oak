@@ -43,12 +43,16 @@ root, or the project's `AGENTS.md` says it uses Oak.
 ```bash
 oak status                 # what's changed in the working tree
 oak status --porcelain     # compact stable changed-path rows (regular checkouts)
+oak status --short         # git-compatible spelling for --porcelain
 oak status --json          # machine-readable status (regular checkouts)
 oak info --json            # machine-readable repo/branch metadata
+oak agent state --json --compact # lowest-token preflight with next commands
 oak diff --print [PATHS]   # changes vs HEAD, to stdout, optionally scoped to paths
 oak diff --stat            # per-file +added/-removed counts only (cheapest overview)
+oak diff --name-only       # changed paths only
 oak commit                 # snapshot the working tree — NO message, no -m
 oak log                    # commit history (-n N to limit, -v for detail)
+oak log --oneline          # one compact commit row per line
 oak log --json             # machine-readable log
 
 oak push                   # publish the current branch to the server
@@ -109,11 +113,15 @@ oak push --repo <org>/<repo>
 the server repo on first push if it does not already exist. The left side must
 be an existing Oak organization slug, including a user's personal organization.
 
-For automation, prefer structured surfaces: `oak status --porcelain` for a
-stable compact status stream, `oak status --json` for full machine-readable
-status, `oak info --json` for repo metadata, `oak agent state --json` for
-agent preflight state, `oak agent state --json --refresh` when you explicitly
-want remote freshness fields, `oak log --json` for history, `oak branch
+For automation, start with the lowest-output surface that answers the question:
+`oak agent state --json --compact` for preflight state and next commands,
+`oak status --porcelain` or `oak status --short` for compact changed-path
+rows, `oak diff --name-only` for changed paths only, `oak diff --stat` for
+line counts, `oak log --oneline -n N` for compact history, `oak status --json`
+for full machine-readable status, `oak info --json` for repo metadata, `oak
+agent state --json` for full preflight state, `oak agent state --json
+--refresh` when you explicitly want remote freshness fields, `oak log --json`
+for history, `oak branch
 --json` / `oak branch list --json` for local branch inventory,
 `oak branch list --remote --json` for remote branch inventory, and
 `oak mount list --json` for active mount inventory. Use
