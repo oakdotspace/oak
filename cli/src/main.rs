@@ -203,6 +203,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
 
+        /// Return at most N changed-file summaries in --json output
+        #[arg(long, requires = "json")]
+        changed_files_limit: Option<usize>,
+
+        /// Start --json changed-file summaries at this offset
+        #[arg(long, requires = "json", default_value_t = 0)]
+        changed_files_offset: usize,
+
         /// Print the diff to stdout instead of opening the interactive browser
         #[arg(long, conflicts_with = "name_only")]
         print: bool,
@@ -1589,6 +1597,8 @@ fn main() {
         Commands::Diff {
             paths,
             json,
+            changed_files_limit,
+            changed_files_offset,
             print,
             stat,
             name_only,
@@ -1602,7 +1612,12 @@ fn main() {
                     commands::mount::diff(&dest, print, &paths, stat, name_only)
                 }
             } else if json {
-                commands::review::worktree_diff_json(&cwd, &paths)
+                commands::review::worktree_diff_json(
+                    &cwd,
+                    &paths,
+                    changed_files_limit,
+                    changed_files_offset,
+                )
             } else if print || stat || name_only {
                 commands::diff::run(&cwd, &paths, stat, name_only)
             } else {

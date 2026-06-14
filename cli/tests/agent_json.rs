@@ -1083,6 +1083,10 @@ fn diff_json_summarizes_working_tree_changes() {
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["kind"], "working_tree_diff");
     assert_eq!(json["changed_file_count"], 2);
+    assert!(
+        json.get("changed_files_page").is_none(),
+        "default diff JSON should remain exhaustive"
+    );
     let files = json["changed_files"].as_array().unwrap();
     assert!(files.iter().any(|f| {
         f["path"] == "tracked.txt"
@@ -1095,6 +1099,59 @@ fn diff_json_summarizes_working_tree_changes() {
         .iter()
         .any(|f| f["path"] == "new.txt" && f["status"] == "added"));
     assert_eq!(json["recommended_next_commands"][0], "oak diff --print");
+}
+
+#[test]
+fn diff_json_changed_files_can_be_paged_without_losing_total_recall() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    for i in 0..5 {
+        std::fs::write(dir.join(format!("new-{i:02}.txt")), format!("new {i}\n")).unwrap();
+    }
+
+    let first = json_stdout(&oak(dir, &["diff", "--json", "--changed-files-limit", "2"]));
+
+    assert_eq!(first["changed_file_count"], 5);
+    assert_eq!(first["changed_files"].as_array().unwrap().len(), 2);
+    assert_eq!(first["changed_files_page"]["offset"], 0);
+    assert_eq!(first["changed_files_page"]["limit"], 2);
+    assert_eq!(first["changed_files_page"]["total"], 5);
+    assert_eq!(first["changed_files_page"]["returned"], 2);
+    assert_eq!(first["changed_files_page"]["omitted"], 3);
+    assert_eq!(first["changed_files_page"]["next_offset"], 2);
+    assert_eq!(first["recommended_next_commands"][0], "oak diff --json");
+
+    let second = json_stdout(&oak(
+        dir,
+        &[
+            "diff",
+            "--json",
+            "--changed-files-limit",
+            "2",
+            "--changed-files-offset",
+            "2",
+        ],
+    ));
+
+    assert_eq!(second["changed_file_count"], 5);
+    assert_eq!(second["changed_files"].as_array().unwrap().len(), 2);
+    assert_eq!(second["changed_files_page"]["offset"], 2);
+    assert_eq!(second["changed_files_page"]["next_offset"], 4);
+    assert_eq!(second["changed_files"][0]["path"], "new-02.txt");
+}
+
+#[test]
+fn diff_changed_files_limit_requires_json() {
+    let temp = fixture_repo();
+
+    let out = oak(temp.path(), &["diff", "--changed-files-limit", "2"]);
+
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("required"),
+        "stderr should explain the missing --json requirement:\n{}",
+        stderr(&out)
+    );
 }
 
 #[test]

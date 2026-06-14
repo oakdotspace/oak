@@ -25,10 +25,23 @@ struct DiffJson {
     changed_file_count: usize,
     changed_files: Vec<FileSummaryJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    changed_files_page: Option<ChangedFilesPageJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     files_identical_to_against: Option<IdenticalFilesJson>,
     merge_lineage_evidence: LineageJson,
     caveats: Vec<String>,
     recommended_next_commands: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ChangedFilesPageJson {
+    offset: usize,
+    limit: usize,
+    total: usize,
+    returned: usize,
+    omitted: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -181,6 +194,7 @@ pub fn branch_diff_json(path: &Path, branch: &str, against: &str) -> Result<()> 
         parent: comparison.parent.clone(),
         changed_file_count: changed_files.len(),
         changed_files,
+        changed_files_page: None,
         files_identical_to_against: Some(identical),
         merge_lineage_evidence: lineage_json(&comparison),
         caveats,
@@ -215,6 +229,7 @@ pub async fn remote_branch_diff_json(path: &Path, branch: &str, against: &str) -
         parent: comparison.parent.clone(),
         changed_file_count: changed_files.len(),
         changed_files,
+        changed_files_page: None,
         files_identical_to_against: Some(identical_files(
             &comparison.branch_manifest,
             &comparison.comparison_manifest,
@@ -372,7 +387,17 @@ async fn prepare_remote_branch_review(path: &Path, branch: &str, against: &str) 
     Ok(())
 }
 
-pub fn worktree_diff_json(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
+pub fn worktree_diff_json(
+    path: &Path,
+    paths: &[std::path::PathBuf],
+    changed_files_limit: Option<usize>,
+    changed_files_offset: usize,
+) -> Result<()> {
+    if changed_files_limit == Some(0) {
+        return Err(OakError::InvalidArgument(
+            "--changed-files-limit must be greater than 0".to_string(),
+        ));
+    }
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let filters = crate::commands::diff::resolve_filters(path, &ctx.work_tree, paths)?;
@@ -380,8 +405,17 @@ pub fn worktree_diff_json(path: &Path, paths: &[std::path::PathBuf]) -> Result<(
         crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
     let changes = crate::commands::diff::filter_changes(changes, &filters);
     let changed_files = summarize_worktree_changes(repo.as_ref(), &ctx.work_tree, &changes)?;
-    let dirty = !changed_files.is_empty();
+    let changed_file_count = changed_files.len();
+    let (changed_files, changed_files_page) =
+        page_changed_files(changed_files, changed_files_limit, changed_files_offset);
+    let dirty = changed_file_count > 0;
     let mut recommended = Vec::new();
+    if changed_files_page
+        .as_ref()
+        .is_some_and(|page| page.omitted > 0)
+    {
+        recommended.push("oak diff --json".to_string());
+    }
     if dirty {
         recommended.push("oak diff --print".to_string());
         recommended.push("oak commit".to_string());
@@ -396,8 +430,9 @@ pub fn worktree_diff_json(path: &Path, paths: &[std::path::PathBuf]) -> Result<(
         against: Some("HEAD".to_string()),
         branch_head: head.as_ref().map(ToString::to_string),
         parent: None,
-        changed_file_count: changed_files.len(),
+        changed_file_count,
         changed_files,
+        changed_files_page,
         files_identical_to_against: None,
         merge_lineage_evidence: LineageJson {
             branch_parent: None,
@@ -415,6 +450,33 @@ pub fn worktree_diff_json(path: &Path, paths: &[std::path::PathBuf]) -> Result<(
         ],
         recommended_next_commands: recommended,
     })
+}
+
+fn page_changed_files(
+    changed_files: Vec<FileSummaryJson>,
+    limit: Option<usize>,
+    offset: usize,
+) -> (Vec<FileSummaryJson>, Option<ChangedFilesPageJson>) {
+    let Some(limit) = limit else {
+        return (changed_files, None);
+    };
+    let total = changed_files.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let returned = end.saturating_sub(start);
+    let omitted = total.saturating_sub(returned);
+    let next_offset = (end < total).then_some(end);
+    (
+        changed_files.into_iter().skip(start).take(limit).collect(),
+        Some(ChangedFilesPageJson {
+            offset,
+            limit,
+            total,
+            returned,
+            omitted,
+            next_offset,
+        }),
+    )
 }
 
 pub fn merge_preview_current_json(path: &Path) -> Result<()> {
