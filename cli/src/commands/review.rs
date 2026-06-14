@@ -402,7 +402,7 @@ pub fn worktree_diff_json(
     let repo = ctx.open()?;
     let filters = crate::commands::diff::resolve_filters(path, &ctx.work_tree, paths)?;
     let (changes, head, branch) =
-        crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+        crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
     let changes = crate::commands::diff::filter_changes(changes, &filters);
     let changed_files = summarize_worktree_changes(repo.as_ref(), &ctx.work_tree, &changes)?;
     let changed_file_count = changed_files.len();

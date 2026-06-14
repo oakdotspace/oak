@@ -1113,8 +1113,16 @@ async fn close_remote_branch_json_does_not_switch_checkout() {
 fn diff_json_summarizes_working_tree_changes() {
     let temp = fixture_repo();
     let dir = temp.path();
-    std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
-    std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+    let modified_content = "changed by diff json no-store regression\n";
+    let added_content = "new by diff json no-store regression\n";
+    let modified_hash = oak_core::hash_bytes(modified_content.as_bytes());
+    let added_hash = oak_core::hash_bytes(added_content.as_bytes());
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    assert!(!repo.has_blob(&modified_hash).unwrap());
+    assert!(!repo.has_blob(&added_hash).unwrap());
+
+    std::fs::write(dir.join("tracked.txt"), modified_content).unwrap();
+    std::fs::write(dir.join("new.txt"), added_content).unwrap();
 
     let json = json_stdout(&oak(dir, &["diff", "--json"]));
 
@@ -1137,6 +1145,14 @@ fn diff_json_summarizes_working_tree_changes() {
         .iter()
         .any(|f| f["path"] == "new.txt" && f["status"] == "added"));
     assert_eq!(json["recommended_next_commands"][0], "oak diff --print");
+    assert!(
+        !repo.has_blob(&modified_hash).unwrap(),
+        "oak diff --json must not persist modified working-tree content"
+    );
+    assert!(
+        !repo.has_blob(&added_hash).unwrap(),
+        "oak diff --json must not persist added working-tree content"
+    );
 }
 
 #[test]
