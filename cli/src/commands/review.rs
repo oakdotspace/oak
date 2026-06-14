@@ -25,8 +25,6 @@ struct DiffJson {
     changed_file_count: usize,
     changed_files: Vec<FileSummaryJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    changed_files_omitted: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     changed_files_page: Option<ChangedFilesPageJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     files_identical_to_against: Option<IdenticalFilesJson>,
@@ -37,13 +35,16 @@ struct DiffJson {
 
 #[derive(Debug, Serialize)]
 struct ChangedFilesPageJson {
+    total_count: usize,
     offset: usize,
-    limit: usize,
-    total: usize,
-    returned: usize,
-    omitted_from_page: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+    returned_count: usize,
+    omitted_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_page_command: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,7 +57,7 @@ struct ReviewJson {
     changed_file_count: usize,
     changed_files: Vec<FileSummaryJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    changed_files_omitted: Option<usize>,
+    changed_files_page: Option<ChangedFilesPageJson>,
     files_identical_to_against: IdenticalFilesJson,
     merge_lineage_evidence: LineageJson,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,7 +102,7 @@ struct ReviewMergePreviewJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     changed_files: Option<Vec<FileSummaryJson>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    changed_files_omitted: Option<usize>,
+    changed_files_page: Option<ChangedFilesPageJson>,
     merge_lineage_evidence: LineageJson,
     caveats: Vec<String>,
     recommended_next_commands: Vec<String>,
@@ -178,7 +179,9 @@ pub fn branch_diff_json(
     branch: &str,
     against: &str,
     changed_files_limit: Option<usize>,
+    changed_files_offset: usize,
 ) -> Result<()> {
+    validate_changed_files_window(changed_files_limit)?;
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let comparison = branch_comparison(repo.as_ref(), branch, against)?;
@@ -187,8 +190,21 @@ pub fn branch_diff_json(
         .diff(&comparison.branch_manifest);
     let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
     let changed_file_count = changed_files.len();
-    let (changed_files, changed_files_omitted) =
-        limit_changed_files(changed_files, changed_files_limit);
+    let next_command = changed_files_limit.map(|limit| {
+        diff_page_command(
+            branch,
+            against,
+            false,
+            limit,
+            changed_files_offset.saturating_add(limit),
+        )
+    });
+    let (changed_files, changed_files_page) = window_changed_files(
+        &changed_files,
+        changed_files_limit,
+        changed_files_offset,
+        next_command,
+    );
     let identical = identical_files(
         &comparison.branch_manifest,
         &comparison.comparison_manifest,
@@ -208,8 +224,7 @@ pub fn branch_diff_json(
         parent: comparison.parent.clone(),
         changed_file_count,
         changed_files,
-        changed_files_omitted,
-        changed_files_page: None,
+        changed_files_page,
         files_identical_to_against: Some(identical),
         merge_lineage_evidence: lineage_json(&comparison),
         caveats,
@@ -225,7 +240,9 @@ pub async fn remote_branch_diff_json(
     branch: &str,
     against: &str,
     changed_files_limit: Option<usize>,
+    changed_files_offset: usize,
 ) -> Result<()> {
+    validate_changed_files_window(changed_files_limit)?;
     prepare_remote_branch_review(path, branch, against).await?;
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
@@ -235,8 +252,21 @@ pub async fn remote_branch_diff_json(
         .diff(&comparison.branch_manifest);
     let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
     let changed_file_count = changed_files.len();
-    let (changed_files, changed_files_omitted) =
-        limit_changed_files(changed_files, changed_files_limit);
+    let next_command = changed_files_limit.map(|limit| {
+        diff_page_command(
+            branch,
+            against,
+            true,
+            limit,
+            changed_files_offset.saturating_add(limit),
+        )
+    });
+    let (changed_files, changed_files_page) = window_changed_files(
+        &changed_files,
+        changed_files_limit,
+        changed_files_offset,
+        next_command,
+    );
     let mut caveats = comparison.caveats.clone();
     caveats.push(
         "Remote branch metadata and manifests were refreshed without switching the checkout."
@@ -252,8 +282,7 @@ pub async fn remote_branch_diff_json(
         parent: comparison.parent.clone(),
         changed_file_count,
         changed_files,
-        changed_files_omitted,
-        changed_files_page: None,
+        changed_files_page,
         files_identical_to_against: Some(identical_files(
             &comparison.branch_manifest,
             &comparison.comparison_manifest,
@@ -274,7 +303,9 @@ pub fn branch_review_json(
     merge_preview: bool,
     against: &str,
     changed_files_limit: Option<usize>,
+    changed_files_offset: usize,
 ) -> Result<()> {
+    validate_changed_files_window(changed_files_limit)?;
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let comparison = branch_comparison(repo.as_ref(), branch, against)?;
@@ -283,19 +314,42 @@ pub fn branch_review_json(
         .diff(&comparison.branch_manifest);
     let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
     let changed_file_count = changed_files.len();
-    let full_changed_files = changed_files.clone();
-    let (changed_files, changed_files_omitted) =
-        limit_changed_files(changed_files, changed_files_limit);
     let preview = if merge_preview {
         let preview = merge_preview_for_branch(repo.as_ref(), branch)?;
+        let preview_next_command = changed_files_limit.map(|limit| {
+            review_page_command(
+                branch,
+                false,
+                merge_preview,
+                limit,
+                changed_files_offset.saturating_add(limit),
+            )
+        });
         Some(review_merge_preview_json(
             preview,
-            &full_changed_files,
+            &changed_files,
             changed_files_limit,
+            changed_files_offset,
+            preview_next_command,
         ))
     } else {
         None
     };
+    let next_command = changed_files_limit.map(|limit| {
+        review_page_command(
+            branch,
+            false,
+            merge_preview,
+            limit,
+            changed_files_offset.saturating_add(limit),
+        )
+    });
+    let (changed_files, changed_files_page) = window_changed_files(
+        &changed_files,
+        changed_files_limit,
+        changed_files_offset,
+        next_command,
+    );
     let mut caveats = comparison.caveats.clone();
     caveats.push(
         "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
@@ -311,7 +365,7 @@ pub fn branch_review_json(
         parent: comparison.parent.clone(),
         changed_file_count,
         changed_files,
-        changed_files_omitted,
+        changed_files_page,
         files_identical_to_against: identical_files(
             &comparison.branch_manifest,
             &comparison.comparison_manifest,
@@ -330,7 +384,9 @@ pub async fn remote_branch_review_json(
     merge_preview: bool,
     against: &str,
     changed_files_limit: Option<usize>,
+    changed_files_offset: usize,
 ) -> Result<()> {
+    validate_changed_files_window(changed_files_limit)?;
     prepare_remote_branch_review(path, branch, against).await?;
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
@@ -340,19 +396,42 @@ pub async fn remote_branch_review_json(
         .diff(&comparison.branch_manifest);
     let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
     let changed_file_count = changed_files.len();
-    let full_changed_files = changed_files.clone();
-    let (changed_files, changed_files_omitted) =
-        limit_changed_files(changed_files, changed_files_limit);
     let preview = if merge_preview {
         let preview = merge_preview_for_branch(repo.as_ref(), branch)?;
+        let preview_next_command = changed_files_limit.map(|limit| {
+            review_page_command(
+                branch,
+                true,
+                merge_preview,
+                limit,
+                changed_files_offset.saturating_add(limit),
+            )
+        });
         Some(review_merge_preview_json(
             preview,
-            &full_changed_files,
+            &changed_files,
             changed_files_limit,
+            changed_files_offset,
+            preview_next_command,
         ))
     } else {
         None
     };
+    let next_command = changed_files_limit.map(|limit| {
+        review_page_command(
+            branch,
+            true,
+            merge_preview,
+            limit,
+            changed_files_offset.saturating_add(limit),
+        )
+    });
+    let (changed_files, changed_files_page) = window_changed_files(
+        &changed_files,
+        changed_files_limit,
+        changed_files_offset,
+        next_command,
+    );
     let mut caveats = comparison.caveats.clone();
     caveats.push(
         "Remote branch metadata and manifests were refreshed without switching the checkout."
@@ -369,7 +448,7 @@ pub async fn remote_branch_review_json(
         parent: comparison.parent.clone(),
         changed_file_count,
         changed_files,
-        changed_files_omitted,
+        changed_files_page,
         files_identical_to_against: identical_files(
             &comparison.branch_manifest,
             &comparison.comparison_manifest,
@@ -438,13 +517,23 @@ pub fn worktree_diff_json(
     let changes = crate::commands::diff::filter_changes(changes, &filters);
     let changed_files = summarize_worktree_changes(repo.as_ref(), &ctx.work_tree, &changes)?;
     let changed_file_count = changed_files.len();
-    let (changed_files, changed_files_page) =
-        page_changed_files(changed_files, changed_files_limit, changed_files_offset);
+    let next_command = changed_files_limit.map(|limit| {
+        format!(
+            "oak diff --json --changed-files-limit {limit} --changed-files-offset {}",
+            changed_files_offset.saturating_add(limit)
+        )
+    });
+    let (changed_files, changed_files_page) = window_changed_files(
+        &changed_files,
+        changed_files_limit,
+        changed_files_offset,
+        next_command,
+    );
     let dirty = changed_file_count > 0;
     let mut recommended = Vec::new();
     if changed_files_page
         .as_ref()
-        .is_some_and(|page| page.omitted_from_page > 0)
+        .is_some_and(|page| page.omitted_count > 0)
     {
         recommended.push("oak diff --json".to_string());
     }
@@ -464,7 +553,6 @@ pub fn worktree_diff_json(
         parent: None,
         changed_file_count,
         changed_files,
-        changed_files_omitted: None,
         changed_files_page,
         files_identical_to_against: None,
         merge_lineage_evidence: LineageJson {
@@ -483,33 +571,6 @@ pub fn worktree_diff_json(
         ],
         recommended_next_commands: recommended,
     })
-}
-
-fn page_changed_files(
-    changed_files: Vec<FileSummaryJson>,
-    limit: Option<usize>,
-    offset: usize,
-) -> (Vec<FileSummaryJson>, Option<ChangedFilesPageJson>) {
-    let Some(limit) = limit else {
-        return (changed_files, None);
-    };
-    let total = changed_files.len();
-    let start = offset.min(total);
-    let end = start.saturating_add(limit).min(total);
-    let returned = end.saturating_sub(start);
-    let omitted_from_page = total.saturating_sub(returned);
-    let next_offset = (end < total).then_some(end);
-    (
-        changed_files.into_iter().skip(start).take(limit).collect(),
-        Some(ChangedFilesPageJson {
-            offset,
-            limit,
-            total,
-            returned,
-            omitted_from_page,
-            next_offset,
-        }),
-    )
 }
 
 pub fn merge_preview_current_json(path: &Path) -> Result<()> {
@@ -607,11 +668,22 @@ fn review_merge_preview_json(
     preview: MergePreviewJson,
     review_changed_files: &[FileSummaryJson],
     changed_files_limit: Option<usize>,
+    changed_files_offset: usize,
+    next_command: Option<String>,
 ) -> ReviewMergePreviewJson {
     let duplicate_changed_files = preview.changed_file_count == Some(review_changed_files.len())
         && preview.changed_files == review_changed_files;
-    let (preview_changed_files, changed_files_omitted) =
-        limit_changed_files(preview.changed_files, changed_files_limit);
+    let (changed_files, changed_files_page) = if duplicate_changed_files {
+        (None, None)
+    } else {
+        let (changed_files, page) = window_changed_files(
+            &preview.changed_files,
+            changed_files_limit,
+            changed_files_offset,
+            next_command,
+        );
+        (Some(changed_files), page)
+    };
     ReviewMergePreviewJson {
         schema_version: preview.schema_version,
         branch: preview.branch,
@@ -624,29 +696,81 @@ fn review_merge_preview_json(
         conflict_file_count: preview.conflict_file_count,
         conflict_files: preview.conflict_files,
         changed_file_count: (!duplicate_changed_files).then_some(preview.changed_file_count),
-        changed_files: (!duplicate_changed_files).then_some(preview_changed_files),
-        changed_files_omitted: (!duplicate_changed_files)
-            .then_some(changed_files_omitted)
-            .flatten(),
+        changed_files,
+        changed_files_page,
         merge_lineage_evidence: preview.merge_lineage_evidence,
         caveats: preview.caveats,
         recommended_next_commands: preview.recommended_next_commands,
     }
 }
 
-fn limit_changed_files(
-    mut changed_files: Vec<FileSummaryJson>,
-    limit: Option<usize>,
-) -> (Vec<FileSummaryJson>, Option<usize>) {
-    let Some(limit) = limit else {
-        return (changed_files, None);
-    };
-    if changed_files.len() <= limit {
-        return (changed_files, None);
+fn validate_changed_files_window(limit: Option<usize>) -> Result<()> {
+    if limit == Some(0) {
+        return Err(OakError::InvalidArgument(
+            "--changed-files-limit must be greater than 0".to_string(),
+        ));
     }
-    let omitted = changed_files.len() - limit;
-    changed_files.truncate(limit);
-    (changed_files, Some(omitted))
+    Ok(())
+}
+
+fn diff_page_command(
+    branch: &str,
+    against: &str,
+    remote: bool,
+    limit: usize,
+    offset: usize,
+) -> String {
+    format!(
+        "oak branch diff {branch}{} --against {against} --json --changed-files-limit {limit} --changed-files-offset {offset}",
+        if remote { " --remote" } else { "" }
+    )
+}
+
+fn review_page_command(
+    branch: &str,
+    remote: bool,
+    merge_preview: bool,
+    limit: usize,
+    offset: usize,
+) -> String {
+    format!(
+        "oak branch review {branch}{}{} --json --changed-files-limit {limit} --changed-files-offset {offset}",
+        if remote { " --remote" } else { "" },
+        if merge_preview { " --merge-preview" } else { "" }
+    )
+}
+
+fn window_changed_files(
+    files: &[FileSummaryJson],
+    limit: Option<usize>,
+    offset: usize,
+    next_command: Option<String>,
+) -> (Vec<FileSummaryJson>, Option<ChangedFilesPageJson>) {
+    if limit.is_none() && offset == 0 {
+        return (files.to_vec(), None);
+    }
+
+    let total_count = files.len();
+    let start = offset.min(total_count);
+    let end = limit
+        .map(|limit| start.saturating_add(limit).min(total_count))
+        .unwrap_or(total_count);
+    let page = files[start..end].to_vec();
+    let next_offset = (end < total_count).then_some(end);
+    let next_page_command = next_offset.and(next_command);
+    let returned_count = page.len();
+    (
+        page,
+        Some(ChangedFilesPageJson {
+            total_count,
+            offset,
+            limit,
+            returned_count,
+            omitted_count: total_count.saturating_sub(returned_count),
+            next_offset,
+            next_page_command,
+        }),
+    )
 }
 
 fn review_recommendations(

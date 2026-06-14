@@ -1254,11 +1254,15 @@ fn diff_json_changed_files_can_be_paged_without_losing_total_recall() {
     assert_eq!(first["changed_files"].as_array().unwrap().len(), 2);
     assert_eq!(first["changed_files_page"]["offset"], 0);
     assert_eq!(first["changed_files_page"]["limit"], 2);
-    assert_eq!(first["changed_files_page"]["total"], 5);
-    assert_eq!(first["changed_files_page"]["returned"], 2);
-    assert_eq!(first["changed_files_page"]["omitted_from_page"], 3);
-    assert!(first["changed_files_page"].get("omitted").is_none());
+    assert_eq!(first["changed_files_page"]["total_count"], 5);
+    assert_eq!(first["changed_files_page"]["returned_count"], 2);
+    assert_eq!(first["changed_files_page"]["omitted_count"], 3);
+    assert!(first["changed_files_page"].get("total").is_none());
     assert_eq!(first["changed_files_page"]["next_offset"], 2);
+    assert!(first["changed_files_page"]["next_page_command"]
+        .as_str()
+        .unwrap()
+        .contains("--changed-files-offset 2"));
     assert_eq!(first["recommended_next_commands"][0], "oak diff --json");
 
     let second = json_stdout(&oak(
@@ -1363,7 +1367,7 @@ fn branch_diff_json_limit_reports_omitted_files_without_changing_total() {
     ));
     assert_eq!(full["changed_file_count"], 3);
     assert_eq!(full["changed_files"].as_array().unwrap().len(), 3);
-    assert!(full.get("changed_files_omitted").is_none());
+    assert!(full.get("changed_files_page").is_none());
 
     let limited = json_stdout(&oak(
         dir,
@@ -1380,7 +1384,18 @@ fn branch_diff_json_limit_reports_omitted_files_without_changing_total() {
     ));
     assert_eq!(limited["changed_file_count"], 3);
     assert_eq!(limited["changed_files"].as_array().unwrap().len(), 1);
-    assert_eq!(limited["changed_files_omitted"], 2);
+    assert_eq!(limited["changed_files_page"]["total_count"], 3);
+    assert_eq!(limited["changed_files_page"]["returned_count"], 1);
+    assert_eq!(limited["changed_files_page"]["omitted_count"], 2);
+    assert_eq!(limited["changed_files_page"]["next_offset"], 1);
+    assert!(limited["changed_files_page"]["next_page_command"]
+        .as_str()
+        .unwrap()
+        .contains("oak branch diff feature-json-limit"));
+    assert!(limited["changed_files_page"]["next_page_command"]
+        .as_str()
+        .unwrap()
+        .contains("--changed-files-offset 1"));
 }
 
 #[test]
@@ -1464,14 +1479,14 @@ fn branch_review_merge_preview_json_limit_preserves_distinct_preview_metadata() 
 
     assert_eq!(review["changed_file_count"], 3);
     assert_eq!(review["changed_files"].as_array().unwrap().len(), 1);
-    assert_eq!(review["changed_files_omitted"], 2);
+    assert_eq!(review["changed_files_page"]["omitted_count"], 2);
 
     let preview = &review["merge_preview"];
     assert_eq!(preview["prediction_available"], true);
     assert_eq!(preview["clean"], false);
     assert_eq!(preview["changed_file_count"], 3);
     assert_eq!(preview["changed_files"].as_array().unwrap().len(), 1);
-    assert_eq!(preview["changed_files_omitted"], 2);
+    assert_eq!(preview["changed_files_page"]["omitted_count"], 2);
     assert_eq!(preview["conflict_files"][0]["path"], "tracked.txt");
 }
 

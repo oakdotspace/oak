@@ -633,6 +633,10 @@ enum BranchCommands {
         #[arg(long = "changed-files-limit")]
         changed_files_limit: Option<usize>,
 
+        /// Start changed-file JSON output at this zero-based offset
+        #[arg(long = "changed-files-offset", default_value_t = 0)]
+        changed_files_offset: usize,
+
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -654,6 +658,10 @@ enum BranchCommands {
         /// Limit the number of changed file summaries in JSON output
         #[arg(long = "changed-files-limit")]
         changed_files_limit: Option<usize>,
+
+        /// Start changed-file JSON output at this zero-based offset
+        #[arg(long = "changed-files-offset", default_value_t = 0)]
+        changed_files_offset: usize,
 
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -1489,6 +1497,7 @@ fn main() {
                         name,
                         against,
                         changed_files_limit,
+                        changed_files_offset,
                         json: diff_json,
                         remote,
                     }) => {
@@ -1499,6 +1508,7 @@ fn main() {
                                     &name,
                                     &against,
                                     changed_files_limit,
+                                    changed_files_offset,
                                 ))
                             } else {
                                 Err(oak_core::OakError::InvalidArgument(
@@ -1512,6 +1522,7 @@ fn main() {
                                 &name,
                                 &against,
                                 changed_files_limit,
+                                changed_files_offset,
                             )
                         } else {
                             Err(oak_core::OakError::InvalidArgument(
@@ -1523,6 +1534,7 @@ fn main() {
                         name,
                         merge_preview,
                         changed_files_limit,
+                        changed_files_offset,
                         json: review_json,
                         remote,
                     }) => {
@@ -1534,6 +1546,7 @@ fn main() {
                                     merge_preview,
                                     "main",
                                     changed_files_limit,
+                                    changed_files_offset,
                                 ))
                             } else {
                                 Err(oak_core::OakError::InvalidArgument(
@@ -1548,6 +1561,7 @@ fn main() {
                                 merge_preview,
                                 "main",
                                 changed_files_limit,
+                                changed_files_offset,
                             )
                         } else {
                             Err(oak_core::OakError::InvalidArgument(
