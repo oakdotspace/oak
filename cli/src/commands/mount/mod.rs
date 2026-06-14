@@ -291,7 +291,13 @@ pub fn hash(dest: &Path) -> Result<()> {
 /// [`super::diff::render_change`]: the pre-image comes from the local cache
 /// (the parent manifest's blobs) and the post-image is read back through the
 /// live mount point, where the FUSE layer serves current overlay content.
-pub fn diff(dest: &Path, print: bool, paths: &[PathBuf], stat: bool) -> Result<()> {
+pub fn diff(
+    dest: &Path,
+    print: bool,
+    paths: &[PathBuf],
+    stat: bool,
+    name_only: bool,
+) -> Result<()> {
     let (cfg, state_dir) = config_for_dest(dest)?;
     let overlay = load_overlay_meta(&state_dir)?;
 
@@ -345,6 +351,13 @@ pub fn diff(dest: &Path, print: bool, paths: &[PathBuf], stat: bool) -> Result<(
         } else {
             "No differences in the given paths"
         });
+        return Ok(());
+    }
+
+    if name_only {
+        for line in super::diff::render_name_only(&changes) {
+            output::print_line(&line);
+        }
         return Ok(());
     }
 

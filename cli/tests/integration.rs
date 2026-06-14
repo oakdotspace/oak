@@ -304,7 +304,7 @@ fn test_diff_shows_changes() {
     write_file(temp.path(), "file.txt", "line one\nline modified\n");
 
     // Diff should succeed (it prints to stdout)
-    oak_cli::commands::diff::run(temp.path(), &[], false).unwrap();
+    oak_cli::commands::diff::run(temp.path(), &[], false, false).unwrap();
 }
 
 #[test]

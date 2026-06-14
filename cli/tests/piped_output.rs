@@ -186,6 +186,20 @@ fn status_porcelain_is_compact_stable_and_ansi_free() {
 }
 
 #[test]
+fn status_short_aliases_porcelain_rows() {
+    let temp = fixture_repo();
+    let out = oak_with_forced_color(temp.path(), &["status", "--short"]);
+    assert!(
+        out.status.success(),
+        "status --short failed: {}",
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert_no_ansi("status --short", &text);
+    assert_eq!(text, "M docs/x.md\nM src/a.txt\n", "got: {text}");
+}
+
+#[test]
 fn piped_status_omits_branch_description_noise() {
     let temp = fixture_repo();
     let out = oak(temp.path(), &["desc", "Subject line\nbody one\nbody two"]);
@@ -516,6 +530,37 @@ fn diff_stat_summarizes_per_file_counts() {
          M src/a.txt  +2 -1\n\
          2 files changed, +3 -1\n"
     );
+}
+
+#[test]
+fn diff_name_only_lists_filtered_paths_without_counts() {
+    let temp = fixture_repo();
+    let text = stdout(&oak(temp.path(), &["diff", "--name-only", "src"]));
+    assert_no_ansi("diff --name-only", &text);
+    assert_eq!(text, "src/a.txt\n", "got: {text}");
+    assert!(!text.contains("docs/x.md"), "scope leaked: {text}");
+    assert!(
+        !text.contains('+') && !text.contains('-'),
+        "counts leaked: {text}"
+    );
+}
+
+#[test]
+fn diff_name_only_rejects_ambiguous_modes() {
+    let temp = fixture_repo();
+    for args in [
+        ["diff", "--name-only", "--json"].as_slice(),
+        ["diff", "--name-only", "--print"].as_slice(),
+        ["diff", "--name-only", "--stat"].as_slice(),
+    ] {
+        let out = oak(temp.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} should be a usage error, stderr: {}",
+            stderr(&out)
+        );
+    }
 }
 
 #[test]

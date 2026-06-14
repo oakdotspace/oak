@@ -204,12 +204,16 @@ enum Commands {
         json: bool,
 
         /// Print the diff to stdout instead of opening the interactive browser
-        #[arg(long)]
+        #[arg(long, conflicts_with = "name_only")]
         print: bool,
 
         /// Show per-file +added/-removed line counts instead of full hunks
-        #[arg(long)]
+        #[arg(long, conflicts_with = "name_only")]
         stat: bool,
+
+        /// Show only changed file paths
+        #[arg(long, conflicts_with = "json")]
+        name_only: bool,
     },
 
     /// Show the status of the working directory
@@ -221,6 +225,10 @@ enum Commands {
         /// Emit stable compact changed-path rows for scripts
         #[arg(long, conflicts_with = "json")]
         porcelain: bool,
+
+        /// Alias for --porcelain, compatible with git status --short
+        #[arg(short = 's', long = "short", conflicts_with = "json")]
+        short: bool,
     },
 
     /// Show repository and branch metadata
@@ -1044,7 +1052,11 @@ fn init_logging(always_enable: bool) {
 
 fn command_outputs_structured(command: &Commands) -> bool {
     match command {
-        Commands::Status { json, porcelain } => *json || *porcelain,
+        Commands::Status {
+            json,
+            porcelain,
+            short,
+        } => *json || *porcelain || *short,
         Commands::Log { json, .. } | Commands::Info { json } | Commands::Diff { json, .. } => *json,
         Commands::Close { json, .. } => *json,
         Commands::Merge { dry_run, json, .. } => *dry_run && *json,
@@ -1574,6 +1586,7 @@ fn main() {
             json,
             print,
             stat,
+            name_only,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json {
@@ -1581,29 +1594,33 @@ fn main() {
                         "`oak diff --json` is not supported inside mounts yet".to_string(),
                     ))
                 } else {
-                    commands::mount::diff(&dest, print, &paths, stat)
+                    commands::mount::diff(&dest, print, &paths, stat, name_only)
                 }
             } else if json {
                 commands::review::worktree_diff_json(&cwd, &paths)
-            } else if print || stat {
-                commands::diff::run(&cwd, &paths, stat)
+            } else if print || stat || name_only {
+                commands::diff::run(&cwd, &paths, stat, name_only)
             } else {
                 commands::diff::run_tui(&cwd, &paths)
             }
         }
 
-        Commands::Status { json, porcelain } => {
+        Commands::Status {
+            json,
+            porcelain,
+            short,
+        } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json {
                     commands::mount::status_json(&dest)
-                } else if porcelain {
+                } else if porcelain || short {
                     commands::mount::status_porcelain(&dest)
                 } else {
                     commands::mount::status(&dest)
                 }
             } else if json {
                 commands::status::run_json(&cwd)
-            } else if porcelain {
+            } else if porcelain || short {
                 commands::status::run_porcelain(&cwd)
             } else {
                 commands::status::run(&cwd)
@@ -2090,7 +2107,7 @@ fn print_help() {
     print_group("Snapshot changes", GREEN);
     print_cmd(
         "status",
-        "[--json|--porcelain]",
+        "[--json|--porcelain|--short]",
         "Show working tree status",
         GREEN,
     );
@@ -2109,7 +2126,7 @@ fn print_help() {
     );
     print_cmd(
         "diff",
-        "[PATHS] [--json|--print|--stat]",
+        "[PATHS] [--json|--print|--stat|--name-only]",
         "Browse working-tree changes vs HEAD",
         GREEN,
     );

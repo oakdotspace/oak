@@ -20,7 +20,7 @@ use crate::output;
 /// a trailing-newline-only change, a pure mode change): it emits a "differ"
 /// notice instead. (It used to gate every file on `FileDiff::has_changes`, which
 /// dropped binary edits that status/commit still counted.)
-pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool) -> Result<()> {
+pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool, name_only: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
@@ -37,6 +37,13 @@ pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool) -> Result<()> 
     let changes = filter_changes(changes, &filters);
     if changes.is_empty() {
         output::info(no_differences_message(&filters));
+        return Ok(());
+    }
+
+    if name_only {
+        for line in render_name_only(&changes) {
+            output::print_line(&line);
+        }
         return Ok(());
     }
 
@@ -62,6 +69,10 @@ pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool) -> Result<()> 
     }
     print_formatted(&formatted);
     Ok(())
+}
+
+pub(crate) fn render_name_only(changes: &[FileChange]) -> Vec<String> {
+    changes.iter().map(|change| change.path.clone()).collect()
 }
 
 /// The "nothing to show" line, qualified when the user scoped the diff so an
