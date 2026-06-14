@@ -189,6 +189,10 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
             }
         }
     }
+    let repo_owner = repo.get_metadata(MetadataKey::RepoOwner)?;
+    let repo_name = repo.get_metadata(MetadataKey::RepoName)?;
+    let remote_url = repo.get_metadata(MetadataKey::RemoteUrl)?;
+    let remote_configured = repo_owner.is_some() && repo_name.is_some() && remote_url.is_some();
     let remote_parent_fetched_at = repo.get_metadata(MetadataKey::MainLastCheckedAt)?;
     let needs_pull = remote_parent_head.is_some() && remote_parent_head != local_parent_head;
     let unpushed_commit_count = refreshed_unpushed_commit_count(
@@ -218,14 +222,15 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         needs_push,
         local_work_commit_count,
         unpushed_commit_count,
+        remote_configured,
         &progress.json.next_commands,
     );
 
     Ok(AgentWorkState {
         context: WorkContext::Checkout,
-        repo_owner: repo.get_metadata(MetadataKey::RepoOwner)?,
-        repo_name: repo.get_metadata(MetadataKey::RepoName)?,
-        remote_url: repo.get_metadata(MetadataKey::RemoteUrl)?,
+        repo_owner,
+        repo_name,
+        remote_url,
         branch: branch_name,
         branch_description,
         branch_description_present,
@@ -350,16 +355,29 @@ fn checkout_next_commands(
     needs_push: bool,
     local_work_commit_count: usize,
     unpushed_commit_count: usize,
+    remote_configured: bool,
     progress_next_commands: &[String],
 ) -> Vec<String> {
     if in_progress {
         progress_next_commands.to_vec()
+    } else if finish_eligible
+        && remote_configured
+        && (dirty || needs_push || unpushed_commit_count > 0)
+    {
+        let mut commands = vec!["oak finish --desc-file <file> --json".to_string()];
+        if dirty {
+            commands.push("oak commit".to_string());
+        }
+        if needs_push || unpushed_commit_count > 0 {
+            commands.push("oak push".to_string());
+        }
+        commands
     } else if dirty {
         vec!["oak commit".to_string()]
     } else if needs_push || unpushed_commit_count > 0 {
         vec!["oak push".to_string(), "oak merge".to_string()]
     } else if local_work_commit_count > 0 || finish_eligible {
-        vec!["oak finish --desc-file <file>".to_string()]
+        vec!["oak finish --desc-file <file> --json".to_string()]
     } else {
         vec!["oak status --json".to_string()]
     }

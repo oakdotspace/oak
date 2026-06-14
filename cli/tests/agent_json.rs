@@ -519,6 +519,26 @@ fn agent_state_json_contains_regular_preflight_state() {
     assert_eq!(json["mount"], Value::Null);
 }
 
+#[test]
+fn agent_state_json_recommends_finish_first_for_linked_dirty_checkout() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "agent-json")
+        .unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
+        .unwrap();
+    std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
+
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+
+    let commands = json["recommended_next_commands"].as_array().unwrap();
+    assert_eq!(commands[0], "oak finish --desc-file <file> --json");
+    assert!(commands.iter().any(|cmd| cmd == "oak commit"));
+    assert!(commands.iter().any(|cmd| cmd == "oak push"));
+}
+
 #[tokio::test]
 async fn agent_state_refresh_uses_remote_branch_head_for_push_state() {
     let temp = fixture_repo();
@@ -627,6 +647,10 @@ fn agent_state_json_reports_finish_eligibility() {
     assert_eq!(json["blocking_reason"], Value::Null);
     assert_eq!(json["can_finish"], true);
     assert_eq!(json["finish_eligible"], true);
+    assert_eq!(
+        json["recommended_next_commands"][0],
+        "oak finish --desc-file <file> --json"
+    );
 }
 
 #[test]
