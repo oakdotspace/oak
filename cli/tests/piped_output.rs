@@ -644,6 +644,20 @@ fn diff_stat_counts_content_lines_that_look_like_file_headers() {
     assert_eq!(text, "M file.txt  +1 -1\n1 file changed, +1 -1\n");
 }
 
+#[test]
+fn diff_stat_keeps_binary_rows_without_text_counts() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("asset.bin"), [0x00, 0x01, 0x02]).unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("asset.bin"), [0x00, 0x03, 0x04]).unwrap();
+
+    let text = stdout(&oak(dir, &["diff", "--stat"]));
+    assert_no_ansi("diff --stat", &text);
+    assert_eq!(text, "M asset.bin  bin\n1 file changed, +0 -0\n");
+}
+
 // ---------------------------------------------------------------------------
 // diagnostics channel
 // ---------------------------------------------------------------------------

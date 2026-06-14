@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use oak_core::Repository;
-use oak_core::{ChangeType, FileChange, FileDiff, FileMode, Hash, ManifestEntry, Result};
+use oak_core::{ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash, ManifestEntry, Result};
 
 use crate::output;
 
@@ -151,9 +151,9 @@ fn manifest_file_map(manifest: &Option<oak_core::Manifest>) -> HashMap<&str, &Ma
 }
 
 /// Render the `--stat` summary: one `<kind> <path>  +added -removed` row per
-/// change and a totals line. Counts are derived from the very same
-/// [`render_change_lines`] the full diff prints, so `--stat` and the hunk
-/// view always agree (binary files show `bin` instead of counts).
+/// change and a totals line. Counts are derived from the same old/new bytes and
+/// text-diff rules as the full diff, without building unified diff text first
+/// (binary files show `bin` instead of counts).
 pub(crate) fn render_stat(
     repo: &dyn Repository,
     work_tree: &Path,
@@ -173,22 +173,7 @@ pub(crate) fn render_stat_with_limit(
     let mut rows = Vec::with_capacity(changes.len() + 1);
     let (mut total_added, mut total_removed) = (0usize, 0usize);
     for (index, change) in changes.iter().enumerate() {
-        let lines = render_change_lines(repo, work_tree, head_files, change)?;
-        let mut added = 0usize;
-        let mut removed = 0usize;
-        let mut binary = false;
-        let mut in_hunk = false;
-        for l in &lines {
-            if l.starts_with("Binary files ") {
-                binary = true;
-            } else if l.starts_with("@@") {
-                in_hunk = true;
-            } else if in_hunk && l.starts_with('+') {
-                added += 1;
-            } else if in_hunk && l.starts_with('-') {
-                removed += 1;
-            }
-        }
+        let stat = stat_counts_for_change(repo, work_tree, head_files, change)?;
         let kind = match change.change_type {
             ChangeType::Added => "A",
             ChangeType::Modified => "M",
@@ -200,16 +185,16 @@ pub(crate) fn render_stat_with_limit(
             _ => change.path.clone(),
         };
         let show_row = max_rows.is_none_or(|limit| index < limit);
-        if binary {
+        if stat.binary {
             if show_row {
                 rows.push(format!("{kind} {label}  bin"));
             }
         } else {
             if show_row {
-                rows.push(format!("{kind} {label}  +{added} -{removed}"));
+                rows.push(format!("{kind} {label}  +{} -{}", stat.added, stat.removed));
             }
-            total_added += added;
-            total_removed += removed;
+            total_added += stat.added;
+            total_removed += stat.removed;
         }
     }
     if let Some(limit) = max_rows {
@@ -317,6 +302,102 @@ pub(crate) fn render_change(
     Ok(block)
 }
 
+struct StatCounts {
+    added: usize,
+    removed: usize,
+    binary: bool,
+}
+
+fn stat_counts_for_change(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    change: &FileChange,
+) -> Result<StatCounts> {
+    let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change)?;
+    if oak_core::binary_or_large_notice(&change.path, &old_bytes, &new_bytes).is_some() {
+        return Ok(StatCounts {
+            added: 0,
+            removed: 0,
+            binary: true,
+        });
+    }
+
+    let old_str = String::from_utf8_lossy(&old_bytes);
+    let new_str = String::from_utf8_lossy(&new_bytes);
+    let diff = FileDiff::new(&change.path, &old_str, &new_str);
+    let mut added = 0;
+    let mut removed = 0;
+    for line in &diff.lines {
+        match line {
+            DiffLine::Added(_) => added += 1,
+            DiffLine::Removed(_) => removed += 1,
+            DiffLine::Context(_) => {}
+        }
+    }
+
+    Ok(StatCounts {
+        added,
+        removed,
+        binary: false,
+    })
+}
+
+fn change_bytes(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    change: &FileChange,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let path = &change.path;
+    match change.change_type {
+        ChangeType::Added => Ok((Vec::new(), read_worktree_bytes(work_tree, path)?)),
+        ChangeType::Deleted => Ok((
+            old_bytes_for(repo, head_files, path, &change.old_blob_hash)?,
+            Vec::new(),
+        )),
+        ChangeType::Modified => Ok((
+            old_bytes_for(repo, head_files, path, &change.old_blob_hash)?,
+            read_worktree_bytes(work_tree, path)?,
+        )),
+        ChangeType::Renamed => {
+            let old_path = change.old_path.as_deref().unwrap_or(path);
+            Ok((
+                old_bytes_for(repo, head_files, old_path, &change.old_blob_hash)?,
+                read_worktree_bytes(work_tree, path)?,
+            ))
+        }
+    }
+}
+
+fn old_bytes_for(
+    repo: &dyn Repository,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    path: &str,
+    recorded: &Option<Hash>,
+) -> Result<Vec<u8>> {
+    if let Some(hash) = recorded {
+        read_blob_bytes(repo, hash)
+    } else if let Some(entry) = head_files.get(path) {
+        read_blob_bytes(repo, &entry.blob_hash)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn read_blob_bytes(repo: &dyn Repository, hash: &Hash) -> Result<Vec<u8>> {
+    Ok(repo.get_blob(hash)?.map(|b| b.content).unwrap_or_default())
+}
+
+fn read_worktree_bytes(work_tree: &Path, rel: &str) -> Result<Vec<u8>> {
+    let path = work_tree.join(rel);
+    if path.exists() {
+        Ok(fs::read(path)?)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// Compute the raw (uncolored) diff block lines for one change — the single
 /// source of truth for *what* a change's diff looks like. The first line is
 /// always the `diff --oak a/<path> b/<path>` header so the path is never
@@ -329,47 +410,14 @@ pub(crate) fn render_change_lines(
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
 ) -> Result<Vec<String>> {
-    let read_blob = |hash: &Hash| -> Result<Vec<u8>> {
-        Ok(repo.get_blob(hash)?.map(|b| b.content).unwrap_or_default())
-    };
-    let read_worktree = |rel: &str| -> Result<Vec<u8>> {
-        let p = work_tree.join(rel);
-        if p.exists() {
-            Ok(fs::read(&p)?)
-        } else {
-            Ok(Vec::new())
-        }
-    };
-    // Pre-image blob for a path: prefer the hash recorded on the change, fall
-    // back to the head manifest entry.
-    let old_for = |path: &str, recorded: &Option<Hash>| -> Result<Vec<u8>> {
-        if let Some(h) = recorded {
-            read_blob(h)
-        } else if let Some(e) = head_files.get(path) {
-            read_blob(&e.blob_hash)
-        } else {
-            Ok(Vec::new())
-        }
-    };
-
     let path = &change.path;
-    let (old_bytes, new_bytes, rename_header) = match change.change_type {
-        ChangeType::Added => (Vec::new(), read_worktree(path)?, None),
-        ChangeType::Deleted => (old_for(path, &change.old_blob_hash)?, Vec::new(), None),
-        ChangeType::Modified => (
-            old_for(path, &change.old_blob_hash)?,
-            read_worktree(path)?,
-            None,
-        ),
+    let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change)?;
+    let rename_header = match change.change_type {
         ChangeType::Renamed => {
             let old_path = change.old_path.as_deref().unwrap_or(path);
-            let header = Some(format!("rename from {old_path}\nrename to {path}"));
-            (
-                old_for(old_path, &change.old_blob_hash)?,
-                read_worktree(path)?,
-                header,
-            )
+            Some(format!("rename from {old_path}\nrename to {path}"))
         }
+        _ => None,
     };
 
     // Mode change (e.g. chmod +x), read straight off the change.
