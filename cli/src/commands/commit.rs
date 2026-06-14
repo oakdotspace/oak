@@ -113,49 +113,25 @@ fn scan_working_dir_inner(
     // list is order-insensitive (`Manifest::new` sorts by path, and the diff
     // sorts its changes before printing).
     fn walk_dir(dir: &Path, root: &Path, ignore: &IgnorePatterns) -> Result<Vec<WalkedFile>> {
-        let mut files = Vec::new();
-        let mut subdirs = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let relative_path = path.strip_prefix(root).unwrap();
-
-            // Classify without following symlinks: `DirEntry::file_type`
-            // lstat's, so a symlink reports as a symlink even when it points at
-            // a directory. `is_real_dir` is the only thing we descend into;
-            // symlinks are recorded as entries in their own right.
-            let file_type = entry.file_type()?;
-            let is_real_dir = file_type.is_dir();
-
-            // Skip ignored files (a symlink is never the directory it targets).
-            if ignore.is_ignored(relative_path, is_real_dir) {
-                continue;
-            }
-
-            // Reject names oak's canonical tree format can't represent (tab,
-            // newline, NUL — all legal POSIX filename bytes) before anything
-            // is hashed or stored, so the user gets one clear error naming
-            // the file instead of corruption deep in tree serialization.
-            // Checked per directory entry, so a hostile directory name is
-            // caught here too, before descending into it.
-            oak_core::validate_tree_path(&relative_path.to_string_lossy().replace('\\', "/"))?;
-
+        fn walked_file(
+            path: PathBuf,
+            relative_path: &Path,
+            file_type: fs::FileType,
+        ) -> Result<Option<WalkedFile>> {
             if file_type.is_symlink() {
                 // Record the symlink itself; its content is the target path,
                 // read in phase 2 via `readlink` rather than by following it.
                 // mtime is left unset so symlinks are never served from / written
                 // to the stat cache — the materializer doesn't cache them either,
                 // so the two stay consistent and symlinks are always re-read.
-                files.push(WalkedFile {
+                Ok(Some(WalkedFile {
                     rel_path: relative_path.to_string_lossy().replace('\\', "/"),
                     abs_path: path,
                     size: 0,
                     mtime_ns: None,
                     ctime_ns: 0,
                     mode: FileMode::Symlink,
-                });
-            } else if is_real_dir {
-                subdirs.push(path);
+                }))
             } else if file_type.is_file() {
                 let md = fs::metadata(&path)?;
                 // Stat for the cache: size + mtime + ctime. ctime is the
@@ -180,7 +156,7 @@ fn scan_working_dir_inner(
                 #[cfg(not(unix))]
                 let mode = FileMode::Regular;
 
-                files.push(WalkedFile {
+                Ok(Some(WalkedFile {
                     // Forward-slashes are oak's canonical manifest separator.
                     // On Windows `to_string_lossy()` produces `\`, which would
                     // make `oak status` after a fresh clone report every file
@@ -192,7 +168,67 @@ fn scan_working_dir_inner(
                     mtime_ns,
                     ctime_ns,
                     mode,
-                });
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+
+        let mut files = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative_path = path.strip_prefix(root).unwrap();
+
+            // Classify without following symlinks: `DirEntry::file_type`
+            // lstat's, so a symlink reports as a symlink even when it points at
+            // a directory. `is_real_dir` is the only thing we descend into;
+            // symlinks are recorded as entries in their own right.
+            let file_type = entry.file_type()?;
+            let is_real_dir = file_type.is_dir();
+
+            if is_real_dir && relative_path == Path::new(".oak") {
+                let attributes = path.join("attributes");
+                match fs::symlink_metadata(&attributes) {
+                    Ok(md) => {
+                        let rel = Path::new(".oak/attributes");
+                        if !ignore.is_ignored(rel, false) {
+                            oak_core::validate_tree_path(
+                                &rel.to_string_lossy().replace('\\', "/"),
+                            )?;
+                            if let Some(file) = walked_file(attributes, rel, md.file_type())? {
+                                files.push(file);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                continue;
+            }
+
+            if is_real_dir && relative_path.file_name().is_some_and(|name| name == ".oak") {
+                continue;
+            }
+
+            // Skip ignored files (a symlink is never the directory it targets).
+            if ignore.is_ignored(relative_path, is_real_dir) {
+                continue;
+            }
+
+            // Reject names oak's canonical tree format can't represent (tab,
+            // newline, NUL — all legal POSIX filename bytes) before anything
+            // is hashed or stored, so the user gets one clear error naming
+            // the file instead of corruption deep in tree serialization.
+            // Checked per directory entry, so a hostile directory name is
+            // caught here too, before descending into it.
+            oak_core::validate_tree_path(&relative_path.to_string_lossy().replace('\\', "/"))?;
+
+            if is_real_dir {
+                subdirs.push(path);
+            } else if let Some(file) = walked_file(path.clone(), relative_path, file_type)? {
+                files.push(file);
             }
         }
         let nested: Vec<Vec<WalkedFile>> = subdirs

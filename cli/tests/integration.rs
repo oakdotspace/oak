@@ -800,6 +800,31 @@ fn test_git_directory_ignored() {
 }
 
 #[test]
+fn test_commit_tracks_oak_attributes_without_tracking_oak_state() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    fs::write(temp.path().join(".oak/attributes"), "docs/** binary\n").unwrap();
+    fs::write(temp.path().join(".oak/private.txt"), "internal\n").unwrap();
+
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let repo = open_repo(temp.path());
+    let head = repo.get_branch_head(DEFAULT_BRANCH).unwrap().unwrap();
+    let commit = repo.get_commit(&head).unwrap().unwrap();
+    let manifest = repo.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+
+    assert!(
+        manifest.get(".oak/attributes").is_some(),
+        ".oak/attributes stays version-controlled"
+    );
+    assert!(
+        manifest.get(".oak/private.txt").is_none(),
+        "ordinary Oak metadata stays untracked"
+    );
+}
+
+#[test]
 fn test_branch_edit_description() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
