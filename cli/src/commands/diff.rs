@@ -59,18 +59,7 @@ pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool, name_only: boo
         return Ok(());
     }
 
-    let mut formatted = String::new();
-    for change in &changes {
-        formatted.push_str(&render_change(
-            repo.as_ref(),
-            &work_tree,
-            &head_files,
-            change,
-        )?);
-        formatted.push('\n');
-    }
-    print_formatted(&formatted);
-    Ok(())
+    print_changes(repo.as_ref(), &work_tree, &head_files, &changes)
 }
 
 pub(crate) fn render_name_only(changes: &[FileChange]) -> Vec<String> {
@@ -242,6 +231,32 @@ pub(crate) fn print_formatted(formatted: &str) {
     for line in formatted.lines() {
         output::print_line(line);
     }
+}
+
+fn print_changes(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    changes: &[FileChange],
+) -> Result<()> {
+    if io::stdout().is_terminal() {
+        let mut formatted = String::new();
+        for change in changes {
+            formatted.push_str(&render_change(repo, work_tree, head_files, change)?);
+            formatted.push('\n');
+        }
+        print_formatted(&formatted);
+        return Ok(());
+    }
+
+    for change in changes {
+        let block = render_change(repo, work_tree, head_files, change)?;
+        for line in block.lines() {
+            output::print_line(line);
+        }
+        output::print_line("");
+    }
+    Ok(())
 }
 
 /// Compute the change set and render it to a formatted (colorized) diff string.
