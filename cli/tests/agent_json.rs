@@ -506,6 +506,63 @@ fn conflict_take_ours_preserves_cleanly_merged_theirs_hunks() {
 }
 
 #[test]
+fn conflict_take_ours_json_reports_remaining_state() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    setup_hunk_conflict(dir);
+
+    let out = oak(
+        dir,
+        &["conflict", "take", "tracked.txt", "--ours", "--json"],
+    );
+
+    assert!(
+        out.status.success(),
+        "command failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be JSON");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["context"], "checkout");
+    assert_eq!(json["path"], "tracked.txt");
+    assert_eq!(json["side"], "ours");
+    assert_eq!(json["remaining_conflict_count"], 0);
+    assert_eq!(
+        json["remaining_conflict_paths"].as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(json["recommended_next_commands"][0], "oak merge --continue");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "A ours\nB theirs\nC ours\n"
+    );
+}
+
+#[test]
+fn conflict_take_json_error_uses_structured_envelope() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+
+    let out = oak(
+        dir,
+        &["conflict", "take", "tracked.txt", "--ours", "--json"],
+    );
+
+    assert!(!out.status.success());
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be JSON");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["error"]["code"], "error");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no checkout conflict is in progress"),
+        "{json}"
+    );
+}
+
+#[test]
 fn conflict_take_theirs_preserves_cleanly_merged_ours_hunks() {
     let temp = fixture_repo();
     let dir = temp.path();

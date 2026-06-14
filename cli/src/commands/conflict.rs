@@ -17,6 +17,15 @@ pub enum TakeSide {
     Theirs,
 }
 
+impl TakeSide {
+    fn as_str(self) -> &'static str {
+        match self {
+            TakeSide::Ours => "ours",
+            TakeSide::Theirs => "theirs",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ConflictStatusJson {
     schema_version: u32,
@@ -48,6 +57,17 @@ struct ConflictPathJson {
     has_conflict_markers: bool,
     resolution_state: String,
     can_take: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ConflictTakeJson {
+    schema_version: u32,
+    context: String,
+    path: String,
+    side: String,
+    remaining_conflict_count: usize,
+    remaining_conflict_paths: Vec<String>,
+    recommended_next_commands: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -167,6 +187,25 @@ pub fn show_mount(dest: &Path) -> Result<()> {
 }
 
 pub fn take_checkout(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<()> {
+    let result = take_checkout_inner(cwd, input_path, side)?;
+    output::success(&format!(
+        "Resolved '{}' by taking {}.",
+        result.path,
+        side.as_str()
+    ));
+    if result.remaining_conflict_count > 0 {
+        output::info("Run `oak conflict show --json` to inspect remaining conflicts.");
+    } else if let Some(next) = result.recommended_next_commands.first() {
+        output::info(&format!("Run `{next}` to continue."));
+    }
+    Ok(())
+}
+
+pub fn take_checkout_json(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<()> {
+    output::print_json(&take_checkout_inner(cwd, input_path, side)?)
+}
+
+fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<ConflictTakeJson> {
     let snapshot = checkout_snapshot(cwd)?;
     if !snapshot.in_progress {
         return Err(OakError::MergeFailed(
@@ -218,15 +257,28 @@ pub fn take_checkout(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<()
             "'{rel}' has malformed conflict markers; edit it manually before continuing"
         )));
     }
-    output::success(&format!(
-        "Resolved '{rel}' by taking {}.",
-        match side {
-            TakeSide::Ours => "ours",
-            TakeSide::Theirs => "theirs",
-        }
-    ));
-    output::info("Run `oak conflict show --json` to inspect remaining conflicts.");
-    Ok(())
+
+    let remaining_snapshot = checkout_snapshot(cwd)?;
+    let remaining_conflict_paths: Vec<String> = remaining_snapshot
+        .conflicts
+        .iter()
+        .filter(|conflict| conflict.has_conflict_markers)
+        .map(|conflict| conflict.path.clone())
+        .collect();
+    let recommended_next_commands = if remaining_conflict_paths.is_empty() {
+        remaining_snapshot.next_commands
+    } else {
+        vec!["oak conflict show --json".to_string()]
+    };
+    Ok(ConflictTakeJson {
+        schema_version: SCHEMA_VERSION,
+        context: "checkout".to_string(),
+        path: rel,
+        side: side.as_str().to_string(),
+        remaining_conflict_count: remaining_conflict_paths.len(),
+        remaining_conflict_paths,
+        recommended_next_commands,
+    })
 }
 
 fn take_side_from_recorded_merge(
@@ -369,6 +421,11 @@ pub fn take_mount(_dest: &Path, path: &Path, _side: TakeSide) -> Result<()> {
         "mount conflict take is not supported yet for '{}'; edit the mounted file manually, then run `oak pull --continue`",
         path.display()
     )))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub fn take_mount_json(dest: &Path, path: &Path, side: TakeSide) -> Result<()> {
+    take_mount(dest, path, side)
 }
 
 struct ConflictSnapshot {

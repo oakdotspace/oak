@@ -712,6 +712,10 @@ enum ConflictCommands {
         /// Keep the parent/remote side of every marker block.
         #[arg(long)]
         theirs: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1097,7 +1101,9 @@ fn command_outputs_structured(command: &Commands) -> bool {
         } => *json,
         Commands::Conflict { action } => matches!(
             action,
-            ConflictCommands::Status { json: true } | ConflictCommands::Show { json: true }
+            ConflictCommands::Status { json: true }
+                | ConflictCommands::Show { json: true }
+                | ConflictCommands::Take { json: true, .. }
         ),
         Commands::Branch { json, action, .. } => {
             *json
@@ -1138,7 +1144,10 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
             action: AgentCommands::State { json: true, .. },
         } => true,
         Commands::Conflict {
-            action: ConflictCommands::Status { json: true } | ConflictCommands::Show { json: true },
+            action:
+                ConflictCommands::Status { json: true }
+                | ConflictCommands::Show { json: true }
+                | ConflictCommands::Take { json: true, .. },
         } => true,
         Commands::Branch { json, action, .. } => {
             *json
@@ -1599,7 +1608,12 @@ fn main() {
                     commands::conflict::show_checkout(&cwd)
                 }
             }
-            ConflictCommands::Take { path, ours, theirs } => {
+            ConflictCommands::Take {
+                path,
+                ours,
+                theirs,
+                json,
+            } => {
                 let side = match (ours, theirs) {
                     (true, false) => Some(commands::conflict::TakeSide::Ours),
                     (false, true) => Some(commands::conflict::TakeSide::Theirs),
@@ -1613,7 +1627,11 @@ fn main() {
                             target_os = "windows"
                         ))]
                         {
-                            commands::conflict::take_mount(&dest, &path, side)
+                            if json {
+                                commands::conflict::take_mount_json(&dest, &path, side)
+                            } else {
+                                commands::conflict::take_mount(&dest, &path, side)
+                            }
                         }
                         #[cfg(not(any(
                             target_os = "macos",
@@ -1622,10 +1640,18 @@ fn main() {
                         )))]
                         {
                             let _ = dest;
-                            commands::conflict::take_checkout(&cwd, &path, side)
+                            if json {
+                                commands::conflict::take_checkout_json(&cwd, &path, side)
+                            } else {
+                                commands::conflict::take_checkout(&cwd, &path, side)
+                            }
                         }
                     } else {
-                        commands::conflict::take_checkout(&cwd, &path, side)
+                        if json {
+                            commands::conflict::take_checkout_json(&cwd, &path, side)
+                        } else {
+                            commands::conflict::take_checkout(&cwd, &path, side)
+                        }
                     }
                 } else {
                     Err(oak_core::OakError::InvalidArgument(
