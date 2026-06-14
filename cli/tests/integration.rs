@@ -1183,6 +1183,63 @@ fn test_switch_create_without_name_skips_remote_when_main_recently_checked() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_branch_rename_local_only_branch_when_remote_404s() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/branches/tester/rename"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let repo = open_repo(temp.path());
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    drop(repo);
+
+    let repo_path = temp.path().to_path_buf();
+    let rename = tokio::task::spawn_blocking(move || {
+        oak_cli::output::begin_capture();
+        let result = oak_cli::commands::branch::rename_branch(
+            &repo_path,
+            "tester",
+            "renamed-local",
+        );
+        let output = oak_cli::output::end_capture();
+        (result, output)
+    })
+    .await
+    .unwrap();
+    rename
+        .0
+        .expect("server 404 for local-only branch should fall back to a local rename");
+    let output = rename.1;
+
+    let repo = open_repo(temp.path());
+    assert!(
+        repo.get_branch("tester").unwrap().is_none(),
+        "old local branch row should be gone"
+    );
+    assert!(
+        repo.get_branch("renamed-local").unwrap().is_some(),
+        "new local branch row should exist"
+    );
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some("renamed-local")
+    );
+    assert!(
+        output.contains("locally"),
+        "rename should tell the user it was not synced, got {output:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_switch_create_without_name_fetches_remote_main_when_not_recently_checked() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());

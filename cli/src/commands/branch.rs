@@ -694,11 +694,13 @@ struct RenameBranchResponse {
     renamed_at: String,
 }
 
-/// Rename a branch. If a remote is configured, perform the server-side
-/// rename first (so other clones discover it on their next pull); only
-/// then mirror the rename locally and advance the LastRenameId watermark
-/// so we don't replay our own rename. With no remote, this is a pure
-/// local rename.
+/// Rename a branch. If a remote is configured and the branch exists there,
+/// perform the server-side rename first (so other clones discover it on
+/// their next pull); only then mirror the rename locally and advance the
+/// LastRenameId watermark so we don't replay our own rename. A fresh
+/// clone's generated personal branch may be local-only until first push:
+/// when the server specifically says that old name is absent, keep the
+/// rename local and let a later `oak push` publish it.
 pub fn rename_branch(path: &Path, old_name: &str, new_name: &str) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
@@ -717,6 +719,7 @@ pub fn rename_branch(path: &Path, old_name: &str, new_name: &str) -> Result<()> 
 
     let remote_url = repo.get_metadata(MetadataKey::RemoteUrl).ok().flatten();
 
+    let mut remote_branch_missing = false;
     let server_event_id = if let Some(ref remote) = remote_url {
         let (owner, repo_name) = super::read_repo_identity(repo.as_ref())?;
         let api_key = std::env::var("OAK_API_KEY")
@@ -725,15 +728,21 @@ pub fn rename_branch(path: &Path, old_name: &str, new_name: &str) -> Result<()> 
             .or_else(|| super::credentials::get_token_for_server(remote));
 
         let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
-        let event = rt.block_on(rename_remote(
+        match rt.block_on(rename_remote(
             remote,
             &owner,
             &repo_name,
             old_name,
             new_name,
             api_key.as_deref(),
-        ))?;
-        Some(event.id)
+        )) {
+            Ok(event) => Some(event.id),
+            Err(OakError::BranchNotFound(_)) => {
+                remote_branch_missing = true;
+                None
+            }
+            Err(err) => return Err(err),
+        }
     } else {
         None
     };
@@ -744,11 +753,14 @@ pub fn rename_branch(path: &Path, old_name: &str, new_name: &str) -> Result<()> 
         repo.set_metadata(MetadataKey::LastRenameId, &id.to_string())?;
     }
 
-    match remote_url {
-        Some(_) => output::success(&format!(
+    match (remote_url, remote_branch_missing) {
+        (Some(_), true) => output::success(&format!(
+            "Renamed branch '{old_name}' to '{new_name}' locally (remote branch was not found; run `oak push` to publish)"
+        )),
+        (Some(_), false) => output::success(&format!(
             "Renamed branch '{old_name}' to '{new_name}' (synced to remote)"
         )),
-        None => output::success(&format!("Renamed branch '{old_name}' to '{new_name}'")),
+        (None, _) => output::success(&format!("Renamed branch '{old_name}' to '{new_name}'")),
     }
 
     Ok(())
