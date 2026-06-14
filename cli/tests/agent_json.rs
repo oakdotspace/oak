@@ -1091,6 +1091,10 @@ async fn remote_branch_list_show_diff_review_do_not_switch_checkout() {
     assert!(review["merge_preview"]["prediction_available"]
         .as_bool()
         .unwrap());
+    assert_eq!(
+        review["recommended_next_commands"],
+        serde_json::json!(["oak switch remote-feature", "oak merge"])
+    );
     assert_eq!(current_branch(dir), original_branch);
     assert_eq!(
         std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
@@ -1270,6 +1274,10 @@ fn branch_diff_and_review_json_include_changed_files_and_lineage() {
     assert!(review["files_identical_to_against"]["available"]
         .as_bool()
         .unwrap());
+    assert_eq!(
+        review["recommended_next_commands"],
+        serde_json::json!(["oak branch review feature-json --merge-preview --json"])
+    );
 }
 
 #[test]
@@ -1317,6 +1325,10 @@ fn branch_review_merge_preview_json_predicts_local_conflicts() {
     assert_ne!(
         review["changed_files"], preview["changed_files"],
         "review and embedded preview represent different diffs in this conflict case"
+    );
+    assert_eq!(
+        review["recommended_next_commands"],
+        serde_json::json!(["oak switch feature-conflict", "oak pull", "oak merge"])
     );
 }
 

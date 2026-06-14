@@ -268,12 +268,7 @@ pub fn branch_review_json(
         "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
     );
 
-    let mut recommended = Vec::new();
-    if !merge_preview {
-        recommended.push(format!("oak branch review {branch} --merge-preview --json"));
-    }
-    recommended.push(format!("oak switch {branch}"));
-    recommended.push("oak merge --dry-run --json".to_string());
+    let recommended = review_recommendations(branch, false, preview.as_ref());
 
     output::print_json(&ReviewJson {
         schema_version: SCHEMA_VERSION,
@@ -321,14 +316,7 @@ pub async fn remote_branch_review_json(
             .to_string(),
     );
 
-    let mut recommended = Vec::new();
-    if !merge_preview {
-        recommended.push(format!(
-            "oak branch review {branch} --remote --merge-preview --json"
-        ));
-    }
-    recommended.push(format!("oak switch {branch}"));
-    recommended.push("oak merge --dry-run --json".to_string());
+    let recommended = review_recommendations(branch, true, preview.as_ref());
 
     output::print_json(&ReviewJson {
         schema_version: SCHEMA_VERSION,
@@ -593,6 +581,30 @@ fn review_merge_preview_json(
         caveats: preview.caveats,
         recommended_next_commands: preview.recommended_next_commands,
     }
+}
+
+fn review_recommendations(
+    branch: &str,
+    remote: bool,
+    preview: Option<&ReviewMergePreviewJson>,
+) -> Vec<String> {
+    let remote_flag = if remote { " --remote" } else { "" };
+    let Some(preview) = preview else {
+        return vec![format!(
+            "oak branch review {branch}{remote_flag} --merge-preview --json"
+        )];
+    };
+
+    let mut commands = vec![format!("oak switch {branch}")];
+    match preview.clean {
+        Some(true) => commands.push("oak merge".to_string()),
+        Some(false) => {
+            commands.push("oak pull".to_string());
+            commands.push("oak merge".to_string());
+        }
+        None => commands.push("oak merge --dry-run --json".to_string()),
+    }
+    commands
 }
 
 fn unavailable_merge_preview(
