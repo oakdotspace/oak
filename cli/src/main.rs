@@ -222,6 +222,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
 
+        /// Emit bounded machine-readable JSON with recall metadata
+        #[arg(long, requires = "json", conflicts_with_all = ["porcelain", "short"])]
+        compact: bool,
+
         /// Emit stable compact changed-path rows for scripts
         #[arg(long, conflicts_with = "json")]
         porcelain: bool,
@@ -1054,9 +1058,10 @@ fn command_outputs_structured(command: &Commands) -> bool {
     match command {
         Commands::Status {
             json,
+            compact,
             porcelain,
             short,
-        } => *json || *porcelain || *short,
+        } => *json || *compact || *porcelain || *short,
         Commands::Log { json, .. } | Commands::Info { json } | Commands::Diff { json, .. } => *json,
         Commands::Close { json, .. } => *json,
         Commands::Merge { dry_run, json, .. } => *dry_run && *json,
@@ -1607,11 +1612,16 @@ fn main() {
 
         Commands::Status {
             json,
+            compact,
             porcelain,
             short,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if json {
+                if json && compact {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak status --json --compact` is not supported inside mounts yet; use `oak agent state --json --compact` or `oak status --porcelain`".to_string(),
+                    ))
+                } else if json {
                     commands::mount::status_json(&dest)
                 } else if porcelain || short {
                     commands::mount::status_porcelain(&dest)
@@ -1619,7 +1629,7 @@ fn main() {
                     commands::mount::status(&dest)
                 }
             } else if json {
-                commands::status::run_json(&cwd)
+                commands::status::run_json(&cwd, compact)
             } else if porcelain || short {
                 commands::status::run_porcelain(&cwd)
             } else {

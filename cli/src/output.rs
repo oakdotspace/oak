@@ -207,6 +207,42 @@ pub struct StatusJson {
 }
 
 #[derive(Debug, Serialize)]
+pub struct StatusCompactJson {
+    pub schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_status: Option<String>,
+    pub dirty: bool,
+    pub change_count: usize,
+    pub change_counts: StatusChangeCountsJson,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<StatusChangeJson>,
+    #[serde(skip_serializing_if = "usize_is_zero")]
+    pub changes_omitted: usize,
+    #[serde(skip_serializing_if = "bool_is_false")]
+    pub merge_in_progress: bool,
+    #[serde(skip_serializing_if = "bool_is_false")]
+    pub sync_in_progress: bool,
+    #[serde(skip_serializing_if = "progress_state_is_idle")]
+    pub progress_state: ProgressStateJson,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recommended_next_commands: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct StatusChangeCountsJson {
+    pub added: usize,
+    pub modified: usize,
+    pub deleted: usize,
+    pub renamed: usize,
+}
+
+#[derive(Debug, Serialize)]
 pub struct InfoJson {
     pub schema_version: u32,
     pub branch: Option<String>,
@@ -363,6 +399,13 @@ fn bool_is_true(value: &bool) -> bool {
 
 fn usize_is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+fn progress_state_is_idle(value: &ProgressStateJson) -> bool {
+    !value.in_progress
+        && value.kind.is_none()
+        && value.conflict_paths.is_empty()
+        && value.next_commands.is_empty()
 }
 
 #[derive(Debug, Serialize)]

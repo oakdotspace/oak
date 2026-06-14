@@ -252,6 +252,53 @@ fn status_json_contains_expected_fields_and_full_description() {
 }
 
 #[test]
+fn status_json_compact_bounds_changes_but_preserves_recall_metadata() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    for i in 0..25 {
+        std::fs::write(dir.join(format!("new-{i:02}.txt")), format!("new {i}\n")).unwrap();
+    }
+
+    let full = json_stdout(&oak(dir, &["status", "--json"]));
+    assert_eq!(full["changes"].as_array().unwrap().len(), 25);
+
+    let compact = json_stdout(&oak(dir, &["status", "--json", "--compact"]));
+
+    assert_eq!(compact["schema_version"], 1);
+    assert_eq!(compact["dirty"], true);
+    assert_eq!(compact["change_count"], 25);
+    assert_eq!(compact["change_counts"]["added"], 25);
+    assert_eq!(compact["change_counts"]["modified"], 0);
+    assert_eq!(compact["change_counts"]["deleted"], 0);
+    assert_eq!(compact["change_counts"]["renamed"], 0);
+    assert_eq!(compact["changes"].as_array().unwrap().len(), 20);
+    assert_eq!(compact["changes_omitted"], 5);
+    assert_eq!(compact["recommended_next_commands"][0], "oak status --json");
+    assert_eq!(
+        compact["recommended_next_commands"][1],
+        "oak status --porcelain"
+    );
+    assert!(
+        compact.get("progress_state").is_none(),
+        "idle compact status should omit default progress_state"
+    );
+}
+
+#[test]
+fn status_compact_requires_json() {
+    let temp = fixture_repo();
+
+    let out = oak(temp.path(), &["status", "--compact"]);
+
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("required"),
+        "stderr should explain the missing --json requirement:\n{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn info_json_contains_repo_branch_and_progress_metadata() {
     let temp = fixture_repo();
     let dir = temp.path();

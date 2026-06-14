@@ -6,6 +6,8 @@ use oak_core::{BranchStatus, MetadataKey, OakError, Repository, Result};
 
 use crate::output;
 
+const STATUS_COMPACT_CHANGE_LIMIT: usize = 20;
+
 /// Show the status of the working directory
 pub fn run(path: &Path) -> Result<()> {
     // When there's no repository here, don't bubble up the raw `RepoNotFound`
@@ -66,13 +68,13 @@ pub fn run(path: &Path) -> Result<()> {
 }
 
 /// Show status as one JSON document on stdout.
-pub fn run_json(path: &Path) -> Result<()> {
+pub fn run_json(path: &Path, compact: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let (changes, head, branch_name) =
         crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
 
-    print_status_json(repo.as_ref(), &ctx, changes, head, branch_name)
+    print_status_json(repo.as_ref(), &ctx, changes, head, branch_name, compact)
 }
 
 /// Show status as stable compact rows on stdout, independent of TTY/color state.
@@ -115,6 +117,7 @@ fn print_status_json(
     changes: Vec<oak_core::FileChange>,
     head: Option<oak_core::Hash>,
     branch_name: Option<String>,
+    compact: bool,
 ) -> Result<()> {
     let branch = match branch_name.as_deref() {
         Some(name) => repo.get_branch(name)?,
@@ -124,7 +127,7 @@ fn print_status_json(
         Some(name) => crate::commands::commit::unmerged_commit_count(repo, name)?,
         None => 0,
     };
-    let changes = changes
+    let changes: Vec<output::StatusChangeJson> = changes
         .into_iter()
         .map(|change| output::StatusChangeJson {
             path: change.path,
@@ -134,6 +137,46 @@ fn print_status_json(
         .collect();
 
     let progress = crate::work_state::checkout_progress_state(ctx);
+
+    if compact {
+        let mut counts = output::StatusChangeCountsJson::default();
+        for change in &changes {
+            match change.status.as_str() {
+                "added" => counts.added += 1,
+                "modified" => counts.modified += 1,
+                "deleted" => counts.deleted += 1,
+                "renamed" => counts.renamed += 1,
+                _ => {}
+            }
+        }
+        let change_count = changes.len();
+        let changes_omitted = change_count.saturating_sub(STATUS_COMPACT_CHANGE_LIMIT);
+        let mut recommended_next_commands = Vec::new();
+        if changes_omitted > 0 {
+            recommended_next_commands.push("oak status --json".to_string());
+            recommended_next_commands.push("oak status --porcelain".to_string());
+        }
+        output::print_json(&output::StatusCompactJson {
+            schema_version: crate::work_state::SCHEMA_VERSION,
+            branch: branch_name,
+            parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
+            head: head.map(|h| h.to_string()),
+            branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
+            dirty: change_count > 0,
+            change_count,
+            change_counts: counts,
+            changes: changes
+                .into_iter()
+                .take(STATUS_COMPACT_CHANGE_LIMIT)
+                .collect(),
+            changes_omitted,
+            merge_in_progress: progress.merge_in_progress,
+            sync_in_progress: progress.sync_in_progress,
+            progress_state: progress.json,
+            recommended_next_commands,
+        })?;
+        return Ok(());
+    }
 
     output::print_json(&output::StatusJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
