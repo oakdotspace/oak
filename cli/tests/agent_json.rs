@@ -579,6 +579,30 @@ fn agent_state_json_contains_regular_preflight_state() {
 }
 
 #[test]
+fn agent_state_json_does_not_store_dirty_file_blob() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+
+    let dirty_content = "dirty content unique to agent state no-store regression\n";
+    let dirty_hash = oak_core::hash_bytes(dirty_content.as_bytes());
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    assert!(
+        !repo.has_blob(&dirty_hash).unwrap(),
+        "test setup should start without the dirty blob"
+    );
+
+    std::fs::write(dir.join("tracked.txt"), dirty_content).unwrap();
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+
+    assert_eq!(json["dirty"], true);
+    assert_eq!(json["changes"][0]["path"], "tracked.txt");
+    assert!(
+        !repo.has_blob(&dirty_hash).unwrap(),
+        "oak agent state --json must not persist dirty working-tree content"
+    );
+}
+
+#[test]
 fn agent_state_json_compact_omits_null_defaults_and_duplicate_finish_alias() {
     let temp = fixture_repo();
     let dir = temp.path();

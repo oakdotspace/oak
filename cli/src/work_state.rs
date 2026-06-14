@@ -106,7 +106,7 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let (changes, head, branch_name) =
-        commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+        commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
     let branch = match branch_name.as_deref() {
         Some(name) => repo.get_branch(name)?,
         None => None,
