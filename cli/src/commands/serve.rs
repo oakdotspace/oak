@@ -400,9 +400,10 @@ async fn push(
 
         // Branch metadata. `store_branch` is insert-if-absent by design
         // (callers all over the CLI rely on it never clobbering an existing
-        // row), so for a row that already exists the pushed description and
-        // status must be applied explicitly — otherwise a re-push or a
-        // metadata-only `oak desc` sync is silently ignored.
+        // row), so for a row that already exists pushed metadata must be
+        // applied explicitly. Metadata-only pushes are narrower: `oak desc`
+        // must not let a stale open checkout reopen a server-closed branch,
+        // while `oak close` still has to close an open one.
         if let Some(bd) = &req.branch {
             let branch = Branch {
                 name: bd.name.clone(),
@@ -417,13 +418,45 @@ async fn push(
                     .map_err(|e| ServeError::bad_request(e.to_string()))?,
                 created_at: parse_ts(&bd.created_at)?,
             };
-            repo.store_branch(&branch)?;
-            if let Some(desc) = &bd.description {
-                repo.update_branch_description(&bd.name, desc)?;
-            }
-            repo.update_branch_status(&bd.name, BranchStatus::from_db_str(&bd.status))?;
-            if let Some(reason) = branch.close_reason {
-                repo.update_branch_close_reason(&bd.name, reason)?;
+            if metadata_only {
+                if let Some(current) = repo.get_branch(&bd.name)? {
+                    if let Some(desc) = &bd.description {
+                        repo.update_branch_description(&bd.name, desc)?;
+                    }
+                    match (current.status, branch.status) {
+                        (BranchStatus::Open, BranchStatus::Closed) => {
+                            repo.update_branch_status(&bd.name, BranchStatus::Closed)?;
+                            if let Some(reason) = branch.close_reason {
+                                repo.update_branch_close_reason(&bd.name, reason)?;
+                            }
+                        }
+                        (BranchStatus::Closed, BranchStatus::Closed) => {
+                            if let Some(reason) = branch.close_reason {
+                                repo.update_branch_close_reason(&bd.name, reason)?;
+                            }
+                        }
+                        (BranchStatus::Closed, BranchStatus::Open)
+                        | (BranchStatus::Open, BranchStatus::Open) => {}
+                    }
+                } else {
+                    repo.store_branch(&branch)?;
+                    if let Some(desc) = &bd.description {
+                        repo.update_branch_description(&bd.name, desc)?;
+                    }
+                    repo.update_branch_status(&bd.name, branch.status)?;
+                    if let Some(reason) = branch.close_reason {
+                        repo.update_branch_close_reason(&bd.name, reason)?;
+                    }
+                }
+            } else {
+                repo.store_branch(&branch)?;
+                if let Some(desc) = &bd.description {
+                    repo.update_branch_description(&bd.name, desc)?;
+                }
+                repo.update_branch_status(&bd.name, BranchStatus::from_db_str(&bd.status))?;
+                if let Some(reason) = branch.close_reason {
+                    repo.update_branch_close_reason(&bd.name, reason)?;
+                }
             }
         }
 
@@ -929,6 +962,15 @@ mod tests {
     }
 
     fn metadata_only_push(branch: &str, desc: &str) -> PushRequest {
+        metadata_only_push_with_status(branch, desc, "open", None)
+    }
+
+    fn metadata_only_push_with_status(
+        branch: &str,
+        desc: &str,
+        status: &str,
+        close_reason: Option<&str>,
+    ) -> PushRequest {
         PushRequest {
             expected_head: None,
             expected_branch_head: None,
@@ -937,9 +979,9 @@ mod tests {
                 name: branch.to_string(),
                 description: Some(desc.to_string()),
                 parent_branch: Some("main".to_string()),
-                status: "open".to_string(),
+                status: status.to_string(),
                 created_at: Utc::now().to_rfc3339(),
-                close_reason: None,
+                close_reason: close_reason.map(str::to_string),
             }),
             commits: Vec::new(),
             blobs: Vec::new(),
@@ -1013,5 +1055,92 @@ mod tests {
         let repo = open_for_write(&root, "oak", "oak").unwrap();
         let br = repo.get_branch("feature-y").unwrap().unwrap();
         assert_eq!(br.description.as_deref(), Some("v3"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn metadata_only_push_from_stale_open_client_does_not_reopen_closed_branch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let head = seed_branch(&root, "feature-z", "old desc");
+        {
+            let repo = open_for_write(&root, "oak", "oak").unwrap();
+            repo.update_branch_status("feature-z", BranchStatus::Closed)
+                .unwrap();
+        }
+        let base = spawn_server(root.clone()).await;
+
+        let resp: PushResponse = reqwest::Client::new()
+            .post(format!("{base}/api/oak/oak/push"))
+            .json(&metadata_only_push(
+                "feature-z",
+                "new desc from stale client",
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            resp.success,
+            "metadata-only push rejected: {}",
+            resp.message
+        );
+
+        let repo = open_for_write(&root, "oak", "oak").unwrap();
+        let br = repo.get_branch("feature-z").unwrap().unwrap();
+        assert_eq!(
+            br.description.as_deref(),
+            Some("new desc from stale client")
+        );
+        assert_eq!(
+            br.status,
+            BranchStatus::Closed,
+            "a stale desc sync must not reopen an already closed branch"
+        );
+        assert_eq!(
+            repo.get_branch_head("feature-z").unwrap(),
+            Some(head),
+            "a stale desc sync must not move a closed branch head"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn metadata_only_push_can_close_open_branch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let head = seed_branch(&root, "feature-close", "old desc");
+        let base = spawn_server(root.clone()).await;
+
+        let resp: PushResponse = reqwest::Client::new()
+            .post(format!("{base}/api/oak/oak/push"))
+            .json(&metadata_only_push_with_status(
+                "feature-close",
+                "closing desc",
+                "closed",
+                Some("stale"),
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            resp.success,
+            "metadata-only close rejected: {}",
+            resp.message
+        );
+
+        let repo = open_for_write(&root, "oak", "oak").unwrap();
+        let br = repo.get_branch("feature-close").unwrap().unwrap();
+        assert_eq!(br.description.as_deref(), Some("closing desc"));
+        assert_eq!(br.status, BranchStatus::Closed);
+        assert_eq!(br.close_reason, Some(CloseReason::Stale));
+        assert_eq!(
+            repo.get_branch_head("feature-close").unwrap(),
+            Some(head),
+            "a metadata-only close must not move the branch head"
+        );
     }
 }
