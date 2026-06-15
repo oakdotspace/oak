@@ -1014,7 +1014,9 @@ pub fn compute_changes(
     repo: &dyn Repository,
     work_tree: &Path,
 ) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
-    compute_changes_inner(repo, work_tree, true)
+    let (changes, head, branch_name, _ephemeral_blobs) =
+        compute_changes_inner(repo, work_tree, true)?;
+    Ok((changes, head, branch_name))
 }
 
 /// Compute the same working-tree change set without persisting dirty blobs.
@@ -1025,7 +1027,9 @@ pub(crate) fn compute_changes_for_status(
     repo: &dyn Repository,
     work_tree: &Path,
 ) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
-    compute_changes_inner(repo, work_tree, false)
+    let (changes, head, branch_name, _ephemeral_blobs) =
+        compute_changes_for_status_with_ephemeral(repo, work_tree)?;
+    Ok((changes, head, branch_name))
 }
 
 /// Check cleanliness using the read-only status scan. This is for callers that
@@ -1038,11 +1042,28 @@ pub fn worktree_is_clean_without_storing_blobs(
     Ok(compute_changes_for_status(repo, work_tree)?.0.is_empty())
 }
 
+pub(crate) fn compute_changes_for_status_with_ephemeral(
+    repo: &dyn Repository,
+    work_tree: &Path,
+) -> Result<(
+    Vec<FileChange>,
+    Option<Hash>,
+    Option<String>,
+    HashMap<Hash, Vec<u8>>,
+)> {
+    compute_changes_inner(repo, work_tree, false)
+}
+
 fn compute_changes_inner(
     repo: &dyn Repository,
     work_tree: &Path,
     store_misses: bool,
-) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
+) -> Result<(
+    Vec<FileChange>,
+    Option<Hash>,
+    Option<String>,
+    HashMap<Hash, Vec<u8>>,
+)> {
     let ignore = IgnorePatterns::new(work_tree)?;
 
     let scan = if store_misses {
@@ -1092,5 +1113,5 @@ fn compute_changes_inner(
         &RenameConfig::default(),
     )?;
 
-    Ok((changes, head, branch_name))
+    Ok((changes, head, branch_name, scan.ephemeral_blobs))
 }

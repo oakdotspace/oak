@@ -409,6 +409,7 @@ pub fn diff(
             &head_files,
             &changes,
             Some(5),
+            &HashMap::new(),
         )? {
             output::print_line(&line);
         }

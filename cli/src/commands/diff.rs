@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -27,8 +28,8 @@ pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool, name_only: boo
     let repo = ctx.open()?;
 
     let filters = resolve_filters(path, &work_tree, paths)?;
-    let (changes, head, _branch) =
-        super::commit::compute_changes_for_status(repo.as_ref(), &work_tree)?;
+    let (changes, head, _branch, worktree_blobs) =
+        super::commit::compute_changes_for_status_with_ephemeral(repo.as_ref(), &work_tree)?;
     // Before filtering, so a path-scoped diff still surfaces a mass drop of
     // tracked-but-now-ignored files elsewhere in the tree.
     super::commit::warn_tracked_now_ignored(
@@ -53,13 +54,25 @@ pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool, name_only: boo
     let head_files = manifest_file_map(&head_manifest);
 
     if stat {
-        for line in render_stat(repo.as_ref(), &work_tree, &head_files, &changes)? {
+        for line in render_stat_with_worktree_blobs(
+            repo.as_ref(),
+            &work_tree,
+            &head_files,
+            &changes,
+            &worktree_blobs,
+        )? {
             output::print_line(&line);
         }
         return Ok(());
     }
 
-    print_changes(repo.as_ref(), &work_tree, &head_files, &changes)
+    print_changes(
+        repo.as_ref(),
+        &work_tree,
+        &head_files,
+        &changes,
+        &worktree_blobs,
+    )
 }
 
 pub(crate) fn render_name_only(changes: &[FileChange]) -> Vec<String> {
@@ -149,7 +162,17 @@ pub(crate) fn render_stat(
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
 ) -> Result<Vec<String>> {
-    render_stat_with_limit(repo, work_tree, head_files, changes, None)
+    render_stat_with_worktree_blobs(repo, work_tree, head_files, changes, &HashMap::new())
+}
+
+fn render_stat_with_worktree_blobs(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    changes: &[FileChange],
+    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+) -> Result<Vec<String>> {
+    render_stat_with_limit(repo, work_tree, head_files, changes, None, worktree_blobs)
 }
 
 pub(crate) fn render_stat_with_limit(
@@ -158,11 +181,12 @@ pub(crate) fn render_stat_with_limit(
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
     max_rows: Option<usize>,
+    worktree_blobs: &HashMap<Hash, Vec<u8>>,
 ) -> Result<Vec<String>> {
     let mut rows = Vec::with_capacity(changes.len() + 1);
     let (mut total_added, mut total_removed) = (0usize, 0usize);
     for (index, change) in changes.iter().enumerate() {
-        let stat = stat_counts_for_change(repo, work_tree, head_files, change)?;
+        let stat = stat_counts_for_change(repo, work_tree, head_files, change, worktree_blobs)?;
         let kind = match change.change_type {
             ChangeType::Added => "A",
             ChangeType::Modified => "M",
@@ -238,11 +262,18 @@ fn print_changes(
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
+    worktree_blobs: &HashMap<Hash, Vec<u8>>,
 ) -> Result<()> {
     if io::stdout().is_terminal() {
         let mut formatted = String::new();
         for change in changes {
-            formatted.push_str(&render_change(repo, work_tree, head_files, change)?);
+            formatted.push_str(&render_change_with_worktree_blobs(
+                repo,
+                work_tree,
+                head_files,
+                change,
+                worktree_blobs,
+            )?);
             formatted.push('\n');
         }
         print_formatted(&formatted);
@@ -250,7 +281,8 @@ fn print_changes(
     }
 
     for change in changes {
-        let block = render_change(repo, work_tree, head_files, change)?;
+        let block =
+            render_change_with_worktree_blobs(repo, work_tree, head_files, change, worktree_blobs)?;
         for line in block.lines() {
             output::print_line(line);
         }
@@ -271,7 +303,8 @@ pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange
     // `oak commit` will record (honors the active project/team scope, the
     // parent-branch head walk, and counts by blob hash rather than by whether a
     // textual diff happens to render).
-    let (changes, head, _branch) = super::commit::compute_changes_for_status(repo, work_tree)?;
+    let (changes, head, _branch, worktree_blobs) =
+        super::commit::compute_changes_for_status_with_ephemeral(repo, work_tree)?;
 
     // Full head manifest, for looking up the pre-image blob of each change.
     // (The change set already restricts which paths we render.)
@@ -288,7 +321,13 @@ pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange
 
     let mut formatted = String::new();
     for change in &changes {
-        formatted.push_str(&render_change(repo, work_tree, &head_files, change)?);
+        formatted.push_str(&render_change_with_worktree_blobs(
+            repo,
+            work_tree,
+            &head_files,
+            change,
+            &worktree_blobs,
+        )?);
         formatted.push('\n');
     }
     Ok((changes, formatted))
@@ -309,8 +348,24 @@ pub(crate) fn render_change(
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
 ) -> Result<String> {
+    render_change_with_worktree_blobs(repo, work_tree, head_files, change, &HashMap::new())
+}
+
+fn render_change_with_worktree_blobs(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    change: &FileChange,
+    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+) -> Result<String> {
     let mut block = String::new();
-    for line in render_change_lines(repo, work_tree, head_files, change)? {
+    for line in render_change_lines_with_worktree_blobs(
+        repo,
+        work_tree,
+        head_files,
+        change,
+        worktree_blobs,
+    )? {
         block.push_str(&output::format_diff_line(&line));
         block.push('\n');
     }
@@ -328,8 +383,9 @@ fn stat_counts_for_change(
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
+    worktree_blobs: &HashMap<Hash, Vec<u8>>,
 ) -> Result<StatCounts> {
-    let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change)?;
+    let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change, worktree_blobs)?;
     if oak_core::binary_or_large_notice(&change.path, &old_bytes, &new_bytes).is_some() {
         return Ok(StatCounts {
             added: 0,
@@ -358,28 +414,52 @@ fn stat_counts_for_change(
     })
 }
 
-fn change_bytes(
+fn change_bytes<'a>(
     repo: &dyn Repository,
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+    worktree_blobs: &'a HashMap<Hash, Vec<u8>>,
+) -> Result<(Cow<'a, [u8]>, Cow<'a, [u8]>)> {
     let path = &change.path;
+    let current_bytes = || -> Result<Cow<'a, [u8]>> {
+        if let Some(hash) = &change.new_blob_hash {
+            if let Some(bytes) = worktree_blobs.get(hash) {
+                return Ok(Cow::Borrowed(bytes.as_slice()));
+            }
+        }
+        Ok(Cow::Owned(read_worktree_bytes(work_tree, path)?))
+    };
     match change.change_type {
-        ChangeType::Added => Ok((Vec::new(), read_worktree_bytes(work_tree, path)?)),
+        ChangeType::Added => Ok((Cow::Borrowed(&[]), current_bytes()?)),
         ChangeType::Deleted => Ok((
-            old_bytes_for(repo, head_files, path, &change.old_blob_hash)?,
-            Vec::new(),
+            Cow::Owned(old_bytes_for(
+                repo,
+                head_files,
+                path,
+                &change.old_blob_hash,
+            )?),
+            Cow::Borrowed(&[]),
         )),
         ChangeType::Modified => Ok((
-            old_bytes_for(repo, head_files, path, &change.old_blob_hash)?,
-            read_worktree_bytes(work_tree, path)?,
+            Cow::Owned(old_bytes_for(
+                repo,
+                head_files,
+                path,
+                &change.old_blob_hash,
+            )?),
+            current_bytes()?,
         )),
         ChangeType::Renamed => {
             let old_path = change.old_path.as_deref().unwrap_or(path);
             Ok((
-                old_bytes_for(repo, head_files, old_path, &change.old_blob_hash)?,
-                read_worktree_bytes(work_tree, path)?,
+                Cow::Owned(old_bytes_for(
+                    repo,
+                    head_files,
+                    old_path,
+                    &change.old_blob_hash,
+                )?),
+                current_bytes()?,
             ))
         }
     }
@@ -425,8 +505,18 @@ pub(crate) fn render_change_lines(
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
 ) -> Result<Vec<String>> {
+    render_change_lines_with_worktree_blobs(repo, work_tree, head_files, change, &HashMap::new())
+}
+
+fn render_change_lines_with_worktree_blobs(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    change: &FileChange,
+    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+) -> Result<Vec<String>> {
     let path = &change.path;
-    let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change)?;
+    let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change, worktree_blobs)?;
     let rename_header = match change.change_type {
         ChangeType::Renamed => {
             let old_path = change.old_path.as_deref().unwrap_or(path);
@@ -541,9 +631,29 @@ pub(crate) fn build_entries(
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
 ) -> Result<Vec<FileEntry>> {
+    build_entries_with_worktree_blobs(repo, work_tree, head_files, changes, &HashMap::new())
+}
+
+fn build_entries_with_worktree_blobs(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    changes: &[FileChange],
+    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+) -> Result<Vec<FileEntry>> {
     let mut entries = Vec::with_capacity(changes.len());
     for change in changes {
-        let lines = render_change_lines(repo, work_tree, head_files, change)?;
+        let lines = if worktree_blobs.is_empty() {
+            render_change_lines(repo, work_tree, head_files, change)?
+        } else {
+            render_change_lines_with_worktree_blobs(
+                repo,
+                work_tree,
+                head_files,
+                change,
+                worktree_blobs,
+            )?
+        };
         let display_path = match (change.change_type, &change.old_path) {
             (ChangeType::Renamed, Some(old)) => format!("{old} -> {}", change.path),
             _ => change.path.clone(),
@@ -575,8 +685,8 @@ pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
     // Same authoritative change set + pre-image lookup `render` builds,
     // restricted to the user's paths exactly like the printed diff.
     let filters = resolve_filters(path, &work_tree, paths)?;
-    let (changes, head, _branch) =
-        super::commit::compute_changes_for_status(repo.as_ref(), &work_tree)?;
+    let (changes, head, _branch, worktree_blobs) =
+        super::commit::compute_changes_for_status_with_ephemeral(repo.as_ref(), &work_tree)?;
     // Emitted before the alt-screen TUI takes over; the terminal shows it
     // again once the browser exits.
     super::commit::warn_tracked_now_ignored(
@@ -592,7 +702,13 @@ pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
     let head_manifest = head_manifest_for(repo.as_ref(), &head)?;
     let head_files = manifest_file_map(&head_manifest);
 
-    let entries = build_entries(repo.as_ref(), &work_tree, &head_files, &changes)?;
+    let entries = build_entries_with_worktree_blobs(
+        repo.as_ref(),
+        &work_tree,
+        &head_files,
+        &changes,
+        &worktree_blobs,
+    )?;
     run_tui_entries(entries, "working tree")
 }
 
@@ -606,8 +722,8 @@ fn run_stat_with_row_limit(
     let repo = ctx.open()?;
 
     let filters = resolve_filters(path, &work_tree, paths)?;
-    let (changes, head, _branch) =
-        super::commit::compute_changes_for_status(repo.as_ref(), &work_tree)?;
+    let (changes, head, _branch, worktree_blobs) =
+        super::commit::compute_changes_for_status_with_ephemeral(repo.as_ref(), &work_tree)?;
     super::commit::warn_tracked_now_ignored(
         &changes,
         &work_tree,
@@ -621,8 +737,14 @@ fn run_stat_with_row_limit(
 
     let head_manifest = head_manifest_for(repo.as_ref(), &head)?;
     let head_files = manifest_file_map(&head_manifest);
-    for line in render_stat_with_limit(repo.as_ref(), &work_tree, &head_files, &changes, max_rows)?
-    {
+    for line in render_stat_with_limit(
+        repo.as_ref(),
+        &work_tree,
+        &head_files,
+        &changes,
+        max_rows,
+        &worktree_blobs,
+    )? {
         output::print_line(&line);
     }
     Ok(())
@@ -1133,6 +1255,8 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oak_core::SqliteRepository;
+    use tempfile::TempDir;
 
     fn change(path: &str, old_path: Option<&str>) -> FileChange {
         FileChange {
@@ -1193,5 +1317,38 @@ mod tests {
         // `oak diff .` from the repo root resolves to the empty repo-relative
         // path, which matches everything.
         assert_eq!(filter_changes(changes, &[String::new()]).len(), 2);
+    }
+
+    #[test]
+    fn render_change_uses_ephemeral_worktree_bytes_without_rereading_disk() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let new_bytes = b"line one\nline two\n".to_vec();
+        let new_hash = oak_core::hash_bytes(&new_bytes);
+        let change = FileChange {
+            path: "tracked.txt".to_string(),
+            change_type: ChangeType::Added,
+            old_path: None,
+            old_blob_hash: None,
+            new_blob_hash: Some(new_hash.clone()),
+            old_mode: None,
+            new_mode: None,
+        };
+        let mut worktree_blobs = HashMap::new();
+        worktree_blobs.insert(new_hash, new_bytes);
+
+        let lines = render_change_lines_with_worktree_blobs(
+            &repo,
+            temp.path(),
+            &HashMap::new(),
+            &change,
+            &worktree_blobs,
+        )
+        .unwrap();
+
+        assert!(
+            lines.iter().any(|line| line == "+line two"),
+            "diff should reuse the scan's worktree bytes instead of rereading a missing file: {lines:?}"
+        );
     }
 }

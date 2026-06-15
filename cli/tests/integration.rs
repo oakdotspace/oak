@@ -2890,6 +2890,64 @@ fn test_status_does_not_store_dirty_file_blob() {
 }
 
 #[test]
+fn test_read_only_diff_never_leaves_stat_cache_pointing_at_missing_blob() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    let clean_content = "clean\n";
+    let dirty_content = "dirty content that stays read-only until commit\n";
+    let clean_hash = oak_core::hash_bytes(clean_content.as_bytes());
+    let dirty_hash = oak_core::hash_bytes(dirty_content.as_bytes());
+
+    write_file(temp.path(), "tracked.txt", clean_content);
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let repo = open_repo(temp.path());
+    let before = repo.load_stat_cache().unwrap();
+    assert_eq!(
+        before
+            .get("tracked.txt")
+            .map(|entry| entry.blob_hash.clone()),
+        Some(clean_hash.clone()),
+        "initial commit should seed the stat cache with the committed blob"
+    );
+    assert!(repo.has_blob(&clean_hash).unwrap());
+    assert!(!repo.has_blob(&dirty_hash).unwrap());
+
+    write_file(temp.path(), "tracked.txt", dirty_content);
+    let (_changes, rendered) = oak_cli::commands::diff::render(&repo, temp.path()).unwrap();
+    assert!(
+        rendered.contains("+dirty content that stays read-only until commit"),
+        "diff should still render the dirty worktree content:\n{rendered}"
+    );
+    assert!(
+        !repo.has_blob(&dirty_hash).unwrap(),
+        "read-only diff must not persist the dirty blob"
+    );
+
+    let after_diff = repo.load_stat_cache().unwrap();
+    assert_eq!(
+        after_diff.get("tracked.txt").map(|entry| entry.blob_hash.clone()),
+        Some(clean_hash),
+        "read-only diff must not retarget the stat cache at a blob that is missing from local storage"
+    );
+
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    assert!(
+        repo.has_blob(&dirty_hash).unwrap(),
+        "commit must store the dirty blob durably"
+    );
+    let after_commit = repo.load_stat_cache().unwrap();
+    assert_eq!(
+        after_commit
+            .get("tracked.txt")
+            .map(|entry| entry.blob_hash.clone()),
+        Some(dirty_hash),
+        "commit must update the stat cache only after the blob exists locally"
+    );
+}
+
+#[test]
 fn test_read_only_clean_probe_does_not_store_dirty_file_blob() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
