@@ -1488,6 +1488,7 @@ fn branch_triage_json(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn review_json(
     branch: &str,
     against: &str,

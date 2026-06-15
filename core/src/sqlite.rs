@@ -1244,8 +1244,16 @@ impl Repository for SqliteRepository {
     }
 
     fn get_branch(&self, name: &str) -> Result<Option<Branch>> {
+        // (description, parent_branch, status, close_reason, created_at)
+        type BranchRow = (
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+        );
         let conn = self.conn.lock().unwrap();
-        let result: Option<(Option<String>, Option<String>, String, Option<String>, String)> = conn
+        let result: Option<BranchRow> = conn
             .query_row(
                 "SELECT description, parent_branch, status, close_reason, created_at FROM branches WHERE name = ?1",
                 params![name],

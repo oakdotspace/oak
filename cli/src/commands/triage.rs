@@ -356,6 +356,7 @@ fn contribution_state(
     Ok(ContributionState::Contributes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recommend_action(
     branch: &str,
     contribution: ContributionState,
@@ -634,6 +635,7 @@ pub async fn remote_branch_triage_json(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_branch_rows(
     repo: &dyn Repository,
     branches: &[(String, Option<String>)],
@@ -872,6 +874,7 @@ pub fn parse_analysis_depth(value: &str) -> Result<AnalysisDepth> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_branch_triage_command(
     path: &Path,
     rt: &tokio::runtime::Runtime,

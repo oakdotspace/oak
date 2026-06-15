@@ -360,6 +360,7 @@ pub fn checkout_progress_state(ctx: &crate::resolve::RepoContext) -> CheckoutPro
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn checkout_next_commands(
     finish_eligible: bool,
     in_progress: bool,
