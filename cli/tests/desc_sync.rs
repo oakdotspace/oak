@@ -162,7 +162,7 @@ async fn close_syncs_to_server_as_metadata_only_push() {
     repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
 
     oak_cli::output::begin_capture();
-    oak_cli::commands::branch::close_branch(temp.path(), "tester-b1")
+    oak_cli::commands::branch::close_branch(temp.path(), "tester-b1", None)
         .await
         .unwrap();
     let captured = oak_cli::output::end_capture();
@@ -197,7 +197,7 @@ async fn close_sync_rejection_warns_and_keeps_local_update() {
     repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
 
     oak_cli::output::begin_capture();
-    oak_cli::commands::branch::close_branch(temp.path(), "tester-b1")
+    oak_cli::commands::branch::close_branch(temp.path(), "tester-b1", None)
         .await
         .unwrap();
     let captured = oak_cli::output::end_capture();

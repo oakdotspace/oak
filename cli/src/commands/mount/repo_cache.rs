@@ -82,6 +82,7 @@ fn branch_row_for(commit: &oak_core::Commit) -> Branch {
         description: None,
         parent_branch: None,
         status: BranchStatus::Open,
+        close_reason: None,
         created_at: Utc::now(),
     }
 }

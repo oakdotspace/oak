@@ -43,7 +43,7 @@ use oak_core::protocol::{
 };
 use oak_core::{
     collect_tree_objects, reassemble_chunks, Blob, Branch, BranchStatus, ChangeType, ChunkInfo,
-    Commit, FileChange, Hash, OakError, Repository, Result, SqliteRepository, Tree,
+    CloseReason, Commit, FileChange, Hash, OakError, Repository, Result, SqliteRepository, Tree,
 };
 
 /// Shared server state. Cheap to clone (a path + an `Arc`), as axum requires.
@@ -217,6 +217,7 @@ fn branch_to_pull(b: &Branch) -> BranchPullData {
         parent_branch: b.parent_branch.clone(),
         status: b.status.to_string(),
         created_at: b.created_at.to_rfc3339(),
+        close_reason: b.close_reason.map(|r| r.as_str().to_string()),
     }
 }
 
@@ -408,6 +409,12 @@ async fn push(
                 description: bd.description.clone(),
                 parent_branch: bd.parent_branch.clone(),
                 status: BranchStatus::from_db_str(&bd.status),
+                close_reason: bd
+                    .close_reason
+                    .as_deref()
+                    .map(CloseReason::parse)
+                    .transpose()
+                    .map_err(|e| ServeError::bad_request(e.to_string()))?,
                 created_at: parse_ts(&bd.created_at)?,
             };
             repo.store_branch(&branch)?;
@@ -415,6 +422,9 @@ async fn push(
                 repo.update_branch_description(&bd.name, desc)?;
             }
             repo.update_branch_status(&bd.name, BranchStatus::from_db_str(&bd.status))?;
+            if let Some(reason) = branch.close_reason {
+                repo.update_branch_close_reason(&bd.name, reason)?;
+            }
         }
 
         // Tree objects.
@@ -929,6 +939,7 @@ mod tests {
                 parent_branch: Some("main".to_string()),
                 status: "open".to_string(),
                 created_at: Utc::now().to_rfc3339(),
+                close_reason: None,
             }),
             commits: Vec::new(),
             blobs: Vec::new(),

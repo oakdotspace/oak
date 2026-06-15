@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use oak_core::{Branch, BranchStatus, MetadataKey, OakError, Repository, Result, SqliteRepository};
+use oak_core::{
+    Branch, BranchStatus, CloseReason, MetadataKey, OakError, Repository, Result, SqliteRepository,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::output;
@@ -183,10 +185,13 @@ pub fn show_current_branch(path: &Path) -> Result<()> {
 }
 
 /// List all branches as one JSON document on stdout.
-pub fn list_branches_json(path: &Path) -> Result<()> {
+pub fn list_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
-    let branches = branch_json_rows(repo.as_ref())?;
+    let mut branches = branch_json_rows(repo.as_ref())?;
+    if let Some(status) = status {
+        branches.retain(|branch| branch.status == status);
+    }
     output::print_json(&branches)
 }
 
@@ -212,18 +217,48 @@ pub async fn list_remote_branches_json(path: &Path, status: Option<&str>) -> Res
 ///
 /// If the repo is linked to a remote, best-effort sync the branch row so the
 /// server sees the status-only change even when there are no commits to push.
-pub async fn close_branch(path: &Path, name: &str) -> Result<()> {
+pub async fn close_branch(
+    path: &Path,
+    name: &str,
+    close_reason: Option<CloseReason>,
+) -> Result<()> {
+    close_branch_inner(path, name, close_reason, false).await
+}
+
+/// Close a local branch and emit machine-readable JSON.
+pub async fn close_branch_json(
+    path: &Path,
+    name: &str,
+    close_reason: Option<CloseReason>,
+) -> Result<()> {
+    close_branch_inner(path, name, close_reason, true).await
+}
+
+async fn close_branch_inner(
+    path: &Path,
+    name: &str,
+    close_reason: Option<CloseReason>,
+    json: bool,
+) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
 
-    // Verify branch exists
     let _br = repo
         .get_branch(name)?
         .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
 
-    repo.update_branch_status(name, BranchStatus::Closed)?;
+    repo.close_branch(name, close_reason)?;
 
-    output::success(&format!("Closed branch '{name}'"));
+    if json {
+        output::print_json(&close_branch_json_payload(
+            name,
+            close_reason,
+            false,
+            repo.get_current_branch_name()?,
+        ))?;
+    } else {
+        output::success(&format!("Closed branch '{name}'"));
+    }
 
     sync_branch_metadata_to_server(
         repo.as_ref(),
@@ -241,23 +276,31 @@ pub async fn close_branch(path: &Path, name: &str) -> Result<()> {
 /// This mirrors the remote branch row into local metadata so the existing
 /// metadata-only push path can sync the closed status. It intentionally does
 /// not set the current branch, HEAD, or materialize files.
-pub async fn close_remote_branch_json(path: &Path, name: &str) -> Result<()> {
+pub async fn close_remote_branch_json(
+    path: &Path,
+    name: &str,
+    close_reason: Option<CloseReason>,
+) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     let remote = RemoteIdentity::from_repo(&repo)?;
     let mut branches = fetch_remote_branches(&remote).await?;
-    store_remote_branch_metadata(&repo, &mut branches, name, Some(BranchStatus::Closed))?;
+    store_remote_branch_metadata(
+        &repo,
+        &mut branches,
+        name,
+        Some(BranchStatus::Closed),
+        close_reason,
+    )?;
 
     push_branch_metadata(&repo, &remote, name, "couldn't close remote branch").await?;
 
-    output::print_json(&serde_json::json!({
-        "schema_version": crate::work_state::SCHEMA_VERSION,
-        "branch": name,
-        "status": "closed",
-        "remote": true,
-        "current_branch": repo.get_current_branch_name()?,
-        "recommended_next_commands": ["oak branch list --remote --status open --json"]
-    }))
+    output::print_json(&close_branch_json_payload(
+        name,
+        close_reason,
+        true,
+        repo.get_current_branch_name()?,
+    ))
 }
 
 /// Show detailed information about a branch
@@ -293,6 +336,12 @@ pub fn show_branch(path: &Path, name: &str) -> Result<()> {
 
     if let Some(ref parent) = br.parent_branch {
         output::detail("parent:", parent);
+    }
+
+    if br.status == BranchStatus::Closed {
+        if let Some(reason) = br.close_reason {
+            output::detail("close reason:", reason.as_str());
+        }
     }
 
     output::detail(
@@ -413,7 +462,30 @@ fn branch_json_row(
         head,
         description: branch.description,
         status: branch.status.as_str().to_string(),
+        close_reason: branch.close_reason.map(|r| r.as_str().to_string()),
         created_at: branch.created_at.to_rfc3339(),
+    })
+}
+
+fn close_branch_json_payload(
+    name: &str,
+    close_reason: Option<CloseReason>,
+    remote: bool,
+    current_branch: Option<String>,
+) -> serde_json::Value {
+    let list_cmd = if remote {
+        "oak branch list --remote --status open --json"
+    } else {
+        "oak branch list --status closed --json"
+    };
+    serde_json::json!({
+        "schema_version": crate::work_state::SCHEMA_VERSION,
+        "branch": name,
+        "status": "closed",
+        "close_reason": close_reason.map(|r| r.as_str()),
+        "remote": remote,
+        "current_branch": current_branch,
+        "recommended_next_commands": [list_cmd]
     })
 }
 
@@ -462,6 +534,8 @@ pub(crate) struct RemoteBranchData {
     pub status: String,
     #[serde(default)]
     pub created_at: Option<String>,
+    #[serde(default)]
+    pub close_reason: Option<String>,
 }
 
 fn default_branch_status() -> String {
@@ -481,6 +555,8 @@ struct RemoteBranchJson {
     description: Option<String>,
     parent_branch: Option<String>,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    close_reason: Option<String>,
     created_at: Option<String>,
     current: bool,
     remote: bool,
@@ -495,6 +571,7 @@ impl From<RemoteBranchData> for RemoteBranchJson {
             description: branch.description,
             parent_branch: branch.parent_branch,
             status: branch.status,
+            close_reason: branch.close_reason,
             created_at: branch.created_at,
             current: false,
             remote: true,
@@ -533,6 +610,7 @@ pub(crate) fn store_remote_branch_metadata(
     branches: &mut [RemoteBranchData],
     branch_name: &str,
     status_override: Option<BranchStatus>,
+    close_reason_override: Option<CloseReason>,
 ) -> Result<()> {
     branches.sort_by_key(|branch| {
         if branch.name == branch_name {
@@ -564,11 +642,31 @@ pub(crate) fn store_remote_branch_metadata(
         } else {
             branch.parent_branch.clone()
         };
+        let close_reason = if branch.name == branch_name {
+            close_reason_override.or_else(|| {
+                branch
+                    .close_reason
+                    .as_deref()
+                    .map(CloseReason::parse)
+                    .transpose()
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            branch
+                .close_reason
+                .as_deref()
+                .map(CloseReason::parse)
+                .transpose()
+                .ok()
+                .flatten()
+        };
         repo.store_branch(&Branch {
             name: branch.name.clone(),
             description: branch.description.clone(),
             parent_branch,
             status,
+            close_reason,
             created_at,
         })?;
         if let Some(head) = branch.head.as_deref() {
@@ -582,6 +680,9 @@ pub(crate) fn store_remote_branch_metadata(
 
     if repo.get_branch(branch_name)?.is_none() {
         return Err(OakError::BranchNotFound(branch_name.to_string()));
+    }
+    if status_override == Some(BranchStatus::Closed) {
+        repo.close_branch(branch_name, close_reason_override)?;
     }
     Ok(())
 }

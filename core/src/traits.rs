@@ -157,6 +157,25 @@ pub trait Repository: Send + Sync {
     fn get_branch(&self, name: &str) -> Result<Option<Branch>>;
     fn list_branches(&self) -> Result<Vec<Branch>>;
     fn update_branch_status(&self, name: &str, status: BranchStatus) -> Result<()>;
+    /// Close a branch and optionally record an explicit close reason.
+    fn close_branch(&self, name: &str, close_reason: Option<crate::CloseReason>) -> Result<()> {
+        self.update_branch_status(name, BranchStatus::Closed)?;
+        if let Some(reason) = close_reason {
+            self.update_branch_close_reason(name, reason)?;
+        }
+        Ok(())
+    }
+    fn update_branch_close_reason(
+        &self,
+        name: &str,
+        close_reason: crate::CloseReason,
+    ) -> Result<()> {
+        let _ = (name, close_reason);
+        Err(crate::OakError::Unsupported {
+            backend: "default",
+            op: "update_branch_close_reason",
+        })
+    }
     fn update_branch_description(&self, name: &str, description: &str) -> Result<()>;
     fn rename_branch(&self, old_name: &str, new_name: &str) -> Result<()> {
         let _ = (old_name, new_name);

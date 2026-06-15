@@ -480,6 +480,8 @@ pub struct BranchJson {
     pub head: Option<String>,
     pub description: Option<String>,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_reason: Option<String>,
     pub created_at: String,
     pub current: bool,
 }

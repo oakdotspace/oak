@@ -5,8 +5,9 @@ use std::sync::Mutex;
 
 use crate::hash::hash_bytes;
 use crate::{
-    Blob, Branch, BranchStatus, ChangeType, ChunkInfo, Commit, FileChange, FileMode, Hash,
-    Manifest, ManifestEntry, MetadataKey, OakError, Result, Tag, Tree, TreeEntry, TreeEntryKind,
+    Blob, Branch, BranchStatus, ChangeType, ChunkInfo, CloseReason, Commit, FileChange, FileMode,
+    Hash, Manifest, ManifestEntry, MetadataKey, OakError, Result, Tag, Tree, TreeEntry,
+    TreeEntryKind,
 };
 
 use crate::traits::{BlobSource, Repository, StatCacheEntry};
@@ -27,6 +28,8 @@ const MIGRATION_0007_BLOBS_CODEC: &str = include_str!("migrations/sqlite/0007_bl
 const MIGRATION_0008_TREES_CONTENT: &str = include_str!("migrations/sqlite/0008_trees_content.sql");
 const MIGRATION_0009_RELAX_BLOB_CHUNKS_FK: &str =
     include_str!("migrations/sqlite/0009_relax_blob_chunks_fk.sql");
+const MIGRATION_0010_BRANCH_CLOSE_REASON: &str =
+    include_str!("migrations/sqlite/0010_branch_close_reason.sql");
 
 /// SQLite-backed repository for local storage
 pub struct SqliteRepository {
@@ -95,6 +98,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0009_relax_blob_chunks_fk",
         sql: MIGRATION_0009_RELAX_BLOB_CHUNKS_FK,
+        required: true,
+    },
+    Migration {
+        version: "0010_branch_close_reason",
+        sql: MIGRATION_0010_BRANCH_CLOSE_REASON,
         required: true,
     },
 ];
@@ -282,6 +290,7 @@ fn migration_already_applied(version: &str, conn: &Connection) -> Result<bool> {
         // with "duplicate column name" and block opening the repo.
         "0007_blobs_codec" => column_exists(conn, "blobs", "codec"),
         "0008_trees_content" => column_exists(conn, "trees", "content"),
+        "0010_branch_close_reason" => column_exists(conn, "branches", "close_reason"),
         _ => Ok(false),
     }
 }
@@ -1189,15 +1198,44 @@ impl Repository for SqliteRepository {
 
     // --- Branch operations ---
 
+    fn close_branch(&self, name: &str, close_reason: Option<crate::CloseReason>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE branches SET status = ?1, close_reason = ?2 WHERE name = ?3",
+            params![
+                BranchStatus::Closed.as_str(),
+                close_reason.map(|r| r.as_str()),
+                name,
+            ],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn update_branch_close_reason(
+        &self,
+        name: &str,
+        close_reason: crate::CloseReason,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE branches SET close_reason = ?1 WHERE name = ?2",
+            params![close_reason.as_str(), name],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     fn store_branch(&self, branch: &Branch) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR IGNORE INTO branches (name, description, parent_branch, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR IGNORE INTO branches (name, description, parent_branch, status, close_reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 branch.name,
                 branch.description,
                 branch.parent_branch,
                 branch.status.as_str(),
+                branch.close_reason.map(|r| r.as_str()),
                 branch.created_at.to_rfc3339(),
             ],
         )
@@ -1207,18 +1245,22 @@ impl Repository for SqliteRepository {
 
     fn get_branch(&self, name: &str) -> Result<Option<Branch>> {
         let conn = self.conn.lock().unwrap();
-        let result: Option<(Option<String>, Option<String>, String, String)> = conn
+        let result: Option<(Option<String>, Option<String>, String, Option<String>, String)> = conn
             .query_row(
-                "SELECT description, parent_branch, status, created_at FROM branches WHERE name = ?1",
+                "SELECT description, parent_branch, status, close_reason, created_at FROM branches WHERE name = ?1",
                 params![name],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()
             .map_err(|e| OakError::Database(e.to_string()))?;
 
         match result {
-            Some((description, parent_branch, status_str, created_at_str)) => {
+            Some((description, parent_branch, status_str, close_reason_str, created_at_str)) => {
                 let status = BranchStatus::from_db_str(&status_str);
+                let close_reason = close_reason_str
+                    .as_deref()
+                    .map(CloseReason::parse)
+                    .transpose()?;
                 let created_at = chrono::DateTime::parse_from_rfc3339(&created_at_str)
                     .map_err(|e| OakError::Database(e.to_string()))?
                     .with_timezone(&chrono::Utc);
@@ -1227,6 +1269,7 @@ impl Repository for SqliteRepository {
                     description,
                     parent_branch,
                     status,
+                    close_reason,
                     created_at,
                 }))
             }
@@ -1237,7 +1280,7 @@ impl Repository for SqliteRepository {
     fn list_branches(&self) -> Result<Vec<Branch>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT name, description, parent_branch, status, created_at FROM branches ORDER BY created_at ASC")
+            .prepare("SELECT name, description, parent_branch, status, close_reason, created_at FROM branches ORDER BY created_at ASC")
             .map_err(|e| OakError::Database(e.to_string()))?;
 
         let branches = stmt
@@ -1246,8 +1289,16 @@ impl Repository for SqliteRepository {
                 let description: Option<String> = row.get(1)?;
                 let parent_branch: Option<String> = row.get(2)?;
                 let status_str: String = row.get(3)?;
-                let created_at_str: String = row.get(4)?;
-                Ok((name, description, parent_branch, status_str, created_at_str))
+                let close_reason_str: Option<String> = row.get(4)?;
+                let created_at_str: String = row.get(5)?;
+                Ok((
+                    name,
+                    description,
+                    parent_branch,
+                    status_str,
+                    close_reason_str,
+                    created_at_str,
+                ))
             })
             .map_err(|e| OakError::Database(e.to_string()))?
             .collect::<std::result::Result<Vec<_>, _>>()
@@ -1256,8 +1307,19 @@ impl Repository for SqliteRepository {
         branches
             .into_iter()
             .map(
-                |(name, description, parent_branch, status_str, created_at_str)| {
+                |(
+                    name,
+                    description,
+                    parent_branch,
+                    status_str,
+                    close_reason_str,
+                    created_at_str,
+                )| {
                     let status = BranchStatus::from_db_str(&status_str);
+                    let close_reason = close_reason_str
+                        .as_deref()
+                        .map(CloseReason::parse)
+                        .transpose()?;
                     let created_at = chrono::DateTime::parse_from_rfc3339(&created_at_str)
                         .map_err(|e| OakError::Database(e.to_string()))?
                         .with_timezone(&chrono::Utc);
@@ -1266,6 +1328,7 @@ impl Repository for SqliteRepository {
                         description,
                         parent_branch,
                         status,
+                        close_reason,
                         created_at,
                     })
                 },
@@ -1338,8 +1401,8 @@ impl Repository for SqliteRepository {
         // Insert-before-update keeps FK semantics correct if foreign_keys are
         // ever turned on; the order below is safe with FKs OFF too.
         tx.execute(
-            "INSERT INTO branches (name, description, parent_branch, status, created_at) \
-             SELECT ?1, description, parent_branch, status, created_at FROM branches WHERE name = ?2",
+            "INSERT INTO branches (name, description, parent_branch, status, close_reason, created_at) \
+             SELECT ?1, description, parent_branch, status, close_reason, created_at FROM branches WHERE name = ?2",
             params![new_name, old_name],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
@@ -1431,12 +1494,13 @@ impl Repository for SqliteRepository {
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         tx.execute(
-            "INSERT OR IGNORE INTO branches (name, description, parent_branch, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR IGNORE INTO branches (name, description, parent_branch, status, close_reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 new_branch.name,
                 new_branch.description,
                 new_branch.parent_branch,
                 new_branch.status.as_str(),
+                new_branch.close_reason.map(|r| r.as_str()),
                 new_branch.created_at.to_rfc3339(),
             ],
         )

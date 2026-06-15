@@ -515,9 +515,21 @@ async fn prepare_remote_branch_review(path: &Path, branch: &str, against: &str) 
         &heads,
     )
     .await?;
-    crate::commands::branch::store_remote_branch_metadata(&repo, &mut branches, branch, None)?;
+    crate::commands::branch::store_remote_branch_metadata(
+        &repo,
+        &mut branches,
+        branch,
+        None,
+        None,
+    )?;
     if against != branch && branches.iter().any(|candidate| candidate.name == against) {
-        crate::commands::branch::store_remote_branch_metadata(&repo, &mut branches, against, None)?;
+        crate::commands::branch::store_remote_branch_metadata(
+            &repo,
+            &mut branches,
+            against,
+            None,
+            None,
+        )?;
     }
     Ok(())
 }

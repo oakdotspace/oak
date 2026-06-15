@@ -627,6 +627,36 @@ fn validate_commit_field(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Explicit audit reason recorded when a branch is closed via `oak close`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseReason {
+    Superseded,
+    Stale,
+    Duplicate,
+}
+
+impl CloseReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CloseReason::Superseded => "superseded",
+            CloseReason::Stale => "stale",
+            CloseReason::Duplicate => "duplicate",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "superseded" => Ok(CloseReason::Superseded),
+            "stale" => Ok(CloseReason::Stale),
+            "duplicate" => Ok(CloseReason::Duplicate),
+            _ => Err(OakError::InvalidArgument(format!(
+                "invalid close reason '{s}'; expected superseded, stale, or duplicate"
+            ))),
+        }
+    }
+}
+
 /// Status of a branch
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BranchStatus {
@@ -667,6 +697,9 @@ pub struct Branch {
     pub description: Option<String>,
     pub parent_branch: Option<String>,
     pub status: BranchStatus,
+    /// User/agent-provided close reason; never inferred from prose.
+    #[serde(default)]
+    pub close_reason: Option<CloseReason>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -678,6 +711,7 @@ impl Branch {
             description,
             parent_branch,
             status: BranchStatus::Open,
+            close_reason: None,
             created_at: Utc::now(),
         }
     }

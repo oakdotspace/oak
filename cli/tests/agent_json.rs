@@ -1184,14 +1184,124 @@ async fn close_remote_branch_json_does_not_switch_checkout() {
 
     let closed = json_stdout(&oak(
         dir,
-        &["close", "remote-feature", "--remote", "--json"],
+        &[
+            "close",
+            "remote-feature",
+            "--remote",
+            "--reason",
+            "superseded",
+            "--json",
+        ],
     ));
 
     assert_eq!(closed["schema_version"], 1);
     assert_eq!(closed["branch"], "remote-feature");
     assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["close_reason"], "superseded");
     assert_eq!(closed["remote"], true);
     assert_eq!(current_branch(dir), original_branch);
+
+    let show = json_stdout(&oak(dir, &["branch", "show", "remote-feature", "--json"]));
+    assert_eq!(show["status"], "closed");
+    assert_eq!(show["close_reason"], "superseded");
+}
+
+#[test]
+fn close_local_branch_json_persists_reason_in_list_and_show() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let original_branch = current_branch(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-close-reason"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "feature work\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    assert!(oak(dir, &["switch", &original_branch, "--clean"])
+        .status
+        .success());
+
+    let closed = json_stdout(&oak(
+        dir,
+        &[
+            "close",
+            "feature-close-reason",
+            "--reason",
+            "stale",
+            "--json",
+        ],
+    ));
+    assert_eq!(closed["schema_version"], 1);
+    assert_eq!(closed["branch"], "feature-close-reason");
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["close_reason"], "stale");
+    assert_eq!(closed["remote"], false);
+
+    let listed = json_stdout(&oak(
+        dir,
+        &["branch", "list", "--status", "closed", "--json"],
+    ))
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|branch| branch["name"] == "feature-close-reason")
+    .expect("closed branch should appear in filtered list")
+    .clone();
+    assert_eq!(listed["status"], "closed");
+    assert_eq!(listed["close_reason"], "stale");
+
+    let show = json_stdout(&oak(
+        dir,
+        &["branch", "show", "feature-close-reason", "--json"],
+    ));
+    assert_eq!(show["status"], "closed");
+    assert_eq!(show["close_reason"], "stale");
+}
+
+#[test]
+fn close_without_reason_still_works_and_omits_close_reason() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let original_branch = current_branch(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-no-reason"])
+        .status
+        .success());
+    assert!(oak(dir, &["switch", &original_branch, "--clean"])
+        .status
+        .success());
+
+    assert!(oak(dir, &["close", "feature-no-reason"]).status.success());
+
+    let show = json_stdout(&oak(
+        dir,
+        &["branch", "show", "feature-no-reason", "--json"],
+    ));
+    assert_eq!(show["status"], "closed");
+    assert!(show.get("close_reason").is_none());
+}
+
+#[test]
+fn close_invalid_reason_exits_usage_error() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let original_branch = current_branch(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-bad-reason"])
+        .status
+        .success());
+    assert!(oak(dir, &["switch", &original_branch, "--clean"])
+        .status
+        .success());
+
+    let out = oak(
+        dir,
+        &[
+            "close",
+            "feature-bad-reason",
+            "--reason",
+            "merged",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]

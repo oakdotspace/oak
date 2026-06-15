@@ -46,6 +46,8 @@ struct BranchPullData {
     parent_branch: Option<String>,
     status: String,
     created_at: String,
+    #[serde(default)]
+    close_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -765,6 +767,11 @@ async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) 
             description: br_data.description.clone(),
             parent_branch: br_data.parent_branch.clone(),
             status,
+            close_reason: br_data
+                .close_reason
+                .as_deref()
+                .map(oak_core::CloseReason::parse)
+                .transpose()?,
             created_at,
         };
         repo.store_branch(&br)?;
@@ -783,6 +790,11 @@ async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) 
             description: br_data.description.clone(),
             parent_branch: br_data.parent_branch.clone(),
             status,
+            close_reason: br_data
+                .close_reason
+                .as_deref()
+                .map(oak_core::CloseReason::parse)
+                .transpose()?,
             created_at,
         };
         repo.store_branch(&br)?;

@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use oak_core::{
-    reassemble_chunks, Blob, Branch, BranchStatus, ChangeType, ChunkInfo, Commit, FileChange, Hash,
-    Manifest, MetadataKey, OakError, Result,
+    reassemble_chunks, Blob, Branch, BranchStatus, ChangeType, ChunkInfo, CloseReason, Commit,
+    FileChange, Hash, Manifest, MetadataKey, OakError, Result,
 };
 use oak_core::{Repository, SqliteRepository};
 use tokio::sync::Semaphore;
@@ -982,6 +982,11 @@ pub async fn pull_async(
             description: br_data.description.clone(),
             parent_branch: br_data.parent_branch.clone(),
             status,
+            close_reason: br_data
+                .close_reason
+                .as_deref()
+                .map(CloseReason::parse)
+                .transpose()?,
             created_at,
         };
         repo.store_branch(&br)?;
@@ -1039,6 +1044,11 @@ pub async fn pull_async(
             description: br_data.description.clone(),
             parent_branch: br_data.parent_branch.clone(),
             status,
+            close_reason: br_data
+                .close_reason
+                .as_deref()
+                .map(CloseReason::parse)
+                .transpose()?,
             created_at,
         };
         repo.store_branch(&br)?;

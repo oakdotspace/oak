@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::{
-    Blob, Branch, BranchStatus, Capabilities, ChunkInfo, Commit, FileChange, FileMode, Hash,
-    Manifest, ManifestEntry, MetadataKey, OakError, Result, Tag,
+    Blob, Branch, BranchStatus, Capabilities, ChunkInfo, CloseReason, Commit, FileChange, FileMode,
+    Hash, Manifest, ManifestEntry, MetadataKey, OakError, Result, Tag,
 };
 use gix::bstr::BString;
 use gix::ObjectId;
@@ -151,6 +151,8 @@ struct BranchMeta {
     /// "open" or "closed" — serialized as a string for forward-compat.
     #[serde(default = "default_status")]
     status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    close_reason: Option<String>,
     /// RFC3339 timestamp; omitted means "unknown" and we fall back to now-ish on read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_at: Option<String>,
@@ -185,6 +187,12 @@ impl BranchSidecar {
 
 fn meta_to_branch(name: &str, meta: &BranchMeta) -> Branch {
     let status = BranchStatus::from_db_str(&meta.status);
+    let close_reason = meta
+        .close_reason
+        .as_deref()
+        .map(CloseReason::parse)
+        .transpose()
+        .unwrap_or(None);
     let created_at = meta
         .created_at
         .as_deref()
@@ -196,6 +204,7 @@ fn meta_to_branch(name: &str, meta: &BranchMeta) -> Branch {
         description: meta.description.clone(),
         parent_branch: meta.parent_branch.clone(),
         status,
+        close_reason,
         created_at,
     }
 }
@@ -205,6 +214,7 @@ fn branch_to_meta(branch: &Branch) -> BranchMeta {
         description: branch.description.clone(),
         parent_branch: branch.parent_branch.clone(),
         status: branch.status.as_str().to_string(),
+        close_reason: branch.close_reason.map(|r| r.as_str().to_string()),
         created_at: Some(branch.created_at.to_rfc3339()),
     }
 }
@@ -582,6 +592,7 @@ impl Repository for GitRepository {
                 description: None,
                 parent_branch: None,
                 status: BranchStatus::Open,
+                close_reason: None,
                 created_at: chrono::Utc::now(),
             },
         };
@@ -608,6 +619,7 @@ impl Repository for GitRepository {
                     description: None,
                     parent_branch: None,
                     status: BranchStatus::Open,
+                    close_reason: None,
                     created_at: chrono::Utc::now(),
                 },
             };
@@ -620,6 +632,23 @@ impl Repository for GitRepository {
         let mut sidecar = BranchSidecar::load(&self.oak_sidecar_dir)?;
         let entry = sidecar.branches.entry(name.to_string()).or_default();
         entry.status = status.as_str().to_string();
+        sidecar.save(&self.oak_sidecar_dir)?;
+        Ok(())
+    }
+
+    fn close_branch(&self, name: &str, close_reason: Option<CloseReason>) -> Result<()> {
+        let mut sidecar = BranchSidecar::load(&self.oak_sidecar_dir)?;
+        let entry = sidecar.branches.entry(name.to_string()).or_default();
+        entry.status = BranchStatus::Closed.as_str().to_string();
+        entry.close_reason = close_reason.map(|r| r.as_str().to_string());
+        sidecar.save(&self.oak_sidecar_dir)?;
+        Ok(())
+    }
+
+    fn update_branch_close_reason(&self, name: &str, close_reason: CloseReason) -> Result<()> {
+        let mut sidecar = BranchSidecar::load(&self.oak_sidecar_dir)?;
+        let entry = sidecar.branches.entry(name.to_string()).or_default();
+        entry.close_reason = Some(close_reason.as_str().to_string());
         sidecar.save(&self.oak_sidecar_dir)?;
         Ok(())
     }

@@ -65,6 +65,7 @@ fn build_mount_with_remote_and_parent(
         description: None,
         parent_branch: None,
         status: BranchStatus::Open,
+        close_reason: None,
         created_at: chrono::Utc::now(),
     };
     cache.store_branch(&base).unwrap();

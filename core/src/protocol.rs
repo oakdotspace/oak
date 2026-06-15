@@ -175,6 +175,8 @@ pub struct BranchPushData {
     pub parent_branch: Option<String>,
     pub status: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_reason: Option<String>,
 }
 
 /// Push response.
@@ -219,6 +221,8 @@ pub struct BranchPullData {
     pub parent_branch: Option<String>,
     pub status: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_reason: Option<String>,
 }
 
 /// Branch rename event included in pull responses so other clones can

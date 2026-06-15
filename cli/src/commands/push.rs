@@ -253,6 +253,7 @@ pub async fn push_branch_metadata(
             parent_branch: branch.parent_branch,
             status: branch.status.to_string(),
             created_at: branch.created_at.to_rfc3339(),
+            close_reason: branch.close_reason.map(|r| r.as_str().to_string()),
         }),
         commits: Vec::new(),
         blobs: Vec::new(),
@@ -1208,6 +1209,7 @@ async fn push_async_with_endpoint(
             parent_branch: br.parent_branch,
             status: br.status.to_string(),
             created_at: br.created_at.to_rfc3339(),
+            close_reason: br.close_reason.map(|r| r.as_str().to_string()),
         })
     } else {
         None

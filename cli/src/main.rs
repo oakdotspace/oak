@@ -124,6 +124,10 @@ enum Commands {
         #[arg(long)]
         remote: bool,
 
+        /// Explicit audit reason for closing the branch
+        #[arg(long, value_name = "REASON")]
+        reason: Option<String>,
+
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1396,7 +1400,12 @@ fn main() {
                 commands::switch::run_with_policy(&cwd, name.as_deref(), detach, policy)
             }
         }
-        Commands::Close { name, remote, json } => {
+        Commands::Close {
+            name,
+            remote,
+            json,
+            reason,
+        } => {
             let name = name.unwrap_or_else(|| {
                 if let Ok(ctx) = oak_cli::resolve::resolve(&cwd) {
                     if let Ok(repo) = ctx.open() {
@@ -1408,20 +1417,35 @@ fn main() {
                 eprintln!("No branch name provided and no current branch set");
                 std::process::exit(1);
             });
-            if remote {
-                if json {
-                    rt.block_on(commands::branch::close_remote_branch_json(&cwd, &name))
-                } else {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak close --remote` currently requires --json".to_string(),
-                    ))
+            let close_reason = match reason {
+                None => Ok(None),
+                Some(value) => oak_core::CloseReason::parse(&value).map(Some),
+            };
+            match close_reason {
+                Err(e) => Err(e),
+                Ok(close_reason) => {
+                    if remote {
+                        if json {
+                            rt.block_on(commands::branch::close_remote_branch_json(
+                                &cwd,
+                                &name,
+                                close_reason,
+                            ))
+                        } else {
+                            Err(oak_core::OakError::InvalidArgument(
+                                "`oak close --remote` currently requires --json".to_string(),
+                            ))
+                        }
+                    } else if json {
+                        rt.block_on(commands::branch::close_branch_json(
+                            &cwd,
+                            &name,
+                            close_reason,
+                        ))
+                    } else {
+                        rt.block_on(commands::branch::close_branch(&cwd, &name, close_reason))
+                    }
                 }
-            } else if json {
-                Err(oak_core::OakError::InvalidArgument(
-                    "`oak close --json` requires --remote".to_string(),
-                ))
-            } else {
-                rt.block_on(commands::branch::close_branch(&cwd, &name))
             }
         }
         Commands::Desc { description, file } => {
@@ -1476,7 +1500,7 @@ fn main() {
                 match action {
                     None => {
                         if json {
-                            commands::branch::list_branches_json(&cwd)
+                            commands::branch::list_branches_json(&cwd, None)
                         } else {
                             commands::branch::list_branches(&cwd)
                         }
@@ -1499,7 +1523,7 @@ fn main() {
                                 ))
                             }
                         } else if json || list_json {
-                            commands::branch::list_branches_json(&cwd)
+                            commands::branch::list_branches_json(&cwd, status.as_deref())
                         } else {
                             commands::branch::list_branches(&cwd)
                         }

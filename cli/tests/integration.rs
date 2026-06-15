@@ -44,7 +44,7 @@ fn run_close_branch(path: &Path, name: &str) -> oak_core::Result<()> {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(oak_cli::commands::branch::close_branch(path, name))
+        .block_on(oak_cli::commands::branch::close_branch(path, name, None))
 }
 
 /// Helper: initialize an oak repo in the given directory.
@@ -2635,6 +2635,7 @@ fn test_prepare_personal_branch_regenerates_on_collision() {
         description: None,
         parent_branch: Some("main".to_string()),
         status: BranchStatus::Open,
+        close_reason: None,
         created_at: Utc::now(),
     };
     repo.store_branch(&existing).unwrap();

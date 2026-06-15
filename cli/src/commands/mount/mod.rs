@@ -617,6 +617,7 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         description: None,
         parent_branch: None,
         status: BranchStatus::Open,
+        close_reason: None,
         created_at: Utc::now(),
     };
     cache.store_branch(&base_branch_obj)?;
