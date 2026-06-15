@@ -296,7 +296,6 @@ pub struct AgentStateJson {
     pub refresh_errors: Vec<String>,
     pub needs_pull: bool,
     pub needs_push: bool,
-    pub can_finish: bool,
     pub dirty: bool,
     pub changes: Vec<StatusChangeJson>,
     pub unpushed_commit_count: usize,
@@ -378,7 +377,7 @@ impl From<AgentStateJson> for AgentStateCompactJson {
             push_unique_command(&mut recommended_next_commands, "oak status --porcelain");
         }
         Self {
-            schema_version: state.schema_version,
+            schema_version: crate::work_state::AGENT_STATE_COMPACT_SCHEMA_VERSION,
             context: state.context,
             repo_owner: state.repo_owner,
             repo_name: state.repo_name,

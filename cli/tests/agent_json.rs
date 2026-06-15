@@ -11,6 +11,8 @@ use serde_json::Value;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+const AGENT_STATE_SCHEMA_VERSION: i64 = 2;
+
 fn oak(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_oak"))
         .args(args)
@@ -791,7 +793,7 @@ fn agent_state_json_contains_regular_preflight_state() {
 
     let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
 
-    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["schema_version"], AGENT_STATE_SCHEMA_VERSION);
     assert_eq!(json["context"], "checkout");
     assert!(json["branch"].as_str().unwrap().starts_with("tester-"));
     assert_eq!(json["dirty"], true);
@@ -810,7 +812,9 @@ fn agent_state_json_contains_regular_preflight_state() {
     // This fixture is an UNLINKED checkout (no RepoOwner/RepoName/RemoteUrl), so
     // `oak finish` would push to a remote that does not exist and fail after the
     // commit already mutated the branch. Finish must be blocked honestly.
-    assert_eq!(json["can_finish"], false);
+    // Full agent-state schema v2 uses `finish_eligible`; the v1
+    // `can_finish` alias is intentionally no longer emitted.
+    assert!(json.get("can_finish").is_none());
     assert_eq!(json["blocking_reason"], "no_remote_configured");
     assert_eq!(json["finish_eligible"], false);
     assert_eq!(json["mount"], Value::Null);
@@ -977,7 +981,7 @@ async fn agent_state_refresh_uses_remote_branch_head_for_push_state() {
 
     let json = json_stdout(&oak(dir, &["agent", "state", "--json", "--refresh"]));
 
-    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["schema_version"], AGENT_STATE_SCHEMA_VERSION);
     assert_eq!(json["current_branch_pushed_head"], head);
     assert_eq!(json["current_branch_push_checked"], true);
     assert_eq!(json["refresh_requested"], true);
@@ -1020,7 +1024,7 @@ async fn agent_state_refresh_degrades_when_remote_errors() {
 
     let json = json_stdout(&oak(dir, &["agent", "state", "--json", "--refresh"]));
 
-    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["schema_version"], AGENT_STATE_SCHEMA_VERSION);
     assert_eq!(json["context"], "checkout");
     assert_eq!(json["refresh_requested"], true);
     assert_eq!(json["refresh_supported"], true);
@@ -1051,12 +1055,12 @@ fn agent_state_json_reports_finish_eligibility() {
 
     let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
 
-    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["schema_version"], AGENT_STATE_SCHEMA_VERSION);
     assert_eq!(json["context"], "checkout");
     assert_eq!(json["dirty"], false);
     assert_eq!(json["unpushed_commit_count"], 0);
     assert_eq!(json["blocking_reason"], Value::Null);
-    assert_eq!(json["can_finish"], true);
+    assert!(json.get("can_finish").is_none());
     assert_eq!(json["finish_eligible"], true);
     assert_eq!(
         json["recommended_next_commands"][0],
@@ -1078,7 +1082,7 @@ fn agent_state_json_blocks_finish_for_unlinked_dirty_checkout() {
     let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
 
     assert_eq!(json["dirty"], true);
-    assert_eq!(json["can_finish"], false);
+    assert!(json.get("can_finish").is_none());
     assert_eq!(json["finish_eligible"], false);
     assert_eq!(json["blocking_reason"], "no_remote_configured");
     // No remote → recommend committing, never `oak finish`.
@@ -1514,12 +1518,15 @@ fn diff_json_summarizes_working_tree_changes() {
         f["path"] == "tracked.txt"
             && f["status"] == "modified"
             && f["additions"].is_number()
-            && f["deletions"].is_number()
             && f.get("stats_available").is_none()
     }));
-    assert!(files
-        .iter()
-        .any(|f| f["path"] == "new.txt" && f["status"] == "added"));
+    assert!(files.iter().any(|f| {
+        f["path"] == "new.txt"
+            && f["status"] == "added"
+            && f["additions"].is_number()
+            && f.get("deletions").is_none()
+            && f.get("stats_available").is_none()
+    }));
     assert_eq!(json["recommended_next_commands"][0], "oak diff --print");
     assert!(
         !repo.has_blob(&modified_hash).unwrap(),
@@ -1687,6 +1694,16 @@ fn branch_diff_json_limit_reports_omitted_files_without_changing_total() {
         .as_str()
         .unwrap()
         .contains("--changed-files-offset 1"));
+    assert!(limited["changed_files"][0]["additions"].is_number());
+    assert!(limited["changed_files"][0].get("deletions").is_none());
+
+    let review = json_stdout(&oak(
+        dir,
+        &["branch", "review", "feature-json-limit", "--json"],
+    ));
+    assert_eq!(review["changed_file_count"], 3);
+    assert!(review["changed_files"][0]["additions"].is_number());
+    assert!(review["changed_files"][0].get("deletions").is_none());
 }
 
 #[test]

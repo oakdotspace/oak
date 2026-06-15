@@ -9,6 +9,11 @@ use crate::commands;
 use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;
+/// Full `oak agent state --json` v2 removes the redundant top-level
+/// `can_finish` alias. Consumers should use `finish_eligible`.
+pub const AGENT_STATE_SCHEMA_VERSION: u32 = 2;
+/// Compact agent-state JSON remains v1 because it never emitted `can_finish`.
+pub const AGENT_STATE_COMPACT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkContext {
@@ -59,7 +64,7 @@ pub struct AgentWorkState {
 impl From<AgentWorkState> for output::AgentStateJson {
     fn from(state: AgentWorkState) -> Self {
         output::AgentStateJson {
-            schema_version: SCHEMA_VERSION,
+            schema_version: AGENT_STATE_SCHEMA_VERSION,
             context: state.context.as_str().to_string(),
             repo_owner: state.repo_owner,
             repo_name: state.repo_name,
@@ -78,7 +83,6 @@ impl From<AgentWorkState> for output::AgentStateJson {
             refresh_errors: state.refresh_errors,
             needs_pull: state.needs_pull,
             needs_push: state.needs_push,
-            can_finish: state.can_finish,
             dirty: state.dirty,
             changes: state.changes,
             unpushed_commit_count: state.unpushed_commit_count,

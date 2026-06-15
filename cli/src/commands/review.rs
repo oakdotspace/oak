@@ -166,9 +166,9 @@ struct FileSummaryJson {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     old_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_none_or_zero")]
     additions: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_none_or_zero")]
     deletions: Option<usize>,
     #[serde(skip_serializing_if = "is_false")]
     binary_or_large: bool,
@@ -182,6 +182,10 @@ fn is_false(value: &bool) -> bool {
 
 fn is_true(value: &bool) -> bool {
     *value
+}
+
+fn is_none_or_zero(value: &Option<usize>) -> bool {
+    value.is_none_or(|count| count == 0)
 }
 
 #[derive(Debug, Serialize)]

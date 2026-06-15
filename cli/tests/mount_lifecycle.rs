@@ -18,6 +18,8 @@ use tempfile::TempDir;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+const AGENT_STATE_SCHEMA_VERSION: i64 = 2;
+
 /// Give the *current test thread* its own isolated mounts root, so each test
 /// stores state under a private temp dir rather than the user's
 /// `~/.oak/mounts/` — and, crucially, never shares the mount index with any
@@ -741,6 +743,7 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     output::begin_capture();
     mount::agent_state_json(dest, false, false).unwrap();
     let clean_state: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(clean_state["schema_version"], AGENT_STATE_SCHEMA_VERSION);
     assert_eq!(clean_state["context"], "mount");
     assert_eq!(clean_state["dirty"], false);
     assert_eq!(
@@ -799,6 +802,7 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     output::begin_capture();
     mount::agent_state_json(dest, false, false).unwrap();
     let dirty_state: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(dirty_state["schema_version"], AGENT_STATE_SCHEMA_VERSION);
     assert_eq!(dirty_state["context"], "mount");
     assert_eq!(dirty_state["dirty"], true);
     assert_eq!(
