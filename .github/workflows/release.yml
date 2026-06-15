@@ -160,6 +160,10 @@ jobs:
           else
             echo "::warning::OakFS app not attached (app build was skipped — check macOS signing/profile secrets)."
           fi
+          # The canonical history lives in the Oak repo, not GitHub (this is a
+          # mirror with no PRs), so point "Full Changelog" at oak.space instead
+          # of GitHub's auto-generated compare/commits link.
+          NOTES="**Full Changelog**: https://oak.space/oak/oak"
           if gh release view "$VERSION" >/dev/null 2>&1; then
             echo "Release $VERSION already exists — clobbering assets."
             gh release upload "$VERSION" "${ASSETS[@]}" --clobber
@@ -168,7 +172,7 @@ jobs:
               --title "$VERSION" \
               --target "$GITHUB_SHA" \
               --latest \
-              --generate-notes \
+              --notes "$NOTES" \
               "${ASSETS[@]}"
           fi
           echo "Published $VERSION to $GH_REPO."
