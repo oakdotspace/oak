@@ -672,6 +672,37 @@ enum BranchCommands {
         remote: bool,
     },
 
+    /// Batch branch triage over many branches without switching checkout
+    Triage {
+        /// Read branch metadata from the configured remote
+        #[arg(long)]
+        remote: bool,
+
+        /// Branch to compare against
+        #[arg(long, default_value = "main")]
+        against: String,
+
+        /// Filter by branch status, e.g. open or closed
+        #[arg(long)]
+        status: Option<String>,
+
+        /// How deeply to analyze each branch
+        #[arg(long = "analysis-depth", default_value = "manifest")]
+        analysis_depth: String,
+
+        /// Return only rows matching a triage bucket
+        #[arg(long)]
+        only: Option<String>,
+
+        /// Maximum number of branches to analyze in depth
+        #[arg(long)]
+        limit: Option<usize>,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Rename a branch
     Rename {
         /// Existing branch name
@@ -1576,6 +1607,32 @@ fn main() {
                             ))
                         } else {
                             commands::branch::rename_branch(&cwd, &old_name, &new_name)
+                        }
+                    }
+                    Some(BranchCommands::Triage {
+                        remote,
+                        against,
+                        status,
+                        analysis_depth,
+                        only,
+                        limit,
+                        json: triage_json,
+                    }) => {
+                        if !(json || triage_json) {
+                            Err(oak_core::OakError::InvalidArgument(
+                                "`oak branch triage` currently requires --json".to_string(),
+                            ))
+                        } else {
+                            commands::triage::run_branch_triage_command(
+                                &cwd,
+                                &rt,
+                                remote,
+                                &against,
+                                status.as_deref(),
+                                &analysis_depth,
+                                only.as_deref(),
+                                limit,
+                            )
                         }
                     }
                 }

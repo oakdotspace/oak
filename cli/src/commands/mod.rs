@@ -246,6 +246,7 @@ pub mod split;
 pub mod status;
 pub mod switch;
 pub mod sync;
+pub mod triage;
 pub mod upgrade;
 pub mod version_check;
 pub mod whoami;

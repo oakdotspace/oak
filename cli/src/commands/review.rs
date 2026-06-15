@@ -8,6 +8,10 @@ use oak_core::{
 };
 use serde::Serialize;
 
+use crate::commands::triage::{
+    derive_branch_triage, BranchTriageInput, BranchTriageJson, ChecksJson, ContributionState,
+    Mergeability, RecommendedAction, TargetRisk, UniqueContributionJson,
+};
 use crate::output;
 
 const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
@@ -62,6 +66,22 @@ struct ReviewJson {
     merge_lineage_evidence: LineageJson,
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_preview: Option<ReviewMergePreviewJson>,
+    recommended_action: RecommendedAction,
+    reason: String,
+    confidence: &'static str,
+    analysis_depth: &'static str,
+    analysis_budget_exhausted: bool,
+    next_detail_command: String,
+    close_allowed: bool,
+    vcs_merge_safe: Option<bool>,
+    merge_allowed: bool,
+    checks: ChecksJson,
+    mergeability: Mergeability,
+    contribution: ContributionState,
+    target_risk: TargetRisk,
+    unique_contribution: UniqueContributionJson,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing_data: Vec<String>,
     caveats: Vec<String>,
     recommended_next_commands: Vec<String>,
 }
@@ -73,9 +93,9 @@ pub(crate) struct MergePreviewJson {
     parent: Option<String>,
     branch_head: Option<String>,
     parent_head: Option<String>,
-    prediction_available: bool,
+    pub(crate) prediction_available: bool,
     prediction_method: &'static str,
-    clean: Option<bool>,
+    pub(crate) clean: Option<bool>,
     conflict_file_count: usize,
     conflict_files: Vec<ConflictFileJson>,
     changed_file_count: Option<usize>,
@@ -160,14 +180,14 @@ struct ConflictFileJson {
     conflict_type: &'static str,
 }
 
-struct BranchComparison {
+pub(crate) struct BranchComparison {
     parent: Option<String>,
     branch_own_head: Option<Hash>,
-    branch_head: Option<Hash>,
-    against_head: Option<Hash>,
+    pub(crate) branch_head: Option<Hash>,
+    pub(crate) against_head: Option<Hash>,
     comparison_head: Option<Hash>,
     comparison_source: String,
-    fork_point: Option<Hash>,
+    pub(crate) fork_point: Option<Hash>,
     branch_commit_count: usize,
     branch_manifest: Manifest,
     comparison_manifest: Manifest,
@@ -312,10 +332,19 @@ pub fn branch_review_json(
     let changes = comparison
         .comparison_manifest
         .diff(&comparison.branch_manifest);
-    let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
-    let changed_file_count = changed_files.len();
+    let changed_files_all = summarize_manifest_changes(repo.as_ref(), &changes)?;
+    let changed_file_count = changed_files_all.len();
+    let merge_preview_data = merge_preview_for_branch(repo.as_ref(), branch)?;
+    let triage = branch_triage_json(
+        repo.as_ref(),
+        branch,
+        false,
+        &comparison,
+        &changes,
+        &changed_files_all,
+        &merge_preview_data,
+    )?;
     let preview = if merge_preview {
-        let preview = merge_preview_for_branch(repo.as_ref(), branch)?;
         let preview_next_command = changed_files_limit.map(|limit| {
             review_page_command(
                 branch,
@@ -326,8 +355,8 @@ pub fn branch_review_json(
             )
         });
         Some(review_merge_preview_json(
-            preview,
-            &changed_files,
+            merge_preview_data,
+            &changed_files_all,
             changed_files_limit,
             changed_files_offset,
             preview_next_command,
@@ -345,7 +374,7 @@ pub fn branch_review_json(
         )
     });
     let (changed_files, changed_files_page) = window_changed_files(
-        &changed_files,
+        &changed_files_all,
         changed_files_limit,
         changed_files_offset,
         next_command,
@@ -357,25 +386,18 @@ pub fn branch_review_json(
 
     let recommended = review_recommendations(branch, false, preview.as_ref());
 
-    output::print_json(&ReviewJson {
-        schema_version: SCHEMA_VERSION,
-        branch: branch.to_string(),
-        against: against.to_string(),
-        branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
-        parent: comparison.parent.clone(),
+    output::print_json(&review_json(
+        branch,
+        against,
+        &comparison,
         changed_file_count,
         changed_files,
         changed_files_page,
-        files_identical_to_against: identical_files(
-            &comparison.branch_manifest,
-            &comparison.comparison_manifest,
-            against,
-        ),
-        merge_lineage_evidence: lineage_json(&comparison),
-        merge_preview: preview,
+        preview,
         caveats,
-        recommended_next_commands: recommended,
-    })
+        recommended,
+        triage,
+    ))
 }
 
 pub async fn remote_branch_review_json(
@@ -394,10 +416,19 @@ pub async fn remote_branch_review_json(
     let changes = comparison
         .comparison_manifest
         .diff(&comparison.branch_manifest);
-    let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
-    let changed_file_count = changed_files.len();
+    let changed_files_all = summarize_manifest_changes(repo.as_ref(), &changes)?;
+    let changed_file_count = changed_files_all.len();
+    let merge_preview_data = merge_preview_for_branch(repo.as_ref(), branch)?;
+    let triage = branch_triage_json(
+        repo.as_ref(),
+        branch,
+        true,
+        &comparison,
+        &changes,
+        &changed_files_all,
+        &merge_preview_data,
+    )?;
     let preview = if merge_preview {
-        let preview = merge_preview_for_branch(repo.as_ref(), branch)?;
         let preview_next_command = changed_files_limit.map(|limit| {
             review_page_command(
                 branch,
@@ -408,8 +439,8 @@ pub async fn remote_branch_review_json(
             )
         });
         Some(review_merge_preview_json(
-            preview,
-            &changed_files,
+            merge_preview_data,
+            &changed_files_all,
             changed_files_limit,
             changed_files_offset,
             preview_next_command,
@@ -427,7 +458,7 @@ pub async fn remote_branch_review_json(
         )
     });
     let (changed_files, changed_files_page) = window_changed_files(
-        &changed_files,
+        &changed_files_all,
         changed_files_limit,
         changed_files_offset,
         next_command,
@@ -440,25 +471,18 @@ pub async fn remote_branch_review_json(
 
     let recommended = review_recommendations(branch, true, preview.as_ref());
 
-    output::print_json(&ReviewJson {
-        schema_version: SCHEMA_VERSION,
-        branch: branch.to_string(),
-        against: against.to_string(),
-        branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
-        parent: comparison.parent.clone(),
+    output::print_json(&review_json(
+        branch,
+        against,
+        &comparison,
         changed_file_count,
         changed_files,
         changed_files_page,
-        files_identical_to_against: identical_files(
-            &comparison.branch_manifest,
-            &comparison.comparison_manifest,
-            against,
-        ),
-        merge_lineage_evidence: lineage_json(&comparison),
-        merge_preview: preview,
+        preview,
         caveats,
-        recommended_next_commands: recommended,
-    })
+        recommended,
+        triage,
+    ))
 }
 
 async fn prepare_remote_branch_review(path: &Path, branch: &str, against: &str) -> Result<()> {
@@ -583,7 +607,10 @@ pub fn merge_preview_current_json(path: &Path) -> Result<()> {
     output::print_json(&preview)
 }
 
-fn merge_preview_for_branch(repo: &dyn Repository, branch: &str) -> Result<MergePreviewJson> {
+pub(crate) fn merge_preview_for_branch(
+    repo: &dyn Repository,
+    branch: &str,
+) -> Result<MergePreviewJson> {
     let branch_row = repo
         .get_branch(branch)?
         .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?;
@@ -605,7 +632,7 @@ fn merge_preview_for_branch(repo: &dyn Repository, branch: &str) -> Result<Merge
             parent,
             branch_head,
             parent_head,
-            comparison,
+            &comparison,
             "branch has no parent",
             caveats,
         ));
@@ -619,7 +646,7 @@ fn merge_preview_for_branch(repo: &dyn Repository, branch: &str) -> Result<Merge
             parent,
             branch_head,
             parent_head,
-            comparison,
+            &comparison,
             "parent head unavailable locally",
             caveats,
         ));
@@ -802,7 +829,7 @@ fn unavailable_merge_preview(
     parent: Option<String>,
     branch_head: Option<Hash>,
     parent_head: Option<Hash>,
-    comparison: BranchComparison,
+    comparison: &BranchComparison,
     reason: &str,
     mut caveats: Vec<String>,
 ) -> MergePreviewJson {
@@ -826,7 +853,7 @@ fn unavailable_merge_preview(
     }
 }
 
-fn branch_comparison(
+pub(crate) fn branch_comparison(
     repo: &dyn Repository,
     branch: &str,
     against: &str,
@@ -1145,5 +1172,127 @@ fn lineage_json_with_count(
         fork_point: comparison.fork_point.as_ref().map(ToString::to_string),
         branch_commit_count,
         caveats: comparison.caveats.clone(),
+    }
+}
+
+pub(crate) fn summary_merge_preview(
+    branch: &str,
+    comparison: &BranchComparison,
+) -> MergePreviewJson {
+    unavailable_merge_preview(
+        branch,
+        comparison.parent.clone(),
+        comparison.branch_head.clone(),
+        comparison.against_head.clone(),
+        comparison,
+        "merge prediction skipped for summary analysis depth",
+        Vec::new(),
+    )
+}
+
+pub(crate) fn branch_triage_evidence(
+    repo: &dyn Repository,
+    branch: &str,
+    against: &str,
+    remote: bool,
+    include_merge_preview: bool,
+) -> Result<(BranchComparison, BranchTriageJson)> {
+    let comparison = branch_comparison(repo, branch, against)?;
+    let changes = comparison
+        .comparison_manifest
+        .diff(&comparison.branch_manifest);
+    let changed_files = summarize_manifest_changes(repo, &changes)?;
+    let merge_preview = if include_merge_preview {
+        merge_preview_for_branch(repo, branch)?
+    } else {
+        summary_merge_preview(branch, &comparison)
+    };
+    let triage = branch_triage_json(
+        repo,
+        branch,
+        remote,
+        &comparison,
+        &changes,
+        &changed_files,
+        &merge_preview,
+    )?;
+    Ok((comparison, triage))
+}
+
+fn branch_triage_json(
+    repo: &dyn Repository,
+    branch: &str,
+    remote: bool,
+    comparison: &BranchComparison,
+    changes: &[FileChange],
+    changed_files: &[FileSummaryJson],
+    merge_preview: &MergePreviewJson,
+) -> Result<BranchTriageJson> {
+    let missing_blob_paths: Vec<String> = changed_files
+        .iter()
+        .filter(|file| !file.stats_available)
+        .map(|file| file.path.clone())
+        .collect();
+    derive_branch_triage(
+        repo,
+        BranchTriageInput {
+            branch,
+            remote,
+            branch_commit_count: comparison.branch_commit_count,
+            changed_files: changes,
+            branch_manifest: &comparison.branch_manifest,
+            against_manifest: &comparison.comparison_manifest,
+            missing_blob_paths: &missing_blob_paths,
+            against_head_missing: comparison.against_head.is_none(),
+            merge_preview,
+        },
+    )
+}
+
+fn review_json(
+    branch: &str,
+    against: &str,
+    comparison: &BranchComparison,
+    changed_file_count: usize,
+    changed_files: Vec<FileSummaryJson>,
+    changed_files_page: Option<ChangedFilesPageJson>,
+    merge_preview: Option<ReviewMergePreviewJson>,
+    caveats: Vec<String>,
+    recommended_next_commands: Vec<String>,
+    triage: BranchTriageJson,
+) -> ReviewJson {
+    ReviewJson {
+        schema_version: SCHEMA_VERSION,
+        branch: branch.to_string(),
+        against: against.to_string(),
+        branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
+        parent: comparison.parent.clone(),
+        changed_file_count,
+        changed_files,
+        changed_files_page,
+        files_identical_to_against: identical_files(
+            &comparison.branch_manifest,
+            &comparison.comparison_manifest,
+            against,
+        ),
+        merge_lineage_evidence: lineage_json(comparison),
+        merge_preview,
+        recommended_action: triage.recommended_action,
+        reason: triage.reason,
+        confidence: triage.confidence,
+        analysis_depth: triage.analysis_depth,
+        analysis_budget_exhausted: triage.analysis_budget_exhausted,
+        next_detail_command: triage.next_detail_command,
+        close_allowed: triage.close_allowed,
+        vcs_merge_safe: triage.vcs_merge_safe,
+        merge_allowed: triage.merge_allowed,
+        checks: triage.checks,
+        mergeability: triage.mergeability,
+        contribution: triage.contribution,
+        target_risk: triage.target_risk,
+        unique_contribution: triage.unique_contribution,
+        missing_data: triage.missing_data,
+        caveats,
+        recommended_next_commands,
     }
 }
