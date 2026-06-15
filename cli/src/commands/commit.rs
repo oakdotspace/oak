@@ -258,7 +258,13 @@ fn scan_working_dir_inner(
     type ScanItem = (ManifestEntry, Option<(String, StatCacheEntry)>);
     let mut items: Vec<Option<ScanItem>> = Vec::with_capacity(files.len());
     let mut misses: Vec<usize> = Vec::new();
+    // Fast path: when every current path already has a cache row and the file
+    // count still matches the cache, there cannot be any vanished cached path
+    // to prune. This lets steady-state `oak status` avoid rebuilding a `seen`
+    // set and re-checking every cache key on every run.
+    let mut may_have_removed_paths = files.len() != cache.len();
     for (idx, f) in files.iter().enumerate() {
+        let cached = cache.get(&f.rel_path);
         // Trust a cached hash only in cache mode, and only when mtime,
         // ctime, AND size all match. ctime is the forgery guard: an edit
         // that reuses an old mtime at the same size still bumps ctime, so
@@ -266,7 +272,7 @@ fn scan_working_dir_inner(
         // `oak pull/merge --continue` pass `use_cache = false` to force a
         // re-hash regardless (see `scan_working_dir_no_cache`).
         if use_cache {
-            if let (Some(mtime_ns), Some(prev)) = (f.mtime_ns, cache.get(&f.rel_path)) {
+            if let (Some(mtime_ns), Some(prev)) = (f.mtime_ns, cached) {
                 if prev.mtime_ns == mtime_ns && prev.ctime_ns == f.ctime_ns && prev.size == f.size {
                     items.push(Some((
                         ManifestEntry {
@@ -279,6 +285,9 @@ fn scan_working_dir_inner(
                     continue;
                 }
             }
+        }
+        if cached.is_none() {
+            may_have_removed_paths = true;
         }
         items.push(None);
         misses.push(idx);
@@ -309,7 +318,6 @@ fn scan_working_dir_inner(
             })
         })
         .collect();
-
     // Commit stores misses through the backend so it gets canonical OIDs and
     // durable blobs. Status only needs hashes for classification, so it hashes
     // the read bytes in memory and keeps them available for rename scoring.
@@ -369,14 +377,20 @@ fn scan_working_dir_inner(
         }
     }
 
-    // Phase 3: persist cache changes. Prune rows for files that no longer exist.
-    let seen: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-    let removed: Vec<String> = cache
-        .keys()
-        .filter(|k| !seen.contains(k.as_str()))
-        .cloned()
-        .collect();
-    repo.update_stat_cache(&upserts, &removed)?;
+    // Phase 3: persist cache changes. Only rebuild the full path set when the
+    // walk could have dropped a cached path; steady-state scans with no path
+    // churn can write miss upserts directly (or skip the call entirely).
+    if may_have_removed_paths {
+        let seen: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        let removed: Vec<String> = cache
+            .keys()
+            .filter(|k| !seen.contains(k.as_str()))
+            .cloned()
+            .collect();
+        repo.update_stat_cache(&upserts, &removed)?;
+    } else {
+        repo.update_stat_cache(&upserts, &[])?;
+    }
 
     Ok(WorkingDirScan {
         entries,
@@ -1066,13 +1080,6 @@ fn compute_changes_inner(
 )> {
     let ignore = IgnorePatterns::new(work_tree)?;
 
-    let scan = if store_misses {
-        scan_working_dir_inner(work_tree, work_tree, repo, &ignore, true, true)?
-    } else {
-        // Status hashes dirty cache misses without writing their blobs.
-        scan_working_dir_for_changes(work_tree, work_tree, repo, &ignore)?
-    };
-
     // Determine the current head: prefer DB branch, fall back to legacy head.
     // For a branch with no commits of its own, walk parent_branch so status
     // diffs against the parent's manifest rather than an empty one.
@@ -1094,6 +1101,13 @@ fn compute_changes_inner(
         }
     } else {
         Manifest::empty()
+    };
+
+    let scan = if store_misses {
+        scan_working_dir_inner(work_tree, work_tree, repo, &ignore, true, true)?
+    } else {
+        // Status hashes dirty cache misses without writing their blobs.
+        scan_working_dir_for_changes(work_tree, work_tree, repo, &ignore)?
     };
 
     let new_manifest = Manifest::new(scan.entries);

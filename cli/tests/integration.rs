@@ -2976,6 +2976,51 @@ fn test_read_only_clean_probe_does_not_store_dirty_file_blob() {
 }
 
 #[test]
+fn test_read_only_status_prunes_deleted_cache_rows_when_file_count_stays_flat() {
+    use std::collections::BTreeSet;
+
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "old.txt", "old contents\n");
+    write_file(temp.path(), "keep.txt", "keep contents\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let repo = open_repo(temp.path());
+    let before = repo.load_stat_cache().unwrap();
+    assert!(before.contains_key("old.txt"));
+    assert!(before.contains_key("keep.txt"));
+    assert!(!before.contains_key("new.txt"));
+    drop(repo);
+
+    fs::remove_file(temp.path().join("old.txt")).unwrap();
+    write_file(temp.path(), "new.txt", "new contents\n");
+
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    let changed_paths: BTreeSet<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(
+        changed_paths,
+        BTreeSet::from(["new.txt", "old.txt"]),
+        "read-only status must still report the add+delete when file count is unchanged"
+    );
+
+    let repo = open_repo(temp.path());
+    let after = repo.load_stat_cache().unwrap();
+    assert!(
+        !after.contains_key("old.txt"),
+        "deleted paths must still be pruned from the stat cache"
+    );
+    assert!(
+        !after.contains_key("new.txt"),
+        "read-only status must not populate cache rows for new dirty paths"
+    );
+    assert!(
+        after.contains_key("keep.txt"),
+        "unaffected cache rows should remain present"
+    );
+}
+
+#[test]
 fn test_merge_dirty_tree_exits_with_documented_dirty_code() {
     // A dirty-tree merge refusal is a "dirty working tree blocked the
     // operation" condition (exit 4 in `oak --help`), not a generic failure
