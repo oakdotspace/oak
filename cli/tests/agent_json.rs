@@ -100,6 +100,82 @@ fn advance_main_with_tracked_txt(
     commit.hash
 }
 
+fn advance_main_adding_file(dir: &Path, parent: oak_core::Hash, path: &str, content: &str) {
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let parent_commit = repo.get_commit(&parent).unwrap().unwrap();
+    let parent_manifest = repo
+        .get_manifest(&parent_commit.manifest_hash)
+        .unwrap()
+        .unwrap();
+    let new_blob = repo.put_blob(content.as_bytes().to_vec()).unwrap();
+    let mut entries = parent_manifest.entries.clone();
+    entries.push(ManifestEntry {
+        path: path.to_string(),
+        blob_hash: new_blob.clone(),
+        mode: FileMode::Regular,
+    });
+    let manifest = Manifest::new(entries);
+    repo.store_manifest(&manifest).unwrap();
+    let commit = Commit::new(
+        "main".to_string(),
+        Some(parent),
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        Some("main added file".to_string()),
+        vec![FileChange {
+            path: path.to_string(),
+            change_type: ChangeType::Added,
+            old_blob_hash: None,
+            new_blob_hash: Some(new_blob),
+            old_path: None,
+            old_mode: None,
+            new_mode: Some(FileMode::Regular),
+        }],
+    )
+    .unwrap();
+    repo.store_commit(&commit).unwrap();
+    repo.set_branch_head("main", &commit.hash).unwrap();
+}
+
+fn advance_main_deleting_tracked_txt(dir: &Path, parent: oak_core::Hash) {
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let parent_commit = repo.get_commit(&parent).unwrap().unwrap();
+    let parent_manifest = repo
+        .get_manifest(&parent_commit.manifest_hash)
+        .unwrap()
+        .unwrap();
+    let old_entry = parent_manifest.get("tracked.txt").unwrap();
+    let entries: Vec<ManifestEntry> = parent_manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.path != "tracked.txt")
+        .cloned()
+        .collect();
+    let manifest = Manifest::new(entries);
+    repo.store_manifest(&manifest).unwrap();
+    let commit = Commit::new(
+        "main".to_string(),
+        Some(parent),
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        Some("main deleted tracked".to_string()),
+        vec![FileChange {
+            path: "tracked.txt".to_string(),
+            change_type: ChangeType::Deleted,
+            old_blob_hash: Some(old_entry.blob_hash.clone()),
+            new_blob_hash: None,
+            old_path: None,
+            old_mode: Some(FileMode::Regular),
+            new_mode: None,
+        }],
+    )
+    .unwrap();
+    repo.store_commit(&commit).unwrap();
+    repo.set_branch_head("main", &commit.hash).unwrap();
+}
+
 fn seed_remote_only_feature_commit(dir: &Path, parent: oak_core::Hash) -> oak_core::Hash {
     let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
     let parent_commit = repo.get_commit(&parent).unwrap().unwrap();
@@ -2038,7 +2114,7 @@ fn branch_review_triage_clean_contributor_recommends_validate_then_merge() {
 }
 
 #[test]
-fn branch_review_triage_conflict_stays_review_when_target_risk_unknown() {
+fn branch_review_triage_marker_conflict_stays_review_when_target_risk_unknown() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
@@ -2064,7 +2140,7 @@ fn branch_review_triage_conflict_stays_review_when_target_risk_unknown() {
 }
 
 #[test]
-fn branch_triage_conflict_stays_review_when_target_risk_unknown() {
+fn branch_triage_marker_conflict_stays_review_when_target_risk_unknown() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
@@ -2108,6 +2184,142 @@ fn branch_triage_conflict_stays_review_when_target_risk_unknown() {
     assert_eq!(row["reason"], review["reason"]);
     assert_eq!(row["target_risk"], review["target_risk"]);
     assert_eq!(row["vcs_merge_safe"], review["vcs_merge_safe"]);
+}
+
+#[test]
+fn branch_review_triage_add_add_marker_conflict_stays_review_when_target_risk_unknown() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-additive-conflict"])
+        .status
+        .success());
+    std::fs::write(dir.join("shared.txt"), "branch addition\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_adding_file(dir, base, "shared.txt", "main addition\n");
+
+    let review = json_stdout(&oak(
+        dir,
+        &["branch", "review", "feature-additive-conflict", "--json"],
+    ));
+
+    assert_eq!(review["recommended_action"], "review");
+    assert_eq!(review["reason"], "target_risk_unknown");
+    assert_eq!(review["mergeability"], "conflicts");
+    assert_eq!(review["target_risk"], "unknown");
+    assert_eq!(review["vcs_merge_safe"], false);
+    assert_ne!(review["recommended_action"], "validate_then_merge");
+    assert_ne!(review["recommended_action"], "resolve");
+}
+
+#[test]
+fn branch_review_triage_marker_free_same_file_merge_keeps_target_risk_none() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n",
+    )
+    .unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-marker-free"])
+        .status
+        .success());
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "BRANCH\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n",
+    )
+    .unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_with_tracked_txt(
+        dir,
+        base,
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nTARGET\n",
+    );
+
+    let review = json_stdout(&oak(
+        dir,
+        &["branch", "review", "feature-marker-free", "--json"],
+    ));
+
+    assert_eq!(review["recommended_action"], "validate_then_merge");
+    assert_eq!(review["reason"], "clean_contribution");
+    assert_eq!(review["mergeability"], "clean");
+    assert_eq!(review["target_risk"], "none");
+    assert_eq!(review["vcs_merge_safe"], true);
+}
+
+#[test]
+fn branch_review_triage_branch_wins_target_delete_rebuilds() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-reverts-target"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "branch keeps stale file\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_deleting_tracked_txt(dir, base);
+
+    let review = json_stdout(&oak(
+        dir,
+        &["branch", "review", "feature-reverts-target", "--json"],
+    ));
+
+    assert_eq!(review["recommended_action"], "rebuild");
+    assert_eq!(review["reason"], "reverts_target_exact");
+    assert_eq!(review["contribution"], "contributes");
+    assert_eq!(review["mergeability"], "conflicts");
+    assert_eq!(review["target_risk"], "reverts_target_exact");
+    assert_ne!(review["recommended_action"], "validate_then_merge");
+    assert_ne!(review["recommended_action"], "resolve");
+}
+
+#[test]
+fn branch_triage_branch_wins_target_delete_matches_single_review() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-reverts-target-batch"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "branch keeps stale file\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_deleting_tracked_txt(dir, base);
+
+    let triage = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "triage",
+            "--against",
+            "main",
+            "--status",
+            "open",
+            "--json",
+        ],
+    ));
+    let row = triage["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["branch"] == "feature-reverts-target-batch")
+        .expect("feature-reverts-target-batch row");
+
+    let review = json_stdout(&oak(
+        dir,
+        &["branch", "review", "feature-reverts-target-batch", "--json"],
+    ));
+
+    assert_eq!(row["recommended_action"], "rebuild");
+    assert_eq!(row["reason"], "reverts_target_exact");
+    assert_eq!(row["target_risk"], "reverts_target_exact");
+    assert_eq!(row["recommended_action"], review["recommended_action"]);
+    assert_eq!(row["reason"], review["reason"]);
+    assert_eq!(row["target_risk"], review["target_risk"]);
+    assert_ne!(row["recommended_action"], "validate_then_merge");
+    assert_ne!(row["recommended_action"], "resolve");
 }
 
 #[test]
@@ -2463,8 +2675,10 @@ fn branch_triage_hunk_inclusion_superseded_recommends_close() {
     assert_eq!(row["reason"], "superseded_exact");
     assert_eq!(row["close_allowed"], true);
     assert_eq!(row["contribution"], "superseded_exact");
+    assert_eq!(row["mergeability"], "conflicts");
     assert_eq!(row["target_risk"], "unknown");
     assert_ne!(row["recommended_action"], "validate_then_merge");
+    assert_ne!(row["recommended_action"], "resolve");
 }
 
 #[test]
@@ -2572,8 +2786,10 @@ fn branch_review_triage_hunk_inclusion_superseded_recommends_close() {
     assert_eq!(review["reason"], "superseded_exact");
     assert_eq!(review["close_allowed"], true);
     assert_eq!(review["contribution"], "superseded_exact");
+    assert_eq!(review["mergeability"], "conflicts");
     assert_eq!(review["target_risk"], "unknown");
     assert_ne!(review["recommended_action"], "validate_then_merge");
+    assert_ne!(review["recommended_action"], "resolve");
 }
 
 #[test]

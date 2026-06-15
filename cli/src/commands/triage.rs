@@ -312,8 +312,8 @@ fn target_risk_from_preview(preview: &MergePreviewJson) -> TargetRisk {
         return TargetRisk::Unknown;
     }
     match preview.clean {
-        Some(true) => TargetRisk::None,
-        _ => TargetRisk::Unknown,
+        Some(_) => preview.target_risk,
+        None => TargetRisk::Unknown,
     }
 }
 
@@ -382,6 +382,17 @@ fn recommend_action(
             "superseded_exact".to_string(),
             "high",
             "tree_equality",
+        );
+    }
+
+    if contribution == ContributionState::Contributes
+        && target_risk == TargetRisk::RevertsTargetExact
+    {
+        return (
+            RecommendedAction::Rebuild,
+            "reverts_target_exact".to_string(),
+            "high",
+            "merge_projection",
         );
     }
 

@@ -3,8 +3,9 @@ use std::fs;
 use std::path::Path;
 
 use oak_core::{
-    three_way_merge_manifests, ChangeType, DiffLine, FileChange, FileDiff, Hash, Manifest,
-    ManifestEntry, MergeConflict, OakError, Repository, Result, SqliteRepository, DEFAULT_BRANCH,
+    three_way_merge_manifests, ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash,
+    Manifest, ManifestEntry, MergeConflict, OakError, Repository, Result, SqliteRepository,
+    DEFAULT_BRANCH,
 };
 use serde::Serialize;
 
@@ -125,6 +126,8 @@ pub(crate) struct MergePreviewJson {
     pub(crate) prediction_available: bool,
     prediction_method: &'static str,
     pub(crate) clean: Option<bool>,
+    #[serde(skip_serializing)]
+    pub(crate) target_risk: TargetRisk,
     conflict_file_count: usize,
     conflict_files: Vec<ConflictFileJson>,
     changed_file_count: Option<usize>,
@@ -692,6 +695,8 @@ pub(crate) fn merge_preview_for_branch(
         Some(parent_head_hash),
     )?;
     let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
+    let target_risk =
+        target_risk_from_manifest_conflicts(repo, &base_manifest, &outcome.conflicts)?;
     let conflicts =
         predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, parent_name)?;
     let merged_manifest = Manifest::new(outcome.clean_entries);
@@ -713,6 +718,7 @@ pub(crate) fn merge_preview_for_branch(
         prediction_available: true,
         prediction_method: "local_manifest_three_way",
         clean: Some(clean),
+        target_risk,
         conflict_file_count: conflicts.len(),
         conflict_files: conflicts,
         changed_file_count: Some(changed_files.len()),
@@ -881,6 +887,7 @@ fn unavailable_merge_preview(
         prediction_available: false,
         prediction_method: "local_manifest_three_way",
         clean: None,
+        target_risk: TargetRisk::Unknown,
         conflict_file_count: 0,
         conflict_files: Vec::new(),
         changed_file_count: None,
@@ -1359,6 +1366,104 @@ fn predict_conflicts(
     }
     predicted.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(predicted)
+}
+
+fn target_risk_from_manifest_conflicts(
+    repo: &dyn Repository,
+    base_manifest: &Manifest,
+    conflicts: &[MergeConflict],
+) -> Result<TargetRisk> {
+    for conflict in conflicts {
+        match conflict_reverts_target(repo, base_manifest, conflict)? {
+            Some(true) => return Ok(TargetRisk::RevertsTargetExact),
+            Some(false) => {}
+            None => return Ok(TargetRisk::Unknown),
+        }
+    }
+    Ok(TargetRisk::None)
+}
+
+fn conflict_reverts_target(
+    repo: &dyn Repository,
+    base_manifest: &Manifest,
+    conflict: &MergeConflict,
+) -> Result<Option<bool>> {
+    let base_entry = base_manifest.get(&conflict.path);
+    let parent_changed = entry_changed(base_entry, conflict.parent_entry.as_ref());
+    if !parent_changed {
+        return Ok(Some(false));
+    }
+
+    match (
+        conflict.branch_entry.as_ref(),
+        conflict.parent_entry.as_ref(),
+    ) {
+        (Some(_), None) => Ok(Some(true)),
+        (None, Some(_)) => Ok(Some(false)),
+        (None, None) => Ok(Some(false)),
+        (Some(branch_entry), Some(parent_entry)) => {
+            if mode_change_reverted(base_entry, branch_entry.mode, parent_entry.mode) {
+                return Ok(Some(true));
+            }
+
+            if branch_entry.blob_hash == parent_entry.blob_hash {
+                return Ok(Some(false));
+            }
+
+            let Some(branch_bytes) = bytes_for_hash(repo, Some(&branch_entry.blob_hash))? else {
+                return Ok(None);
+            };
+            let Some(parent_bytes) = bytes_for_hash(repo, Some(&parent_entry.blob_hash))? else {
+                return Ok(None);
+            };
+
+            let (Ok(branch_text), Ok(parent_text)) = (
+                String::from_utf8(branch_bytes.clone()),
+                String::from_utf8(parent_bytes.clone()),
+            ) else {
+                return Ok(Some(true));
+            };
+
+            let base_text = match base_entry {
+                Some(entry) => match bytes_for_hash(repo, Some(&entry.blob_hash))? {
+                    Some(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => text,
+                        Err(_) => return Ok(None),
+                    },
+                    None => return Ok(None),
+                },
+                None => String::new(),
+            };
+            let merged = crate::commands::merge::create_conflict_content(
+                &base_text,
+                &branch_text,
+                &parent_text,
+                "",
+                "",
+            );
+            if crate::commands::merge::content_has_conflict_markers(&merged) {
+                return Ok(None);
+            }
+            Ok(Some(merged == branch_text && branch_text != parent_text))
+        }
+    }
+}
+
+fn entry_changed(base: Option<&ManifestEntry>, entry: Option<&ManifestEntry>) -> bool {
+    match (base, entry) {
+        (Some(base), Some(entry)) => base.blob_hash != entry.blob_hash || base.mode != entry.mode,
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+fn mode_change_reverted(
+    base_entry: Option<&ManifestEntry>,
+    branch_mode: FileMode,
+    parent_mode: FileMode,
+) -> bool {
+    let parent_changed_mode = base_entry.map(|entry| entry.mode) != Some(parent_mode);
+    parent_changed_mode && branch_mode != parent_mode
 }
 
 fn first_common_ancestor(repo: &dyn Repository, left: &Hash, right: &Hash) -> Result<Option<Hash>> {
