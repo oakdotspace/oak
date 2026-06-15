@@ -342,6 +342,111 @@ fn info_json_contains_repo_branch_and_progress_metadata() {
 }
 
 #[test]
+fn conflict_status_human_succeeds_without_json() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    write_sync_conflict_fixture(dir);
+
+    let out = oak(dir, &["conflict", "status"]);
+
+    assert!(
+        out.status.success(),
+        "command failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("Context: checkout"), "{text}");
+    assert!(text.contains("In progress: yes"), "{text}");
+    assert!(text.contains("Kind: sync"), "{text}");
+    assert!(text.contains("tracked.txt"), "{text}");
+    assert!(text.contains("oak pull --continue"), "{text}");
+}
+
+#[test]
+fn conflict_show_human_succeeds_without_json() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    write_sync_conflict_fixture(dir);
+
+    let out = oak(dir, &["conflict", "show"]);
+
+    assert!(
+        out.status.success(),
+        "command failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("Context: checkout"), "{text}");
+    assert!(text.contains("tracked.txt"), "{text}");
+    assert!(text.contains("resolution: unresolved"), "{text}");
+    assert!(text.contains("conflict markers: yes"), "{text}");
+    assert!(text.contains("can take: yes"), "{text}");
+}
+
+#[test]
+fn conflict_take_warns_on_unbalanced_delimiters() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "before\n<<<<<<< tester-branch\nfn open() {\n=======\nfn open() {\n  bar();\n}\n>>>>>>> main\nafter\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".oak/SYNC_HEAD"),
+        "main\ntester-branch\nparenthead\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".oak/SYNC_STATE"),
+        r#"{"merged_manifest_hash":"merged123","conflict_paths":["tracked.txt"]}"#,
+    )
+    .unwrap();
+
+    let out = oak(dir, &["conflict", "take", "tracked.txt", "--ours"]);
+
+    assert!(
+        out.status.success(),
+        "command failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("unbalanced delimiters"),
+        "expected delimiter warning, got stderr:\n{}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("'{}'"),
+        "expected brace imbalance detail, got stderr:\n{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn conflict_take_does_not_warn_on_balanced_delimiters() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    write_sync_conflict_fixture(dir);
+
+    let out = oak(dir, &["conflict", "take", "tracked.txt", "--ours"]);
+
+    assert!(
+        out.status.success(),
+        "command failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        !stderr(&out).contains("unbalanced delimiters"),
+        "balanced take should not warn, got stderr:\n{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn conflict_status_json_inspects_checkout_sync_state() {
     let temp = fixture_repo();
     let dir = temp.path();

@@ -1697,14 +1697,32 @@ fn main() {
         },
         Commands::Conflict { action } => match action {
             ConflictCommands::Status { json } => {
-                if !json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak conflict status` currently requires --json".to_string(),
-                    ))
+                if json {
+                    if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                        #[cfg(any(
+                            target_os = "macos",
+                            target_os = "linux",
+                            target_os = "windows"
+                        ))]
+                        {
+                            commands::conflict::status_mount(&dest)
+                        }
+                        #[cfg(not(any(
+                            target_os = "macos",
+                            target_os = "linux",
+                            target_os = "windows"
+                        )))]
+                        {
+                            let _ = dest;
+                            commands::conflict::status_checkout(&cwd)
+                        }
+                    } else {
+                        commands::conflict::status_checkout(&cwd)
+                    }
                 } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
                     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                     {
-                        commands::conflict::status_mount(&dest)
+                        commands::conflict::status_mount_human(&dest)
                     }
                     #[cfg(not(any(
                         target_os = "macos",
@@ -1713,21 +1731,39 @@ fn main() {
                     )))]
                     {
                         let _ = dest;
-                        commands::conflict::status_checkout(&cwd)
+                        commands::conflict::status_checkout_human(&cwd)
                     }
                 } else {
-                    commands::conflict::status_checkout(&cwd)
+                    commands::conflict::status_checkout_human(&cwd)
                 }
             }
             ConflictCommands::Show { json } => {
-                if !json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak conflict show` currently requires --json".to_string(),
-                    ))
+                if json {
+                    if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                        #[cfg(any(
+                            target_os = "macos",
+                            target_os = "linux",
+                            target_os = "windows"
+                        ))]
+                        {
+                            commands::conflict::show_mount(&dest)
+                        }
+                        #[cfg(not(any(
+                            target_os = "macos",
+                            target_os = "linux",
+                            target_os = "windows"
+                        )))]
+                        {
+                            let _ = dest;
+                            commands::conflict::show_checkout(&cwd)
+                        }
+                    } else {
+                        commands::conflict::show_checkout(&cwd)
+                    }
                 } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
                     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                     {
-                        commands::conflict::show_mount(&dest)
+                        commands::conflict::show_mount_human(&dest)
                     }
                     #[cfg(not(any(
                         target_os = "macos",
@@ -1736,10 +1772,10 @@ fn main() {
                     )))]
                     {
                         let _ = dest;
-                        commands::conflict::show_checkout(&cwd)
+                        commands::conflict::show_checkout_human(&cwd)
                     }
                 } else {
-                    commands::conflict::show_checkout(&cwd)
+                    commands::conflict::show_checkout_human(&cwd)
                 }
             }
             ConflictCommands::Take {

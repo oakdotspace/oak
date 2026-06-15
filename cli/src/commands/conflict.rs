@@ -49,7 +49,7 @@ struct ConflictShowJson {
     state: ConflictStateFactsJson,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct ConflictPathJson {
     path: String,
     recorded: bool,
@@ -70,7 +70,7 @@ struct ConflictTakeJson {
     recommended_next_commands: Vec<String>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Clone)]
 struct ConflictStateFactsJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_head: Option<MergeHeadJson>,
@@ -82,13 +82,13 @@ struct ConflictStateFactsJson {
     mount: Option<MountConflictContextJson>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct MergeHeadJson {
     parent_branch: String,
     branch: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct SyncHeadJson {
     parent_branch: String,
     branch: String,
@@ -102,14 +102,14 @@ struct CheckoutSyncState {
     conflict_paths: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct SyncStateFactsJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     merged_manifest_hash: Option<String>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct MountConflictContextJson {
     id: String,
     mount_point: String,
@@ -127,63 +127,55 @@ struct MountConflictContextJson {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct MountConflictContextJson {}
 
 pub fn status_checkout(path: &Path) -> Result<()> {
     let snapshot = checkout_snapshot(path)?;
-    output::print_json(&ConflictStatusJson {
-        schema_version: SCHEMA_VERSION,
-        context: "checkout".to_string(),
-        in_progress: snapshot.in_progress,
-        kind: snapshot.kind,
-        conflict_paths: snapshot.conflict_paths,
-        recommended_next_commands: snapshot.next_commands,
-        state: snapshot.state,
-    })
+    print_status_json(&snapshot, "checkout")
+}
+
+pub fn status_checkout_human(path: &Path) -> Result<()> {
+    let snapshot = checkout_snapshot(path)?;
+    print_status_human(&snapshot, "checkout");
+    Ok(())
 }
 
 pub fn show_checkout(path: &Path) -> Result<()> {
     let snapshot = checkout_snapshot(path)?;
-    output::print_json(&ConflictShowJson {
-        schema_version: SCHEMA_VERSION,
-        context: "checkout".to_string(),
-        in_progress: snapshot.in_progress,
-        kind: snapshot.kind,
-        conflict_paths: snapshot.conflict_paths,
-        conflicts: snapshot.conflicts,
-        recommended_next_commands: snapshot.next_commands,
-        state: snapshot.state,
-    })
+    print_show_json(&snapshot, "checkout")
+}
+
+pub fn show_checkout_human(path: &Path) -> Result<()> {
+    let snapshot = checkout_snapshot(path)?;
+    print_show_human(&snapshot, "checkout");
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub fn status_mount(dest: &Path) -> Result<()> {
     let snapshot = mount_snapshot(dest)?;
-    output::print_json(&ConflictStatusJson {
-        schema_version: SCHEMA_VERSION,
-        context: "mount".to_string(),
-        in_progress: snapshot.in_progress,
-        kind: snapshot.kind,
-        conflict_paths: snapshot.conflict_paths,
-        recommended_next_commands: snapshot.next_commands,
-        state: snapshot.state,
-    })
+    print_status_json(&snapshot, "mount")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub fn status_mount_human(dest: &Path) -> Result<()> {
+    let snapshot = mount_snapshot(dest)?;
+    print_status_human(&snapshot, "mount");
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub fn show_mount(dest: &Path) -> Result<()> {
     let snapshot = mount_snapshot(dest)?;
-    output::print_json(&ConflictShowJson {
-        schema_version: SCHEMA_VERSION,
-        context: "mount".to_string(),
-        in_progress: snapshot.in_progress,
-        kind: snapshot.kind,
-        conflict_paths: snapshot.conflict_paths,
-        conflicts: snapshot.conflicts,
-        recommended_next_commands: snapshot.next_commands,
-        state: snapshot.state,
-    })
+    print_show_json(&snapshot, "mount")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub fn show_mount_human(dest: &Path) -> Result<()> {
+    let snapshot = mount_snapshot(dest)?;
+    print_show_human(&snapshot, "mount");
+    Ok(())
 }
 
 pub fn take_checkout(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<()> {
@@ -243,20 +235,24 @@ fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<
         )));
     }
 
+    let resolved_content;
     if let Some(resolved) = take_side_from_markers(&content, side) {
-        fs::write(&file_path, resolved)?;
+        resolved_content = resolved;
     } else if let Some(resolved) =
         take_side_from_recorded_merge(&ctx, snapshot.kind.as_deref(), &rel, side)?
     {
         output::warning(&format!(
             "Re-derived '{rel}' from recorded conflict state; manual edits to this file were replaced."
         ));
-        fs::write(&file_path, resolved)?;
+        resolved_content = resolved;
     } else {
         return Err(OakError::MergeFailed(format!(
             "'{rel}' has malformed conflict markers; edit it manually before continuing"
         )));
     }
+
+    fs::write(&file_path, &resolved_content)?;
+    warn_if_unbalanced_delimiters(&rel, &resolved_content);
 
     let remaining_snapshot = checkout_snapshot(cwd)?;
     let remaining_conflict_paths: Vec<String> = remaining_snapshot
@@ -768,9 +764,130 @@ fn split_lines_keep_endings(s: &str) -> Vec<&str> {
     lines
 }
 
+fn print_status_json(snapshot: &ConflictSnapshot, context: &str) -> Result<()> {
+    output::print_json(&ConflictStatusJson {
+        schema_version: SCHEMA_VERSION,
+        context: context.to_string(),
+        in_progress: snapshot.in_progress,
+        kind: snapshot.kind.clone(),
+        conflict_paths: snapshot.conflict_paths.clone(),
+        recommended_next_commands: snapshot.next_commands.clone(),
+        state: snapshot.state.clone(),
+    })
+}
+
+fn print_show_json(snapshot: &ConflictSnapshot, context: &str) -> Result<()> {
+    output::print_json(&ConflictShowJson {
+        schema_version: SCHEMA_VERSION,
+        context: context.to_string(),
+        in_progress: snapshot.in_progress,
+        kind: snapshot.kind.clone(),
+        conflict_paths: snapshot.conflict_paths.clone(),
+        conflicts: snapshot.conflicts.clone(),
+        recommended_next_commands: snapshot.next_commands.clone(),
+        state: snapshot.state.clone(),
+    })
+}
+
+fn print_status_human(snapshot: &ConflictSnapshot, context: &str) {
+    output::print_line(&format!("Context: {context}"));
+    output::print_line(&format!(
+        "In progress: {}",
+        if snapshot.in_progress { "yes" } else { "no" }
+    ));
+    if let Some(kind) = snapshot.kind.as_deref() {
+        output::print_line(&format!("Kind: {kind}"));
+    }
+    if snapshot.conflict_paths.is_empty() {
+        output::print_line("Conflict paths: none");
+    } else {
+        output::print_line(&format!(
+            "Conflict paths ({}):",
+            snapshot.conflict_paths.len()
+        ));
+        for path in &snapshot.conflict_paths {
+            output::print_line(&format!("  {path}"));
+        }
+    }
+    if !snapshot.next_commands.is_empty() {
+        output::print_line("Recommended:");
+        for cmd in &snapshot.next_commands {
+            output::print_line(&format!("  {cmd}"));
+        }
+    }
+}
+
+fn print_show_human(snapshot: &ConflictSnapshot, context: &str) {
+    output::print_line(&format!("Context: {context}"));
+    output::print_line(&format!(
+        "In progress: {}",
+        if snapshot.in_progress { "yes" } else { "no" }
+    ));
+    if let Some(kind) = snapshot.kind.as_deref() {
+        output::print_line(&format!("Kind: {kind}"));
+    }
+    if snapshot.conflicts.is_empty() {
+        output::print_line("Conflicts: none");
+    } else {
+        output::print_line(&format!("Conflicts ({}):", snapshot.conflicts.len()));
+        for conflict in &snapshot.conflicts {
+            output::print_line(&format!("  {}", conflict.path));
+            output::print_line(&format!("    resolution: {}", conflict.resolution_state));
+            output::print_line(&format!(
+                "    conflict markers: {}",
+                yes_no(conflict.has_conflict_markers)
+            ));
+            output::print_line(&format!("    can take: {}", yes_no(conflict.can_take)));
+        }
+    }
+    if !snapshot.next_commands.is_empty() {
+        output::print_line("Recommended:");
+        for cmd in &snapshot.next_commands {
+            output::print_line(&format!("  {cmd}"));
+        }
+    }
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+fn warn_if_unbalanced_delimiters(path: &str, content: &str) {
+    let imbalances = unbalanced_delimiter_pairs(content);
+    if imbalances.is_empty() {
+        return;
+    }
+    let details: Vec<String> = imbalances
+        .into_iter()
+        .map(|(open, close, opens, closes)| {
+            format!("'{open}{close}' ({opens} open, {closes} close)")
+        })
+        .collect();
+    output::warning(&format!(
+        "'{path}' may have unbalanced delimiters after take: {}",
+        details.join(", ")
+    ));
+}
+
+fn unbalanced_delimiter_pairs(content: &str) -> Vec<(char, char, usize, usize)> {
+    const PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
+    PAIRS
+        .iter()
+        .filter_map(|&(open, close)| {
+            let opens = content.chars().filter(|c| *c == open).count();
+            let closes = content.chars().filter(|c| *c == close).count();
+            (opens != closes).then_some((open, close, opens, closes))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{take_side_from_markers, TakeSide};
+    use super::{take_side_from_markers, unbalanced_delimiter_pairs, TakeSide};
 
     #[test]
     fn takes_ours_from_multiple_marker_blocks() {
@@ -796,5 +913,15 @@ mod tests {
             "<<<<<<< ours\nours\n=======\n>>>>>>> weird content\nmore theirs\n>>>>>>> main\n";
         assert!(take_side_from_markers(input, TakeSide::Ours).is_none());
         assert!(take_side_from_markers(input, TakeSide::Theirs).is_none());
+    }
+
+    #[test]
+    fn detects_unbalanced_delimiter_pairs() {
+        assert_eq!(
+            unbalanced_delimiter_pairs("fn open() {"),
+            vec![('{', '}', 1, 0)]
+        );
+        assert_eq!(unbalanced_delimiter_pairs("(open"), vec![('(', ')', 1, 0)]);
+        assert!(unbalanced_delimiter_pairs("balanced () and [] and {}").is_empty());
     }
 }
