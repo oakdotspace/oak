@@ -682,7 +682,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         // The hash is the only information a piped reader can't already
         // know. The command name and success state are already present in the
         // tool call and exit code, so repeat neither on the data channel.
-        output::print_line(&commit_hash.short());
+        output::print_line(commit_hash.short());
     } else {
         output::success(&format!(
             "Created commit {}{}{} on branch {}{}{}",

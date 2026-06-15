@@ -277,7 +277,7 @@ pub fn hash(dest: &Path) -> Result<()> {
 pub fn rev_parse_head(dest: &Path, short: bool) -> Result<()> {
     let head = current_head(dest)?;
     if short {
-        output::print_line(&head.short());
+        output::print_line(head.short());
     } else {
         output::print_line(head.as_str());
     }

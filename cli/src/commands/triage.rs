@@ -849,7 +849,7 @@ async fn prepare_remote_branch_for_triage(
     )
     .await?;
     crate::commands::branch::store_remote_branch_metadata(
-        &repo,
+        repo,
         &mut branches,
         branch,
         None,
@@ -857,7 +857,7 @@ async fn prepare_remote_branch_for_triage(
     )?;
     if against != branch && branches.iter().any(|candidate| candidate.name == against) {
         crate::commands::branch::store_remote_branch_metadata(
-            &repo,
+            repo,
             &mut branches,
             against,
             None,

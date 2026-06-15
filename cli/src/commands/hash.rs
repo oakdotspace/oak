@@ -26,7 +26,7 @@ pub fn run(path: &Path) -> Result<()> {
 pub fn run_rev_parse_head(path: &Path, short: bool) -> Result<()> {
     let head = current_head(path)?;
     if short {
-        output::print_line(&head.short());
+        output::print_line(head.short());
     } else {
         output::print_line(head.as_str());
     }

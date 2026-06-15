@@ -885,7 +885,7 @@ fn unavailable_merge_preview(
         conflict_files: Vec::new(),
         changed_file_count: None,
         changed_files: Vec::new(),
-        merge_lineage_evidence: lineage_json(&comparison),
+        merge_lineage_evidence: lineage_json(comparison),
         caveats,
         recommended_next_commands: vec!["oak fetch".to_string(), "oak pull".to_string()],
     }
