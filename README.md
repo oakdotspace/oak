@@ -58,4 +58,6 @@ The CLI depends on `oak-core` via an in-workspace path, so a plain
 
 Apache-2.0. See [LICENSE](LICENSE).
 
+## AI
 
+This repo was written almost entirely with AI with human oversight. If you see anything that needs fixed or would like to contribute, please email zach@oak.space or reach out on [Discord](https://discord.gg/UUPfUaeDnS).

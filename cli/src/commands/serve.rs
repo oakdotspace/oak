@@ -328,6 +328,11 @@ async fn get_branch(
     .await
 }
 
+/// How many object writes to batch per bulk-transaction flush during a push,
+/// bounding WAL growth on a large import without re-introducing per-object
+/// fsyncs. Matches the clone/pull ingest's `BULK_FLUSH_ROWS`.
+const PUSH_BULK_FLUSH_ROWS: usize = 10_000;
+
 /// `POST /api/{owner}/{name}/push` — ingest commits/blobs/trees onto a branch.
 /// No org/quota/`main`-protection logic — just optimistic-concurrency conflict
 /// detection and a store.
@@ -398,6 +403,18 @@ async fn push(
             }
         }
 
+        // Every object write below goes through one relaxed-durability bulk
+        // transaction. Outside it, each `store_*` auto-commits, and in WAL mode
+        // with `synchronous=FULL` that fsyncs per statement — so a push paid
+        // roughly one fsync per commit *plus* one per file/blob/chunk/tree row,
+        // which dominated web-import time (~one fsync-bound commit at a time).
+        // This mirrors the `oak clone` / `oak pull` ingest. The guard rolls
+        // back on drop, so an early `return Err` (e.g. a bad wire object) can't
+        // leave a half-applied push behind — previously those committed object
+        // by object.
+        let bulk = super::BulkTxn::begin(&repo)?;
+        let mut rows_since_flush = 0usize;
+
         // Branch metadata. `store_branch` is insert-if-absent by design
         // (callers all over the CLI rely on it never clobbering an existing
         // row), so for a row that already exists pushed metadata must be
@@ -464,6 +481,11 @@ async fn push(
         for td in &req.trees {
             let tree = tree_data_to_core(td).map_err(ServeError::bad_request)?;
             repo.store_tree(&tree)?;
+            rows_since_flush += 1;
+            if rows_since_flush >= PUSH_BULK_FLUSH_ROWS {
+                bulk.flush()?;
+                rows_since_flush = 0;
+            }
         }
 
         // Blobs. The client's download path (pull *and* clone) always expects
@@ -551,6 +573,11 @@ async fn push(
                 })?;
                 repo.store_blob_chunks(&blob_hash, &chunk_infos)?;
             }
+            rows_since_flush += 1;
+            if rows_since_flush >= PUSH_BULK_FLUSH_ROWS {
+                bulk.flush()?;
+                rows_since_flush = 0;
+            }
         }
 
         // Commits + branch heads. Commits arrive oldest-first, so the last one
@@ -592,10 +619,19 @@ async fn push(
             };
             repo.store_commit(&commit)?;
             heads.insert(commit.branch_name.clone(), commit.hash.clone());
+            rows_since_flush += 1;
+            if rows_since_flush >= PUSH_BULK_FLUSH_ROWS {
+                bulk.flush()?;
+                rows_since_flush = 0;
+            }
         }
         for (branch, head) in &heads {
             repo.set_branch_head(branch, head)?;
         }
+
+        // Commit the batch and restore full durability before the post-write
+        // reads below. On any early return above, the guard's `Drop` rolls back.
+        bulk.commit()?;
 
         let target = req
             .branch
