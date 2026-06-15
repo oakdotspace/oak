@@ -18,33 +18,35 @@ pub fn run(path: &Path) -> Result<()> {
     };
     let repo = ctx.open()?;
 
-    if let Some(plan) = crate::commands::merge::plan_remote_merge_reconcile(
-        repo.as_ref(),
-        crate::commands::merge::RemoteMergeReconcileScope::CurrentBranch,
-    )? {
-        match crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir) {
-            Ok(lock) => {
-                let (changes, _, _) = crate::commands::commit::compute_changes_for_status(
-                    repo.as_ref(),
-                    &ctx.work_tree,
-                )?;
-                if let Some(reconciled) = crate::commands::merge::apply_remote_merge_reconcile(
-                    &lock,
-                    repo.as_ref(),
-                    &ctx.work_tree,
-                    changes.is_empty(),
-                    plan,
-                )? {
-                    crate::commands::merge::print_remote_merge_reconcile(&reconciled);
-                    output::blank();
+    if has_linked_remote(repo.as_ref())? {
+        if let Some(plan) = crate::commands::merge::plan_remote_merge_reconcile(
+            repo.as_ref(),
+            crate::commands::merge::RemoteMergeReconcileScope::CurrentBranch,
+        )? {
+            match crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir) {
+                Ok(lock) => {
+                    let (changes, _, _) = crate::commands::commit::compute_changes_for_status(
+                        repo.as_ref(),
+                        &ctx.work_tree,
+                    )?;
+                    if let Some(reconciled) = crate::commands::merge::apply_remote_merge_reconcile(
+                        &lock,
+                        repo.as_ref(),
+                        &ctx.work_tree,
+                        changes.is_empty(),
+                        plan,
+                    )? {
+                        crate::commands::merge::print_remote_merge_reconcile(&reconciled);
+                        output::blank();
+                    }
                 }
+                Err(OakError::RepoLocked) => {
+                    // `oak status` should remain inspectable while another Oak
+                    // process owns the workdir. Skip the repair for this run and
+                    // print the current state below.
+                }
+                Err(e) => return Err(e),
             }
-            Err(OakError::RepoLocked) => {
-                // `oak status` should remain inspectable while another Oak
-                // process owns the workdir. Skip the repair for this run and
-                // print the current state below.
-            }
-            Err(e) => return Err(e),
         }
     }
 
@@ -195,6 +197,12 @@ fn print_status_json(
         sync_in_progress: progress.sync_in_progress,
         progress_state: progress.json,
     })
+}
+
+fn has_linked_remote(repo: &dyn Repository) -> Result<bool> {
+    Ok(repo.get_metadata(MetadataKey::RemoteUrl)?.is_some()
+        && repo.get_metadata(MetadataKey::RepoOwner)?.is_some()
+        && repo.get_metadata(MetadataKey::RepoName)?.is_some())
 }
 
 fn short_hash(hash: Option<&oak_core::Hash>) -> String {
@@ -541,5 +549,25 @@ mod tests {
         run(&root).expect("status should stay lock-free unless reconciliation can apply");
 
         fs::remove_file(oak_dir.join("wdlock")).unwrap();
+    }
+
+    #[test]
+    fn linked_remote_requires_url_owner_and_repo_name() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        assert!(!has_linked_remote(&repo).unwrap());
+
+        repo.set_metadata(oak_core::MetadataKey::RemoteUrl, "https://oak.example")
+            .unwrap();
+        assert!(!has_linked_remote(&repo).unwrap());
+
+        repo.set_metadata(oak_core::MetadataKey::RepoOwner, "oak")
+            .unwrap();
+        assert!(!has_linked_remote(&repo).unwrap());
+
+        repo.set_metadata(oak_core::MetadataKey::RepoName, "demo")
+            .unwrap();
+        assert!(has_linked_remote(&repo).unwrap());
     }
 }
