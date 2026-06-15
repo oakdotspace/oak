@@ -18,10 +18,39 @@ const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
 const MAX_STAT_BYTES: usize = 1024 * 1024;
 const IDENTICAL_SAMPLE_LIMIT: usize = 50;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffMode {
+    Tree,
+    Contribution,
+    NetMerge,
+}
+
+impl DiffMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "tree" => Ok(Self::Tree),
+            "contribution" => Ok(Self::Contribution),
+            "net-merge" => Ok(Self::NetMerge),
+            _ => Err(OakError::InvalidArgument(format!(
+                "unknown --diff-mode '{value}'; expected tree, contribution, or net-merge"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Contribution => "contribution",
+            Self::NetMerge => "net-merge",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct DiffJson {
     schema_version: u32,
     kind: &'static str,
+    diff_mode: &'static str,
     branch: Option<String>,
     against: Option<String>,
     branch_head: Option<String>,
@@ -198,6 +227,7 @@ pub fn branch_diff_json(
     path: &Path,
     branch: &str,
     against: &str,
+    diff_mode: DiffMode,
     changed_files_limit: Option<usize>,
     changed_files_offset: usize,
 ) -> Result<()> {
@@ -205,32 +235,26 @@ pub fn branch_diff_json(
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let comparison = branch_comparison(repo.as_ref(), branch, against)?;
-    let changes = comparison
-        .comparison_manifest
-        .diff(&comparison.branch_manifest);
-    let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
-    let changed_file_count = changed_files.len();
+    let computed = compute_branch_diff(repo.as_ref(), &comparison, branch, against, diff_mode)?;
     let next_command = changed_files_limit.map(|limit| {
         diff_page_command(
             branch,
             against,
             false,
+            diff_mode,
             limit,
             changed_files_offset.saturating_add(limit),
         )
     });
     let (changed_files, changed_files_page) = window_changed_files(
-        &changed_files,
+        &computed.changed_files,
         changed_files_limit,
         changed_files_offset,
         next_command,
     );
-    let identical = identical_files(
-        &comparison.branch_manifest,
-        &comparison.comparison_manifest,
-        against,
-    );
+    let lineage = lineage_json_for_diff(&comparison, &computed);
     let mut caveats = comparison.caveats.clone();
+    caveats.extend(computed.extra_caveats);
     caveats.push(
         "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
     );
@@ -238,20 +262,18 @@ pub fn branch_diff_json(
     output::print_json(&DiffJson {
         schema_version: SCHEMA_VERSION,
         kind: "branch_diff",
+        diff_mode: diff_mode.as_str(),
         branch: Some(branch.to_string()),
         against: Some(against.to_string()),
         branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
         parent: comparison.parent.clone(),
-        changed_file_count,
+        changed_file_count: computed.changed_file_count,
         changed_files,
         changed_files_page,
-        files_identical_to_against: Some(identical),
-        merge_lineage_evidence: lineage_json(&comparison),
+        files_identical_to_against: computed.identical,
+        merge_lineage_evidence: lineage,
         caveats,
-        recommended_next_commands: vec![
-            format!("oak branch review {branch} --merge-preview --json"),
-            format!("oak switch {branch}"),
-        ],
+        recommended_next_commands: branch_diff_recommendations(branch, against, diff_mode),
     })
 }
 
@@ -259,6 +281,7 @@ pub async fn remote_branch_diff_json(
     path: &Path,
     branch: &str,
     against: &str,
+    diff_mode: DiffMode,
     changed_files_limit: Option<usize>,
     changed_files_offset: usize,
 ) -> Result<()> {
@@ -267,27 +290,26 @@ pub async fn remote_branch_diff_json(
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let comparison = branch_comparison(repo.as_ref(), branch, against)?;
-    let changes = comparison
-        .comparison_manifest
-        .diff(&comparison.branch_manifest);
-    let changed_files = summarize_manifest_changes(repo.as_ref(), &changes)?;
-    let changed_file_count = changed_files.len();
+    let computed = compute_branch_diff(repo.as_ref(), &comparison, branch, against, diff_mode)?;
     let next_command = changed_files_limit.map(|limit| {
         diff_page_command(
             branch,
             against,
             true,
+            diff_mode,
             limit,
             changed_files_offset.saturating_add(limit),
         )
     });
     let (changed_files, changed_files_page) = window_changed_files(
-        &changed_files,
+        &computed.changed_files,
         changed_files_limit,
         changed_files_offset,
         next_command,
     );
+    let lineage = lineage_json_for_diff(&comparison, &computed);
     let mut caveats = comparison.caveats.clone();
+    caveats.extend(computed.extra_caveats);
     caveats.push(
         "Remote branch metadata and manifests were refreshed without switching the checkout."
             .to_string(),
@@ -296,24 +318,18 @@ pub async fn remote_branch_diff_json(
     output::print_json(&DiffJson {
         schema_version: SCHEMA_VERSION,
         kind: "remote_branch_diff",
+        diff_mode: diff_mode.as_str(),
         branch: Some(branch.to_string()),
         against: Some(against.to_string()),
         branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
         parent: comparison.parent.clone(),
-        changed_file_count,
+        changed_file_count: computed.changed_file_count,
         changed_files,
         changed_files_page,
-        files_identical_to_against: Some(identical_files(
-            &comparison.branch_manifest,
-            &comparison.comparison_manifest,
-            against,
-        )),
-        merge_lineage_evidence: lineage_json(&comparison),
+        files_identical_to_against: computed.identical,
+        merge_lineage_evidence: lineage,
         caveats,
-        recommended_next_commands: vec![
-            format!("oak branch review {branch} --remote --merge-preview --json"),
-            format!("oak switch {branch}"),
-        ],
+        recommended_next_commands: branch_diff_recommendations(branch, against, diff_mode),
     })
 }
 
@@ -583,6 +599,7 @@ pub fn worktree_diff_json(
     output::print_json(&DiffJson {
         schema_version: SCHEMA_VERSION,
         kind: "working_tree_diff",
+        diff_mode: "working_tree",
         branch,
         against: Some("HEAD".to_string()),
         branch_head: head.as_ref().map(ToString::to_string),
@@ -609,13 +626,16 @@ pub fn worktree_diff_json(
     })
 }
 
-pub fn merge_preview_current_json(path: &Path) -> Result<()> {
+pub fn merge_preview_branch_json(path: &Path, branch: Option<&str>) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
-    let branch = repo
-        .get_current_branch_name()?
-        .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
-    let preview = merge_preview_for_branch(repo.as_ref(), &branch)?;
+    let branch_name = match branch {
+        Some(name) => name.to_string(),
+        None => repo
+            .get_current_branch_name()?
+            .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?,
+    };
+    let preview = merge_preview_for_branch(repo.as_ref(), &branch_name)?;
     output::print_json(&preview)
 }
 
@@ -756,11 +776,17 @@ fn diff_page_command(
     branch: &str,
     against: &str,
     remote: bool,
+    diff_mode: DiffMode,
     limit: usize,
     offset: usize,
 ) -> String {
+    let diff_mode_flag = if diff_mode == DiffMode::Tree {
+        String::new()
+    } else {
+        format!(" --diff-mode {}", diff_mode.as_str())
+    };
     format!(
-        "oak branch diff {branch}{} --against {against} --json --changed-files-limit {limit} --changed-files-offset {offset}",
+        "oak branch diff {branch}{diff_mode_flag}{} --against {against} --json --changed-files-limit {limit} --changed-files-offset {offset}",
         if remote { " --remote" } else { "" }
     )
 }
@@ -862,6 +888,207 @@ fn unavailable_merge_preview(
         merge_lineage_evidence: lineage_json(&comparison),
         caveats,
         recommended_next_commands: vec!["oak fetch".to_string(), "oak pull".to_string()],
+    }
+}
+
+struct BranchDiffComputed {
+    changed_files: Vec<FileSummaryJson>,
+    changed_file_count: usize,
+    identical: Option<IdenticalFilesJson>,
+    lineage_comparison_head: Option<Hash>,
+    lineage_comparison_source: String,
+    extra_caveats: Vec<String>,
+}
+
+struct PredictedMergeAgainst {
+    available: bool,
+    merged_manifest: Manifest,
+    conflict_count: usize,
+    caveats: Vec<String>,
+}
+
+fn compute_branch_diff(
+    repo: &dyn Repository,
+    comparison: &BranchComparison,
+    branch: &str,
+    against: &str,
+    diff_mode: DiffMode,
+) -> Result<BranchDiffComputed> {
+    match diff_mode {
+        DiffMode::Tree => {
+            let changes = comparison
+                .comparison_manifest
+                .diff(&comparison.branch_manifest);
+            let changed_files = summarize_manifest_changes(repo, &changes)?;
+            Ok(BranchDiffComputed {
+                changed_file_count: changed_files.len(),
+                changed_files,
+                identical: Some(identical_files(
+                    &comparison.branch_manifest,
+                    &comparison.comparison_manifest,
+                    against,
+                )),
+                lineage_comparison_head: comparison.comparison_head.clone(),
+                lineage_comparison_source: comparison.comparison_source.clone(),
+                extra_caveats: Vec::new(),
+            })
+        }
+        DiffMode::Contribution => {
+            let mut extra_caveats = Vec::new();
+            let (fork_manifest, fork_head, source) = if let Some(fork) =
+                comparison.fork_point.as_ref()
+            {
+                (
+                    manifest_for_head(repo, Some(fork))?,
+                    Some(fork.clone()),
+                    "fork_point".to_string(),
+                )
+            } else {
+                extra_caveats.push(
+                        "Fork point between branch and against was unavailable; compared against the empty tree."
+                            .to_string(),
+                    );
+                (
+                    Manifest::empty(),
+                    None,
+                    "fork_point_unavailable_empty_tree".to_string(),
+                )
+            };
+            let changes = fork_manifest.diff(&comparison.branch_manifest);
+            let changed_files = summarize_manifest_changes(repo, &changes)?;
+            Ok(BranchDiffComputed {
+                changed_file_count: changed_files.len(),
+                changed_files,
+                identical: Some(identical_files(
+                    &comparison.branch_manifest,
+                    &fork_manifest,
+                    against,
+                )),
+                lineage_comparison_head: fork_head,
+                lineage_comparison_source: source,
+                extra_caveats,
+            })
+        }
+        DiffMode::NetMerge => {
+            let mut extra_caveats = Vec::new();
+            let Some(against_head) = comparison.against_head.as_ref() else {
+                extra_caveats.push(format!(
+                    "Against branch '{against}' has no local head; net-merge prediction is unavailable."
+                ));
+                return Ok(BranchDiffComputed {
+                    changed_file_count: 0,
+                    changed_files: Vec::new(),
+                    identical: None,
+                    lineage_comparison_head: None,
+                    lineage_comparison_source: "net_merge_unavailable".to_string(),
+                    extra_caveats,
+                });
+            };
+            let against_manifest = manifest_for_head(repo, Some(against_head))?;
+            let prediction = predict_merge_against(
+                repo,
+                branch,
+                against,
+                &comparison.branch_manifest,
+                against_head,
+                &against_manifest,
+            )?;
+            extra_caveats.extend(prediction.caveats);
+            if !prediction.available {
+                return Ok(BranchDiffComputed {
+                    changed_file_count: 0,
+                    changed_files: Vec::new(),
+                    identical: None,
+                    lineage_comparison_head: comparison.against_head.clone(),
+                    lineage_comparison_source: "net_merge_unavailable".to_string(),
+                    extra_caveats,
+                });
+            }
+            let changes = against_manifest.diff(&prediction.merged_manifest);
+            let changed_files = summarize_manifest_changes(repo, &changes)?;
+            if prediction.conflict_count > 0 {
+                extra_caveats.push(format!(
+                    "Merge prediction found {} conflict file(s); net-merge diff includes only clean merge paths.",
+                    prediction.conflict_count
+                ));
+            }
+            Ok(BranchDiffComputed {
+                changed_file_count: changed_files.len(),
+                changed_files,
+                identical: Some(identical_files(
+                    &prediction.merged_manifest,
+                    &against_manifest,
+                    against,
+                )),
+                lineage_comparison_head: comparison.against_head.clone(),
+                lineage_comparison_source: "predicted_merge_result".to_string(),
+                extra_caveats,
+            })
+        }
+    }
+}
+
+fn predict_merge_against(
+    repo: &dyn Repository,
+    branch: &str,
+    against: &str,
+    branch_manifest: &Manifest,
+    against_head: &Hash,
+    against_manifest: &Manifest,
+) -> Result<PredictedMergeAgainst> {
+    let base_manifest = crate::commands::merge::find_lca_manifest_with_parent(
+        repo,
+        branch,
+        against,
+        Some(against_head),
+    )?;
+    let outcome = three_way_merge_manifests(&base_manifest, branch_manifest, against_manifest);
+    let conflicts = predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, against)?;
+    Ok(PredictedMergeAgainst {
+        available: true,
+        merged_manifest: Manifest::new(outcome.clean_entries),
+        conflict_count: conflicts.len(),
+        caveats: Vec::new(),
+    })
+}
+
+fn branch_diff_recommendations(branch: &str, against: &str, diff_mode: DiffMode) -> Vec<String> {
+    let mut commands = vec![
+        format!("oak branch review {branch} --merge-preview --json"),
+        format!("oak switch {branch}"),
+    ];
+    if diff_mode != DiffMode::Tree {
+        commands.insert(
+            0,
+            format!("oak branch diff {branch} --against {against} --diff-mode tree --json"),
+        );
+    }
+    if diff_mode != DiffMode::NetMerge {
+        commands.insert(
+            0,
+            format!("oak branch diff {branch} --against {against} --diff-mode net-merge --json"),
+        );
+    }
+    commands
+}
+
+fn lineage_json_for_diff(
+    comparison: &BranchComparison,
+    computed: &BranchDiffComputed,
+) -> LineageJson {
+    LineageJson {
+        branch_parent: comparison.parent.clone(),
+        branch_own_head: comparison.branch_own_head.as_ref().map(ToString::to_string),
+        branch_effective_head: comparison.branch_head.as_ref().map(ToString::to_string),
+        against_head: comparison.against_head.as_ref().map(ToString::to_string),
+        comparison_head: computed
+            .lineage_comparison_head
+            .as_ref()
+            .map(ToString::to_string),
+        comparison_source: computed.lineage_comparison_source.clone(),
+        fork_point: comparison.fork_point.as_ref().map(ToString::to_string),
+        branch_commit_count: comparison.branch_commit_count,
+        caveats: comparison.caveats.clone(),
     }
 }
 

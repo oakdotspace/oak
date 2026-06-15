@@ -1601,6 +1601,211 @@ fn branch_review_merge_preview_json_limit_preserves_distinct_preview_metadata() 
 }
 
 #[test]
+fn branch_diff_diff_mode_tree_includes_target_drift() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-diff-modes"])
+        .status
+        .success());
+    std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_with_tracked_txt(dir, base, "main\n");
+
+    let tree = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-diff-modes",
+            "--against",
+            "main",
+            "--diff-mode",
+            "tree",
+            "--json",
+        ],
+    ));
+    assert_eq!(tree["diff_mode"], "tree");
+    assert_eq!(tree["changed_file_count"], 2);
+    let paths: Vec<_> = tree["changed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"tracked.txt"));
+    assert!(paths.contains(&"branch-only.txt"));
+    assert_eq!(
+        tree["merge_lineage_evidence"]["comparison_source"],
+        "local_branch_head:main"
+    );
+}
+
+#[test]
+fn branch_diff_diff_mode_contribution_excludes_target_drift() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-diff-modes"])
+        .status
+        .success());
+    std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_with_tracked_txt(dir, base, "main\n");
+
+    let contribution = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-diff-modes",
+            "--against",
+            "main",
+            "--diff-mode",
+            "contribution",
+            "--json",
+        ],
+    ));
+    assert_eq!(contribution["diff_mode"], "contribution");
+    assert_eq!(contribution["changed_file_count"], 1);
+    assert_eq!(contribution["changed_files"][0]["path"], "branch-only.txt");
+    assert_eq!(
+        contribution["merge_lineage_evidence"]["comparison_source"],
+        "fork_point"
+    );
+
+    let tree = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-diff-modes",
+            "--against",
+            "main",
+            "--diff-mode",
+            "tree",
+            "--json",
+        ],
+    ));
+    assert_eq!(tree["changed_file_count"], 2);
+    assert!(
+        tree["changed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "tracked.txt"),
+        "tree mode should include target drift on tracked.txt"
+    );
+}
+
+#[test]
+fn branch_diff_diff_mode_net_merge_shows_predicted_post_merge_effect() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-diff-modes"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
+    std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_with_tracked_txt(dir, base, "main\n");
+
+    let net_merge = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-diff-modes",
+            "--against",
+            "main",
+            "--diff-mode",
+            "net-merge",
+            "--json",
+        ],
+    ));
+    assert_eq!(net_merge["diff_mode"], "net-merge");
+    assert_eq!(
+        net_merge["merge_lineage_evidence"]["comparison_source"],
+        "predicted_merge_result"
+    );
+    assert!(
+        net_merge["changed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "branch-only.txt"),
+        "net-merge should include branch-only additions: {:?}",
+        net_merge["changed_files"]
+    );
+    assert!(
+        net_merge["caveats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|caveat| caveat.as_str().unwrap().contains("conflict")),
+        "net-merge should report that tracked.txt conflicted: {:?}",
+        net_merge["caveats"]
+    );
+
+    let tree = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-diff-modes",
+            "--against",
+            "main",
+            "--diff-mode",
+            "tree",
+            "--json",
+        ],
+    ));
+    let tree_tracked = tree["changed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "tracked.txt")
+        .expect("tree diff should include tracked.txt");
+    let net_tracked = net_merge["changed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "tracked.txt")
+        .expect("net-merge diff should include tracked.txt fallout");
+    assert_eq!(tree_tracked["status"], "modified");
+    assert_eq!(net_tracked["status"], "deleted");
+}
+
+#[test]
+fn merge_dry_run_json_accepts_explicit_branch_without_switching_checkout() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-dry-run"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
+    std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_with_tracked_txt(dir, base, "main\n");
+    assert!(oak(dir, &["switch", "-c", "observer"]).status.success());
+    assert_eq!(current_branch(dir), "observer");
+
+    let dry_run = json_stdout(&oak(
+        dir,
+        &["merge", "--dry-run", "feature-dry-run", "--json"],
+    ));
+    assert_eq!(dry_run["schema_version"], 1);
+    assert_eq!(dry_run["branch"], "feature-dry-run");
+    assert_eq!(current_branch(dir), "observer");
+    assert_eq!(dry_run["prediction_available"], true);
+    assert_eq!(dry_run["clean"], false);
+    assert_eq!(dry_run["conflict_file_count"], 1);
+    assert_eq!(dry_run["conflict_files"][0]["path"], "tracked.txt");
+}
+
+#[test]
 fn reset_refuses_non_interactive_discard_with_dirty_exit_code() {
     let temp = fixture_repo();
     let dir = temp.path();

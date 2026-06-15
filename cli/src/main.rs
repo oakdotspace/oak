@@ -87,6 +87,9 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
 
+        /// Branch to preview merge for (defaults to current branch)
+        branch: Option<String>,
+
         /// Emit machine-readable JSON for --dry-run
         #[arg(long)]
         json: bool,
@@ -632,6 +635,10 @@ enum BranchCommands {
         /// Branch to compare against
         #[arg(long, default_value = "main")]
         against: String,
+
+        /// Diff perspective: tree (target head vs branch), contribution (fork vs branch), or net-merge (target vs predicted merge)
+        #[arg(long = "diff-mode", default_value = "tree")]
+        diff_mode: String,
 
         /// Limit the number of changed file summaries in JSON output
         #[arg(long = "changed-files-limit")]
@@ -1347,6 +1354,7 @@ fn main() {
             r#continue,
             abort,
             dry_run,
+            branch,
             json,
         } => {
             if dry_run {
@@ -1360,7 +1368,7 @@ fn main() {
                             .to_string(),
                     ))
                 } else {
-                    commands::review::merge_preview_current_json(&cwd)
+                    commands::review::merge_preview_branch_json(&cwd, branch.as_deref())
                 }
             } else if json {
                 Err(oak_core::OakError::InvalidArgument(
@@ -1551,40 +1559,46 @@ fn main() {
                     Some(BranchCommands::Diff {
                         name,
                         against,
+                        diff_mode,
                         changed_files_limit,
                         changed_files_offset,
                         json: diff_json,
                         remote,
-                    }) => {
-                        if remote {
-                            if json || diff_json {
-                                rt.block_on(commands::review::remote_branch_diff_json(
+                    }) => match commands::review::DiffMode::parse(&diff_mode) {
+                        Err(err) => Err(err),
+                        Ok(diff_mode) => {
+                            if remote {
+                                if json || diff_json {
+                                    rt.block_on(commands::review::remote_branch_diff_json(
+                                        &cwd,
+                                        &name,
+                                        &against,
+                                        diff_mode,
+                                        changed_files_limit,
+                                        changed_files_offset,
+                                    ))
+                                } else {
+                                    Err(oak_core::OakError::InvalidArgument(
+                                        "`oak branch diff --remote` currently requires --json"
+                                            .to_string(),
+                                    ))
+                                }
+                            } else if json || diff_json {
+                                commands::review::branch_diff_json(
                                     &cwd,
                                     &name,
                                     &against,
+                                    diff_mode,
                                     changed_files_limit,
                                     changed_files_offset,
-                                ))
+                                )
                             } else {
                                 Err(oak_core::OakError::InvalidArgument(
-                                    "`oak branch diff --remote` currently requires --json"
-                                        .to_string(),
+                                    "`oak branch diff` currently requires --json".to_string(),
                                 ))
                             }
-                        } else if json || diff_json {
-                            commands::review::branch_diff_json(
-                                &cwd,
-                                &name,
-                                &against,
-                                changed_files_limit,
-                                changed_files_offset,
-                            )
-                        } else {
-                            Err(oak_core::OakError::InvalidArgument(
-                                "`oak branch diff` currently requires --json".to_string(),
-                            ))
                         }
-                    }
+                    },
                     Some(BranchCommands::Review {
                         name,
                         merge_preview,
