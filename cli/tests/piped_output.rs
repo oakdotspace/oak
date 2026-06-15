@@ -257,6 +257,35 @@ fn piped_status_lists_every_changed_path() {
 }
 
 #[test]
+fn info_without_json_is_concise_orientation_output() {
+    let temp = fixture_repo();
+    let desc =
+        "Short useful summary\n\nLonger branch narrative that belongs in JSON or desc output.";
+    assert!(oak(temp.path(), &["desc", desc]).status.success());
+
+    let out = oak(temp.path(), &["info"]);
+    assert!(out.status.success(), "info failed: {}", stderr(&out));
+    let text = stdout(&out);
+    assert_no_ansi("info", &text);
+
+    assert!(text.contains("Repository: (unlinked)"), "info: {text}");
+    assert!(text.contains("Remote: (none)"), "info: {text}");
+    assert!(text.contains("Branch: tester-"), "info: {text}");
+    assert!(text.contains("Parent: main"), "info: {text}");
+    assert!(text.contains("Head: "), "info: {text}");
+    assert!(text.contains("Status: open"), "info: {text}");
+    assert!(
+        text.contains("Description: Short useful summary"),
+        "info: {text}"
+    );
+    assert!(
+        !text.contains("Longer branch narrative"),
+        "plain info should not dump multiline branch descriptions: {text}"
+    );
+    assert!(text.contains("Progress: none"), "info: {text}");
+}
+
+#[test]
 fn git_head_aliases_are_low_token_and_stable() {
     let temp = fixture_repo();
     let hash = stdout(&oak(temp.path(), &["hash"]));

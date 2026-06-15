@@ -1771,16 +1771,12 @@ fn main() {
                 if json {
                     commands::mount::info_json(&dest)
                 } else {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak info` currently requires --json".to_string(),
-                    ))
+                    commands::mount::info(&dest)
                 }
             } else if json {
                 commands::status::run_info_json(&cwd)
             } else {
-                Err(oak_core::OakError::InvalidArgument(
-                    "`oak info` currently requires --json".to_string(),
-                ))
+                commands::status::run_info(&cwd)
             }
         }
 

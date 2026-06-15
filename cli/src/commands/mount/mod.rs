@@ -1547,6 +1547,71 @@ pub fn info_json(dest: &Path) -> Result<()> {
     })
 }
 
+pub fn info(dest: &Path) -> Result<()> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let overlay = load_overlay_meta(&state_dir)?;
+    let dirty_overlay = dirty_overlay_json(&overlay);
+    let progress_state = mount_progress_state(&state_dir)?;
+    let (branch, branch_description, parent, head, branch_status) = branch_snapshot(&cache, &cfg)?;
+    let head = head
+        .as_ref()
+        .map(|h| h[..12.min(h.len())].to_string())
+        .unwrap_or_else(|| "(none)".to_string());
+    let description = branch_description
+        .as_deref()
+        .and_then(|desc| desc.lines().find(|line| !line.trim().is_empty()))
+        .filter(|line| !line.is_empty())
+        .unwrap_or("(none)");
+    let description: String = {
+        const MAX_DESCRIPTION_CHARS: usize = 120;
+        let mut chars = description.chars();
+        let summary: String = chars.by_ref().take(MAX_DESCRIPTION_CHARS).collect();
+        if chars.next().is_some() {
+            format!("{summary}...")
+        } else {
+            summary
+        }
+    };
+
+    output::print_line(&format!("Repository: {}/{}", cfg.owner, cfg.repo));
+    output::print_line(&format!("Remote: {}", cfg.remote_url));
+    output::print_line(&format!("Mount: {}", cfg.mount_point.display()));
+    output::print_line(&format!(
+        "Branch: {}",
+        branch.unwrap_or_else(|| cfg.virtual_branch.clone())
+    ));
+    output::print_line(&format!(
+        "Parent: {}",
+        parent.unwrap_or_else(|| cfg.base_branch.clone())
+    ));
+    output::print_line(&format!("Head: {head}"));
+    output::print_line(&format!(
+        "Status: {}",
+        branch_status.unwrap_or_else(|| "(unknown)".to_string())
+    ));
+    output::print_line(&format!("Description: {description}"));
+    output::print_line(&format!(
+        "Dirty overlay: {} modified/created, {} deleted, {} renamed",
+        dirty_overlay.modified_or_created, dirty_overlay.deleted, dirty_overlay.renamed
+    ));
+    output::print_line(&format!(
+        "Unpushed commits: {}",
+        state::unpushed_commit_count(&state_dir)
+    ));
+    if progress_state.in_progress {
+        output::print_line(&format!(
+            "Progress: {}",
+            progress_state
+                .kind
+                .unwrap_or_else(|| "operation in progress".to_string())
+        ));
+    } else {
+        output::print_line("Progress: none");
+    }
+    Ok(())
+}
+
 pub fn log_json(dest: &Path, limit: Option<usize>) -> Result<()> {
     let (cfg, state_dir) = config_for_dest(dest)?;
     let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;

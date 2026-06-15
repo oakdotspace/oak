@@ -771,6 +771,29 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     assert_eq!(info["repo_owner"], "oak");
     assert_eq!(info["repo_name"], "myrepo");
     assert_eq!(info["mount"]["repo"]["spec"], "oak/myrepo");
+    let virtual_branch = info["mount"]["virtual_branch"].as_str().unwrap();
+
+    output::begin_capture();
+    mount::info(dest).unwrap();
+    let info_text = output::end_capture();
+    assert!(
+        info_text.contains("Repository: oak/myrepo"),
+        "info: {info_text}"
+    );
+    assert!(
+        info_text.contains("Remote: https://oak.example"),
+        "info: {info_text}"
+    );
+    assert!(info_text.contains("Mount: "), "info: {info_text}");
+    assert!(
+        info_text.contains(&format!("Branch: {virtual_branch}")),
+        "info: {info_text}"
+    );
+    assert!(
+        info_text.contains("Dirty overlay: 1 modified/created, 0 deleted, 0 renamed"),
+        "info: {info_text}"
+    );
+    assert!(info_text.contains("Progress: none"), "info: {info_text}");
 
     output::begin_capture();
     mount::agent_state_json(dest, false, false).unwrap();
