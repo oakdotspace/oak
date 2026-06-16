@@ -670,6 +670,30 @@ fn test_restore_reverts_mode_only_change() {
 }
 
 #[test]
+fn test_restore_rejects_outside_directory_path() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "file.txt", "original");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let outside = TempDir::new().unwrap();
+    write_file(outside.path(), "scratch.txt", "outside");
+
+    let err =
+        oak_cli::commands::restore::run(temp.path(), &[outside.path().to_path_buf()], None, true)
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("is not inside the repository"),
+        "expected an out-of-repo path error, got {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.path().join("scratch.txt")).unwrap(),
+        "outside"
+    );
+}
+
+#[test]
 fn test_restore_dot_restores_entire_repo() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
