@@ -414,13 +414,17 @@ fn stat_counts_for_change(
     })
 }
 
+/// `(old_bytes, new_bytes)` for a changed file — borrowed from the worktree
+/// blob cache where possible, owned otherwise.
+type DiffBytes<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
+
 fn change_bytes<'a>(
     repo: &dyn Repository,
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
     worktree_blobs: &'a HashMap<Hash, Vec<u8>>,
-) -> Result<(Cow<'a, [u8]>, Cow<'a, [u8]>)> {
+) -> Result<DiffBytes<'a>> {
     let path = &change.path;
     let current_bytes = || -> Result<Cow<'a, [u8]>> {
         if let Some(hash) = &change.new_blob_hash {

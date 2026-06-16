@@ -294,8 +294,14 @@ fn mount_in_flight(dest: &Path) -> Option<String> {
     if !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty() {
         return Some("uncommitted changes".to_string());
     }
-    match mount::unpushed_commits(&state_dir) {
-        0 => None,
-        n => Some(format!("{n} unpushed commit(s)")),
+    // An unreadable overlay or cache must count as in-flight: `space clean`
+    // skips in-flight mounts, and we'd rather skip than risk discarding work.
+    if mount::state::overlay_state_unreadable(&state_dir) {
+        return Some("unreadable overlay state".to_string());
+    }
+    match mount::unpushed_commits_checked(&state_dir) {
+        Some(0) => None,
+        Some(n) => Some(format!("{n} unpushed commit(s)")),
+        None => Some("unverifiable mount state".to_string()),
     }
 }

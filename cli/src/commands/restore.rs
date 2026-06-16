@@ -136,11 +136,10 @@ pub fn run(
                     &mut files_to_delete,
                     &matches_target,
                 )?;
-            } else if full_target.is_file() {
-                if !head_files.contains(target.as_str()) {
+            } else if full_target.is_file()
+                && !head_files.contains(target.as_str()) {
                     files_to_delete.push(target.clone());
                 }
-            }
         }
     }
 

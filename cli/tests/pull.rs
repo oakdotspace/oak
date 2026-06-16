@@ -638,3 +638,145 @@ async fn pull_force_parks_local_commits_instead_of_discarding() {
     );
     assert!(repo.get_commit(&old_tip).unwrap().is_some());
 }
+
+/// Regression: a fast-forward pull must NOT silently clobber uncommitted edits.
+/// Before the guard, `update_working_dir` rewrote every manifest entry over the
+/// working tree, destroying in-progress work — the common "edit files, then
+/// `oak pull`" case, which agents run unattended. The pull must refuse with
+/// `DirtyWorkingTree`, leave the edits on disk, and move no pointers.
+#[tokio::test(flavor = "current_thread")]
+async fn pull_fast_forward_refuses_to_clobber_uncommitted_edits() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let (repo, old_tip) = seed_diverged_workdir(&temp, &server.uri());
+
+    // Local uncommitted edit to a tracked file.
+    std::fs::write(temp.path().join("ours.txt"), "MY UNCOMMITTED WORK\n").unwrap();
+
+    // Server fast-forwards `tester` to a new commit (parented on our tip).
+    let remote_commit: String = "c".repeat(64);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": remote_commit,
+            "branch": {
+                "name": "tester",
+                "description": null,
+                "parent_branch": "main",
+                "status": "open",
+                "created_at": Utc::now().to_rfc3339(),
+            },
+            "branches": [],
+            "commits": [{
+                "hash": remote_commit,
+                "branch_name": "tester",
+                "parent_hash": old_tip.to_string(),
+                "manifest_hash": oak_core::Tree::empty_hash().to_string(),
+                "author": "other",
+                "timestamp": Utc::now().to_rfc3339(),
+                "files": []
+            }],
+            "blobs": [],
+            "trees": []
+        })))
+        .mount(&server)
+        .await;
+
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+    output::begin_capture();
+    let err = oak_cli::commands::pull::pull_async(
+        &lock,
+        &repo,
+        &server.uri(),
+        "oak/oak/pull",
+        Some("tester"),
+        Some(&old_tip),
+        false,
+        temp.path(),
+        None,
+    )
+    .await
+    .expect_err("a fast-forward pull over a dirty tree must refuse");
+    let _ = output::end_capture();
+
+    assert!(
+        matches!(err, OakError::DirtyWorkingTree(_)),
+        "expected DirtyWorkingTree, got: {err:?}"
+    );
+    // The uncommitted edit survives untouched.
+    assert_eq!(
+        std::fs::read(temp.path().join("ours.txt")).unwrap(),
+        b"MY UNCOMMITTED WORK\n",
+        "the dirty edit must not be overwritten"
+    );
+    // No pointer advanced — the refused pull is a clean, retryable no-op.
+    assert_eq!(
+        repo.get_branch_head("tester").unwrap(),
+        Some(old_tip),
+        "branch head must not advance when the pull is refused"
+    );
+}
+
+/// Counterpart to the guard test: `oak pull --force` deliberately overwrites a
+/// dirty tree (after parking any local-only commits). The empty-manifest
+/// fast-forward deletes the tracked `ours.txt`, proving force bypasses the
+/// dirty-tree guard rather than erroring.
+#[tokio::test(flavor = "current_thread")]
+async fn pull_force_overwrites_dirty_tree() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let (repo, old_tip) = seed_diverged_workdir(&temp, &server.uri());
+
+    std::fs::write(temp.path().join("ours.txt"), "MY UNCOMMITTED WORK\n").unwrap();
+
+    let remote_commit: String = "c".repeat(64);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": remote_commit,
+            "branch": {
+                "name": "tester",
+                "description": null,
+                "parent_branch": "main",
+                "status": "open",
+                "created_at": Utc::now().to_rfc3339(),
+            },
+            "branches": [],
+            "commits": [{
+                "hash": remote_commit,
+                "branch_name": "tester",
+                "parent_hash": old_tip.to_string(),
+                "manifest_hash": oak_core::Tree::empty_hash().to_string(),
+                "author": "other",
+                "timestamp": Utc::now().to_rfc3339(),
+                "files": []
+            }],
+            "blobs": [],
+            "trees": []
+        })))
+        .mount(&server)
+        .await;
+
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+    output::begin_capture();
+    oak_cli::commands::pull::pull_async(
+        &lock,
+        &repo,
+        &server.uri(),
+        "oak/oak/pull",
+        Some("tester"),
+        Some(&old_tip),
+        true,
+        temp.path(),
+        None,
+    )
+    .await
+    .expect("forced pull must overwrite the dirty tree, not error");
+    let _ = output::end_capture();
+
+    // The empty target manifest removed the tracked file: force took effect.
+    assert!(
+        !temp.path().join("ours.txt").exists(),
+        "force pull should have applied the upstream deletion"
+    );
+}

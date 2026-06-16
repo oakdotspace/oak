@@ -60,13 +60,13 @@ fn save_credential_to_path(path: &Path, cred: Credential) -> Result<()> {
 
     let json = serde_json::to_string_pretty(&creds)
         .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
-    fs::write(&path, json)?;
+    fs::write(path, json)?;
 
     // Set restrictive permissions on Unix
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
 
     Ok(())

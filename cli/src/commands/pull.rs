@@ -1179,11 +1179,6 @@ pub async fn pull_async(
         }
     }
 
-    // Persist branch heads for every branch we actually saw a commit on.
-    for (br_name, br_head) in &branch_heads_seen {
-        repo.set_branch_head(br_name, br_head)?;
-    }
-
     // Determine the head to advance the current branch / global head to.
     // Prefer the head of the current branch from this payload; if the
     // payload had no commits on the current branch, fall back to the
@@ -1191,6 +1186,33 @@ pub async fn pull_async(
     let new_head: Option<Hash> = branch_name
         .and_then(|n| branch_heads_seen.get(n).cloned())
         .or_else(|| local_head.cloned());
+
+    // Refuse to materialize over uncommitted work BEFORE moving any pointers,
+    // so a refused pull is a clean, retryable no-op. `update_working_dir`
+    // (below) rewrites every manifest entry and deletes upstream-removed
+    // tracked files, silently overwriting uncommitted edits — even edits to
+    // files that didn't change upstream. Any pull that reaches the
+    // materialize step (`new_head.is_some()`) touches the tree, so the guard
+    // keys off that, not just on the current branch advancing. `merge`/`switch`
+    // refuse a dirty tree the same way; the 409-divergence path has its own
+    // clean probe. `--force` opts into the overwrite (and parked any
+    // local-only commits just above).
+    if new_head.is_some() && !force {
+        let clean = super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree)?;
+        if !clean {
+            return Err(OakError::DirtyWorkingTree(
+                "working tree has uncommitted changes — run `oak commit` to keep them \
+                 (or `oak reset` to discard them) before pulling, or `oak pull --force` \
+                 to overwrite them"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // Persist branch heads for every branch we actually saw a commit on.
+    for (br_name, br_head) in &branch_heads_seen {
+        repo.set_branch_head(br_name, br_head)?;
+    }
 
     if let Some(ref head) = new_head {
         // Update legacy global head — only meaningful when we actually

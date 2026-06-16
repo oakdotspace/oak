@@ -267,6 +267,18 @@ impl TreeNode {
     }
 }
 
+/// Build the byte key git uses to order a tree entry: the name, with a
+/// trailing `/` appended for directories. Sorting entries by this key yields
+/// git's canonical (directory-aware) tree order — the order gix's tree writer
+/// asserts but does not enforce.
+fn git_tree_sort_key(name: &str, is_dir: bool) -> Vec<u8> {
+    let mut key = name.as_bytes().to_vec();
+    if is_dir {
+        key.push(b'/');
+    }
+    key
+}
+
 fn validate_git_tree_entries(entries: &[ManifestEntry]) -> Result<()> {
     for entry in entries {
         crate::validate_tree_path(&entry.path)?;
@@ -282,9 +294,25 @@ fn write_tree_recursive(repo: &gix::Repository, node: &TreeNode) -> Result<Objec
         ));
     };
 
+    // Git's canonical tree order is directory-aware: an entry sorts as if a
+    // tree's name had a trailing '/'. `children` is a `BTreeMap`, so iterating
+    // it yields plain lexicographic order — which differs whenever a file and a
+    // directory straddle the '/' (0x2f) boundary (classic case: a file `foo`
+    // next to a directory `foo`). gix does NOT re-sort: `Tree::write_to` only
+    // `debug_assert!`s the entries are already ordered, so the wrong order
+    // panics in debug builds and writes a `git fsck`-rejected tree in release.
+    // Sort the names ourselves with the trailing-'/' rule before building.
+    let mut names: Vec<&String> = children.keys().collect();
+    names.sort_by(|a, b| {
+        git_tree_sort_key(a, matches!(children[*a], TreeNode::Dir { .. })).cmp(&git_tree_sort_key(
+            b,
+            matches!(children[*b], TreeNode::Dir { .. }),
+        ))
+    });
+
     let mut entries = Vec::with_capacity(children.len());
-    for (name, child) in children {
-        match child {
+    for name in names {
+        match &children[name] {
             TreeNode::Blob { oid, mode } => {
                 entries.push(gix::objs::tree::Entry {
                     mode: oak_mode_to_git(*mode),
@@ -292,7 +320,7 @@ fn write_tree_recursive(repo: &gix::Repository, node: &TreeNode) -> Result<Objec
                     oid: *oid,
                 });
             }
-            TreeNode::Dir { .. } => {
+            child @ TreeNode::Dir { .. } => {
                 let subtree = write_tree_recursive(repo, child)?;
                 entries.push(gix::objs::tree::Entry {
                     mode: gix::objs::tree::EntryKind::Tree.into(),
@@ -973,6 +1001,34 @@ fn _silence_unused_field(g: &GitRepository) -> &Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file `foo.txt` next to a directory `foo` is the canonical case where
+    /// plain lexicographic order (`foo` < `foo.txt`) diverges from git's
+    /// directory-aware order (`foo.txt` < `foo/`, because '.' 0x2e < '/' 0x2f).
+    /// Getting this wrong panics gix's tree writer in debug and produces a
+    /// `git fsck`-rejected tree in release.
+    #[test]
+    fn dir_and_file_straddling_slash_sort_in_git_order() {
+        // Start in the "wrong" (BTreeMap) order to prove the sort reorders.
+        let mut names = [("foo", true), ("foo.txt", false)];
+        names.sort_by(|(a, ad), (b, bd)| git_tree_sort_key(a, *ad).cmp(&git_tree_sort_key(b, *bd)));
+        assert_eq!(
+            names.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec!["foo.txt", "foo"],
+            "git orders the file before the same-stem directory"
+        );
+    }
+
+    #[test]
+    fn two_dirs_and_two_files_sort_stably() {
+        let mut names = [("b", true), ("a.txt", false), ("a", true), ("b.txt", false)];
+        names.sort_by(|(a, ad), (b, bd)| git_tree_sort_key(a, *ad).cmp(&git_tree_sort_key(b, *bd)));
+        // a/, then a.txt? No: "a/" (0x2f) vs "a.txt" (0x2e) → "a.txt" < "a/".
+        assert_eq!(
+            names.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec!["a.txt", "a", "b.txt", "b"],
+        );
+    }
 
     fn entry(path: &str) -> ManifestEntry {
         ManifestEntry {

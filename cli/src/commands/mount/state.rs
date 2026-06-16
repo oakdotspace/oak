@@ -301,22 +301,36 @@ pub fn overlay_is_clean(state_dir: &Path) -> bool {
 
 /// Commits on the mount's virtual branch not yet recorded in `pushed-head`.
 ///
-/// Uses cheap count/head queries first; walks commit history only when the
-/// branch has local commits whose head differs from the last push marker.
-/// Unreadable state counts as 0 so teardown of a broken mount stays possible.
+/// Lossy convenience wrapper for display/non-safety callers: an unreadable
+/// state collapses to 0. **Teardown-safety decisions must NOT use this** —
+/// "couldn't read the cache" and "definitely zero unpushed" both come back as
+/// 0, which is exactly how a transiently-locked cache.db led to unpushed work
+/// being deleted. Use [`unpushed_commit_count_checked`] there.
 pub fn unpushed_commit_count(state_dir: &Path) -> usize {
-    let Ok(cfg) = load_config(state_dir) else {
-        return 0;
-    };
-    let Ok(cache) = SqliteRepository::open_relaxed(&cache_db_path(state_dir)) else {
-        return 0;
-    };
+    unpushed_commit_count_checked(state_dir).unwrap_or(0)
+}
 
-    let Ok(count) = cache.count_commits_for_branch(&cfg.virtual_branch) else {
-        return 0;
-    };
+/// Teardown-safe unpushed-commit count.
+///
+/// `Some(n)` = definitively `n` unpushed commits. `Some(0)` includes the
+/// half-created mount that never got a `cache.db` — there's nothing to lose, so
+/// it's safe to remove. `None` = the cache exists but its state couldn't be
+/// read (locked by another process, corrupt, config gone): we genuinely don't
+/// know, so teardown must treat it as "may hold unpushed work" and refuse
+/// without `--force`, rather than failing open and destroying the only copy.
+pub fn unpushed_commit_count_checked(state_dir: &Path) -> Option<usize> {
+    let cache_path = cache_db_path(state_dir);
+    if !cache_path.exists() {
+        // No cache.db → no virtual-branch commits could exist. Nothing to lose.
+        return Some(0);
+    }
+    // The cache exists, so any read failure below is "unknown", not "empty".
+    let cfg = load_config(state_dir).ok()?;
+    let cache = SqliteRepository::open_relaxed(&cache_path).ok()?;
+
+    let count = cache.count_commits_for_branch(&cfg.virtual_branch).ok()?;
     if count == 0 {
-        return 0;
+        return Some(0);
     }
 
     if let Some(pushed) = load_pushed_head(state_dir) {
@@ -326,15 +340,23 @@ pub fn unpushed_commit_count(state_dir: &Path) -> usize {
             .flatten()
             .is_some_and(|head| head.as_str() == pushed)
         {
-            return 0;
+            return Some(0);
         }
     }
 
     let since = load_pushed_head(state_dir).map(Hash);
-    cache
+    let commits = cache
         .get_commits_since(&cfg.virtual_branch, since.as_ref())
-        .map(|commits| commits.len())
-        .unwrap_or(0)
+        .ok()?;
+    Some(commits.len())
+}
+
+/// True when overlay metadata is present but can't be parsed — its dirty/clean
+/// state is unknown. Teardown must treat this as "not provably clean" rather
+/// than the `unwrap_or_default()` fail-open that reports a corrupt overlay as
+/// clean.
+pub fn overlay_state_unreadable(state_dir: &Path) -> bool {
+    overlay_meta_path(state_dir).exists() && load_overlay_meta(state_dir).is_err()
 }
 
 /// Canonicalize a mount-point path for use as a registry key. Falls back to
@@ -637,6 +659,51 @@ mod tests {
     fn unpushed_commit_count_empty_without_cache() {
         let dir = TempDir::new().unwrap();
         assert_eq!(unpushed_commit_count(dir.path()), 0);
+    }
+
+    #[test]
+    fn checked_count_is_zero_when_no_cache_db() {
+        // A half-created mount with no cache.db has nothing to lose: safe to
+        // tear down. This must be `Some(0)`, not `None`.
+        let dir = TempDir::new().unwrap();
+        assert_eq!(unpushed_commit_count_checked(dir.path()), Some(0));
+    }
+
+    #[test]
+    fn checked_count_is_unknown_when_cache_db_unreadable() {
+        // Regression: an unreadable cache.db must come back as `None` (unknown),
+        // not silently as 0 — otherwise teardown deletes possibly-unpushed work.
+        let dir = TempDir::new().unwrap();
+        // Write garbage where the cache db belongs so SqliteRepository::open
+        // fails, while a config exists so we get past that step.
+        save_config(
+            dir.path(),
+            &MountConfig {
+                id: "abc12345".to_string(),
+                mount_point: dir.path().join("mnt"),
+                remote_url: "https://oak.space".to_string(),
+                owner: "oak".to_string(),
+                repo: "oak".to_string(),
+                base_branch: "main".to_string(),
+                base_commit: "0".repeat(64),
+                virtual_branch: "feature--mount-abc12345".to_string(),
+            },
+        )
+        .unwrap();
+        fs::write(cache_db_path(dir.path()), b"not a sqlite database").unwrap();
+        assert_eq!(unpushed_commit_count_checked(dir.path()), None);
+        // The lossy wrapper still collapses to 0 (display-only behavior).
+        assert_eq!(unpushed_commit_count(dir.path()), 0);
+    }
+
+    #[test]
+    fn overlay_state_unreadable_detects_corrupt_meta() {
+        let dir = TempDir::new().unwrap();
+        // No file → readable (clean).
+        assert!(!overlay_state_unreadable(dir.path()));
+        // Corrupt JSON → unreadable.
+        fs::write(overlay_meta_path(dir.path()), b"{ not json").unwrap();
+        assert!(overlay_state_unreadable(dir.path()));
     }
 
     #[cfg(unix)]

@@ -1049,15 +1049,20 @@ pub fn worktree_is_clean_without_storing_blobs(
     Ok(compute_changes_for_status(repo, work_tree)?.0.is_empty())
 }
 
-pub(crate) fn compute_changes_for_status_with_ephemeral(
-    repo: &dyn Repository,
-    work_tree: &Path,
-) -> Result<(
+/// Status changes plus the ephemeral blob cache built while scanning the
+/// working tree: `(changes, head, branch description, hash→bytes for blobs that
+/// were hashed in-memory but not persisted)`.
+type StatusChangesWithBlobs = (
     Vec<FileChange>,
     Option<Hash>,
     Option<String>,
     HashMap<Hash, Vec<u8>>,
-)> {
+);
+
+pub(crate) fn compute_changes_for_status_with_ephemeral(
+    repo: &dyn Repository,
+    work_tree: &Path,
+) -> Result<StatusChangesWithBlobs> {
     compute_changes_inner(repo, work_tree, false)
 }
 
@@ -1065,12 +1070,7 @@ fn compute_changes_inner(
     repo: &dyn Repository,
     work_tree: &Path,
     store_misses: bool,
-) -> Result<(
-    Vec<FileChange>,
-    Option<Hash>,
-    Option<String>,
-    HashMap<Hash, Vec<u8>>,
-)> {
+) -> Result<StatusChangesWithBlobs> {
     let ignore = IgnorePatterns::new(work_tree)?;
 
     // Determine the current head: prefer DB branch, fall back to legacy head.

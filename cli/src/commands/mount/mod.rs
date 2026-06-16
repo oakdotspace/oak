@@ -2128,10 +2128,25 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
     // in this state dir's cache.db until pushed, so deleting it below would
     // destroy the only copy (the classic "commit succeeded, push failed
     // offline, agent runs `oak mount end`" sequence).
-    let unpushed = state::unpushed_commit_count(&state_dir);
+    let unpushed_known = state::unpushed_commit_count_checked(&state_dir);
+    let unpushed = unpushed_known.unwrap_or(0);
     let branch = load_config(&state_dir)
         .map(|c| c.virtual_branch)
         .unwrap_or_else(|_| "<unknown>".to_string());
+
+    // If the mount's committed/overlay state can't be read, we can't prove the
+    // teardown is safe. Refuse (unless forced) instead of failing open and
+    // potentially deleting unpushed work — a locked or corrupt cache.db must
+    // not read as "nothing to lose".
+    if (unpushed_known.is_none() || state::overlay_state_unreadable(&state_dir)) && !force {
+        return Err(OakError::Server(format!(
+            "refusing to end mount '{}': its local state at {} is unreadable, so unpushed \
+             commits or uncommitted changes can't be ruled out. Finish with `oak push` once \
+             it's readable, or rerun with `oak mount end --force` to remove it anyway.",
+            dest.display(),
+            state_dir.display(),
+        )));
+    }
 
     if (dirty || unpushed > 0) && !force {
         return Err(OakError::Server(mount_end_refusal_message(
@@ -2310,14 +2325,13 @@ pub fn forget(dest: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Commits on the mount's virtual branch that exist only in this mount's
-/// cache.db: everything after the head recorded at the last successful
-/// `oak push` (or every virtual-branch commit when nothing was ever pushed —
-/// the base commit lives on the source branch, so it's never counted).
-/// Unreadable state counts as 0 so teardown of a broken or half-created
-/// mount stays possible.
-pub(crate) fn unpushed_commits(state_dir: &Path) -> usize {
-    state::unpushed_commit_count(state_dir)
+/// Teardown-safe unpushed-commit count for a mount's virtual branch: the
+/// commits that exist only in this mount's `cache.db` (everything after the
+/// last successful `oak push`). `None` when that state can't be read — callers
+/// deciding whether to delete the mount must treat that as "may hold unpushed
+/// work". See [`state::unpushed_commit_count_checked`].
+pub(crate) fn unpushed_commits_checked(state_dir: &Path) -> Option<usize> {
+    state::unpushed_commit_count_checked(state_dir)
 }
 
 /// Poll until the mountpoint is gone or a short grace window expires.

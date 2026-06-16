@@ -382,6 +382,14 @@ pub struct ErrorResponse {
 /// `mode`, plus entry names and hashes — wire data is untrusted, and a name
 /// containing the canonical format's `\t`/`\n` separators (or a hash that
 /// isn't hex) would corrupt the stored preimage.
+///
+/// Crucially, this also **verifies the tree's content-address**: blobs are
+/// hash-checked before storage, but trees were not — so a malicious or buggy
+/// peer (`oak serve`, the pull endpoint) could store a tree under a hash whose
+/// entries point at arbitrary blobs, silently breaking the content-addressing
+/// invariant. We rebuild the tree through [`Tree::new`] (which canonicalizes
+/// entry order and recomputes the hash) and reject any payload whose claimed
+/// hash doesn't match the content.
 pub fn tree_data_to_core(td: &TreeData) -> Result<Tree, String> {
     let tree_hash = Hash::from_hex(&td.hash).map_err(|e| e.to_string())?;
     let mut entries = Vec::with_capacity(td.entries.len());
@@ -406,10 +414,18 @@ pub fn tree_data_to_core(td: &TreeData) -> Result<Tree, String> {
             mode,
         });
     }
-    Ok(Tree {
-        hash: tree_hash,
-        entries,
-    })
+    // `Tree::new` sorts entries into canonical order and recomputes the hash
+    // over the canonical preimage — the same recipe used when the tree was
+    // first created. If the recomputed hash differs from what the peer claimed,
+    // the content doesn't match its address: reject it.
+    let tree = Tree::new(entries).map_err(|e| e.to_string())?;
+    if tree.hash != tree_hash {
+        return Err(format!(
+            "tree hash mismatch: peer claimed {}, content hashes to {}",
+            td.hash, tree.hash
+        ));
+    }
+    Ok(tree)
 }
 
 /// Convert a core [`Tree`] to wire [`TreeData`].
@@ -431,5 +447,64 @@ pub fn tree_to_wire(tree: &Tree) -> TreeData {
                 },
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tree() -> Tree {
+        Tree::new(vec![
+            TreeEntry {
+                name: "a.txt".to_string(),
+                kind: TreeEntryKind::Blob,
+                hash: Hash::from_hex(&"11".repeat(32)).unwrap(),
+                mode: FileMode::Regular,
+            },
+            TreeEntry {
+                name: "b.txt".to_string(),
+                kind: TreeEntryKind::Blob,
+                hash: Hash::from_hex(&"22".repeat(32)).unwrap(),
+                mode: FileMode::Regular,
+            },
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn tree_data_to_core_round_trips_a_valid_tree() {
+        let tree = sample_tree();
+        let wire = tree_to_wire(&tree);
+        let back = tree_data_to_core(&wire).expect("valid tree must convert");
+        assert_eq!(back.hash, tree.hash);
+        assert_eq!(back.entries.len(), 2);
+    }
+
+    #[test]
+    fn tree_data_to_core_rejects_tampered_entry_under_claimed_hash() {
+        // A peer keeps the legitimate tree hash but swaps an entry's blob hash
+        // to point at arbitrary content. This must be rejected, not stored.
+        let tree = sample_tree();
+        let mut wire = tree_to_wire(&tree);
+        wire.entries[0].hash = "99".repeat(32); // different blob, same tree hash claimed
+        let err = tree_data_to_core(&wire)
+            .expect_err("a tree whose content doesn't match its hash must be rejected");
+        assert!(
+            err.contains("hash mismatch"),
+            "expected a hash-mismatch error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn tree_data_to_core_canonicalizes_entry_order() {
+        // Even if a peer sends entries out of canonical order, the verified
+        // tree comes back sorted and still matches the claimed hash.
+        let tree = sample_tree();
+        let mut wire = tree_to_wire(&tree);
+        wire.entries.reverse();
+        let back = tree_data_to_core(&wire).expect("order must not affect validity");
+        assert_eq!(back.hash, tree.hash);
+        assert_eq!(back.entries[0].name, "a.txt");
     }
 }
