@@ -280,7 +280,37 @@ pub fn build_tree(entries: &[ManifestEntry]) -> Result<BuiltTree> {
     for e in entries {
         validate_tree_path(&e.path)?;
     }
+    validate_tree_path_conflicts(entries)?;
     Ok(build_tree_unchecked(entries))
+}
+
+fn validate_tree_path_conflicts(entries: &[ManifestEntry]) -> Result<()> {
+    let mut paths: Vec<String> = entries
+        .iter()
+        .map(|e| normalize_path(&e.path))
+        .filter(|p| !p.is_empty())
+        .collect();
+    paths.sort();
+
+    for pair in paths.windows(2) {
+        let prev = &pair[0];
+        let next = &pair[1];
+        if prev == next {
+            return Err(OakError::InvalidPath(format!(
+                "cannot build tree with duplicate path {prev:?}"
+            )));
+        }
+        if next
+            .strip_prefix(prev)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+        {
+            return Err(OakError::InvalidPath(format!(
+                "cannot build tree with both file {prev:?} and child path {next:?}"
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 /// [`build_tree`] without path validation. For `Manifest::new`, which only
@@ -626,6 +656,26 @@ mod tests {
         assert!(paths.contains(&"src/bin/main.rs"));
         assert!(paths.contains(&"README.md"));
         assert_eq!(flat.len(), 3);
+    }
+
+    #[test]
+    fn build_tree_rejects_file_directory_collision() {
+        let entries = vec![entry("src", "file"), entry("src/main.rs", "main")];
+        let err = build_tree(&entries).unwrap_err();
+        assert!(
+            err.to_string().contains("both file"),
+            "expected file/directory collision error, got {err}"
+        );
+    }
+
+    #[test]
+    fn build_tree_rejects_duplicate_paths() {
+        let entries = vec![entry("src/main.rs", "one"), entry("src/main.rs", "two")];
+        let err = build_tree(&entries).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate path"),
+            "expected duplicate path error, got {err}"
+        );
     }
 
     #[test]
