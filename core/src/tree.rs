@@ -438,6 +438,9 @@ where
     if path.is_empty() {
         return Ok(None);
     }
+    if root == &Tree::empty_hash() {
+        return Ok(None);
+    }
     let mut current = fetch(root)?;
     let mut iter = path.split('/').peekable();
     while let Some(component) = iter.next() {
@@ -703,6 +706,21 @@ mod tests {
 
         let missing = resolve_path(&built.root_hash, "a/zzz.txt", &mut fetch).unwrap();
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn resolve_path_empty_tree_returns_missing_without_fetch() {
+        let mut fetched = false;
+        let mut fetch = |_h: &Hash| {
+            fetched = true;
+            Err(crate::error::OakError::Database(
+                "empty tree should not be fetched".to_string(),
+            ))
+        };
+
+        let missing = resolve_path(&Tree::empty_hash(), "anything.txt", &mut fetch).unwrap();
+        assert!(missing.is_none());
+        assert!(!fetched);
     }
 
     #[test]
