@@ -29,6 +29,7 @@ pub fn new_branch(
     from: Option<&str>,
     parent_override: Option<&str>,
 ) -> Result<()> {
+    validate_branch_name(name)?;
     let ctx = crate::resolve::resolve(path)?;
     let root = &ctx.work_tree;
     let repo = ctx.open()?;
@@ -108,6 +109,30 @@ pub fn new_branch(
         None => output::success(&format!("Created branch '{name}'{parent_msg}")),
     }
 
+    Ok(())
+}
+
+pub(crate) fn validate_branch_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.trim() != name {
+        return Err(OakError::InvalidArgument(
+            "branch name cannot be empty or have leading/trailing whitespace".to_string(),
+        ));
+    }
+    if name == oak_core::DEFAULT_BRANCH {
+        return Err(OakError::InvalidArgument(
+            "`main` only exists on the server; create a personal/feature branch instead"
+                .to_string(),
+        ));
+    }
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '\\')
+    {
+        return Err(OakError::InvalidArgument(
+            "branch name cannot contain whitespace, control characters, or path separators"
+                .to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -926,4 +951,39 @@ async fn rename_remote(
     resp.json::<RenameBranchResponse>()
         .await
         .map_err(|e| OakError::Http(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_branch_name_accepts_safe_names() {
+        for name in ["mrmrs-a1b2c3", "feature_fix", "release.1"] {
+            validate_branch_name(name).unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_branch_name_rejects_names_that_break_remote_paths() {
+        for name in [
+            "",
+            " main",
+            "main ",
+            "main",
+            "feature branch",
+            "feature/branch",
+            "feature\\branch",
+            "feature\nbranch",
+            "feature\u{1b}branch",
+            "feature\u{7f}branch",
+            "feature\0branch",
+        ] {
+            let err = validate_branch_name(name).unwrap_err();
+            assert!(
+                matches!(err, OakError::InvalidArgument(_)),
+                "{name:?} should be InvalidArgument, got {err:?}"
+            );
+        }
+    }
 }

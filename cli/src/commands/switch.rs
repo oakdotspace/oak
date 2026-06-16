@@ -375,11 +375,7 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
     let manifest = manifest_for_head(repo.as_ref(), seed_head.as_ref())?;
     let branch_name = match name {
         Some(name) => {
-            if name == oak_core::DEFAULT_BRANCH {
-                return Err(OakError::Io(std::io::Error::other(
-                    "`main` only exists on the server — create a personal/feature branch instead",
-                )));
-            }
+            super::branch::validate_branch_name(name)?;
             if repo.get_branch(name)?.is_some() {
                 return Err(OakError::BranchAlreadyExists(name.to_string()));
             }
