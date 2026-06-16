@@ -841,6 +841,7 @@ struct RenameBranchResponse {
 /// when the server specifically says that old name is absent, keep the
 /// rename local and let a later `oak push` publish it.
 pub fn rename_branch(path: &Path, old_name: &str, new_name: &str) -> Result<()> {
+    validate_rename_target_name(new_name)?;
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
 
@@ -902,6 +903,30 @@ pub fn rename_branch(path: &Path, old_name: &str, new_name: &str) -> Result<()> 
         (None, _) => output::success(&format!("Renamed branch '{old_name}' to '{new_name}'")),
     }
 
+    Ok(())
+}
+
+fn validate_rename_target_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.trim() != name {
+        return Err(OakError::InvalidArgument(
+            "branch name cannot be empty or have leading/trailing whitespace".to_string(),
+        ));
+    }
+    if name == oak_core::DEFAULT_BRANCH {
+        return Err(OakError::InvalidArgument(
+            "`main` only exists on the server; rename to a personal/feature branch instead"
+                .to_string(),
+        ));
+    }
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '\\')
+    {
+        return Err(OakError::InvalidArgument(
+            "branch name cannot contain whitespace, control characters, or path separators"
+                .to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -980,6 +1005,36 @@ mod tests {
             "feature\0branch",
         ] {
             let err = validate_branch_name(name).unwrap_err();
+            assert!(
+                matches!(err, OakError::InvalidArgument(_)),
+                "{name:?} should be InvalidArgument, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rename_target_name_accepts_safe_names() {
+        for name in ["mrmrs-a1b2c3", "feature_fix", "release.1"] {
+            validate_rename_target_name(name).unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_rename_target_name_rejects_remote_unsafe_names() {
+        for name in [
+            "",
+            " renamed",
+            "renamed ",
+            "main",
+            "feature branch",
+            "feature/branch",
+            "feature\\branch",
+            "feature\nbranch",
+            "feature\u{1b}branch",
+            "feature\u{7f}branch",
+            "feature\0branch",
+        ] {
+            let err = validate_rename_target_name(name).unwrap_err();
             assert!(
                 matches!(err, OakError::InvalidArgument(_)),
                 "{name:?} should be InvalidArgument, got {err:?}"
