@@ -49,7 +49,9 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
     // Normalize target path to be relative to repo root. User-supplied
     // relative paths are interpreted as cwd-relative (matching git's
     // behavior when the user is inside a subdirectory).
-    let target_relative = target_path.map(|p| crate::pathutil::repo_relative(cwd, root, p));
+    let target_relative = target_path
+        .map(|p| crate::pathutil::repo_relative_str(cwd, root, &p.to_string_lossy()))
+        .transpose()?;
 
     // Find all changes that would be discarded
     let mut files_to_reset: Vec<String> = Vec::new();
@@ -62,10 +64,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
     let matches_target = |file_path: &str| -> bool {
         match &target_relative {
             None => true,
-            Some(target) => {
-                let target_str = target.to_string_lossy();
-                file_path == target_str.as_ref() || file_path.starts_with(&format!("{target_str}/"))
-            }
+            Some(target) => super::diff::path_matches(file_path, std::slice::from_ref(target)),
         }
     };
 
@@ -143,13 +142,12 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
 
     let search_dir = match &target_relative {
         Some(target) => {
-            let full_target = root.join(target);
+            let full_target = root.join(Path::new(target));
             if full_target.is_dir() {
                 full_target
             } else if full_target.is_file() {
-                let target_str = target.to_string_lossy();
-                if !head_files.contains(target_str.as_ref()) {
-                    files_to_delete.push(target_str.into_owned());
+                if !head_files.contains(target.as_str()) {
+                    files_to_delete.push(target.clone());
                 }
                 root.to_path_buf()
             } else {
@@ -163,7 +161,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
         || search_dir != *root
         || target_relative
             .as_ref()
-            .map(|t| root.join(t).is_dir())
+            .map(|t| root.join(Path::new(t)).is_dir())
             .unwrap_or(false)
     {
         let search_start = if target_relative.is_some() && search_dir != *root {

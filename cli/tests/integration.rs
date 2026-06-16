@@ -2516,6 +2516,30 @@ fn test_reset_single_file() {
 }
 
 #[test]
+fn test_reset_dot_resets_entire_repo() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "a.txt", "original a");
+    write_file(temp.path(), "b.txt", "original b");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    write_file(temp.path(), "a.txt", "modified a");
+    write_file(temp.path(), "b.txt", "modified b");
+
+    oak_cli::commands::reset::run(temp.path(), Some(Path::new(".")), true).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+        "original a"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("b.txt")).unwrap(),
+        "original b"
+    );
+}
+
+#[test]
 fn test_reset_no_commits_is_noop() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
