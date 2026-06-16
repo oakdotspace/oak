@@ -390,14 +390,7 @@ fn copy_tree_to_oak(
 
         if mode.is_tree() {
             copy_tree_to_oak(git, entry.id().detach(), &path, entries, importer, blob_map)?;
-        } else if mode.is_blob() || mode.is_link() {
-            let oak_mode = if mode.is_executable() {
-                FileMode::Executable
-            } else if mode.is_link() {
-                FileMode::Symlink
-            } else {
-                FileMode::Regular
-            };
+        } else if let Some(oak_mode) = git_file_mode_to_oak(mode) {
             let blob_oid = entry.id().detach();
             let blob_hash = if let Some(cached) = blob_map.get(&blob_oid) {
                 cached.clone()
@@ -422,4 +415,44 @@ fn copy_tree_to_oak(
     }
 
     Ok(())
+}
+
+fn git_file_mode_to_oak(mode: gix::objs::tree::EntryMode) -> Option<FileMode> {
+    if mode.is_executable() {
+        Some(FileMode::Executable)
+    } else if mode.is_link() {
+        Some(FileMode::Symlink)
+    } else if mode.is_blob() {
+        Some(FileMode::Regular)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gix::objs::tree::EntryKind;
+
+    #[test]
+    fn git_file_mode_to_oak_preserves_file_modes() {
+        assert_eq!(
+            git_file_mode_to_oak(EntryKind::Blob.into()),
+            Some(FileMode::Regular)
+        );
+        assert_eq!(
+            git_file_mode_to_oak(EntryKind::BlobExecutable.into()),
+            Some(FileMode::Executable)
+        );
+        assert_eq!(
+            git_file_mode_to_oak(EntryKind::Link.into()),
+            Some(FileMode::Symlink)
+        );
+    }
+
+    #[test]
+    fn git_file_mode_to_oak_skips_non_file_modes() {
+        assert_eq!(git_file_mode_to_oak(EntryKind::Tree.into()), None);
+        assert_eq!(git_file_mode_to_oak(EntryKind::Commit.into()), None);
+    }
 }
