@@ -61,18 +61,20 @@ fn walk_and_zip<W: Write + io::Seek>(
         let entry = entry?;
         let path = entry.path();
         let relative_path = path.strip_prefix(root).unwrap();
+        let file_type = entry.file_type()?;
+        let is_dir = file_type.is_dir();
 
         if same_path(&path, output_path) {
             continue;
         }
 
-        if ignore.is_ignored(relative_path, path.is_dir()) {
+        if ignore.is_ignored(relative_path, is_dir) {
             continue;
         }
 
-        if path.is_dir() {
+        if is_dir {
             walk_and_zip(zip, &path, root, output_path, ignore, options, count)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             let name = relative_path.to_string_lossy();
             zip.start_file(name, *options).map_err(zip_err)?;
             let content = fs::read(&path)?;

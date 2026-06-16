@@ -2408,6 +2408,35 @@ fn test_archive_default_output_does_not_include_itself() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_archive_does_not_follow_directory_symlink_outside_repo() {
+    let temp = TempDir::new().unwrap();
+    let external = TempDir::new().unwrap();
+    let output = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "hello.txt", "hello world");
+    fs::write(external.path().join("secret.txt"), "outside").unwrap();
+    std::os::unix::fs::symlink(external.path(), temp.path().join("external")).unwrap();
+
+    let output_path = output.path().join("archive.zip");
+    oak_cli::commands::archive::run(temp.path(), Some(output_path.as_path())).unwrap();
+
+    let file = fs::File::open(&output_path).unwrap();
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    let mut names = Vec::new();
+    for i in 0..zip.len() {
+        names.push(zip.by_index(i).unwrap().name().to_string());
+    }
+
+    assert!(names.iter().any(|name| name == "hello.txt"));
+    assert!(
+        !names.iter().any(|name| name == "external/secret.txt"),
+        "archive followed a symlink outside the repo: {names:?}"
+    );
+}
+
 // ============================================================
 // Resolve tests
 // ============================================================
