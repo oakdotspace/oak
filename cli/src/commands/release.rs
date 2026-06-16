@@ -227,6 +227,7 @@ pub async fn new_release(
     draft: bool,
     prerelease: bool,
 ) -> Result<()> {
+    validate_release_tag(tag)?;
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
     let client = crate::http::api_client();
@@ -292,6 +293,7 @@ pub async fn list(cwd: &Path) -> Result<()> {
 }
 
 pub async fn show(cwd: &Path, tag: &str) -> Result<()> {
+    validate_release_tag(tag)?;
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
     let client = crate::http::api_client();
@@ -357,6 +359,7 @@ async fn update_release_impl(
     body: UpdateReleaseBody<'_>,
     verb: &str,
 ) -> Result<()> {
+    validate_release_tag(tag)?;
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
     let client = crate::http::api_client();
@@ -384,6 +387,7 @@ async fn update_release_impl(
 }
 
 pub async fn delete(cwd: &Path, tag: &str) -> Result<()> {
+    validate_release_tag(tag)?;
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
     let client = crate::http::api_client();
@@ -409,6 +413,7 @@ pub async fn delete(cwd: &Path, tag: &str) -> Result<()> {
 /// chunk endpoint (dedupes against existing storage), and a release
 /// asset row is created pointing at the BLAKE3 hash.
 pub async fn upload(cwd: &Path, tag: &str, files: &[PathBuf]) -> Result<()> {
+    validate_release_tag(tag)?;
     if files.is_empty() {
         return Err(OakError::Server(
             "No files specified; pass at least one path to upload.".to_string(),
@@ -490,6 +495,7 @@ pub async fn upload(cwd: &Path, tag: &str, files: &[PathBuf]) -> Result<()> {
 }
 
 pub async fn delete_asset(cwd: &Path, tag: &str, filename: &str) -> Result<()> {
+    validate_release_tag(tag)?;
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
     let client = crate::http::api_client();
@@ -508,6 +514,20 @@ pub async fn delete_asset(cwd: &Path, tag: &str, filename: &str) -> Result<()> {
         return Err(OakError::Server(read_error(resp).await));
     }
     output::success(&format!("Removed asset '{filename}'"));
+    Ok(())
+}
+
+fn validate_release_tag(tag: &str) -> Result<()> {
+    if tag.is_empty() || tag.trim() != tag {
+        return Err(OakError::InvalidArgument(
+            "release tag cannot be empty or have leading/trailing whitespace".to_string(),
+        ));
+    }
+    if tag.chars().any(|c| c.is_control()) {
+        return Err(OakError::InvalidArgument(
+            "release tag cannot contain control characters".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -537,5 +557,28 @@ fn mime_for_filename(filename: &str) -> &'static str {
         "pdf" => "application/pdf",
         "wasm" => "application/wasm",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_release_tag_accepts_safe_tags() {
+        for tag in ["v1.0.0", "release-2026-06-16", "beta/rc1"] {
+            validate_release_tag(tag).unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_release_tag_rejects_empty_trimmed_and_control_tags() {
+        for tag in ["", " v1.0.0", "v1.0.0 ", "v1\n0", "v1\t0", "v1\0"] {
+            let err = validate_release_tag(tag).unwrap_err();
+            assert!(
+                matches!(err, OakError::InvalidArgument(_)),
+                "{tag:?} should be InvalidArgument, got {err:?}"
+            );
+        }
     }
 }
