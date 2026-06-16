@@ -82,7 +82,26 @@ pub fn parse_owner_repo(spec: &str) -> Result<(String, String)> {
             "Invalid org/repo spec '{spec}': repo name cannot contain '/'"
         )));
     }
+    validate_repo_spec_segment(spec, "org", owner)?;
+    validate_repo_spec_segment(spec, "repo", name)?;
     Ok((owner.to_string(), name.to_string()))
+}
+
+fn validate_repo_spec_segment(spec: &str, label: &str, value: &str) -> Result<()> {
+    if value == "." || value == ".." {
+        return Err(OakError::InvalidArgument(format!(
+            "Invalid org/repo spec '{spec}': {label} cannot be '.' or '..'"
+        )));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || c == '\\' || c == '\0')
+    {
+        return Err(OakError::InvalidArgument(format!(
+            "Invalid org/repo spec '{spec}': {label} cannot contain whitespace, backslashes, or NUL"
+        )));
+    }
+    Ok(())
 }
 
 /// Sort branch-like items so that each parent appears before its children.
@@ -189,7 +208,7 @@ pub fn branch_api_segment(branch: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{branch_web_url, repo_web_url};
+    use super::{branch_web_url, parse_owner_repo, repo_web_url};
 
     #[test]
     fn repo_web_url_trims_slashes() {
@@ -205,6 +224,35 @@ mod tests {
             branch_web_url("https://oak.space/", "/acme/website/", "feature/foo bar"),
             "https://oak.space/acme/website/branches/feature%2Ffoo%20bar"
         );
+    }
+
+    #[test]
+    fn parse_owner_repo_accepts_simple_spec() {
+        assert_eq!(
+            parse_owner_repo("oak/benchmarks").unwrap(),
+            ("oak".to_string(), "benchmarks".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_owner_repo_rejects_remote_unsafe_segments() {
+        for spec in [
+            "oak/repo name",
+            "oak/repo\tname",
+            "oak/repo\nname",
+            "oak/repo\\name",
+            "oak/repo\0name",
+            "oak/.",
+            "oak/..",
+            "./repo",
+            "../repo",
+        ] {
+            let err = parse_owner_repo(spec).unwrap_err();
+            assert!(
+                matches!(err, oak_core::OakError::InvalidArgument(_)),
+                "{spec:?} should be InvalidArgument, got {err:?}"
+            );
+        }
     }
 }
 
