@@ -32,14 +32,8 @@ pub fn run(
     force: bool,
 ) -> Result<()> {
     // 1. Open local oak repo.
-    let oak_db = cwd.join(".oak/oak.db");
-    if !oak_db.exists() {
-        return Err(OakError::Server(format!(
-            "Not in an oak repository (no .oak/oak.db at {})",
-            cwd.display()
-        )));
-    }
-    let oak_repo = SqliteRepository::open(&oak_db)?;
+    let ctx = crate::resolve::resolve(cwd)?;
+    let oak_repo = SqliteRepository::open(&ctx.db_path()?)?;
 
     // 2. Resolve which oak branch to export.
     let branch_name = match branch_override {

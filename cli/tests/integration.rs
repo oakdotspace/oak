@@ -2361,6 +2361,25 @@ fn test_switch_nonexistent_fails() {
     assert!(result.is_err());
 }
 
+#[test]
+fn test_export_from_subdirectory_resolves_repo_root() {
+    let temp = TempDir::new().unwrap();
+    let output = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "README.md", "hello export\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    fs::create_dir_all(temp.path().join("sub")).unwrap();
+
+    let dest = output.path().join("exported");
+    oak_cli::commands::export::run(&temp.path().join("sub"), &dest, None, None, false).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(dest.join("README.md")).unwrap(),
+        "hello export\n"
+    );
+}
+
 // ============================================================
 // Archive command tests
 // ============================================================
