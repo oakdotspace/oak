@@ -78,12 +78,32 @@ fn resolve_repo(work_path: &Path, repo_arg: Option<&str>) -> Result<(String, Str
 /// don't care which repo is currently being served.
 fn resolve_organization(work_path: &Path, organization_arg: Option<&str>) -> Result<String> {
     if let Some(slug) = organization_arg {
-        return Ok(slug.trim().to_string());
+        let slug = slug.trim();
+        validate_organization_slug(slug)?;
+        return Ok(slug.to_string());
     }
     let ctx = crate::resolve::resolve(work_path)?;
     let repo = ctx.open()?;
     let (owner, _) = read_repo_identity(&*repo)?;
+    validate_organization_slug(&owner)?;
     Ok(owner)
+}
+
+fn validate_organization_slug(slug: &str) -> Result<()> {
+    if slug.is_empty() || slug == "." || slug == ".." {
+        return Err(OakError::InvalidArgument(
+            "organization slug must be a non-empty path segment".to_string(),
+        ));
+    }
+    if slug
+        .chars()
+        .any(|c| c.is_whitespace() || c == '/' || c == '\\' || c == '\0')
+    {
+        return Err(OakError::InvalidArgument(
+            "organization slug cannot contain whitespace, path separators, or NUL".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse the server's response, treating non-success status codes as
@@ -245,4 +265,36 @@ pub async fn list(work_path: &Path, remote_arg: Option<&str>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_organization_slug_accepts_safe_slugs() {
+        for slug in ["oak", "team-tools", "docs_v2"] {
+            validate_organization_slug(slug).unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_organization_slug_rejects_url_path_breakers() {
+        for slug in [
+            "",
+            ".",
+            "..",
+            "team docs",
+            "team/docs",
+            "team\\docs",
+            "team\ndocs",
+            "team\0docs",
+        ] {
+            let err = validate_organization_slug(slug).unwrap_err();
+            assert!(
+                matches!(err, OakError::InvalidArgument(_)),
+                "{slug:?} should be InvalidArgument, got {err:?}"
+            );
+        }
+    }
 }
