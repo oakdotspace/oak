@@ -434,6 +434,7 @@ pub async fn upload(cwd: &Path, tag: &str, files: &[PathBuf]) -> Result<()> {
                 ))
             })?
             .to_string();
+        validate_asset_filename(&filename)?;
 
         output::info(&format!("Uploading {filename}..."));
 
@@ -496,6 +497,7 @@ pub async fn upload(cwd: &Path, tag: &str, files: &[PathBuf]) -> Result<()> {
 
 pub async fn delete_asset(cwd: &Path, tag: &str, filename: &str) -> Result<()> {
     validate_release_tag(tag)?;
+    validate_asset_filename(filename)?;
     let (owner, name, remote) = repo_remote(cwd)?;
     let token = auth_token(&remote, cwd);
     let client = crate::http::api_client();
@@ -531,6 +533,29 @@ fn validate_release_tag(tag: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_asset_filename(filename: &str) -> Result<()> {
+    if filename.is_empty() || filename.trim() != filename {
+        return Err(OakError::InvalidArgument(
+            "release asset filename cannot be empty or have leading/trailing whitespace"
+                .to_string(),
+        ));
+    }
+    if filename == "." || filename == ".." {
+        return Err(OakError::InvalidArgument(
+            "release asset filename cannot be '.' or '..'".to_string(),
+        ));
+    }
+    if filename
+        .chars()
+        .any(|c| c.is_control() || c == '/' || c == '\\')
+    {
+        return Err(OakError::InvalidArgument(
+            "release asset filename cannot contain control characters or path separators"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
 /// Best-effort content type for an artifact. Extensions we recognize
 /// get a real mime; the rest fall through to the octet-stream default
 /// the server uses.
@@ -578,6 +603,38 @@ mod tests {
             assert!(
                 matches!(err, OakError::InvalidArgument(_)),
                 "{tag:?} should be InvalidArgument, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_asset_filename_accepts_safe_filenames() {
+        for filename in [
+            "oak-aarch64-apple-darwin.tar.gz",
+            "checksums.sha256",
+            "app.dmg",
+        ] {
+            validate_asset_filename(filename).unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_asset_filename_rejects_empty_path_and_control_names() {
+        for filename in [
+            "",
+            " asset.zip",
+            "asset.zip ",
+            ".",
+            "..",
+            "dir/asset.zip",
+            "dir\\asset.zip",
+            "asset\n.zip",
+            "asset\0.zip",
+        ] {
+            let err = validate_asset_filename(filename).unwrap_err();
+            assert!(
+                matches!(err, OakError::InvalidArgument(_)),
+                "{filename:?} should be InvalidArgument, got {err:?}"
             );
         }
     }
