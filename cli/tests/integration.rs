@@ -580,6 +580,28 @@ fn test_reset() {
     assert!(!temp.path().join("new.txt").exists());
 }
 
+#[test]
+fn test_reset_rejects_outside_directory_path() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "file.txt", "original");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let outside = TempDir::new().unwrap();
+    write_file(outside.path(), "scratch.txt", "outside");
+
+    let err = oak_cli::commands::reset::run(temp.path(), Some(outside.path()), true).unwrap_err();
+    assert!(
+        err.to_string().contains("is not inside the repository"),
+        "expected an out-of-repo path error, got {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.path().join("scratch.txt")).unwrap(),
+        "outside"
+    );
+}
+
 /// Regression: a chmod-only change (same content, different mode) must be
 /// detected and undone by `oak reset`, and `oak status` must agree the tree is
 /// clean afterward. Before the fix, reset compared only blob hashes and
