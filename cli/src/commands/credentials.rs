@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
@@ -21,10 +21,14 @@ pub fn credentials_path() -> Result<PathBuf> {
 /// Load all stored credentials
 pub fn load_credentials() -> Result<Vec<Credential>> {
     let path = credentials_path()?;
+    load_credentials_from_path(&path)
+}
+
+fn load_credentials_from_path(path: &Path) -> Result<Vec<Credential>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let contents = fs::read_to_string(&path)?;
+    let contents = fs::read_to_string(path)?;
     let creds: Vec<Credential> = serde_json::from_str(&contents).map_err(|e| {
         OakError::Io(std::io::Error::other(format!(
             "Invalid credentials file: {e}"
@@ -36,13 +40,16 @@ pub fn load_credentials() -> Result<Vec<Credential>> {
 /// Save credentials, replacing any existing entry for the same server
 pub fn save_credential(cred: Credential) -> Result<()> {
     let path = credentials_path()?;
+    save_credential_to_path(&path, cred)
+}
 
+fn save_credential_to_path(path: &Path, cred: Credential) -> Result<()> {
     // Ensure ~/.oak/ directory exists
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
 
-    let mut creds = load_credentials().unwrap_or_default();
+    let mut creds = load_credentials_from_path(path)?;
 
     // Replace existing credential for this server, or append
     if let Some(existing) = creds.iter_mut().find(|c| c.server == cred.server) {
@@ -161,7 +168,9 @@ fn migrated_credential(
 
 #[cfg(test)]
 mod tests {
-    use super::{migrated_credential, Credential};
+    use std::fs;
+
+    use super::{migrated_credential, save_credential_to_path, Credential};
 
     fn cred(server: &str, token: &str) -> Credential {
         Credential {
@@ -199,5 +208,19 @@ mod tests {
             cred("https://oak.space", "tok-new"),
         ];
         assert!(migrated_credential(&creds, "https://oakvcs.com", "https://oak.space").is_none());
+    }
+
+    #[test]
+    fn save_credential_to_path_preserves_invalid_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("credentials");
+        let original = "{this is not json";
+        fs::write(&path, original).unwrap();
+
+        let err = save_credential_to_path(&path, cred("https://oak.space", "tok-new"))
+            .expect_err("invalid credentials file should prevent overwrite");
+
+        assert!(err.to_string().contains("Invalid credentials file"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 }
