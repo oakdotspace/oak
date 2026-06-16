@@ -670,6 +670,31 @@ fn test_restore_reverts_mode_only_change() {
 }
 
 #[test]
+fn test_restore_dot_restores_entire_repo() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "a.txt", "original a");
+    write_file(temp.path(), "b.txt", "original b");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    write_file(temp.path(), "a.txt", "modified a");
+    write_file(temp.path(), "b.txt", "modified b");
+
+    oak_cli::commands::restore::run(temp.path(), &[Path::new(".").to_path_buf()], None, true)
+        .unwrap();
+
+    assert_eq!(
+        fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+        "original a"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("b.txt")).unwrap(),
+        "original b"
+    );
+}
+
+#[test]
 fn test_gitignore_respected() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());

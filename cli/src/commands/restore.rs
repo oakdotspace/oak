@@ -66,10 +66,10 @@ pub fn run(
     // Normalize target paths to be repo-root-relative. User-supplied
     // relative paths are interpreted as cwd-relative (matching git's
     // behavior when invoked from a subdirectory of the repo).
-    let target_relatives: Vec<std::path::PathBuf> = paths
+    let target_relatives: Vec<String> = paths
         .iter()
-        .map(|p| crate::pathutil::repo_relative(cwd, root, p))
-        .collect();
+        .map(|p| crate::pathutil::repo_relative_str(cwd, root, &p.to_string_lossy()))
+        .collect::<Result<_>>()?;
 
     let matches_target = |file_path: &str| -> bool {
         if restore_all {
@@ -77,9 +77,7 @@ pub fn run(
         }
 
         for target in &target_relatives {
-            let target_str = target.to_string_lossy();
-            if file_path == target_str.as_ref() || file_path.starts_with(&format!("{target_str}/"))
-            {
+            if super::diff::path_matches(file_path, std::slice::from_ref(target)) {
                 return true;
             }
         }
@@ -128,7 +126,7 @@ pub fn run(
         )?;
     } else {
         for target in &target_relatives {
-            let full_target = root.join(target);
+            let full_target = root.join(Path::new(target));
             if full_target.is_dir() {
                 find_new_files(
                     &full_target,
@@ -139,9 +137,8 @@ pub fn run(
                     &matches_target,
                 )?;
             } else if full_target.is_file() {
-                let target_str = target.to_string_lossy();
-                if !head_files.contains(target_str.as_ref()) {
-                    files_to_delete.push(target_str.into_owned());
+                if !head_files.contains(target.as_str()) {
+                    files_to_delete.push(target.clone());
                 }
             }
         }
