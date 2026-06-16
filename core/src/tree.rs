@@ -59,11 +59,21 @@ impl Tree {
     /// Build a tree from its direct children, sorting and computing the hash.
     /// Rejects entry names that would corrupt the canonical preimage (see
     /// [`validate_entry_name`]).
-    pub fn new(entries: Vec<TreeEntry>) -> Result<Self> {
+    pub fn new(mut entries: Vec<TreeEntry>) -> Result<Self> {
         for e in &entries {
             validate_entry_name(&e.name)?;
         }
-        Ok(Self::new_unchecked(entries))
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some(duplicate) = entries
+            .windows(2)
+            .find(|pair| pair[0].name == pair[1].name)
+            .map(|pair| pair[0].name.as_str())
+        {
+            return Err(OakError::InvalidPath(format!(
+                "duplicate tree entry name {duplicate:?}"
+            )));
+        }
+        Ok(Self::new_sorted_unchecked(entries))
     }
 
     /// [`Tree::new`] without name validation. Only for callers whose entries
@@ -71,6 +81,10 @@ impl Tree {
     /// stored ([`build_tree_unchecked`] for `Manifest::new`'s hash-only use).
     fn new_unchecked(mut entries: Vec<TreeEntry>) -> Self {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Self::new_sorted_unchecked(entries)
+    }
+
+    fn new_sorted_unchecked(entries: Vec<TreeEntry>) -> Self {
         let hash = hash_bytes(&serialize_entries(&entries));
         Tree { hash, entries }
     }
@@ -862,6 +876,20 @@ mod tests {
         // A name that merely *contains* dots is fine.
         assert!(Tree::new(vec![blob_named("..gitignore-ish")]).is_ok());
         assert!(Tree::new(vec![blob_named("a.b")]).is_ok());
+    }
+
+    #[test]
+    fn tree_new_rejects_duplicate_names() {
+        let mut first = blob_named("same.txt");
+        first.hash = hash_string("first");
+        let mut second = blob_named("same.txt");
+        second.hash = hash_string("second");
+
+        let err = Tree::new(vec![first, second]).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate tree entry name"),
+            "expected duplicate entry error, got {err}"
+        );
     }
 
     #[test]
