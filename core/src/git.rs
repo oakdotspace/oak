@@ -267,6 +267,13 @@ impl TreeNode {
     }
 }
 
+fn validate_git_tree_entries(entries: &[ManifestEntry]) -> Result<()> {
+    for entry in entries {
+        crate::validate_tree_path(&entry.path)?;
+    }
+    Ok(())
+}
+
 /// Recursively write nested `TreeNode`s as git trees, returning the root tree OID.
 fn write_tree_recursive(repo: &gix::Repository, node: &TreeNode) -> Result<ObjectId> {
     let TreeNode::Dir { children } = node else {
@@ -421,6 +428,7 @@ impl Repository for GitRepository {
     }
 
     fn put_manifest(&self, entries: Vec<ManifestEntry>) -> Result<Hash> {
+        validate_git_tree_entries(&entries)?;
         let repo = self.repo();
         let mut root = TreeNode::new_dir();
         for entry in entries {
@@ -507,6 +515,7 @@ impl Repository for GitRepository {
     fn put_tree(&self, entries: Vec<ManifestEntry>) -> Result<Hash> {
         // Same algorithm as `put_manifest`: build a nested TreeNode and write
         // it as git trees. Returns the root tree OID.
+        validate_git_tree_entries(&entries)?;
         let repo = self.repo();
         let mut root = TreeNode::new_dir();
         for entry in entries {
@@ -959,4 +968,33 @@ impl Repository for GitRepository {
 fn _silence_unused_field(g: &GitRepository) -> &Path {
     // `oak_sidecar_dir` is held for Phase 2 (branch metadata sidecar, etc.).
     &g.oak_sidecar_dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str) -> ManifestEntry {
+        ManifestEntry {
+            path: path.to_string(),
+            blob_hash: Hash::from_hex(&"a".repeat(40)).unwrap(),
+            mode: FileMode::Regular,
+        }
+    }
+
+    #[test]
+    fn validate_git_tree_entries_accepts_normal_paths() {
+        validate_git_tree_entries(&[entry("src/main.rs"), entry("README.md")]).unwrap();
+    }
+
+    #[test]
+    fn validate_git_tree_entries_rejects_invalid_components() {
+        for path in ["../escape.txt", "src/../escape.txt", "bad\nname.txt"] {
+            let err = validate_git_tree_entries(&[entry(path)]).unwrap_err();
+            assert!(
+                matches!(err, OakError::InvalidPath(_)),
+                "{path:?} should be InvalidPath, got {err:?}"
+            );
+        }
+    }
 }
