@@ -2383,6 +2383,31 @@ fn test_archive_creates_zip() {
     );
 }
 
+#[test]
+fn test_archive_default_output_does_not_include_itself() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "hello.txt", "hello world");
+
+    oak_cli::commands::archive::run(temp.path(), None).unwrap();
+
+    let archive_name = format!("{}.zip", temp.path().file_name().unwrap().to_string_lossy());
+    let output_path = temp.path().join(&archive_name);
+    let file = fs::File::open(&output_path).unwrap();
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    let mut names = Vec::new();
+    for i in 0..zip.len() {
+        names.push(zip.by_index(i).unwrap().name().to_string());
+    }
+
+    assert!(names.iter().any(|name| name == "hello.txt"));
+    assert!(
+        !names.iter().any(|name| name == &archive_name),
+        "archive should not contain itself: {names:?}"
+    );
+}
+
 // ============================================================
 // Resolve tests
 // ============================================================

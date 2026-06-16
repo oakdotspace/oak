@@ -33,7 +33,9 @@ pub fn run(path: &Path, output_path: Option<&Path>) -> Result<()> {
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     let mut count = 0;
-    walk_and_zip(&mut zip, path, path, &ignore, &options, &mut count)?;
+    walk_and_zip(
+        &mut zip, path, path, &zip_path, &ignore, &options, &mut count,
+    )?;
 
     zip.finish().map_err(zip_err)?;
 
@@ -50,6 +52,7 @@ fn walk_and_zip<W: Write + io::Seek>(
     zip: &mut zip::ZipWriter<W>,
     dir: &Path,
     root: &Path,
+    output_path: &Path,
     ignore: &IgnorePatterns,
     options: &SimpleFileOptions,
     count: &mut usize,
@@ -59,12 +62,16 @@ fn walk_and_zip<W: Write + io::Seek>(
         let path = entry.path();
         let relative_path = path.strip_prefix(root).unwrap();
 
+        if same_path(&path, output_path) {
+            continue;
+        }
+
         if ignore.is_ignored(relative_path, path.is_dir()) {
             continue;
         }
 
         if path.is_dir() {
-            walk_and_zip(zip, &path, root, ignore, options, count)?;
+            walk_and_zip(zip, &path, root, output_path, ignore, options, count)?;
         } else if path.is_file() {
             let name = relative_path.to_string_lossy();
             zip.start_file(name, *options).map_err(zip_err)?;
@@ -74,4 +81,14 @@ fn walk_and_zip<W: Write + io::Seek>(
         }
     }
     Ok(())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
