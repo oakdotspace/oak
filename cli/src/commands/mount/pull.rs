@@ -542,7 +542,6 @@ fn finalize_sync(
     let branch_manifest = manifest_for(cache, &branch_head)?;
     let changes = branch_manifest.diff(&new_manifest);
 
-    let manifest_hash = cache.put_manifest(new_manifest.entries.clone())?;
     let files: Vec<FileChange> = changes
         .iter()
         .map(|c| FileChange {
@@ -556,18 +555,16 @@ fn finalize_sync(
         })
         .collect();
 
-    let commit_hash = cache.put_commit(
+    let commit_hash = cache.put_commit_and_advance_refs(
         cfg.virtual_branch.clone(),
         Some(branch_head),
         Some(parent_head.clone()),
-        manifest_hash,
+        new_manifest.entries.clone(),
         crate::commands::commit::get_author(),
         None,
         Utc::now(),
         files,
     )?;
-    cache.set_branch_head(&cfg.virtual_branch, &commit_hash)?;
-    cache.set_head(&commit_hash)?;
 
     if let Some((_selected, remaining)) = scoped {
         for dirty in commit_overlay.dirty.values() {

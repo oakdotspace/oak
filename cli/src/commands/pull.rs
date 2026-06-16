@@ -205,7 +205,9 @@ pub async fn fetch_and_store_blobs(
         }
         for chunk_ref in &blob_data.chunks {
             let chunk_hash = Hash(chunk_ref.hash.clone());
-            if !repo.has_chunk(&chunk_hash)? && !all_missing_sizes.contains_key(&chunk_ref.hash) {
+            if !chunk_is_present_and_valid(repo, &chunk_hash)?
+                && !all_missing_sizes.contains_key(&chunk_ref.hash)
+            {
                 all_missing_hashes.push(chunk_ref.hash.clone());
                 all_missing_sizes.insert(chunk_ref.hash.clone(), chunk_ref.size);
             }
@@ -555,7 +557,7 @@ pub async fn fetch_and_store_blobs(
         // flush is needed for `has_chunk` to observe what we just stored.
         let mut still_missing: Vec<&String> = Vec::new();
         for h in &all_missing_hashes {
-            if !repo.has_chunk(&Hash(h.clone()))? {
+            if !chunk_is_present_and_valid(repo, &Hash(h.clone()))? {
                 still_missing.push(h);
             }
         }
@@ -664,6 +666,23 @@ pub(crate) fn verify_blob_content(content: Vec<u8>, expected: &Hash) -> Result<V
          corrupt content. Retry the command; if this persists, the server's \
          chunk data for this blob is corrupt.",
     )))
+}
+
+/// Return whether a local chunk row exists and still matches its content hash.
+/// If a stale/corrupt row is found, delete it so the caller can refetch it.
+pub(crate) fn chunk_is_present_and_valid(repo: &SqliteRepository, hash: &Hash) -> Result<bool> {
+    let Some(content) = repo.get_chunk(hash)? else {
+        return Ok(false);
+    };
+    if &oak_core::hash_bytes(&content) == hash {
+        return Ok(true);
+    }
+    output::vlog(&format!(
+        "discarding corrupt cached chunk {} before retry",
+        hash.short()
+    ));
+    repo.delete_chunk(hash)?;
+    Ok(false)
 }
 
 /// Persist a verified blob's chunk mapping. A repaired blob's advertised

@@ -7,7 +7,7 @@ use oak_core::{BranchStatus, MetadataKey, OakError, Repository, Result};
 use crate::output;
 
 /// Show the status of the working directory
-pub fn run(path: &Path) -> Result<()> {
+pub fn run(path: &Path, reconcile: bool) -> Result<()> {
     // When there's no repository here, don't bubble up the raw `RepoNotFound`
     // (or a confusing IO error from scanning the wrong tree) — explain what's
     // going on and offer to create a repo right here.
@@ -18,7 +18,7 @@ pub fn run(path: &Path) -> Result<()> {
     };
     let repo = ctx.open()?;
 
-    if has_linked_remote(repo.as_ref())? {
+    if reconcile && has_linked_remote(repo.as_ref())? {
         if let Some(plan) = crate::commands::merge::plan_remote_merge_reconcile(
             repo.as_ref(),
             crate::commands::merge::RemoteMergeReconcileScope::CurrentBranch,
@@ -546,7 +546,7 @@ mod tests {
 
         fs::write(oak_dir.join("wdlock"), std::process::id().to_string()).unwrap();
 
-        run(&root).expect("status should stay lock-free unless reconciliation can apply");
+        run(&root, false).expect("status should stay lock-free unless reconciliation can apply");
 
         fs::remove_file(oak_dir.join("wdlock")).unwrap();
     }

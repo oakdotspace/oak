@@ -359,20 +359,9 @@ pub fn load_index() -> Result<MountIndex> {
 
 pub fn save_index(index: &MountIndex) -> Result<()> {
     let path = index_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let txt = serde_json::to_string_pretty(index)
         .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
-    // Write-then-rename so readers (which don't take the index lock) never
-    // see a half-written index.
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    fs::write(&tmp, txt)?;
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(OakError::Io(e));
-    }
-    Ok(())
+    crate::atomic_file::write_atomic(&path, txt)
 }
 
 pub fn lookup_id_for(mount_point: &Path) -> Result<Option<String>> {
@@ -436,21 +425,11 @@ pub fn load_overlay_meta(state_dir: &Path) -> Result<OverlayMeta> {
 
 pub fn save_overlay_meta(state_dir: &Path, meta: &OverlayMeta) -> Result<()> {
     let path = overlay_meta_path(state_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let txt = serde_json::to_string_pretty(meta)
         .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
-    // Write-then-rename: the daemon and out-of-band CLI processes read this
-    // file concurrently, and a torn read would parse-fail and drop overlay
-    // state on the floor.
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    fs::write(&tmp, txt)?;
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(OakError::Io(e));
-    }
-    Ok(())
+    // Atomic write: the daemon and out-of-band CLI processes read this file
+    // concurrently, and a torn read would parse-fail and drop overlay state.
+    crate::atomic_file::write_atomic(&path, txt)
 }
 
 /// Load the in-progress pull sync state, or `None` if no pull is mid-resolution.
@@ -469,13 +448,9 @@ pub fn load_sync_state(state_dir: &Path) -> Result<Option<MountSyncState>> {
 
 pub fn save_sync_state(state_dir: &Path, st: &MountSyncState) -> Result<()> {
     let path = sync_state_path(state_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let txt = serde_json::to_string_pretty(st)
         .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
-    fs::write(&path, txt)?;
-    Ok(())
+    crate::atomic_file::write_atomic(&path, txt)
 }
 
 pub fn clear_sync_state(state_dir: &Path) -> Result<()> {
@@ -575,6 +550,34 @@ mod tests {
         assert!(loaded.deletions.is_empty());
         assert!(loaded.dirty.is_empty());
         assert!(loaded.renames.is_empty());
+    }
+
+    #[test]
+    fn sync_state_roundtrip_uses_final_path_without_temp_leftovers() {
+        let dir = TempDir::new().unwrap();
+        let state = MountSyncState {
+            parent_name: "main".into(),
+            parent_head: "parent-head".into(),
+            merged_manifest: "merged-manifest".into(),
+            conflicts: vec!["src/lib.rs".into()],
+        };
+
+        save_sync_state(dir.path(), &state).unwrap();
+        let loaded = load_sync_state(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.parent_name, state.parent_name);
+        assert_eq!(loaded.parent_head, state.parent_head);
+        assert_eq!(loaded.merged_manifest, state.merged_manifest);
+        assert_eq!(loaded.conflicts, state.conflicts);
+
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "sync-state atomic write should not leave temp files: {leftovers:?}"
+        );
     }
 
     #[cfg(unix)]

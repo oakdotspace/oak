@@ -1730,8 +1730,6 @@ pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
         return Ok(());
     }
 
-    let manifest_hash = cache.put_manifest(new_manifest.entries.clone())?;
-
     let files: Vec<FileChange> = changes
         .iter()
         .map(|c| FileChange {
@@ -1745,18 +1743,16 @@ pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
         })
         .collect();
 
-    let commit_hash = cache.put_commit(
+    let commit_hash = cache.put_commit_and_advance_refs(
         cfg.virtual_branch.clone(),
         Some(parent_hash),
         None,
-        manifest_hash,
+        new_manifest.entries.clone(),
         super::commit::get_author(),
         None,
         Utc::now(),
         files,
     )?;
-    cache.set_branch_head(&cfg.virtual_branch, &commit_hash)?;
-    cache.set_head(&commit_hash)?;
 
     // Clear the committed part of the overlay now that it's folded into the
     // branch — a scoped commit leaves the unselected entries dirty. Hold the

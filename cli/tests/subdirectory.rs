@@ -137,7 +137,7 @@ fn status_log_diff_from_subdirectory() {
     let nested = make_nested(temp.path(), &["deep", "dir"]);
 
     // None of these should fail (or panic) when invoked from a subdirectory.
-    oak_cli::commands::status::run(&nested).unwrap();
+    oak_cli::commands::status::run(&nested, false).unwrap();
     oak_cli::commands::log::run(&nested, None, false, false, &[], None).unwrap();
     oak_cli::commands::diff::run(&nested, &[], false, false).unwrap();
 }

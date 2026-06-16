@@ -256,6 +256,10 @@ enum Commands {
         /// Alias for --porcelain, compatible with git status --short
         #[arg(short = 's', long = "short", conflicts_with = "json")]
         short: bool,
+
+        /// Apply pending remote-merge branch reconciliation before printing
+        #[arg(long, conflicts_with_all = ["json", "porcelain", "short"])]
+        reconcile: bool,
     },
 
     /// Show repository and branch metadata
@@ -1149,6 +1153,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
             compact,
             porcelain,
             short,
+            reconcile: _,
         } => *json || *compact || *porcelain || *short,
         Commands::Log { json, .. } | Commands::Info { json } | Commands::Diff { json, .. } => *json,
         Commands::Close { json, .. } => *json,
@@ -1875,6 +1880,7 @@ fn main() {
             compact,
             porcelain,
             short,
+            reconcile,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json && compact {
@@ -1893,7 +1899,7 @@ fn main() {
             } else if porcelain || short {
                 commands::status::run_porcelain(&cwd)
             } else {
-                commands::status::run(&cwd)
+                commands::status::run(&cwd, reconcile)
             }
         }
 

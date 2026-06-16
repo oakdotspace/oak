@@ -390,6 +390,37 @@ pub trait Repository: Send + Sync {
         Ok(hash)
     }
 
+    /// Build/store a manifest, create a commit for it, and advance the branch
+    /// head plus legacy HEAD to that commit. Backends that can transactionally
+    /// publish the whole transition should override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn put_commit_and_advance_refs(
+        &self,
+        branch_name: String,
+        parent_hash: Option<Hash>,
+        merge_parent_hash: Option<Hash>,
+        entries: Vec<ManifestEntry>,
+        author: String,
+        message: Option<String>,
+        timestamp: chrono::DateTime<chrono::Utc>,
+        files: Vec<FileChange>,
+    ) -> Result<Hash> {
+        let manifest_hash = self.put_manifest(entries)?;
+        let commit_hash = self.put_commit(
+            branch_name.clone(),
+            parent_hash,
+            merge_parent_hash,
+            manifest_hash,
+            author,
+            message,
+            timestamp,
+            files,
+        )?;
+        self.set_branch_head(&branch_name, &commit_hash)?;
+        self.set_head(&commit_hash)?;
+        Ok(commit_hash)
+    }
+
     // Head operations (convenience methods)
     fn get_head(&self) -> Result<Option<Hash>> {
         self.get_metadata(MetadataKey::Head)

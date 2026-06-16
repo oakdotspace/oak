@@ -662,6 +662,19 @@ impl SqliteRepository {
         tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
         Ok(())
     }
+
+    /// Remove a cached chunk by content hash.
+    ///
+    /// Lazy hydration uses this to discard a previously-persisted corrupt row
+    /// before retrying the download. Blob-to-chunk mappings are intentionally
+    /// left intact: migration 0009 made those references metadata hints, so a
+    /// later hydration can still use them to fetch the missing bytes.
+    pub fn delete_chunk(&self, hash: &Hash) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM chunks WHERE hash = ?1", params![hash.as_str()])
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
 }
 
 /// Outcome of [`SqliteRepository::compact_storage`].
@@ -1925,6 +1938,13 @@ impl Repository for SqliteRepository {
     // --- Chunk operations ---
 
     fn store_chunk(&self, hash: &Hash, content: &[u8]) -> Result<()> {
+        let actual = hash_bytes(content);
+        if &actual != hash {
+            return Err(OakError::InvalidHash(format!(
+                "chunk {} does not match content hash {}",
+                hash, actual
+            )));
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO chunks (hash, content, size) VALUES (?1, ?2, ?3)",
@@ -2084,6 +2104,104 @@ impl Repository for SqliteRepository {
 
         tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    fn put_commit_and_advance_refs(
+        &self,
+        branch_name: String,
+        parent_hash: Option<Hash>,
+        merge_parent_hash: Option<Hash>,
+        entries: Vec<ManifestEntry>,
+        author: String,
+        message: Option<String>,
+        timestamp: chrono::DateTime<chrono::Utc>,
+        files: Vec<FileChange>,
+    ) -> Result<Hash> {
+        // Build tree structure and hash the commit before opening the
+        // transaction so the SQLite write lock is held only for publication.
+        let built = crate::build_tree(&entries)?;
+        let manifest_hash = built.root_hash.clone();
+        let commit = Commit::with_timestamp(
+            branch_name,
+            parent_hash,
+            merge_parent_hash,
+            manifest_hash,
+            author,
+            message,
+            files,
+            timestamp,
+        )?;
+        let commit_hash = commit.hash.clone();
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+
+        for tree in &built.trees {
+            let already_present: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM trees WHERE hash = ?1)",
+                    params![tree.hash.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            if already_present {
+                continue;
+            }
+            insert_tree_row(&tx, tree)?;
+        }
+
+        tx.execute(
+            "INSERT OR IGNORE INTO commits (hash, branch_name, parent_hash, merge_parent_hash, manifest_hash, author, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                commit.hash.as_str(),
+                commit.branch_name.as_str(),
+                commit.parent_hash.as_ref().map(|h| h.as_str()),
+                commit.merge_parent_hash.as_ref().map(|h| h.as_str()),
+                commit.manifest_hash.as_str(),
+                commit.author.as_str(),
+                commit.message.as_deref(),
+                commit.timestamp.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+
+        for file in &commit.files {
+            let change_type_str = match file.change_type {
+                ChangeType::Added => "added",
+                ChangeType::Modified => "modified",
+                ChangeType::Deleted => "deleted",
+                ChangeType::Renamed => "renamed",
+            };
+            tx.execute(
+                "INSERT INTO commit_files (commit_hash, path, change_type, old_blob_hash, new_blob_hash, old_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    commit.hash.as_str(),
+                    file.path.as_str(),
+                    change_type_str,
+                    file.old_blob_hash.as_ref().map(|h| h.as_str()),
+                    file.new_blob_hash.as_ref().map(|h| h.as_str()),
+                    file.old_path.as_deref(),
+                ],
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        }
+
+        tx.execute(
+            "INSERT OR REPLACE INTO branch_heads (branch_name, head_hash) VALUES (?1, ?2)",
+            params![commit.branch_name.as_str(), commit.hash.as_str()],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
+            params![MetadataKey::Head.as_str(), commit.hash.as_str()],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+
+        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(commit_hash)
     }
 }
 
@@ -2428,6 +2546,53 @@ mod tests {
         let r1 = repo.put_tree(entries.clone()).unwrap();
         let r2 = repo.put_tree(entries).unwrap();
         assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn test_put_commit_and_advance_refs_stores_commit_and_moves_heads() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let blob = Blob::from_str("content");
+        repo.store_blob(&blob).unwrap();
+        let entries = vec![ManifestEntry {
+            path: "file.txt".to_string(),
+            blob_hash: blob.hash.clone(),
+            mode: FileMode::Regular,
+        }];
+        let files = vec![FileChange {
+            path: "file.txt".to_string(),
+            change_type: ChangeType::Added,
+            old_blob_hash: None,
+            new_blob_hash: Some(blob.hash),
+            old_path: None,
+            old_mode: None,
+            new_mode: None,
+        }];
+        let timestamp = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+        let commit_hash = repo
+            .put_commit_and_advance_refs(
+                "main".to_string(),
+                None,
+                None,
+                entries,
+                "tester <t@example.com>".to_string(),
+                None,
+                timestamp,
+                files,
+            )
+            .unwrap();
+
+        assert_eq!(
+            repo.get_branch_head("main").unwrap(),
+            Some(commit_hash.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(commit_hash.clone()));
+        let commit = repo.get_commit(&commit_hash).unwrap().unwrap();
+        assert_eq!(commit.timestamp, timestamp);
+        assert_eq!(commit.files.len(), 1);
+        let manifest = repo.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].path, "file.txt");
     }
 
     #[test]
@@ -3336,8 +3501,8 @@ mod tests {
     #[test]
     fn test_chunk_roundtrip() {
         let repo = SqliteRepository::in_memory().unwrap();
-        let hash = Hash("chunkhash".repeat(8)[..64].to_string());
         let data = b"chunk content here";
+        let hash = hash_bytes(data);
 
         assert!(!repo.has_chunk(&hash).unwrap());
         repo.store_chunk(&hash, data).unwrap();
@@ -3345,6 +3510,19 @@ mod tests {
 
         let retrieved = repo.get_chunk(&hash).unwrap().unwrap();
         assert_eq!(retrieved, data);
+    }
+
+    #[test]
+    fn test_store_chunk_rejects_hash_mismatch() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let claimed = hash_bytes(b"expected");
+
+        let err = repo.store_chunk(&claimed, b"different").unwrap_err();
+        assert!(
+            matches!(err, OakError::InvalidHash(_)),
+            "expected invalid hash error, got {err:?}"
+        );
+        assert!(!repo.has_chunk(&claimed).unwrap());
     }
 
     #[test]
@@ -3358,12 +3536,14 @@ mod tests {
     fn test_blob_chunks_mapping() {
         let repo = SqliteRepository::in_memory().unwrap();
         let blob_hash = Hash("blobhash".repeat(8)[..64].to_string());
-        let chunk1_hash = Hash("chunk1".repeat(11)[..64].to_string());
-        let chunk2_hash = Hash("chunk2".repeat(11)[..64].to_string());
+        let chunk1_data = b"chunk1data";
+        let chunk2_data = b"chunk2data";
+        let chunk1_hash = hash_bytes(chunk1_data);
+        let chunk2_hash = hash_bytes(chunk2_data);
 
         // Store the actual chunks first (FK constraint)
-        repo.store_chunk(&chunk1_hash, b"chunk1data").unwrap();
-        repo.store_chunk(&chunk2_hash, b"chunk2data").unwrap();
+        repo.store_chunk(&chunk1_hash, chunk1_data).unwrap();
+        repo.store_chunk(&chunk2_hash, chunk2_data).unwrap();
 
         let chunks = vec![
             ChunkInfo {
@@ -3524,8 +3704,8 @@ mod tests {
         let db_path = tmp.path().join("oak.db");
         let repo = SqliteRepository::open(&db_path).unwrap();
 
-        let a = Hash("chunk_a".to_string());
-        let b = Hash("chunk_b".to_string());
+        let a = hash_bytes(b"aaaa");
+        let b = hash_bytes(b"bbbb");
         repo.bulk_begin().unwrap();
         repo.store_chunk(&a, b"aaaa").unwrap();
         repo.store_chunk(&b, b"bbbb").unwrap();
@@ -3544,7 +3724,7 @@ mod tests {
         let db_path = tmp.path().join("oak.db");
         let repo = SqliteRepository::open(&db_path).unwrap();
 
-        let a = Hash("chunk_a".to_string());
+        let a = hash_bytes(b"aaaa");
         repo.bulk_begin().unwrap();
         repo.store_chunk(&a, b"aaaa").unwrap();
         repo.bulk_rollback();
@@ -3566,8 +3746,8 @@ mod tests {
         let db_path = tmp.path().join("oak.db");
         let repo = SqliteRepository::open(&db_path).unwrap();
 
-        let before = Hash("before_flush".to_string());
-        let after = Hash("after_flush".to_string());
+        let before = hash_bytes(b"keep");
+        let after = hash_bytes(b"drop");
         repo.bulk_begin().unwrap();
         repo.store_chunk(&before, b"keep").unwrap();
         repo.bulk_flush().unwrap();

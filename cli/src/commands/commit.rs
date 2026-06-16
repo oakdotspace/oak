@@ -648,18 +648,15 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // source of truth for "what happened." A real message only gets
     // attached when the server squash-merges a feature branch into main.
 
-    // Store the manifest using the backend's canonical hash (BLAKE3 for sqlite,
-    // tree OID for git). Pulling out the entries for `put_manifest` lets the git
-    // backend rebuild a nested tree; the diff above used a pre-built `new_manifest`
-    // for change detection only. A scoped commit stores the parent manifest with
-    // only the selected changes applied, not the full working-tree snapshot.
+    // Store the manifest and commit using the backend's canonical hashes
+    // (BLAKE3 for sqlite, tree/commit OIDs for git), then advance refs through
+    // one backend-aware transition. A scoped commit stores the parent manifest
+    // with only the selected changes applied, not the full working-tree snapshot.
     let entries = if unselected == 0 {
         new_manifest.entries.clone()
     } else {
         scoped_manifest_entries(&old_manifest, &new_manifest, &changes)
     };
-    let manifest_hash = repo.put_manifest(entries)?;
-    output::vlog("commit: stored manifest");
 
     let files: Vec<FileChange> = changes
         .iter()
@@ -674,21 +671,17 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         })
         .collect();
 
-    let commit_hash = repo.put_commit(
+    let commit_hash = repo.put_commit_and_advance_refs(
         branch_name.clone(),
         parent_hash,
         None,
-        manifest_hash,
+        entries,
         get_author(),
         None,
         chrono::Utc::now(),
         files,
     )?;
-    output::vlog("commit: stored commit object");
-
-    repo.set_branch_head(&branch_name, &commit_hash)?;
-    repo.set_head(&commit_hash)?;
-    output::vlog("commit: updated branch head + HEAD");
+    output::vlog("commit: stored commit object and updated refs");
 
     // Print results. Captured/piped output is intentionally tiny for agents;
     // interactive terminals keep the full changed-file list.

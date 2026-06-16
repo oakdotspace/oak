@@ -758,7 +758,7 @@ fn test_status_warns_on_now_ignored_but_not_on_real_deletions() {
     write_file(temp.path(), ".oakignore", "logs/\n");
 
     oak_cli::output::begin_capture();
-    oak_cli::commands::status::run(temp.path()).unwrap();
+    oak_cli::commands::status::run(temp.path(), false).unwrap();
     let out = oak_cli::output::end_capture();
     assert!(
         !out.contains("now ignored"),
@@ -769,7 +769,7 @@ fn test_status_warns_on_now_ignored_but_not_on_real_deletions() {
     write_file(temp.path(), ".oakignore", "logs/\nsrc/\n");
 
     oak_cli::output::begin_capture();
-    oak_cli::commands::status::run(temp.path()).unwrap();
+    oak_cli::commands::status::run(temp.path(), false).unwrap();
     let out = oak_cli::output::end_capture();
     assert!(
         out.contains("1 tracked file under src/ is now ignored")
@@ -2875,7 +2875,7 @@ fn test_status_does_not_store_dirty_file_blob() {
     );
 
     write_file(temp.path(), "tracked.txt", dirty_content);
-    oak_cli::commands::status::run(temp.path()).unwrap();
+    oak_cli::commands::status::run(temp.path(), false).unwrap();
 
     assert!(
         !repo.has_blob(&dirty_hash).unwrap(),

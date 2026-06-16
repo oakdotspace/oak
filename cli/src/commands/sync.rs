@@ -9,6 +9,7 @@ use oak_core::{
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
 
+use crate::atomic_file;
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -297,27 +298,22 @@ fn complete_sync(
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "unknown".to_string());
 
-    repo.store_manifest(merged_manifest)?;
-
     // Create sync commit on the CURRENT branch (not the parent). Sync
     // commits don't carry a message — feature-branch commits never do.
     // `merge_parent_hash = parent's HEAD at sync time` is what makes a
     // later merge of this branch into the parent find a recent LCA
     // (otherwise the LCA finder falls back to the original fork point
     // and any file modified on both sides since then becomes a conflict).
-    let sync_commit = Commit::new(
+    let sync_commit_hash = repo.put_commit_and_advance_refs(
         branch_name.to_string(),
         branch_head,
         merge_parent,
-        merged_manifest.hash.clone(),
+        merged_manifest.entries.clone(),
         author,
         None,
+        chrono::Utc::now(),
         file_changes,
     )?;
-
-    repo.store_commit(&sync_commit)?;
-    repo.set_branch_head(branch_name, &sync_commit.hash)?;
-    repo.set_head(&sync_commit.hash)?;
 
     // Update working directory to synced state
     if update_workdir {
@@ -327,7 +323,7 @@ fn complete_sync(
     output::success(&format!(
         "Synced branch '{branch_name}' from '{parent_name}'"
     ));
-    output::info(&format!("  commit {}", sync_commit.hash.short()));
+    output::info(&format!("  commit {}", sync_commit_hash.short()));
 
     Ok(())
 }
@@ -380,7 +376,7 @@ pub(crate) fn write_sync_conflict_state(
     };
     let state_json =
         serde_json::to_string_pretty(&state).map_err(|e| OakError::Io(std::io::Error::other(e)))?;
-    fs::write(root.join(".oak/SYNC_STATE"), state_json)?;
+    atomic_file::write_atomic(&root.join(".oak/SYNC_STATE"), state_json)?;
 
     let sync_head_path = root.join(".oak/SYNC_HEAD");
     let sync_msg_path = root.join(".oak/SYNC_MSG");
@@ -390,8 +386,8 @@ pub(crate) fn write_sync_conflict_state(
         sync_head.push('\n');
         sync_head.push_str(old_tip.as_str());
     }
-    fs::write(&sync_head_path, sync_head)?;
-    fs::write(
+    atomic_file::write_atomic(&sync_head_path, sync_head)?;
+    atomic_file::write_atomic(
         &sync_msg_path,
         format!("Sync branch '{branch_name}' from '{parent_name}'"),
     )?;
@@ -975,19 +971,16 @@ pub(crate) fn complete_reparent(
         })
         .collect();
 
-    repo.store_manifest(&merged)?;
-    let commit = Commit::new(
+    let commit_hash = repo.put_commit_and_advance_refs(
         branch_name.to_string(),
         Some(plan.seed.clone()),
         Some(plan.old_tip.clone()),
-        merged.hash.clone(),
+        merged.entries.clone(),
         super::commit::get_author(),
         None,
+        chrono::Utc::now(),
         file_changes,
     )?;
-    repo.store_commit(&commit)?;
-    repo.set_branch_head(branch_name, &commit.hash)?;
-    repo.set_head(&commit.hash)?;
 
     let reset_worktree = worktree_clean && lock.is_some();
     if reset_worktree {
@@ -997,7 +990,7 @@ pub(crate) fn complete_reparent(
     }
 
     Ok(ReparentResult {
-        commit: commit.hash,
+        commit: commit_hash,
         reset_worktree,
     })
 }

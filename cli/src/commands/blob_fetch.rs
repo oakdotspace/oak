@@ -417,7 +417,7 @@ pub async fn ensure_blobs_local(
     let mut needed_chunk_hashes: Vec<String> = Vec::new();
     for blob in &info_blobs {
         for chunk in &blob.chunks {
-            if !repo.has_chunk(&Hash(chunk.hash.clone()))? {
+            if !super::pull::chunk_is_present_and_valid(repo, &Hash(chunk.hash.clone()))? {
                 needed_chunk_hashes.push(chunk.hash.clone());
             }
         }

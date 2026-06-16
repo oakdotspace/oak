@@ -495,3 +495,64 @@ async fn test_ensure_blobs_local_rejects_corrupt_blob() {
         "corrupt content must not be stored under the claimed hash"
     );
 }
+
+#[tokio::test]
+async fn test_ensure_blobs_local_rejects_corrupt_chunk_without_caching_it() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+
+    let expected = b"expected chunk bytes".to_vec();
+    let blob_hash = hash_bytes(&expected);
+    let corrupt = b"different chunk bytes".to_vec();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/blobs/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "blobs": [{
+                "hash": blob_hash.as_str(),
+                "size": expected.len(),
+                "chunks": [{
+                    "hash": blob_hash.as_str(),
+                    "offset": 0,
+                    "size": expected.len(),
+                }],
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/chunks/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunks": [{
+                "hash": blob_hash.as_str(),
+                "content": corrupt,
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let err = oak_cli::commands::blob_fetch::ensure_blobs_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&blob_hash),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("does not match content hash"),
+        "got: {err}"
+    );
+    assert!(
+        repo.get_chunk(&blob_hash).unwrap().is_none(),
+        "corrupt chunk bytes must not poison the local cache"
+    );
+    assert!(
+        !repo.has_blob(&blob_hash).unwrap(),
+        "blob assembled from corrupt chunks must not be stored"
+    );
+}

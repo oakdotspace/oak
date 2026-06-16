@@ -548,28 +548,19 @@ fn complete_merge(
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "unknown".to_string());
 
-    // Store manifest first so the commit references the canonical hash from this
-    // backend (BLAKE3 for sqlite, tree OID for git). The git backend rebuilds the
-    // tree from the entries here; the in-memory `merged_manifest.hash` (BLAKE3)
-    // would otherwise be wrong on git.
-    let manifest_hash = repo.put_manifest(merged_manifest.entries.clone())?;
-
     // Local merge commits don't carry messages: a real message only gets
     // attached when the server squash-merges a feature branch onto main,
     // and that path uses the source branch's description.
-    let commit_hash = repo.put_commit(
+    let commit_hash = repo.put_commit_and_advance_refs(
         parent_name.to_string(),
         parent_head,
         branch_head,
-        manifest_hash,
+        merged_manifest.entries.clone(),
         author,
         None,
         chrono::Utc::now(),
         file_changes,
     )?;
-
-    repo.set_branch_head(parent_name, &commit_hash)?;
-    repo.set_head(&commit_hash)?;
     // The merged-from branch's work now lives on the parent — drop its row
     // so it stops showing up in `oak switch` / `oak branch list`. Backends
     // without delete support (git sidecar) fall back to closing it; both
