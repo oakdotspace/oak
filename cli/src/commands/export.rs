@@ -15,7 +15,7 @@
 //!     (manually — flag not exposed).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::Command;
 
 use indicatif::{ProgressBar, ProgressStyle};
@@ -134,6 +134,7 @@ pub fn run(
                     hash.as_str()
                 ))
             })?;
+        reject_git_internal_paths(&manifest)?;
 
         // a. Wipe the working tree (preserving .git) so the new manifest
         //    drives the snapshot exactly — handles deletes/renames cleanly.
@@ -210,6 +211,35 @@ pub fn run(
     output::info("Next: `cd` into the destination and run `git log` to verify, or `git remote add` + `git push` to publish.");
 
     Ok(())
+}
+
+fn reject_git_internal_paths(manifest: &oak_core::Manifest) -> Result<()> {
+    if let Some(entry) = manifest
+        .entries
+        .iter()
+        .find(|entry| is_git_internal_path(&entry.path))
+    {
+        return Err(OakError::InvalidPath(format!(
+            "cannot export path '{}' because it would write inside the destination .git directory",
+            entry.path
+        )));
+    }
+    Ok(())
+}
+
+fn is_git_internal_path(path: &str) -> bool {
+    let mut components = Vec::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                components.pop();
+            }
+            Component::Normal(part) => components.push(part),
+            Component::Prefix(_) | Component::RootDir => return true,
+        }
+    }
+    components.first() == Some(&std::ffi::OsStr::new(".git"))
 }
 
 /// Delete every top-level entry in `dest` except `.git`.
@@ -331,6 +361,7 @@ fn collapse_dots(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oak_core::{hash_string, Manifest, ManifestEntry};
 
     #[test]
     fn parse_author_name_and_email() {
@@ -373,5 +404,37 @@ mod tests {
         let (n, e) = parse_author("Ada <>");
         assert_eq!(n, "Ada <>");
         assert!(e.ends_with("@oak.local"));
+    }
+
+    fn manifest_with_path(path: &str) -> Manifest {
+        Manifest::new(vec![ManifestEntry {
+            path: path.to_string(),
+            blob_hash: hash_string("content"),
+            mode: FileMode::Regular,
+        }])
+    }
+
+    #[test]
+    fn export_rejects_paths_inside_destination_git_dir() {
+        for path in [
+            ".git",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "./.git/config",
+            "src/../.git/config",
+        ] {
+            let err = reject_git_internal_paths(&manifest_with_path(path)).unwrap_err();
+            assert!(
+                err.to_string().contains("destination .git directory"),
+                "expected .git export guard for {path:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_allows_git_named_siblings() {
+        for path in [".github/workflows/ci.yml", ".gitignore", "src/.gitkeep"] {
+            reject_git_internal_paths(&manifest_with_path(path)).unwrap();
+        }
     }
 }
