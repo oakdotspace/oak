@@ -95,10 +95,10 @@ fn validate_repo_spec_segment(spec: &str, label: &str, value: &str) -> Result<()
     }
     if value
         .chars()
-        .any(|c| c.is_whitespace() || c == '\\' || c == '\0')
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
     {
         return Err(OakError::InvalidArgument(format!(
-            "Invalid org/repo spec '{spec}': {label} cannot contain whitespace, backslashes, or NUL"
+            "Invalid org/repo spec '{spec}': {label} cannot contain whitespace, control characters, or backslashes"
         )));
     }
     Ok(())
@@ -240,6 +240,8 @@ mod tests {
             "oak/repo name",
             "oak/repo\tname",
             "oak/repo\nname",
+            "oak/repo\u{1b}name",
+            "oak/repo\u{7f}name",
             "oak/repo\\name",
             "oak/repo\0name",
             "oak/.",
