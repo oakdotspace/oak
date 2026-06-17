@@ -351,15 +351,37 @@ pub async fn create(remote: &str, spec: &str, description: Option<&str>) -> Resu
 /// `remote`) is used as the owner, so `oak clone foo` works for repos in your
 /// personal organization.
 pub async fn clone_repo(remote: &str, spec: &str, dest: &Path, shallow: bool) -> Result<()> {
+    let username = super::credentials::get_username_for_server(remote);
+    let (owner, name) = resolve_clone_spec(remote, spec, username.as_deref())?;
+
+    // A redirect to a trusted Oak host means the remote has moved; retry
+    // once against the new origin. Safe to re-run from scratch: the failed
+    // attempt's cleanup already removed the `.oak` dir it created.
+    match get_single_repo(remote, &owner, &name, dest, shallow).await {
+        Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
+            note_clone_remote_move(remote, &origin)?;
+            get_single_repo(&origin, &owner, &name, dest, shallow).await
+        }
+        result => result,
+    }
+}
+
+fn resolve_clone_spec(
+    remote: &str,
+    spec: &str,
+    username: Option<&str>,
+) -> Result<(String, String)> {
     let spec = spec.trim();
-    let resolved = if spec.contains('/') {
-        spec.to_string()
-    } else if spec.is_empty() {
+    if spec.is_empty() {
         return Err(OakError::Server(
             "Repository spec is empty; expected '<repo>' or '<org>/<repo>'".to_string(),
         ));
+    }
+
+    let resolved = if spec.contains('/') {
+        spec.to_string()
     } else {
-        match super::credentials::get_username_for_server(remote) {
+        match username {
             Some(username) => format!("{username}/{spec}"),
             None => {
                 return Err(OakError::Server(format!(
@@ -369,34 +391,7 @@ pub async fn clone_repo(remote: &str, spec: &str, dest: &Path, shallow: bool) ->
         }
     };
 
-    // Split into owner / name. A third `/path` segment used to scope the clone
-    // to a subtree; path-scoping is gone, so reject it with a clear error.
-    let mut parts = resolved.splitn(3, '/');
-    let owner = parts.next().unwrap_or("").trim();
-    let name = parts.next().unwrap_or("").trim();
-    let subpath = parts.next().map(|p| p.trim()).filter(|p| !p.is_empty());
-
-    if owner.is_empty() || name.is_empty() {
-        return Err(OakError::Server(format!(
-            "Invalid spec '{spec}': expected org/repo"
-        )));
-    }
-    if subpath.is_some() {
-        return Err(OakError::Server(format!(
-            "Invalid spec '{spec}': path-scoped clones are no longer supported — clone the whole repo with org/repo"
-        )));
-    }
-
-    // A redirect to a trusted Oak host means the remote has moved; retry
-    // once against the new origin. Safe to re-run from scratch: the failed
-    // attempt's cleanup already removed the `.oak` dir it created.
-    match get_single_repo(remote, owner, name, dest, shallow).await {
-        Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
-            note_clone_remote_move(remote, &origin)?;
-            get_single_repo(&origin, owner, name, dest, shallow).await
-        }
-        result => result,
-    }
+    super::parse_owner_repo(&resolved)
 }
 
 /// Clone a single repo from the server.
@@ -1084,4 +1079,55 @@ pub async fn transfer(remote: &str, spec: &str, target: &str) -> Result<()> {
     };
     output::success(&format!("Transferred repository to '{new_path}'"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_clone_spec;
+
+    #[test]
+    fn resolve_clone_spec_accepts_owner_repo() {
+        assert_eq!(
+            resolve_clone_spec("https://oak.space", "oak/benchmarks", None).unwrap(),
+            ("oak".to_string(), "benchmarks".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_clone_spec_uses_username_for_bare_repo() {
+        assert_eq!(
+            resolve_clone_spec("https://oak.space", "benchmarks", Some("oak")).unwrap(),
+            ("oak".to_string(), "benchmarks".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_clone_spec_rejects_unsafe_owner_repo_segments() {
+        for spec in [
+            "../repo",
+            "./repo",
+            "owner/..",
+            "owner/.",
+            "owner\\path/repo",
+            "owner/repo\\path",
+            "owner name/repo",
+            "owner/repo name",
+            "owner/repo/subtree",
+        ] {
+            assert!(
+                resolve_clone_spec("https://oak.space", spec, None).is_err(),
+                "expected {spec:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_clone_spec_rejects_unsafe_bare_repo_segments() {
+        for spec in ["..", ".", "repo\\path", "repo name"] {
+            assert!(
+                resolve_clone_spec("https://oak.space", spec, Some("owner")).is_err(),
+                "expected {spec:?} to be rejected"
+            );
+        }
+    }
 }
