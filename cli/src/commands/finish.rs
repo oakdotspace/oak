@@ -62,6 +62,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     if branch.status == BranchStatus::Closed {
         return Err(OakError::BranchClosed(branch_name));
     }
+    require_finish_remote_identity(repo.as_ref())?;
 
     let head_before = crate::commands::commit::resolve_effective_head(repo.as_ref(), &branch_name)?
         .map(|h| h.to_string());
@@ -147,6 +148,19 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
         unpushed_before,
         unpushed_after,
     })
+}
+
+fn require_finish_remote_identity(repo: &dyn Repository) -> Result<()> {
+    let has_remote = repo.get_metadata(MetadataKey::RemoteUrl)?.is_some();
+    let has_owner = repo.get_metadata(MetadataKey::RepoOwner)?.is_some();
+    let has_repo = repo.get_metadata(MetadataKey::RepoName)?.is_some();
+    if has_remote && has_owner && has_repo {
+        return Ok(());
+    }
+    Err(OakError::Config(
+        "oak finish requires a linked remote before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout, or run `oak push` if it is already configured."
+            .to_string(),
+    ))
 }
 
 async fn sync_description_to_server(repo: &dyn Repository, branch_name: &str) -> Result<bool> {

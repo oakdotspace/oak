@@ -54,7 +54,7 @@ enum Commands {
         path: Option<PathBuf>,
     },
 
-    /// Create a new commit within the current branch.
+    /// Create a local checkpoint within the current branch.
     ///
     /// Local commits no longer carry messages — branch descriptions are the
     /// source of truth for "what happened." Set the current branch's
@@ -71,6 +71,18 @@ enum Commands {
         /// Skip pre-commit and post-commit hooks for this commit
         #[arg(long)]
         no_verify: bool,
+
+        /// After checkpointing locally, explicitly publish pending branch commits
+        #[arg(long)]
+        push: bool,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Suppress human success/no-op text
+        #[arg(long)]
+        quiet: bool,
     },
 
     /// Merge the current branch into its parent
@@ -147,7 +159,7 @@ enum Commands {
         file: Option<String>,
     },
 
-    /// Commit dirty work if needed, push, and sync the branch description.
+    /// Finalize a branch with preflight, push, and description sync.
     Finish {
         /// Branch description to save before finishing.
         #[arg(long, conflicts_with = "desc_file")]
@@ -1158,7 +1170,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Log { json, .. } | Commands::Info { json } | Commands::Diff { json, .. } => *json,
         Commands::Close { json, .. } => *json,
         Commands::Merge { dry_run, json, .. } => *dry_run && *json,
-        Commands::Finish { json, .. } => *json,
+        Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
         Commands::Agent {
             action: AgentCommands::State { json, .. },
         } => *json,
@@ -1177,6 +1189,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
                             | BranchCommands::Show { json: true, .. }
                             | BranchCommands::Diff { json: true, .. }
                             | BranchCommands::Review { json: true, .. }
+                            | BranchCommands::Triage { json: true, .. }
                     )
                 )
         }
@@ -1197,6 +1210,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Info { json: true }
         | Commands::Diff { json: true, .. }
         | Commands::Close { json: true, .. }
+        | Commands::Commit { json: true, .. }
         | Commands::Finish { json: true, .. } => true,
         Commands::Merge {
             dry_run: true,
@@ -1221,6 +1235,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
                             | BranchCommands::Show { json: true, .. }
                             | BranchCommands::Diff { json: true, .. }
                             | BranchCommands::Review { json: true, .. }
+                            | BranchCommands::Triage { json: true, .. }
                     )
                 )
         }
@@ -1337,6 +1352,9 @@ fn main() {
             paths,
             message,
             no_verify,
+            push,
+            json,
+            quiet,
         } => {
             if message.is_some() {
                 Err(oak_core::OakError::InvalidArgument(
@@ -1344,14 +1362,27 @@ fn main() {
                         .to_string(),
                 ))
             } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                // Mounted commits don't go through the local working tree, so
-                // local hooks (which would run against the wrong files) are
-                // intentionally not invoked here.
-                commands::mount::commit_paths(&dest, &cwd, &paths)
+                if json || push {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak commit --json` and `oak commit --push` are not supported inside mounts yet; use `oak mount finish <path> --desc-file <file> --json`"
+                            .to_string(),
+                    ))
+                } else {
+                    // Mounted commits don't go through the local working tree, so
+                    // local hooks (which would run against the wrong files) are
+                    // intentionally not invoked here.
+                    commands::mount::commit_paths(&dest, &cwd, &paths)
+                }
             } else {
                 commands::commit::run_with_options(
                     &cwd,
-                    commands::commit::CommitOptions { no_verify, paths },
+                    commands::commit::CommitOptions {
+                        no_verify,
+                        paths,
+                        push,
+                        json,
+                        quiet,
+                    },
                 )
             }
         }
@@ -2376,7 +2407,7 @@ fn print_help() {
         "  {BRIGHT_GREEN}oak init{RESET}     Create a repository in the current directory"
     ));
     help_line(&format!(
-        "  {BRIGHT_GREEN}oak commit{RESET}   Record a snapshot of your work"
+        "  {BRIGHT_GREEN}oak commit{RESET}   Checkpoint your work locally"
     ));
     help_line(&format!(
         "  {BRIGHT_GREEN}oak push --repo ORG/REPO{RESET}  Publish to a specific org/repo"
@@ -2417,8 +2448,8 @@ fn print_help() {
     );
     print_cmd(
         "commit",
-        "",
-        "Record a snapshot on the current branch",
+        "[--push] [--json --quiet]",
+        "Checkpoint locally; --push publishes explicitly",
         GREEN,
     );
     print_cmd(
@@ -2460,7 +2491,7 @@ fn print_help() {
     print_cmd(
         "finish",
         "--desc-file FILE [--json]",
-        "Commit, push, and sync description",
+        "Finalize with preflight, push, and description sync",
         YELLOW,
     );
     print_cmd("close", "[NAME]", "Close a branch", YELLOW);
@@ -2537,7 +2568,9 @@ fn print_help() {
     help_line(&format!(
         "\nRun {GREEN}oak <command> --help{RESET} for details on any command.\n"
     ));
-    help_line("Exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree; 5 conflicts; 6 network/server/auth.");
+    help_line(
+        "Exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree; 5 conflicts; 6 network/server/auth.",
+    );
     help_line("");
     help_line(&format!(
         "{WHITE}{BOLD}Docs{RESET}      {GREEN}{UNDERLINE}https://oak.space/docs{RESET}"

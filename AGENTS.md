@@ -10,10 +10,11 @@ Git**. Do not run `git` commands; use `oak` instead.
 ```bash
 oak status          # show changed files
 oak diff            # show changes vs HEAD
-oak commit          # snapshot the working directory (no message — no -m)
-oak commit <paths>  # commit only the changes under the given files/directories
+oak commit          # local checkpoint only (no message — no -m; never pushes)
+oak commit --push   # checkpoint, then publish the branch
+oak commit <paths>  # checkpoint only the changes under the given files/directories
 oak log             # show commit history
-oak push            # push the current branch to the remote
+oak push            # publish the current branch to the remote
 oak pull            # bring the current branch up to date
 
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files)
@@ -28,10 +29,10 @@ oak merge                          # merge the current branch into main
 Branches are flat: every branch parents directly onto `main` (you can't stack
 one branch on another). Commits carry no message — the **branch description**
 (`oak desc`) is the narrative and becomes the squash-merge message. Your work
-is isolated until you `oak push` or `oak merge`. `oak switch -c` uses recently
-refreshed local `main` immediately; otherwise it tries to refresh `main` and
-falls back to local `main` if the remote is unavailable. Run `oak --help` for
-the full command reference.
+is isolated until you `oak push`, `oak commit --push`, or `oak merge`. `oak
+switch -c` uses recently refreshed local `main` immediately; otherwise it
+tries to refresh `main` and falls back to local `main` if the remote is
+unavailable. Run `oak --help` for the full command reference.
 
 > Claude Code reads `CLAUDE.md`, which is just a one-line `@AGENTS.md` import
 > pointing here — so this file is the single source of truth.
@@ -102,7 +103,7 @@ short:
 oak mount <owner>/<repo> ./<slug>   # start a task (detached; returns once live)
 cd ./<slug>
 # ...edit, then at the end of EVERY prompt, unattended:
-oak commit            # finalize the active commit (no message — descriptions are the narrative)
+oak commit            # local checkpoint only (no message — descriptions are the narrative)
 oak push              # publish the virtual branch
 oak desc "<summary>"  # set the squash-merge message
 cd .. && oak mount end ./<slug>   # tear the mount down — the branch is already pushed

@@ -383,7 +383,7 @@ fn checkout_next_commands(
     {
         let mut commands = vec!["oak finish --desc-file <file> --json".to_string()];
         if dirty {
-            commands.push("oak commit".to_string());
+            commands.push("oak commit --push".to_string());
         }
         if needs_push || unpushed_commit_count > 0 {
             commands.push("oak push".to_string());

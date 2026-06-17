@@ -8,9 +8,9 @@ Do not run `git` commands. Use `oak` instead.
 ```bash
 oak status          # show changed files
 oak diff            # show changes vs HEAD
-oak commit          # snapshot the working directory (no message needed)
+oak commit          # local checkpoint only (no message; never pushes)
 oak log             # show commit history
-oak push            # push commits to the remote server
+oak push            # publish checkpoints to the remote server
 oak pull            # pull latest commits from the remote server
 ```
 
@@ -24,8 +24,8 @@ oak merge                   # merge current branch into its parent
 ```
 
 You are currently on branch **zdgeier-ca5ed2** (parented onto `main`).
-Commit freely — your changes are isolated until you `oak merge` or open a PR
-on oak.space.
+Commit freely — local checkpoints stay isolated until you `oak push`,
+`oak commit --push`, `oak merge`, or open a PR on oak.space.
 
 ## What Oak is
 

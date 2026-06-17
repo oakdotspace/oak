@@ -16,7 +16,9 @@ summary for agents. Oak is **not** Git — none of these take a `-m` message.
 | `oak agent state --json [--refresh]` | Full preflight document for unattended agents: context, repo/branch, dirty changes, conflict/progress state, unpushed count, freshness fields, mount metadata when applicable, and recommended next commands. Ordinary reads stay offline; `--refresh` explicitly contacts the remote to populate remote parent/current-branch heads where supported. |
 | `oak diff [PATHS] [--print] [--stat]` | Browse changes in a TUI, `--print` to dump to stdout, `--stat` for per-file `+added -removed` counts. PATHS (files or directories) scope the diff — prefer scoping over full-repo dumps. |
 | `oak diff --name-only [PATHS]` | Changed paths only. Use this before requesting full diff text. |
-| `oak commit [--no-verify]` | Snapshot the working tree. **No message** — descriptions carry intent. `--no-verify` skips hooks. |
+| `oak commit [PATHS] [--no-verify]` | Create a local checkpoint only; it never auto-pushes. **No message** — descriptions carry intent. `--no-verify` skips hooks. |
+| `oak commit --push [PATHS] [--no-verify]` | Create a checkpoint, then publish the current branch. |
+| `oak commit --json --quiet [--push]` | Machine-readable checkpoint state; with `--push`, also reports publish state. |
 | `oak log [-n N] [-v]` | Commit history. Piped output is one line per commit and defaults to the latest 20, ending with a `... more commits` hint; `-n` widens the window, `-v` is verbose. |
 | `oak log --oneline [-n N]` | Explicit compact commit history, one row per commit. |
 | `oak log --json` | Machine-readable commit history. Works in regular checkouts and mounts. |
@@ -33,7 +35,7 @@ summary for agents. Oak is **not** Git — none of these take a `-m` message.
 | `oak desc "<text>"` | Set the **current branch's description** — the squash-merge message it lands with on `main`. |
 | `oak desc --file <file>` | Set the current branch's description from a UTF-8 file. Prefer this in agent workflows, especially for multiline text. |
 | `oak desc --file -` | Set the current branch's description by reading stdin. Use when piping generated text directly. |
-| `oak finish --desc "<text>" [--json]` | Finish the current checkout or mount: refuses unresolved merge/sync state and empty descriptions, writes the branch description, commits dirty work if needed, pushes committed work, and syncs branch metadata. In a mount it delegates to mount finalization and ends the mount. |
+| `oak finish --desc "<text>" [--json]` | Finish the current checkout or mount. It preflights unresolved state, empty descriptions, and a linked remote before mutating; then stepwise writes the branch description, checkpoints dirty work if needed, publishes committed work, and syncs branch metadata. In a mount it delegates to mount finalization and ends the mount after publish. It is not rollback-atomic. |
 | `oak finish --desc-file <file> [--json]` | Same as `oak finish --desc`, reading the final description from a UTF-8 file or `-` for stdin. Prefer this for agent-generated multiline summaries. |
 | `oak branch --json` / `oak branch list --json` | Machine-readable branch inventory. Both spellings are accepted. |
 | `oak branch list --remote --json [--status open\|closed]` | Read branch metadata directly from the configured remote without switching branches. Use this for triage queues. |
@@ -82,7 +84,7 @@ description text to a temp file and run `oak desc --file <file>` instead.
 
 | Command | What it does |
 | --- | --- |
-| `oak push [-f] [--repo OWNER/NAME] [-r URL]` | Push the current branch. `-f` overwrites diverged remote history. `--repo` links a fresh repo without the interactive org picker (useful for agents/CI). |
+| `oak push [-f] [--repo OWNER/NAME] [-r URL]` | Publish the current branch. `-f` overwrites diverged remote history. `--repo` links a fresh repo without the interactive org picker (useful for agents/CI). |
 | `oak pull [-f] [--continue\|--abort] [-r URL]` | Fetch the current branch and bring it up to date (merges parent changes). `-f` discards local commits not on the remote. |
 | `oak fetch [-r URL]` | Refresh the local copy of `main` without merging or touching the working tree. |
 | `oak login [-r URL]` | Log in to an Oak server (default `https://oakvcs.com`). |
@@ -98,9 +100,9 @@ oak commit
 oak push --repo <org>/<repo>
 ```
 
-`oak push --repo` persists the local repo identity and creates the server repo
-on first push if needed, so agents do not need the interactive organization
-picker.
+Plain `oak commit` creates a local checkpoint. `oak push --repo` persists the
+local repo identity and creates the server repo on first push if needed, so
+agents do not need the interactive organization picker.
 
 ## Creating & moving repos
 
@@ -121,7 +123,7 @@ See [spaces.md](spaces.md) for the full workflow. Quick surface:
 | `oak mount` / `oak mount <owner>` | Mount everything you can see / a whole org under `~/oaktree`. |
 | `oak mount list` | List active mounts and their virtual branches. |
 | `oak mount list --json` | Machine-readable active mount inventory, including mount point, repo, virtual branch, base commit, dirty overlay summary, and unpushed commit count. |
-| `oak mount finish [dest] --desc-file <file> [--json]` | Path-based mounted-agent finalization. Reads the branch description from a UTF-8 file or `-` for stdin, commits dirty overlay work if needed, pushes all committed work, then ends the mount without `--force`. `--json` emits one success result with repo, virtual branch, heads, pushed/committed/ended flags, and branch URL. Defaults to the current directory when `dest` is omitted. Failure leaves the mount intact and names the next manual command to run. |
+| `oak mount finish [dest] --desc-file <file> [--json]` | Path-based mounted-agent finalization. Preflights a linked remote before mutating, reads the branch description from a UTF-8 file or `-` for stdin, checkpoints dirty overlay work if needed, publishes committed work, then ends the mount without `--force`. `--json` emits one result with repo, virtual branch, heads, checkpointed/published/ended flags, and branch URL. Defaults to the current directory when `dest` is omitted. Failure leaves the mount intact and names the next manual command to run. |
 | `oak mount end [dest] [-f]` | Unmount, drop local state, remove the dir. `-f` discards uncommitted overlay. No `dest` = end all under `~/oaktree`. |
 | `oak space new <org> [dir]` | Scaffold an Oak space spanning an org's repos. Writes `AGENTS.md`, `CLAUDE.md`, `.claude/settings.json`, and `.oak-space`. A legacy `org/repo` spec is accepted but only the org segment is used. |
 | `oak space repos [org]` | List the repos in a space's org. With no org, reads `.oak-space` from the current directory or an ancestor. |
@@ -141,6 +143,7 @@ Prefer these for automation:
 - `oak status --json` for full machine-readable working-tree status.
 - `oak info --json` for repo and current branch metadata.
 - `oak log --json` for machine-readable commit history.
+- `oak commit --json --quiet [--push]` for parseable checkpoint and optional publish state.
 - `oak agent state --json` for one full offline preflight document with recommended next commands.
 - `oak agent state --json --refresh` when you explicitly want remote freshness fields populated.
 - `oak branch --json` / `oak branch list --json` for branch inventory.

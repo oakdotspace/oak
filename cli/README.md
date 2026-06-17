@@ -76,13 +76,15 @@ sync commands.
 
 ```bash
 oak init                 # initialize a repository in the current directory
-oak commit               # record a snapshot
-oak push --repo <org>/<name>   # publish your branch to the server
+oak commit               # create a local checkpoint
+oak push --repo <org>/<name>   # link/create the repo and publish your branch
 ```
 
-For headless agents or CI, `oak push --repo <org>/<name>` is the
-non-interactive repo creation path. It links the local repo to that org/name
-and creates the server repo on first push if it does not already exist.
+Plain `oak commit` never publishes. For headless agents or CI,
+`oak commit --json --quiet [--push]` reports checkpoint/publish state, and
+`oak push --repo <org>/<name>` is the non-interactive first-publish path. It
+links the local repo to that org/name and creates the server repo on first
+push if it does not already exist.
 
 Run `oak --help` for the full command list, or `oak <command> --help` for
 details on any command. Docs live at <https://oak.space/docs>.

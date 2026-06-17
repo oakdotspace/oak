@@ -32,9 +32,9 @@ root, or the project's `AGENTS.md` says it uses Oak.
   once. For agent workflows, write multiline descriptions to a temp file and
   run `oak desc --file <file>`; use `oak desc --file -` only when piping the
   text on stdin.
-- **Your work is isolated until you push/merge.** Commit as much as you want;
-  nothing is shared until `oak push` (to the server) or `oak merge` (into
-  `main`).
+- **Your work is isolated until you publish/merge.** `oak commit` only creates
+  a local checkpoint. Nothing is shared until `oak push`, `oak commit --push`,
+  or `oak merge`.
 - **Large/binary files are first-class** via content-defined chunking — no LFS,
   no special handling.
 
@@ -50,7 +50,9 @@ oak agent state --json --compact # lowest-token preflight with next commands
 oak diff --print [PATHS]   # changes vs HEAD, to stdout, optionally scoped to paths
 oak diff --stat            # per-file +added/-removed counts only (cheapest overview)
 oak diff --name-only       # changed paths only
-oak commit                 # snapshot the working tree — NO message, no -m
+oak commit                 # local checkpoint only — NO message, no -m; never pushes
+oak commit --push          # checkpoint, then publish the current branch
+oak commit --json --quiet [--push] # machine-readable checkpoint/publish state
 oak log                    # commit history (-n N to limit, -v for detail)
 oak log --oneline          # one compact commit row per line
 oak log --json             # machine-readable log
@@ -67,7 +69,7 @@ oak switch                 # pick a branch interactively (avoid in headless agen
 oak switch my-feature      # switch to an existing branch
 oak desc --file /tmp/desc  # set THIS branch's description (the merge message)
 oak desc --file -          # same, reading description text from stdin
-oak finish --desc-file /tmp/desc # desc + commit-if-needed + push; inside mounts also ends
+oak finish --desc-file /tmp/desc # preflight remote, desc + checkpoint-if-needed + publish; mounts end
 oak merge                  # merge the current branch into main
 oak conflict status --json # inspect merge/pull conflict state
 oak conflict show --json   # inspect conflicted paths
@@ -113,6 +115,9 @@ oak push --repo <org>/<repo>
 the server repo on first push if it does not already exist. The left side must
 be an existing Oak organization slug, including a user's personal organization.
 
+Plain `oak commit` is local-only; use `oak commit --push` only when you
+explicitly want to publish an already-linked repo.
+
 For automation, start with the lowest-output surface that answers the question:
 `oak agent state --json --compact` for preflight state and next commands,
 `oak status --porcelain` or `oak status --short` for compact changed-path
@@ -129,10 +134,13 @@ for history, `oak branch
 branch without switching or materializing its files. Close an unneeded remote
 branch with `oak close <branch> --remote --json`. `oak status --json`, `oak
 status --porcelain`, `oak info --json`, and `oak log --json` apply to regular
-checkouts and mounts. To finalize work, prefer `oak finish --desc-file <file>`
-from inside a checkout or mount; inside mounts it delegates to mount
-finalization and ends the mount. From outside a mount, use `oak mount finish
-[path] --desc-file <file>`.
+checkouts and mounts. In regular checkouts, use `oak commit --json --quiet
+[--push]` when you need parseable checkpoint and optional publish state. To finalize work, prefer
+`oak finish --desc-file <file>` from inside a checkout or mount; it requires a
+linked remote before mutating, then stepwise sets the description, checkpoints
+dirty work if needed, publishes, and in mounts ends the mount. It is not a
+rollback boundary. From outside a mount, use `oak mount finish [path]
+--desc-file <file>`.
 
 When `oak pull`, `oak merge`, or `oak finish --json` reports a conflict, run
 `oak conflict status --json` first, then `oak conflict show --json` for

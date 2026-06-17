@@ -10,8 +10,9 @@ very large / binary-heavy repo where a full clone is impractical.
 `oak mount <owner>/<repo> [dest]` mounts a repo as a virtual filesystem at
 `dest` (default `./<repo>`). File content hydrates **on demand** as you read
 it — nothing is copied up front — and writes go to a fresh *virtual branch*
-that lives locally until you push. The mount runs as a detached background
-daemon, so the command returns as soon as the mount is live.
+that lives locally until you publish it with `oak push`. The mount runs as a
+detached background daemon, so the command returns as soon as the mount is
+live.
 
 ```bash
 oak mount acme/blog ./blog     # mount at ./blog on a new virtual branch
@@ -28,13 +29,15 @@ cd ..
 
 Inside a mount, the everyday commands (`oak status`, `oak diff`, `oak commit`,
 `oak push`, `oak desc`) all just work — they route through the mount onto the
-virtual branch automatically. To wrap up, write the branch description to a
-temp file and run `oak finish --desc-file <file>` from inside the mount. From
-outside the mount, use `oak mount finish [path] --desc-file <file>`. Both set
-the description, commit dirty overlay work if needed, push all committed work,
-and tear the mount down without `--force`. You never need to know the virtual
-branch name. If finish fails, it leaves the mount intact and names the next
-manual command to run.
+virtual branch automatically. `oak commit` creates a local checkpoint only;
+publish mounts with `oak push`. To wrap up, write the branch
+description to a temp file and run `oak finish --desc-file <file>` from inside
+the mount. From outside the mount, use `oak mount finish [path] --desc-file
+<file>`. Both require a linked remote before mutating, then stepwise set the
+description, checkpoint dirty overlay work if needed, publish committed work,
+and tear the mount down without `--force`. They are not rollback-atomic; if
+finish fails, it leaves the mount intact and names the next manual command to
+run.
 
 > Older docs may say `oak mount start ...` or `oak mount status`. Those were
 > removed. Use `oak mount <spec> <dest>` to start one and `oak mount list` to
@@ -99,12 +102,13 @@ those too.
   itself, or in a sibling task.
 - The repo's own instructions live in `./<slug>/<repo>/AGENTS.md` — read it
   after mounting; the space root's cwd won't auto-load it.
-- Commits are still messageless; `oak finish --desc-file <file>` inside a
-  mount sets the virtual branch's merge message from a file, commits if
-  needed, pushes, and ends the mount. Use `oak mount finish [path] --desc-file
-  <file>` when you need to finalize by path from outside the mount. Use
-  `oak desc --file <file>` inside the mount only when you need to update the
-  description without finalizing yet.
+- Commits are still messageless; `oak commit` creates a local checkpoint and
+  never publishes. `oak finish --desc-file <file>` inside a mount requires a
+  linked remote before mutating, then sets the virtual branch's merge message
+  from a file, checkpoints if needed, publishes, and ends the mount. Use `oak
+  mount finish [path] --desc-file <file>` when you need to finalize by path
+  from outside the mount. Use `oak desc --file <file>` inside the mount only
+  when you need to update the description without finalizing yet.
 
 ## Conflict recovery
 

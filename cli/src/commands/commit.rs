@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use dialoguer::Confirm;
 use oak_core::{
-    detect_renames_by_content, BlobSource, BranchStatus, ChangeType, FileChange, FileMode, Hash,
-    IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig, Result,
+    BlobSource, BranchStatus, ChangeType, FileChange, FileMode, Hash, IgnorePatterns, Manifest,
+    ManifestEntry, MetadataKey, OakError, RenameConfig, Result, detect_renames_by_content,
 };
 use oak_core::{Repository, StatCacheEntry};
 use rayon::prelude::*;
+use serde::Serialize;
 
 use super::hooks;
 use super::push;
@@ -515,6 +516,76 @@ pub struct CommitOptions {
     /// Commit only changes under these paths (files or directories, absolute
     /// or cwd-relative). Empty — the default — commits every change.
     pub paths: Vec<PathBuf>,
+
+    /// After creating the local commit, explicitly publish pending branch
+    /// commits. Plain `oak commit` never contacts the remote.
+    pub push: bool,
+
+    /// Emit machine-readable JSON instead of human/piped commit output.
+    pub json: bool,
+
+    /// Suppress human success/no-op text. JSON output is still emitted when
+    /// `json` is true.
+    pub quiet: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommitJson {
+    pub schema_version: u32,
+    pub committed: bool,
+    pub pushed: bool,
+    pub published: bool,
+    pub remote_contacted: bool,
+    pub branch: String,
+    pub head_before: Option<String>,
+    pub head_after: Option<String>,
+    pub change_counts: output::StatusChangeCountsJson,
+    pub paths_sample: Vec<String>,
+    pub paths_sample_omitted: usize,
+    pub unpushed_commit_count: usize,
+    pub next_commands: Vec<String>,
+}
+
+#[derive(Debug)]
+struct CommitOutcome {
+    committed: bool,
+    pushed: bool,
+    published: bool,
+    remote_contacted: bool,
+    branch: String,
+    head_before: Option<String>,
+    head_after: Option<String>,
+    changes: Vec<FileChange>,
+    unpushed_commit_count: usize,
+}
+
+impl CommitOutcome {
+    fn json(&self) -> CommitJson {
+        let paths_sample: Vec<String> = self
+            .changes
+            .iter()
+            .take(output::COMPACT_CHANGE_LIMIT)
+            .map(|change| change.path.clone())
+            .collect();
+        CommitJson {
+            schema_version: crate::work_state::SCHEMA_VERSION,
+            committed: self.committed,
+            pushed: self.pushed,
+            published: self.published,
+            remote_contacted: self.remote_contacted,
+            branch: self.branch.clone(),
+            head_before: self.head_before.clone(),
+            head_after: self.head_after.clone(),
+            change_counts: commit_change_counts(&self.changes),
+            paths_sample,
+            paths_sample_omitted: self
+                .changes
+                .len()
+                .saturating_sub(output::COMPACT_CHANGE_LIMIT),
+            unpushed_commit_count: self.unpushed_commit_count,
+            next_commands: commit_next_commands(self.unpushed_commit_count, self.pushed),
+        }
+    }
 }
 
 /// Create a commit within the current branch using default options.
@@ -529,6 +600,7 @@ pub fn run(path: &Path) -> Result<()> {
 /// Variant of [`run`] that accepts behavioral toggles.
 pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     let no_verify = opts.no_verify;
+    let push_after_commit = opts.push;
     output::vlog("commit: start");
     // `oak commit` somewhere with no repository: rather than erroring out,
     // offer to initialize one right here (interactive only). This is the same
@@ -588,8 +660,8 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     let parent_hash = resolve_effective_head(repo.as_ref(), &branch_name)?;
 
     // Whether this is the first commit reachable from the current branch.
-    // Used below to offer a one-time "push this to a new repo?" when the repo
-    // isn't linked to a remote yet.
+    // Plain commits stay local even in this case; the flag only feeds verbose
+    // diagnostics now that publishing is explicit.
     let is_first_commit = parent_hash.is_none();
 
     // Get old manifest for comparison
@@ -621,7 +693,25 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
 
     // Check if there are any changes
     if changes.is_empty() {
-        output::info("Nothing to commit");
+        let mut outcome = CommitOutcome {
+            committed: false,
+            pushed: false,
+            published: false,
+            remote_contacted: false,
+            branch: branch_name.clone(),
+            head_before: parent_hash.as_ref().map(|h| h.to_string()),
+            head_after: parent_hash.as_ref().map(|h| h.to_string()),
+            changes: Vec::new(),
+            unpushed_commit_count: unmerged_commit_count(repo.as_ref(), &branch_name)?,
+        };
+        finalize_commit_outcome(
+            &work_tree,
+            repo.as_ref(),
+            &opts,
+            &mut outcome,
+            0,
+            Some("Nothing to commit"),
+        )?;
         return Ok(());
     }
 
@@ -637,7 +727,25 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         total - changes.len()
     };
     if changes.is_empty() {
-        output::info("No changes to commit in the given paths");
+        let mut outcome = CommitOutcome {
+            committed: false,
+            pushed: false,
+            published: false,
+            remote_contacted: false,
+            branch: branch_name.clone(),
+            head_before: parent_hash.as_ref().map(|h| h.to_string()),
+            head_after: parent_hash.as_ref().map(|h| h.to_string()),
+            changes: Vec::new(),
+            unpushed_commit_count: unmerged_commit_count(repo.as_ref(), &branch_name)?,
+        };
+        finalize_commit_outcome(
+            &work_tree,
+            repo.as_ref(),
+            &opts,
+            &mut outcome,
+            unselected,
+            Some("No changes to commit in the given paths"),
+        )?;
         return Ok(());
     }
 
@@ -680,7 +788,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
 
     let commit_hash = repo.put_commit_and_advance_refs(
         branch_name.clone(),
-        parent_hash,
+        parent_hash.clone(),
         None,
         entries,
         get_author(),
@@ -690,49 +798,26 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     )?;
     output::vlog("commit: stored commit object and updated refs");
 
-    // Print results. Captured/piped output is intentionally tiny for agents;
-    // interactive terminals keep the full changed-file list.
-    if !std::io::stdout().is_terminal() {
-        // The hash is the only information a piped reader can't already
-        // know. The command name and success state are already present in the
-        // tool call and exit code, so repeat neither on the data channel.
-        output::print_line(commit_hash.short());
-    } else {
-        output::success(&format!(
-            "Created commit {}{}{} on branch {}{}{}",
-            output::colors::CYAN,
-            commit_hash.short(),
-            output::colors::RESET,
-            output::colors::CYAN,
-            branch_name,
-            output::colors::RESET,
-        ));
+    let mut outcome = CommitOutcome {
+        committed: true,
+        pushed: false,
+        published: false,
+        remote_contacted: false,
+        branch: branch_name.clone(),
+        head_before: parent_hash.as_ref().map(|h| h.to_string()),
+        head_after: Some(commit_hash.to_string()),
+        changes: changes.clone(),
+        unpushed_commit_count: unmerged_commit_count(repo.as_ref(), &branch_name)?,
+    };
 
-        for change in &changes {
-            if change.change_type == ChangeType::Renamed {
-                if let Some(ref old_path) = change.old_path {
-                    output::item(&output::format_rename(old_path, &change.path));
-                } else {
-                    output::item(&output::format_change_type(
-                        change.change_type,
-                        &change.path,
-                    ));
-                }
-            } else {
-                output::item(&output::format_change_type(
-                    change.change_type,
-                    &change.path,
-                ));
-            }
-        }
-    }
-
-    if unselected > 0 {
-        output::info(&format!(
-            "{unselected} other change{} left uncommitted (see `oak status`)",
-            if unselected == 1 { "" } else { "s" },
-        ));
-    }
+    finalize_commit_outcome(
+        &work_tree,
+        repo.as_ref(),
+        &opts,
+        &mut outcome,
+        unselected,
+        None,
+    )?;
 
     // Post-commit hook (non-blocking — the commit already landed, so a hook
     // failure here only warns).
@@ -740,27 +825,8 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         let _ = hooks::run_hook(&work_tree, "post-commit", false);
     }
 
-    // Auto-push if remote is configured
-    if let Ok(Some(remote_url)) = repo.get_metadata(MetadataKey::RemoteUrl) {
-        output::print_line("");
-        output::vlog(&format!("commit: starting auto-push to {remote_url}"));
-        let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
-        match rt.block_on(push::run(&work_tree, &remote_url, false, None)) {
-            Ok(()) => {}
-            Err(OakError::ConflictDetected | OakError::RemoteCommitsNotInLocalHistory) => {
-                output::warning("Push failed: conflict detected. Run 'oak pull' to resolve.");
-            }
-            Err(e) => {
-                output::warning(&format!("Push failed: {e}. Commit saved locally."));
-            }
-        }
-    } else if is_first_commit && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        // First commit in a repo with no remote linked yet: offer to publish it
-        // as a new repo on the server. `push::run` walks the user through
-        // picking/creating an organization and creating the repo, persists the
-        // remote (so later commits auto-push via the branch above), then offers
-        // to land the branch on main.
-        offer_push_to_new_repo(&work_tree)?;
+    if is_first_commit && !push_after_commit {
+        output::vlog("commit: first local commit saved without publishing");
     }
 
     Ok(())
@@ -799,6 +865,142 @@ fn scoped_manifest_entries(
     merged.into_values().collect()
 }
 
+fn finalize_commit_outcome(
+    work_tree: &Path,
+    repo: &dyn Repository,
+    opts: &CommitOptions,
+    outcome: &mut CommitOutcome,
+    unselected: usize,
+    no_change_message: Option<&str>,
+) -> Result<()> {
+    if !opts.json && !opts.quiet && outcome.committed && !std::io::stdout().is_terminal() {
+        // The hash is the only information a piped reader can't already know.
+        if let Some(head) = &outcome.head_after {
+            output::print_line(Hash(head.clone()).short());
+        }
+    } else if !opts.json && !opts.quiet {
+        if outcome.committed {
+            print_commit_human(outcome, unselected);
+        } else if let Some(message) = no_change_message {
+            output::info(message);
+        }
+    }
+
+    if opts.push && outcome.unpushed_commit_count > 0 {
+        outcome.remote_contacted = true;
+        push_pending_commits(work_tree, repo, opts.json || opts.quiet)?;
+        outcome.pushed = true;
+        outcome.published = true;
+        outcome.unpushed_commit_count = 0;
+    }
+
+    if opts.json {
+        output::print_json(&outcome.json())?;
+    } else if !opts.quiet
+        && outcome.committed
+        && !opts.push
+        && outcome.unpushed_commit_count > 0
+        && std::io::stdout().is_terminal()
+    {
+        output::info(
+            "Committed locally. Run `oak push` or `oak finish --desc-file <file> --json` to publish.",
+        );
+    }
+
+    Ok(())
+}
+
+fn print_commit_human(outcome: &CommitOutcome, unselected: usize) {
+    let short = outcome
+        .head_after
+        .as_deref()
+        .map(|head| Hash(head.to_string()).short().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    output::success(&format!(
+        "Created commit {}{}{} on branch {}{}{}",
+        output::colors::CYAN,
+        short,
+        output::colors::RESET,
+        output::colors::CYAN,
+        outcome.branch,
+        output::colors::RESET,
+    ));
+
+    for change in &outcome.changes {
+        if change.change_type == ChangeType::Renamed {
+            if let Some(ref old_path) = change.old_path {
+                output::item(&output::format_rename(old_path, &change.path));
+            } else {
+                output::item(&output::format_change_type(
+                    change.change_type,
+                    &change.path,
+                ));
+            }
+        } else {
+            output::item(&output::format_change_type(
+                change.change_type,
+                &change.path,
+            ));
+        }
+    }
+
+    if unselected > 0 {
+        output::info(&format!(
+            "{unselected} other change{} left uncommitted (see `oak status`)",
+            if unselected == 1 { "" } else { "s" },
+        ));
+    }
+}
+
+fn push_pending_commits(
+    work_tree: &Path,
+    repo: &dyn Repository,
+    suppress_output: bool,
+) -> Result<()> {
+    let remote = repo
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .unwrap_or_else(|| {
+            std::env::var("OAK_REMOTE").unwrap_or_else(|_| "https://oak.space".to_string())
+        });
+    output::vlog(&format!("commit: explicit --push to {remote}"));
+    let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
+    if suppress_output {
+        output::begin_capture();
+        let result = rt.block_on(push::run(work_tree, &remote, false, None));
+        let _captured = output::end_capture();
+        result
+    } else {
+        output::print_line("");
+        rt.block_on(push::run(work_tree, &remote, false, None))
+    }
+}
+
+fn commit_change_counts(changes: &[FileChange]) -> output::StatusChangeCountsJson {
+    let mut counts = output::StatusChangeCountsJson::default();
+    for change in changes {
+        match change.change_type {
+            ChangeType::Added => counts.added += 1,
+            ChangeType::Modified => counts.modified += 1,
+            ChangeType::Deleted => counts.deleted += 1,
+            ChangeType::Renamed => counts.renamed += 1,
+        }
+    }
+    counts
+}
+
+fn commit_next_commands(unpushed_commit_count: usize, pushed: bool) -> Vec<String> {
+    if unpushed_commit_count > 0 {
+        vec![
+            "oak push".to_string(),
+            "oak finish --desc-file <file> --json".to_string(),
+        ]
+    } else if pushed {
+        vec!["oak finish --desc-file <file> --json".to_string()]
+    } else {
+        vec!["oak status --json".to_string()]
+    }
+}
+
 /// `oak commit` was run somewhere with no Oak repository. Explain the situation
 /// and (interactive only) offer to initialize one right here, returning the
 /// resolved context when the user accepts. Returns `Ok(None)` when declined or
@@ -825,31 +1027,6 @@ fn offer_init_here(path: &Path) -> Result<Option<crate::resolve::RepoContext>> {
     super::init::run(path, true)?;
     output::blank();
     Ok(Some(crate::resolve::resolve(path)?))
-}
-
-/// Prompt (interactive) to publish a freshly-committed, not-yet-linked repo to
-/// the server as a new repository. Declining is fine — the work is committed
-/// locally and `oak push` can publish it later; a push failure only warns, for
-/// the same reason.
-fn offer_push_to_new_repo(work_tree: &Path) -> Result<()> {
-    let remote = std::env::var("OAK_REMOTE").unwrap_or_else(|_| "https://oak.space".to_string());
-    output::blank();
-    let confirm = Confirm::new()
-        .with_prompt(format!("Push this to a new repo on {remote}?"))
-        .default(true)
-        .interact()
-        .unwrap_or(false);
-    if !confirm {
-        output::info("Run `oak push` whenever you're ready to publish this to a server.");
-        return Ok(());
-    }
-    let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
-    if let Err(e) = rt.block_on(push::run(work_tree, &remote, false, None)) {
-        output::warning(&format!(
-            "Push failed: {e}. Commit saved locally — run `oak push` to retry."
-        ));
-    }
-    Ok(())
 }
 
 /// Get the current working directory status (for status command)
