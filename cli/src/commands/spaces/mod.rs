@@ -51,9 +51,17 @@ const SPACE_MARKER: &str = ".oak-space";
 /// segment is used — a space now spans the whole org, not a single repo.
 pub fn parse_org(spec: &str) -> Result<String> {
     let org = spec.trim().split('/').next().unwrap_or("").trim();
-    if org.is_empty() {
+    if org.is_empty() || org == "." || org == ".." {
         return Err(OakError::InvalidArgument(format!(
             "Expected an org slug (e.g. `oak`), got '{spec}'"
+        )));
+    }
+    if org
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(OakError::InvalidArgument(format!(
+            "Invalid org slug '{org}': org cannot contain whitespace, control characters, or backslashes"
         )));
     }
     Ok(org.to_string())
@@ -303,5 +311,40 @@ fn mount_in_flight(dest: &Path) -> Option<String> {
         Some(0) => None,
         Some(n) => Some(format!("{n} unpushed commit(s)")),
         None => Some("unverifiable mount state".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_org_accepts_bare_and_legacy_repo_specs() {
+        assert_eq!(parse_org("oak").unwrap(), "oak");
+        assert_eq!(parse_org("oak/oak").unwrap(), "oak");
+    }
+
+    #[test]
+    fn parse_org_rejects_reserved_and_unsafe_slugs() {
+        for spec in [
+            "",
+            ".",
+            "..",
+            "../repo",
+            "./repo",
+            "team docs",
+            "team\\docs",
+            "team\tdocs",
+            "team\ndocs",
+            "team\u{1b}docs",
+            "team\u{7f}docs",
+            "team\0docs",
+        ] {
+            let err = parse_org(spec).unwrap_err();
+            assert!(
+                matches!(err, OakError::InvalidArgument(_)),
+                "{spec:?} should be InvalidArgument, got {err:?}"
+            );
+        }
     }
 }
