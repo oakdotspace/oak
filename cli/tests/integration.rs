@@ -1207,6 +1207,34 @@ fn test_switch_create_named_keeps_committed_work_visible_when_main_is_empty() {
 }
 
 #[test]
+fn test_switch_create_named_preserves_uncommitted_worktree_by_default() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "tracked.txt", "committed\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    write_file(temp.path(), "tracked.txt", "uncommitted edit\n");
+    write_file(temp.path(), "new.txt", "uncommitted new file\n");
+
+    oak_cli::commands::switch::create(temp.path(), "agent-task", WorktreePolicy::Carry).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+        "uncommitted edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("new.txt")).unwrap(),
+        "uncommitted new file\n"
+    );
+
+    let (changes, _, branch_name) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert_eq!(branch_name.as_deref(), Some("agent-task"));
+    let mut paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, vec!["new.txt", "tracked.txt"]);
+}
+
+#[test]
 fn test_switch_create_without_name_discard_starts_clean() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());

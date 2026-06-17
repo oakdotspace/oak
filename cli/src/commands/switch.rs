@@ -372,7 +372,6 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
     let seed_head = main_head.or(current_branch_head);
 
     let repo = ctx.open()?;
-    let manifest = manifest_for_head(repo.as_ref(), seed_head.as_ref())?;
     let branch_name = match name {
         Some(name) => {
             super::branch::validate_branch_name(name)?;
@@ -391,6 +390,7 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
 
     let materialize = discard || (!dirty && !seeded_from_current && seed_head.is_some());
     if materialize {
+        let manifest = manifest_for_head(repo.as_ref(), seed_head.as_ref())?;
         let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
         update_working_dir(&lock, &root, repo.as_ref(), &manifest)?;
     }
