@@ -1298,8 +1298,8 @@ pub(crate) fn print_pruned_branches(pruned: &[String]) {
 /// [`super::sync::fetch_parent_from_server`]: the row's hash is the
 /// server's authoritative commit hash, and `parent_hash` /
 /// `merge_parent_hash` are carried through so the LCA finder can walk the
-/// chain on later merges. Author / timestamp / message are placeholders —
-/// they don't affect the content hash and aren't used locally.
+/// chain on later merges. Author / timestamp are placeholders, but message
+/// and file rows are display metadata that keep `oak log` honest.
 fn try_ingest_merged_main(repo: &dyn Repository, merged: &MergeResponse) -> Result<Option<Hash>> {
     let Some(manifest_hash) = merged.manifest_hash.as_ref() else {
         return Ok(None);
@@ -1313,16 +1313,19 @@ fn try_ingest_merged_main(repo: &dyn Repository, merged: &MergeResponse) -> Resu
     // Idempotent: a retry that already stored this commit just re-points
     // the branch row below.
     if repo.get_commit(&head_hash)?.is_none() {
+        let parent_hash = merged.parent_hash.clone().map(Hash);
+        let files =
+            super::sync::files_for_remote_commit(repo, parent_hash.as_ref(), &manifest_hash)?;
         let commit = Commit {
             hash: head_hash.clone(),
             branch_name: "main".to_string(),
-            parent_hash: merged.parent_hash.clone().map(Hash),
+            parent_hash,
             merge_parent_hash: merged.merge_parent_hash.clone().map(Hash),
             manifest_hash,
             author: "<remote>".to_string(),
-            message: None,
+            message: Some(merged.message.clone()),
             timestamp: chrono::Utc::now(),
-            files: Vec::new(),
+            files,
         };
         repo.store_commit(&commit)?;
     }
@@ -1398,6 +1401,64 @@ mod tests {
             OakError::Server(msg) => assert_eq!(msg, "Merge failed: HTTP 409 Conflict"),
             other => panic!("expected Server, got: {other}"),
         }
+    }
+
+    #[test]
+    fn ingest_merged_main_preserves_message_and_file_rows() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (base_entry, base_blob) = manifest_entry(&repo, "README.md", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "README.md".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(base_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &base_head).unwrap();
+
+        let (feature_entry, _feature_blob) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let merged_manifest_hash = repo.put_manifest(vec![base_entry, feature_entry]).unwrap();
+        let server_head = "ab".repeat(32);
+        let merged = MergeResponse {
+            message: "ship feature".to_string(),
+            commit_hash: server_head.clone(),
+            manifest_hash: Some(merged_manifest_hash.to_string()),
+            parent_hash: Some(base_head.to_string()),
+            merge_parent_hash: Some("cd".repeat(32)),
+        };
+
+        let ingested = try_ingest_merged_main(&repo, &merged).unwrap();
+        assert_eq!(ingested.map(|h| h.to_string()), Some(server_head.clone()));
+        let commit = repo
+            .get_commit(&Hash(server_head.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(commit.message.as_deref(), Some("ship feature"));
+        assert_eq!(commit.files.len(), 1);
+        assert_eq!(commit.files[0].path, "feature.txt");
+        assert_eq!(commit.files[0].change_type, oak_core::ChangeType::Added);
+        assert_eq!(
+            repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
+            Some(server_head)
+        );
     }
 
     fn manifest_entry(repo: &dyn Repository, path: &str, content: &str) -> (ManifestEntry, Hash) {

@@ -3,8 +3,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oak_core::{
-    Blob, Commit, FileChange, FileMode, Hash, IgnorePatterns, Manifest, ManifestEntry, MetadataKey,
-    OakError, Result, three_way_merge_manifests,
+    three_way_merge_manifests, Blob, Commit, FileChange, FileMode, Hash, IgnorePatterns, Manifest,
+    ManifestEntry, MetadataKey, OakError, Result,
 };
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
@@ -1210,6 +1210,14 @@ pub(crate) async fn fetch_parent_from_server(
     //    metadata fetch failed (older server, network error) we fall back
     //    to placeholders so the sync still completes.
     let head_parent = meta.parent_hash.clone();
+    let files = if meta.files.is_empty() {
+        // Best effort only: fetch paths prefer server-provided file rows.
+        // The manifest diff can only succeed when both sides are already
+        // local; otherwise it returns empty rather than inventing changes.
+        files_for_remote_commit(repo, head_parent.as_ref(), &head_manifest_hash)?
+    } else {
+        meta.files
+    };
     let commit = Commit {
         hash: head_hash.clone(),
         branch_name: parent_name.to_string(),
@@ -1219,7 +1227,7 @@ pub(crate) async fn fetch_parent_from_server(
         author: meta.author.unwrap_or_else(|| "<remote>".to_string()),
         message: meta.message,
         timestamp: meta.timestamp.unwrap_or_else(chrono::Utc::now),
-        files: Vec::new(),
+        files,
     };
     repo.store_commit(&commit)?;
 
@@ -1275,6 +1283,13 @@ pub(crate) async fn fetch_parent_from_server(
             break;
         };
         let ancestor_parent = ameta.parent_hash.clone();
+        let files = if ameta.files.is_empty() {
+            // Ancestor backfill does not fetch ancestor tree objects, so this
+            // is only a conservative local-history fallback.
+            files_for_remote_commit(repo, ancestor_parent.as_ref(), &ancestor_manifest_hash)?
+        } else {
+            ameta.files
+        };
         let ancestor_commit = Commit {
             hash: ancestor_hash.clone(),
             branch_name: parent_name.to_string(),
@@ -1284,7 +1299,7 @@ pub(crate) async fn fetch_parent_from_server(
             author: ameta.author.unwrap_or_else(|| "<remote>".to_string()),
             message: ameta.message,
             timestamp: ameta.timestamp.unwrap_or_else(chrono::Utc::now),
-            files: Vec::new(),
+            files,
         };
         repo.store_commit(&ancestor_commit)?;
         backfilled += 1;
@@ -1433,6 +1448,41 @@ fn ensure_branch_row(repo: &dyn Repository, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rebuild display-only file-change metadata for a commit whose authoritative
+/// row came from the server.
+///
+/// The server hash is already fixed; these file rows are not part of the
+/// current v1 hash preimage. They keep `oak log`, branch review, and agents'
+/// history inspection honest when a remote commit can be compared against
+/// local manifests, such as a just-landed merge.
+///
+/// This is a conservative best-effort fallback. Fetch/backfill paths should
+/// prefer server-provided file rows because ancestor manifests are often not
+/// hydrated locally. If either side is missing, return an empty list rather
+/// than pretending the whole tree changed.
+pub(crate) fn files_for_remote_commit(
+    repo: &dyn Repository,
+    parent_hash: Option<&Hash>,
+    manifest_hash: &Hash,
+) -> Result<Vec<FileChange>> {
+    let Some(new_manifest) = repo.get_manifest(manifest_hash)? else {
+        return Ok(Vec::new());
+    };
+    let old_manifest = match parent_hash {
+        Some(parent_hash) => {
+            let Some(parent_commit) = repo.get_commit(parent_hash)? else {
+                return Ok(Vec::new());
+            };
+            let Some(parent_manifest) = repo.get_manifest(&parent_commit.manifest_hash)? else {
+                return Ok(Vec::new());
+            };
+            parent_manifest
+        }
+        None => Manifest::empty(),
+    };
+    Ok(old_manifest.diff(&new_manifest))
+}
+
 #[derive(Serialize)]
 struct CommitInfoReq<'a> {
     hashes: Vec<&'a str>,
@@ -1463,6 +1513,8 @@ struct CommitInfoEntry {
     message: Option<String>,
     #[serde(default)]
     timestamp: Option<String>,
+    #[serde(default)]
+    files: Vec<oak_core::protocol::FileChangeData>,
 }
 
 /// Subset of a commit's server-side metadata used to synthesize a
@@ -1480,6 +1532,7 @@ struct RemoteCommitMeta {
     author: Option<String>,
     message: Option<String>,
     timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    files: Vec<FileChange>,
     /// Tree objects for the commit, when the server shipped them with
     /// `/commits/info`. Storing these (instead of re-walking the `tree`
     /// endpoint) preserves file modes and — critically — makes the local
@@ -1529,6 +1582,7 @@ async fn fetch_commit_metadata(
         Some(e) => e,
         None => return RemoteCommitMeta::default(),
     };
+    let files = entry.files.into_iter().map(file_change_from_wire).collect();
     RemoteCommitMeta {
         parent_hash: entry.parent_hash.map(Hash),
         merge_parent_hash: entry.merge_parent_hash.map(Hash),
@@ -1540,7 +1594,25 @@ async fn fetch_commit_metadata(
             .as_deref()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&chrono::Utc)),
+        files,
         trees,
+    }
+}
+
+fn file_change_from_wire(file: oak_core::protocol::FileChangeData) -> FileChange {
+    FileChange {
+        path: file.path,
+        change_type: match file.change_type.as_str() {
+            "deleted" => oak_core::ChangeType::Deleted,
+            "renamed" => oak_core::ChangeType::Renamed,
+            "modified" => oak_core::ChangeType::Modified,
+            _ => oak_core::ChangeType::Added,
+        },
+        old_blob_hash: file.old_blob_hash.map(Hash),
+        new_blob_hash: file.new_blob_hash.map(Hash),
+        old_path: file.old_path,
+        old_mode: None,
+        new_mode: None,
     }
 }
 
@@ -1670,6 +1742,7 @@ mod canonical_main_tests {
             }],
         );
         let head: String = "ab".repeat(32);
+        let parent: String = "cd".repeat(32);
 
         Mock::given(method("GET"))
             .and(urlpath("/api/oak/oak"))
@@ -1684,12 +1757,17 @@ mod canonical_main_tests {
                 "commits": [{
                     "hash": head,
                     "branch_name": "main",
-                    "parent_hash": null,
+                    "parent_hash": parent.clone(),
                     "manifest_hash": root.to_string(),
                     "author": "alice",
                     "message": "squash",
                     "timestamp": chrono::Utc::now().to_rfc3339(),
-                    "files": []
+                    "files": [{
+                        "path": "tool.sh",
+                        "change_type": "added",
+                        "old_blob_hash": null,
+                        "new_blob_hash": blob_hash.to_string()
+                    }]
                 }],
                 "trees": wire_trees
             })))
@@ -1710,6 +1788,14 @@ mod canonical_main_tests {
             "manifest hash must be the server's, verbatim"
         );
         assert_eq!(commit.author, "alice");
+        assert_eq!(commit.message.as_deref(), Some("squash"));
+        assert_eq!(
+            commit.parent_hash.as_ref().map(|h| h.to_string()),
+            Some(parent)
+        );
+        assert_eq!(commit.files.len(), 1);
+        assert_eq!(commit.files[0].path, "tool.sh");
+        assert_eq!(commit.files[0].change_type, oak_core::ChangeType::Added);
         let manifest = repo.get_manifest(&root).unwrap().unwrap();
         assert_eq!(manifest.entries.len(), 1);
         assert_eq!(
@@ -1856,6 +1942,71 @@ mod canonical_main_tests {
         assert_eq!(
             repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
             Some(head)
+        );
+    }
+
+    #[test]
+    fn files_for_remote_commit_diffs_when_parent_and_child_manifests_are_local() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let readme_blob = repo.put_blob(b"base\n".to_vec()).unwrap();
+        let readme_entry = ManifestEntry {
+            path: "README.md".to_string(),
+            blob_hash: readme_blob,
+            mode: FileMode::Regular,
+        };
+        let parent_manifest = repo.put_manifest(vec![readme_entry.clone()]).unwrap();
+        let parent = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                parent_manifest,
+                "tester".to_string(),
+                Some("base".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        let feature_blob = repo.put_blob(b"feature\n".to_vec()).unwrap();
+        let feature_entry = ManifestEntry {
+            path: "feature.txt".to_string(),
+            blob_hash: feature_blob.clone(),
+            mode: FileMode::Regular,
+        };
+        let child_manifest = repo
+            .put_manifest(vec![readme_entry, feature_entry])
+            .unwrap();
+
+        let files = files_for_remote_commit(&repo, Some(&parent), &child_manifest).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "feature.txt");
+        assert_eq!(files[0].change_type, oak_core::ChangeType::Added);
+        assert_eq!(files[0].old_blob_hash, None);
+        assert_eq!(files[0].new_blob_hash, Some(feature_blob));
+    }
+
+    #[test]
+    fn files_for_remote_commit_returns_empty_when_parent_is_not_local() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let blob = repo.put_blob(b"content\n".to_vec()).unwrap();
+        let manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "file.txt".to_string(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let missing_parent = Hash("12".repeat(32));
+
+        let files = files_for_remote_commit(&repo, Some(&missing_parent), &manifest).unwrap();
+        assert!(
+            files.is_empty(),
+            "without the parent manifest, do not invent a whole-tree diff"
         );
     }
 
