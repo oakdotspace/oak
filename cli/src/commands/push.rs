@@ -1478,29 +1478,16 @@ fn link_remote_identity(
     remote: &str,
     spec: &str,
 ) -> Result<(String, String)> {
-    let (owner, name) = spec.split_once('/').ok_or_else(|| {
+    let (owner, name) = super::parse_owner_repo(spec).map_err(|err| {
         OakError::InvalidArgument(format!(
-            "--repo expects ORG/REPO (got '{spec}'). Example: --repo my-org/my-repo"
+            "Invalid --repo value '{spec}'. Use ORG/REPO. {err}"
         ))
     })?;
-    let owner = owner.trim();
-    let name = name.trim();
-    if owner.is_empty()
-        || name.is_empty()
-        || name.contains('/')
-        || name.contains(' ')
-        || name.contains('\\')
-        || owner.contains(' ')
-    {
-        return Err(OakError::InvalidArgument(format!(
-            "Invalid --repo value '{spec}'. Use ORG/REPO with no spaces; REPO may not contain '/' or '\\'."
-        )));
-    }
 
-    repo.set_metadata(MetadataKey::RepoOwner, owner)?;
-    repo.set_metadata(MetadataKey::RepoName, name)?;
+    repo.set_metadata(MetadataKey::RepoOwner, &owner)?;
+    repo.set_metadata(MetadataKey::RepoName, &name)?;
     push_success(&format!("Linked to {owner}/{name} on {remote}"));
-    Ok((owner.to_string(), name.to_string()))
+    Ok((owner, name))
 }
 
 /// Interactive first-push setup: pick or create an organization, choose a repo
@@ -1688,4 +1675,59 @@ async fn create_organization_interactive(
 
     output::success(&format!("Created organization '{slug}'"));
     Ok(slug)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_remote_identity;
+    use oak_core::{MetadataKey, Repository, SqliteRepository};
+
+    fn temp_repo() -> (tempfile::TempDir, SqliteRepository) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository::open(&dir.path().join("oak.db")).unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn link_remote_identity_persists_valid_owner_and_repo() {
+        let (_dir, repo) = temp_repo();
+
+        let linked = link_remote_identity(&repo, "https://oak.space", "oak/benchmarks").unwrap();
+
+        assert_eq!(linked, ("oak".to_string(), "benchmarks".to_string()));
+        assert_eq!(
+            repo.get_metadata(MetadataKey::RepoOwner).unwrap().as_deref(),
+            Some("oak")
+        );
+        assert_eq!(
+            repo.get_metadata(MetadataKey::RepoName).unwrap().as_deref(),
+            Some("benchmarks")
+        );
+    }
+
+    #[test]
+    fn link_remote_identity_rejects_unsafe_specs_without_persisting() {
+        for spec in [
+            "oak",
+            "/repo",
+            "oak/",
+            "./repo",
+            "../repo",
+            "oak/.",
+            "oak/..",
+            "oak\\team/repo",
+            "oak/repo\\path",
+            "oak team/repo",
+            "oak/repo name",
+            "oak/repo/subtree",
+        ] {
+            let (_dir, repo) = temp_repo();
+            assert!(
+                link_remote_identity(&repo, "https://oak.space", spec).is_err(),
+                "expected {spec:?} to be rejected"
+            );
+            assert_eq!(repo.get_metadata(MetadataKey::RepoOwner).unwrap(), None);
+            assert_eq!(repo.get_metadata(MetadataKey::RepoName).unwrap(), None);
+        }
+    }
 }
