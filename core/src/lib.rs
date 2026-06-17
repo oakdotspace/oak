@@ -633,13 +633,13 @@ impl Commit {
     }
 }
 
-/// Reject `\n`/`\t`/`\0` in a commit-hash preimage field. The preimage is
-/// `\n`-joined, so a control character here would let two distinct commits
-/// share one hash. See [`Commit::with_timestamp`].
+/// Reject control characters in a commit-hash preimage field. The preimage is
+/// `\n`-joined, so control characters here can make serialized commit metadata
+/// ambiguous or non-printable. See [`Commit::with_timestamp`].
 fn validate_commit_field(field: &str, value: &str) -> Result<()> {
-    if value.contains(['\n', '\t', '\0']) {
+    if value.chars().any(char::is_control) {
         return Err(OakError::InvalidArgument(format!(
-            "commit {field} {value:?} contains a control character (newline, tab, or NUL)"
+            "commit {field} {value:?} contains a control character"
         )));
     }
     Ok(())
@@ -930,9 +930,13 @@ mod tests {
             ("main\nevil", "author"),
             ("main\tevil", "author"),
             ("main\0evil", "author"),
+            ("main\u{1b}evil", "author"),
+            ("main\u{7f}evil", "author"),
             ("main", "author\nevil"),
             ("main", "author\tevil"),
             ("main", "author\0evil"),
+            ("main", "author\u{1b}evil"),
+            ("main", "author\u{7f}evil"),
         ] {
             let err = Commit::new(
                 branch.to_string(),
