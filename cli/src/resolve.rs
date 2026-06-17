@@ -19,10 +19,9 @@ pub enum Backend {
 
 /// Context for repo operations.
 ///
-/// `oak_dir` is always a writable directory for Oak-internal sidecar files
-/// (workdir lock, MERGE_HEAD, etc.). For the SQLite backend it's `.oak/`;
-/// for the git backend it's `<git_dir>/oak/`. This keeps callers that read
-/// or write to `oak_dir` working unchanged across backends.
+/// `oak_dir` is the path reserved for Oak-internal sidecar files (workdir lock,
+/// MERGE_HEAD, etc.). For the SQLite backend it's `.oak/`; for the git backend
+/// it's `<git_dir>/oak/` and may not exist until a write path needs it.
 #[derive(Debug, Clone)]
 pub struct RepoContext {
     pub oak_dir: PathBuf,
@@ -66,7 +65,9 @@ impl RepoContext {
 /// 2. `<ancestor>/.git/` — git-backed repo; Oak sidecar dir is `<ancestor>/.git/oak/`.
 ///
 /// This lets users invoke oak commands from any subdirectory of a repo, the
-/// same way `git` does. Returns `RepoNotFound` if no ancestor has either marker.
+/// same way `git` does. Git-backed resolution returns the sidecar path without
+/// creating it, so read-only commands stay filesystem-pure. Returns
+/// `RepoNotFound` if no ancestor has either marker.
 pub fn resolve(path: &Path) -> Result<RepoContext> {
     // Canonicalize so `..` and symlinks don't confuse the walk. Fall back to
     // the raw path if canonicalization fails (e.g., path doesn't exist on disk
@@ -100,10 +101,6 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
         let git_dir = current.join(".git");
         if git_dir.exists() {
             let sidecar = git_dir.join("oak");
-            // Best-effort: most read paths don't need this directory, so don't fail
-            // if creation is denied — we'll surface the error if/when we actually try
-            // to write to it.
-            let _ = fs::create_dir_all(&sidecar);
             return Ok(RepoContext {
                 oak_dir: sidecar,
                 work_tree: current.to_path_buf(),

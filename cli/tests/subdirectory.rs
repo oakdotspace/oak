@@ -7,7 +7,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use oak_cli::resolve::Backend;
 use oak_core::OakError;
 use oak_core::{Repository, SqliteRepository};
 use tempfile::TempDir;
@@ -43,6 +45,34 @@ fn write_file(dir: &Path, name: &str, content: &str) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, content).unwrap();
+}
+
+fn git(args: &[&str], dir: &Path) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .expect("git should run");
+    assert!(status.success(), "git {args:?} failed with {status}");
+}
+
+fn init_git_repo_with_commit(dir: &Path) {
+    git(&["init", "-q"], dir);
+    write_file(dir, "tracked.txt", "base\n");
+    git(&["add", "tracked.txt"], dir);
+    git(
+        &[
+            "-c",
+            "user.name=Oak Test",
+            "-c",
+            "user.email=oak-test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ],
+        dir,
+    );
 }
 
 /// Make `dir/sub/nested` and return the deepest path. Mirrors a typical
@@ -94,6 +124,60 @@ fn resolve_picks_nearest_oak_when_nested_repos_exist() {
 
     let expected_inner = fs::canonicalize(&inner).unwrap();
     assert_eq!(ctx.work_tree, expected_inner);
+}
+
+#[test]
+fn resolve_git_repo_does_not_create_oak_sidecar() {
+    let temp = TempDir::new().unwrap();
+    fs::create_dir(temp.path().join(".git")).unwrap();
+
+    let ctx = oak_cli::resolve::resolve(temp.path()).unwrap();
+
+    assert!(
+        matches!(ctx.backend, Backend::Git { .. }),
+        "expected git backend, got {:?}",
+        ctx.backend
+    );
+    assert_eq!(
+        ctx.oak_dir,
+        fs::canonicalize(temp.path()).unwrap().join(".git/oak")
+    );
+    assert!(
+        !ctx.oak_dir.exists(),
+        "Git-backed read-only resolution must not create Oak sidecar state"
+    );
+}
+
+#[test]
+fn git_backed_read_commands_do_not_create_oak_sidecar() {
+    let temp = TempDir::new().unwrap();
+    init_git_repo_with_commit(temp.path());
+    let sidecar = temp.path().join(".git/oak");
+
+    oak_cli::commands::status::run(temp.path(), false).unwrap();
+    oak_cli::commands::diff::run(temp.path(), &[], false, false).unwrap();
+    oak_cli::commands::log::run(temp.path(), Some(1), false, true, &[], None).unwrap();
+
+    assert!(
+        !sidecar.exists(),
+        "Git-backed read commands must not create Oak sidecar state"
+    );
+}
+
+#[test]
+fn git_backed_commit_creates_oak_sidecar_on_write() {
+    let temp = TempDir::new().unwrap();
+    init_git_repo_with_commit(temp.path());
+    let sidecar = temp.path().join(".git/oak");
+    assert!(!sidecar.exists());
+    write_file(temp.path(), "tracked.txt", "changed by oak\n");
+
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    assert!(
+        sidecar.is_dir(),
+        "Git-backed writes must create the Oak sidecar on demand"
+    );
 }
 
 #[test]

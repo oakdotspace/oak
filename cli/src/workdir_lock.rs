@@ -19,6 +19,7 @@ impl WorkdirLock {
     /// Acquire an exclusive lock on the working directory.
     /// Returns an error if another process holds the lock.
     pub fn acquire(oak_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(oak_dir)?;
         let lock_path = oak_dir.join("wdlock");
         let pid = std::process::id();
 
@@ -215,6 +216,20 @@ mod tests {
             let status = child.wait().unwrap();
             assert!(status.success(), "contention child failed: {status}");
         }
+    }
+
+    #[test]
+    fn acquire_creates_missing_lock_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let oak_dir = temp.path().join(".git/oak");
+        assert!(!oak_dir.exists());
+
+        let lock = WorkdirLock::acquire(&oak_dir).unwrap();
+
+        assert!(oak_dir.is_dir());
+        assert!(oak_dir.join("wdlock").is_file());
+        drop(lock);
+        assert!(!oak_dir.join("wdlock").exists());
     }
 
     fn run_contention_child() {
