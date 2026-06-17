@@ -3,15 +3,15 @@ use std::fs;
 use std::path::Path;
 
 use oak_core::{
-    three_way_merge_manifests, ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash,
-    Manifest, ManifestEntry, MergeConflict, OakError, Repository, Result, SqliteRepository,
-    DEFAULT_BRANCH,
+    ChangeType, DEFAULT_BRANCH, DiffLine, FileChange, FileDiff, FileMode, Hash, Manifest,
+    ManifestEntry, MergeConflict, OakError, Repository, Result, SqliteRepository,
+    three_way_merge_manifests,
 };
 use serde::Serialize;
 
 use crate::commands::triage::{
-    derive_branch_triage, BranchTriageInput, BranchTriageJson, ChecksJson, ContributionState,
-    Mergeability, RecommendedAction, TargetRisk, UniqueContributionJson,
+    BranchTriageInput, BranchTriageJson, ChecksJson, ContributionState, Mergeability,
+    RecommendedAction, TargetRisk, UniqueContributionJson, derive_branch_triage,
 };
 use crate::output;
 
@@ -811,7 +811,11 @@ fn review_page_command(
     format!(
         "oak branch review {branch}{}{} --json --changed-files-limit {limit} --changed-files-offset {offset}",
         if remote { " --remote" } else { "" },
-        if merge_preview { " --merge-preview" } else { "" }
+        if merge_preview {
+            " --merge-preview"
+        } else {
+            ""
+        }
     )
 }
 
@@ -865,6 +869,9 @@ fn review_recommendations(
     } else {
         format!("oak switch {branch}")
     };
+    if remote && preview.clean == Some(true) {
+        return vec![format!("oak merge {branch}")];
+    }
     let mut commands = vec![switch_command];
     match preview.clean {
         Some(true) => commands.push("oak merge".to_string()),

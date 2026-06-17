@@ -85,7 +85,7 @@ enum Commands {
         quiet: bool,
     },
 
-    /// Merge the current branch into its parent
+    /// Merge a branch into its parent
     Merge {
         /// Continue a merge after resolving conflicts
         #[arg(long)]
@@ -99,7 +99,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
 
-        /// Branch to preview merge for (defaults to current branch)
+        /// Branch to merge (defaults to current branch)
         branch: Option<String>,
 
         /// Emit machine-readable JSON for --dry-run
@@ -1415,7 +1415,12 @@ fn main() {
                     "`oak merge --json` requires --dry-run".to_string(),
                 ))
             } else {
-                rt.block_on(commands::merge::run(&cwd, r#continue, abort))
+                rt.block_on(commands::merge::run(
+                    &cwd,
+                    r#continue,
+                    abort,
+                    branch.as_deref(),
+                ))
             }
         }
 

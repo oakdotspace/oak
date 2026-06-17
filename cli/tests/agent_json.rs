@@ -1705,7 +1705,7 @@ async fn remote_branch_list_show_diff_review_do_not_switch_checkout() {
         .unwrap());
     assert_eq!(
         review["recommended_next_commands"],
-        serde_json::json!(["oak switch remote-feature --clean", "oak merge"])
+        serde_json::json!(["oak merge remote-feature"])
     );
     assert_eq!(current_branch(dir), original_branch);
     assert_eq!(

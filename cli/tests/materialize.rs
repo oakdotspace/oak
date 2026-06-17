@@ -339,7 +339,7 @@ async fn merge_refuses_dirty_working_tree() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
     write_file(temp.path(), "file.txt", "uncommitted edit\n");
 
-    let err = oak_cli::commands::merge::run(temp.path(), false, false)
+    let err = oak_cli::commands::merge::run(temp.path(), false, false, None)
         .await
         .expect_err("merge over uncommitted changes must refuse");
     assert!(
@@ -425,7 +425,7 @@ async fn merge_pushes_branch_before_server_merge() {
         .mount(&server)
         .await;
 
-    oak_cli::commands::merge::run(temp.path(), false, false)
+    oak_cli::commands::merge::run(temp.path(), false, false, None)
         .await
         .unwrap();
 
@@ -443,6 +443,93 @@ async fn merge_pushes_branch_before_server_merge() {
         fs::read_to_string(temp.path().join("file.txt")).unwrap(),
         "content\n",
         "the merged working tree keeps the (pushed) content"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn merge_explicit_main_child_without_switching_checkout() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "file.txt", "content\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let server = MockServer::start().await;
+    let repo = open_repo(temp.path());
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    let branch_head = repo.get_branch_head(DEFAULT_BRANCH).unwrap().unwrap();
+    let manifest_hash = repo
+        .get_commit(&branch_head)
+        .unwrap()
+        .unwrap()
+        .manifest_hash;
+    let observer = oak_core::Branch::new("observer".to_string(), None, Some("main".to_string()));
+    repo.store_branch(&observer).unwrap();
+    repo.set_branch_head("observer", &branch_head).unwrap();
+    repo.set_current_branch("observer").unwrap();
+    drop(repo);
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "head": null })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/oak/oak/branches/{DEFAULT_BRANCH}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "head": null })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/blobs/check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "missing": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let squash_hash = "0123012301230123012301230123012301230123012301230123012301230123";
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/api/oak/oak/branches/{DEFAULT_BRANCH}/merge"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "message": "squash-merged",
+            "commit_hash": squash_hash,
+            "manifest_hash": manifest_hash.to_string(),
+            "parent_hash": null,
+            "merge_parent_hash": branch_head.to_string(),
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    oak_cli::commands::merge::run(temp.path(), false, false, Some(DEFAULT_BRANCH))
+        .await
+        .unwrap();
+
+    let repo = open_repo(temp.path());
+    assert!(
+        repo.get_branch(DEFAULT_BRANCH).unwrap().is_none(),
+        "explicitly merged branch is removed from local history"
+    );
+    assert_eq!(
+        repo.get_branch_head("main").unwrap().unwrap(),
+        Hash(squash_hash.to_string())
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+        "content\n"
     );
 }
 

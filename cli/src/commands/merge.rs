@@ -3,13 +3,13 @@ use std::fs;
 use std::path::Path;
 
 use oak_core::{
-    three_way_merge_manifests, BranchStatus, Commit, FileChange, Hash, IgnorePatterns, Manifest,
-    ManifestEntry, MergeConflict, MetadataKey, OakError, Result,
+    BranchStatus, Commit, FileChange, Hash, IgnorePatterns, Manifest, ManifestEntry, MergeConflict,
+    MetadataKey, OakError, Result, three_way_merge_manifests,
 };
 use oak_core::{Repository, SqliteRepository};
 use serde::Deserialize;
 
-use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
+use crate::materialize::{ApplyOpts, DeleteScope, apply_manifest};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -28,18 +28,33 @@ use crate::workdir_lock::WorkdirLock;
 /// first attempt fails on its first request (the pre-merge push's HEAD
 /// GET), before anything is mutated, so the retry re-runs the whole flow
 /// safely.
-pub async fn run(path: &Path, continue_merge: bool, abort_merge: bool) -> Result<()> {
-    match run_once(path, continue_merge, abort_merge).await {
+pub async fn run(
+    path: &Path,
+    continue_merge: bool,
+    abort_merge: bool,
+    branch: Option<&str>,
+) -> Result<()> {
+    match run_once(path, continue_merge, abort_merge, branch).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             let old = super::stored_remote_url(path)?.unwrap_or_default();
             super::follow_remote_move(path, &old, &origin)?;
-            run_once(path, continue_merge, abort_merge).await
+            run_once(path, continue_merge, abort_merge, branch).await
         }
         result => result,
     }
 }
 
-async fn run_once(path: &Path, continue_merge: bool, abort_merge: bool) -> Result<()> {
+async fn run_once(
+    path: &Path,
+    continue_merge: bool,
+    abort_merge: bool,
+    branch: Option<&str>,
+) -> Result<()> {
+    if branch.is_some() && (continue_merge || abort_merge) {
+        return Err(OakError::InvalidArgument(
+            "`oak merge <branch>` cannot be combined with --continue or --abort".to_string(),
+        ));
+    }
     if continue_merge {
         return merge_continue(path);
     }
@@ -72,10 +87,11 @@ async fn run_once(path: &Path, continue_merge: bool, abort_merge: bool) -> Resul
 
     let repo = ctx.open()?;
 
-    // Get current branch name
-    let branch_name = repo
+    let current_branch_name = repo
         .get_current_branch_name()?
         .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
+    let branch_name = branch.unwrap_or(&current_branch_name).to_string();
+    let explicit_branch = branch.is_some();
 
     // Get the branch and verify it has a parent
     let branch = repo
@@ -103,6 +119,12 @@ async fn run_once(path: &Path, continue_merge: bool, abort_merge: bool) -> Resul
             push_branch_for_merge(&ctx, &branch_name).await?;
         }
         return merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name).await;
+    }
+
+    if explicit_branch {
+        return Err(OakError::InvalidArgument(format!(
+            "`oak merge {branch_name}` is currently supported only for branches parented to main; run `oak switch {branch_name} --clean` then `oak merge` for local-parent merges"
+        )));
     }
 
     // Get the current branch's head commit
