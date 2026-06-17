@@ -184,6 +184,8 @@ fn entry_name_problem(name: &str) -> Option<&'static str> {
         Some("tab in filename")
     } else if name.contains('\0') {
         Some("NUL byte in filename")
+    } else if name.chars().any(char::is_control) {
+        Some("control character in filename")
     } else if name.contains('/') {
         Some("'/' in filename")
     } else {
@@ -866,7 +868,17 @@ mod tests {
 
     #[test]
     fn tree_new_rejects_forbidden_names() {
-        for name in ["a\nb.txt", "a\tb.txt", "a\0b.txt", "a/b.txt", "", ".", ".."] {
+        for name in [
+            "a\nb.txt",
+            "a\tb.txt",
+            "a\0b.txt",
+            "a\u{1b}b.txt",
+            "a\u{7f}b.txt",
+            "a/b.txt",
+            "",
+            ".",
+            "..",
+        ] {
             let err = Tree::new(vec![blob_named(name)]).unwrap_err();
             assert!(
                 matches!(err, OakError::InvalidPath(_)),
@@ -898,6 +910,8 @@ mod tests {
             "dir/a\nb.txt",
             "a\tb/file.txt",
             "a\0b",
+            "a\u{1b}b",
+            "a\u{7f}b",
             "../escape.txt",
             "dir/../escape.txt",
             "dir/..",
