@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use dialoguer::Confirm;
 use oak_core::{
-    BlobSource, BranchStatus, ChangeType, FileChange, FileMode, Hash, IgnorePatterns, Manifest,
-    ManifestEntry, MetadataKey, OakError, RenameConfig, Result, detect_renames_by_content,
+    detect_renames_by_content, BlobSource, BranchStatus, ChangeType, FileChange, FileMode, Hash,
+    IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig, Result,
 };
 use oak_core::{Repository, StatCacheEntry};
 use rayon::prelude::*;

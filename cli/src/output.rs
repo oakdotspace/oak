@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::IsTerminal;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use oak_core::{Branch, BranchStatus, ChangeType, Commit, FileChange, FileStatus};
@@ -824,7 +824,11 @@ pub mod colors {
     impl Color {
         /// The escape code if `enabled`, the empty string otherwise.
         pub fn when(self, enabled: bool) -> &'static str {
-            if enabled { self.0 } else { "" }
+            if enabled {
+                self.0
+            } else {
+                ""
+            }
         }
 
         /// The escape code gated on stderr's color decision — for the few

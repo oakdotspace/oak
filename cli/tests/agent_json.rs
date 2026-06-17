@@ -324,16 +324,12 @@ fn status_json_contains_expected_fields_and_full_description() {
     assert!(json["head"].as_str().unwrap().len() >= 40);
 
     let changes = json["changes"].as_array().unwrap();
-    assert!(
-        changes
-            .iter()
-            .any(|c| c["path"] == "tracked.txt" && c["status"] == "modified")
-    );
-    assert!(
-        changes
-            .iter()
-            .any(|c| c["path"] == "new.txt" && c["status"] == "added")
-    );
+    assert!(changes
+        .iter()
+        .any(|c| c["path"] == "tracked.txt" && c["status"] == "modified"));
+    assert!(changes
+        .iter()
+        .any(|c| c["path"] == "new.txt" && c["status"] == "added"));
 }
 
 #[test]
@@ -606,11 +602,9 @@ fn conflict_take_ours_uses_recorded_blob_when_content_contains_separator_line() 
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-marker"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-marker"])
+        .status
+        .success());
     let ours = "Title\n=======\nours body\n";
     std::fs::write(dir.join("tracked.txt"), ours).unwrap();
     assert!(oak(dir, &["commit"]).status.success());
@@ -646,11 +640,9 @@ fn conflict_take_ours_uses_recorded_blob_when_content_contains_theirs_marker_lin
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-theirs-marker"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-theirs-marker"])
+        .status
+        .success());
     let ours = "ours\n";
     std::fs::write(dir.join("tracked.txt"), ours).unwrap();
     assert!(oak(dir, &["commit"]).status.success());
@@ -783,11 +775,9 @@ fn setup_hunk_conflict(dir: &Path) {
     assert!(oak(dir, &["commit"]).status.success());
     let base = seed_local_main_from_current_head(dir);
 
-    assert!(
-        oak(dir, &["switch", "-c", "feature-hunks"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-hunks"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "A ours\nB base\nC ours\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
 
@@ -827,13 +817,11 @@ fn agent_state_json_contains_regular_preflight_state() {
         json["recommended_action"]["blocking_reason"],
         "no_remote_configured"
     );
-    assert!(
-        json["recommended_action"]["risk_notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|note| note == "commit_is_local_checkpoint_only")
-    );
+    assert!(json["recommended_action"]["risk_notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|note| note == "commit_is_local_checkpoint_only"));
     assert_eq!(json["local_parent_head"], Value::Null);
     assert_eq!(json["remote_parent_head"], Value::Null);
     assert_eq!(json["remote_parent_fetched_at"], Value::Null);
@@ -956,16 +944,12 @@ fn agent_state_json_compact_bounds_changes_but_preserves_recall_metadata() {
     assert_eq!(compact["changes_truncated"], true);
 
     let commands = compact["recommended_next_commands"].as_array().unwrap();
-    assert!(
-        commands
-            .iter()
-            .any(|command| command == "oak agent state --json")
-    );
-    assert!(
-        commands
-            .iter()
-            .any(|command| command == "oak status --porcelain")
-    );
+    assert!(commands
+        .iter()
+        .any(|command| command == "oak agent state --json"));
+    assert!(commands
+        .iter()
+        .any(|command| command == "oak status --porcelain"));
 }
 
 #[test]
@@ -995,13 +979,11 @@ fn agent_state_json_recommends_finish_first_for_linked_dirty_checkout() {
     );
     assert_eq!(json["recommended_action"]["needs_network"], true);
     assert_eq!(json["recommended_action"]["confidence"], "medium");
-    assert!(
-        json["recommended_action"]["risk_notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|note| note == "finish_will_commit_and_push")
-    );
+    assert!(json["recommended_action"]["risk_notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|note| note == "finish_will_commit_and_push"));
 }
 
 #[tokio::test]
@@ -1047,13 +1029,11 @@ async fn agent_state_refresh_uses_remote_branch_head_for_push_state() {
     assert_eq!(json["refresh_errors"].as_array().unwrap().len(), 0);
     assert_eq!(json["needs_push"], false);
     assert_eq!(json["unpushed_commit_count"], 0);
-    assert!(
-        !json["recommended_next_commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|cmd| cmd == "oak push")
-    );
+    assert!(!json["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|cmd| cmd == "oak push"));
 }
 
 #[tokio::test]
@@ -1091,16 +1071,12 @@ async fn agent_state_refresh_degrades_when_remote_errors() {
     assert_eq!(json["current_branch_push_checked"], false);
     assert_eq!(json["remote_parent_head"], Value::Null);
     let errors = json["refresh_errors"].as_array().unwrap();
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.as_str().unwrap().contains("remote_parent_head"))
-    );
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.as_str().unwrap().contains("current_branch_pushed_head"))
-    );
+    assert!(errors
+        .iter()
+        .any(|e| e.as_str().unwrap().contains("remote_parent_head")));
+    assert!(errors
+        .iter()
+        .any(|e| e.as_str().unwrap().contains("current_branch_pushed_head")));
 }
 
 #[test]
@@ -1159,11 +1135,9 @@ fn agent_state_json_blocks_finish_for_unlinked_dirty_checkout() {
     // No remote → recommend committing, never `oak finish`.
     let commands = json["recommended_next_commands"].as_array().unwrap();
     assert_eq!(commands[0], "oak commit");
-    assert!(
-        !commands
-            .iter()
-            .any(|cmd| cmd.as_str().unwrap().starts_with("oak finish"))
-    );
+    assert!(!commands
+        .iter()
+        .any(|cmd| cmd.as_str().unwrap().starts_with("oak finish")));
 }
 
 #[test]
@@ -1213,11 +1187,9 @@ async fn agent_state_json_blocks_finish_for_linked_checkout_without_auth() {
     assert_eq!(json["blocking_reason"], "auth_missing");
     let commands = json["recommended_next_commands"].as_array().unwrap();
     assert_eq!(commands[0], format!("oak login -r {}", server.uri()));
-    assert!(
-        !commands
-            .iter()
-            .any(|cmd| cmd.as_str().unwrap().starts_with("oak finish"))
-    );
+    assert!(!commands
+        .iter()
+        .any(|cmd| cmd.as_str().unwrap().starts_with("oak finish")));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1306,12 +1278,10 @@ fn finish_json_preflight_failure_leaves_description_dirty_tree_and_head_unchange
     assert_eq!(stderr(&out), "");
     let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
     assert_eq!(json["error"]["code"], "finish_preflight_failed");
-    assert!(
-        json["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("requires a linked remote")
-    );
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("requires a linked remote"));
     assert_eq!(json["error"]["finish"]["phase"], "preflight");
     assert_eq!(json["error"]["finish"]["blocker"], "remote_not_configured");
     assert_eq!(
@@ -1545,12 +1515,10 @@ fn agent_state_json_error_uses_structured_envelope() {
     let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["error"]["code"], "repo_not_found");
-    assert!(
-        json["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Repository not found")
-    );
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Repository not found"));
     assert_eq!(json["error"]["conflict_paths"].as_array().unwrap().len(), 0);
     assert_eq!(json["error"]["recommended_next_commands"][0], "oak init");
 }
@@ -1585,11 +1553,9 @@ fn log_json_path_filter_respects_explicit_limit() {
     let commits = json.as_array().expect("log JSON should be an array");
 
     assert_eq!(commits.len(), 2);
-    assert!(
-        commits
-            .iter()
-            .all(|commit| commit["files_changed"].as_u64() == Some(1))
-    );
+    assert!(commits
+        .iter()
+        .all(|commit| commit["files_changed"].as_u64() == Some(1)));
 }
 
 #[test]
@@ -1627,18 +1593,14 @@ fn branch_list_json_defaults_from_bare_branch_command() {
 fn branch_show_json_matches_list_row_without_requiring_current_branch() {
     let temp = fixture_repo();
     let dir = temp.path();
-    assert!(
-        oak(dir, &["switch", "-c", "feature-show-json"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-show-json"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "feature\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
-    assert!(
-        oak(dir, &["switch", "-c", "other-current"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "other-current"])
+        .status
+        .success());
 
     let list = json_stdout(&oak(dir, &["branch", "list", "--json"]));
     let branches = list.as_array().unwrap();
@@ -1667,12 +1629,10 @@ fn branch_show_json_reports_missing_branch() {
     let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["error"]["code"], "error");
-    assert!(
-        json["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Branch not found")
-    );
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Branch not found"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1693,11 +1653,9 @@ async fn remote_branch_list_show_diff_review_do_not_switch_checkout() {
     ));
     let branches = list.as_array().unwrap();
     assert_eq!(branches.len(), 2, "closed branch should be filtered out");
-    assert!(
-        branches
-            .iter()
-            .any(|branch| branch["name"] == "remote-feature" && branch["remote"] == true)
-    );
+    assert!(branches
+        .iter()
+        .any(|branch| branch["name"] == "remote-feature" && branch["remote"] == true));
     assert_eq!(current_branch(dir), original_branch);
 
     let show = json_stdout(&oak(
@@ -1742,11 +1700,9 @@ async fn remote_branch_list_show_diff_review_do_not_switch_checkout() {
     ));
     assert_eq!(review["schema_version"], 1);
     assert_eq!(review["branch"], "remote-feature");
-    assert!(
-        review["merge_preview"]["prediction_available"]
-            .as_bool()
-            .unwrap()
-    );
+    assert!(review["merge_preview"]["prediction_available"]
+        .as_bool()
+        .unwrap());
     assert_eq!(
         review["recommended_next_commands"],
         serde_json::json!(["oak switch remote-feature", "oak merge"])
@@ -1810,18 +1766,14 @@ fn close_local_branch_json_persists_reason_in_list_and_show() {
     let temp = fixture_repo();
     let dir = temp.path();
     let original_branch = current_branch(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-close-reason"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-close-reason"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "feature work\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
-    assert!(
-        oak(dir, &["switch", &original_branch, "--clean"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", &original_branch, "--clean"])
+        .status
+        .success());
 
     let closed = json_stdout(&oak(
         dir,
@@ -1865,16 +1817,12 @@ fn close_without_reason_still_works_and_omits_close_reason() {
     let temp = fixture_repo();
     let dir = temp.path();
     let original_branch = current_branch(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-no-reason"])
-            .status
-            .success()
-    );
-    assert!(
-        oak(dir, &["switch", &original_branch, "--clean"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-no-reason"])
+        .status
+        .success());
+    assert!(oak(dir, &["switch", &original_branch, "--clean"])
+        .status
+        .success());
 
     assert!(oak(dir, &["close", "feature-no-reason"]).status.success());
 
@@ -1891,16 +1839,12 @@ fn close_invalid_reason_exits_usage_error() {
     let temp = fixture_repo();
     let dir = temp.path();
     let original_branch = current_branch(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-bad-reason"])
-            .status
-            .success()
-    );
-    assert!(
-        oak(dir, &["switch", &original_branch, "--clean"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-bad-reason"])
+        .status
+        .success());
+    assert!(oak(dir, &["switch", &original_branch, "--clean"])
+        .status
+        .success());
 
     let out = oak(
         dir,
@@ -1983,12 +1927,10 @@ fn diff_json_changed_files_can_be_paged_without_losing_total_recall() {
     assert_eq!(first["changed_files_page"]["omitted_count"], 3);
     assert!(first["changed_files_page"].get("total").is_none());
     assert_eq!(first["changed_files_page"]["next_offset"], 2);
-    assert!(
-        first["changed_files_page"]["next_page_command"]
-            .as_str()
-            .unwrap()
-            .contains("--changed-files-offset 2")
-    );
+    assert!(first["changed_files_page"]["next_page_command"]
+        .as_str()
+        .unwrap()
+        .contains("--changed-files-offset 2"));
     assert_eq!(first["recommended_next_commands"][0], "oak diff --json");
 
     let second = json_stdout(&oak(
@@ -2058,11 +2000,9 @@ fn branch_diff_and_review_json_include_changed_files_and_lineage() {
     assert_eq!(review["schema_version"], 1);
     assert_eq!(review["changed_file_count"], 1);
     assert!(review["merge_preview"].is_null());
-    assert!(
-        review["files_identical_to_against"]["available"]
-            .as_bool()
-            .unwrap()
-    );
+    assert!(review["files_identical_to_against"]["available"]
+        .as_bool()
+        .unwrap());
     assert_eq!(
         review["recommended_next_commands"],
         serde_json::json!(["oak branch review feature-json --merge-preview --json"])
@@ -2074,11 +2014,9 @@ fn branch_diff_json_limit_reports_omitted_files_without_changing_total() {
     let temp = fixture_repo();
     let dir = temp.path();
     seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-json-limit"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-json-limit"])
+        .status
+        .success());
     std::fs::write(dir.join("a.txt"), "a\n").unwrap();
     std::fs::write(dir.join("b.txt"), "b\n").unwrap();
     std::fs::write(dir.join("c.txt"), "c\n").unwrap();
@@ -2118,18 +2056,14 @@ fn branch_diff_json_limit_reports_omitted_files_without_changing_total() {
     assert_eq!(limited["changed_files_page"]["returned_count"], 1);
     assert_eq!(limited["changed_files_page"]["omitted_count"], 2);
     assert_eq!(limited["changed_files_page"]["next_offset"], 1);
-    assert!(
-        limited["changed_files_page"]["next_page_command"]
-            .as_str()
-            .unwrap()
-            .contains("oak branch diff feature-json-limit")
-    );
-    assert!(
-        limited["changed_files_page"]["next_page_command"]
-            .as_str()
-            .unwrap()
-            .contains("--changed-files-offset 1")
-    );
+    assert!(limited["changed_files_page"]["next_page_command"]
+        .as_str()
+        .unwrap()
+        .contains("oak branch diff feature-json-limit"));
+    assert!(limited["changed_files_page"]["next_page_command"]
+        .as_str()
+        .unwrap()
+        .contains("--changed-files-offset 1"));
     assert!(limited["changed_files"][0]["additions"].is_number());
     assert!(limited["changed_files"][0].get("deletions").is_none());
 
@@ -2147,11 +2081,9 @@ fn branch_review_merge_preview_json_predicts_local_conflicts() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-conflict"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-conflict"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
     std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
@@ -2201,11 +2133,9 @@ fn branch_review_merge_preview_json_limit_preserves_distinct_preview_metadata() 
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-preview-limit"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-preview-limit"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
     std::fs::write(dir.join("branch-only-a.txt"), "a\n").unwrap();
     std::fs::write(dir.join("branch-only-b.txt"), "b\n").unwrap();
@@ -2243,11 +2173,9 @@ fn branch_diff_diff_mode_tree_includes_target_drift() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-diff-modes"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-diff-modes"])
+        .status
+        .success());
     std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, "main\n");
@@ -2286,11 +2214,9 @@ fn branch_diff_diff_mode_contribution_excludes_target_drift() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-diff-modes"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-diff-modes"])
+        .status
+        .success());
     std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, "main\n");
@@ -2345,11 +2271,9 @@ fn branch_diff_diff_mode_net_merge_shows_predicted_post_merge_effect() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-diff-modes"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-diff-modes"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
     std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
@@ -2426,11 +2350,9 @@ fn merge_dry_run_json_accepts_explicit_branch_without_switching_checkout() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-dry-run"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-dry-run"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
     std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
@@ -2535,11 +2457,9 @@ fn branch_review_triage_superseded_exact_when_target_matches_branch() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-superseded"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-superseded"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "already on main\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, "already on main\n");
@@ -2562,11 +2482,9 @@ fn branch_review_triage_clean_contributor_recommends_validate_then_merge() {
     let temp = fixture_repo();
     let dir = temp.path();
     seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-clean"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-clean"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch contribution\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
 
@@ -2587,11 +2505,9 @@ fn branch_review_triage_marker_conflict_stays_review_when_target_risk_unknown() 
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-conflict-triage"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-conflict-triage"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, "main\n");
@@ -2615,11 +2531,9 @@ fn branch_triage_marker_conflict_stays_review_when_target_risk_unknown() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-conflict-batch"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-conflict-batch"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, "main\n");
@@ -2664,11 +2578,9 @@ fn branch_review_triage_add_add_marker_conflict_stays_review_when_target_risk_un
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-additive-conflict"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-additive-conflict"])
+        .status
+        .success());
     std::fs::write(dir.join("shared.txt"), "branch addition\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_adding_file(dir, base, "shared.txt", "main addition\n");
@@ -2698,11 +2610,9 @@ fn branch_review_triage_marker_free_same_file_merge_keeps_target_risk_none() {
     .unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-marker-free"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-marker-free"])
+        .status
+        .success());
     std::fs::write(
         dir.join("tracked.txt"),
         "BRANCH\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n",
@@ -2732,11 +2642,9 @@ fn branch_review_triage_branch_wins_target_delete_rebuilds() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-reverts-target"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-reverts-target"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch keeps stale file\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_deleting_tracked_txt(dir, base);
@@ -2760,11 +2668,9 @@ fn branch_triage_branch_wins_target_delete_matches_single_review() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "feature-reverts-target-batch"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-reverts-target-batch"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch keeps stale file\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_deleting_tracked_txt(dir, base);
@@ -2807,11 +2713,9 @@ fn branch_triage_branch_wins_target_delete_matches_single_review() {
 fn branch_review_triage_superseded_fallback_without_against_head_stays_safe() {
     let temp = fixture_repo();
     let dir = temp.path();
-    assert!(
-        oak(dir, &["switch", "-c", "feature-superseded-fallback"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-superseded-fallback"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "side trip\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     std::fs::write(dir.join("tracked.txt"), "base\n").unwrap();
@@ -2827,24 +2731,20 @@ fn branch_review_triage_superseded_fallback_without_against_head_stays_safe() {
     assert_eq!(review["merge_allowed"], false);
     assert_eq!(review["contribution"], "unknown");
     assert_eq!(review["changed_file_count"], 0);
-    assert!(
-        review["missing_data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item.as_str() == Some("against_head_unavailable"))
-    );
+    assert!(review["missing_data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item.as_str() == Some("against_head_unavailable")));
 }
 
 #[test]
 fn branch_review_triage_missing_against_head_stays_safe() {
     let temp = fixture_repo();
     let dir = temp.path();
-    assert!(
-        oak(dir, &["switch", "-c", "feature-no-main"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-no-main"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch only\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
 
@@ -2857,13 +2757,11 @@ fn branch_review_triage_missing_against_head_stays_safe() {
     assert_eq!(review["close_allowed"], false);
     assert_eq!(review["merge_allowed"], false);
     assert_eq!(review["vcs_merge_safe"], Value::Null);
-    assert!(
-        review["missing_data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item.as_str() == Some("against_head_unavailable"))
-    );
+    assert!(review["missing_data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item.as_str() == Some("against_head_unavailable")));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2897,29 +2795,23 @@ fn seed_local_triage_branches(dir: &Path) -> String {
 
     assert!(oak(dir, &["switch", "-c", "empty-branch"]).status.success());
 
-    assert!(
-        oak(dir, &["switch", "-c", "superseded-branch"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "superseded-branch"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "same\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     assert!(oak(dir, &["switch", &original_branch]).status.success());
     advance_main_with_tracked_txt(dir, main_head, "same\n");
 
-    assert!(
-        oak(dir, &["switch", "-c", "feature-branch"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-branch"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "unique\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
 
-    assert!(
-        oak(dir, &["switch", "-c", "closed-branch"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "closed-branch"])
+        .status
+        .success());
     std::fs::write(dir.join("closed.txt"), "closed\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     assert!(oak(dir, &["close", "closed-branch"]).status.success());
@@ -2957,10 +2849,9 @@ fn branch_triage_json_emits_one_row_per_open_branch_without_switching_checkout()
     assert!(rows.iter().any(|row| row["branch"] == "feature-branch"));
     assert!(!rows.iter().any(|row| row["branch"] == "closed-branch"));
     assert!(!rows.iter().any(|row| row["branch"] == "main"));
-    assert!(
-        rows.iter()
-            .all(|row| row["merge_allowed"].as_bool() == Some(false))
-    );
+    assert!(rows
+        .iter()
+        .all(|row| row["merge_allowed"].as_bool() == Some(false)));
     assert!(rows.iter().all(|row| row.get("mergeability").is_some()));
     assert!(rows.iter().all(|row| row.get("contribution").is_some()));
     assert!(rows.iter().all(|row| row.get("target_risk").is_some()));
@@ -2991,10 +2882,9 @@ fn branch_triage_json_only_closable_returns_exact_close_eligible_branches() {
 
     let rows = triage["rows"].as_array().unwrap();
     assert!(rows.len() >= 2);
-    assert!(
-        rows.iter()
-            .all(|row| row["close_allowed"].as_bool() == Some(true))
-    );
+    assert!(rows
+        .iter()
+        .all(|row| row["close_allowed"].as_bool() == Some(true)));
     let names: Vec<_> = rows
         .iter()
         .map(|row| row["branch"].as_str().unwrap())
@@ -3142,11 +3032,9 @@ fn branch_triage_hunk_inclusion_superseded_recommends_close() {
     let temp = fixture_repo();
     let dir = temp.path();
     let main_head = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "hunk-superseded"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "hunk-superseded"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "alpha\nbeta\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, main_head, "prefix\nalpha\nbeta\nsuffix\n");
@@ -3184,11 +3072,9 @@ fn branch_triage_hunk_inclusion_superseded_recommends_close() {
 fn branch_triage_missing_against_head_stays_safe() {
     let temp = fixture_repo();
     let dir = temp.path();
-    assert!(
-        oak(dir, &["switch", "-c", "feature-no-main-batch"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "feature-no-main-batch"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "branch only\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
 
@@ -3214,13 +3100,11 @@ fn branch_triage_missing_against_head_stays_safe() {
     assert_eq!(row["recommended_action"], "review");
     assert_eq!(row["close_allowed"], false);
     assert_eq!(row["vcs_merge_safe"], Value::Null);
-    assert!(
-        row["missing_data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item.as_str() == Some("against_head_unavailable"))
-    );
+    assert!(row["missing_data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item.as_str() == Some("against_head_unavailable")));
 }
 
 #[test]
@@ -3261,13 +3145,11 @@ fn branch_triage_superseded_fallback_without_against_head_stays_safe() {
     assert_eq!(row["merge_allowed"], false);
     assert_eq!(row["contribution"], "unknown");
     assert_eq!(row["unique_contribution"]["changed_file_count"], 0);
-    assert!(
-        row["missing_data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item.as_str() == Some("against_head_unavailable"))
-    );
+    assert!(row["missing_data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item.as_str() == Some("against_head_unavailable")));
 }
 
 #[test]
@@ -3275,11 +3157,9 @@ fn branch_review_triage_hunk_inclusion_superseded_recommends_close() {
     let temp = fixture_repo();
     let dir = temp.path();
     let main_head = seed_local_main_from_current_head(dir);
-    assert!(
-        oak(dir, &["switch", "-c", "hunk-superseded-review"])
-            .status
-            .success()
-    );
+    assert!(oak(dir, &["switch", "-c", "hunk-superseded-review"])
+        .status
+        .success());
     std::fs::write(dir.join("tracked.txt"), "alpha\nbeta\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, main_head, "prefix\nalpha\nbeta\nsuffix\n");

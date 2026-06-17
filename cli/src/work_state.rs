@@ -865,11 +865,9 @@ mod tests {
         assert_eq!(action.confidence, "high");
         assert_eq!(action.remote_freshness, "fresh");
         assert_eq!(action.blocking_reason.as_deref(), Some("needs_pull"));
-        assert!(
-            action
-                .risk_notes
-                .iter()
-                .any(|note| note == "pull_updates_working_tree")
-        );
+        assert!(action
+            .risk_notes
+            .iter()
+            .any(|note| note == "pull_updates_working_tree"));
     }
 }
