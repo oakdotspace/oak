@@ -97,10 +97,11 @@ fn validate_organization_slug(slug: &str) -> Result<()> {
     }
     if slug
         .chars()
-        .any(|c| c.is_whitespace() || c == '/' || c == '\\' || c == '\0')
+        .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '\\')
     {
         return Err(OakError::InvalidArgument(
-            "organization slug cannot contain whitespace, path separators, or NUL".to_string(),
+            "organization slug cannot contain whitespace, control characters, or path separators"
+                .to_string(),
         ));
     }
     Ok(())
@@ -288,6 +289,8 @@ mod tests {
             "team/docs",
             "team\\docs",
             "team\ndocs",
+            "team\u{1b}docs",
+            "team\u{7f}docs",
             "team\0docs",
         ] {
             let err = validate_organization_slug(slug).unwrap_err();
