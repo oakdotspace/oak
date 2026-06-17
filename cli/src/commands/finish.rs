@@ -11,6 +11,11 @@ pub struct FinishJson {
     pub context: String,
     pub branch: String,
     pub branch_description: String,
+    pub phase: String,
+    pub completed_phases: Vec<String>,
+    pub pending_phases: Vec<String>,
+    pub retry_command: Option<String>,
+    pub manual_recovery_commands: Vec<String>,
     pub branch_url: Option<String>,
     pub head_before: Option<String>,
     pub head_after: Option<String>,
@@ -32,22 +37,38 @@ pub async fn run_json(path: &Path, description: &str) -> Result<FinishJson> {
     result
 }
 
+struct FinishRemotePreflight {
+    remote: String,
+    owner: String,
+    repo_name: String,
+}
+
 async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     if description.trim().is_empty() {
-        return Err(OakError::InvalidArgument(
-            "oak finish requires a non-empty --desc or --desc-file".to_string(),
+        return Err(finish_preflight_error(
+            "invalid_description",
+            "oak finish requires a non-empty --desc or --desc-file",
+            Some("oak finish --desc-file <file> --json".to_string()),
+            &["oak status --json"],
         ));
     }
 
     let ctx = crate::resolve::resolve(path)?;
     if ctx.oak_dir.join("MERGE_HEAD").exists() {
-        return Err(OakError::MergeInProgress);
+        return Err(finish_preflight_error(
+            "merge_in_progress",
+            "A merge is already in progress. Resolve or abort it before `oak finish`.",
+            None,
+            &["oak merge --continue", "oak merge --abort"],
+        ));
     }
     if ctx.oak_dir.join("SYNC_HEAD").exists() || ctx.work_tree.join(".oak/SYNC_HEAD").exists() {
-        return Err(OakError::MergeFailed(
+        return Err(finish_preflight_error(
+            "sync_in_progress",
             "sync is in progress; run `oak pull --continue` after resolving conflicts, \
-             or `oak pull --abort`, before `oak finish`"
-                .to_string(),
+             or `oak pull --abort`, before `oak finish`",
+            None,
+            &["oak pull --continue", "oak pull --abort"],
         ));
     }
 
@@ -55,14 +76,31 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     let branch_name = repo
         .get_current_branch_name()?
         .filter(|name| !name.is_empty())
-        .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
-    let branch = repo
-        .get_branch(&branch_name)?
-        .ok_or_else(|| OakError::BranchNotFound(branch_name.clone()))?;
+        .ok_or_else(|| {
+            finish_preflight_error(
+                "no_current_branch",
+                "oak finish requires a current branch",
+                Some("oak status --json".to_string()),
+                &[],
+            )
+        })?;
+    let branch = repo.get_branch(&branch_name)?.ok_or_else(|| {
+        finish_preflight_error(
+            "branch_not_found",
+            format!("Branch not found: {branch_name}"),
+            Some("oak status --json".to_string()),
+            &[],
+        )
+    })?;
     if branch.status == BranchStatus::Closed {
-        return Err(OakError::BranchClosed(branch_name));
+        return Err(finish_preflight_error(
+            "branch_closed",
+            format!("Branch '{branch_name}' is closed"),
+            Some("oak status --json".to_string()),
+            &[],
+        ));
     }
-    require_finish_remote_identity(repo.as_ref())?;
+    let remote_preflight = require_finish_remote_preconditions(repo.as_ref())?;
 
     let head_before = crate::commands::commit::resolve_effective_head(repo.as_ref(), &branch_name)?
         .map(|h| h.to_string());
@@ -71,25 +109,53 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     let unpushed_before =
         crate::commands::commit::unmerged_commit_count(repo.as_ref(), &branch_name)?;
 
-    repo.update_branch_description(&branch_name, description)?;
+    let mut completed_phases = vec!["preflight".to_string()];
+
+    repo.update_branch_description(&branch_name, description)
+        .map_err(|e| {
+            finish_phase_failed(
+                "description",
+                &completed_phases,
+                &["description", "commit", "push", "metadata_sync"],
+                format!("finish could not stage branch description: {e}"),
+                Some("oak finish --desc-file <file> --json".to_string()),
+                &["oak desc --file <file>"],
+            )
+        })?;
+    completed_phases.push("description".to_string());
 
     let mut committed = false;
     if was_dirty {
         crate::commands::commit::run(&ctx.work_tree).map_err(|e| {
-            OakError::Server(format!(
-                "finish could not commit dirty work: {e}. Run `oak commit`, then `oak push`."
-            ))
+            finish_phase_failed(
+                "commit",
+                &completed_phases,
+                &["commit", "push", "metadata_sync"],
+                format!(
+                    "finish could not commit dirty work: {e}. Run `oak commit`, then `oak push`."
+                ),
+                Some("oak commit".to_string()),
+                &["oak status --json"],
+            )
         })?;
         committed = true;
+        completed_phases.push("commit".to_string());
 
         let (remaining, _, _) =
             crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
         if !remaining.is_empty() {
-            return Err(OakError::Server(format!(
-                "finish could not save all dirty work ({} change(s) remain). \
-                 Run `oak status`, then `oak commit`.",
-                remaining.len()
-            )));
+            return Err(finish_phase_failed(
+                "commit",
+                &completed_phases,
+                &["push", "metadata_sync"],
+                format!(
+                    "finish could not save all dirty work ({} change(s) remain). \
+                     Run `oak status`, then `oak commit`.",
+                    remaining.len()
+                ),
+                Some("oak status --json".to_string()),
+                &["oak commit"],
+            ));
         }
     }
 
@@ -97,37 +163,63 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     let mut pushed = false;
     let description_synced;
     if unpushed > 0 {
-        let remote = repo
-            .get_metadata(MetadataKey::RemoteUrl)?
-            .unwrap_or_else(|| "https://oak.space".to_string());
-        crate::commands::push::run(&ctx.work_tree, &remote, false, None)
+        crate::commands::push::run(&ctx.work_tree, &remote_preflight.remote, false, None)
             .await
             .map_err(|e| {
-                OakError::Server(format!(
+                finish_phase_failed(
+                    "push",
+                    &completed_phases,
+                    &["push", "metadata_sync"],
+                    format!(
                     "finish could not push {unpushed} unpushed commit(s) on '{branch_name}': {e}. \
                      Run `oak push` to retry."
-                ))
+                    ),
+                    Some("oak push".to_string()),
+                    &["oak finish --desc-file <file> --json"],
+                )
             })?;
         pushed = true;
+        completed_phases.push("push".to_string());
         description_synced = true;
     } else {
-        description_synced = sync_description_to_server(repo.as_ref(), &branch_name)
-            .await
-            .map_err(|e| {
-                OakError::Server(format!(
+        description_synced = sync_description_to_server(
+            repo.as_ref(),
+            &remote_preflight.remote,
+            &remote_preflight.owner,
+            &remote_preflight.repo_name,
+            &branch_name,
+        )
+        .await
+        .map_err(|e| {
+            finish_phase_failed(
+                "metadata_sync",
+                &completed_phases,
+                &["metadata_sync"],
+                format!(
                     "description saved locally but could not sync to the server: {e}. \
                      Run `oak desc --file <file>` to retry."
-                ))
-            })?;
+                ),
+                Some("oak finish --desc-file <file> --json".to_string()),
+                &["oak desc --file <file>"],
+            )
+        })?;
+        completed_phases.push("metadata_sync".to_string());
     }
 
     let unpushed_after =
         crate::commands::commit::unmerged_commit_count(repo.as_ref(), &branch_name)?;
     if unpushed_after > 0 {
-        return Err(OakError::Server(format!(
-            "finish pushed but still sees {unpushed_after} unpushed commit(s) on '{branch_name}'. \
-             Run `oak push` to retry."
-        )));
+        return Err(finish_phase_failed(
+            "push",
+            &completed_phases,
+            &["push", "metadata_sync"],
+            format!(
+                "finish pushed but still sees {unpushed_after} unpushed commit(s) on '{branch_name}'. \
+                 Run `oak push` to retry."
+            ),
+            Some("oak push".to_string()),
+            &["oak status --json"],
+        ));
     }
 
     let head_after = crate::commands::commit::resolve_effective_head(repo.as_ref(), &branch_name)?
@@ -139,6 +231,11 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
         context: "checkout".to_string(),
         branch: branch_name,
         branch_description: description.to_string(),
+        phase: "complete".to_string(),
+        completed_phases,
+        pending_phases: Vec::new(),
+        retry_command: None,
+        manual_recovery_commands: Vec::new(),
         branch_url,
         head_before,
         head_after,
@@ -150,44 +247,115 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     })
 }
 
-fn require_finish_remote_identity(repo: &dyn Repository) -> Result<()> {
-    let has_remote = repo.get_metadata(MetadataKey::RemoteUrl)?.is_some();
-    let has_owner = repo.get_metadata(MetadataKey::RepoOwner)?.is_some();
-    let has_repo = repo.get_metadata(MetadataKey::RepoName)?.is_some();
-    if has_remote && has_owner && has_repo {
-        return Ok(());
+fn require_finish_remote_preconditions(repo: &dyn Repository) -> Result<FinishRemotePreflight> {
+    let remote = repo.get_metadata(MetadataKey::RemoteUrl)?.ok_or_else(|| {
+        finish_preflight_error(
+            "remote_not_configured",
+            "oak finish requires a linked remote before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout, or run `oak push` if it is already configured.",
+            Some("oak push --repo <org>/<repo>".to_string()),
+            &["oak info --json"],
+        )
+    })?;
+    let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
+        finish_preflight_error(
+            "remote_identity_missing",
+            "oak finish requires a linked remote owner before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout.",
+            Some("oak push --repo <org>/<repo>".to_string()),
+            &["oak info --json"],
+        )
+    })?;
+    let repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
+        finish_preflight_error(
+            "remote_identity_missing",
+            "oak finish requires a linked remote repository name before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout.",
+            Some("oak push --repo <org>/<repo>".to_string()),
+            &["oak info --json"],
+        )
+    })?;
+    if finish_auth_token(repo, &remote).is_none() {
+        return Err(finish_preflight_error(
+            "auth_missing",
+            format!(
+                "oak finish requires credentials for {remote} before it can finalize. Run `oak login -r {remote}` and retry."
+            ),
+            Some(format!("oak login -r {remote}")),
+            &["oak status --json"],
+        ));
     }
-    Err(OakError::Config(
-        "oak finish requires a linked remote before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout, or run `oak push` if it is already configured."
-            .to_string(),
-    ))
+    Ok(FinishRemotePreflight {
+        remote,
+        owner,
+        repo_name,
+    })
 }
 
-async fn sync_description_to_server(repo: &dyn Repository, branch_name: &str) -> Result<bool> {
-    let Some(remote) = repo.get_metadata(MetadataKey::RemoteUrl)? else {
-        return Ok(false);
-    };
-    let Some(owner) = repo.get_metadata(MetadataKey::RepoOwner)? else {
-        return Ok(false);
-    };
-    let Some(repo_name) = repo.get_metadata(MetadataKey::RepoName)? else {
-        return Ok(false);
-    };
+async fn sync_description_to_server(
+    repo: &dyn Repository,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    branch_name: &str,
+) -> Result<bool> {
     let remote = remote.trim_end_matches('/').to_string();
-    let token = std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-        .or_else(|| crate::commands::credentials::get_token_for_server(&remote));
+    let token = finish_auth_token(repo, &remote);
     crate::commands::push::push_branch_metadata(
         repo,
         &remote,
-        &owner,
-        &repo_name,
+        owner,
+        repo_name,
         branch_name,
         token.as_deref(),
     )
     .await?;
     Ok(true)
+}
+
+fn finish_auth_token(repo: &dyn Repository, remote: &str) -> Option<String> {
+    std::env::var("OAK_API_KEY")
+        .ok()
+        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
+        .or_else(|| crate::commands::credentials::get_token_for_server(remote))
+}
+
+fn finish_preflight_error(
+    blocker: impl Into<String>,
+    message: impl Into<String>,
+    retry_command: Option<String>,
+    manual_recovery_commands: &[&str],
+) -> OakError {
+    OakError::FinishPreflight(Box::new(oak_core::FinishPreflightError {
+        blocker: blocker.into(),
+        message: message.into(),
+        retry_command,
+        manual_recovery_commands: manual_recovery_commands
+            .iter()
+            .map(|command| (*command).to_string())
+            .collect(),
+    }))
+}
+
+fn finish_phase_failed(
+    phase: impl Into<String>,
+    completed_phases: &[String],
+    pending_phases: &[&str],
+    message: impl Into<String>,
+    retry_command: Option<String>,
+    manual_recovery_commands: &[&str],
+) -> OakError {
+    OakError::FinishPhaseFailed(Box::new(oak_core::FinishPhaseError {
+        phase: phase.into(),
+        completed_phases: completed_phases.to_vec(),
+        pending_phases: pending_phases
+            .iter()
+            .map(|phase| (*phase).to_string())
+            .collect(),
+        message: message.into(),
+        retry_command,
+        manual_recovery_commands: manual_recovery_commands
+            .iter()
+            .map(|command| (*command).to_string())
+            .collect(),
+    }))
 }
 
 fn branch_web_url(repo: &dyn Repository, branch_name: &str) -> Result<Option<String>> {

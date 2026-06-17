@@ -1,8 +1,40 @@
 use thiserror::Error;
 
+#[derive(Debug)]
+pub struct FinishPreflightError {
+    pub blocker: String,
+    pub message: String,
+    pub retry_command: Option<String>,
+    pub manual_recovery_commands: Vec<String>,
+}
+
+impl std::fmt::Display for FinishPreflightError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[derive(Debug)]
+pub struct FinishPhaseError {
+    pub phase: String,
+    pub completed_phases: Vec<String>,
+    pub pending_phases: Vec<String>,
+    pub message: String,
+    pub retry_command: Option<String>,
+    pub manual_recovery_commands: Vec<String>,
+}
+
+impl std::fmt::Display for FinishPhaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum OakError {
-    #[error("Repository not found. Run 'oak init' to create a repository here, or 'oak clone <repo>' to clone an existing one.")]
+    #[error(
+        "Repository not found. Run 'oak init' to create a repository here, or 'oak clone <repo>' to clone an existing one."
+    )]
     RepoNotFound,
 
     #[error("Repository already exists at this location")]
@@ -107,7 +139,15 @@ pub enum OakError {
     #[error("Configuration error: {0}")]
     Config(String),
 
-    #[error("Repository is locked by another process. If no other process is running, remove .oak/wdlock")]
+    #[error("{0}")]
+    FinishPreflight(Box<FinishPreflightError>),
+
+    #[error("{0}")]
+    FinishPhaseFailed(Box<FinishPhaseError>),
+
+    #[error(
+        "Repository is locked by another process. If no other process is running, remove .oak/wdlock"
+    )]
     RepoLocked,
 
     #[error("Operation '{op}' is not supported by the {backend} backend")]

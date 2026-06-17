@@ -19,6 +19,7 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("OAK_NO_UPDATE_CHECK", "1")
         .env("OAK_AUTHOR", "tester")
+        .env_remove("OAK_API_KEY")
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")
         .stdin(std::process::Stdio::null())
@@ -260,6 +261,8 @@ fn link_remote(dir: &Path, server: &MockServer) {
         .unwrap();
     repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
     repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    repo.set_metadata(MetadataKey::ApiKey, "test-token")
+        .unwrap();
 }
 
 fn write_sync_conflict_fixture(dir: &Path) {
@@ -393,6 +396,8 @@ fn info_json_contains_repo_branch_and_progress_metadata() {
     repo.set_metadata(MetadataKey::RepoName, "agent-json")
         .unwrap();
     repo.set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
+        .unwrap();
+    repo.set_metadata(MetadataKey::ApiKey, "test-token")
         .unwrap();
     std::fs::write(dir.join(".oak/SYNC_HEAD"), "syncing").unwrap();
     std::fs::write(
@@ -950,6 +955,8 @@ fn agent_state_json_recommends_finish_first_for_linked_dirty_checkout() {
         .unwrap();
     repo.set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
         .unwrap();
+    repo.set_metadata(MetadataKey::ApiKey, "test-token")
+        .unwrap();
     std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
 
     let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
@@ -1064,13 +1071,15 @@ fn agent_state_json_reports_finish_eligibility() {
     let temp = tempfile::TempDir::new().unwrap();
     let dir = temp.path();
     assert!(oak(dir, &["init", "."]).status.success());
-    // Link a remote so this clean checkout is genuinely finish-eligible. Without a
-    // remote, `oak finish` would commit and then fail on push, so finish is blocked.
+    // Link a remote and token so this clean checkout is genuinely finish-eligible.
+    // Without credentials, `oak finish` would fail its preflight before mutating.
     let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
     repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
     repo.set_metadata(MetadataKey::RepoName, "agent-json")
         .unwrap();
     repo.set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
+        .unwrap();
+    repo.set_metadata(MetadataKey::ApiKey, "test-token")
         .unwrap();
 
     let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
@@ -1116,6 +1125,35 @@ fn agent_state_json_blocks_finish_for_unlinked_dirty_checkout() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn agent_state_json_blocks_finish_for_linked_checkout_without_auth() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let server = MockServer::start().await;
+    {
+        let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+        repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+            .unwrap();
+        repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+        repo.set_metadata(MetadataKey::RepoName, "agent-json")
+            .unwrap();
+    }
+    std::fs::write(dir.join("tracked.txt"), "changed without auth\n").unwrap();
+
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+
+    assert_eq!(json["dirty"], true);
+    assert_eq!(json["finish_eligible"], false);
+    assert_eq!(json["blocking_reason"], "auth_missing");
+    let commands = json["recommended_next_commands"].as_array().unwrap();
+    assert_eq!(commands[0], format!("oak login -r {}", server.uri()));
+    assert!(
+        !commands
+            .iter()
+            .any(|cmd| cmd.as_str().unwrap().starts_with("oak finish"))
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn finish_desc_file_json_finishes_clean_unpushed_zero_branch() {
     let temp = tempfile::TempDir::new().unwrap();
     let dir = temp.path();
@@ -1128,6 +1166,8 @@ async fn finish_desc_file_json_finishes_clean_unpushed_zero_branch() {
         repo.set_metadata(MetadataKey::RepoName, "agent-json")
             .unwrap();
         repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+            .unwrap();
+        repo.set_metadata(MetadataKey::ApiKey, "test-token")
             .unwrap();
     }
     Mock::given(method("POST"))
@@ -1157,6 +1197,14 @@ async fn finish_desc_file_json_finishes_clean_unpushed_zero_branch() {
     assert_eq!(json["context"], "checkout");
     assert_eq!(json["branch"], branch_name);
     assert_eq!(json["branch_description"], "Ship final task\n\nDetails");
+    assert_eq!(json["phase"], "complete");
+    assert_eq!(
+        json["completed_phases"],
+        serde_json::json!(["preflight", "description", "metadata_sync"])
+    );
+    assert_eq!(json["pending_phases"], serde_json::json!([]));
+    assert_eq!(json["retry_command"], Value::Null);
+    assert_eq!(json["manual_recovery_commands"], serde_json::json!([]));
     assert_eq!(json["committed"], false);
     assert_eq!(json["pushed"], false);
     assert_eq!(json["description_synced"], true);
@@ -1190,12 +1238,22 @@ fn finish_json_preflight_failure_leaves_description_dirty_tree_and_head_unchange
     assert!(!out.status.success());
     assert_eq!(stderr(&out), "");
     let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
-    assert_eq!(json["error"]["code"], "configuration_error");
+    assert_eq!(json["error"]["code"], "finish_preflight_failed");
     assert!(
         json["error"]["message"]
             .as_str()
             .unwrap()
             .contains("requires a linked remote")
+    );
+    assert_eq!(json["error"]["finish"]["phase"], "preflight");
+    assert_eq!(json["error"]["finish"]["blocker"], "remote_not_configured");
+    assert_eq!(
+        json["error"]["finish"]["completed_phases"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        json["error"]["finish"]["pending_phases"],
+        serde_json::json!(["description", "commit", "push", "metadata_sync"])
     );
     let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
     let branch_after = repo.get_branch(&branch).unwrap().unwrap();
@@ -1208,6 +1266,70 @@ fn finish_json_preflight_failure_leaves_description_dirty_tree_and_head_unchange
     assert_eq!(
         std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
         "dirty before failed finish\n"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_json_auth_preflight_leaves_description_dirty_tree_and_head_unchanged() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    assert!(oak(dir, &["desc", "before auth finish"]).status.success());
+    let server = MockServer::start().await;
+    {
+        let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+        repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+            .unwrap();
+        repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+        repo.set_metadata(MetadataKey::RepoName, "agent-json")
+            .unwrap();
+    }
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let branch = current_branch(dir);
+    let head_before = repo.get_branch_head(&branch).unwrap().unwrap();
+    let commit_count_before = repo.count_commits_for_branch(&branch).unwrap();
+    std::fs::write(dir.join("tracked.txt"), "dirty before auth failed finish\n").unwrap();
+    let desc_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(desc_file.path(), "new finish description").unwrap();
+
+    let out = oak(
+        dir,
+        &[
+            "finish",
+            "--desc-file",
+            desc_file.path().to_str().unwrap(),
+            "--json",
+        ],
+    );
+
+    assert!(!out.status.success());
+    assert_eq!(stderr(&out), "");
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["error"]["code"], "finish_preflight_failed");
+    assert_eq!(json["error"]["finish"]["phase"], "preflight");
+    assert_eq!(json["error"]["finish"]["blocker"], "auth_missing");
+    assert_eq!(
+        json["error"]["finish"]["retry_command"],
+        format!("oak login -r {}", server.uri())
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        0,
+        "auth preflight must fail before contacting the remote"
+    );
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let branch_after = repo.get_branch(&branch).unwrap().unwrap();
+    assert_eq!(
+        branch_after.description.as_deref(),
+        Some("before auth finish")
+    );
+    assert_eq!(repo.get_branch_head(&branch).unwrap().unwrap(), head_before);
+    assert_eq!(
+        repo.count_commits_for_branch(&branch).unwrap(),
+        commit_count_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "dirty before auth failed finish\n"
     );
 }
 

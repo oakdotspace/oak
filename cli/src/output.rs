@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::IsTerminal;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use oak_core::{Branch, BranchStatus, ChangeType, Commit, FileChange, FileStatus};
@@ -297,6 +297,18 @@ pub struct JsonErrorBody {
     pub message: String,
     pub conflict_paths: Vec<String>,
     pub recommended_next_commands: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish: Option<FinishErrorJson>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FinishErrorJson {
+    pub phase: String,
+    pub completed_phases: Vec<String>,
+    pub pending_phases: Vec<String>,
+    pub retry_command: Option<String>,
+    pub manual_recovery_commands: Vec<String>,
+    pub blocker: Option<String>,
 }
 
 impl JsonErrorEnvelope {
@@ -305,13 +317,18 @@ impl JsonErrorEnvelope {
     }
 
     pub fn from_error_with_path(err: &oak_core::OakError, cwd: Option<&std::path::Path>) -> Self {
-        let (code, recommended_next_commands): (&str, Vec<String>) = match err {
+        let (code, recommended_next_commands, finish): (
+            &str,
+            Vec<String>,
+            Option<FinishErrorJson>,
+        ) = match err {
             oak_core::OakError::RepoNotFound => (
                 "repo_not_found",
                 vec!["oak init".to_string(), "oak clone <repo>".to_string()],
+                None,
             ),
             oak_core::OakError::RepoLocked => {
-                ("repo_locked", vec!["oak status --json".to_string()])
+                ("repo_locked", vec!["oak status --json".to_string()], None)
             }
             oak_core::OakError::MergeInProgress => (
                 "merge_in_progress",
@@ -319,6 +336,7 @@ impl JsonErrorEnvelope {
                     "oak merge --continue".to_string(),
                     "oak merge --abort".to_string(),
                 ],
+                None,
             ),
             oak_core::OakError::MergeConflict(_) | oak_core::OakError::ConflictDetected => (
                 "conflict_detected",
@@ -328,24 +346,70 @@ impl JsonErrorEnvelope {
                     "oak pull --continue".to_string(),
                     "oak pull --abort".to_string(),
                 ],
+                None,
             ),
-            oak_core::OakError::UncommittedChanges | oak_core::OakError::DirtyWorkingTree(_) => {
-                ("dirty_worktree", vec!["oak status --json".to_string()])
-            }
+            oak_core::OakError::UncommittedChanges | oak_core::OakError::DirtyWorkingTree(_) => (
+                "dirty_worktree",
+                vec!["oak status --json".to_string()],
+                None,
+            ),
             oak_core::OakError::InvalidArgument(_) | oak_core::OakError::InvalidPath(_) => {
-                ("invalid_argument", Vec::new())
+                ("invalid_argument", Vec::new(), None)
             }
-            oak_core::OakError::Config(_) | oak_core::OakError::RemoteNotConfigured => {
-                ("configuration_error", vec!["oak info --json".to_string()])
+            oak_core::OakError::Config(_) | oak_core::OakError::RemoteNotConfigured => (
+                "configuration_error",
+                vec!["oak info --json".to_string()],
+                None,
+            ),
+            oak_core::OakError::FinishPreflight(details) => {
+                let commands = finish_recommended_commands(
+                    details.retry_command.as_deref(),
+                    &details.manual_recovery_commands,
+                );
+                (
+                    "finish_preflight_failed",
+                    commands,
+                    Some(FinishErrorJson {
+                        phase: "preflight".to_string(),
+                        completed_phases: Vec::new(),
+                        pending_phases: vec![
+                            "description".to_string(),
+                            "commit".to_string(),
+                            "push".to_string(),
+                            "metadata_sync".to_string(),
+                        ],
+                        retry_command: details.retry_command.clone(),
+                        manual_recovery_commands: details.manual_recovery_commands.clone(),
+                        blocker: Some(details.blocker.clone()),
+                    }),
+                )
+            }
+            oak_core::OakError::FinishPhaseFailed(details) => {
+                let commands = finish_recommended_commands(
+                    details.retry_command.as_deref(),
+                    &details.manual_recovery_commands,
+                );
+                (
+                    "finish_phase_failed",
+                    commands,
+                    Some(FinishErrorJson {
+                        phase: details.phase.clone(),
+                        completed_phases: details.completed_phases.clone(),
+                        pending_phases: details.pending_phases.clone(),
+                        retry_command: details.retry_command.clone(),
+                        manual_recovery_commands: details.manual_recovery_commands.clone(),
+                        blocker: None,
+                    }),
+                )
             }
             oak_core::OakError::Http(_)
             | oak_core::OakError::Server(_)
             | oak_core::OakError::R2(_)
             | oak_core::OakError::RemoteRepoNotFound(_)
             | oak_core::OakError::RemoteRepoAlreadyExists(_) => {
-                ("remote_error", vec!["oak status --json".to_string()])
+                ("remote_error", vec!["oak status --json".to_string()], None)
             }
-            _ => ("error", Vec::new()),
+            _ => ("error", Vec::new(), None),
         };
         JsonErrorEnvelope {
             schema_version: crate::work_state::SCHEMA_VERSION,
@@ -356,9 +420,29 @@ impl JsonErrorEnvelope {
                     .map(crate::work_state::conflict_paths_for_path)
                     .unwrap_or_default(),
                 recommended_next_commands,
+                finish,
             },
         }
     }
+}
+
+fn finish_recommended_commands(
+    retry_command: Option<&str>,
+    manual_recovery_commands: &[String],
+) -> Vec<String> {
+    let mut commands = Vec::new();
+    if let Some(command) = retry_command {
+        commands.push(command.to_string());
+    }
+    for command in manual_recovery_commands {
+        if !commands.iter().any(|existing| existing == command) {
+            commands.push(command.clone());
+        }
+    }
+    if commands.is_empty() {
+        commands.push("oak agent state --json".to_string());
+    }
+    commands
 }
 
 #[derive(Debug, Serialize)]
@@ -721,11 +805,7 @@ pub mod colors {
     impl Color {
         /// The escape code if `enabled`, the empty string otherwise.
         pub fn when(self, enabled: bool) -> &'static str {
-            if enabled {
-                self.0
-            } else {
-                ""
-            }
+            if enabled { self.0 } else { "" }
         }
 
         /// The escape code gated on stderr's color decision — for the few

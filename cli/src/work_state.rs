@@ -197,6 +197,9 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
     let repo_name = repo.get_metadata(MetadataKey::RepoName)?;
     let remote_url = repo.get_metadata(MetadataKey::RemoteUrl)?;
     let remote_configured = repo_owner.is_some() && repo_name.is_some() && remote_url.is_some();
+    let remote_auth_configured = remote_url
+        .as_deref()
+        .is_some_and(|remote| finish_auth_configured(repo.as_ref(), remote));
     let remote_parent_fetched_at = repo.get_metadata(MetadataKey::MainLastCheckedAt)?;
     let needs_pull = remote_parent_head.is_some() && remote_parent_head != local_parent_head;
     let unpushed_commit_count = refreshed_unpushed_commit_count(
@@ -221,6 +224,7 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         branch_name.as_deref(),
         needs_pull,
         remote_configured,
+        remote_auth_configured,
     );
     let finish_eligible = can_finish;
     let blocking_reason = blocking_reason(
@@ -228,6 +232,7 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         branch_name.as_deref(),
         needs_pull,
         remote_configured,
+        remote_auth_configured,
     );
     let recommended_next_commands = checkout_next_commands(
         can_finish,
@@ -237,6 +242,8 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         local_work_commit_count,
         unpushed_commit_count,
         remote_configured,
+        remote_auth_configured,
+        remote_url.as_deref(),
         &progress.json.next_commands,
     );
 
@@ -285,9 +292,9 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
     let needs_push = unpushed_commit_count > 0;
     // Mounts are always remote-backed: cfg.owner/cfg.repo/cfg.remote_url are always
     // Some, so a mount always has a configured remote.
-    let can_finish = can_finish(&progress_state, branch.as_deref(), false, true);
+    let can_finish = can_finish(&progress_state, branch.as_deref(), false, true, true);
     let finish_eligible = can_finish;
-    let blocking_reason = blocking_reason(&progress_state, branch.as_deref(), false, true);
+    let blocking_reason = blocking_reason(&progress_state, branch.as_deref(), false, true, true);
 
     Ok(AgentWorkState {
         context: WorkContext::Mount,
@@ -373,10 +380,21 @@ fn checkout_next_commands(
     local_work_commit_count: usize,
     unpushed_commit_count: usize,
     remote_configured: bool,
+    remote_auth_configured: bool,
+    remote_url: Option<&str>,
     progress_next_commands: &[String],
 ) -> Vec<String> {
     if in_progress {
         progress_next_commands.to_vec()
+    } else if remote_configured && !remote_auth_configured {
+        let mut commands = vec![format!(
+            "oak login -r {}",
+            remote_url.unwrap_or("https://oak.space")
+        )];
+        if dirty {
+            commands.push("oak commit".to_string());
+        }
+        commands
     } else if finish_eligible
         && remote_configured
         && (dirty || needs_push || unpushed_commit_count > 0)
@@ -462,8 +480,16 @@ fn can_finish(
     branch_name: Option<&str>,
     needs_pull: bool,
     remote_configured: bool,
+    remote_auth_configured: bool,
 ) -> bool {
-    blocking_reason(progress_state, branch_name, needs_pull, remote_configured).is_none()
+    blocking_reason(
+        progress_state,
+        branch_name,
+        needs_pull,
+        remote_configured,
+        remote_auth_configured,
+    )
+    .is_none()
 }
 
 fn blocking_reason(
@@ -471,6 +497,7 @@ fn blocking_reason(
     branch_name: Option<&str>,
     needs_pull: bool,
     remote_configured: bool,
+    remote_auth_configured: bool,
 ) -> Option<String> {
     if progress_state.in_progress {
         return Some(
@@ -491,10 +518,23 @@ fn blocking_reason(
     if !remote_configured {
         return Some("no_remote_configured".to_string());
     }
+    if !remote_auth_configured {
+        return Some("auth_missing".to_string());
+    }
     if needs_pull {
         return Some("needs_pull".to_string());
     }
     None
+}
+
+fn finish_auth_configured(repo: &dyn oak_core::Repository, remote: &str) -> bool {
+    std::env::var("OAK_API_KEY").is_ok()
+        || repo
+            .get_metadata(MetadataKey::ApiKey)
+            .ok()
+            .flatten()
+            .is_some()
+        || commands::credentials::get_token_for_server(remote).is_some()
 }
 
 #[derive(Deserialize)]
