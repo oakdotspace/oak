@@ -164,23 +164,39 @@ impl Manifest {
     /// the result with [`detect_renames_by_content`] — that pass needs blob
     /// content, which a pure manifest-level diff doesn't have.
     pub fn diff_with_renames(&self, other: &Manifest, _config: &RenameConfig) -> Vec<FileChange> {
+        self.diff_entries_with_renames(&other.entries)
+    }
+
+    /// Compare with a set of entries without first constructing a full
+    /// [`Manifest`] for them.
+    ///
+    /// This is useful for status-like callers that already resolved the working
+    /// tree to manifest entries and only need the change set. It avoids sorting
+    /// and hashing the entire new tree before diffing, while preserving the same
+    /// exact-hash rename behavior as [`Manifest::diff_with_renames`].
+    pub fn diff_entries_with_renames(&self, other_entries: &[ManifestEntry]) -> Vec<FileChange> {
         let mut changes = Vec::new();
         let mut deleted: Vec<(&str, &ManifestEntry)> = Vec::new();
         let mut added: Vec<(&str, &ManifestEntry)> = Vec::new();
 
-        // Build lookup maps
+        // Build one lookup map for the old manifest, then classify each current
+        // entry as added/modified while recording seen paths. The older
+        // implementation also built a full new-manifest path map; status callers
+        // already have the current entries, so that extra map and full-manifest
+        // construction are avoidable.
         let self_map: HashMap<&str, &ManifestEntry> =
             self.entries.iter().map(|e| (e.path.as_str(), e)).collect();
-        let other_map: HashMap<&str, &ManifestEntry> =
-            other.entries.iter().map(|e| (e.path.as_str(), e)).collect();
+        let mut seen_other: HashSet<&str> = HashSet::with_capacity(other_entries.len());
 
-        // Find removed and modified files
-        for (path, entry) in &self_map {
-            match other_map.get(path) {
+        // Find added and modified files.
+        for other_entry in other_entries {
+            let path = other_entry.path.as_str();
+            seen_other.insert(path);
+            match self_map.get(path) {
                 None => {
-                    deleted.push((path, entry));
+                    added.push((path, other_entry));
                 }
-                Some(other_entry) => {
+                Some(entry) => {
                     if entry.blob_hash != other_entry.blob_hash || entry.mode != other_entry.mode {
                         changes.push(FileChange {
                             path: path.to_string(),
@@ -196,12 +212,14 @@ impl Manifest {
             }
         }
 
-        // Find added files
-        for (path, entry) in &other_map {
-            if !self_map.contains_key(path) {
-                added.push((path, entry));
+        // Find removed files.
+        for entry in &self.entries {
+            let path = entry.path.as_str();
+            if !seen_other.contains(path) {
+                deleted.push((path, entry));
             }
         }
+        added.sort_by(|(a, _), (b, _)| a.cmp(b));
 
         // Rename detection: exact blob hash matches only. Rename-with-edit
         // is recovered later by detect_renames_by_content, which has access
@@ -1186,6 +1204,72 @@ mod tests {
         assert!(changes
             .iter()
             .any(|c| c.path == "new/added.txt" && c.change_type == ChangeType::Added));
+    }
+
+    #[test]
+    fn test_manifest_diff_entries_matches_manifest_diff_without_new_manifest() {
+        let unchanged = hash_string("unchanged");
+        let edited_old = hash_string("old");
+        let edited_new = hash_string("new");
+        let renamed = hash_string("renamed");
+        let old = Manifest::new(vec![
+            ManifestEntry {
+                path: "a.txt".to_string(),
+                blob_hash: unchanged.clone(),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "b.txt".to_string(),
+                blob_hash: edited_old,
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "gone.txt".to_string(),
+                blob_hash: hash_string("gone"),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "old-name.txt".to_string(),
+                blob_hash: renamed.clone(),
+                mode: FileMode::Regular,
+            },
+        ]);
+        let scanned_entries = vec![
+            ManifestEntry {
+                path: "new-name.txt".to_string(),
+                blob_hash: renamed,
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "added.txt".to_string(),
+                blob_hash: hash_string("added"),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "b.txt".to_string(),
+                blob_hash: edited_new,
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "a.txt".to_string(),
+                blob_hash: unchanged,
+                mode: FileMode::Regular,
+            },
+        ];
+        let new = Manifest::new(scanned_entries.clone());
+
+        let expected = old.diff(&new);
+        let actual = old.diff_entries_with_renames(&scanned_entries);
+        assert_eq!(
+            expected
+                .iter()
+                .map(|c| (&c.path, c.change_type, c.old_path.as_deref()))
+                .collect::<Vec<_>>(),
+            actual
+                .iter()
+                .map(|c| (&c.path, c.change_type, c.old_path.as_deref()))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

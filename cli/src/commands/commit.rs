@@ -1110,12 +1110,10 @@ fn compute_changes_inner(
         scan_working_dir_for_changes(work_tree, work_tree, repo, &ignore)?
     };
 
-    let new_manifest = Manifest::new(scan.entries);
-
     // Compute file changes. Same two-pass logic as commit: exact-hash
     // renames here, then content-similarity to catch rename-with-edit.
     let activity = output::activity("Comparing against HEAD...");
-    let mut changes = old_manifest.diff(&new_manifest);
+    let mut changes = old_manifest.diff_entries_with_renames(&scan.entries);
     activity.set_message("Checking rename candidates...");
     detect_renames_by_content(
         &mut changes,
