@@ -147,6 +147,9 @@ mod tests {
 
         let err = resolve(temp.path()).unwrap_err();
 
-        assert!(matches!(err, OakError::RepoNotFound), "unexpected error: {err}");
+        assert!(
+            matches!(err, OakError::RepoNotFound),
+            "unexpected error: {err}"
+        );
     }
 }

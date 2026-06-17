@@ -1696,7 +1696,9 @@ mod tests {
 
         assert_eq!(linked, ("oak".to_string(), "benchmarks".to_string()));
         assert_eq!(
-            repo.get_metadata(MetadataKey::RepoOwner).unwrap().as_deref(),
+            repo.get_metadata(MetadataKey::RepoOwner)
+                .unwrap()
+                .as_deref(),
             Some("oak")
         );
         assert_eq!(
