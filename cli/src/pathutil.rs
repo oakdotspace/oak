@@ -58,5 +58,59 @@ fn canonicalize_lenient(p: &Path) -> PathBuf {
             return c.join(leaf);
         }
     }
-    p.to_path_buf()
+    normalize_lexically(p)
+}
+
+fn normalize_lexically(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in p.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repo_relative_str;
+
+    #[test]
+    fn repo_relative_str_rejects_escape_through_missing_parent() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+
+        let err = repo_relative_str(&root, &root, "missing-parent/../../outside-the-repo.txt")
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("not inside the repository"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_relative_str_rejects_escape_through_symlink_parent() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let outside_dir = temp.path().join("outside-dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        symlink(&outside_dir, root.join("link")).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let err = repo_relative_str(&root, &root, "link/../outside-the-repo.txt").unwrap_err();
+
+        assert!(
+            err.to_string().contains("not inside the repository"),
+            "unexpected error: {err}"
+        );
+    }
 }
