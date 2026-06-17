@@ -1919,9 +1919,7 @@ fn main() {
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json && compact {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak status --json --compact` is not supported inside mounts yet; use `oak agent state --json --compact` or `oak status --porcelain`".to_string(),
-                    ))
+                    commands::mount::status_compact_json(&dest)
                 } else if json {
                     commands::mount::status_json(&dest)
                 } else if porcelain || short {

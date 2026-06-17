@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Output};
 
 use oak_cli::commands::mount;
 use oak_cli::output;
@@ -32,6 +33,28 @@ fn isolated_root() {
     let temp = TempDir::new().expect("temp dir for mounts root");
     mount::state::set_mounts_root(temp.path().to_path_buf());
     std::mem::forget(temp); // keep the dir alive for the test's duration
+}
+
+fn oak_with_mounts_root(dir: &Path, args: &[&str], mounts_root: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(args)
+        .current_dir(dir)
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_AUTHOR", "tester")
+        .env("OAK_MOUNTS_ROOT", mounts_root)
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("oak binary should run")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 /// Build a mount state dir for `dest`, with one base file `README.md` whose
@@ -765,6 +788,26 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     assert_eq!(status["progress_state"]["in_progress"], false);
 
     output::begin_capture();
+    mount::status_compact_json(dest).unwrap();
+    let compact: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(compact["schema_version"], 1);
+    assert_eq!(compact["dirty"], true);
+    assert_eq!(compact["change_count"], 1);
+    assert_eq!(compact["change_counts"]["modified"], 1);
+    assert_eq!(compact["changes"][0]["path"], "README.md");
+    assert_eq!(compact["changes"][0]["status"], "modified");
+    assert_eq!(
+        compact["mount"]["virtual_branch"],
+        status["mount"]["virtual_branch"]
+    );
+    assert_eq!(compact["mount"]["dirty_overlay"]["modified_or_created"], 1);
+    assert!(compact.get("dirty_overlay").is_none());
+    assert!(
+        compact.get("progress_state").is_none(),
+        "idle compact mount status should omit default progress_state"
+    );
+
+    output::begin_capture();
     mount::status_porcelain(dest).unwrap();
     let porcelain = output::end_capture();
     assert!(porcelain.contains("M README.md"), "porcelain: {porcelain}");
@@ -860,6 +903,32 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
         .as_str()
         .unwrap()
         .contains("not supported inside mounts"));
+}
+
+#[test]
+fn cli_status_json_compact_routes_inside_mount() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    dirty_readme(&state_dir);
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    let out = oak_with_mounts_root(dest, &["status", "--json", "--compact"], &mounts_root);
+    assert!(
+        out.status.success(),
+        "status --json --compact failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be compact JSON");
+
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["dirty"], true);
+    assert_eq!(json["change_count"], 1);
+    assert_eq!(json["change_counts"]["modified"], 1);
+    assert_eq!(json["changes"][0]["path"], "README.md");
+    assert_eq!(json["mount"]["repo"]["spec"], "oak/myrepo");
+    assert!(stderr(&out).is_empty(), "stderr should be empty");
 }
 
 #[tokio::test(flavor = "current_thread")]

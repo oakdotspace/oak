@@ -1165,6 +1165,14 @@ struct MountStatusJson {
 }
 
 #[derive(Debug, Serialize)]
+struct MountStatusCompactMountJson {
+    #[serde(flatten)]
+    context: MountContextJson,
+    dirty_overlay: DirtyOverlayJson,
+    unpushed_commit_count: usize,
+}
+
+#[derive(Debug, Serialize)]
 struct MountInfoJson {
     branch: Option<String>,
     branch_description: Option<String>,
@@ -1251,6 +1259,46 @@ pub(crate) fn overlay_status_changes(overlay: &OverlayMeta) -> Vec<output::Statu
     changes
 }
 
+fn overlay_status_changes_for_compact(
+    overlay: &OverlayMeta,
+    head_manifest: Option<&Manifest>,
+) -> Vec<output::StatusChangeJson> {
+    let mut changes = Vec::new();
+    let mut dirty: Vec<_> = overlay.dirty.keys().cloned().collect();
+    dirty.sort();
+    for path in dirty {
+        let status = if head_manifest.is_some_and(|manifest| manifest.get(&path).is_some()) {
+            "modified"
+        } else {
+            "added"
+        };
+        changes.push(output::StatusChangeJson {
+            path,
+            status: status.to_string(),
+            old_path: None,
+        });
+    }
+    let mut deleted = overlay.deletions.clone();
+    deleted.sort();
+    for path in deleted {
+        changes.push(output::StatusChangeJson {
+            path,
+            status: "deleted".to_string(),
+            old_path: None,
+        });
+    }
+    let mut renamed: Vec<_> = overlay.renames.iter().collect();
+    renamed.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    for (old, new) in renamed {
+        changes.push(output::StatusChangeJson {
+            path: new.clone(),
+            status: "renamed".to_string(),
+            old_path: Some(old.clone()),
+        });
+    }
+    changes
+}
+
 fn overlay_status_porcelain(overlay: &OverlayMeta) {
     let mut dirty: Vec<_> = overlay.dirty.keys().cloned().collect();
     dirty.sort();
@@ -1308,6 +1356,19 @@ pub(crate) fn branch_snapshot(
         head,
         branch.as_ref().map(|b| b.status.as_str().to_string()),
     ))
+}
+
+fn head_manifest_for_mount(
+    cache: &SqliteRepository,
+    cfg: &MountConfig,
+) -> Result<Option<Manifest>> {
+    let Some(head) = cache.get_branch_head(&cfg.virtual_branch)? else {
+        return Ok(None);
+    };
+    let Some(commit) = cache.get_commit(&head)? else {
+        return Ok(None);
+    };
+    cache.get_manifest(&commit.manifest_hash)
 }
 
 fn mount_end_force_command(dest: &Path) -> String {
@@ -1514,6 +1575,53 @@ pub fn status_json(dest: &Path) -> Result<()> {
         mount: mount_context_json(&cfg),
         dirty_overlay,
         unpushed_commit_count: state::unpushed_commit_count(&state_dir),
+    })
+}
+
+pub fn status_compact_json(dest: &Path) -> Result<()> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let overlay = load_overlay_meta(&state_dir)?;
+    let dirty_overlay = dirty_overlay_json(&overlay);
+    let progress_state = mount_progress_state(&state_dir)?;
+    let (branch, _branch_description, parent, head, branch_status) = branch_snapshot(&cache, &cfg)?;
+    let head_manifest = head_manifest_for_mount(&cache, &cfg)?;
+    let changes = overlay_status_changes_for_compact(&overlay, head_manifest.as_ref());
+    let counts = output::status_change_counts(&changes);
+    let change_count = changes.len();
+    let changes_omitted = change_count.saturating_sub(output::COMPACT_CHANGE_LIMIT);
+    let changes_truncated = changes_omitted > 0;
+    let mut recommended_next_commands = Vec::new();
+    if changes_truncated {
+        recommended_next_commands.push("oak status --json".to_string());
+        recommended_next_commands.push("oak status --porcelain".to_string());
+    }
+    let unpushed_commit_count = state::unpushed_commit_count(&state_dir);
+
+    output::print_json(&output::StatusCompactJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        branch,
+        parent,
+        head,
+        branch_status,
+        dirty: change_count > 0,
+        change_count,
+        change_counts: counts,
+        changes: changes
+            .into_iter()
+            .take(output::COMPACT_CHANGE_LIMIT)
+            .collect(),
+        changes_omitted,
+        changes_truncated,
+        merge_in_progress: false,
+        sync_in_progress: progress_state.in_progress,
+        progress_state,
+        recommended_next_commands,
+        mount: Some(serde_json::json!(MountStatusCompactMountJson {
+            context: mount_context_json(&cfg),
+            dirty_overlay,
+            unpushed_commit_count,
+        })),
     })
 }
 

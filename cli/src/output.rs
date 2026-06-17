@@ -487,6 +487,8 @@ pub struct StatusCompactJson {
     pub progress_state: ProgressStateJson,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recommended_next_commands: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Serialize)]

@@ -813,14 +813,27 @@ mod tests {
 
     #[test]
     fn checkout_next_commands_recommend_pull_for_clean_needs_pull() {
-        let commands = checkout_next_commands(false, false, false, true, false, 0, 0, true, &[]);
+        let commands = checkout_next_commands(
+            false,
+            false,
+            false,
+            true,
+            false,
+            0,
+            0,
+            true,
+            true,
+            None,
+            &[],
+        );
 
         assert_eq!(commands, vec!["oak pull"]);
     }
 
     #[test]
     fn checkout_next_commands_checkpoint_dirty_tree_before_pull() {
-        let commands = checkout_next_commands(false, false, true, true, false, 0, 0, true, &[]);
+        let commands =
+            checkout_next_commands(false, false, true, true, false, 0, 0, true, true, None, &[]);
 
         assert_eq!(commands, vec!["oak commit", "oak pull"]);
     }
