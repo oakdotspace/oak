@@ -574,12 +574,12 @@ fn release_base_url() -> String {
         .unwrap_or_else(|| "https://oak.space".to_string())
 }
 
-/// Fetch the app zip from `/api/releases/<version>/darwin-mounter` and verify it
-/// against the server-published SHA-256. The app zip carries no minisig (only
-/// the CLI binaries are minisign-signed), so SHA-256 over HTTPS is the integrity
-/// check — the same one `install.sh` performs.
+/// Fetch the app zip from `/api/releases/<version>/darwin-mounter` and verify
+/// its minisign sidecar before installing. SHA-256 is still checked as a
+/// corruption guard, but authenticity comes from the release signing key.
 #[cfg(target_os = "macos")]
 async fn download_mounter_zip(base: &str, version: &str) -> Result<Vec<u8>> {
+    use crate::commands::upgrade::{verify_release_signature, RELEASE_PUBKEY};
     use sha2::{Digest, Sha256};
 
     let client = crate::http::api_client();
@@ -604,6 +604,24 @@ async fn download_mounter_zip(base: &str, version: &str) -> Result<Vec<u8>> {
         .await
         .map_err(|e| OakError::Http(e.to_string()))?
         .to_vec();
+
+    let sig_resp = client
+        .get(format!("{zip_url}/minisig"))
+        .header("user-agent", &ua)
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !sig_resp.status().is_success() {
+        return Err(OakError::Server(format!(
+            "Oak Mount app {version} has no release signature (HTTP {}) — refusing to install untrusted bytes.",
+            sig_resp.status()
+        )));
+    }
+    let signature = sig_resp
+        .text()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    verify_release_signature(RELEASE_PUBKEY, &signature, &bytes)?;
 
     // Pull the published checksum and compare. Refuse to install if we can't
     // get a well-formed checksum — better to fail closed than install unverified
@@ -688,6 +706,9 @@ fn install_mounter_app(zip_bytes: &[u8]) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     #[test]
     fn protected_dirs_are_recognized() {
         let Some(home) = dirs::home_dir() else {
@@ -723,5 +744,51 @@ mod tests {
             None
         );
         assert_eq!(protected_dir_label(Path::new("/tmp/oakmnt")), None);
+    }
+
+    #[tokio::test]
+    async fn mounter_download_rejects_missing_minisig() {
+        let server = MockServer::start().await;
+        let version = "v9.9.9";
+        Mock::given(method("GET"))
+            .and(path(format!("/api/releases/{version}/{MOUNTER_PLATFORM}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fake app zip"))
+            .mount(&server)
+            .await;
+
+        let err = download_mounter_zip(&server.uri(), version)
+            .await
+            .expect_err("missing minisig must fail closed");
+
+        assert!(
+            err.to_string().contains("has no release signature"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mounter_download_rejects_malformed_minisig() {
+        let server = MockServer::start().await;
+        let version = "v9.9.9";
+        let release_path = format!("/api/releases/{version}/{MOUNTER_PLATFORM}");
+        Mock::given(method("GET"))
+            .and(path(release_path.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fake app zip"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{release_path}/minisig")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not a signature"))
+            .mount(&server)
+            .await;
+
+        let err = download_mounter_zip(&server.uri(), version)
+            .await
+            .expect_err("malformed minisig must fail closed");
+
+        assert!(
+            err.to_string().contains("Malformed release signature"),
+            "unexpected error: {err}"
+        );
     }
 }

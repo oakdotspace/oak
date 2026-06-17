@@ -23,12 +23,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// generate a new keypair, update `MINISIGN_SECKEY`, and ship a normal signed
 /// release with the new value here — clients on the old binary keep verifying
 /// against the old key until they upgrade.
-const RELEASE_PUBKEY: &str = "RWQvvXyHZKQ0v5iV/R3Vb+kNbG+dz2Ttu+OWJ493mIhtaXRequka1FhR";
+pub(crate) const RELEASE_PUBKEY: &str = "RWQvvXyHZKQ0v5iV/R3Vb+kNbG+dz2Ttu+OWJ493mIhtaXRequka1FhR";
 
 /// Verify a minisign `signature` over `data` against `pubkey_b64` (the bare
 /// base64 line from a minisign `.pub` file). Returns an error if the key or
 /// signature is malformed or the signature doesn't match.
-fn verify_release_signature(pubkey_b64: &str, signature: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn verify_release_signature(
+    pubkey_b64: &str,
+    signature: &str,
+    data: &[u8],
+) -> Result<()> {
     let public_key = PublicKey::from_base64(pubkey_b64)
         .map_err(|e| OakError::Server(format!("Invalid release public key: {e}")))?;
     let sig = Signature::decode(signature)

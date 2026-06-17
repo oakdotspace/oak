@@ -22,7 +22,7 @@ GLIBC_VER ?= 2.31
 # different identity, or set empty to force-skip.
 SIGN_IDENTITY ?= 981A6F2BB57517E4CA6A4F80CF3D1693F0F5191F
 
-# Release-binary signing (minisign). MINISIGN_SECKEY is the path to the minisign
+# Release-artifact signing (minisign). MINISIGN_SECKEY is the path to the minisign
 # secret key that signs EVERY release binary (all platforms, not just macOS).
 # Its public counterpart is baked into the CLI as RELEASE_PUBKEY in
 # src/commands/upgrade.rs, so `oak upgrade` verifies downloads against a key
@@ -205,23 +205,23 @@ build-release-linux:
 	cp target/aarch64-unknown-linux-gnu/release/oak target/releases/oak-linux-arm64
 	@echo "Verify the binaries do not hard-link libfuse:  ldd target/releases/oak-linux-x86_64 | grep -i fuse  (expect no output)"
 
-# minisign-sign every release binary in target/releases/, writing a
-# <binary>.minisig sidecar next to each. Run automatically at the end of
-# build-release-all; also runnable standalone to re-sign. No-op with a warning
-# when MINISIGN_SECKEY is unset.
+# minisign-sign every release artifact in target/releases/ that clients verify
+# directly, writing a <artifact>.minisig sidecar next to each. Run automatically
+# at the end of build-release-all; also runnable standalone to re-sign. No-op
+# with a warning when MINISIGN_SECKEY is unset.
 sign-release:
 	@if [ -z "$(MINISIGN_SECKEY)" ]; then \
-		echo "Warning: MINISIGN_SECKEY not set — release binaries are UNSIGNED. 'oak upgrade' will refuse them. Set MINISIGN_SECKEY=<path-to-.key> to sign."; \
+		echo "Warning: MINISIGN_SECKEY not set — release artifacts are UNSIGNED. 'oak upgrade' and first-run 'oak mount' installs will refuse them. Set MINISIGN_SECKEY=<path-to-.key> to sign."; \
 	else \
 		command -v $(MINISIGN) >/dev/null || { echo "Error: '$(MINISIGN)' not found (try 'brew install minisign') but MINISIGN_SECKEY is set."; exit 1; }; \
 		[ -f "$(MINISIGN_SECKEY)" ] || { echo "Error: MINISIGN_SECKEY '$(MINISIGN_SECKEY)' does not exist."; exit 1; }; \
-		for b in oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64; do \
-			[ -f "target/releases/$$b" ] || continue; \
-			echo "Signing $$b (minisign)..."; \
+		for artifact in oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64 OakMount.zip; do \
+			[ -f "target/releases/$$artifact" ] || continue; \
+			echo "Signing $$artifact (minisign)..."; \
 			if [ -n "$(MINISIGN_PASSWORD)" ]; then \
-				printf '%s\n' "$(MINISIGN_PASSWORD)" | $(MINISIGN) -S -s "$(MINISIGN_SECKEY)" -m "target/releases/$$b" -x "target/releases/$$b.minisig" || exit 1; \
+				printf '%s\n' "$(MINISIGN_PASSWORD)" | $(MINISIGN) -S -s "$(MINISIGN_SECKEY)" -m "target/releases/$$artifact" -x "target/releases/$$artifact.minisig" || exit 1; \
 			else \
-				$(MINISIGN) -S -s "$(MINISIGN_SECKEY)" -m "target/releases/$$b" -x "target/releases/$$b.minisig" || exit 1; \
+				$(MINISIGN) -S -s "$(MINISIGN_SECKEY)" -m "target/releases/$$artifact" -x "target/releases/$$artifact.minisig" || exit 1; \
 			fi; \
 		done; \
 		echo "minisign signatures written (*.minisig)."; \
@@ -246,7 +246,7 @@ notarize-mac:
 	@rm -f target/releases/oak-darwin-notarize.zip
 	@echo "Notarization done. (Bare CLI binaries can't be stapled; the ticket is registered with Apple online.)"
 
-# Upload release binaries to the Oak server.
+# Upload signed release artifacts to the Oak server.
 # Usage: make upload-release VERSION=v0.94.0 OAK_URL=https://oak.space OAK_ADMIN_API_KEY=your-key
 # Set REQUIRE_MOUNTER=1 to fail (instead of warn) when target/releases/OakMount.zip
 # is absent — CI passes it when the macOS app job actually built the zip.
@@ -260,7 +260,7 @@ upload-release:
 			echo "Uploading $$platform..."; \
 			sig_arg=""; \
 			if [ -f "$$binary.minisig" ]; then sig_arg="-F minisig=@$$binary.minisig"; \
-			else echo "  (no $$binary.minisig — uploading unsigned; oak upgrade will refuse it)"; fi; \
+			else echo "Error: $$binary.minisig not found — 'oak upgrade' will refuse unsigned release binaries."; exit 1; fi; \
 			curl -X POST "$$OAK_URL/api/releases" \
 				-H "Authorization: Bearer $(OAK_ADMIN_API_KEY)" \
 				-F "version=$(VERSION)" \
@@ -278,7 +278,8 @@ upload-release:
 	if [ -f "$$mounter" ]; then \
 		echo "Uploading darwin-mounter (Oak Mount.app)..."; \
 		sig_arg=""; \
-		if [ -f "$$mounter.minisig" ]; then sig_arg="-F minisig=@$$mounter.minisig"; fi; \
+		if [ -f "$$mounter.minisig" ]; then sig_arg="-F minisig=@$$mounter.minisig"; \
+		else echo "Error: $$mounter.minisig not found — first-run 'oak mount' installs will refuse unsigned app zips."; exit 1; fi; \
 		curl -X POST "$$OAK_URL/api/releases" \
 			-H "Authorization: Bearer $(OAK_ADMIN_API_KEY)" \
 			-F "version=$(VERSION)" \

@@ -103,9 +103,8 @@ fuser = { version = "0.15", default-features = false }
 # libSystem, no crate needed).
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "0.6" }
-# Verify the downloaded "Oak Mounter" app zip against the SHA-256 the release
-# server publishes (the macOS auto-install path in mount/fskit; the app zip
-# carries no minisig — only the CLI binaries are minisign-signed).
+# Corruption guard for the downloaded "Oak Mounter" app zip after the macOS
+# auto-install path verifies the release minisig.
 sha2 = "0.10"
 
 # Microsoft's Rust bindings for the Win32 ProjFS API. Pulled in only on
