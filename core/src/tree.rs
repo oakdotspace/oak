@@ -209,7 +209,13 @@ pub fn validate_entry_name(name: &str) -> Result<()> {
 /// that can't be tree entry names — including `..`, which would otherwise
 /// escape the root when the path is materialized.
 pub fn validate_tree_path(path: &str) -> Result<()> {
-    for component in normalize_path(path).split('/').filter(|c| !c.is_empty()) {
+    let normalized = normalize_path(path);
+    if normalized.is_empty() {
+        return Err(OakError::InvalidPath(format!(
+            "cannot track {path:?}: path is empty"
+        )));
+    }
+    for component in normalized.split('/').filter(|c| !c.is_empty()) {
         if let Some(problem) = entry_name_problem(component) {
             return Err(OakError::InvalidPath(format!(
                 "cannot track {path:?}: {problem}"
@@ -833,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn build_tree_skips_empty_paths() {
+    fn build_tree_rejects_empty_paths_without_silently_dropping_entries() {
         let entries = vec![
             ManifestEntry {
                 path: "".to_string(),
@@ -842,11 +848,13 @@ mod tests {
             },
             entry("real.txt", "real"),
         ];
-        let built = build_tree(&entries).unwrap();
-        let mut fetch = fetcher(built.trees);
-        let flat = flatten_tree(&built.root_hash, &mut fetch).unwrap();
-        assert_eq!(flat.len(), 1);
-        assert_eq!(flat[0].path, "real.txt");
+
+        let err = build_tree(&entries).unwrap_err();
+
+        assert!(
+            err.to_string().contains("path is empty"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -907,6 +915,9 @@ mod tests {
     #[test]
     fn build_tree_rejects_forbidden_components() {
         for path in [
+            "",
+            "/",
+            "///",
             "dir/a\nb.txt",
             "a\tb/file.txt",
             "a\0b",
