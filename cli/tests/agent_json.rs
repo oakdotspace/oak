@@ -1705,7 +1705,7 @@ async fn remote_branch_list_show_diff_review_do_not_switch_checkout() {
         .unwrap());
     assert_eq!(
         review["recommended_next_commands"],
-        serde_json::json!(["oak switch remote-feature", "oak merge"])
+        serde_json::json!(["oak switch remote-feature --clean", "oak merge"])
     );
     assert_eq!(current_branch(dir), original_branch);
     assert_eq!(
@@ -2985,6 +2985,12 @@ async fn remote_branch_triage_json_does_not_switch_checkout() {
     assert_eq!(rows[0]["branch"], "remote-feature");
     assert!(rows[0]["merge_allowed"].as_bool() == Some(false));
     assert_eq!(current_branch(dir), original_branch);
+
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "remote batch triage should fetch the branch list once instead of once per branch"
+    );
 }
 
 #[test]

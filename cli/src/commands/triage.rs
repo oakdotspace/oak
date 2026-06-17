@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -7,7 +8,7 @@ use oak_core::{
 };
 use serde::Serialize;
 
-use crate::commands::branch::{fetch_remote_branches, RemoteIdentity};
+use crate::commands::branch::{fetch_remote_branches, RemoteBranchData, RemoteIdentity};
 use crate::commands::review::{branch_triage_evidence, BranchComparison, MergePreviewJson};
 use crate::output;
 
@@ -573,7 +574,7 @@ pub async fn remote_branch_triage_json(
     let ctx = crate::resolve::resolve(path)?;
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     let remote = RemoteIdentity::from_repo(&repo)?;
-    let remote_branches = fetch_remote_branches(&remote).await?;
+    let mut remote_branches = fetch_remote_branches(&remote).await?;
     let mut branches: Vec<(String, Option<String>)> = remote_branches
         .iter()
         .filter(|branch| branch.name != against)
@@ -593,17 +594,30 @@ pub async fn remote_branch_triage_json(
     }
 
     let analyze_count = limit.unwrap_or(branches.len());
+    let branches_to_prepare: Vec<String> = branches
+        .iter()
+        .take(analyze_count)
+        .map(|(branch, _head)| branch.clone())
+        .collect();
+    let prepare_errors = prepare_remote_branches_for_triage(
+        &repo,
+        &remote,
+        &mut remote_branches,
+        &branches_to_prepare,
+        against,
+    )
+    .await;
+
     let mut rows = Vec::new();
     for (index, (branch_name, head)) in branches.iter().enumerate() {
         if index < analyze_count {
-            if let Err(error) =
-                prepare_remote_branch_for_triage(&repo, &remote, branch_name, against).await
-            {
+            if let Some(error) = prepare_errors.get(branch_name) {
                 rows.push(deferred_row(
                     branch_name,
                     head.clone(),
                     None,
                     analysis_depth,
+                    true,
                     true,
                     vec![format!("remote_prepare_failed: {error}")],
                 ));
@@ -616,6 +630,7 @@ pub async fn remote_branch_triage_json(
                     head.clone(),
                     None,
                     analysis_depth,
+                    true,
                     false,
                     vec![format!("analysis_failed: {error}")],
                 )),
@@ -626,6 +641,7 @@ pub async fn remote_branch_triage_json(
                 head.clone(),
                 None,
                 analysis_depth,
+                true,
                 true,
                 vec!["analysis_deferred_by_limit".to_string()],
             ));
@@ -674,6 +690,7 @@ fn analyze_branch_rows(
                     head.clone(),
                     None,
                     analysis_depth,
+                    remote,
                     false,
                     vec![format!("analysis_failed: {error}")],
                 )),
@@ -684,6 +701,7 @@ fn analyze_branch_rows(
                 head.clone(),
                 None,
                 analysis_depth,
+                remote,
                 true,
                 vec!["analysis_deferred_by_limit".to_string()],
             ));
@@ -706,6 +724,7 @@ fn analyze_one_branch(
             None,
             None,
             analysis_depth,
+            remote,
             true,
             vec!["analysis_deferred_by_limit".to_string()],
         ));
@@ -756,9 +775,11 @@ fn deferred_row(
     branch_head: Option<String>,
     against_head: Option<String>,
     analysis_depth: AnalysisDepth,
+    remote: bool,
     limit_deferred: bool,
     missing_data: Vec<String>,
 ) -> BranchTriageRow {
+    let remote_flag = if remote { " --remote" } else { "" };
     BranchTriageRow {
         branch: branch.to_string(),
         branch_head,
@@ -792,7 +813,9 @@ fn deferred_row(
             changed_file_count: 0,
             changed_paths_sample: Vec::new(),
         },
-        next_detail_command: format!("oak branch review {branch} --merge-preview --json"),
+        next_detail_command: format!(
+            "oak branch review {branch}{remote_flag} --merge-preview --json"
+        ),
         missing_data,
         deferred: Some(true),
     }
@@ -829,49 +852,110 @@ fn status_filter(status: Option<&str>, branch_status: BranchStatus) -> bool {
     }
 }
 
-async fn prepare_remote_branch_for_triage(
+async fn prepare_remote_branches_for_triage(
     repo: &SqliteRepository,
     remote: &RemoteIdentity,
-    branch: &str,
+    remote_branches: &mut [RemoteBranchData],
+    branches: &[String],
     against: &str,
-) -> Result<()> {
-    let mut branches = fetch_remote_branches(remote).await?;
-    let branch_head = branches
+) -> HashMap<String, String> {
+    let branch_heads: HashMap<String, Option<String>> = remote_branches
         .iter()
-        .find(|candidate| candidate.name == branch)
-        .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?
-        .head
-        .clone()
-        .ok_or_else(|| OakError::Server(format!("remote branch '{branch}' has no head")))?;
-    let against_head = branches
-        .iter()
-        .find(|candidate| candidate.name == against)
-        .and_then(|candidate| candidate.head.clone());
+        .map(|branch| (branch.name.clone(), branch.head.clone()))
+        .collect();
+    let mut errors = HashMap::new();
+    let mut heads = Vec::new();
 
-    let mut heads = vec![oak_core::Hash::from_hex(&branch_head)?];
-    if let Some(head) = against_head.as_deref() {
-        heads.push(oak_core::Hash::from_hex(head)?);
+    for branch in branches {
+        match branch_heads.get(branch) {
+            Some(Some(head)) => match oak_core::Hash::from_hex(head) {
+                Ok(hash) => heads.push(hash),
+                Err(error) => {
+                    errors.insert(branch.clone(), error.to_string());
+                }
+            },
+            Some(None) => {
+                errors.insert(
+                    branch.clone(),
+                    format!("remote branch '{branch}' has no head"),
+                );
+            }
+            None => {
+                errors.insert(branch.clone(), format!("Branch not found: {branch}"));
+            }
+        }
     }
-    crate::commands::blob_fetch::ensure_commits_local(
-        repo,
-        &remote.remote_url,
-        &remote.owner,
-        &remote.repo_name,
-        remote.token.as_deref(),
-        &heads,
-    )
-    .await?;
-    crate::commands::branch::store_remote_branch_metadata(repo, &mut branches, branch, None, None)?;
-    if against != branch && branches.iter().any(|candidate| candidate.name == against) {
-        crate::commands::branch::store_remote_branch_metadata(
+
+    if let Some(Some(head)) = branch_heads.get(against) {
+        match oak_core::Hash::from_hex(head) {
+            Ok(hash) => heads.push(hash),
+            Err(error) => {
+                for branch in branches {
+                    errors
+                        .entry(branch.clone())
+                        .or_insert_with(|| error.to_string());
+                }
+            }
+        }
+    }
+
+    heads.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    heads.dedup_by(|a, b| a.as_str() == b.as_str());
+
+    if !heads.is_empty() {
+        if let Err(error) = crate::commands::blob_fetch::ensure_commits_local(
             repo,
-            &mut branches,
+            &remote.remote_url,
+            &remote.owner,
+            &remote.repo_name,
+            remote.token.as_deref(),
+            &heads,
+        )
+        .await
+        {
+            let message = error.to_string();
+            for branch in branches {
+                errors
+                    .entry(branch.clone())
+                    .or_insert_with(|| message.clone());
+            }
+            return errors;
+        }
+    }
+
+    for branch in branches {
+        if errors.contains_key(branch) {
+            continue;
+        }
+        if let Err(error) = crate::commands::branch::store_remote_branch_metadata(
+            repo,
+            remote_branches,
+            branch,
+            None,
+            None,
+        ) {
+            errors.insert(branch.clone(), error.to_string());
+        }
+    }
+
+    if branch_heads.contains_key(against) {
+        if let Err(error) = crate::commands::branch::store_remote_branch_metadata(
+            repo,
+            remote_branches,
             against,
             None,
             None,
-        )?;
+        ) {
+            let message = error.to_string();
+            for branch in branches {
+                errors
+                    .entry(branch.clone())
+                    .or_insert_with(|| message.clone());
+            }
+        }
     }
-    Ok(())
+
+    errors
 }
 
 pub fn parse_analysis_depth(value: &str) -> Result<AnalysisDepth> {

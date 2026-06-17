@@ -280,7 +280,7 @@ pub fn branch_diff_json(
         files_identical_to_against: computed.identical,
         merge_lineage_evidence: lineage,
         caveats,
-        recommended_next_commands: branch_diff_recommendations(branch, against, diff_mode),
+        recommended_next_commands: branch_diff_recommendations(branch, against, false, diff_mode),
     })
 }
 
@@ -336,7 +336,7 @@ pub async fn remote_branch_diff_json(
         files_identical_to_against: computed.identical,
         merge_lineage_evidence: lineage,
         caveats,
-        recommended_next_commands: branch_diff_recommendations(branch, against, diff_mode),
+        recommended_next_commands: branch_diff_recommendations(branch, against, true, diff_mode),
     })
 }
 
@@ -860,7 +860,12 @@ fn review_recommendations(
         )];
     };
 
-    let mut commands = vec![format!("oak switch {branch}")];
+    let switch_command = if remote {
+        format!("oak switch {branch} --clean")
+    } else {
+        format!("oak switch {branch}")
+    };
+    let mut commands = vec![switch_command];
     match preview.clean {
         Some(true) => commands.push("oak merge".to_string()),
         Some(false) => {
@@ -1063,21 +1068,36 @@ fn predict_merge_against(
     })
 }
 
-fn branch_diff_recommendations(branch: &str, against: &str, diff_mode: DiffMode) -> Vec<String> {
+fn branch_diff_recommendations(
+    branch: &str,
+    against: &str,
+    remote: bool,
+    diff_mode: DiffMode,
+) -> Vec<String> {
+    let remote_flag = if remote { " --remote" } else { "" };
+    let switch_command = if remote {
+        format!("oak switch {branch} --clean")
+    } else {
+        format!("oak switch {branch}")
+    };
     let mut commands = vec![
-        format!("oak branch review {branch} --merge-preview --json"),
-        format!("oak switch {branch}"),
+        format!("oak branch review {branch}{remote_flag} --merge-preview --json"),
+        switch_command,
     ];
     if diff_mode != DiffMode::Tree {
         commands.insert(
             0,
-            format!("oak branch diff {branch} --against {against} --diff-mode tree --json"),
+            format!(
+                "oak branch diff {branch}{remote_flag} --against {against} --diff-mode tree --json"
+            ),
         );
     }
     if diff_mode != DiffMode::NetMerge {
         commands.insert(
             0,
-            format!("oak branch diff {branch} --against {against} --diff-mode net-merge --json"),
+            format!(
+                "oak branch diff {branch}{remote_flag} --against {against} --diff-mode net-merge --json"
+            ),
         );
     }
     commands
