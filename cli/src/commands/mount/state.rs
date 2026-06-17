@@ -272,7 +272,7 @@ pub fn pushed_head_path(state_dir: &Path) -> PathBuf {
 
 pub fn save_pushed_head(state_dir: &Path, head: &str) -> Result<()> {
     fs::create_dir_all(state_dir)?;
-    fs::write(pushed_head_path(state_dir), head)?;
+    crate::atomic_file::write_atomic(&pushed_head_path(state_dir), head)?;
     Ok(())
 }
 
@@ -410,7 +410,7 @@ pub fn save_config(state_dir: &Path, cfg: &MountConfig) -> Result<()> {
     fs::create_dir_all(state_dir)?;
     let txt = toml::to_string_pretty(cfg)
         .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
-    fs::write(config_path(state_dir), txt)?;
+    crate::atomic_file::write_atomic(&config_path(state_dir), txt)?;
     Ok(())
 }
 

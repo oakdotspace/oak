@@ -433,6 +433,11 @@ async fn get_single_repo(
 
     // Initialize local repo
     fs::create_dir_all(&oak_dir)?;
+    let clone_marker = oak_dir.join("CLONE_IN_PROGRESS");
+    fs::write(
+        &clone_marker,
+        "clone has not finished publishing refs and working tree\n",
+    )?;
 
     let db_path = oak_dir.join("oak.db");
     let repo = SqliteRepository::open(&db_path)?;
@@ -563,7 +568,9 @@ async fn get_single_repo(
     .inspect_err(|_| cleanup())?;
     drop(_fk_guard);
 
-    let commit_count = store_pull_response(&repo, &pull_resp).await?;
+    let commit_count = store_pull_response(&repo, &pull_resp)
+        .await
+        .inspect_err(|_| cleanup())?;
 
     // Create a fresh personal branch unique to this clone. The name is
     // `<author>-<rand6hex>` (see `init::default_local_branch_name`) so two
@@ -584,6 +591,7 @@ async fn get_single_repo(
             cleanup();
         })?;
     }
+    fs::remove_file(&clone_marker).inspect_err(|_| cleanup())?;
 
     output::success(&format!(
         "Cloned '{}/{}' with {} commit(s) into {}",

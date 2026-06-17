@@ -83,6 +83,13 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
     loop {
         let oak_dir = current.join(".oak");
         if oak_dir.exists() && home.as_deref() != Some(current) {
+            if oak_dir.join("CLONE_IN_PROGRESS").exists() {
+                return Err(OakError::Server(format!(
+                    "Oak clone at {} was interrupted before it finished publishing a usable repository. \
+                     Remove this directory and re-run `oak clone`.",
+                    current.display()
+                )));
+            }
             return Ok(RepoContext {
                 oak_dir,
                 work_tree: current.to_path_buf(),
@@ -108,5 +115,27 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
             Some(p) if p != current => current = p,
             _ => return Err(OakError::RepoNotFound),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve;
+
+    #[test]
+    fn interrupted_clone_marker_refuses_repo_resolution() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        std::fs::create_dir(&oak_dir).unwrap();
+        std::fs::write(oak_dir.join("CLONE_IN_PROGRESS"), "still cloning\n").unwrap();
+
+        let err = resolve(temp.path()).unwrap_err();
+
+        assert!(
+            err.to_string().contains("clone")
+                && err.to_string().contains("interrupted")
+                && err.to_string().contains("re-run `oak clone`"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -471,6 +471,33 @@ impl SqliteRepository {
         }
     }
 
+    /// Begin a normal durable write transaction.
+    ///
+    /// Unlike [`Self::bulk_begin`], this deliberately leaves SQLite's
+    /// durability pragmas alone. Use it for small publication steps where the
+    /// caller needs many repository setters to become observable as one unit.
+    pub fn write_txn_begin(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Commit a transaction opened with [`Self::write_txn_begin`].
+    pub fn write_txn_commit(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("COMMIT;")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Roll back a transaction opened with [`Self::write_txn_begin`].
+    pub fn write_txn_rollback(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+    }
+
     /// Create an in-memory repository (for testing)
     #[cfg(test)]
     pub fn in_memory() -> Result<Self> {
@@ -1186,8 +1213,11 @@ impl Repository for SqliteRepository {
     fn put_tree(&self, entries: Vec<ManifestEntry>) -> Result<Hash> {
         let built = crate::build_tree(&entries)?;
         let mut conn = self.conn.lock().unwrap();
+        // Savepoint, not `transaction()`: clone/pull ingest can call this
+        // while a bulk transaction is already open, and standalone tree writes
+        // still need this block to be all-or-nothing.
         let tx = conn
-            .transaction()
+            .savepoint()
             .map_err(|e| OakError::Database(e.to_string()))?;
 
         for tree in &built.trees {
@@ -1386,8 +1416,11 @@ impl Repository for SqliteRepository {
         }
 
         let mut conn = self.conn.lock().unwrap();
+        // Savepoint, not `transaction()`: pull publishes branch renames inside
+        // an already-open write transaction, while standalone branch rename
+        // still needs this block to be all-or-nothing.
         let tx = conn
-            .transaction()
+            .savepoint()
             .map_err(|e| OakError::Database(e.to_string()))?;
 
         let exists: bool = tx
@@ -3756,5 +3789,42 @@ mod tests {
 
         assert!(repo.has_chunk(&before).unwrap());
         assert!(!repo.has_chunk(&after).unwrap());
+    }
+
+    #[test]
+    fn test_write_txn_commit_persists() {
+        let repo = SqliteRepository::in_memory().unwrap();
+
+        repo.write_txn_begin().unwrap();
+        repo.set_metadata(MetadataKey::RemoteUrl, "https://example.com")
+            .unwrap();
+        repo.write_txn_commit().unwrap();
+
+        assert_eq!(
+            repo.get_metadata(MetadataKey::RemoteUrl)
+                .unwrap()
+                .as_deref(),
+            Some("https://example.com")
+        );
+    }
+
+    #[test]
+    fn test_write_txn_rollback_discards() {
+        let repo = SqliteRepository::in_memory().unwrap();
+
+        repo.write_txn_begin().unwrap();
+        repo.set_metadata(MetadataKey::RemoteUrl, "https://example.com")
+            .unwrap();
+        repo.write_txn_rollback();
+
+        assert_eq!(repo.get_metadata(MetadataKey::RemoteUrl).unwrap(), None);
+        repo.set_metadata(MetadataKey::RemoteUrl, "https://example.com")
+            .unwrap();
+        assert_eq!(
+            repo.get_metadata(MetadataKey::RemoteUrl)
+                .unwrap()
+                .as_deref(),
+            Some("https://example.com")
+        );
     }
 }

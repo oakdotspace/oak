@@ -154,11 +154,69 @@ const BULK_FLUSH_BYTES: u64 = 64 * 1024 * 1024;
 // `fetch_and_store_blobs`.
 pub use oak_core::protocol::BlobData;
 use oak_core::protocol::{
-    BranchPullData as BranchData, ChunkDownloadResponse, PullResponse, TreeData,
+    BranchPullData as BranchData, BranchRenameData, ChunkDownloadResponse, CommitData,
+    PullResponse, TreeData,
 };
 
 fn wire_to_core_tree(td: &TreeData) -> oak_core::Result<oak_core::Tree> {
     oak_core::protocol::tree_data_to_core(td).map_err(OakError::Database)
+}
+
+fn branch_from_pull_data(br_data: &BranchData) -> Result<Branch> {
+    let status = BranchStatus::from_db_str(&br_data.status);
+    let created_at = chrono::DateTime::parse_from_rfc3339(&br_data.created_at)
+        .map_err(|e| OakError::Database(e.to_string()))?
+        .with_timezone(&chrono::Utc);
+
+    Ok(Branch {
+        name: br_data.name.clone(),
+        description: br_data.description.clone(),
+        parent_branch: br_data.parent_branch.clone(),
+        status,
+        close_reason: br_data
+            .close_reason
+            .as_deref()
+            .map(CloseReason::parse)
+            .transpose()?,
+        created_at,
+    })
+}
+
+fn commit_from_pull_data(commit_data: &CommitData) -> Result<Commit> {
+    let files: Vec<FileChange> = commit_data
+        .files
+        .iter()
+        .map(|f| FileChange {
+            path: f.path.clone(),
+            change_type: match f.change_type.as_str() {
+                "added" => ChangeType::Added,
+                "deleted" => ChangeType::Deleted,
+                "renamed" => ChangeType::Renamed,
+                _ => ChangeType::Modified,
+            },
+            old_blob_hash: f.old_blob_hash.clone().map(Hash),
+            new_blob_hash: f.new_blob_hash.clone().map(Hash),
+            old_path: f.old_path.clone(),
+            old_mode: None,
+            new_mode: None,
+        })
+        .collect();
+
+    let timestamp = chrono::DateTime::parse_from_rfc3339(&commit_data.timestamp)
+        .map_err(|e| OakError::Database(e.to_string()))?
+        .with_timezone(&chrono::Utc);
+
+    Ok(Commit {
+        hash: Hash(commit_data.hash.clone()),
+        branch_name: commit_data.branch_name.clone(),
+        parent_hash: commit_data.parent_hash.clone().map(Hash),
+        merge_parent_hash: commit_data.merge_parent_hash.clone().map(Hash),
+        manifest_hash: Hash(commit_data.manifest_hash.clone()),
+        author: commit_data.author.clone(),
+        message: commit_data.message.clone(),
+        timestamp,
+        files,
+    })
 }
 
 /// Helper to add auth header to a request builder
@@ -861,6 +919,218 @@ pub async fn fetch_current_branch(path: &Path, remote_url: &str, force: bool) ->
     .await
 }
 
+/// Stage pull response objects that are safe to leave unreferenced on retry.
+///
+/// This deliberately does not store branch rows, branch heads, current branch,
+/// legacy HEAD, or rename metadata. Those are the publication surface callers
+/// observe; they move only after content is present and the worktree update has
+/// succeeded.
+fn stage_pull_objects(
+    repo: &SqliteRepository,
+    pull_resp: &PullResponse,
+) -> Result<std::collections::HashMap<String, Hash>> {
+    repo.set_foreign_keys(false)?;
+    let _fk_guard = super::FkGuard { repo };
+    let bulk = super::BulkTxn::begin(repo)?;
+
+    for tree_data in &pull_resp.trees {
+        let tree = wire_to_core_tree(tree_data)?;
+        repo.store_tree(&tree)?;
+    }
+
+    let mut branch_heads_seen: std::collections::HashMap<String, Hash> =
+        std::collections::HashMap::new();
+    for commit_data in &pull_resp.commits {
+        let commit = commit_from_pull_data(commit_data)?;
+        repo.store_commit(&commit)?;
+        branch_heads_seen.insert(commit.branch_name.clone(), commit.hash.clone());
+
+        output::item(&format!(
+            "{}{}{} {}",
+            output::colors::CYAN,
+            &commit_data.hash[..12],
+            output::colors::RESET,
+            commit_data.message.as_deref().unwrap_or(""),
+        ));
+    }
+
+    bulk.commit()?;
+    Ok(branch_heads_seen)
+}
+
+fn apply_pull_renames(
+    repo: &SqliteRepository,
+    renames: &[BranchRenameData],
+    last_rename_id: i64,
+) -> Result<(usize, i64)> {
+    let mut applied = 0usize;
+    let mut highest_id = last_rename_id;
+    for rn in renames {
+        highest_id = highest_id.max(rn.id);
+        if rn.old_name == rn.new_name {
+            continue;
+        }
+        let has_old = repo.get_branch(&rn.old_name)?.is_some();
+        if !has_old {
+            continue;
+        }
+        if repo.get_branch(&rn.new_name)?.is_some() || repo.get_branch_head(&rn.new_name)?.is_some()
+        {
+            output::warning(&format!(
+                "Skipping rename '{}' -> '{}': target name already exists locally",
+                rn.old_name, rn.new_name
+            ));
+            continue;
+        }
+        repo.rename_branch(&rn.old_name, &rn.new_name)?;
+        applied += 1;
+    }
+    Ok((applied, highest_id))
+}
+
+#[derive(Debug)]
+struct PullRefPublication {
+    orphaned_branch: Option<String>,
+    renames_applied: usize,
+}
+
+struct PublishTxn<'a> {
+    repo: &'a SqliteRepository,
+    armed: bool,
+}
+
+impl<'a> PublishTxn<'a> {
+    fn begin(repo: &'a SqliteRepository) -> Result<Self> {
+        repo.write_txn_begin()?;
+        Ok(Self { repo, armed: true })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.repo.write_txn_commit()?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for PublishTxn<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.repo.write_txn_rollback();
+        }
+    }
+}
+
+fn ensure_commit_present(repo: &SqliteRepository, hash: &Hash, context: &str) -> Result<()> {
+    if repo.get_commit(hash)?.is_some() {
+        return Ok(());
+    }
+    Err(OakError::Database(format!(
+        "ref publication blocked: {context} points at missing commit {hash}"
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_pull_refs(
+    repo: &SqliteRepository,
+    pull_resp: &PullResponse,
+    branch_name: Option<&str>,
+    local_head: Option<&Hash>,
+    force: bool,
+    branch_heads_seen: &std::collections::HashMap<String, Hash>,
+    new_head: Option<&Hash>,
+    last_rename_id: i64,
+) -> Result<PullRefPublication> {
+    repo.set_foreign_keys(false)?;
+    let _fk_guard = super::FkGuard { repo };
+    let txn = PublishTxn::begin(repo)?;
+
+    let (renames_applied, highest_rename_id) =
+        apply_pull_renames(repo, &pull_resp.renames, last_rename_id)?;
+
+    if let Some(br_data) = &pull_resp.branch {
+        let br = branch_from_pull_data(br_data)?;
+        repo.store_branch(&br)?;
+
+        // Set as current if we don't have one.
+        if repo.get_current_branch_name()?.is_none() {
+            repo.set_current_branch(&br_data.name)?;
+        }
+    }
+
+    // Store all branches referenced by commits. Sort parent-before-child so
+    // the self-referential FK on branches(parent_branch) is satisfied when FK
+    // checks are enabled by a future backend.
+    let sorted_branches = super::sort_branches_topologically(
+        pull_resp.branches.iter().collect::<Vec<_>>(),
+        |b: &&BranchData| b.name.as_str(),
+        |b: &&BranchData| b.parent_branch.as_deref(),
+    );
+    for br_data in sorted_branches {
+        let status = BranchStatus::from_db_str(&br_data.status);
+        // A branch that's already closed on the server and has no local row is
+        // finished history (merged or abandoned elsewhere) — don't materialize
+        // a tombstone for it.
+        if status == BranchStatus::Closed && repo.get_branch(&br_data.name)?.is_none() {
+            continue;
+        }
+        let br = branch_from_pull_data(br_data)?;
+        repo.store_branch(&br)?;
+    }
+
+    // Set current branch from branches vec if not already set.
+    if pull_resp.branch.is_none() && repo.get_current_branch_name()?.is_none() {
+        if let Some(br_data) = pull_resp.branches.first() {
+            repo.set_current_branch(&br_data.name)?;
+        }
+    }
+
+    // `branch_heads` rows are learned from commit rows below, so a branch with
+    // no commits of its own never gets one. Fall back to the head the server
+    // reported for the requested branch — only when that commit is already in
+    // local storage and there's no local head to overwrite.
+    if let (Some(name), Some(head_str)) = (branch_name, pull_resp.head.as_deref()) {
+        if !branch_heads_seen.contains_key(name) && repo.get_branch_head(name)?.is_none() {
+            let head = Hash(head_str.to_string());
+            if repo.get_commit(&head)?.is_some() {
+                repo.set_branch_head(name, &head)?;
+            }
+        }
+    }
+
+    let mut orphaned_branch = None;
+    if force {
+        if let (Some(branch), Some(old_tip)) = (branch_name, local_head) {
+            if let Some(new_branch_head) = branch_heads_seen.get(branch) {
+                if new_branch_head != old_tip
+                    && !super::sync::local_history_contains(repo, new_branch_head, old_tip)?
+                {
+                    orphaned_branch = Some(park_orphaned_branch_in_txn(repo, branch, old_tip)?);
+                }
+            }
+        }
+    }
+
+    for (br_name, br_head) in branch_heads_seen {
+        ensure_commit_present(repo, br_head, &format!("branch '{br_name}' head"))?;
+        repo.set_branch_head(br_name, br_head)?;
+    }
+
+    if let Some(head) = new_head {
+        ensure_commit_present(repo, head, "HEAD")?;
+        repo.set_head(head)?;
+    }
+
+    if highest_rename_id > last_rename_id {
+        repo.set_metadata(MetadataKey::LastRenameId, &highest_rename_id.to_string())?;
+    }
+
+    txn.commit()?;
+    Ok(PullRefPublication {
+        orphaned_branch,
+        renames_applied,
+    })
+}
+
 /// Async pull implementation.
 /// `endpoint_pull_path` is e.g. "repos/my-repo/pull".
 #[allow(clippy::too_many_arguments)]
@@ -946,146 +1216,28 @@ pub async fn pull_async(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
-    // Apply rename events first — they may have happened without any new
-    // commits, and any incoming commits/branches in this response refer
-    // to branches by their new names. Replay must precede branch/commit
-    // ingestion. Skip events whose old branch is missing locally
-    // (typically: this client performed the rename) so replay is
-    // idempotent.
-    if !pull_resp.renames.is_empty() {
-        repo.set_foreign_keys(false)?;
-        let _fk_guard = super::FkGuard { repo };
-        let mut applied = 0usize;
-        let mut highest_id: i64 = last_rename_id;
-        for rn in &pull_resp.renames {
-            highest_id = highest_id.max(rn.id);
-            if rn.old_name == rn.new_name {
-                continue;
-            }
-            let has_old = repo.get_branch(&rn.old_name)?.is_some();
-            if !has_old {
-                continue;
-            }
-            if repo.get_branch(&rn.new_name)?.is_some()
-                || repo.get_branch_head(&rn.new_name)?.is_some()
-            {
-                output::warning(&format!(
-                    "Skipping rename '{}' -> '{}': target name already exists locally",
-                    rn.old_name, rn.new_name
-                ));
-                continue;
-            }
-            repo.rename_branch(&rn.old_name, &rn.new_name)?;
-            applied += 1;
-        }
-        if applied > 0 {
-            output::info(&format!("Applied {applied} branch rename(s)"));
-        }
-        if highest_id > last_rename_id {
-            repo.set_metadata(MetadataKey::LastRenameId, &highest_id.to_string())?;
-        }
-    }
-
-    // Store the explicitly requested branch before the empty-commits early
-    // return: a freshly created branch seeded at a main commit has no
-    // commits of its own, and `oak switch <remote-branch>` relies on this
-    // row landing even when there's nothing else to pull.
-    if let Some(br_data) = &pull_resp.branch {
-        let status = BranchStatus::from_db_str(&br_data.status);
-        let created_at = chrono::DateTime::parse_from_rfc3339(&br_data.created_at)
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .with_timezone(&chrono::Utc);
-
-        let br = Branch {
-            name: br_data.name.clone(),
-            description: br_data.description.clone(),
-            parent_branch: br_data.parent_branch.clone(),
-            status,
-            close_reason: br_data
-                .close_reason
-                .as_deref()
-                .map(CloseReason::parse)
-                .transpose()?,
-            created_at,
-        };
-        repo.store_branch(&br)?;
-
-        // Set as current if we don't have one
-        if repo.get_current_branch_name()?.is_none() {
-            repo.set_current_branch(&br_data.name)?;
-        }
-    }
-    // `branch_heads` rows are learned from commit rows below, so a branch
-    // with no commits of its own never gets one. Fall back to the head the
-    // server reported for the requested branch — only when that commit is
-    // already in local storage and there's no local head to overwrite.
-    if let (Some(name), Some(head_str)) = (branch_name, pull_resp.head.as_deref()) {
-        if repo.get_branch_head(name)?.is_none() {
-            let head = Hash(head_str.to_string());
-            if repo.get_commit(&head)?.is_some() {
-                repo.set_branch_head(name, &head)?;
-            }
-        }
-    }
-
     if pull_resp.commits.is_empty() {
+        let published = publish_pull_refs(
+            repo,
+            &pull_resp,
+            branch_name,
+            local_head,
+            force,
+            &std::collections::HashMap::new(),
+            local_head,
+            last_rename_id,
+        )?;
+        if published.renames_applied > 0 {
+            output::info(&format!(
+                "Applied {} branch rename(s)",
+                published.renames_applied
+            ));
+        }
         output::info("Already up to date");
         return Ok(());
     }
 
     output::info(&format!("Pulling {} commit(s)...", pull_resp.commits.len()));
-
-    repo.set_foreign_keys(false)?;
-    let _fk_guard = super::FkGuard { repo };
-
-    // Store all branches referenced by commits
-    // Sort parent-before-child so the self-referential FK on
-    // branches(parent_branch) is satisfied during insertion.
-    let sorted_branches = super::sort_branches_topologically(
-        pull_resp.branches.iter().collect::<Vec<_>>(),
-        |b: &&BranchData| b.name.as_str(),
-        |b: &&BranchData| b.parent_branch.as_deref(),
-    );
-    for br_data in sorted_branches {
-        let status = BranchStatus::from_db_str(&br_data.status);
-        // A branch that's already closed on the server and has no local row
-        // is finished history (merged or abandoned elsewhere) — don't
-        // materialize a tombstone for it.
-        if status == BranchStatus::Closed && repo.get_branch(&br_data.name)?.is_none() {
-            continue;
-        }
-        let created_at = chrono::DateTime::parse_from_rfc3339(&br_data.created_at)
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .with_timezone(&chrono::Utc);
-
-        let br = Branch {
-            name: br_data.name.clone(),
-            description: br_data.description.clone(),
-            parent_branch: br_data.parent_branch.clone(),
-            status,
-            close_reason: br_data
-                .close_reason
-                .as_deref()
-                .map(CloseReason::parse)
-                .transpose()?,
-            created_at,
-        };
-        repo.store_branch(&br)?;
-    }
-    // Set current branch from branches vec if not already set
-    if pull_resp.branch.is_none() && repo.get_current_branch_name()?.is_none() {
-        if let Some(br_data) = pull_resp.branches.first() {
-            repo.set_current_branch(&br_data.name)?;
-        }
-    }
-
-    // Store every tree object up front. Trees are small (no blob content) and
-    // having them in the local DB lets us walk them via `repo.walk_tree`
-    // below without an in-memory index.
-    for tree_data in &pull_resp.trees {
-        let tree = wire_to_core_tree(tree_data)?;
-        repo.store_tree(&tree)?;
-    }
 
     // Fetch chunks from R2 (or inline from server) and materialize every
     // blob into local SQLite. Shared with `oak clone`.
@@ -1101,83 +1253,7 @@ pub async fn pull_async(
     )
     .await?;
 
-    // Trees were already stored at the top of this function. Nothing else
-    // to do here.
-
-    // Store commits, tracking the latest hash per branch (commits are
-    // ordered ASC by timestamp, so the last one for each branch wins).
-    // Tracking per-branch — rather than a single `new_head` — prevents
-    // a multi-branch payload from leaking the last commit's hash into
-    // the current branch's head.
-    let mut branch_heads_seen: std::collections::HashMap<String, Hash> =
-        std::collections::HashMap::new();
-    for commit_data in &pull_resp.commits {
-        let files: Vec<FileChange> = commit_data
-            .files
-            .iter()
-            .map(|f| FileChange {
-                path: f.path.clone(),
-                change_type: match f.change_type.as_str() {
-                    "added" => ChangeType::Added,
-                    "deleted" => ChangeType::Deleted,
-                    "renamed" => ChangeType::Renamed,
-                    _ => ChangeType::Modified,
-                },
-                old_blob_hash: f.old_blob_hash.clone().map(Hash),
-                new_blob_hash: f.new_blob_hash.clone().map(Hash),
-                old_path: f.old_path.clone(),
-                old_mode: None,
-                new_mode: None,
-            })
-            .collect();
-
-        let timestamp = chrono::DateTime::parse_from_rfc3339(&commit_data.timestamp)
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .with_timezone(&chrono::Utc);
-
-        let commit = Commit {
-            hash: Hash(commit_data.hash.clone()),
-            branch_name: commit_data.branch_name.clone(),
-            parent_hash: commit_data.parent_hash.clone().map(Hash),
-            merge_parent_hash: commit_data.merge_parent_hash.clone().map(Hash),
-            manifest_hash: Hash(commit_data.manifest_hash.clone()),
-            author: commit_data.author.clone(),
-            message: commit_data.message.clone(),
-            timestamp,
-            files,
-        };
-
-        repo.store_commit(&commit)?;
-        branch_heads_seen.insert(commit.branch_name.clone(), commit.hash.clone());
-
-        output::item(&format!(
-            "{}{}{} {}",
-            output::colors::CYAN,
-            &commit_data.hash[..12],
-            output::colors::RESET,
-            commit_data.message.as_deref().unwrap_or(""),
-        ));
-    }
-
-    // `--force` keepsafe: when the forced sync is about to move this
-    // branch's head to a server state that doesn't contain the local tip,
-    // park the local state as `<branch>.orphaned-<timestamp>` first. The
-    // commits were never deleted even before this; the orphan branch row
-    // keeps them *reachable* (`oak switch <orphan>` recovers them).
-    if force {
-        if let (Some(branch), Some(old_tip)) = (branch_name, local_head) {
-            if let Some(new_head) = branch_heads_seen.get(branch) {
-                if new_head != old_tip
-                    && !super::sync::local_history_contains(repo, new_head, old_tip)?
-                {
-                    let orphan = park_orphaned_branch(repo, branch, old_tip)?;
-                    output::info(&format!(
-                        "Parked local commits as '{orphan}' (recover with `oak switch {orphan}`)"
-                    ));
-                }
-            }
-        }
-    }
+    let branch_heads_seen = stage_pull_objects(repo, &pull_resp)?;
 
     // Determine the head to advance the current branch / global head to.
     // Prefer the head of the current branch from this payload; if the
@@ -1209,21 +1285,34 @@ pub async fn pull_async(
         }
     }
 
-    // Persist branch heads for every branch we actually saw a commit on.
-    for (br_name, br_head) in &branch_heads_seen {
-        repo.set_branch_head(br_name, br_head)?;
-    }
-
-    if let Some(ref head) = new_head {
-        // Update legacy global head — only meaningful when we actually
-        // advanced the current branch in this pull.
-        repo.set_head(head)?;
-    }
-
     // Update working directory to match new head, applying upstream
-    // deletions relative to the pre-pull head.
+    // deletions relative to the pre-pull head. Keep refs on the old state
+    // until this succeeds, so a crash before publication can be retried
+    // without exposing a head that the worktree did not reach.
     if let Some(ref head) = new_head {
         update_working_dir(lock, work_tree, repo, local_head, head)?;
+    }
+
+    let published = publish_pull_refs(
+        repo,
+        &pull_resp,
+        branch_name,
+        local_head,
+        force,
+        &branch_heads_seen,
+        new_head.as_ref(),
+        last_rename_id,
+    )?;
+    if published.renames_applied > 0 {
+        output::info(&format!(
+            "Applied {} branch rename(s)",
+            published.renames_applied
+        ));
+    }
+    if let Some(orphan) = published.orphaned_branch {
+        output::info(&format!(
+            "Parked local commits as '{orphan}' (recover with `oak switch {orphan}`)"
+        ));
     }
 
     output::success(&format!("Pulled {} commit(s)", pull_resp.commits.len()));
@@ -1315,7 +1404,19 @@ async fn reparent_after_divergence(
 /// Create the keepsafe branch row for `oak pull --force`: an open branch
 /// named `<branch>.orphaned-<timestamp>` whose head is the local tip being
 /// replaced, so the parked commits stay reachable.
+#[allow(dead_code)]
 fn park_orphaned_branch(repo: &SqliteRepository, branch: &str, tip: &Hash) -> Result<String> {
+    let txn = PublishTxn::begin(repo)?;
+    let orphan = park_orphaned_branch_in_txn(repo, branch, tip)?;
+    txn.commit()?;
+    Ok(orphan)
+}
+
+fn park_orphaned_branch_in_txn(
+    repo: &SqliteRepository,
+    branch: &str,
+    tip: &Hash,
+) -> Result<String> {
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let mut orphan = format!("{branch}.orphaned-{ts}");
     let mut n = 2;
@@ -1462,6 +1563,212 @@ mod verify_blob_content_tests {
         let mut garbage = vec![0x28, 0xB5, 0x2F, 0xFD];
         garbage.extend_from_slice(b"not a real frame");
         assert!(verify_blob_content(garbage, &Hash(expected.0.clone())).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pull_ingest_publish_tests {
+    use super::{
+        publish_pull_refs, stage_pull_objects, BranchData, BranchRenameData, CommitData,
+        PullResponse,
+    };
+    use oak_core::protocol::{BlobData, FileChangeData};
+    use oak_core::{Branch, Hash, MetadataKey, Repository, SqliteRepository};
+    use tempfile::TempDir;
+
+    fn repo() -> (TempDir, SqliteRepository) {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        (temp, repo)
+    }
+
+    fn branch(name: &str) -> BranchData {
+        BranchData {
+            name: name.to_string(),
+            description: Some(format!("{name} branch")),
+            parent_branch: Some("main".to_string()),
+            status: "open".to_string(),
+            created_at: "2026-06-16T00:00:00Z".to_string(),
+            close_reason: None,
+        }
+    }
+
+    fn commit(branch_name: &str, hash: &str) -> CommitData {
+        CommitData {
+            hash: hash.to_string(),
+            branch_name: branch_name.to_string(),
+            parent_hash: None,
+            merge_parent_hash: None,
+            manifest_hash: "f".repeat(64),
+            author: "test".to_string(),
+            message: Some("test commit".to_string()),
+            timestamp: "2026-06-16T00:00:00Z".to_string(),
+            files: vec![FileChangeData {
+                path: "src/lib.rs".to_string(),
+                change_type: "modified".to_string(),
+                old_blob_hash: None,
+                new_blob_hash: Some("b".repeat(64)),
+                old_path: None,
+            }],
+        }
+    }
+
+    fn response_for(branch_name: &str, commit_hash: &str) -> PullResponse {
+        PullResponse {
+            head: Some(commit_hash.to_string()),
+            branch: None,
+            branches: vec![branch(branch_name)],
+            commits: vec![commit(branch_name, commit_hash)],
+            blobs: Vec::<BlobData>::new(),
+            trees: Vec::new(),
+            renames: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn staging_pull_objects_does_not_publish_branch_refs() {
+        let (_temp, repo) = repo();
+        repo.store_branch(&Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_current_branch("main").unwrap();
+
+        let commit_hash = "a".repeat(64);
+        let pull = response_for("feature", &commit_hash);
+
+        let heads = stage_pull_objects(&repo, &pull).unwrap();
+
+        assert_eq!(heads.get("feature"), Some(&Hash(commit_hash.clone())));
+        assert!(repo.get_commit(&Hash(commit_hash)).unwrap().is_some());
+        assert!(repo.get_branch("feature").unwrap().is_none());
+        assert!(repo.get_branch_head("feature").unwrap().is_none());
+        assert_eq!(
+            repo.get_current_branch_name().unwrap().as_deref(),
+            Some("main")
+        );
+    }
+
+    #[test]
+    fn publish_refs_rolls_back_branch_rows_on_error() {
+        let (_temp, repo) = repo();
+        let mut pull = PullResponse {
+            head: None,
+            branch: Some(branch("feature")),
+            branches: vec![branch("broken")],
+            commits: Vec::new(),
+            blobs: Vec::<BlobData>::new(),
+            trees: Vec::new(),
+            renames: Vec::new(),
+        };
+        pull.branches[0].created_at = "not a timestamp".to_string();
+
+        let err = publish_pull_refs(
+            &repo,
+            &pull,
+            Some("feature"),
+            None,
+            false,
+            &std::collections::HashMap::new(),
+            None,
+            0,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("input contains invalid characters")
+                || err.to_string().contains("premature end of input")
+                || err.to_string().contains("too short"),
+            "unexpected error: {err}"
+        );
+        assert!(repo.get_branch("feature").unwrap().is_none());
+        assert!(repo.get_branch("broken").unwrap().is_none());
+        assert!(repo.get_current_branch_name().unwrap().is_none());
+    }
+
+    #[test]
+    fn publish_refs_rejects_missing_commit_head_and_rolls_back() {
+        let (_temp, repo) = repo();
+        let missing_hash = Hash("d".repeat(64));
+        let pull = PullResponse {
+            head: Some(missing_hash.to_string()),
+            branch: Some(branch("feature")),
+            branches: vec![branch("feature")],
+            commits: Vec::new(),
+            blobs: Vec::<BlobData>::new(),
+            trees: Vec::new(),
+            renames: Vec::new(),
+        };
+        let branch_heads_seen =
+            std::collections::HashMap::from([("feature".to_string(), missing_hash.clone())]);
+
+        let err = publish_pull_refs(
+            &repo,
+            &pull,
+            Some("feature"),
+            None,
+            false,
+            &branch_heads_seen,
+            Some(&missing_hash),
+            0,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("missing commit"),
+            "unexpected error: {err}"
+        );
+        assert!(repo.get_branch("feature").unwrap().is_none());
+        assert!(repo.get_branch_head("feature").unwrap().is_none());
+        assert!(repo.get_head().unwrap().is_none());
+    }
+
+    #[test]
+    fn publish_refs_lands_rename_heads_current_head_and_watermark_together() {
+        let (_temp, repo) = repo();
+        repo.store_branch(&Branch::new("old".to_string(), None, None))
+            .unwrap();
+        repo.set_current_branch("old").unwrap();
+
+        let commit_hash = "c".repeat(64);
+        let mut pull = response_for("new", &commit_hash);
+        pull.renames = vec![BranchRenameData {
+            id: 42,
+            old_name: "old".to_string(),
+            new_name: "new".to_string(),
+            renamed_at: "2026-06-16T00:00:00Z".to_string(),
+        }];
+
+        let heads = stage_pull_objects(&repo, &pull).unwrap();
+        let published = publish_pull_refs(
+            &repo,
+            &pull,
+            Some("new"),
+            None,
+            false,
+            &heads,
+            Some(&Hash(commit_hash.clone())),
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(published.renames_applied, 1);
+        assert!(repo.get_branch("old").unwrap().is_none());
+        assert!(repo.get_branch("new").unwrap().is_some());
+        assert_eq!(
+            repo.get_current_branch_name().unwrap().as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            repo.get_branch_head("new").unwrap(),
+            Some(Hash(commit_hash.clone()))
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(Hash(commit_hash)));
+        assert_eq!(
+            repo.get_metadata(MetadataKey::LastRenameId)
+                .unwrap()
+                .as_deref(),
+            Some("42")
+        );
     }
 }
 
