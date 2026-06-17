@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use oak_core::{Branch, BranchStatus, ChangeType, Commit, FileChange, FileStatus};
 use serde::Serialize;
@@ -18,6 +18,7 @@ pub const COMPACT_CHANGE_LIMIT: usize = 20;
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 static START: OnceLock<Instant> = OnceLock::new();
+static STRUCTURED_OUTPUT: AtomicBool = AtomicBool::new(false);
 
 /// Enable verbose timing output. Picks up the `OAK_VERBOSE=1` env var as well.
 pub fn enable_verbose() {
@@ -47,6 +48,166 @@ pub fn vlog(msg: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// Human activity feedback
+// ---------------------------------------------------------------------------
+
+/// Configure whether this command's output is machine-structured.
+///
+/// Structured commands (`--json`, porcelain, compact rows, hook protocols) are
+/// never allowed to animate, even when `OAK_PROGRESS=always`, because Oak is an
+/// agent-first CLI and those streams must stay parseable and token-efficient.
+pub fn configure_activity(structured_output: bool) {
+    STRUCTURED_OUTPUT.store(structured_output, Ordering::Relaxed);
+}
+
+/// A short-lived human progress indicator.
+///
+/// The handle is intentionally cheap to create at command/phase boundaries. In
+/// non-interactive, captured, CI, or structured-output contexts it becomes a
+/// no-op, so command code can express activity without carrying output policy.
+pub struct Activity {
+    bar: Option<indicatif::ProgressBar>,
+}
+
+impl Activity {
+    pub fn set_message(&self, message: impl Into<String>) {
+        if let Some(bar) = &self.bar {
+            bar.set_message(message.into());
+        }
+    }
+
+    pub fn inc(&self, delta: u64) {
+        if let Some(bar) = &self.bar {
+            bar.inc(delta);
+        }
+    }
+
+    pub fn finish_and_clear(mut self) {
+        if let Some(bar) = self.bar.take() {
+            bar.finish_and_clear();
+        }
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        if let Some(bar) = &self.bar {
+            bar.finish_and_clear();
+        }
+    }
+}
+
+/// Start an animated spinner for an unknown-duration phase.
+pub fn activity(message: impl Into<String>) -> Activity {
+    if !activity_enabled() {
+        return Activity { bar: None };
+    }
+
+    let bar = indicatif::ProgressBar::new_spinner();
+    bar.set_draw_target(indicatif::ProgressDrawTarget::stderr());
+    bar.set_style(activity_style());
+    bar.set_message(message.into());
+    bar.enable_steady_tick(Duration::from_millis(100));
+    Activity { bar: Some(bar) }
+}
+
+/// Start a determinate progress bar that follows the same suppression rules as
+/// [`activity`]. This is the migration path for command-local `indicatif` bars.
+pub fn activity_bar(total: u64, message: impl Into<String>) -> Activity {
+    if !activity_enabled() {
+        return Activity { bar: None };
+    }
+
+    let bar = indicatif::ProgressBar::new(total);
+    bar.set_draw_target(indicatif::ProgressDrawTarget::stderr());
+    bar.set_style(
+        indicatif::ProgressStyle::with_template(
+            "  {spinner:.cyan} {msg} [{bar:30.cyan/dim}] {pos}/{len}",
+        )
+        .unwrap()
+        .progress_chars("=>-")
+        .tick_strings(spinner_frames()),
+    );
+    bar.set_message(message.into());
+    bar.enable_steady_tick(Duration::from_millis(100));
+    Activity { bar: Some(bar) }
+}
+
+fn activity_style() -> indicatif::ProgressStyle {
+    indicatif::ProgressStyle::with_template("  {spinner:.cyan} {msg}")
+        .unwrap()
+        .tick_strings(spinner_frames())
+}
+
+fn activity_enabled() -> bool {
+    activity_enabled_for(
+        STRUCTURED_OUTPUT.load(Ordering::Relaxed),
+        capture_active(),
+        progress_mode(),
+        std::env::var_os("CI").is_some(),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProgressMode {
+    Auto,
+    Never,
+    Always,
+}
+
+fn progress_mode() -> ProgressMode {
+    match std::env::var("OAK_PROGRESS") {
+        Ok(value) => progress_mode_from_str(&value),
+        Err(_) => ProgressMode::Auto,
+    }
+}
+
+fn progress_mode_from_str(value: &str) -> ProgressMode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "never" | "off" | "false" | "0" => ProgressMode::Never,
+        "always" | "on" | "true" | "1" => ProgressMode::Always,
+        _ => ProgressMode::Auto,
+    }
+}
+
+fn activity_enabled_for(
+    structured_output: bool,
+    capture: bool,
+    mode: ProgressMode,
+    ci: bool,
+    stdout_tty: bool,
+    stderr_tty: bool,
+) -> bool {
+    if structured_output || capture {
+        return false;
+    }
+
+    match mode {
+        ProgressMode::Never => false,
+        ProgressMode::Always => true,
+        ProgressMode::Auto => !ci && stdout_tty && stderr_tty,
+    }
+}
+
+fn spinner_frames() -> &'static [&'static str] {
+    match std::env::var("OAK_SPINNER")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "line" => &["-", "\\", "|", "/"],
+        "pulse" => &[".", "o", "O", "o"],
+        "arc" => &["◜", "◠", "◝", "◞", "◡", "◟"],
+        "minimal" => &[".", "..", "...", "...."],
+        "oak" => &["oak   ", "oak.  ", "oak.. ", "oak..."],
+        _ => &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Thread-local output capture (used by oak-mcp to call CLI functions directly)
 // ---------------------------------------------------------------------------
 
@@ -64,6 +225,10 @@ pub fn begin_capture() {
 /// Stop capturing and return all lines joined by newlines.
 pub fn end_capture() -> String {
     CAPTURE_BUFFER.with(|buf| buf.borrow_mut().take().unwrap_or_default().join("\n"))
+}
+
+fn capture_active() -> bool {
+    CAPTURE_BUFFER.with(|buf| buf.borrow().is_some())
 }
 
 /// Internal: write a complete line to the capture buffer or to stdout.
@@ -1044,6 +1209,93 @@ mod tests {
         assert_eq!(colors::GREEN.when(true), "\x1b[32m");
         assert_eq!(colors::GREEN.when(false), "");
         assert_eq!(colors::RESET.when(false), "");
+    }
+
+    #[test]
+    fn progress_mode_parses_human_env_values() {
+        assert_eq!(progress_mode_from_str("never"), ProgressMode::Never);
+        assert_eq!(progress_mode_from_str("off"), ProgressMode::Never);
+        assert_eq!(progress_mode_from_str("0"), ProgressMode::Never);
+        assert_eq!(progress_mode_from_str("always"), ProgressMode::Always);
+        assert_eq!(progress_mode_from_str("on"), ProgressMode::Always);
+        assert_eq!(progress_mode_from_str("1"), ProgressMode::Always);
+        assert_eq!(progress_mode_from_str("surprise"), ProgressMode::Auto);
+    }
+
+    #[test]
+    fn activity_policy_never_animates_structured_or_captured_output() {
+        assert!(!activity_enabled_for(
+            true,
+            false,
+            ProgressMode::Always,
+            false,
+            true,
+            true
+        ));
+        assert!(!activity_enabled_for(
+            false,
+            true,
+            ProgressMode::Always,
+            false,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn activity_policy_auto_requires_human_terminal_context() {
+        assert!(activity_enabled_for(
+            false,
+            false,
+            ProgressMode::Auto,
+            false,
+            true,
+            true
+        ));
+        assert!(!activity_enabled_for(
+            false,
+            false,
+            ProgressMode::Auto,
+            true,
+            true,
+            true
+        ));
+        assert!(!activity_enabled_for(
+            false,
+            false,
+            ProgressMode::Auto,
+            false,
+            false,
+            true
+        ));
+        assert!(!activity_enabled_for(
+            false,
+            false,
+            ProgressMode::Auto,
+            false,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn activity_policy_progress_never_and_always_are_explicit() {
+        assert!(!activity_enabled_for(
+            false,
+            false,
+            ProgressMode::Never,
+            false,
+            true,
+            true
+        ));
+        assert!(activity_enabled_for(
+            false,
+            false,
+            ProgressMode::Always,
+            true,
+            false,
+            false
+        ));
     }
 
     /// Under the test harness stdout is captured (not a TTY), so the

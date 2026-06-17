@@ -14,6 +14,7 @@ use std::path::Path;
 
 use oak_core::{FileMode, IgnorePatterns, Manifest, OakError, Repository, Result};
 
+use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
 /// Which on-disk files [`apply_manifest`] deletes.
@@ -88,6 +89,7 @@ pub fn apply_manifest(
     target: &Manifest,
     opts: ApplyOpts<'_>,
 ) -> Result<ApplyReport> {
+    let activity = output::activity("Writing working tree...");
     let ignore = IgnorePatterns::new(root)?;
     let matches = |p: &str| opts.filter.is_none_or(|f| f(p));
 
@@ -137,6 +139,7 @@ pub fn apply_manifest(
     let target_paths: HashSet<&str> = target.entries.iter().map(|e| e.path.as_str()).collect();
     match opts.delete {
         DeleteScope::Untracked => {
+            activity.set_message("Removing files no longer tracked...");
             delete_untracked(
                 root,
                 root,
@@ -146,10 +149,12 @@ pub fn apply_manifest(
                 &mut report.deleted,
             )?;
             if opts.clean_empty_dirs {
+                activity.set_message("Pruning empty directories...");
                 clean_empty_dirs(root, &ignore)?;
             }
         }
         DeleteScope::TrackedRemoved { old } => {
+            activity.set_message("Removing files no longer tracked...");
             for entry in &old.entries {
                 if !matches(&entry.path) || target_paths.contains(entry.path.as_str()) {
                     continue;
@@ -168,6 +173,7 @@ pub fn apply_manifest(
                 report.deleted.push(entry.path.clone());
             }
             if opts.clean_empty_dirs {
+                activity.set_message("Pruning empty directories...");
                 prune_emptied_dirs(root, &ignore, &report.deleted)?;
             }
         }
@@ -178,6 +184,7 @@ pub fn apply_manifest(
     // so the cache should mirror it: keep the rows we wrote, drop everything
     // else. Filtered or fast-forward applies leave untouched paths' rows
     // valid, so they only upsert what was written and prune what was deleted.
+    activity.set_message("Refreshing stat cache...");
     let full_mirror = matches!(opts.delete, DeleteScope::Untracked) && opts.filter.is_none();
     if full_mirror {
         crate::commands::commit::refresh_stat_cache_after_materialize(repo, cache_upserts)?;

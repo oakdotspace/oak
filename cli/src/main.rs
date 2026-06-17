@@ -1310,6 +1310,7 @@ fn main() {
     let skip_version_notice = matches!(cli.command, Commands::Upgrade { .. });
     let skip_version_notice = skip_version_notice || command_outputs_structured(&cli.command);
     let json_error_envelope = command_outputs_json_error_envelope(&cli.command);
+    output::configure_activity(command_outputs_structured(&cli.command));
     // The `WorktreeCreate` hook must emit nothing on stdout but the worktree
     // path, and `WorktreeRemove` runs at session teardown — a stray "new
     // version available" line would corrupt the hook output, so suppress the

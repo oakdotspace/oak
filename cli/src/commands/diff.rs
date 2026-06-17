@@ -50,22 +50,27 @@ pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool, name_only: boo
         return Ok(());
     }
 
+    let activity = output::activity("Loading HEAD manifest...");
     let head_manifest = head_manifest_for(repo.as_ref(), &head)?;
     let head_files = manifest_file_map(&head_manifest);
 
     if stat {
-        for line in render_stat_with_worktree_blobs(
+        activity.set_message("Computing diff statistics...");
+        let rows = render_stat_with_worktree_blobs(
             repo.as_ref(),
             &work_tree,
             &head_files,
             &changes,
             &worktree_blobs,
-        )? {
+        )?;
+        activity.finish_and_clear();
+        for line in rows {
             output::print_line(&line);
         }
         return Ok(());
     }
 
+    activity.finish_and_clear();
     print_changes(
         repo.as_ref(),
         &work_tree,
@@ -265,6 +270,7 @@ fn print_changes(
     worktree_blobs: &HashMap<Hash, Vec<u8>>,
 ) -> Result<()> {
     if io::stdout().is_terminal() {
+        let activity = output::activity("Rendering text diffs...");
         let mut formatted = String::new();
         for change in changes {
             formatted.push_str(&render_change_with_worktree_blobs(
@@ -276,6 +282,7 @@ fn print_changes(
             )?);
             formatted.push('\n');
         }
+        activity.finish_and_clear();
         print_formatted(&formatted);
         return Ok(());
     }

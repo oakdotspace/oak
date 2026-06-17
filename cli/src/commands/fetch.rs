@@ -37,13 +37,16 @@ pub async fn run(path: &Path) -> Result<()> {
 }
 
 async fn run_once(path: &Path) -> Result<()> {
+    let activity = output::activity("Preparing fetch...");
     let ctx = crate::resolve::resolve(path)?;
     let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open(&db_path)?;
 
     let before = repo.get_branch_head("main").ok().flatten();
+    activity.set_message("Fetching main from remote...");
     let after = super::sync::fetch_parent_from_server(&repo, "main").await?;
+    activity.finish_and_clear();
 
     match (before.as_ref(), after.as_ref()) {
         (Some(b), Some(a)) if b == a => output::info("Already up to date"),

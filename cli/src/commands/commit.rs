@@ -90,6 +90,8 @@ fn scan_working_dir_inner(
     use_cache: bool,
     store_misses: bool,
 ) -> Result<WorkingDirScan> {
+    let activity = output::activity("Scanning working tree...");
+
     // One file the walk found: enough metadata to consult the stat cache
     // without touching contents. `mtime_ns` is `None` when the platform can't
     // report a modification time, in which case the file is always re-hashed
@@ -246,6 +248,7 @@ fn scan_working_dir_inner(
     // This is what makes `oak status` cheap on huge trees where almost nothing
     // changed; ctime is what keeps it from being fooled by a forged (mtime,
     // size) (see `StatCacheEntry`).
+    activity.set_message("Checking stat cache...");
     let cache = repo.load_stat_cache()?;
 
     // Phase 2: resolve each file to a manifest entry. Cache hits are pure
@@ -321,6 +324,9 @@ fn scan_working_dir_inner(
     // Commit stores misses through the backend so it gets canonical OIDs and
     // durable blobs. Status only needs hashes for classification, so it hashes
     // the read bytes in memory and keeps them available for rename scoring.
+    if !misses.is_empty() {
+        activity.set_message(format!("Hashing {} changed file(s)...", misses.len()));
+    }
     let mut ephemeral_blobs = HashMap::new();
     let hashes: Vec<Hash> = if store_misses {
         repo.put_blob_sources(sources)?
@@ -380,6 +386,7 @@ fn scan_working_dir_inner(
     // Phase 3: persist cache changes. Only rebuild the full path set when the
     // walk could have dropped a cached path; steady-state scans with no path
     // churn can write miss upserts directly (or skip the call entirely).
+    activity.set_message("Updating stat cache...");
     if may_have_removed_paths {
         let seen: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         let removed: Vec<String> = cache
@@ -1107,7 +1114,9 @@ fn compute_changes_inner(
 
     // Compute file changes. Same two-pass logic as commit: exact-hash
     // renames here, then content-similarity to catch rename-with-edit.
+    let activity = output::activity("Comparing against HEAD...");
     let mut changes = old_manifest.diff(&new_manifest);
+    activity.set_message("Checking rename candidates...");
     detect_renames_by_content(
         &mut changes,
         |h| {
