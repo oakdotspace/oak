@@ -3,8 +3,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oak_core::{
-    three_way_merge_manifests, Blob, Commit, FileChange, FileMode, Hash, IgnorePatterns, Manifest,
-    ManifestEntry, MetadataKey, OakError, Result,
+    Blob, Commit, FileChange, FileMode, Hash, IgnorePatterns, Manifest, ManifestEntry, MetadataKey,
+    OakError, Result, three_way_merge_manifests,
 };
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
@@ -1090,13 +1090,14 @@ pub(crate) async fn fetch_parent_from_server(
     };
     let head_hash = Hash(head_str.clone());
 
-    // If we already have this commit AND the local branch_heads row
-    // already points at it, nothing to fetch. Other branch heads may still
-    // sit on a synthetic duplicate of this head (minted by an older binary
-    // or another ingestion path), so run the reconcile swap before the
-    // early return.
+    // If we already have this commit, the local branch_heads row already
+    // points at it, AND the manifest's blobs are all present, nothing to
+    // fetch. The hydration check matters because older binaries could publish
+    // `main`'s commit/manifest before every blob was local; trusting only the
+    // commit row leaves the next sync/reset to fail with a bare "Blob not
+    // found" during materialization.
     let local_head = repo.get_branch_head(parent_name)?;
-    if repo.get_commit(&head_hash)?.is_some() && local_head.as_ref() == Some(&head_hash) {
+    if local_head.as_ref() == Some(&head_hash) && parent_snapshot_is_hydrated(repo, &head_hash)? {
         reconcile_synthetic_main(repo, &head_hash)?;
         ensure_branch_row(repo, parent_name)?;
         record_parent_checked(repo, parent_name);
@@ -1308,6 +1309,21 @@ pub(crate) async fn fetch_parent_from_server(
     record_parent_checked(repo, parent_name);
 
     Ok(Some(head_hash))
+}
+
+fn parent_snapshot_is_hydrated(repo: &dyn Repository, head: &Hash) -> Result<bool> {
+    let Some(commit) = repo.get_commit(head)? else {
+        return Ok(false);
+    };
+    let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? else {
+        return Ok(false);
+    };
+    for entry in &manifest.entries {
+        if !repo.has_blob(&entry.blob_hash)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Flatten a commit's tree objects (as shipped by `/commits/info`) into flat
@@ -1588,7 +1604,7 @@ async fn walk_remote_tree(
                     return Err(OakError::Server(format!(
                         "unknown tree entry kind '{other}' for {}",
                         e.name
-                    )))
+                    )));
                 }
             }
         }
@@ -1700,6 +1716,92 @@ mod canonical_main_tests {
             manifest.entries[0].mode,
             FileMode::Executable,
             "modes must survive the canonical ingestion path"
+        );
+        assert_eq!(
+            repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
+            Some(head)
+        );
+    }
+
+    /// A previously interrupted parent refresh can leave `main` with the head
+    /// commit and manifest present but some manifest blobs absent. Do not
+    /// trust that as "already fetched"; hydrate the missing blobs before sync
+    /// tries to merge/materialize from `main`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_repairs_existing_head_with_missing_manifest_blobs() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        let content = b"tree module\n";
+        let blob_hash = oak_core::hash_bytes(content);
+        let (root, wire_trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "core/src/tree.rs".to_string(),
+                blob_hash: blob_hash.clone(),
+                mode: FileMode::Regular,
+            }],
+        );
+        let head: String = "dd".repeat(32);
+        repo.store_commit(&Commit {
+            hash: Hash(head.clone()),
+            branch_name: "main".to_string(),
+            parent_hash: None,
+            merge_parent_hash: None,
+            manifest_hash: root.clone(),
+            author: "<remote>".to_string(),
+            message: Some("main head".to_string()),
+            timestamp: chrono::Utc::now(),
+            files: Vec::new(),
+        })
+        .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &Hash(head.clone())).unwrap();
+        assert!(
+            !repo.has_blob(&blob_hash).unwrap(),
+            "fixture must start with a torn local main snapshot"
+        );
+
+        Mock::given(method("GET"))
+            .and(urlpath("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": head
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [{
+                    "hash": head,
+                    "branch_name": "main",
+                    "parent_hash": null,
+                    "manifest_hash": root.to_string(),
+                    "author": "<remote>",
+                    "message": "main head",
+                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "files": []
+                }],
+                "trees": wire_trees
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(urlpath(format!("/api/oak/oak/raw/{head}/core/src/tree.rs")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let got = fetch_parent_from_server(&repo, "main").await.unwrap();
+
+        assert_eq!(got.map(|h| h.to_string()), Some(head.clone()));
+        assert!(
+            repo.has_blob(&blob_hash).unwrap(),
+            "missing parent blob must be repaired from the remote"
         );
         assert_eq!(
             repo.get_branch_head("main").unwrap().map(|h| h.to_string()),

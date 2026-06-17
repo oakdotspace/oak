@@ -115,7 +115,10 @@ pub fn apply_manifest(
                     continue;
                 }
                 MissingBlobs::Error => {
-                    return Err(OakError::BlobNotFound(entry.blob_hash.to_string()))
+                    return Err(OakError::BlobNotFound(format!(
+                        "{} for '{}'",
+                        entry.blob_hash, entry.path
+                    )));
                 }
             },
         };
@@ -331,4 +334,38 @@ pub(crate) fn prune_emptied_dirs(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oak_core::{FileMode, Hash, Manifest, ManifestEntry, SqliteRepository};
+    use tempfile::TempDir;
+
+    #[test]
+    fn missing_blob_error_names_path_and_hash() {
+        let temp = TempDir::new().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        fs::create_dir(&oak_dir).unwrap();
+        let lock = WorkdirLock::acquire(&oak_dir).unwrap();
+        let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+        let missing = Hash("a".repeat(64));
+        let manifest = Manifest::new(vec![ManifestEntry {
+            path: "core/src/tree.rs".to_string(),
+            blob_hash: missing.clone(),
+            mode: FileMode::Regular,
+        }]);
+
+        let err = match apply_manifest(&lock, temp.path(), &repo, &manifest, ApplyOpts::default()) {
+            Ok(_) => panic!("missing blob should fail materialization"),
+            Err(err) => err,
+        };
+
+        let msg = err.to_string();
+        assert!(msg.contains(missing.as_str()), "unexpected error: {msg}");
+        assert!(
+            msg.contains("core/src/tree.rs"),
+            "missing blob errors should identify the affected path: {msg}"
+        );
+    }
 }
