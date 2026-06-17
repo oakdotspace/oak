@@ -46,7 +46,7 @@ oak status --porcelain     # compact stable changed-path rows (regular checkouts
 oak status --short         # git-compatible spelling for --porcelain
 oak status --json          # machine-readable status (regular checkouts)
 oak info --json            # machine-readable repo/branch metadata
-oak agent state --json --compact # lowest-token preflight with next commands
+oak agent state --json --compact # lowest-token preflight with recommended_action
 oak diff --print [PATHS]   # changes vs HEAD, to stdout, optionally scoped to paths
 oak diff --stat            # per-file +added/-removed counts only (cheapest overview)
 oak diff --name-only       # changed paths only
@@ -119,13 +119,13 @@ Plain `oak commit` is local-only; use `oak commit --push` only when you
 explicitly want to publish an already-linked repo.
 
 For automation, start with the lowest-output surface that answers the question:
-`oak agent state --json --compact` for preflight state and next commands,
+`oak agent state --json --compact` for preflight state and `recommended_action`,
 `oak status --porcelain` or `oak status --short` for compact changed-path
 rows, `oak diff --name-only` for changed paths only, `oak diff --stat` for
 line counts, `oak log --oneline -n N` for compact history, `oak status --json`
 for full machine-readable status, `oak info --json` for repo metadata, `oak
-agent state --json` for full preflight state, `oak agent state --json
---refresh` when you explicitly want remote freshness fields, `oak log --json`
+agent state --json` for full preflight state and compatibility next commands,
+`oak agent state --json --refresh` when you explicitly want remote freshness fields, `oak log --json`
 for history, `oak branch
 --json` / `oak branch list --json` for local branch inventory,
 `oak branch list --remote --json` for remote branch inventory, and

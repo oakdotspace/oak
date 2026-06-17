@@ -814,6 +814,26 @@ fn agent_state_json_contains_regular_preflight_state() {
     assert_eq!(json["dirty"], true);
     assert_eq!(json["changes"][0]["path"], "tracked.txt");
     assert_eq!(json["recommended_next_commands"][0], "oak commit");
+    assert_eq!(json["recommended_action"]["kind"], "commit");
+    assert_eq!(json["recommended_action"]["command"], "oak commit");
+    assert_eq!(json["recommended_action"]["mutates"], true);
+    assert_eq!(json["recommended_action"]["needs_network"], false);
+    assert_eq!(json["recommended_action"]["confidence"], "high");
+    assert_eq!(
+        json["recommended_action"]["remote_freshness"],
+        "not_configured"
+    );
+    assert_eq!(
+        json["recommended_action"]["blocking_reason"],
+        "no_remote_configured"
+    );
+    assert!(
+        json["recommended_action"]["risk_notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note == "commit_is_local_checkpoint_only")
+    );
     assert_eq!(json["local_parent_head"], Value::Null);
     assert_eq!(json["remote_parent_head"], Value::Null);
     assert_eq!(json["remote_parent_fetched_at"], Value::Null);
@@ -893,6 +913,9 @@ fn agent_state_json_compact_omits_null_defaults_and_duplicate_finish_alias() {
     assert_eq!(compact["finish_eligible"], false);
     assert_eq!(compact["blocking_reason"], "no_remote_configured");
     assert_eq!(compact["recommended_next_commands"][0], "oak commit");
+    assert_eq!(compact["recommended_action"]["kind"], "commit");
+    assert_eq!(compact["recommended_action"]["command"], "oak commit");
+    assert_eq!(compact["recommended_action"]["needs_network"], false);
 
     assert!(compact.get("can_finish").is_none());
     assert!(compact.get("repo_owner").is_none());
@@ -965,6 +988,20 @@ fn agent_state_json_recommends_finish_first_for_linked_dirty_checkout() {
     assert_eq!(commands[0], "oak finish --desc-file <file> --json");
     assert!(commands.iter().any(|cmd| cmd == "oak commit --push"));
     assert!(commands.iter().any(|cmd| cmd == "oak push"));
+    assert_eq!(json["recommended_action"]["kind"], "finish");
+    assert_eq!(
+        json["recommended_action"]["command"],
+        "oak finish --desc-file <file> --json"
+    );
+    assert_eq!(json["recommended_action"]["needs_network"], true);
+    assert_eq!(json["recommended_action"]["confidence"], "medium");
+    assert!(
+        json["recommended_action"]["risk_notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note == "finish_will_commit_and_push")
+    );
 }
 
 #[tokio::test]
@@ -1095,6 +1132,11 @@ fn agent_state_json_reports_finish_eligibility() {
         json["recommended_next_commands"][0],
         "oak finish --desc-file <file> --json"
     );
+    assert_eq!(json["recommended_action"]["kind"], "finish");
+    assert_eq!(
+        json["recommended_action"]["command"],
+        "oak finish --desc-file <file> --json"
+    );
 }
 
 #[test]
@@ -1121,6 +1163,31 @@ fn agent_state_json_blocks_finish_for_unlinked_dirty_checkout() {
         !commands
             .iter()
             .any(|cmd| cmd.as_str().unwrap().starts_with("oak finish"))
+    );
+}
+
+#[test]
+fn agent_state_json_uses_repo_placeholder_for_unlinked_publish_action() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+
+    assert_eq!(json["dirty"], false);
+    assert_eq!(json["needs_push"], true);
+    assert_eq!(json["blocking_reason"], "no_remote_configured");
+    // Keep legacy command strings compatible, but make the structured action
+    // point at the non-interactive publish form that can actually configure a remote.
+    assert_eq!(json["recommended_next_commands"][0], "oak push");
+    assert_eq!(json["recommended_action"]["kind"], "push");
+    assert_eq!(
+        json["recommended_action"]["command"],
+        "oak push --repo <org>/<repo>"
+    );
+    assert_eq!(json["recommended_action"]["needs_network"], true);
+    assert_eq!(
+        json["recommended_action"]["blocking_reason"],
+        "no_remote_configured"
     );
 }
 

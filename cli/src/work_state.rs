@@ -56,6 +56,7 @@ pub struct AgentWorkState {
     pub unpushed_commit_count: usize,
     pub progress_state: output::ProgressStateJson,
     pub recommended_next_commands: Vec<String>,
+    pub recommended_action: output::AgentRecommendedActionJson,
     pub blocking_reason: Option<String>,
     pub finish_eligible: bool,
     pub mount: Option<serde_json::Value>,
@@ -88,6 +89,7 @@ impl From<AgentWorkState> for output::AgentStateJson {
             unpushed_commit_count: state.unpushed_commit_count,
             progress_state: state.progress_state,
             recommended_next_commands: state.recommended_next_commands,
+            recommended_action: state.recommended_action,
             blocking_reason: state.blocking_reason,
             finish_eligible: state.finish_eligible,
             mount: state.mount,
@@ -238,6 +240,7 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         can_finish,
         progress.json.in_progress,
         dirty,
+        needs_pull,
         needs_push,
         local_work_commit_count,
         unpushed_commit_count,
@@ -245,6 +248,22 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         remote_auth_configured,
         remote_url.as_deref(),
         &progress.json.next_commands,
+    );
+    let recommended_action = recommended_action(
+        WorkContext::Checkout,
+        &recommended_next_commands,
+        &progress.json,
+        dirty,
+        needs_pull,
+        needs_push,
+        unpushed_commit_count,
+        remote_configured,
+        refresh,
+        true,
+        &refresh_errors,
+        remote_parent_fetched_at.as_deref(),
+        current_branch_push_checked,
+        blocking_reason.as_deref(),
     );
 
     Ok(AgentWorkState {
@@ -272,6 +291,7 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         unpushed_commit_count,
         progress_state: progress.json,
         recommended_next_commands,
+        recommended_action,
         blocking_reason,
         finish_eligible,
         mount: None,
@@ -295,6 +315,33 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
     let can_finish = can_finish(&progress_state, branch.as_deref(), false, true, true);
     let finish_eligible = can_finish;
     let blocking_reason = blocking_reason(&progress_state, branch.as_deref(), false, true, true);
+    let refresh_errors: Vec<String> = refresh
+        .then(|| "refresh is not supported inside mounts yet".to_string())
+        .into_iter()
+        .collect();
+    let recommended_next_commands = mount_next_commands(
+        finish_eligible,
+        progress_state.in_progress,
+        dirty,
+        unpushed_commit_count,
+        &progress_state.next_commands,
+    );
+    let recommended_action = recommended_action(
+        WorkContext::Mount,
+        &recommended_next_commands,
+        &progress_state,
+        dirty,
+        false,
+        needs_push,
+        unpushed_commit_count,
+        true,
+        refresh,
+        false,
+        &refresh_errors,
+        None,
+        false,
+        blocking_reason.as_deref(),
+    );
 
     Ok(AgentWorkState {
         context: WorkContext::Mount,
@@ -312,10 +359,7 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
         current_branch_push_checked: false,
         refresh_requested: refresh,
         refresh_supported: false,
-        refresh_errors: refresh
-            .then(|| "refresh is not supported inside mounts yet".to_string())
-            .into_iter()
-            .collect(),
+        refresh_errors,
         needs_pull: false,
         needs_push,
         can_finish,
@@ -323,13 +367,8 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
         changes,
         unpushed_commit_count,
         progress_state: progress_state.clone(),
-        recommended_next_commands: mount_next_commands(
-            finish_eligible,
-            progress_state.in_progress,
-            dirty,
-            unpushed_commit_count,
-            &progress_state.next_commands,
-        ),
+        recommended_next_commands,
+        recommended_action,
         blocking_reason,
         finish_eligible,
         mount: Some(serde_json::json!(commands::mount::mount_context_json(&cfg))),
@@ -376,6 +415,7 @@ fn checkout_next_commands(
     finish_eligible: bool,
     in_progress: bool,
     dirty: bool,
+    needs_pull: bool,
     needs_push: bool,
     local_work_commit_count: usize,
     unpushed_commit_count: usize,
@@ -395,6 +435,10 @@ fn checkout_next_commands(
             commands.push("oak commit".to_string());
         }
         commands
+    } else if dirty && needs_pull {
+        vec!["oak commit".to_string(), "oak pull".to_string()]
+    } else if needs_pull {
+        vec!["oak pull".to_string()]
     } else if finish_eligible
         && remote_configured
         && (dirty || needs_push || unpushed_commit_count > 0)
@@ -415,6 +459,195 @@ fn checkout_next_commands(
         vec!["oak finish --desc-file <file> --json".to_string()]
     } else {
         vec!["oak status --json".to_string()]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recommended_action(
+    context: WorkContext,
+    recommended_next_commands: &[String],
+    progress_state: &output::ProgressStateJson,
+    dirty: bool,
+    needs_pull: bool,
+    needs_push: bool,
+    unpushed_commit_count: usize,
+    remote_configured: bool,
+    refresh_requested: bool,
+    refresh_supported: bool,
+    refresh_errors: &[String],
+    remote_parent_fetched_at: Option<&str>,
+    current_branch_push_checked: bool,
+    blocking_reason: Option<&str>,
+) -> output::AgentRecommendedActionJson {
+    let mut command = recommended_next_commands
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "oak status --json".to_string());
+    if !remote_configured && command == "oak push" {
+        command = "oak push --repo <org>/<repo>".to_string();
+    }
+    let kind = if progress_state.in_progress {
+        "resolve_conflict"
+    } else {
+        action_kind_for_command(&command)
+    };
+    let remote_freshness = remote_freshness(
+        remote_configured,
+        refresh_requested,
+        refresh_supported,
+        refresh_errors,
+        remote_parent_fetched_at,
+        current_branch_push_checked,
+    );
+    let risk_notes = action_risk_notes(
+        kind,
+        context,
+        dirty,
+        needs_pull,
+        needs_push,
+        unpushed_commit_count,
+        remote_configured,
+        refresh_errors,
+        progress_state,
+    );
+    let needs_network = action_needs_network(kind);
+    let confidence = action_confidence(
+        needs_network,
+        context,
+        refresh_requested,
+        refresh_errors,
+        &remote_freshness,
+    );
+
+    output::AgentRecommendedActionJson {
+        kind: kind.to_string(),
+        command,
+        mutates: action_mutates(kind),
+        needs_network,
+        confidence: confidence.to_string(),
+        remote_freshness,
+        blocking_reason: blocking_reason.map(ToString::to_string),
+        risk_notes,
+    }
+}
+
+fn action_kind_for_command(command: &str) -> &'static str {
+    match command {
+        "oak commit" => "commit",
+        "oak commit --push" => "commit_push",
+        "oak push" => "push",
+        _ if command.starts_with("oak push ") => "push",
+        "oak pull" | "oak pull --continue" | "oak pull --abort" => "pull",
+        "oak merge" | "oak merge --continue" | "oak merge --abort" => "merge",
+        "oak status --json" | "oak agent state --json" | "oak status --porcelain" => "inspect",
+        _ if command.starts_with("oak finish ") => "finish",
+        _ if command.starts_with("oak close ") => "close_branch",
+        _ if command.starts_with("oak branch review ") => "review_branch",
+        _ => "inspect",
+    }
+}
+
+fn action_mutates(kind: &str) -> bool {
+    !matches!(kind, "inspect" | "review_branch" | "noop")
+}
+
+fn action_needs_network(kind: &str) -> bool {
+    matches!(
+        kind,
+        "commit_push" | "push" | "finish" | "pull" | "close_branch" | "review_branch"
+    )
+}
+
+fn remote_freshness(
+    remote_configured: bool,
+    refresh_requested: bool,
+    refresh_supported: bool,
+    refresh_errors: &[String],
+    remote_parent_fetched_at: Option<&str>,
+    current_branch_push_checked: bool,
+) -> String {
+    if !remote_configured {
+        "not_configured".to_string()
+    } else if !refresh_supported {
+        "unsupported".to_string()
+    } else if refresh_requested && refresh_errors.is_empty() {
+        "fresh".to_string()
+    } else if refresh_requested {
+        "degraded".to_string()
+    } else if current_branch_push_checked {
+        "fresh".to_string()
+    } else if remote_parent_fetched_at.is_some() {
+        "cached".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_risk_notes(
+    kind: &str,
+    context: WorkContext,
+    dirty: bool,
+    needs_pull: bool,
+    needs_push: bool,
+    unpushed_commit_count: usize,
+    remote_configured: bool,
+    refresh_errors: &[String],
+    progress_state: &output::ProgressStateJson,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if progress_state.in_progress {
+        notes.push("operation_in_progress".to_string());
+    }
+    if !remote_configured {
+        notes.push("no_remote_configured".to_string());
+    }
+    if !refresh_errors.is_empty() {
+        notes.push("remote_refresh_degraded".to_string());
+    }
+    if kind == "commit" {
+        notes.push("commit_is_local_checkpoint_only".to_string());
+    }
+    if kind == "commit_push" {
+        notes.push("commit_push_contacts_remote".to_string());
+    }
+    if kind == "finish" && dirty {
+        notes.push("finish_will_commit_and_push".to_string());
+    }
+    if kind == "pull" {
+        notes.push("pull_updates_working_tree".to_string());
+    }
+    if needs_pull && kind != "pull" {
+        notes.push("pull_required_after_checkpoint".to_string());
+    }
+    if (needs_push || unpushed_commit_count > 0)
+        && !matches!(kind, "push" | "finish" | "commit_push")
+    {
+        notes.push("unpushed_commits_remain".to_string());
+    }
+    if context == WorkContext::Mount && matches!(kind, "finish" | "push") {
+        notes.push("mount_state_will_change".to_string());
+    }
+    notes
+}
+
+fn action_confidence(
+    needs_network: bool,
+    context: WorkContext,
+    refresh_requested: bool,
+    refresh_errors: &[String],
+    remote_freshness: &str,
+) -> &'static str {
+    if !refresh_errors.is_empty() {
+        "low"
+    } else if needs_network
+        && context == WorkContext::Checkout
+        && !refresh_requested
+        && !matches!(remote_freshness, "fresh")
+    {
+        "medium"
+    } else {
+        "high"
     }
 }
 
@@ -572,4 +805,58 @@ pub(crate) fn conflict_paths_for_path(path: &Path) -> Vec<String> {
         return sync_conflict_paths(&ctx.work_tree);
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkout_next_commands_recommend_pull_for_clean_needs_pull() {
+        let commands = checkout_next_commands(false, false, false, true, false, 0, 0, true, &[]);
+
+        assert_eq!(commands, vec!["oak pull"]);
+    }
+
+    #[test]
+    fn checkout_next_commands_checkpoint_dirty_tree_before_pull() {
+        let commands = checkout_next_commands(false, false, true, true, false, 0, 0, true, &[]);
+
+        assert_eq!(commands, vec!["oak commit", "oak pull"]);
+    }
+
+    #[test]
+    fn recommended_action_marks_pull_as_network_mutation() {
+        let progress = output::ProgressStateJson::default();
+        let action = recommended_action(
+            WorkContext::Checkout,
+            &["oak pull".to_string()],
+            &progress,
+            false,
+            true,
+            false,
+            0,
+            true,
+            true,
+            true,
+            &[],
+            Some("123"),
+            true,
+            Some("needs_pull"),
+        );
+
+        assert_eq!(action.kind, "pull");
+        assert_eq!(action.command, "oak pull");
+        assert!(action.mutates);
+        assert!(action.needs_network);
+        assert_eq!(action.confidence, "high");
+        assert_eq!(action.remote_freshness, "fresh");
+        assert_eq!(action.blocking_reason.as_deref(), Some("needs_pull"));
+        assert!(
+            action
+                .risk_notes
+                .iter()
+                .any(|note| note == "pull_updates_working_tree")
+        );
+    }
 }

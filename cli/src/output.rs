@@ -550,6 +550,7 @@ pub struct AgentStateJson {
     pub unpushed_commit_count: usize,
     pub progress_state: ProgressStateJson,
     pub recommended_next_commands: Vec<String>,
+    pub recommended_action: AgentRecommendedActionJson,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocking_reason: Option<String>,
     pub finish_eligible: bool,
@@ -608,10 +609,25 @@ pub struct AgentStateCompactJson {
     pub unpushed_commit_count: usize,
     pub progress_state: ProgressStateJson,
     pub recommended_next_commands: Vec<String>,
+    pub recommended_action: AgentRecommendedActionJson,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocking_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mount: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct AgentRecommendedActionJson {
+    pub kind: String,
+    pub command: String,
+    pub mutates: bool,
+    pub needs_network: bool,
+    pub confidence: String,
+    pub remote_freshness: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocking_reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub risk_notes: Vec<String>,
 }
 
 impl From<AgentStateJson> for AgentStateCompactJson {
@@ -659,6 +675,7 @@ impl From<AgentStateJson> for AgentStateCompactJson {
             unpushed_commit_count: state.unpushed_commit_count,
             progress_state: state.progress_state,
             recommended_next_commands,
+            recommended_action: state.recommended_action,
             blocking_reason: state.blocking_reason,
             mount: state.mount,
         }
