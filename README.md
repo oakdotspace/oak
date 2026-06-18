@@ -1,10 +1,9 @@
 # Oak
 
-This repository is the open-source heart of [Oak](https://oak.space): the
-**agentic substrate** for software development — the version-control and
-storage layer that autonomous coding agents build on. It's developed as a
-Cargo workspace: a reusable VCS library plus the `oak` command-line client
-that agents drive.
+This repository is the open-source heart of [Oak](https://oak.space):
+**version control at the speed of agents**. It's developed as a Cargo
+workspace: a reusable VCS library plus the `oak` command-line client that
+agents drive.
 
 Bring your own agent (Claude Code, Codex, Cursor, …); Oak is the foundation
 it reads, writes, branches, and collaborates through. The substrate is shaped
@@ -27,7 +26,7 @@ hashing (no SQLite/git) with default features off:
 
 ```toml
 [dependencies]
-oakvcs-core = { version = "0.95.0", default-features = false }
+oakvcs-core = { version = "0.98.0", default-features = false }
 ```
 
 The crate is published as `oakvcs-core` but imported as `oak_core`.
@@ -37,7 +36,7 @@ Add the default `local-repo` feature when you also want the on-disk
 
 ## Installing the CLI
 
-Oak is in **public beta** (v0.95.0). The quickest way in is the prebuilt
+Oak is in **public beta** (v0.98.0). The quickest way in is the prebuilt
 `oak` binary:
 
 ```bash
@@ -59,10 +58,13 @@ cargo install oakvcs-cli   # builds and installs the `oak` binary
 cargo build --workspace        # builds oak-core + the oak binary
 cargo test  -p oakvcs-cli      # CLI tests (incl. wiremock HTTP tests)
 make build                     # release build + the CLI release tooling
+make release-proof             # non-mutating launch/release readiness proof
 ```
 
 The CLI depends on `oak-core` via an in-workspace path, so a plain
 `cargo build` works against the local `core/` checkout with no extra setup.
+See [`docs/release-readiness.md`](docs/release-readiness.md) for the release
+proof and crates.io publish-order checks.
 
 ## License
 

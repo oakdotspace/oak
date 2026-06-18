@@ -53,6 +53,7 @@ NOTARY_PROFILE ?= oak-notary
 VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/[" ]/,"");split($$0,a,"=");print a[2];exit}' Cargo.toml)
 
 .PHONY: build install test fmt lint check ci macos-app \
+        release-proof \
         build-release-all build-release-macos build-release-linux \
         sign-release notarize-mac \
         upload-release release-all
@@ -114,6 +115,13 @@ ci:
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 	$(CARGO) nextest run --workspace
+
+# Non-mutating launch/release readiness proof. This mirrors the source checks
+# and crates.io dry-run semantics in .github/workflows/publish-crates.yml:
+# oakvcs-core can be dry-run-published locally, but oakvcs-cli can only be
+# dry-run-published after that same core version is visible on crates.io.
+release-proof:
+	@CARGO="$(CARGO)" MINISIGN="$(MINISIGN)" MINISIGN_SECKEY="$(MINISIGN_SECKEY)" MINISIGN_PASSWORD="$(MINISIGN_PASSWORD)" REQUIRE_RELEASE_SIGNING="$(REQUIRE_RELEASE_SIGNING)" scripts/release-proof.sh
 
 # ----------------------------------------------------------------------------
 # Release binaries

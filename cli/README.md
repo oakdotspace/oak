@@ -1,10 +1,9 @@
 # Oak CLI
 
-`oak` is the command-line client for [Oak](https://oak.space) — the
-**agentic substrate** for software development, the version-control and
-storage layer that autonomous coding agents build on. It is shaped around
-how agents work: branch-per-session, content-addressed storage,
-large-file support, and lazy mounts.
+`oak` is the command-line client for [Oak](https://oak.space) — version
+control at the speed of agents. It is shaped around how agents work:
+branch-per-session, local checkpoints, explicit publishing,
+content-addressed storage, large-file support, and lazy mounts.
 
 This repository contains the **client** side of Oak: the `oak` binary and
 the local crates it builds on. The hosted server and web UI are not part
@@ -26,7 +25,7 @@ Oak's server-side async/PostgreSQL storage lives in a separate, private tree.
 
 ## Installing
 
-Oak is in **public beta** (v0.95.0). Install the prebuilt `oak` binary:
+Oak is in **public beta** (v0.98.0). Install the prebuilt `oak` binary:
 
 ```bash
 curl -fsSL oak.space/install | sh

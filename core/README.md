@@ -1,7 +1,7 @@
 # oak-core
 
-Core version-control primitives for [Oak](https://oak.space) — the
-agentic substrate that autonomous coding agents build on.
+Core version-control primitives for [Oak](https://oak.space) — version
+control at the speed of agents.
 
 `oak-core` is the shared foundation used by both the Oak CLI and the Oak
 server. It is deliberately free of any storage, network, or server
@@ -29,7 +29,7 @@ but the library is imported as `oak_core`:
 
 ```toml
 [dependencies]
-oakvcs-core = "0.95"
+oakvcs-core = "0.98"
 ```
 
 ```rust
@@ -41,7 +41,7 @@ SQLite/git layer:
 
 ```toml
 [dependencies]
-oakvcs-core = { version = "0.95", default-features = false }
+oakvcs-core = { version = "0.98", default-features = false }
 ```
 
 ## License
