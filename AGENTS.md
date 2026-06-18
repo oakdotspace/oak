@@ -2,10 +2,9 @@
 
 Guidance for AI coding agents working in this repository.
 
-Oak is the **agentic substrate** for software development — the
-version-control and storage layer that autonomous coding agents build on.
-This repo *is* its open-source core: the reusable VCS library plus the `oak`
-CLI agents drive. So you're an agent working on the substrate itself.
+Oak is **version control at the speed of agents**. This repo *is* its
+open-source core: the reusable VCS library plus the `oak` CLI agents drive.
+So you're an agent working on the agent-native VCS itself.
 
 ## This repo uses Oak, not Git
 
@@ -140,9 +139,30 @@ active mounts and their virtual branches.
 This repository *is* the Oak CLI. When changing it:
 
 - It's an Oak repo — use `oak`, never `git` (see the rules at the top).
+- Do not mutate canonical checkouts such as `/Users/mrmrs/o/oak`,
+  `/Users/mrmrs/o/benchmarks`, or `/Users/mrmrs/o/oakspace`. Work in an
+  isolated `worker-mrmrs-*` checkout and report the full worker path with
+  every branch, commit, and validation result.
 - The `oak space` command lives in
   [cli/src/commands/spaces/](cli/src/commands/spaces/); its templates
   (`AGENTS.md.tmpl`, `settings.json.tmpl`) are `include_str!`'d into the
   binary, so editing a template changes what `oak space new` writes.
 - Build with `cargo build -p oakvcs-cli`; the package is `oakvcs-cli`,
   not `oak-cli`.
+
+### Finishing a task
+
+Before handing work back, leave the repo in a reviewable, server-visible
+state:
+
+```bash
+oak status
+oak commit
+oak desc --file /tmp/oak-branch-desc.txt
+oak push --repo oak/oak
+```
+
+`oak commit` is a local checkpoint only; it does not publish. Use `oak push`
+or `oak commit --push` after a successful validation pass so reviewers can see
+the branch. Do not merge your own branch unless the user explicitly asks for a
+safe-merge/land flow.
