@@ -1,8 +1,9 @@
 # Oak CLI
 
-`oak` is the command-line client for [Oak](https://oak.space) — version
-control for you and your agents. It is a purpose-built VCS designed for
-agent workflows: branch-per-session, content-addressed storage,
+`oak` is the command-line client for [Oak](https://oak.space) — the
+**agentic substrate** for software development, the version-control and
+storage layer that autonomous coding agents build on. It is shaped around
+how agents work: branch-per-session, content-addressed storage,
 large-file support, and lazy mounts.
 
 This repository contains the **client** side of Oak: the `oak` binary and

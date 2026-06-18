@@ -1,7 +1,7 @@
 # oak-core
 
-Core version-control primitives for [Oak](https://oak.space) — version
-control for you and your agents.
+Core version-control primitives for [Oak](https://oak.space) — the
+agentic substrate that autonomous coding agents build on.
 
 `oak-core` is the shared foundation used by both the Oak CLI and the Oak
 server. It is deliberately free of any storage, network, or server

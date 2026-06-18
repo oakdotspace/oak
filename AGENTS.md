@@ -2,6 +2,11 @@
 
 Guidance for AI coding agents working in this repository.
 
+Oak is the **agentic substrate** for software development — the
+version-control and storage layer that autonomous coding agents build on.
+This repo *is* its open-source core: the reusable VCS library plus the `oak`
+CLI agents drive. So you're an agent working on the substrate itself.
+
 ## This repo uses Oak, not Git
 
 This project is version-controlled with [Oak](https://oak.space) — **not
