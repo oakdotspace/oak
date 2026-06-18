@@ -709,43 +709,23 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         .get_commit(&head_hash)?
         .ok_or_else(|| OakError::Server("head commit missing after fetch".into()))?;
     let base_mtime: std::time::SystemTime = head_commit_obj.timestamp.into();
-    let manifest = cache
-        .get_manifest(&head_commit_obj.manifest_hash)?
-        .ok_or_else(|| OakError::Server("manifest missing after fetch".into()))?;
+    if !cache.has_tree(&head_commit_obj.manifest_hash)? {
+        return Err(OakError::Server(
+            "manifest root tree missing after fetch".into(),
+        ));
+    }
+    let manifest = Manifest {
+        hash: head_commit_obj.manifest_hash.clone(),
+        entries: Vec::new(),
+    };
 
     let sizes: HashMap<String, u64> = match cached_sizes {
         Some(sizes) => sizes,
         None => {
-            let unique_hashes: Vec<String> = {
-                let mut set = std::collections::HashSet::new();
-                for e in &manifest.entries {
-                    set.insert(e.blob_hash.as_str().to_string());
-                }
-                set.into_iter().collect()
-            };
-            output::info(&format!(
-                "Fetching metadata for {} blob(s) (sizes only, no content)...",
-                unique_hashes.len()
-            ));
-            let sizes_vec = remote::fetch_blob_sizes(
-                &cache,
-                remote,
-                &owner,
-                &name,
-                &unique_hashes,
-                token.as_deref(),
-            )
-            .await?;
-            let sizes: HashMap<String, u64> = sizes_vec.into_iter().collect();
-            // Record the fetched head so the next mount of this repo at the
-            // same head skips both fetches. Best-effort: a failure only means
-            // the next mount pays the round trips again.
-            if let Err(e) =
-                repo_cache::populate(cache.as_ref(), remote, &owner, &name, &head_hash, &sizes)
-            {
-                output::warning(&format!("couldn't record the repo cache: {e}"));
-            }
-            sizes
+            output::info(
+                "Deferring blob metadata fetch; files without cached metadata may stat as size 0.",
+            );
+            HashMap::new()
         }
     };
 

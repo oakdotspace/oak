@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oak_core::{FileMode, Hash, IgnorePatterns, Manifest, OakError, Result};
+use oak_core::{FileMode, Hash, IgnorePatterns, Manifest, OakError, Result, TreeEntryKind};
 use oak_core::{Repository, SqliteRepository};
 use tokio::runtime::Handle;
 
@@ -103,7 +103,14 @@ pub struct DirEntry {
 /// What kind of node a given inode represents (internal tree representation).
 #[derive(Debug, Clone)]
 enum NodeKind {
-    Directory,
+    Directory {
+        /// Tree object backing this directory, if it comes from the mounted
+        /// commit. Overlay-only directories have no base tree.
+        base_tree: Option<Hash>,
+        /// Whether direct children from `base_tree` have been materialized
+        /// into `children`.
+        loaded: bool,
+    },
     /// A file backed (initially) by a manifest entry.
     File {
         /// Blob hash from the base manifest, or None for files created in
@@ -185,6 +192,11 @@ pub struct MountCore {
     state_dir: PathBuf,
     /// Local SQLite cache wrapped in Arc so we can hand it to async tasks.
     cache: Arc<SqliteRepository>,
+    /// Sizes known at mount startup. A cold lazy mount may intentionally leave
+    /// this empty to avoid fetching every blob's metadata before the mount is
+    /// usable; in that case base files without cached metadata stat as size 0
+    /// for the mount session.
+    base_sizes: HashMap<String, u64>,
     /// Stable mtime for clean (un-dirtied) files and directories — the
     /// timestamp of the base commit we mounted. Returning a *fresh*
     /// `SystemTime::now()` on every getattr/lookup makes editors like vim
@@ -223,7 +235,7 @@ struct Inner {
     last_head: Option<Hash>,
 }
 
-/// Load the repository's ignore rules from the mounted manifest. Prefers
+/// Load the repository's ignore rules from the mounted tree. Prefers
 /// `.oakignore`, falling back to `.gitignore` — mirroring
 /// [`IgnorePatterns::new`], but sourcing the file from the committed blob
 /// rather than the working tree (the daemon must not read its own FUSE mount).
@@ -237,17 +249,31 @@ fn load_mount_ignore(
     token: Option<&str>,
     rt: &Handle,
 ) -> IgnorePatterns {
-    let entry = manifest
-        .entries
-        .iter()
-        .find(|e| e.path == ".oakignore")
-        .or_else(|| manifest.entries.iter().find(|e| e.path == ".gitignore"));
-    let Some(entry) = entry else {
+    let mut ignore_blob: Option<Hash> = None;
+    for path in [".oakignore", ".gitignore"] {
+        if let Some(entry) = manifest.entries.iter().find(|e| e.path == path) {
+            ignore_blob = Some(entry.blob_hash.clone());
+            break;
+        }
+        match cache.resolve_path_in_tree(&manifest.hash, path) {
+            Ok(Some(entry)) if entry.kind == TreeEntryKind::Blob => {
+                ignore_blob = Some(entry.hash);
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(?e, path, "mount: could not resolve ignore file");
+                return IgnorePatterns::from_patterns("");
+            }
+        }
+    }
+
+    let Some(ignore_blob) = ignore_blob else {
         return IgnorePatterns::from_patterns("");
     };
 
     // Hydrate the ignore-file blob if it isn't already in the local cache.
-    if cache.get_blob(&entry.blob_hash).ok().flatten().is_none() {
+    if cache.get_blob(&ignore_blob).ok().flatten().is_none() {
         // `new()` runs on whatever thread its caller is on. The mount `serve`
         // path constructs us from inside an async fn — i.e. on a tokio worker
         // thread — where `Handle::block_on` panics outright ("Cannot start a
@@ -264,20 +290,20 @@ fn load_mount_ignore(
                     &cfg.owner,
                     &cfg.repo,
                     token,
-                    std::slice::from_ref(&entry.blob_hash),
+                    std::slice::from_ref(&ignore_blob),
                 ))
             })
             .join()
             .expect("ignore-hydrate thread panicked")
         });
         if let Err(e) = fetch {
-            tracing::warn!(?e, path = %entry.path, "mount: could not hydrate ignore file");
+            tracing::warn!(?e, "mount: could not hydrate ignore file");
             return IgnorePatterns::from_patterns("");
         }
     }
 
     match cache
-        .get_blob(&entry.blob_hash)
+        .get_blob(&ignore_blob)
         .ok()
         .flatten()
         .and_then(|b| String::from_utf8(b.content).ok())
@@ -309,36 +335,37 @@ impl MountCore {
             Node {
                 ino: ROOT_INODE,
                 path: String::new(),
-                kind: NodeKind::Directory,
+                kind: NodeKind::Directory {
+                    base_tree: Some(manifest.hash.clone()),
+                    loaded: false,
+                },
                 children: HashMap::new(),
                 parent: ROOT_INODE,
             },
         );
         let mut next_ino = ROOT_INODE + 1;
 
-        // Build the tree from the manifest, skipping paths the user has
-        // deleted in this mount session.
-        let deleted: HashSet<&str> = overlay.deletions.iter().map(|s| s.as_str()).collect();
-        // Apply renames (old path → new path) so the path we display is the
-        // post-rename path. Simple flat rename; nested renames within a
-        // renamed dir aren't tracked here.
-        let renames = &overlay.renames;
-
-        for entry in &manifest.entries {
-            if deleted.contains(entry.path.as_str()) {
+        // Base-tree children are materialized lazily by `lookup`/`readdir`.
+        // Overlay edits are bounded by local writes, so layering them eagerly
+        // preserves active-session state without making startup O(repo files).
+        for (old_path, new_path) in &overlay.renames {
+            let Some(entry) = cache.resolve_path_in_tree(&manifest.hash, old_path)? else {
+                continue;
+            };
+            if entry.kind != TreeEntryKind::Blob {
                 continue;
             }
-            let display_path = renames
-                .get(&entry.path)
-                .cloned()
-                .unwrap_or_else(|| entry.path.clone());
-            let size = sizes.get(entry.blob_hash.as_str()).copied().unwrap_or(0);
-            let kind = NodeKind::File {
-                base_blob: Some(entry.blob_hash.clone()),
-                size,
-                mode: entry.mode,
-            };
-            insert_path(&mut nodes, &mut next_ino, &display_path, kind);
+            let size = sizes.get(entry.hash.as_str()).copied().unwrap_or(0);
+            insert_path(
+                &mut nodes,
+                &mut next_ino,
+                new_path,
+                NodeKind::File {
+                    base_blob: Some(entry.hash),
+                    size,
+                    mode: entry.mode,
+                },
+            );
         }
 
         // Layer in dirty files: any path in the overlay that isn't already in
@@ -366,12 +393,15 @@ impl MountCore {
                     }
                 }
             } else {
+                let base_blob = cache
+                    .resolve_path_in_tree(&manifest.hash, path)?
+                    .and_then(|entry| (entry.kind == TreeEntryKind::Blob).then_some(entry.hash));
                 insert_path(
                     &mut nodes,
                     &mut next_ino,
                     path,
                     NodeKind::File {
-                        base_blob: None,
+                        base_blob,
                         size: real_size,
                         mode,
                     },
@@ -402,6 +432,7 @@ impl MountCore {
             overlay_dir,
             state_dir,
             cache,
+            base_sizes: sizes.clone(),
             base_mtime,
             fetch_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
             ignore,
@@ -443,7 +474,7 @@ impl MountCore {
     fn node_attr(&self, node: &Node) -> NodeAttr {
         let mtime = self.mtime_for_node(node);
         match &node.kind {
-            NodeKind::Directory => NodeAttr {
+            NodeKind::Directory { .. } => NodeAttr {
                 ino: node.ino,
                 size: 0,
                 kind: EntryKind::Dir,
@@ -484,9 +515,96 @@ impl MountCore {
         inner.nodes.get(&ino).map(|n| self.node_attr(n))
     }
 
+    fn ensure_dir_loaded(&self, inner: &mut Inner, ino: u64) -> std::result::Result<(), i32> {
+        let (base_tree, parent_path) = {
+            let node = inner.nodes.get(&ino).ok_or(libc::ENOENT)?;
+            match &node.kind {
+                NodeKind::Directory { base_tree, loaded } => {
+                    if *loaded {
+                        return Ok(());
+                    }
+                    (base_tree.clone(), node.path.clone())
+                }
+                NodeKind::File { .. } => return Err(libc::ENOTDIR),
+            }
+        };
+
+        let Some(base_tree) = base_tree else {
+            if let Some(Node {
+                kind: NodeKind::Directory { loaded, .. },
+                ..
+            }) = inner.nodes.get_mut(&ino)
+            {
+                *loaded = true;
+            }
+            return Ok(());
+        };
+
+        let tree = self
+            .cache
+            .get_tree(&base_tree)
+            .map_err(|e| {
+                tracing::warn!(?e, %base_tree, "mount: failed to load tree");
+                libc::EIO
+            })?
+            .ok_or_else(|| {
+                tracing::warn!(%base_tree, "mount: tree missing from cache");
+                libc::EIO
+            })?;
+
+        let deleted: HashSet<&str> = inner.overlay.deletions.iter().map(String::as_str).collect();
+        for entry in tree.entries {
+            let original_path = join_path(&parent_path, &entry.name);
+            if deleted.contains(original_path.as_str())
+                || inner.overlay.renames.contains_key(&original_path)
+            {
+                continue;
+            }
+            match entry.kind {
+                TreeEntryKind::Tree => {
+                    insert_child(
+                        &mut inner.nodes,
+                        &mut inner.next_ino,
+                        ino,
+                        OsString::from(&entry.name),
+                        original_path,
+                        NodeKind::Directory {
+                            base_tree: Some(entry.hash),
+                            loaded: false,
+                        },
+                    );
+                }
+                TreeEntryKind::Blob => {
+                    let size = self.base_blob_size(&entry.hash).unwrap_or(0);
+                    insert_child(
+                        &mut inner.nodes,
+                        &mut inner.next_ino,
+                        ino,
+                        OsString::from(&entry.name),
+                        original_path,
+                        NodeKind::File {
+                            base_blob: Some(entry.hash),
+                            size,
+                            mode: entry.mode,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(Node {
+            kind: NodeKind::Directory { loaded, .. },
+            ..
+        }) = inner.nodes.get_mut(&ino)
+        {
+            *loaded = true;
+        }
+        Ok(())
+    }
+
     /// `lookup`: resolve `(parent, name)` to a child's attributes.
     pub fn lookup(&self, parent: u64, name: &OsStr) -> Option<NodeAttr> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        self.ensure_dir_loaded(&mut inner, parent).ok()?;
         let parent_node = inner.nodes.get(&parent)?;
         let &child_ino = parent_node.children.get(name)?;
         inner.nodes.get(&child_ino).map(|n| self.node_attr(n))
@@ -495,9 +613,10 @@ impl MountCore {
     /// `readdir`: directory contents including `.` and `..`. Errors with
     /// `ENOENT`/`ENOTDIR`.
     pub fn readdir(&self, ino: u64) -> std::result::Result<Vec<DirEntry>, i32> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        self.ensure_dir_loaded(&mut inner, ino)?;
         let node = inner.nodes.get(&ino).ok_or(libc::ENOENT)?;
-        if !matches!(node.kind, NodeKind::Directory) {
+        if !matches!(node.kind, NodeKind::Directory { .. }) {
             return Err(libc::ENOTDIR);
         }
         let mut entries: Vec<DirEntry> = Vec::with_capacity(2 + node.children.len());
@@ -513,7 +632,7 @@ impl MountCore {
         });
         for (name, &child_ino) in &node.children {
             let kind = match inner.nodes.get(&child_ino).map(|n| &n.kind) {
-                Some(NodeKind::Directory) => EntryKind::Dir,
+                Some(NodeKind::Directory { .. }) => EntryKind::Dir,
                 Some(NodeKind::File {
                     mode: FileMode::Symlink,
                     ..
@@ -541,7 +660,7 @@ impl MountCore {
                 .get(&ino)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
             match &node.kind {
-                NodeKind::Directory => return Ok(None),
+                NodeKind::Directory { .. } => return Ok(None),
                 NodeKind::File { base_blob, .. } => (node.path.clone(), base_blob.clone()),
             }
         };
@@ -584,7 +703,7 @@ impl MountCore {
                 .get(&ino)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
             match &node.kind {
-                NodeKind::Directory => return Ok(ReadSource::Dir),
+                NodeKind::Directory { .. } => return Ok(ReadSource::Dir),
                 NodeKind::File { base_blob, .. } => (node.path.clone(), base_blob.clone()),
             }
         };
@@ -618,11 +737,14 @@ impl MountCore {
     /// cache. Best-effort: errors are logged, never surfaced.
     pub fn prefetch_dir_children(&self, ino: u64) {
         let hashes: Vec<Hash> = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
+            if self.ensure_dir_loaded(&mut inner, ino).is_err() {
+                return;
+            }
             let Some(node) = inner.nodes.get(&ino) else {
                 return;
             };
-            if !matches!(node.kind, NodeKind::Directory) {
+            if !matches!(node.kind, NodeKind::Directory { .. }) {
                 return;
             }
             node.children
@@ -755,9 +877,10 @@ impl MountCore {
         let name_str = name.to_str().ok_or(libc::EINVAL)?.to_string();
 
         let new_path = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
+            self.ensure_dir_loaded(&mut inner, parent)?;
             let parent_node = inner.nodes.get(&parent).ok_or(libc::ENOENT)?;
-            if !matches!(parent_node.kind, NodeKind::Directory) {
+            if !matches!(parent_node.kind, NodeKind::Directory { .. }) {
                 return Err(libc::ENOTDIR);
             }
             if parent_node.children.contains_key(name) {
@@ -843,8 +966,9 @@ impl MountCore {
     /// overlay.
     pub fn mkdir(&self, parent: u64, name: &OsStr) -> std::result::Result<NodeAttr, i32> {
         let mut inner = self.inner.lock().unwrap();
+        self.ensure_dir_loaded(&mut inner, parent)?;
         let parent_node = inner.nodes.get(&parent).ok_or(libc::ENOENT)?;
-        if !matches!(parent_node.kind, NodeKind::Directory) {
+        if !matches!(parent_node.kind, NodeKind::Directory { .. }) {
             return Err(libc::ENOTDIR);
         }
         if parent_node.children.contains_key(name) {
@@ -862,7 +986,10 @@ impl MountCore {
             Node {
                 ino,
                 path: new_path,
-                kind: NodeKind::Directory,
+                kind: NodeKind::Directory {
+                    base_tree: None,
+                    loaded: true,
+                },
                 children: HashMap::new(),
                 parent,
             },
@@ -884,10 +1011,11 @@ impl MountCore {
     pub fn unlink(&self, parent: u64, name: &OsStr) -> std::result::Result<(), i32> {
         let path = {
             let mut inner = self.inner.lock().unwrap();
+            self.ensure_dir_loaded(&mut inner, parent)?;
             let parent_node = inner.nodes.get(&parent).ok_or(libc::ENOENT)?;
             let &child_ino = parent_node.children.get(name).ok_or(libc::ENOENT)?;
             let child = inner.nodes.get(&child_ino).cloned().ok_or(libc::ENOENT)?;
-            if matches!(child.kind, NodeKind::Directory) {
+            if matches!(child.kind, NodeKind::Directory { .. }) {
                 return Err(libc::EISDIR);
             }
 
@@ -922,10 +1050,12 @@ impl MountCore {
     /// `rmdir`: remove an empty directory.
     pub fn rmdir(&self, parent: u64, name: &OsStr) -> std::result::Result<(), i32> {
         let mut inner = self.inner.lock().unwrap();
+        self.ensure_dir_loaded(&mut inner, parent)?;
         let parent_node = inner.nodes.get(&parent).ok_or(libc::ENOENT)?;
         let &child_ino = parent_node.children.get(name).ok_or(libc::ENOENT)?;
+        self.ensure_dir_loaded(&mut inner, child_ino)?;
         let child = inner.nodes.get(&child_ino).ok_or(libc::ENOENT)?;
-        if !matches!(child.kind, NodeKind::Directory) {
+        if !matches!(child.kind, NodeKind::Directory { .. }) {
             return Err(libc::ENOTDIR);
         }
         if !child.children.is_empty() {
@@ -949,6 +1079,8 @@ impl MountCore {
     ) -> std::result::Result<(), i32> {
         let (old_path, new_path, child_ino) = {
             let mut inner = self.inner.lock().unwrap();
+            self.ensure_dir_loaded(&mut inner, parent)?;
+            self.ensure_dir_loaded(&mut inner, newparent)?;
             let parent_node = inner.nodes.get(&parent).ok_or(libc::ENOENT)?;
             let &child_ino = parent_node.children.get(name).ok_or(libc::ENOENT)?;
             let child = inner.nodes.get(&child_ino).cloned().ok_or(libc::ENOENT)?;
@@ -1113,7 +1245,7 @@ impl MountCore {
                     if unchanged {
                         continue;
                     }
-                    let size = self.blob_size(blob).unwrap_or(0);
+                    let size = self.base_blob_size(blob).unwrap_or(0);
                     if let Some(NodeKind::File {
                         base_blob,
                         size: s,
@@ -1126,7 +1258,7 @@ impl MountCore {
                     }
                 }
                 None => {
-                    let size = self.blob_size(blob).unwrap_or(0);
+                    let size = self.base_blob_size(blob).unwrap_or(0);
                     let kind = NodeKind::File {
                         base_blob: Some(blob.clone()),
                         size,
@@ -1154,6 +1286,20 @@ impl MountCore {
 
         inner.last_head = Some(head);
         Ok(())
+    }
+
+    /// Size for a committed base blob when serving attributes. Prefer the
+    /// startup size map. When that map is empty, the mount deliberately skipped
+    /// all-repo blob metadata prefetch, so avoid a per-file SQLite miss storm
+    /// while hydrating wide directories.
+    fn base_blob_size(&self, hash: &Hash) -> Option<u64> {
+        if let Some(size) = self.base_sizes.get(hash.as_str()) {
+            return Some(*size);
+        }
+        if self.base_sizes.is_empty() {
+            return None;
+        }
+        self.blob_size(hash)
     }
 
     /// Best-effort size of a (locally-cached) blob without loading its full
@@ -1190,6 +1336,80 @@ pub fn slice_range(content: &[u8], offset: i64, size: u32) -> &[u8] {
     &content[start..end]
 }
 
+fn join_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn insert_child(
+    nodes: &mut HashMap<u64, Node>,
+    next_ino: &mut u64,
+    parent_ino: u64,
+    name: OsString,
+    path: String,
+    kind: NodeKind,
+) -> u64 {
+    if let Some(existing) = nodes
+        .get(&parent_ino)
+        .and_then(|parent| parent.children.get(&name))
+        .copied()
+    {
+        if let Some(node) = nodes.get_mut(&existing) {
+            match (&mut node.kind, kind) {
+                (
+                    NodeKind::Directory { base_tree, loaded },
+                    NodeKind::Directory {
+                        base_tree: new_base,
+                        ..
+                    },
+                ) => {
+                    if new_base.is_some() && *base_tree != new_base {
+                        *base_tree = new_base;
+                        *loaded = false;
+                    }
+                }
+                (
+                    NodeKind::File {
+                        base_blob, mode, ..
+                    },
+                    NodeKind::File {
+                        base_blob: new_base,
+                        mode: new_mode,
+                        ..
+                    },
+                ) => {
+                    if base_blob.is_none() {
+                        *base_blob = new_base;
+                    }
+                    *mode = new_mode;
+                }
+                _ => {}
+            }
+        }
+        return existing;
+    }
+
+    let ino = *next_ino;
+    *next_ino += 1;
+    nodes.insert(
+        ino,
+        Node {
+            ino,
+            path,
+            kind,
+            children: HashMap::new(),
+            parent: parent_ino,
+        },
+    );
+    if let Some(parent) = nodes.get_mut(&parent_ino) {
+        parent.children.insert(name, ino);
+    }
+    ino
+}
+
 /// Walk the tree, creating directory nodes as needed, and place a file or
 /// directory at the given relative path.
 fn insert_path(nodes: &mut HashMap<u64, Node>, next_ino: &mut u64, path: &str, kind: NodeKind) {
@@ -1221,7 +1441,10 @@ fn insert_path(nodes: &mut HashMap<u64, Node>, next_ino: &mut u64, path: &str, k
         let child_kind = if is_last {
             kind.clone()
         } else {
-            NodeKind::Directory
+            NodeKind::Directory {
+                base_tree: None,
+                loaded: true,
+            }
         };
 
         nodes.insert(
@@ -1302,7 +1525,10 @@ mod tests {
             Node {
                 ino: ROOT_INODE,
                 path: String::new(),
-                kind: NodeKind::Directory,
+                kind: NodeKind::Directory {
+                    base_tree: None,
+                    loaded: true,
+                },
                 children: HashMap::new(),
                 parent: ROOT_INODE,
             },
@@ -1329,8 +1555,8 @@ mod tests {
         let utils_ino = lookup_path(&nodes, "src/utils").expect("utils dir");
         let leaf_ino = lookup_path(&nodes, "src/utils/io.rs").expect("file");
 
-        assert!(matches!(nodes[&src_ino].kind, NodeKind::Directory));
-        assert!(matches!(nodes[&utils_ino].kind, NodeKind::Directory));
+        assert!(matches!(nodes[&src_ino].kind, NodeKind::Directory { .. }));
+        assert!(matches!(nodes[&utils_ino].kind, NodeKind::Directory { .. }));
         assert!(matches!(nodes[&leaf_ino].kind, NodeKind::File { .. }));
 
         assert_eq!(nodes[&utils_ino].parent, src_ino);
@@ -1395,6 +1621,31 @@ mod tests {
         tokio::runtime::Runtime,
         TempDir,
     ) {
+        build_core_with_size_map(files, true)
+    }
+
+    fn build_core_with_size_map(
+        files: &[(&str, &[u8])],
+        include_sizes: bool,
+    ) -> (
+        MountCore,
+        Arc<SqliteRepository>,
+        tokio::runtime::Runtime,
+        TempDir,
+    ) {
+        build_core_with_options(files, include_sizes, false)
+    }
+
+    fn build_core_with_options(
+        files: &[(&str, &[u8])],
+        include_sizes: bool,
+        root_only_manifest: bool,
+    ) -> (
+        MountCore,
+        Arc<SqliteRepository>,
+        tokio::runtime::Runtime,
+        TempDir,
+    ) {
         let dir = TempDir::new().unwrap();
         let state_dir = dir.path().to_path_buf();
         let cache = Arc::new(SqliteRepository::open(&state_dir.join("cache.db")).unwrap());
@@ -1413,10 +1664,20 @@ mod tests {
             virtual_branch: "vb".into(),
         };
         let mut sizes = HashMap::new();
-        for e in &manifest.entries {
-            let b = cache.get_blob(&e.blob_hash).unwrap().unwrap();
-            sizes.insert(e.blob_hash.as_str().to_string(), b.size);
+        if include_sizes {
+            for e in &manifest.entries {
+                let b = cache.get_blob(&e.blob_hash).unwrap().unwrap();
+                sizes.insert(e.blob_hash.as_str().to_string(), b.size);
+            }
         }
+        let mount_manifest = if root_only_manifest {
+            Manifest {
+                hash: manifest.hash.clone(),
+                entries: Vec::new(),
+            }
+        } else {
+            manifest
+        };
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -1426,7 +1687,7 @@ mod tests {
         let core = MountCore::new(
             cfg,
             cache.clone(),
-            &manifest,
+            &mount_manifest,
             &sizes,
             None,
             rt.handle().clone(),
@@ -1484,8 +1745,14 @@ mod tests {
     }
 
     fn ino_of(core: &MountCore, path: &str) -> Option<u64> {
-        let inner = core.inner.lock().unwrap();
-        lookup_path(&inner.nodes, path)
+        if path.is_empty() {
+            return Some(ROOT_INODE);
+        }
+        let mut cur = ROOT_INODE;
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            cur = core.lookup(cur, OsStr::new(part))?.ino;
+        }
+        Some(cur)
     }
 
     fn node_size(core: &MountCore, ino: u64) -> u64 {
@@ -1548,6 +1815,37 @@ mod tests {
                 .keys()
                 .all(|p| !p.starts_with("target/")),
             "no target/ paths should ever land in the overlay"
+        );
+    }
+
+    #[test]
+    fn root_only_manifest_still_loads_ignore_rules_from_tree() {
+        use std::ffi::OsStr;
+        let (core, _cache, _rt, _dir) = build_core_with_options(
+            &[
+                (".gitignore", b"/target/\n"),
+                ("src/main.rs", b"fn main() {}\n"),
+            ],
+            false,
+            true,
+        );
+
+        let src = core
+            .lookup(ROOT_INODE, OsStr::new("src"))
+            .expect("src should hydrate from root tree");
+        core.create(src.ino, OsStr::new("new.rs"), false).unwrap();
+        assert!(
+            is_dirty(&core, "src/new.rs"),
+            "tracked paths should still be recorded with a root-only startup manifest"
+        );
+
+        let target = core.mkdir(ROOT_INODE, OsStr::new("target")).unwrap().ino;
+        let obj = core.create(target, OsStr::new("app.o"), false).unwrap().ino;
+        core.write(obj, 0, b"OBJ").unwrap();
+        assert_eq!(core.read_full(obj).unwrap().unwrap(), b"OBJ");
+        assert!(
+            !is_dirty(&core, "target/app.o"),
+            "root-only startup must still honor committed .gitignore rules"
         );
     }
 
@@ -1647,6 +1945,80 @@ mod tests {
         core.reconcile_if_external_change();
         core.reconcile_if_external_change();
         assert_eq!(core.read_full(foo).unwrap().unwrap(), b"BASE\n");
+    }
+
+    #[test]
+    fn new_defers_manifest_inode_materialization_until_directory_read() {
+        let owned: Vec<(String, Vec<u8>)> = (0..1_000)
+            .map(|i| (format!("src/file-{i:04}.txt"), b"x".to_vec()))
+            .collect();
+        let files: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(path, content)| (path.as_str(), content.as_slice()))
+            .collect();
+        let (core, _cache, _rt, _dir) = build_core(&files);
+
+        assert_eq!(
+            core.inner.lock().unwrap().nodes.len(),
+            1,
+            "startup should materialize only the root inode"
+        );
+
+        let root = core.readdir(ROOT_INODE).expect("root readdir");
+        assert!(
+            root.iter().any(|entry| entry.name == OsStr::new("src")),
+            "root readdir should expose the top-level directory"
+        );
+        assert_eq!(
+            core.inner.lock().unwrap().nodes.len(),
+            2,
+            "root readdir should not materialize every file below src/"
+        );
+
+        let src = core
+            .lookup(ROOT_INODE, OsStr::new("src"))
+            .expect("src lookup");
+        let src_entries = core.readdir(src.ino).expect("src readdir");
+        assert!(
+            src_entries
+                .iter()
+                .any(|entry| entry.name == OsStr::new("file-0000.txt")),
+            "reading src should hydrate that directory's direct children"
+        );
+        assert!(
+            core.inner.lock().unwrap().nodes.len() >= 1_002,
+            "only the demanded directory should be hydrated"
+        );
+    }
+
+    #[test]
+    fn directory_hydration_tolerates_deferred_base_sizes() {
+        let (core, _cache, _rt, _dir) =
+            build_core_with_size_map(&[("src/foo.txt", b"hello")], false);
+
+        let src = core
+            .lookup(ROOT_INODE, OsStr::new("src"))
+            .expect("src lookup");
+        let src_entries = core.readdir(src.ino).expect("src readdir");
+        assert!(
+            src_entries
+                .iter()
+                .any(|entry| entry.name == OsStr::new("foo.txt")),
+            "directory hydration should not require startup blob sizes"
+        );
+
+        let foo = core
+            .lookup(src.ino, OsStr::new("foo.txt"))
+            .expect("foo lookup");
+        assert_eq!(
+            foo.size, 0,
+            "a cold lazy mount reports unknown base-blob sizes as 0"
+        );
+        assert_eq!(
+            core.read_full(foo.ino).unwrap().unwrap(),
+            b"hello",
+            "content reads still use the cached blob even when size metadata was deferred"
+        );
     }
 
     #[test]
