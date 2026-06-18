@@ -139,7 +139,5 @@ This repository *is* the Oak CLI. When changing it:
   [cli/src/commands/spaces/](cli/src/commands/spaces/); its templates
   (`AGENTS.md.tmpl`, `settings.json.tmpl`) are `include_str!`'d into the
   binary, so editing a template changes what `oak space new` writes.
-- The shippable agent skill (for global install into Claude / Codex) lives
-  in [agent-skills/](agent-skills/).
 - Build with `cargo build -p oakvcs-cli`; the package is `oakvcs-cli`,
   not `oak-cli`.
