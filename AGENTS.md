@@ -19,7 +19,7 @@ oak pull            # bring the current branch up to date
 
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files)
 oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files)
-oak switch -c --discard            # create a clean generated branch, discarding dirty files
+oak switch -c --clean              # create a clean generated branch, discarding dirty files
 oak desc "what this branch does"   # set the current branch's description
 oak switch                         # pick a branch interactively
 oak switch my-feature              # switch to an existing branch (fetched from the remote when not local)
@@ -43,12 +43,12 @@ An **Oak space** is a directory where an agent mounts a repo once per
 task. You create it with:
 
 ```bash
-oak space new <owner>/<repo> [dir]   # e.g. oak space new acme/blog
+oak space new <org> [dir]   # e.g. oak space new acme
 ```
 
 Inside that directory, **every task gets its own subdirectory**, and each
-subdirectory is a separate `oak mount` of the repo on its own virtual
-branch. So a space for `acme/blog` might hold:
+repo subdirectory is a separate `oak mount` on its own virtual branch. So a
+space for the `acme` org might hold:
 
 ```
 blog/                  # the space (created by `oak space new acme/blog`)
@@ -103,17 +103,19 @@ short:
 oak mount <owner>/<repo> ./<slug>   # start a task (detached; returns once live)
 cd ./<slug>
 # ...edit, then at the end of EVERY prompt, unattended:
-oak commit            # local checkpoint only (no message — descriptions are the narrative)
-oak push              # publish the virtual branch
-oak desc "<summary>"  # set the squash-merge message
-cd .. && oak mount end ./<slug>   # tear the mount down — the branch is already pushed
+cat > /tmp/oak-finish-desc.txt <<'EOF'
+<summary>
+EOF
+oak finish --desc-file /tmp/oak-finish-desc.txt --json
 ```
 
 The agent finalizes after every prompt without waiting for confirmation:
-commit, push, set the description, then end the mount. A follow-up just
-remounts (`oak mount <owner>/<repo> ./<slug>`) and finalizes again. A
-remount always branches off the trunk, so to build on already-pushed
-work, merge it into the trunk first.
+`oak finish` preflights the mount, writes the branch description, checkpoints
+dirty overlay work if needed, publishes the virtual branch, and ends the mount
+after publish succeeds. It is a retryable saga, not a rollback-atomic
+transaction; if one leg fails, the JSON names the completed phase and the next
+manual command. From the space root, use
+`oak mount finish ./<slug>/<repo> --desc-file <file> --json`.
 
 To sweep up any mounts left behind, clean every finished mount in the
 space at once:
