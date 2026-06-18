@@ -45,7 +45,21 @@ impl GitRepository {
     /// Open an existing git repository at `git_dir` (the `.git` folder, or a bare repo).
     /// `oak_sidecar_dir` is the directory where Oak-only state files live (created on demand).
     pub fn open(git_dir: &Path, oak_sidecar_dir: &Path) -> Result<Self> {
-        let inner = gix::ThreadSafeRepository::open(git_dir).map_err(map_git_err)?;
+        // Inject a fallback identity so ref/reflog writes — e.g. moving a
+        // branch head after a commit (`set_branch_head`) or repointing HEAD —
+        // succeed even when the environment configures no `user.name` /
+        // `user.email`, as on CI runners. gix derives the reflog committer
+        // from config and errors with "The reflog could not be created or
+        // updated" when none is found. These `gitoxide.*Fallback` keys are
+        // consulted only when no real committer/author identity is present, so
+        // a developer's configured git identity still wins where it exists.
+        let options = gix::open::Options::default().config_overrides([
+            "gitoxide.committer.nameFallback=Oak",
+            "gitoxide.committer.emailFallback=oak@oak.space",
+            "gitoxide.author.nameFallback=Oak",
+            "gitoxide.author.emailFallback=oak@oak.space",
+        ]);
+        let inner = gix::ThreadSafeRepository::open_opts(git_dir, options).map_err(map_git_err)?;
         Ok(Self {
             inner,
             oak_sidecar_dir: oak_sidecar_dir.to_path_buf(),
