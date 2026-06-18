@@ -95,6 +95,44 @@ So a space for `{{org}}` might hold:
 - Each repo's mount is independent — commit, push, and describe them
   separately, even within one cross-repo task.
 
+## Builds and tooling — keep output off the mount
+
+A mount is a lazy, FUSE-backed view: ideal for reading and editing
+source, **poor for build output and tooling caches**. Keep those on the
+real filesystem (e.g. under `/tmp`), not on the mount.
+
+- **Point build/output directories outside the mount.** A build cache
+  that lives on the mount can corrupt its own artifacts and then emit
+  baffling, *wrong* errors on code that is actually fine — e.g. a Rust
+  build failing deep inside a dependency ("cannot find macro …", "type
+  annotations needed") while a throwaway build on the same toolchain
+  succeeds. It is also far slower than local disk. Redirect the output:
+    - Rust: `CARGO_TARGET_DIR=/tmp/<name> cargo build|check|test|clippy`
+    - Node / Bun / etc.: install and build into a temp dir, pointing the
+      tool back at the mount for sources only.
+    - Anything else with a generated `target/` / `dist/` / `build/` /
+      cache dir: send it to `/tmp`.
+- **FUSE refuses `symlink(2)` and `link(2)` (`EPERM`).** Any step that
+  lays down symlinks or hardlinks — `npm`/`bun install` populating
+  `node_modules`, some asset pipelines — must run against a real
+  filesystem outside the mount, or it fails. Install there and reference
+  it; don't let `node_modules` materialize on the mount.
+- **Don't rewrite or delete files in bulk across the whole tree.** A
+  whole-tree formatter pass (`cargo fmt --all`), a repo-wide codemod, or
+  a large `rm -rf` of a generated directory can wedge the mount — I/O
+  starts failing with `os error 22`. Scope formatters and linters to
+  what you changed (`cargo fmt -p <crate>`), and don't bother deleting
+  build dirs (they're off-mount per above, or already ignored).
+- **Recovering a wedged mount.** If commands start returning `os error
+  22`, the mount is wedged. Commit and push whatever you still can, then
+  force-remount: `oak mount end --force ./<slug>/<repo>`, then
+  `oak mount {{org}}/<repo> ./<slug>/<repo>` again. **A force-remount
+  discards the uncommitted overlay**, so save first.
+- **`oak reset` / `oak restore` don't run inside a mount** (they look for
+  a real repo and error "Repository not found"). Use the mount-aware
+  commands — `oak status` / `oak diff` / `oak commit` / `oak log` /
+  `oak push` — to inspect and manage overlay state.
+
 ## At the end of every prompt — finalize automatically
 
 When you finish responding to a prompt, **always** wrap up the task on
