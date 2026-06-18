@@ -3,13 +3,13 @@ use std::fs;
 use std::path::Path;
 
 use oak_core::{
-    BranchStatus, Commit, FileChange, Hash, IgnorePatterns, Manifest, ManifestEntry, MergeConflict,
-    MetadataKey, OakError, Result, three_way_merge_manifests,
+    three_way_merge_manifests, BranchStatus, Commit, FileChange, Hash, IgnorePatterns, Manifest,
+    ManifestEntry, MergeConflict, MetadataKey, OakError, Result,
 };
 use oak_core::{Repository, SqliteRepository};
 use serde::Deserialize;
 
-use crate::materialize::{ApplyOpts, DeleteScope, apply_manifest};
+use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 

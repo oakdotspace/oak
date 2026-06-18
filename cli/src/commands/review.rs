@@ -3,15 +3,15 @@ use std::fs;
 use std::path::Path;
 
 use oak_core::{
-    ChangeType, DEFAULT_BRANCH, DiffLine, FileChange, FileDiff, FileMode, Hash, Manifest,
-    ManifestEntry, MergeConflict, OakError, Repository, Result, SqliteRepository,
-    three_way_merge_manifests,
+    three_way_merge_manifests, ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash,
+    Manifest, ManifestEntry, MergeConflict, OakError, Repository, Result, SqliteRepository,
+    DEFAULT_BRANCH,
 };
 use serde::Serialize;
 
 use crate::commands::triage::{
-    BranchTriageInput, BranchTriageJson, ChecksJson, ContributionState, Mergeability,
-    RecommendedAction, TargetRisk, UniqueContributionJson, derive_branch_triage,
+    derive_branch_triage, BranchTriageInput, BranchTriageJson, ChecksJson, ContributionState,
+    Mergeability, RecommendedAction, TargetRisk, UniqueContributionJson,
 };
 use crate::output;
 
