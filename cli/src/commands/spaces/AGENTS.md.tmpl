@@ -19,9 +19,11 @@ the coding agent (Claude Code, Cursor, Codex, etc.) opened here.
 
 When the user asks you to start work on a new task:
 
-1. **Pick a slug.** 2–4 word kebab-case identifier
-   (e.g. `fix-auth-redirect`, `add-search-index`). Confirm with the
-   user if ambiguous.
+1. **Pick a slug.** 2–4 word kebab-case identifier describing the task
+   (e.g. `fix-auth-redirect`, `add-search-index`). This names the task
+   directory *and* the virtual branch (`<slug>--<id8>`), so make it
+   describe the work — never the repo name, or branches collapse to
+   `<repo>--<id8>` with no task info. Confirm with the user if ambiguous.
 
 2. **Decide which repo(s) the task needs.** List the org's repos:
    ```
@@ -40,9 +42,11 @@ When the user asks you to start work on a new task:
    Run this once for each repo the task needs. So a single-repo task on
    `web` becomes `./<slug>/web/`, and a cross-repo task gets
    `./<slug>/web/` and `./<slug>/api/` side by side. Each mount creates a
-   new virtual branch named `<repo>--<id8>` off that repo's default
-   branch and runs as a detached background daemon — the command returns
-   as soon as the mount is live. Mount-aware commands (`oak status`,
+   new virtual branch named for the task — `<slug>--<id8>`, taken from the
+   task directory rather than the repo leaf — off that repo's default branch,
+   and runs as a detached background daemon; the command returns as soon as
+   the mount is live. (A cross-repo task gets one `<slug>--<id8>` branch per
+   repo, each in its own repo.) Mount-aware commands (`oak status`,
    `oak commit`, etc., run from inside a repo's mount) pick up the
    virtual branch automatically.
 

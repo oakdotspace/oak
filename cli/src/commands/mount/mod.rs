@@ -56,22 +56,11 @@ fn short_id(id: &str) -> &str {
     &id[..end]
 }
 
-/// Derive a human-readable slug from the mount destination's leaf
-/// directory name. Used as the virtual branch name prefix and as the
-/// default branch description, so the web UI shows something like
-/// `improve-readme--75971610` instead of `main--mount-75971610` and
-/// the squash-merge commit message defaults to `improve-readme`
-/// instead of the opaque branch name.
-///
-/// Lowercases, replaces non-`[a-z0-9-_]` runs with a single `-`,
-/// strips leading/trailing dashes. Falls back to `"mount"` if the
-/// resulting slug is empty (e.g. dest is `/`, `.`, or all-symbol).
-fn dest_slug(dest: &Path) -> String {
-    let leaf = dest
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let cleaned: String = leaf
+/// Clean an arbitrary string into a branch-safe slug: lowercase, collapse
+/// every run of non-`[a-z0-9-_]` characters to a single `-`, and strip
+/// leading/trailing dashes. May return empty (e.g. all-symbol input).
+fn slugify(s: &str) -> String {
+    let cleaned: String = s
         .chars()
         .map(|c| match c {
             'A'..='Z' => c.to_ascii_lowercase(),
@@ -79,16 +68,57 @@ fn dest_slug(dest: &Path) -> String {
             _ => '-',
         })
         .collect();
-    let collapsed = cleaned
+    cleaned
         .split('-')
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join("-");
-    if collapsed.is_empty() {
+        .join("-")
+}
+
+/// Derive a human-readable slug from the mount destination's leaf
+/// directory name. Falls back to `"mount"` if the resulting slug is empty
+/// (e.g. dest is `/`, `.`, or all-symbol).
+fn dest_slug(dest: &Path) -> String {
+    let leaf = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let slug = slugify(&leaf);
+    if slug.is_empty() {
         "mount".to_string()
     } else {
-        collapsed
+        slug
     }
+}
+
+/// Pick the virtual-branch slug for a mount of repo `repo` at `dest`. Used
+/// as the branch name prefix and the default branch description, so the web
+/// UI and the squash-merge message read as the task rather than an opaque id.
+///
+/// Normally that's the mount dir's leaf (`dest_slug`), so `oak mount
+/// acme/blog ./fix-login` yields `fix-login--<id>`. But the space convention
+/// mounts each repo at `<task>/<repo>` (e.g. `org-home-routing/oakspace`),
+/// where the leaf is just the repo name and carries no task info — every task
+/// on the same repo would collapse to the indistinguishable `oakspace--<id>`.
+/// So when the leaf is exactly the repo name, fall back to the parent
+/// directory, which in that layout is the task slug the agent chose, giving
+/// `org-home-routing--<id>` instead. The parent is ignored when it's missing,
+/// empty, or itself just the repo name (a `repo/repo` nest).
+fn task_slug(dest: &Path, repo: &str) -> String {
+    let leaf = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let repo_slug = slugify(repo);
+    if slugify(&leaf) == repo_slug {
+        if let Some(parent_leaf) = dest.parent().and_then(|p| p.file_name()) {
+            let parent_slug = slugify(&parent_leaf.to_string_lossy());
+            if !parent_slug.is_empty() && parent_slug != repo_slug {
+                return parent_slug;
+            }
+        }
+    }
+    dest_slug(dest)
 }
 
 /// Look up the mount config from a destination directory; errors with a
@@ -659,11 +689,12 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
     // Virtual branch — parented onto the trunk (never the mounted base, which
     // is guaranteed to be the trunk above anyway), pointing at the base commit
     // until the user makes their first commit in the mount. Name is
-    // `<dest-slug>--<id8>` so the web UI shows something tied to the task (the
-    // mount dir's leaf) instead of the opaque mount id. The description defaults
-    // to the slug too — that becomes the squash-merge commit message if the
-    // user doesn't edit it post-push.
-    let slug = dest_slug(dest);
+    // `<task-slug>--<id8>` so the web UI shows something tied to the task
+    // instead of the opaque mount id — the task directory in the `<task>/<repo>`
+    // space layout, or the mount dir's leaf otherwise (see `task_slug`). The
+    // description defaults to the slug too — that becomes the squash-merge
+    // commit message if the user doesn't edit it post-push.
+    let slug = task_slug(dest, &name);
     let virtual_branch = format!("{}--{}", slug, short_id(&id));
     let v_branch = Branch::new(
         virtual_branch.clone(),
@@ -2651,5 +2682,55 @@ mod tests {
         assert_eq!(new.entries.len(), 1);
         assert_eq!(new.entries[0].path, "new.txt");
         assert_eq!(new.entries[0].blob_hash.as_str(), "h-new");
+    }
+
+    #[test]
+    fn slugify_lowercases_and_collapses() {
+        assert_eq!(slugify("Fix Auth_Redirect!!"), "fix-auth_redirect");
+        assert_eq!(slugify("--Improve  README--"), "improve-readme");
+        assert_eq!(slugify("///"), "");
+    }
+
+    #[test]
+    fn dest_slug_uses_leaf_and_falls_back_to_mount() {
+        assert_eq!(dest_slug(Path::new("/work/improve-readme")), "improve-readme");
+        // All-symbol / rootless leaves have no usable slug → `mount`.
+        assert_eq!(dest_slug(Path::new("/")), "mount");
+    }
+
+    #[test]
+    fn task_slug_prefers_task_dir_when_leaf_is_repo() {
+        // The space layout `<task>/<repo>`: the leaf is just the repo, so the
+        // branch should be named after the task dir, not the repo. This is the
+        // case that otherwise collapsed every task to `oakspace--<id>`.
+        assert_eq!(
+            task_slug(Path::new("/space/org-home-routing/oakspace"), "oakspace"),
+            "org-home-routing"
+        );
+        assert_eq!(
+            task_slug(Path::new("/space/bw-repo-avatars/oakspace"), "oakspace"),
+            "bw-repo-avatars"
+        );
+    }
+
+    #[test]
+    fn task_slug_keeps_task_named_leaf() {
+        // When the leaf already names the task (e.g. `oak mount acme/blog
+        // ./fix-login`), keep it — the parent is irrelevant.
+        assert_eq!(task_slug(Path::new("/space/fix-login"), "blog"), "fix-login");
+        // A worktree-hook path like `.claude/worktrees/<name>`: leaf isn't the
+        // repo, so the worktree name wins (never the `worktrees` parent).
+        assert_eq!(
+            task_slug(Path::new("/repo/.claude/worktrees/bright-fox"), "web"),
+            "bright-fox"
+        );
+    }
+
+    #[test]
+    fn task_slug_ignores_redundant_repo_parent() {
+        // `repo/repo` nest, or no usable parent: fall back to the leaf (the repo)
+        // rather than producing `oakspace-oakspace` or an empty slug.
+        assert_eq!(task_slug(Path::new("/oakspace/oakspace"), "oakspace"), "oakspace");
+        assert_eq!(task_slug(Path::new("/oakspace"), "oakspace"), "oakspace");
     }
 }

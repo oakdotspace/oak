@@ -73,7 +73,7 @@ pub struct MountConfig {
     pub base_branch: String,
     /// Commit hash on the source branch at mount-creation time.
     pub base_commit: String,
-    /// Virtual branch name (`<dest-slug>--<id8>`); only exists in the
+    /// Virtual branch name (`<task-slug>--<id8>`); only exists in the
     /// mount-local SQLite cache until pushed.
     pub virtual_branch: String,
 }
