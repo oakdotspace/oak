@@ -2693,7 +2693,10 @@ mod tests {
 
     #[test]
     fn dest_slug_uses_leaf_and_falls_back_to_mount() {
-        assert_eq!(dest_slug(Path::new("/work/improve-readme")), "improve-readme");
+        assert_eq!(
+            dest_slug(Path::new("/work/improve-readme")),
+            "improve-readme"
+        );
         // All-symbol / rootless leaves have no usable slug → `mount`.
         assert_eq!(dest_slug(Path::new("/")), "mount");
     }
@@ -2717,7 +2720,10 @@ mod tests {
     fn task_slug_keeps_task_named_leaf() {
         // When the leaf already names the task (e.g. `oak mount acme/blog
         // ./fix-login`), keep it — the parent is irrelevant.
-        assert_eq!(task_slug(Path::new("/space/fix-login"), "blog"), "fix-login");
+        assert_eq!(
+            task_slug(Path::new("/space/fix-login"), "blog"),
+            "fix-login"
+        );
         // A worktree-hook path like `.claude/worktrees/<name>`: leaf isn't the
         // repo, so the worktree name wins (never the `worktrees` parent).
         assert_eq!(
@@ -2730,7 +2736,10 @@ mod tests {
     fn task_slug_ignores_redundant_repo_parent() {
         // `repo/repo` nest, or no usable parent: fall back to the leaf (the repo)
         // rather than producing `oakspace-oakspace` or an empty slug.
-        assert_eq!(task_slug(Path::new("/oakspace/oakspace"), "oakspace"), "oakspace");
+        assert_eq!(
+            task_slug(Path::new("/oakspace/oakspace"), "oakspace"),
+            "oakspace"
+        );
         assert_eq!(task_slug(Path::new("/oakspace"), "oakspace"), "oakspace");
     }
 }

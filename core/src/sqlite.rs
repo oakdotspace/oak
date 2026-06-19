@@ -785,6 +785,20 @@ impl BulkImporter {
         Ok(built.root_hash)
     }
 
+    /// Insert a single, already-built tree node into the open batch, skipping
+    /// the write if this importer session already stored a tree with the same
+    /// hash (same dedup as [`put_tree`], one node at a time).
+    ///
+    /// Lets a caller that builds trees bottom-up — the git converter memoizing
+    /// on git tree oids — store each node as it's produced instead of handing
+    /// over a flat manifest and rebuilding the whole hierarchy per commit.
+    pub fn put_tree_node(&mut self, tree: &Tree) -> Result<()> {
+        if self.tree_cache.insert(tree.hash.clone()) {
+            insert_tree_row(&self.conn, tree)?;
+        }
+        Ok(())
+    }
+
     /// Insert a commit (plus its `commit_files`, if any) and tick the batch
     /// counter. Flushes the current transaction when the threshold is hit.
     pub fn store_commit(&mut self, commit: &Commit) -> Result<()> {

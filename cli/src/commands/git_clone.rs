@@ -5,7 +5,9 @@ use std::process::Command;
 
 use dialoguer::Confirm;
 use gix::ObjectId;
-use oak_core::{Branch, Commit, FileMode, Hash, ManifestEntry, MetadataKey, OakError, Result};
+use oak_core::{
+    Branch, Commit, FileMode, Hash, MetadataKey, OakError, Result, Tree, TreeEntry, TreeEntryKind,
+};
 use oak_core::{BulkImporter, Repository, SqliteRepository};
 
 use crate::output;
@@ -236,6 +238,13 @@ pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> 
     // git_blob_oid -> oak BLAKE3 hash. Same git blob across commits is the
     // same content, so this skips re-hashing when files don't change.
     let mut blob_map: HashMap<ObjectId, Hash> = HashMap::new();
+    // git_tree_oid -> converted oak tree hash (None = the tree has no
+    // oak-visible entries, e.g. it held only submodules). Git trees are
+    // immutable and content-addressed, so an unchanged subtree across commits
+    // — the bulk of every commit, since most touch only a handful of files —
+    // is a single cache hit instead of a full re-walk + re-hash. This is what
+    // turns the import from O(commits × files) into O(unique git trees).
+    let mut tree_map: HashMap<ObjectId, Option<Hash>> = HashMap::new();
     let mut tip: Option<Hash> = None;
 
     // Bulk-write through a dedicated importer: amortizes WAL fsyncs over a
@@ -256,18 +265,15 @@ pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> 
             .map_err(|e| OakError::Git(e.to_string()))?
             .detach();
 
-        // Build the manifest by walking the tree and copying every blob into
-        // oak's content-addressed storage.
-        let mut entries = Vec::new();
-        copy_tree_to_oak(
-            &git,
-            tree_id,
-            "",
-            &mut entries,
-            &mut importer,
-            &mut blob_map,
-        )?;
-        let manifest_hash = importer.put_tree(entries)?;
+        // Convert the commit's root tree into oak tree objects, reusing every
+        // subtree we've already seen this import via `tree_map`. A `None` root
+        // means the tree had no oak-visible entries (e.g. submodules only); we
+        // store the canonical empty tree so the commit still references it.
+        let manifest_hash =
+            match convert_git_tree(&git, tree_id, &mut importer, &mut blob_map, &mut tree_map)? {
+                Some(hash) => hash,
+                None => importer.put_tree(Vec::new())?,
+            };
 
         // Map git parents to oak parents. Oak's commit model carries up to two
         // parents (parent + merge_parent); octopus merges (3+) lose the extras.
@@ -276,7 +282,7 @@ pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> 
         let merge_parent_hash = parent_oids.get(1).and_then(|p| commit_map.get(p).cloned());
 
         let sig = commit.author().map_err(|e| OakError::Git(e.to_string()))?;
-        let author = format!("{} <{}>", sig.name, sig.email);
+        let author = sanitize_commit_field(format!("{} <{}>", sig.name, sig.email));
         let message = commit
             .message_raw()
             .ok()
@@ -361,16 +367,30 @@ fn topological_walk(repo: &gix::Repository, head: ObjectId) -> Result<Vec<Object
     Ok(order)
 }
 
-/// Walk a git tree recursively, copy each blob into oak storage, and append a
-/// `ManifestEntry` per file. Submodules and other non-blob entries are skipped.
-fn copy_tree_to_oak(
+/// Convert a git tree (and everything under it) into oak tree objects, copying
+/// each new blob into oak storage, and return the oak hash of the resulting
+/// tree. Returns `None` when the tree has no oak-visible entries — every child
+/// was a submodule (or an empty such subtree) — so the parent omits it, exactly
+/// as `build_tree` omits a directory with no files.
+///
+/// Memoized on the git tree oid. Git trees are content-addressed and immutable,
+/// so the first time we see an oid we walk it; every later sighting (the common
+/// case — consecutive commits share all but a few subtrees) returns the cached
+/// oak hash without re-reading gix, rebuilding `TreeEntry`s, or re-hashing.
+/// Because each subtree is hashed and stored exactly the way `build_tree` would
+/// build it from the equivalent flat manifest, the resulting commit
+/// `manifest_hash` is byte-for-byte identical to the previous flat-walk path.
+fn convert_git_tree(
     git: &gix::Repository,
     tree_id: ObjectId,
-    prefix: &str,
-    entries: &mut Vec<ManifestEntry>,
     importer: &mut BulkImporter,
     blob_map: &mut HashMap<ObjectId, Hash>,
-) -> Result<()> {
+    tree_map: &mut HashMap<ObjectId, Option<Hash>>,
+) -> Result<Option<Hash>> {
+    if let Some(cached) = tree_map.get(&tree_id) {
+        return Ok(cached.clone());
+    }
+
     let obj = git
         .find_object(tree_id)
         .map_err(|e| OakError::Git(e.to_string()))?;
@@ -378,18 +398,25 @@ fn copy_tree_to_oak(
         .try_into_tree()
         .map_err(|e| OakError::Git(e.to_string()))?;
 
+    let mut tree_entries: Vec<TreeEntry> = Vec::new();
     for entry_res in tree.iter() {
         let entry = entry_res.map_err(|e| OakError::Git(e.to_string()))?;
         let name = entry.filename().to_string();
-        let path = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
-        };
         let mode = entry.mode();
 
         if mode.is_tree() {
-            copy_tree_to_oak(git, entry.id().detach(), &path, entries, importer, blob_map)?;
+            // Recurse; a subtree that converts to nothing (submodules only) is
+            // omitted from this tree, matching build_tree's empty-dir handling.
+            if let Some(sub_hash) =
+                convert_git_tree(git, entry.id().detach(), importer, blob_map, tree_map)?
+            {
+                tree_entries.push(TreeEntry {
+                    name,
+                    kind: TreeEntryKind::Tree,
+                    hash: sub_hash,
+                    mode: FileMode::Regular,
+                });
+            }
         } else if let Some(oak_mode) = git_file_mode_to_oak(mode) {
             let blob_oid = entry.id().detach();
             let blob_hash = if let Some(cached) = blob_map.get(&blob_oid) {
@@ -403,9 +430,10 @@ fn copy_tree_to_oak(
                 blob_map.insert(blob_oid, h.clone());
                 h
             };
-            entries.push(ManifestEntry {
-                path,
-                blob_hash,
+            tree_entries.push(TreeEntry {
+                name,
+                kind: TreeEntryKind::Blob,
+                hash: blob_hash,
                 mode: oak_mode,
             });
         }
@@ -414,7 +442,33 @@ fn copy_tree_to_oak(
         // network fetch we don't want to do silently.
     }
 
-    Ok(())
+    let result = if tree_entries.is_empty() {
+        None
+    } else {
+        // `Tree::new` sorts + hashes exactly as `build_tree`'s per-directory
+        // recursion does, so the hash matches the old flat path bit for bit.
+        let oak_tree = Tree::new(tree_entries)?;
+        let hash = oak_tree.hash.clone();
+        importer.put_tree_node(&oak_tree)?;
+        Some(hash)
+    };
+    tree_map.insert(tree_id, result.clone());
+    Ok(result)
+}
+
+/// Strip control characters from a git identity before it becomes an oak commit
+/// author. Git lets author/committer names carry arbitrary bytes, and real
+/// histories contain legacy-encoded names with embedded control characters
+/// (e.g. git.git has an author with ISO-2022 escape sequences). Oak forbids
+/// control characters in the author field — they'd make the `\n`-joined commit
+/// hash preimage ambiguous — so without this one such commit aborts the entire
+/// import. Stripping is deterministic, so re-imports stay stable.
+fn sanitize_commit_field(value: String) -> String {
+    if value.chars().any(char::is_control) {
+        value.chars().filter(|c| !c.is_control()).collect()
+    } else {
+        value
+    }
 }
 
 fn git_file_mode_to_oak(mode: gix::objs::tree::EntryMode) -> Option<FileMode> {
@@ -454,5 +508,94 @@ mod tests {
     fn git_file_mode_to_oak_skips_non_file_modes() {
         assert_eq!(git_file_mode_to_oak(EntryKind::Tree.into()), None);
         assert_eq!(git_file_mode_to_oak(EntryKind::Commit.into()), None);
+    }
+
+    #[test]
+    fn sanitize_commit_field_strips_control_chars() {
+        // git.git's real offender: an author with ISO-2022 escape sequences.
+        let dirty = "Ville Skytt\u{1b},Ad\u{1b}(B <scop@xemacs.org>".to_string();
+        let clean = sanitize_commit_field(dirty);
+        assert!(!clean.chars().any(char::is_control));
+        assert_eq!(clean, "Ville Skytt,Ad(B <scop@xemacs.org>");
+        // A clean identity passes through untouched (and allocation-free path).
+        let ok = "Jane Doe <jane@example.com>".to_string();
+        assert_eq!(sanitize_commit_field(ok.clone()), ok);
+    }
+
+    /// `convert_git_tree` builds oak trees bottom-up with `Tree::new`, while the
+    /// old path flattened to a manifest and called `build_tree`. They must hash
+    /// identically or imported commits would get different `manifest_hash`es and
+    /// break compatibility with already-pushed repos. Pin that equivalence.
+    #[test]
+    fn recursive_tree_construction_matches_build_tree() {
+        use oak_core::{build_tree, hash_string, ManifestEntry};
+
+        let h_c = hash_string("c-contents");
+        let h_d = hash_string("d-contents");
+        let h_e = hash_string("e-contents");
+
+        // Flat manifest for: a/b/c.txt (regular), a/d.txt (exe), e.txt (regular).
+        let flat = vec![
+            ManifestEntry {
+                path: "a/b/c.txt".into(),
+                blob_hash: h_c.clone(),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "a/d.txt".into(),
+                blob_hash: h_d.clone(),
+                mode: FileMode::Executable,
+            },
+            ManifestEntry {
+                path: "e.txt".into(),
+                blob_hash: h_e.clone(),
+                mode: FileMode::Regular,
+            },
+        ];
+        let flat_root = build_tree(&flat).unwrap().root_hash;
+
+        // The same structure assembled the way `convert_git_tree` does, leaves up.
+        let tree_b = Tree::new(vec![TreeEntry {
+            name: "c.txt".into(),
+            kind: TreeEntryKind::Blob,
+            hash: h_c,
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
+        let tree_a = Tree::new(vec![
+            TreeEntry {
+                name: "b".into(),
+                kind: TreeEntryKind::Tree,
+                hash: tree_b.hash,
+                mode: FileMode::Regular,
+            },
+            TreeEntry {
+                name: "d.txt".into(),
+                kind: TreeEntryKind::Blob,
+                hash: h_d,
+                mode: FileMode::Executable,
+            },
+        ])
+        .unwrap();
+        let root = Tree::new(vec![
+            TreeEntry {
+                name: "a".into(),
+                kind: TreeEntryKind::Tree,
+                hash: tree_a.hash,
+                mode: FileMode::Regular,
+            },
+            TreeEntry {
+                name: "e.txt".into(),
+                kind: TreeEntryKind::Blob,
+                hash: h_e,
+                mode: FileMode::Regular,
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(
+            root.hash, flat_root,
+            "recursive Tree::new construction must hash-match build_tree"
+        );
     }
 }
