@@ -1017,6 +1017,64 @@ fn test_switch_branch_with_no_commits() {
 }
 
 #[test]
+fn test_switch_branch_missing_root_manifest_fails_without_touching_checkout() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "keep.txt", "keep me\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let repo = open_repo(temp.path());
+    let current_branch = repo.get_current_branch_name().unwrap().unwrap();
+    let head_before = repo.get_branch_head(&current_branch).unwrap().unwrap();
+    let missing_manifest = oak_core::Hash::from_hex(
+        "1111111111111111111111111111111111111111111111111111111111111111",
+    )
+    .unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "broken-manifest".to_string(),
+        Some("points at a missing root manifest".to_string()),
+        Some(DEFAULT_BRANCH.to_string()),
+    ))
+    .unwrap();
+    let broken_head = repo
+        .put_commit(
+            "broken-manifest".to_string(),
+            Some(head_before.clone()),
+            None,
+            missing_manifest.clone(),
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("broken-manifest", &broken_head)
+        .unwrap();
+    drop(repo);
+
+    let result = oak_cli::commands::switch::run(temp.path(), Some("broken-manifest"), false);
+
+    assert!(
+        matches!(&result, Err(oak_core::OakError::ManifestNotFound(hash)) if hash == missing_manifest.as_str()),
+        "switch should fail closed with ManifestNotFound, got {result:?}"
+    );
+    let repo = open_repo(temp.path());
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some(current_branch.as_str())
+    );
+    assert_eq!(
+        repo.get_metadata(MetadataKey::Head).unwrap().as_deref(),
+        Some(head_before.as_str())
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("keep.txt")).unwrap(),
+        "keep me\n"
+    );
+}
+
+#[test]
 fn test_switch_create_without_name_creates_generated_branch_from_main_head() {
     use oak_core::{Branch, Commit, FileMode, Manifest, ManifestEntry};
 

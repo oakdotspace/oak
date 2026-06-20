@@ -89,9 +89,7 @@ pub fn run_with_policy(
         let commit = repo
             .get_commit(&hash)?
             .ok_or_else(|| OakError::CommitNotFound(hash.to_string()))?;
-        let manifest = repo
-            .get_manifest(&commit.manifest_hash)?
-            .unwrap_or_else(oak_core::Manifest::empty);
+        let manifest = manifest_for_commit(repo.as_ref(), &commit)?;
 
         ensure_manifest_blobs_available(&ctx, &manifest, name)?;
         update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
@@ -124,9 +122,7 @@ pub fn run_with_policy(
     let looks_like_hash = Hash::from_hex(name).is_ok();
     if let Ok(hash) = Hash::from_hex(name) {
         if let Some(commit) = repo.get_commit(&hash)? {
-            let manifest = repo
-                .get_manifest(&commit.manifest_hash)?
-                .unwrap_or_else(oak_core::Manifest::empty);
+            let manifest = manifest_for_commit(repo.as_ref(), &commit)?;
 
             ensure_manifest_blobs_available(&ctx, &manifest, name)?;
             update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
@@ -188,8 +184,7 @@ fn try_switch_to_branch(
         let commit = repo
             .get_commit(h)?
             .ok_or_else(|| OakError::CommitNotFound(h.to_string()))?;
-        repo.get_manifest(&commit.manifest_hash)?
-            .unwrap_or_else(oak_core::Manifest::empty)
+        manifest_for_commit(repo, &commit)?
     } else {
         oak_core::Manifest::empty()
     };
@@ -553,9 +548,12 @@ fn manifest_for_head(repo: &dyn Repository, head: Option<&Hash>) -> Result<Manif
     let commit = repo
         .get_commit(head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
-    Ok(repo
-        .get_manifest(&commit.manifest_hash)?
-        .unwrap_or_else(Manifest::empty))
+    manifest_for_commit(repo, &commit)
+}
+
+fn manifest_for_commit(repo: &dyn Repository, commit: &oak_core::Commit) -> Result<Manifest> {
+    repo.get_manifest(&commit.manifest_hash)?
+        .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))
 }
 
 fn is_interactive() -> bool {
