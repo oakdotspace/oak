@@ -5,9 +5,9 @@ use std::path::Path;
 use oak_core::{MetadataKey, Result, SqliteRepository};
 use serde::Deserialize;
 
+use crate::agent_action::{self, AgentActionContext, AgentActionState, RemoteFreshnessInput};
 use crate::commands;
 use crate::output;
-use crate::output::AgentRecommendedActionKindJson as ActionKind;
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Full `oak agent state --json` v2 removes the redundant top-level
@@ -480,247 +480,30 @@ fn recommended_action(
     current_branch_push_checked: bool,
     blocking_reason: Option<&str>,
 ) -> output::AgentRecommendedActionJson {
-    let mut command = recommended_next_commands
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "oak status --json".to_string());
-    if !remote_configured && command == "oak push" {
-        command = "oak push --repo <org>/<repo>".to_string();
-    }
-    let remote_freshness = remote_freshness(
-        remote_configured,
-        refresh_requested,
-        refresh_supported,
-        refresh_errors,
-        remote_parent_fetched_at,
-        current_branch_push_checked,
-    );
-    let kind = if progress_state.in_progress {
-        ActionKind::ResolveConflict
-    } else if action_is_noop_candidate(
-        &command,
-        dirty,
-        needs_pull,
-        needs_push,
-        unpushed_commit_count,
-        blocking_reason,
-        &remote_freshness,
-    ) {
-        ActionKind::Noop
-    } else {
-        action_kind_for_command(&command)
-    };
-    let risk_notes = action_risk_notes(
-        kind,
-        context,
-        dirty,
-        needs_pull,
-        needs_push,
-        unpushed_commit_count,
-        remote_configured,
-        refresh_errors,
+    agent_action::from_progress_command(
+        match context {
+            WorkContext::Checkout => AgentActionContext::Checkout,
+            WorkContext::Mount => AgentActionContext::Mount,
+        },
+        recommended_next_commands,
         progress_state,
-    );
-    let needs_network = action_needs_network(kind);
-    let confidence = action_confidence(
-        needs_network,
-        context,
-        refresh_requested,
-        refresh_errors,
-        &remote_freshness,
-    );
-
-    output::AgentRecommendedActionJson {
-        kind,
-        command,
-        mutates: action_mutates(kind),
-        needs_network,
-        confidence: confidence.to_string(),
-        remote_freshness,
-        blocking_reason: blocking_reason.map(ToString::to_string),
-        risk_notes,
-    }
-}
-
-fn action_is_noop_candidate(
-    command: &str,
-    dirty: bool,
-    needs_pull: bool,
-    needs_push: bool,
-    unpushed_commit_count: usize,
-    blocking_reason: Option<&str>,
-    remote_freshness: &str,
-) -> bool {
-    !dirty
-        && !needs_pull
-        && !needs_push
-        && unpushed_commit_count == 0
-        && blocking_reason.is_none()
-        && remote_freshness == "fresh"
-        && matches!(
-            command,
-            "oak status --json" | "oak agent state --json" | "oak status --porcelain"
-        )
-}
-
-fn action_kind_for_command(command: &str) -> ActionKind {
-    match command {
-        "oak commit" => ActionKind::Commit,
-        "oak commit --push" => ActionKind::CommitPush,
-        "oak push" => ActionKind::Push,
-        _ if command.starts_with("oak push ") => ActionKind::Push,
-        "oak pull" | "oak pull --continue" | "oak pull --abort" => ActionKind::Pull,
-        "oak merge" | "oak merge --continue" | "oak merge --abort" => ActionKind::Merge,
-        "oak status --json" | "oak agent state --json" | "oak status --porcelain" => {
-            ActionKind::Inspect
-        }
-        _ if command.starts_with("oak finish ") => ActionKind::Finish,
-        _ if command.starts_with("oak close ") => ActionKind::CloseBranch,
-        _ if command.starts_with("oak branch review ") => ActionKind::ReviewBranch,
-        _ => ActionKind::Inspect,
-    }
-}
-
-fn action_mutates(kind: ActionKind) -> bool {
-    !matches!(
-        kind,
-        ActionKind::Inspect | ActionKind::ReviewBranch | ActionKind::Noop
+        AgentActionState {
+            dirty,
+            needs_pull,
+            needs_push,
+            unpushed_commit_count,
+            progress_in_progress: progress_state.in_progress,
+        },
+        RemoteFreshnessInput {
+            remote_configured,
+            refresh_requested,
+            refresh_supported,
+            refresh_errors,
+            remote_parent_fetched_at,
+            current_branch_push_checked,
+        },
+        blocking_reason.map(ToString::to_string),
     )
-}
-
-pub(crate) fn agent_action_mutates(kind: ActionKind) -> bool {
-    action_mutates(kind)
-}
-
-fn action_needs_network(kind: ActionKind) -> bool {
-    matches!(
-        kind,
-        ActionKind::CommitPush
-            | ActionKind::Push
-            | ActionKind::Finish
-            | ActionKind::Pull
-            | ActionKind::Merge
-            | ActionKind::CloseBranch
-            | ActionKind::ReviewBranch
-    )
-}
-
-pub(crate) fn agent_action_needs_network(kind: ActionKind) -> bool {
-    action_needs_network(kind)
-}
-
-fn remote_freshness(
-    remote_configured: bool,
-    refresh_requested: bool,
-    refresh_supported: bool,
-    refresh_errors: &[String],
-    remote_parent_fetched_at: Option<&str>,
-    current_branch_push_checked: bool,
-) -> String {
-    if !remote_configured {
-        "not_configured".to_string()
-    } else if !refresh_supported {
-        "unsupported".to_string()
-    } else if refresh_requested && refresh_errors.is_empty() {
-        "fresh".to_string()
-    } else if refresh_requested {
-        "degraded".to_string()
-    } else if current_branch_push_checked {
-        "fresh".to_string()
-    } else if remote_parent_fetched_at.is_some() {
-        "cached".to_string()
-    } else {
-        "unknown".to_string()
-    }
-}
-
-pub(crate) fn agent_remote_freshness(
-    remote_configured: bool,
-    refresh_requested: bool,
-    refresh_supported: bool,
-    refresh_errors: &[String],
-    remote_parent_fetched_at: Option<&str>,
-    current_branch_push_checked: bool,
-) -> String {
-    remote_freshness(
-        remote_configured,
-        refresh_requested,
-        refresh_supported,
-        refresh_errors,
-        remote_parent_fetched_at,
-        current_branch_push_checked,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn action_risk_notes(
-    kind: ActionKind,
-    context: WorkContext,
-    dirty: bool,
-    needs_pull: bool,
-    needs_push: bool,
-    unpushed_commit_count: usize,
-    remote_configured: bool,
-    refresh_errors: &[String],
-    progress_state: &output::ProgressStateJson,
-) -> Vec<String> {
-    let mut notes = Vec::new();
-    if progress_state.in_progress {
-        notes.push("operation_in_progress".to_string());
-    }
-    if !remote_configured {
-        notes.push("no_remote_configured".to_string());
-    }
-    if !refresh_errors.is_empty() {
-        notes.push("remote_refresh_degraded".to_string());
-    }
-    if kind == ActionKind::Commit {
-        notes.push("commit_is_local_checkpoint_only".to_string());
-    }
-    if kind == ActionKind::CommitPush {
-        notes.push("commit_push_contacts_remote".to_string());
-    }
-    if kind == ActionKind::Finish && dirty {
-        notes.push("finish_will_commit_and_push".to_string());
-    }
-    if kind == ActionKind::Pull {
-        notes.push("pull_updates_working_tree".to_string());
-    }
-    if needs_pull && kind != ActionKind::Pull {
-        notes.push("pull_required_after_checkpoint".to_string());
-    }
-    if (needs_push || unpushed_commit_count > 0)
-        && !matches!(
-            kind,
-            ActionKind::Push | ActionKind::Finish | ActionKind::CommitPush
-        )
-    {
-        notes.push("unpushed_commits_remain".to_string());
-    }
-    if context == WorkContext::Mount && matches!(kind, ActionKind::Finish | ActionKind::Push) {
-        notes.push("mount_state_will_change".to_string());
-    }
-    notes
-}
-
-fn action_confidence(
-    needs_network: bool,
-    context: WorkContext,
-    refresh_requested: bool,
-    refresh_errors: &[String],
-    remote_freshness: &str,
-) -> &'static str {
-    if !refresh_errors.is_empty() {
-        "low"
-    } else if needs_network
-        && context == WorkContext::Checkout
-        && !refresh_requested
-        && !matches!(remote_freshness, "fresh")
-    {
-        "medium"
-    } else {
-        "high"
-    }
 }
 
 fn refreshed_unpushed_commit_count(
@@ -882,6 +665,7 @@ pub(crate) fn conflict_paths_for_path(path: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::AgentRecommendedActionKindJson as ActionKind;
 
     #[test]
     fn checkout_next_commands_recommend_pull_for_clean_needs_pull() {

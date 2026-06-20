@@ -2938,11 +2938,11 @@ fn branch_review_triage_empty_branch_recommends_close() {
         "oak close empty-branch --reason stale --json"
     );
     assert_eq!(review["recommended_action_detail"]["mutates"], true);
-    assert_eq!(review["recommended_action_detail"]["needs_network"], true);
+    assert_eq!(review["recommended_action_detail"]["needs_network"], false);
     assert_eq!(review["recommended_action_detail"]["confidence"], "high");
     assert_eq!(
         review["recommended_action_detail"]["remote_freshness"],
-        "unknown"
+        "not_configured"
     );
     assert_eq!(review["reason"], "empty");
     assert_eq!(review["close_allowed"], true);
@@ -3759,7 +3759,7 @@ fn branch_triage_hunk_inclusion_superseded_recommends_close() {
         "oak close hunk-superseded --reason stale --json"
     );
     assert_eq!(row["recommended_action_detail"]["mutates"], true);
-    assert_eq!(row["recommended_action_detail"]["needs_network"], true);
+    assert_eq!(row["recommended_action_detail"]["needs_network"], false);
     assert_eq!(row["reason"], "superseded_exact");
     assert_eq!(row["close_allowed"], true);
     assert_eq!(row["contribution"], "superseded_exact");

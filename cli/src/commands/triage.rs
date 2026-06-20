@@ -3,11 +3,14 @@ use std::path::Path;
 use std::time::Instant;
 
 use oak_core::{
-    BranchStatus, ChangeType, FileChange, Manifest, OakError, Repository, Result, SqliteRepository,
-    DEFAULT_BRANCH,
+    BranchStatus, ChangeType, FileChange, Manifest, MetadataKey, OakError, Repository, Result,
+    SqliteRepository, DEFAULT_BRANCH,
 };
 use serde::Serialize;
 
+use crate::agent_action::{
+    AgentActionContext, AgentActionDetailInput, AgentActionState, RemoteFreshnessInput,
+};
 use crate::commands::branch::{fetch_remote_branches, RemoteBranchData, RemoteIdentity};
 use crate::commands::review::{branch_triage_evidence, BranchComparison, MergePreviewJson};
 use crate::output;
@@ -169,15 +172,17 @@ pub fn derive_branch_triage(
         vcs_merge_safe,
         input.merge_preview,
     );
-    let recommended_action_detail = recommended_action_detail(
-        input.branch,
-        input.remote,
-        false,
-        recommended_action,
+    let remote_configured = input.remote || repo.get_metadata(MetadataKey::RemoteUrl)?.is_some();
+    let recommended_action_detail = recommended_action_detail(RecommendedActionDetailInput {
+        branch: input.branch,
+        remote: input.remote,
+        remote_configured,
+        remote_degraded: false,
+        action: recommended_action,
         confidence,
-        &reason,
-        &next_detail_command,
-    );
+        reason: &reason,
+        next_detail_command: &next_detail_command,
+    });
 
     Ok(BranchTriageJson {
         recommended_action,
@@ -203,35 +208,41 @@ pub fn derive_branch_triage(
     })
 }
 
-fn recommended_action_detail(
-    branch: &str,
+struct RecommendedActionDetailInput<'a> {
+    branch: &'a str,
     remote: bool,
+    remote_configured: bool,
     remote_degraded: bool,
     action: RecommendedAction,
     confidence: &'static str,
-    reason: &str,
-    next_detail_command: &str,
+    reason: &'a str,
+    next_detail_command: &'a str,
+}
+
+fn recommended_action_detail(
+    input: RecommendedActionDetailInput<'_>,
 ) -> output::AgentRecommendedActionJson {
     use output::AgentRecommendedActionKindJson as Kind;
 
-    let remote_flag = if remote { " --remote" } else { "" };
-    let refresh_errors = if remote_degraded {
+    let remote_flag = if input.remote { " --remote" } else { "" };
+    let refresh_errors = if input.remote_degraded {
         vec!["branch_triage_degraded".to_string()]
     } else {
         Vec::new()
     };
-    let remote_freshness =
-        crate::work_state::agent_remote_freshness(true, remote, true, &refresh_errors, None, false);
-    let (kind, command, blocking_reason, risk_notes) = match action {
+    let (kind, command, blocking_reason, risk_notes) = match input.action {
         RecommendedAction::Close => (
             Kind::CloseBranch,
-            format!("oak close {branch}{remote_flag} --reason stale --json"),
+            format!(
+                "oak close {}{remote_flag} --reason stale --json",
+                input.branch
+            ),
             None,
-            vec![reason.to_string(), "updates_branch_state".to_string()],
+            vec![input.reason.to_string(), "updates_branch_state".to_string()],
         ),
         RecommendedAction::ValidateThenMerge => (
             Kind::Merge,
-            format!("oak merge {branch}"),
+            format!("oak merge {}", input.branch),
             None,
             vec![
                 "updates_parent_branch".to_string(),
@@ -240,7 +251,7 @@ fn recommended_action_detail(
         ),
         RecommendedAction::Resolve => (
             Kind::ResolveConflict,
-            format!("oak switch {branch}"),
+            format!("oak switch {}", input.branch),
             Some("merge_conflicts".to_string()),
             vec![
                 "merge_conflicts_predicted".to_string(),
@@ -249,34 +260,43 @@ fn recommended_action_detail(
         ),
         RecommendedAction::Rebuild => (
             Kind::ReviewBranch,
-            next_detail_command.to_string(),
-            Some(reason.to_string()),
+            input.next_detail_command.to_string(),
+            Some(input.reason.to_string()),
             vec!["branch_reverts_target".to_string()],
         ),
         RecommendedAction::Review => (
             Kind::ReviewBranch,
-            next_detail_command.to_string(),
-            Some(reason.to_string()),
+            input.next_detail_command.to_string(),
+            Some(input.reason.to_string()),
             vec!["needs_more_evidence".to_string()],
         ),
         RecommendedAction::Unknown => (
             Kind::ReviewBranch,
-            next_detail_command.to_string(),
-            Some(reason.to_string()),
+            input.next_detail_command.to_string(),
+            Some(input.reason.to_string()),
             vec!["unclassified_branch".to_string()],
         ),
     };
 
-    output::AgentRecommendedActionJson {
-        kind,
+    crate::agent_action::build(AgentActionDetailInput {
+        context: AgentActionContext::BranchTriage {
+            remote: input.remote,
+        },
         command,
-        mutates: crate::work_state::agent_action_mutates(kind),
-        needs_network: crate::work_state::agent_action_needs_network(kind),
-        confidence: confidence.to_string(),
-        remote_freshness,
+        kind: Some(kind),
+        state: AgentActionState::default(),
+        remote: RemoteFreshnessInput {
+            remote_configured: input.remote || input.remote_configured,
+            refresh_requested: input.remote,
+            refresh_supported: true,
+            refresh_errors: &refresh_errors,
+            remote_parent_fetched_at: None,
+            current_branch_push_checked: false,
+        },
         blocking_reason,
-        risk_notes,
-    }
+        risk_hints: risk_notes,
+        confidence_hint: Some(input.confidence),
+    })
 }
 
 pub fn prove_superseded_paths(
@@ -877,19 +897,20 @@ fn deferred_row(
         against_head,
         fork_point: None,
         recommended_action: RecommendedAction::Unknown,
-        recommended_action_detail: recommended_action_detail(
+        recommended_action_detail: recommended_action_detail(RecommendedActionDetailInput {
             branch,
             remote,
-            remote && !limit_deferred,
-            RecommendedAction::Unknown,
-            "low",
-            if limit_deferred {
+            remote_configured: remote,
+            remote_degraded: remote && !limit_deferred,
+            action: RecommendedAction::Unknown,
+            confidence: "low",
+            reason: if limit_deferred {
                 "analysis_deferred"
             } else {
                 "analysis_failed"
             },
-            &next_detail_command,
-        ),
+            next_detail_command: &next_detail_command,
+        }),
         reason: if limit_deferred {
             "analysis_deferred".to_string()
         } else {
@@ -1147,15 +1168,17 @@ mod tests {
 
     #[test]
     fn resolve_action_detail_uses_non_destructive_switch_command() {
-        let detail = recommended_action_detail(
-            "remote-conflict",
-            true,
-            false,
-            RecommendedAction::Resolve,
-            "medium",
-            "merge_conflicts",
-            "oak branch review remote-conflict --remote --merge-preview --json",
-        );
+        let detail = recommended_action_detail(RecommendedActionDetailInput {
+            branch: "remote-conflict",
+            remote: true,
+            remote_configured: true,
+            remote_degraded: false,
+            action: RecommendedAction::Resolve,
+            confidence: "medium",
+            reason: "merge_conflicts",
+            next_detail_command:
+                "oak branch review remote-conflict --remote --merge-preview --json",
+        });
 
         assert_eq!(
             detail.kind,

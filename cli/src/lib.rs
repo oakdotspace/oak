@@ -2,6 +2,7 @@
 //!
 //! This module exposes CLI command implementations for use in integration tests.
 
+pub mod agent_action;
 pub mod atomic_file;
 pub mod commands;
 pub mod file_permissions;
