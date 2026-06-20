@@ -64,6 +64,7 @@ pub struct UniqueContributionJson {
 #[derive(Debug, Serialize)]
 pub struct BranchTriageJson {
     pub recommended_action: RecommendedAction,
+    pub recommended_action_detail: output::AgentRecommendedActionJson,
     pub reason: String,
     pub confidence: &'static str,
     pub analysis_depth: &'static str,
@@ -168,9 +169,19 @@ pub fn derive_branch_triage(
         vcs_merge_safe,
         input.merge_preview,
     );
+    let recommended_action_detail = recommended_action_detail(
+        input.branch,
+        input.remote,
+        false,
+        recommended_action,
+        confidence,
+        &reason,
+        &next_detail_command,
+    );
 
     Ok(BranchTriageJson {
         recommended_action,
+        recommended_action_detail,
         reason,
         confidence,
         analysis_depth,
@@ -190,6 +201,82 @@ pub fn derive_branch_triage(
         unique_contribution,
         missing_data,
     })
+}
+
+fn recommended_action_detail(
+    branch: &str,
+    remote: bool,
+    remote_degraded: bool,
+    action: RecommendedAction,
+    confidence: &'static str,
+    reason: &str,
+    next_detail_command: &str,
+) -> output::AgentRecommendedActionJson {
+    use output::AgentRecommendedActionKindJson as Kind;
+
+    let remote_flag = if remote { " --remote" } else { "" };
+    let refresh_errors = if remote_degraded {
+        vec!["branch_triage_degraded".to_string()]
+    } else {
+        Vec::new()
+    };
+    let remote_freshness =
+        crate::work_state::agent_remote_freshness(true, remote, true, &refresh_errors, None, false);
+    let (kind, command, blocking_reason, risk_notes) = match action {
+        RecommendedAction::Close => (
+            Kind::CloseBranch,
+            format!("oak close {branch}{remote_flag} --reason stale --json"),
+            None,
+            vec![reason.to_string(), "updates_branch_state".to_string()],
+        ),
+        RecommendedAction::ValidateThenMerge => (
+            Kind::Merge,
+            format!("oak merge {branch}"),
+            None,
+            vec![
+                "updates_parent_branch".to_string(),
+                "requires_checks_before_merge".to_string(),
+            ],
+        ),
+        RecommendedAction::Resolve => (
+            Kind::ResolveConflict,
+            format!("oak switch {branch}"),
+            Some("merge_conflicts".to_string()),
+            vec![
+                "merge_conflicts_predicted".to_string(),
+                "switch_refuses_dirty_worktree".to_string(),
+            ],
+        ),
+        RecommendedAction::Rebuild => (
+            Kind::ReviewBranch,
+            next_detail_command.to_string(),
+            Some(reason.to_string()),
+            vec!["branch_reverts_target".to_string()],
+        ),
+        RecommendedAction::Review => (
+            Kind::ReviewBranch,
+            next_detail_command.to_string(),
+            Some(reason.to_string()),
+            vec!["needs_more_evidence".to_string()],
+        ),
+        RecommendedAction::Unknown => (
+            Kind::ReviewBranch,
+            next_detail_command.to_string(),
+            Some(reason.to_string()),
+            vec!["unclassified_branch".to_string()],
+        ),
+    };
+
+    output::AgentRecommendedActionJson {
+        kind,
+        command,
+        mutates: crate::work_state::agent_action_mutates(kind),
+        needs_network: crate::work_state::agent_action_needs_network(kind),
+        confidence: confidence.to_string(),
+        remote_freshness,
+        blocking_reason,
+        risk_notes,
+    }
 }
 
 pub fn prove_superseded_paths(
@@ -478,6 +565,7 @@ pub struct BranchTriageRow {
     against_head: Option<String>,
     fork_point: Option<String>,
     recommended_action: RecommendedAction,
+    recommended_action_detail: output::AgentRecommendedActionJson,
     reason: String,
     confidence: &'static str,
     analysis_depth: &'static str,
@@ -752,6 +840,7 @@ fn row_from_triage(
         against_head: comparison.against_head.as_ref().map(ToString::to_string),
         fork_point: comparison.fork_point.as_ref().map(ToString::to_string),
         recommended_action: triage.recommended_action,
+        recommended_action_detail: triage.recommended_action_detail,
         reason: triage.reason,
         confidence: triage.confidence,
         analysis_depth: triage.analysis_depth,
@@ -780,12 +869,27 @@ fn deferred_row(
     missing_data: Vec<String>,
 ) -> BranchTriageRow {
     let remote_flag = if remote { " --remote" } else { "" };
+    let next_detail_command =
+        format!("oak branch review {branch}{remote_flag} --merge-preview --json");
     BranchTriageRow {
         branch: branch.to_string(),
         branch_head,
         against_head,
         fork_point: None,
         recommended_action: RecommendedAction::Unknown,
+        recommended_action_detail: recommended_action_detail(
+            branch,
+            remote,
+            remote && !limit_deferred,
+            RecommendedAction::Unknown,
+            "low",
+            if limit_deferred {
+                "analysis_deferred"
+            } else {
+                "analysis_failed"
+            },
+            &next_detail_command,
+        ),
         reason: if limit_deferred {
             "analysis_deferred".to_string()
         } else {
@@ -813,9 +917,7 @@ fn deferred_row(
             changed_file_count: 0,
             changed_paths_sample: Vec::new(),
         },
-        next_detail_command: format!(
-            "oak branch review {branch}{remote_flag} --merge-preview --json"
-        ),
+        next_detail_command,
         missing_data,
         deferred: Some(true),
     }
@@ -1021,5 +1123,50 @@ mod tests {
             "alpha\nmissing\n",
             "alpha\nbeta\n"
         ));
+    }
+
+    #[test]
+    fn remote_deferred_row_reports_degraded_freshness_and_network_review() {
+        let row = deferred_row(
+            "remote-feature",
+            Some("abc123".to_string()),
+            None,
+            AnalysisDepth::Full,
+            true,
+            false,
+            vec!["remote_prepare_failed: timeout".to_string()],
+        );
+
+        assert_eq!(
+            row.recommended_action_detail.kind,
+            output::AgentRecommendedActionKindJson::ReviewBranch
+        );
+        assert!(row.recommended_action_detail.needs_network);
+        assert_eq!(row.recommended_action_detail.remote_freshness, "degraded");
+    }
+
+    #[test]
+    fn resolve_action_detail_uses_non_destructive_switch_command() {
+        let detail = recommended_action_detail(
+            "remote-conflict",
+            true,
+            false,
+            RecommendedAction::Resolve,
+            "medium",
+            "merge_conflicts",
+            "oak branch review remote-conflict --remote --merge-preview --json",
+        );
+
+        assert_eq!(
+            detail.kind,
+            output::AgentRecommendedActionKindJson::ResolveConflict
+        );
+        assert_eq!(detail.command, "oak switch remote-conflict");
+        assert!(!detail.command.contains("--clean"));
+        assert!(detail.mutates);
+        assert!(detail
+            .risk_notes
+            .iter()
+            .any(|note| note == "switch_refuses_dirty_worktree"));
     }
 }

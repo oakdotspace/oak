@@ -487,11 +487,6 @@ fn recommended_action(
     if !remote_configured && command == "oak push" {
         command = "oak push --repo <org>/<repo>".to_string();
     }
-    let kind = if progress_state.in_progress {
-        ActionKind::ResolveConflict
-    } else {
-        action_kind_for_command(&command)
-    };
     let remote_freshness = remote_freshness(
         remote_configured,
         refresh_requested,
@@ -500,6 +495,21 @@ fn recommended_action(
         remote_parent_fetched_at,
         current_branch_push_checked,
     );
+    let kind = if progress_state.in_progress {
+        ActionKind::ResolveConflict
+    } else if action_is_noop_candidate(
+        &command,
+        dirty,
+        needs_pull,
+        needs_push,
+        unpushed_commit_count,
+        blocking_reason,
+        &remote_freshness,
+    ) {
+        ActionKind::Noop
+    } else {
+        action_kind_for_command(&command)
+    };
     let risk_notes = action_risk_notes(
         kind,
         context,
@@ -532,6 +542,27 @@ fn recommended_action(
     }
 }
 
+fn action_is_noop_candidate(
+    command: &str,
+    dirty: bool,
+    needs_pull: bool,
+    needs_push: bool,
+    unpushed_commit_count: usize,
+    blocking_reason: Option<&str>,
+    remote_freshness: &str,
+) -> bool {
+    !dirty
+        && !needs_pull
+        && !needs_push
+        && unpushed_commit_count == 0
+        && blocking_reason.is_none()
+        && remote_freshness == "fresh"
+        && matches!(
+            command,
+            "oak status --json" | "oak agent state --json" | "oak status --porcelain"
+        )
+}
+
 fn action_kind_for_command(command: &str) -> ActionKind {
     match command {
         "oak commit" => ActionKind::Commit,
@@ -557,6 +588,10 @@ fn action_mutates(kind: ActionKind) -> bool {
     )
 }
 
+pub(crate) fn agent_action_mutates(kind: ActionKind) -> bool {
+    action_mutates(kind)
+}
+
 fn action_needs_network(kind: ActionKind) -> bool {
     matches!(
         kind,
@@ -567,6 +602,10 @@ fn action_needs_network(kind: ActionKind) -> bool {
             | ActionKind::CloseBranch
             | ActionKind::ReviewBranch
     )
+}
+
+pub(crate) fn agent_action_needs_network(kind: ActionKind) -> bool {
+    action_needs_network(kind)
 }
 
 fn remote_freshness(
@@ -592,6 +631,24 @@ fn remote_freshness(
     } else {
         "unknown".to_string()
     }
+}
+
+pub(crate) fn agent_remote_freshness(
+    remote_configured: bool,
+    refresh_requested: bool,
+    refresh_supported: bool,
+    refresh_errors: &[String],
+    remote_parent_fetched_at: Option<&str>,
+    current_branch_push_checked: bool,
+) -> String {
+    remote_freshness(
+        remote_configured,
+        refresh_requested,
+        refresh_supported,
+        refresh_errors,
+        remote_parent_fetched_at,
+        current_branch_push_checked,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -884,5 +941,60 @@ mod tests {
             .risk_notes
             .iter()
             .any(|note| note == "pull_updates_working_tree"));
+    }
+
+    #[test]
+    fn recommended_action_marks_truly_idle_status_as_noop() {
+        let progress = output::ProgressStateJson::default();
+        let action = recommended_action(
+            WorkContext::Checkout,
+            &["oak status --json".to_string()],
+            &progress,
+            false,
+            false,
+            false,
+            0,
+            true,
+            true,
+            true,
+            &[],
+            Some("123"),
+            true,
+            None,
+        );
+
+        assert_eq!(action.kind, ActionKind::Noop);
+        assert_eq!(serde_json::to_value(action.kind).unwrap(), "noop");
+        assert_eq!(action.command, "oak status --json");
+        assert!(!action.mutates);
+        assert!(!action.needs_network);
+        assert_eq!(action.blocking_reason, None);
+        assert!(action.risk_notes.is_empty());
+    }
+
+    #[test]
+    fn recommended_action_keeps_unknown_freshness_idle_state_as_inspect() {
+        let progress = output::ProgressStateJson::default();
+        let action = recommended_action(
+            WorkContext::Checkout,
+            &["oak status --json".to_string()],
+            &progress,
+            false,
+            false,
+            false,
+            0,
+            true,
+            false,
+            true,
+            &[],
+            None,
+            false,
+            None,
+        );
+
+        assert_eq!(action.kind, ActionKind::Inspect);
+        assert_eq!(serde_json::to_value(action.kind).unwrap(), "inspect");
+        assert_eq!(action.remote_freshness, "unknown");
+        assert_eq!(action.command, "oak status --json");
     }
 }

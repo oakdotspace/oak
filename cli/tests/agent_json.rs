@@ -1614,6 +1614,153 @@ async fn finish_json_preflight_follows_trusted_remote_move() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn finish_json_push_phase_failure_reports_retryable_mutated_state() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let branch = current_branch(dir);
+    let head_before = SqliteRepository::open(&dir.join(".oak/oak.db"))
+        .unwrap()
+        .get_branch_head(&branch)
+        .unwrap()
+        .unwrap();
+    let server = MockServer::start().await;
+    link_remote(dir, &server);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/oak/oak/branches/{branch}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let desc_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(desc_file.path(), "finish desc before push outage").unwrap();
+
+    let out = oak(
+        dir,
+        &[
+            "finish",
+            "--desc-file",
+            desc_file.path().to_str().unwrap(),
+            "--json",
+        ],
+    );
+
+    assert!(!out.status.success());
+    assert_eq!(stderr(&out), "");
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["error"]["code"], "finish_phase_failed");
+    assert_eq!(json["error"]["finish"]["phase"], "push");
+    assert_eq!(
+        json["error"]["finish"]["completed_phases"],
+        serde_json::json!(["preflight", "description"])
+    );
+    assert_eq!(
+        json["error"]["finish"]["pending_phases"],
+        serde_json::json!(["push", "metadata_sync"])
+    );
+    assert_eq!(json["error"]["finish"]["retry_command"], "oak push");
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let branch_after = repo.get_branch(&branch).unwrap().unwrap();
+    assert_eq!(
+        branch_after.description.as_deref(),
+        Some("finish desc before push outage"),
+        "description mutation should be preserved for idempotent retry"
+    );
+    assert_eq!(
+        repo.get_branch_head(&branch).unwrap().as_ref(),
+        Some(&head_before),
+        "push phase failure must not create another local commit"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_json_metadata_sync_failure_reports_retryable_description_state() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    let branch = current_branch(dir);
+    let server = MockServer::start().await;
+    {
+        let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+        repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+        repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+        repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+            .unwrap();
+        repo.set_metadata(MetadataKey::ApiKey, "test-token")
+            .unwrap();
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let desc_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(desc_file.path(), "finish desc before metadata outage").unwrap();
+
+    let out = oak(
+        dir,
+        &[
+            "finish",
+            "--desc-file",
+            desc_file.path().to_str().unwrap(),
+            "--json",
+        ],
+    );
+
+    assert!(!out.status.success());
+    assert_eq!(stderr(&out), "");
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["error"]["code"], "finish_phase_failed");
+    assert_eq!(json["error"]["finish"]["phase"], "metadata_sync");
+    assert_eq!(
+        json["error"]["finish"]["completed_phases"],
+        serde_json::json!(["preflight", "description"])
+    );
+    assert_eq!(
+        json["error"]["finish"]["pending_phases"],
+        serde_json::json!(["metadata_sync"])
+    );
+    assert_eq!(
+        json["error"]["finish"]["retry_command"],
+        "oak finish --desc-file <file> --json"
+    );
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let branch_after = repo.get_branch(&branch).unwrap().unwrap();
+    assert_eq!(
+        branch_after.description.as_deref(),
+        Some("finish desc before metadata outage"),
+        "local description should survive so retry is idempotent"
+    );
+    assert_eq!(
+        repo.count_commits_for_branch(&branch).unwrap(),
+        0,
+        "metadata-only finish failure must not create a local commit"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn commit_linked_repo_without_push_does_not_contact_remote() {
     let temp = fixture_repo();
     let dir = temp.path();
@@ -2785,6 +2932,18 @@ fn branch_review_triage_empty_branch_recommends_close() {
     let review = json_stdout(&oak(dir, &["branch", "review", "empty-branch", "--json"]));
 
     assert_eq!(review["recommended_action"], "close");
+    assert_eq!(review["recommended_action_detail"]["kind"], "close_branch");
+    assert_eq!(
+        review["recommended_action_detail"]["command"],
+        "oak close empty-branch --reason stale --json"
+    );
+    assert_eq!(review["recommended_action_detail"]["mutates"], true);
+    assert_eq!(review["recommended_action_detail"]["needs_network"], true);
+    assert_eq!(review["recommended_action_detail"]["confidence"], "high");
+    assert_eq!(
+        review["recommended_action_detail"]["remote_freshness"],
+        "unknown"
+    );
     assert_eq!(review["reason"], "empty");
     assert_eq!(review["close_allowed"], true);
     assert_eq!(review["contribution"], "empty");
@@ -2834,6 +2993,14 @@ fn branch_review_triage_clean_contributor_recommends_validate_then_merge() {
     let review = json_stdout(&oak(dir, &["branch", "review", "feature-clean", "--json"]));
 
     assert_eq!(review["recommended_action"], "validate_then_merge");
+    assert_eq!(review["recommended_action_detail"]["kind"], "merge");
+    assert_eq!(
+        review["recommended_action_detail"]["command"],
+        "oak merge feature-clean"
+    );
+    assert_eq!(review["recommended_action_detail"]["mutates"], true);
+    assert_eq!(review["recommended_action_detail"]["needs_network"], false);
+    assert_eq!(review["recommended_action_detail"]["confidence"], "medium");
     assert_eq!(review["reason"], "clean_contribution");
     assert_eq!(review["close_allowed"], false);
     assert_eq!(review["contribution"], "contributes");
@@ -3125,6 +3292,17 @@ async fn branch_review_triage_remote_does_not_switch_checkout() {
     ));
 
     assert_eq!(review["recommended_action"], "validate_then_merge");
+    assert_eq!(review["recommended_action_detail"]["kind"], "merge");
+    assert_eq!(
+        review["recommended_action_detail"]["command"],
+        "oak merge remote-feature"
+    );
+    assert_eq!(review["recommended_action_detail"]["mutates"], true);
+    assert_eq!(review["recommended_action_detail"]["needs_network"], false);
+    assert_eq!(
+        review["recommended_action_detail"]["remote_freshness"],
+        "fresh"
+    );
     assert_eq!(review["contribution"], "contributes");
     assert_eq!(review["mergeability"], "clean");
     assert_eq!(review["vcs_merge_safe"], true);
@@ -3160,6 +3338,60 @@ fn seed_local_triage_branches(dir: &Path) -> String {
     assert!(oak(dir, &["close", "closed-branch"]).status.success());
 
     assert!(oak(dir, &["switch", &original_branch]).status.success());
+    original_branch
+}
+
+fn seed_local_scale_triage_branches(dir: &Path, count: usize) -> String {
+    let main_head = seed_local_main_from_current_head(dir);
+    let original_branch = current_branch(dir);
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let parent_commit = repo.get_commit(&main_head).unwrap().unwrap();
+    let parent_manifest = repo
+        .get_manifest(&parent_commit.manifest_hash)
+        .unwrap()
+        .unwrap();
+
+    for index in 0..count {
+        let branch = format!("scale-feature-{index:04}");
+        let path = format!("scale/{index:04}.txt");
+        let content = format!("scale branch {index}\n");
+        let blob = repo.put_blob(content.into_bytes()).unwrap();
+        let mut entries = parent_manifest.entries.clone();
+        entries.push(ManifestEntry {
+            path: path.clone(),
+            blob_hash: blob.clone(),
+            mode: FileMode::Regular,
+        });
+        let manifest = Manifest::new(entries);
+        repo.store_manifest(&manifest).unwrap();
+        let commit = Commit::new(
+            branch.clone(),
+            Some(main_head.clone()),
+            None,
+            manifest.hash.clone(),
+            "tester".to_string(),
+            Some(format!("scale branch {index}")),
+            vec![FileChange {
+                path,
+                change_type: ChangeType::Added,
+                old_blob_hash: None,
+                new_blob_hash: Some(blob),
+                old_path: None,
+                old_mode: None,
+                new_mode: Some(FileMode::Regular),
+            }],
+        )
+        .unwrap();
+        repo.store_branch(&Branch::new(
+            branch.clone(),
+            Some(format!("scale branch {index}")),
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.store_commit(&commit).unwrap();
+        repo.set_branch_head(&branch, &commit.hash).unwrap();
+    }
+
     original_branch
 }
 
@@ -3199,6 +3431,115 @@ fn branch_triage_json_emits_one_row_per_open_branch_without_switching_checkout()
     assert!(rows.iter().all(|row| row.get("contribution").is_some()));
     assert!(rows.iter().all(|row| row.get("target_risk").is_some()));
     assert!(rows.iter().all(|row| row.get("checks").is_some()));
+    assert_eq!(current_branch(dir), original_branch);
+}
+
+#[test]
+fn branch_triage_json_n10_scale_gate() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let original_branch = seed_local_scale_triage_branches(dir, 10);
+
+    let triage = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "triage",
+            "--against",
+            "main",
+            "--status",
+            "open",
+            "--json",
+        ],
+    ));
+    let rows: Vec<&Value> = triage["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["branch"]
+                .as_str()
+                .unwrap()
+                .starts_with("scale-feature-")
+        })
+        .collect();
+
+    assert_eq!(rows.len(), 10);
+    assert!(rows
+        .iter()
+        .all(|row| row["recommended_action_detail"]["kind"] == "merge"));
+    assert_eq!(current_branch(dir), original_branch);
+}
+
+#[test]
+fn branch_triage_json_n100_scale_gate() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let original_branch = seed_local_scale_triage_branches(dir, 100);
+
+    let triage = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "triage",
+            "--against",
+            "main",
+            "--status",
+            "open",
+            "--json",
+        ],
+    ));
+    let rows: Vec<&Value> = triage["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["branch"]
+                .as_str()
+                .unwrap()
+                .starts_with("scale-feature-")
+        })
+        .collect();
+
+    assert_eq!(rows.len(), 100);
+    assert!(rows
+        .iter()
+        .all(|row| row["recommended_action_detail"]["kind"] == "merge"));
+    assert_eq!(current_branch(dir), original_branch);
+}
+
+#[test]
+#[ignore = "stress gate for launch validation; run explicitly before branch-review claims"]
+fn branch_triage_json_n1000_stress_gate() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let original_branch = seed_local_scale_triage_branches(dir, 1000);
+
+    let triage = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "triage",
+            "--against",
+            "main",
+            "--status",
+            "open",
+            "--json",
+        ],
+    ));
+    let rows: Vec<&Value> = triage["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["branch"]
+                .as_str()
+                .unwrap()
+                .starts_with("scale-feature-")
+        })
+        .collect();
+
+    assert_eq!(rows.len(), 1000);
     assert_eq!(current_branch(dir), original_branch);
 }
 
@@ -3367,6 +3708,10 @@ fn branch_triage_batch_row_matches_single_branch_review() {
         batch_row["recommended_action"],
         review["recommended_action"]
     );
+    assert_eq!(
+        batch_row["recommended_action_detail"],
+        review["recommended_action_detail"]
+    );
     assert_eq!(batch_row["reason"], review["reason"]);
     assert_eq!(batch_row["close_allowed"], review["close_allowed"]);
     assert_eq!(batch_row["vcs_merge_safe"], review["vcs_merge_safe"]);
@@ -3408,6 +3753,13 @@ fn branch_triage_hunk_inclusion_superseded_recommends_close() {
         .expect("hunk-superseded row");
 
     assert_eq!(row["recommended_action"], "close");
+    assert_eq!(row["recommended_action_detail"]["kind"], "close_branch");
+    assert_eq!(
+        row["recommended_action_detail"]["command"],
+        "oak close hunk-superseded --reason stale --json"
+    );
+    assert_eq!(row["recommended_action_detail"]["mutates"], true);
+    assert_eq!(row["recommended_action_detail"]["needs_network"], true);
     assert_eq!(row["reason"], "superseded_exact");
     assert_eq!(row["close_allowed"], true);
     assert_eq!(row["contribution"], "superseded_exact");

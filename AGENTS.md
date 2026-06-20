@@ -156,13 +156,14 @@ Before handing work back, leave the repo in a reviewable, server-visible
 state:
 
 ```bash
-oak status
-oak commit
-oak desc --file /tmp/oak-branch-desc.txt
-oak push --repo oak/oak
+oak status --json --compact
+oak commit --json --quiet
+oak finish --desc-file /tmp/oak-branch-desc.txt --json
 ```
 
-`oak commit` is a local checkpoint only; it does not publish. Use `oak push`
-or `oak commit --push` after a successful validation pass so reviewers can see
-the branch. Do not merge your own branch unless the user explicitly asks for a
-safe-merge/land flow.
+`oak commit` is a local checkpoint only; it does not publish. `oak finish
+--json` preflights before mutating, stages the branch description, publishes
+retryably, and reports any stopped phase as machine-readable JSON. Use
+`oak commit --push --json --quiet` only when you explicitly want a
+checkpoint-plus-publish before final finish. Do not merge your own branch
+unless the user explicitly asks for a safe-merge/land flow.

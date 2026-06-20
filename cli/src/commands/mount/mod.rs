@@ -43,13 +43,51 @@ pub mod worktree;
 
 use state::{
     cache_db_path, load_config, load_index, load_overlay_meta, load_sync_state, lookup_id_for,
-    overlay_dir, save_overlay_meta, state_dir_for, unregister_mount, MountConfig, OverlayMeta,
+    overlay_dir, save_config, save_overlay_meta, state_dir_for, unregister_mount, MountConfig,
+    OverlayMeta,
 };
 
 /// Token / API-key resolution that mirrors the rest of the CLI.
 pub(super) fn token_for(remote: &str) -> Option<String> {
     std::env::var("OAK_API_KEY")
         .ok()
+        .filter(|token| !token.trim().is_empty())
+        .or_else(|| super::credentials::get_token_for_server(remote))
+}
+
+fn token_for_mount(cfg: &MountConfig, state_dir: &Path) -> Option<String> {
+    std::env::var("OAK_API_KEY")
+        .ok()
+        .filter(|token| !token.trim().is_empty())
+        .or_else(|| {
+            SqliteRepository::open_relaxed(&cache_db_path(state_dir))
+                .ok()
+                .and_then(|cache| {
+                    cache
+                        .get_metadata(oak_core::MetadataKey::ApiKey)
+                        .ok()
+                        .flatten()
+                })
+                .filter(|token| !token.trim().is_empty())
+        })
+        .or_else(|| super::credentials::get_token_for_server(&cfg.remote_url))
+}
+
+fn token_for_mount_remote(remote: &str, state_dir: &Path) -> Option<String> {
+    std::env::var("OAK_API_KEY")
+        .ok()
+        .filter(|token| !token.trim().is_empty())
+        .or_else(|| {
+            SqliteRepository::open_relaxed(&cache_db_path(state_dir))
+                .ok()
+                .and_then(|cache| {
+                    cache
+                        .get_metadata(oak_core::MetadataKey::ApiKey)
+                        .ok()
+                        .flatten()
+                })
+                .filter(|token| !token.trim().is_empty())
+        })
         .or_else(|| super::credentials::get_token_for_server(remote))
 }
 
@@ -1156,7 +1194,7 @@ pub async fn serve_resume(dest: &Path) -> Result<()> {
         fs::create_dir_all(dest)?;
     }
 
-    let token = token_for(&cfg.remote_url);
+    let token = token_for_mount(&cfg, &state_dir);
     let cache = Arc::new(SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?);
 
     let head = cache
@@ -2319,7 +2357,7 @@ pub async fn push(dest: &Path) -> Result<()> {
     }
 
     let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
-    let token = token_for(&cfg.remote_url);
+    let token = token_for_mount(&cfg, &state_dir);
 
     output::info(&format!(
         "Pushing virtual branch '{}' to {}/{}...",
@@ -2442,19 +2480,29 @@ pub async fn finish_json(path: &Path, description: &str) -> Result<MountFinishJs
 }
 
 async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson> {
+    if description.trim().is_empty() {
+        return Err(mount_finish_preflight_error(
+            "invalid_description",
+            "oak mount finish requires a non-empty --desc or --desc-file",
+            Some("oak mount finish <path> --desc-file <file> --json".to_string()),
+            &["oak mount status --json --compact"],
+        ));
+    }
     let dest = mount_dest_for(path)?.ok_or_else(|| {
         OakError::Server(format!(
             "no mount registered for '{}'. Run `oak mount list` to find active mounts.",
             path.display()
         ))
     })?;
-    let (cfg, state_dir) = config_for_dest(&dest)?;
+    let (mut cfg, state_dir) = config_for_dest(&dest)?;
 
     if load_sync_state(&state_dir)?.is_some() {
-        return Err(OakError::Server(
+        return Err(mount_finish_preflight_error(
+            "sync_in_progress",
             "mount has a pull in progress; run `oak pull --continue` after resolving conflicts, \
-             or `oak pull --abort`, before `oak mount finish`."
-                .into(),
+             or `oak pull --abort`, before `oak mount finish`.",
+            None,
+            &["oak pull --continue", "oak pull --abort"],
         ));
     }
 
@@ -2470,56 +2518,113 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
     let mut committed = false;
     let mut pushed = false;
 
-    update_description_local(&cfg, &state_dir, description)?;
+    preflight_mount_finish_remote_status(&mut cfg, &state_dir, was_dirty || unpushed_before > 0)
+        .await?;
+    let mut completed_phases = vec!["preflight".to_string()];
+    let description_pending_phases: &[&str] = if was_dirty || unpushed_before > 0 {
+        &["description", "commit", "push", "mount_end"]
+    } else {
+        &["description", "metadata_sync", "mount_end"]
+    };
+
+    update_description_local(&cfg, &state_dir, description).map_err(|e| {
+        mount_finish_phase_failed(
+            "description",
+            &completed_phases,
+            description_pending_phases,
+            format!("mount finish could not stage branch description: {e}"),
+            Some("oak mount finish <path> --desc-file <file> --json".to_string()),
+            &["oak desc --file <file>"],
+        )
+    })?;
+    completed_phases.push("description".to_string());
 
     if was_dirty {
         commit(&dest).map_err(|e| {
-            OakError::Server(format!(
-                "mount finish could not commit dirty overlay ({dirty_summary}): {e}. \
+            mount_finish_phase_failed(
+                "commit",
+                &completed_phases,
+                &["commit", "push", "mount_end"],
+                format!(
+                    "mount finish could not commit dirty overlay ({dirty_summary}): {e}. \
                  Run `oak commit` inside the mount, then `oak push`."
-            ))
+                ),
+                Some("oak commit --json --quiet".to_string()),
+                &["oak status --json --compact"],
+            )
         })?;
         committed = true;
+        completed_phases.push("commit".to_string());
 
         let post_commit_overlay = load_overlay_meta(&state_dir)?;
         let post_commit_dirty = dirty_overlay_json(&post_commit_overlay);
         if !post_commit_dirty.clean {
-            return Err(OakError::Server(format!(
-                "mount finish could not save all dirty overlay work ({} remain). \
+            return Err(mount_finish_phase_failed(
+                "commit",
+                &completed_phases,
+                &["push", "mount_end"],
+                format!(
+                    "mount finish could not save all dirty overlay work ({} remain). \
                  Run `oak status` inside the mount, then `oak commit`.",
-                dirty_overlay_summary(&post_commit_dirty)
-            )));
+                    dirty_overlay_summary(&post_commit_dirty)
+                ),
+                Some("oak status --json --compact".to_string()),
+                &["oak commit --json --quiet"],
+            ));
         }
     }
 
     let unpushed = state::unpushed_commit_count(&state_dir);
     if unpushed > 0 {
         push(&dest).await.map_err(|e| {
-            OakError::Server(format!(
-                "mount finish could not push {unpushed} unpushed commit(s) on '{}': {e}. \
+            mount_finish_phase_failed(
+                "push",
+                &completed_phases,
+                &["push", "mount_end"],
+                format!(
+                    "mount finish could not push {unpushed} unpushed commit(s) on '{}': {e}. \
                  Run `oak push` inside the mount, then `oak mount end`.",
-                cfg.virtual_branch
-            ))
+                    cfg.virtual_branch
+                ),
+                Some("oak push".to_string()),
+                &["oak mount finish <path> --desc-file <file> --json"],
+            )
         })?;
         pushed = true;
+        completed_phases.push("push".to_string());
 
         let remaining = state::unpushed_commit_count(&state_dir);
         if remaining > 0 {
-            return Err(OakError::Server(format!(
-                "mount finish pushed but still sees {remaining} unpushed commit(s) on '{}'. \
+            return Err(mount_finish_phase_failed(
+                "push",
+                &completed_phases,
+                &["push", "mount_end"],
+                format!(
+                    "mount finish pushed but still sees {remaining} unpushed commit(s) on '{}'. \
                  Run `oak push` inside the mount, then `oak mount end`.",
-                cfg.virtual_branch
-            )));
+                    cfg.virtual_branch
+                ),
+                Some("oak push".to_string()),
+                &["oak status --json --compact"],
+            ));
         }
     } else {
         sync_description_to_server(&cfg, &state_dir)
             .await
             .map_err(|e| {
-                OakError::Server(format!(
-                    "description saved locally but could not sync to the server: {e}. \
+                mount_finish_phase_failed(
+                    "metadata_sync",
+                    &completed_phases,
+                    &["metadata_sync", "mount_end"],
+                    format!(
+                        "description saved locally but could not sync to the server: {e}. \
                      Run `oak desc --file <file>` inside the mount to retry, then `oak mount end`."
-                ))
+                    ),
+                    Some("oak mount finish <path> --desc-file <file> --json".to_string()),
+                    &["oak desc --file <file>"],
+                )
             })?;
+        completed_phases.push("metadata_sync".to_string());
     }
 
     let head_after = cache
@@ -2556,12 +2661,178 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
     };
 
     end(&dest, false).map_err(|e| {
-        OakError::Server(format!(
-            "mount finish refused to end '{}': {e}. Run the next command named in that error.",
-            dest.display()
-        ))
+        mount_finish_phase_failed(
+            "mount_end",
+            &completed_phases,
+            &["mount_end"],
+            format!(
+                "mount finish refused to end '{}': {e}. Run the next command named in that error.",
+                dest.display()
+            ),
+            Some("oak mount end".to_string()),
+            &["oak mount status --json --compact"],
+        )
     })?;
     Ok(result)
+}
+
+async fn preflight_mount_finish_remote_status(
+    cfg: &mut MountConfig,
+    state_dir: &Path,
+    push_phase_will_create_missing_repo: bool,
+) -> Result<()> {
+    let client = crate::http::api_client();
+    let endpoint = format!("{}/{}", cfg.owner, cfg.repo);
+    let Some(token) = token_for_mount(cfg, state_dir) else {
+        return Err(mount_finish_auth_missing_error(&cfg.remote_url));
+    };
+    match super::push::preflight_remote_repo(&client, &cfg.remote_url, &endpoint, Some(&token))
+        .await
+    {
+        Ok(super::push::RemoteRepoPreflight::Exists) => Ok(()),
+        Ok(super::push::RemoteRepoPreflight::MissingWillCreate)
+            if push_phase_will_create_missing_repo =>
+        {
+            Ok(())
+        }
+        Ok(super::push::RemoteRepoPreflight::MissingWillCreate) => Err(
+            mount_finish_missing_remote_repo_error(&cfg.remote_url, &endpoint),
+        ),
+        Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
+            let old_remote = cfg.remote_url.clone();
+            output::info(&format!(
+                "Remote {old_remote} has moved to {origin} — updating this mount's remote and retrying"
+            ));
+            cfg.remote_url = origin.trim_end_matches('/').to_string();
+            save_config(state_dir, cfg)?;
+            if super::credentials::migrate_server_credential(&old_remote, &cfg.remote_url)? {
+                output::info(&format!(
+                    "Carried your {old_remote} login over to {}",
+                    cfg.remote_url
+                ));
+            }
+            let Some(token) = token_for_mount_remote(&cfg.remote_url, state_dir) else {
+                return Err(mount_finish_auth_missing_error(&cfg.remote_url));
+            };
+            match super::push::preflight_remote_repo(
+                &client,
+                &cfg.remote_url,
+                &endpoint,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(super::push::RemoteRepoPreflight::Exists) => Ok(()),
+                Ok(super::push::RemoteRepoPreflight::MissingWillCreate)
+                    if push_phase_will_create_missing_repo =>
+                {
+                    Ok(())
+                }
+                Ok(super::push::RemoteRepoPreflight::MissingWillCreate) => Err(
+                    mount_finish_missing_remote_repo_error(&cfg.remote_url, &endpoint),
+                ),
+                Err(e) => Err(mount_finish_remote_preflight_error(
+                    &cfg.remote_url,
+                    &endpoint,
+                    e,
+                )),
+            }
+        }
+        Err(e) => Err(mount_finish_remote_preflight_error(
+            &cfg.remote_url,
+            &endpoint,
+            e,
+        )),
+    }
+}
+
+fn mount_finish_missing_remote_repo_error(remote: &str, endpoint: &str) -> OakError {
+    mount_finish_preflight_error(
+        "remote_repo_missing",
+        format!(
+            "oak mount finish reached {endpoint} at {remote}, but the remote repo does not exist and this finish has no push phase to create it."
+        ),
+        Some("oak push".to_string()),
+        &["oak mount status --json --compact"],
+    )
+}
+
+fn mount_finish_auth_missing_error(remote: &str) -> OakError {
+    mount_finish_preflight_error(
+        "auth_missing",
+        format!(
+            "oak mount finish requires credentials for {remote} before it can finalize. Run `oak login -r {remote}` and retry."
+        ),
+        Some(format!("oak login -r {remote}")),
+        &["oak mount status --json --compact"],
+    )
+}
+
+fn mount_finish_remote_preflight_error(remote: &str, endpoint: &str, error: OakError) -> OakError {
+    if is_remote_auth_error(&error) {
+        mount_finish_preflight_error(
+            "auth_failed",
+            format!(
+                "oak mount finish could not authenticate to remote repo {endpoint} at {remote} before mutating local mount state: {error}. Run `oak login -r {remote}` and retry."
+            ),
+            Some(format!("oak login -r {remote}")),
+            &["oak mount status --json --compact"],
+        )
+    } else {
+        mount_finish_preflight_error(
+            "remote_unreachable",
+            format!(
+                "oak mount finish could not reach remote repo {endpoint} at {remote} before mutating local mount state: {error}",
+            ),
+            Some("oak mount finish <path> --desc-file <file> --json".to_string()),
+            &["oak mount status --json --compact", "oak push"],
+        )
+    }
+}
+
+fn is_remote_auth_error(error: &OakError) -> bool {
+    matches!(error, OakError::Server(message) if message.contains("HTTP 401") || message.contains("HTTP 403"))
+}
+
+fn mount_finish_preflight_error(
+    blocker: impl Into<String>,
+    message: impl Into<String>,
+    retry_command: Option<String>,
+    manual_recovery_commands: &[&str],
+) -> OakError {
+    OakError::FinishPreflight(Box::new(oak_core::FinishPreflightError {
+        blocker: blocker.into(),
+        message: message.into(),
+        retry_command,
+        manual_recovery_commands: manual_recovery_commands
+            .iter()
+            .map(|command| (*command).to_string())
+            .collect(),
+    }))
+}
+
+fn mount_finish_phase_failed(
+    phase: impl Into<String>,
+    completed_phases: &[String],
+    pending_phases: &[&str],
+    message: impl Into<String>,
+    retry_command: Option<String>,
+    manual_recovery_commands: &[&str],
+) -> OakError {
+    OakError::FinishPhaseFailed(Box::new(oak_core::FinishPhaseError {
+        phase: phase.into(),
+        completed_phases: completed_phases.to_vec(),
+        pending_phases: pending_phases
+            .iter()
+            .map(|phase| (*phase).to_string())
+            .collect(),
+        message: message.into(),
+        retry_command,
+        manual_recovery_commands: manual_recovery_commands
+            .iter()
+            .map(|command| (*command).to_string())
+            .collect(),
+    }))
 }
 
 // ---------------------------------------------------------------------------

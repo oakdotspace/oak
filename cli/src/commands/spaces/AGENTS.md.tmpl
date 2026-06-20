@@ -89,8 +89,8 @@ So a space for `{{org}}` might hold:
   starts a new active commit on top. Use `oak push` when you explicitly want
   to publish a mount.
 - Write the branch description to a temp file, then run `oak finish
-  --desc-file <file>` from inside the repo mount. From the space root, use
-  `oak mount finish ./<slug>/<repo> --desc-file <file>`. Both require a
+  --desc-file <file> --json` from inside the repo mount. From the space root,
+  use `oak mount finish ./<slug>/<repo> --desc-file <file> --json`. Both require a
   linked remote before mutating, then stepwise set the branch description,
   checkpoint the active overlay if needed, publish the virtual branch, and
   tear down the mount after publish succeeds. They are not rollback-atomic; if
@@ -151,7 +151,7 @@ Short summary of the change.
 Optional details about what changed and why.
 DESC
 cd ./<slug>/<repo>
-oak finish --desc-file "$DESC_FILE"
+oak finish --desc-file "$DESC_FILE" --json
 cd ../..
 ```
 
@@ -163,9 +163,9 @@ changed there and it does not need a new description.
 
 Use `oak desc --file <file>` inside a mount only when you need to update the
 description without finalizing yet. For normal prompt wrap-up, use
-`oak finish --desc-file <file>` from inside the mount, or
-`oak mount finish [path] --desc-file <file>` when you need to finish a mount
-by path.
+`oak finish --desc-file <file> --json` from inside the mount, or
+`oak mount finish [path] --desc-file <file> --json` when you need to finish a
+mount by path.
 
 Report the branch name(s) and push result for each repo back to the user.
 
@@ -183,7 +183,8 @@ oak mount {{org}}/<repo> ./<slug>/<repo>
 
 Reuse the same `<slug>` (and repo subdir names) so the branches stay
 recognizable, then pick up where you left off and finalize again at the
-end with `oak finish --desc-file <file>` inside each repo mount as above.
+end with `oak finish --desc-file <file> --json` inside each repo mount as
+above.
 
 A remount always branches off the repo's trunk — Oak's flat model
 forbids mounting any other branch — so it starts from the latest trunk,
@@ -226,11 +227,11 @@ space root, or `oak space clean <path>` to clean one task.
 
 ## Branch descriptions
 
-`oak finish --desc-file <file>` reads a UTF-8 description file and requires a
-linked remote before mutating; then it stepwise writes the description,
-checkpoints dirty overlay work if needed, publishes, and ends the mount. `oak
-mount finish [path] --desc-file <file>` is the path-based form for running the
-same finalization from outside the mount. `oak desc --file <file>` also works
+`oak finish --desc-file <file> --json` reads a UTF-8 description file and
+requires a linked remote before mutating; then it stepwise writes the
+description, checkpoints dirty overlay work if needed, publishes, and ends the
+mount. `oak mount finish [path] --desc-file <file> --json` is the path-based
+form for running the same finalization from outside the mount. `oak desc --file <file>` also works
 inside a mount when you only need to update the
 description; `oak desc --file -` reads from stdin when piping generated text
 directly. The branch description becomes the squash-merge commit message when

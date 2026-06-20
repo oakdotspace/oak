@@ -64,13 +64,26 @@ fn build_mount(dest: &Path) -> std::path::PathBuf {
 }
 
 fn build_mount_with_remote(dest: &Path, remote_url: &str) -> std::path::PathBuf {
-    build_mount_with_remote_and_parent(dest, remote_url, None)
+    build_mount_with_remote_and_parent_auth(dest, remote_url, None, Some("test-token"))
+}
+
+fn build_mount_with_remote_without_auth(dest: &Path, remote_url: &str) -> std::path::PathBuf {
+    build_mount_with_remote_and_parent_auth(dest, remote_url, None, None)
 }
 
 fn build_mount_with_remote_and_parent(
     dest: &Path,
     remote_url: &str,
     base_parent: Option<Hash>,
+) -> std::path::PathBuf {
+    build_mount_with_remote_and_parent_auth(dest, remote_url, base_parent, Some("test-token"))
+}
+
+fn build_mount_with_remote_and_parent_auth(
+    dest: &Path,
+    remote_url: &str,
+    base_parent: Option<Hash>,
+    api_key: Option<&str>,
 ) -> std::path::PathBuf {
     isolated_root();
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -84,6 +97,9 @@ fn build_mount_with_remote_and_parent(
         .unwrap();
     cache.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
     cache.set_metadata(MetadataKey::RepoName, "myrepo").unwrap();
+    if let Some(api_key) = api_key {
+        cache.set_metadata(MetadataKey::ApiKey, api_key).unwrap();
+    }
 
     let base = Branch {
         name: "main".to_string(),
@@ -536,7 +552,7 @@ async fn expect_mount_commit_push(server: &MockServer, cfg: &mount::state::Mount
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "head": cfg.base_commit.as_str(),
         })))
-        .expect(1)
+        .expect(2)
         .mount(server)
         .await;
     Mock::given(method("GET"))
@@ -576,6 +592,14 @@ async fn expect_mount_description_sync(
     cfg: &mount::state::MountConfig,
     description: &str,
 ) {
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": cfg.base_commit.as_str(),
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/api/oak/myrepo/push"))
         .and(body_partial_json(json!({
@@ -668,7 +692,7 @@ async fn mount_finish_push_failure_keeps_dirty_commit_state() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "head": cfg.base_commit.as_str(),
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -687,15 +711,176 @@ async fn mount_finish_push_failure_keeps_dirty_commit_state() {
         .mount(&server)
         .await;
 
-    let err = mount::finish(dest, "finish but push fails")
+    let err = mount::finish_json(dest, "finish but push fails")
         .await
         .expect_err("finish should refuse to end when push fails");
-    let msg = err.to_string();
+    let envelope = output::JsonErrorEnvelope::from_error(&err);
+    let json = serde_json::to_value(envelope).unwrap();
+    assert_eq!(json["error"]["code"], "finish_phase_failed");
+    assert_eq!(json["error"]["finish"]["phase"], "push");
+    assert_eq!(
+        json["error"]["finish"]["completed_phases"],
+        json!(["preflight", "description", "commit"])
+    );
+    assert_eq!(
+        json["error"]["finish"]["pending_phases"],
+        json!(["push", "mount_end"])
+    );
+    assert_eq!(json["error"]["finish"]["retry_command"], "oak push");
+    let msg = json["error"]["message"].as_str().unwrap();
     assert!(msg.contains("unpushed"), "should mention unpushed: {msg}");
     assert!(msg.contains("oak push"), "should name next command: {msg}");
     assert!(state_dir.exists(), "state dir must be preserved");
     assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
     assert_eq!(mount::state::unpushed_commit_count(&state_dir), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mount_finish_json_remote_preflight_leaves_description_overlay_and_head_unchanged() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    dirty_readme(&state_dir);
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("offline"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let head_before = cache.get_branch_head(&cfg.virtual_branch).unwrap();
+    let branch_before = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
+    drop(cache);
+
+    let err = mount::finish_json(dest, "new mount finish description")
+        .await
+        .expect_err("remote preflight should fail before mutation");
+
+    let envelope = output::JsonErrorEnvelope::from_error(&err);
+    let json = serde_json::to_value(envelope).unwrap();
+    assert_eq!(json["error"]["code"], "finish_preflight_failed");
+    assert_eq!(json["error"]["finish"]["phase"], "preflight");
+    assert_eq!(json["error"]["finish"]["blocker"], "remote_unreachable");
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let branch_after = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
+    assert_eq!(branch_after.description, branch_before.description);
+    assert_eq!(
+        cache.get_branch_head(&cfg.virtual_branch).unwrap(),
+        head_before
+    );
+    assert!(!mount::state::load_overlay_meta(&state_dir)
+        .unwrap()
+        .dirty
+        .is_empty());
+    assert!(state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "preflight failure must not reach commit/push/metadata phases"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mount_finish_json_auth_preflight_leaves_description_overlay_and_head_unchanged() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote_without_auth(dest, &server.uri());
+    dirty_readme(&state_dir);
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let head_before = cache.get_branch_head(&cfg.virtual_branch).unwrap();
+    let branch_before = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
+
+    let err = mount::finish_json(dest, "new description without login")
+        .await
+        .expect_err("finish should fail auth preflight before mutation");
+
+    let envelope = output::JsonErrorEnvelope::from_error(&err);
+    assert_eq!(envelope.error.code, "finish_preflight_failed");
+    let finish = envelope.error.finish.expect("finish details");
+    assert_eq!(finish.phase, "preflight");
+    assert_eq!(finish.blocker.as_deref(), Some("auth_missing"));
+    let expected_login = format!("oak login -r {}", server.uri());
+    assert_eq!(
+        finish.retry_command.as_deref(),
+        Some(expected_login.as_str())
+    );
+
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let branch_after = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
+    assert_eq!(branch_after.description, branch_before.description);
+    assert_eq!(
+        cache.get_branch_head(&cfg.virtual_branch).unwrap(),
+        head_before
+    );
+    assert!(
+        mount::state::load_overlay_meta(&state_dir)
+            .unwrap()
+            .dirty
+            .contains_key("README.md"),
+        "dirty overlay must survive auth preflight failure"
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        0,
+        "auth preflight must fail before contacting the remote"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mount_finish_json_metadata_sync_failure_reports_phase_after_description() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": cfg.base_commit.as_str(),
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/push"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("metadata offline"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mount::finish_json(dest, "description survives metadata failure")
+        .await
+        .expect_err("metadata sync should fail after description phase");
+
+    let envelope = output::JsonErrorEnvelope::from_error(&err);
+    let json = serde_json::to_value(envelope).unwrap();
+    assert_eq!(json["error"]["code"], "finish_phase_failed");
+    assert_eq!(json["error"]["finish"]["phase"], "metadata_sync");
+    assert_eq!(
+        json["error"]["finish"]["completed_phases"],
+        json!(["preflight", "description"])
+    );
+    assert_eq!(
+        json["error"]["finish"]["pending_phases"],
+        json!(["metadata_sync", "mount_end"])
+    );
+    assert_eq!(
+        json["error"]["finish"]["retry_command"],
+        "oak mount finish <path> --desc-file <file> --json"
+    );
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let branch = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
+    assert_eq!(
+        branch.description.as_deref(),
+        Some("description survives metadata failure")
+    );
+    assert!(state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
 }
 
 #[test]

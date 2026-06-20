@@ -97,6 +97,7 @@ struct ReviewJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_preview: Option<ReviewMergePreviewJson>,
     recommended_action: RecommendedAction,
+    recommended_action_detail: output::AgentRecommendedActionJson,
     reason: String,
     confidence: &'static str,
     analysis_depth: &'static str,
@@ -1654,6 +1655,7 @@ fn review_json(
         merge_lineage_evidence: lineage_json(comparison),
         merge_preview,
         recommended_action: triage.recommended_action,
+        recommended_action_detail: triage.recommended_action_detail,
         reason: triage.reason,
         confidence: triage.confidence,
         analysis_depth: triage.analysis_depth,
