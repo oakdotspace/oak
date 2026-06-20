@@ -47,6 +47,69 @@ impl DiffMode {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn merge_preview(clean: Option<bool>) -> ReviewMergePreviewJson {
+        ReviewMergePreviewJson {
+            schema_version: SCHEMA_VERSION,
+            branch: "remote-feature".to_string(),
+            parent: Some("main".to_string()),
+            branch_head: Some("branch-head".to_string()),
+            parent_head: Some("main-head".to_string()),
+            prediction_available: true,
+            prediction_method: "three_way_manifest",
+            clean,
+            conflict_file_count: if clean == Some(false) { 1 } else { 0 },
+            conflict_files: if clean == Some(false) {
+                vec![ConflictFileJson {
+                    path: "tracked.txt".to_string(),
+                    conflict_type: "content",
+                }]
+            } else {
+                Vec::new()
+            },
+            changed_file_count: None,
+            changed_files: None,
+            changed_files_page: None,
+            merge_lineage_evidence: LineageJson {
+                branch_parent: Some("main".to_string()),
+                branch_own_head: Some("branch-head".to_string()),
+                branch_effective_head: Some("branch-head".to_string()),
+                against_head: Some("main-head".to_string()),
+                comparison_head: Some("main-head".to_string()),
+                comparison_source: "against".to_string(),
+                fork_point: Some("fork".to_string()),
+                branch_commit_count: 1,
+                caveats: Vec::new(),
+            },
+            caveats: Vec::new(),
+            recommended_next_commands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn remote_conflict_review_recommends_non_destructive_switch() {
+        assert_eq!(
+            review_recommendations("remote-feature", true, Some(&merge_preview(Some(false)))),
+            vec!["oak switch remote-feature", "oak pull", "oak merge"]
+        );
+    }
+
+    #[test]
+    fn remote_branch_diff_recommends_non_destructive_switch() {
+        assert_eq!(
+            branch_diff_recommendations("remote-feature", "main", true, DiffMode::Tree),
+            vec![
+                "oak branch diff remote-feature --remote --against main --diff-mode net-merge --json",
+                "oak branch review remote-feature --remote --merge-preview --json",
+                "oak switch remote-feature",
+            ]
+        );
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct DiffJson {
     schema_version: u32,
@@ -865,11 +928,7 @@ fn review_recommendations(
         )];
     };
 
-    let switch_command = if remote {
-        format!("oak switch {branch} --clean")
-    } else {
-        format!("oak switch {branch}")
-    };
+    let switch_command = format!("oak switch {branch}");
     if remote && preview.clean == Some(true) {
         return vec![format!("oak merge {branch}")];
     }
@@ -1083,11 +1142,7 @@ fn branch_diff_recommendations(
     diff_mode: DiffMode,
 ) -> Vec<String> {
     let remote_flag = if remote { " --remote" } else { "" };
-    let switch_command = if remote {
-        format!("oak switch {branch} --clean")
-    } else {
-        format!("oak switch {branch}")
-    };
+    let switch_command = format!("oak switch {branch}");
     let mut commands = vec![
         format!("oak branch review {branch}{remote_flag} --merge-preview --json"),
         switch_command,

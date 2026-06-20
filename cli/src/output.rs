@@ -392,18 +392,23 @@ impl JsonErrorEnvelope {
                     details.retry_command.as_deref(),
                     &details.manual_recovery_commands,
                 );
+                let pending_phases = if details.pending_phases.is_empty() {
+                    vec![
+                        "description".to_string(),
+                        "commit".to_string(),
+                        "push".to_string(),
+                        "metadata_sync".to_string(),
+                    ]
+                } else {
+                    details.pending_phases.clone()
+                };
                 (
                     "finish_preflight_failed",
                     commands,
                     Some(FinishErrorJson {
                         phase: "preflight".to_string(),
                         completed_phases: Vec::new(),
-                        pending_phases: vec![
-                            "description".to_string(),
-                            "commit".to_string(),
-                            "push".to_string(),
-                            "metadata_sync".to_string(),
-                        ],
+                        pending_phases,
                         retry_command: details.retry_command.clone(),
                         manual_recovery_commands: details.manual_recovery_commands.clone(),
                         blocker: Some(details.blocker.clone()),

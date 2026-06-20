@@ -2484,6 +2484,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
         return Err(mount_finish_preflight_error(
             "invalid_description",
             "oak mount finish requires a non-empty --desc or --desc-file",
+            mount_finish_preflight_pending_phases(),
             Some("oak mount finish <path> --desc-file <file> --json".to_string()),
             &["oak mount status --json --compact"],
         ));
@@ -2501,6 +2502,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
             "sync_in_progress",
             "mount has a pull in progress; run `oak pull --continue` after resolving conflicts, \
              or `oak pull --abort`, before `oak mount finish`.",
+            mount_finish_preflight_pending_phases(),
             None,
             &["oak pull --continue", "oak pull --abort"],
         ));
@@ -2518,14 +2520,20 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
     let mut committed = false;
     let mut pushed = false;
 
-    preflight_mount_finish_remote_status(&mut cfg, &state_dir, was_dirty || unpushed_before > 0)
-        .await?;
-    let mut completed_phases = vec!["preflight".to_string()];
-    let description_pending_phases: &[&str] = if was_dirty || unpushed_before > 0 {
+    let finish_has_push_phase = was_dirty || unpushed_before > 0;
+    let description_pending_phases: &[&str] = if finish_has_push_phase {
         &["description", "commit", "push", "mount_end"]
     } else {
         &["description", "metadata_sync", "mount_end"]
     };
+    preflight_mount_finish_remote_status(
+        &mut cfg,
+        &state_dir,
+        finish_has_push_phase,
+        description_pending_phases,
+    )
+    .await?;
+    let mut completed_phases = vec!["preflight".to_string()];
 
     update_description_local(&cfg, &state_dir, description).map_err(|e| {
         mount_finish_phase_failed(
@@ -2680,11 +2688,15 @@ async fn preflight_mount_finish_remote_status(
     cfg: &mut MountConfig,
     state_dir: &Path,
     push_phase_will_create_missing_repo: bool,
+    pending_phases: &[&str],
 ) -> Result<()> {
     let client = crate::http::api_client();
     let endpoint = format!("{}/{}", cfg.owner, cfg.repo);
     let Some(token) = token_for_mount(cfg, state_dir) else {
-        return Err(mount_finish_auth_missing_error(&cfg.remote_url));
+        return Err(mount_finish_auth_missing_error(
+            &cfg.remote_url,
+            pending_phases,
+        ));
     };
     match super::push::preflight_remote_repo(&client, &cfg.remote_url, &endpoint, Some(&token))
         .await
@@ -2696,7 +2708,7 @@ async fn preflight_mount_finish_remote_status(
             Ok(())
         }
         Ok(super::push::RemoteRepoPreflight::MissingWillCreate) => Err(
-            mount_finish_missing_remote_repo_error(&cfg.remote_url, &endpoint),
+            mount_finish_missing_remote_repo_error(&cfg.remote_url, &endpoint, pending_phases),
         ),
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             let old_remote = cfg.remote_url.clone();
@@ -2712,7 +2724,10 @@ async fn preflight_mount_finish_remote_status(
                 ));
             }
             let Some(token) = token_for_mount_remote(&cfg.remote_url, state_dir) else {
-                return Err(mount_finish_auth_missing_error(&cfg.remote_url));
+                return Err(mount_finish_auth_missing_error(
+                    &cfg.remote_url,
+                    pending_phases,
+                ));
             };
             match super::push::preflight_remote_repo(
                 &client,
@@ -2728,13 +2743,18 @@ async fn preflight_mount_finish_remote_status(
                 {
                     Ok(())
                 }
-                Ok(super::push::RemoteRepoPreflight::MissingWillCreate) => Err(
-                    mount_finish_missing_remote_repo_error(&cfg.remote_url, &endpoint),
-                ),
+                Ok(super::push::RemoteRepoPreflight::MissingWillCreate) => {
+                    Err(mount_finish_missing_remote_repo_error(
+                        &cfg.remote_url,
+                        &endpoint,
+                        pending_phases,
+                    ))
+                }
                 Err(e) => Err(mount_finish_remote_preflight_error(
                     &cfg.remote_url,
                     &endpoint,
                     e,
+                    pending_phases,
                 )),
             }
         }
@@ -2742,39 +2762,52 @@ async fn preflight_mount_finish_remote_status(
             &cfg.remote_url,
             &endpoint,
             e,
+            pending_phases,
         )),
     }
 }
 
-fn mount_finish_missing_remote_repo_error(remote: &str, endpoint: &str) -> OakError {
+fn mount_finish_missing_remote_repo_error(
+    remote: &str,
+    endpoint: &str,
+    pending_phases: &[&str],
+) -> OakError {
     mount_finish_preflight_error(
         "remote_repo_missing",
         format!(
             "oak mount finish reached {endpoint} at {remote}, but the remote repo does not exist and this finish has no push phase to create it."
         ),
+        pending_phases,
         Some("oak push".to_string()),
         &["oak mount status --json --compact"],
     )
 }
 
-fn mount_finish_auth_missing_error(remote: &str) -> OakError {
+fn mount_finish_auth_missing_error(remote: &str, pending_phases: &[&str]) -> OakError {
     mount_finish_preflight_error(
         "auth_missing",
         format!(
             "oak mount finish requires credentials for {remote} before it can finalize. Run `oak login -r {remote}` and retry."
         ),
+        pending_phases,
         Some(format!("oak login -r {remote}")),
         &["oak mount status --json --compact"],
     )
 }
 
-fn mount_finish_remote_preflight_error(remote: &str, endpoint: &str, error: OakError) -> OakError {
+fn mount_finish_remote_preflight_error(
+    remote: &str,
+    endpoint: &str,
+    error: OakError,
+    pending_phases: &[&str],
+) -> OakError {
     if is_remote_auth_error(&error) {
         mount_finish_preflight_error(
             "auth_failed",
             format!(
                 "oak mount finish could not authenticate to remote repo {endpoint} at {remote} before mutating local mount state: {error}. Run `oak login -r {remote}` and retry."
             ),
+            pending_phases,
             Some(format!("oak login -r {remote}")),
             &["oak mount status --json --compact"],
         )
@@ -2784,6 +2817,7 @@ fn mount_finish_remote_preflight_error(remote: &str, endpoint: &str, error: OakE
             format!(
                 "oak mount finish could not reach remote repo {endpoint} at {remote} before mutating local mount state: {error}",
             ),
+            pending_phases,
             Some("oak mount finish <path> --desc-file <file> --json".to_string()),
             &["oak mount status --json --compact", "oak push"],
         )
@@ -2794,15 +2828,30 @@ fn is_remote_auth_error(error: &OakError) -> bool {
     matches!(error, OakError::Server(message) if message.contains("HTTP 401") || message.contains("HTTP 403"))
 }
 
+fn mount_finish_preflight_pending_phases() -> &'static [&'static str] {
+    &[
+        "description",
+        "commit",
+        "push",
+        "metadata_sync",
+        "mount_end",
+    ]
+}
+
 fn mount_finish_preflight_error(
     blocker: impl Into<String>,
     message: impl Into<String>,
+    pending_phases: &[&str],
     retry_command: Option<String>,
     manual_recovery_commands: &[&str],
 ) -> OakError {
     OakError::FinishPreflight(Box::new(oak_core::FinishPreflightError {
         blocker: blocker.into(),
         message: message.into(),
+        pending_phases: pending_phases
+            .iter()
+            .map(|phase| (*phase).to_string())
+            .collect(),
         retry_command,
         manual_recovery_commands: manual_recovery_commands
             .iter()

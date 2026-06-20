@@ -2999,7 +2999,7 @@ fn branch_review_triage_clean_contributor_recommends_validate_then_merge() {
         "oak merge feature-clean"
     );
     assert_eq!(review["recommended_action_detail"]["mutates"], true);
-    assert_eq!(review["recommended_action_detail"]["needs_network"], false);
+    assert_eq!(review["recommended_action_detail"]["needs_network"], true);
     assert_eq!(review["recommended_action_detail"]["confidence"], "medium");
     assert_eq!(review["reason"], "clean_contribution");
     assert_eq!(review["close_allowed"], false);
@@ -3298,7 +3298,7 @@ async fn branch_review_triage_remote_does_not_switch_checkout() {
         "oak merge remote-feature"
     );
     assert_eq!(review["recommended_action_detail"]["mutates"], true);
-    assert_eq!(review["recommended_action_detail"]["needs_network"], false);
+    assert_eq!(review["recommended_action_detail"]["needs_network"], true);
     assert_eq!(
         review["recommended_action_detail"]["remote_freshness"],
         "fresh"

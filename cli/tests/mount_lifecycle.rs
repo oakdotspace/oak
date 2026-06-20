@@ -763,6 +763,10 @@ async fn mount_finish_json_remote_preflight_leaves_description_overlay_and_head_
     assert_eq!(json["error"]["code"], "finish_preflight_failed");
     assert_eq!(json["error"]["finish"]["phase"], "preflight");
     assert_eq!(json["error"]["finish"]["blocker"], "remote_unreachable");
+    assert_eq!(
+        json["error"]["finish"]["pending_phases"],
+        json!(["description", "commit", "push", "mount_end"])
+    );
     let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
     let branch_after = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
     assert_eq!(branch_after.description, branch_before.description);
@@ -804,6 +808,10 @@ async fn mount_finish_json_auth_preflight_leaves_description_overlay_and_head_un
     let finish = envelope.error.finish.expect("finish details");
     assert_eq!(finish.phase, "preflight");
     assert_eq!(finish.blocker.as_deref(), Some("auth_missing"));
+    assert_eq!(
+        finish.pending_phases,
+        vec!["description", "commit", "push", "mount_end"]
+    );
     let expected_login = format!("oak login -r {}", server.uri());
     assert_eq!(
         finish.retry_command.as_deref(),

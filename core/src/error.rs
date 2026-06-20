@@ -4,6 +4,7 @@ use thiserror::Error;
 pub struct FinishPreflightError {
     pub blocker: String,
     pub message: String,
+    pub pending_phases: Vec<String>,
     pub retry_command: Option<String>,
     pub manual_recovery_commands: Vec<String>,
 }

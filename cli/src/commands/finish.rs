@@ -436,6 +436,12 @@ fn finish_preflight_error(
     OakError::FinishPreflight(Box::new(oak_core::FinishPreflightError {
         blocker: blocker.into(),
         message: message.into(),
+        pending_phases: vec![
+            "description".to_string(),
+            "commit".to_string(),
+            "push".to_string(),
+            "metadata_sync".to_string(),
+        ],
         retry_command,
         manual_recovery_commands: manual_recovery_commands
             .iter()

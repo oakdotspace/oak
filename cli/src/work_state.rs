@@ -599,6 +599,7 @@ fn action_needs_network(kind: ActionKind) -> bool {
             | ActionKind::Push
             | ActionKind::Finish
             | ActionKind::Pull
+            | ActionKind::Merge
             | ActionKind::CloseBranch
             | ActionKind::ReviewBranch
     )
