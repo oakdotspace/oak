@@ -508,15 +508,19 @@ fn forget_refuses_live_mount_without_force() {
 /// Dirty the overlay with an edit to README.md so the next `commit` creates a
 /// (local-only) commit on the virtual branch.
 fn dirty_readme(state_dir: &Path) {
-    let overlay_file = mount::state::overlay_filename_for("README.md");
-    fs::write(
-        mount::state::overlay_dir(state_dir).join(&overlay_file),
-        b"# edited\n",
-    )
-    .unwrap();
+    dirty_overlay_file(state_dir, "README.md", b"# edited\n");
+}
+
+fn dirty_overlay_file(state_dir: &Path, path: &str, content: &[u8]) {
+    let overlay_file = mount::state::overlay_filename_for(path);
+    let overlay_path = mount::state::overlay_dir(state_dir).join(&overlay_file);
+    if let Some(parent) = overlay_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(overlay_path, content).unwrap();
     let mut overlay = mount::state::load_overlay_meta(state_dir).unwrap();
     overlay.dirty.insert(
-        "README.md".into(),
+        path.into(),
         mount::state::DirtyEntry {
             overlay_file,
             mode: "regular".into(),
@@ -929,6 +933,150 @@ fn cli_status_json_compact_routes_inside_mount() {
     assert_eq!(json["changes"][0]["path"], "README.md");
     assert_eq!(json["mount"]["repo"]["spec"], "oak/myrepo");
     assert!(stderr(&out).is_empty(), "stderr should be empty");
+}
+
+#[test]
+fn cli_diff_json_routes_inside_mount() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    dirty_readme(&state_dir);
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    let out = oak_with_mounts_root(dest, &["diff", "--json"], &mounts_root);
+
+    assert!(
+        out.status.success(),
+        "diff --json failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(stderr(&out), "");
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be diff JSON");
+
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["kind"], "working_tree_diff");
+    assert_eq!(json["diff_mode"], "working_tree");
+    assert_eq!(json["branch"], json["mount"]["virtual_branch"]);
+    assert_eq!(json["against"], "HEAD");
+    assert_eq!(json["parent"], "main");
+    assert_eq!(json["changed_file_count"], 1);
+    assert_eq!(json["changed_files"][0]["path"], "README.md");
+    assert_eq!(json["changed_files"][0]["status"], "modified");
+    assert_eq!(json["changed_files"][0]["additions"], 1);
+    assert_eq!(json["changed_files"][0]["deletions"], 1);
+    assert_eq!(json["mount"]["repo"]["spec"], "oak/myrepo");
+    assert_eq!(json["mount"]["dirty_overlay"]["modified_or_created"], 1);
+    assert_eq!(json["recommended_next_commands"][0], "oak diff --print");
+}
+
+#[test]
+fn cli_diff_json_inside_mount_supports_changed_file_paging() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    dirty_readme(&state_dir);
+    dirty_overlay_file(&state_dir, "docs/notes.md", b"notes\n");
+
+    let mounts_root = mount::state::mounts_root().unwrap();
+    let out = oak_with_mounts_root(
+        dest,
+        &["diff", "--json", "--changed-files-limit", "1"],
+        &mounts_root,
+    );
+
+    assert!(
+        out.status.success(),
+        "paged diff --json failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be diff JSON");
+    assert_eq!(json["changed_file_count"], 2);
+    assert_eq!(json["changed_files"].as_array().unwrap().len(), 1);
+    assert_eq!(json["changed_files_page"]["offset"], 0);
+    assert_eq!(json["changed_files_page"]["limit"], 1);
+    assert_eq!(json["changed_files_page"]["total_count"], 2);
+    assert_eq!(json["changed_files_page"]["returned_count"], 1);
+    assert_eq!(json["changed_files_page"]["omitted_count"], 1);
+    assert_eq!(json["changed_files_page"]["next_offset"], 1);
+    assert!(json["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|cmd| cmd == "oak diff --json"));
+
+    let out = oak_with_mounts_root(
+        dest,
+        &[
+            "diff",
+            "--json",
+            "--changed-files-limit",
+            "1",
+            "--changed-files-offset",
+            "1",
+        ],
+        &mounts_root,
+    );
+    assert!(
+        out.status.success(),
+        "offset paged diff --json failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be diff JSON");
+    assert_eq!(json["changed_files"].as_array().unwrap().len(), 1);
+    assert_eq!(json["changed_files_page"]["offset"], 1);
+    assert_eq!(json["changed_files_page"]["limit"], 1);
+    assert_eq!(json["changed_files_page"]["total_count"], 2);
+    assert_eq!(json["changed_files_page"]["returned_count"], 1);
+    assert_eq!(json["changed_files_page"]["omitted_count"], 1);
+    assert!(json["changed_files_page"]["next_offset"].is_null());
+
+    let out = oak_with_mounts_root(
+        dest,
+        &["diff", "--json", "--changed-files-offset", "1"],
+        &mounts_root,
+    );
+    assert!(
+        out.status.success(),
+        "offset-only diff --json failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be diff JSON");
+    assert_eq!(json["changed_files"].as_array().unwrap().len(), 1);
+    assert_eq!(json["changed_files_page"]["offset"], 1);
+    assert!(json["changed_files_page"]["limit"].is_null());
+    assert_eq!(json["changed_files_page"]["total_count"], 2);
+    assert_eq!(json["changed_files_page"]["returned_count"], 1);
+    assert_eq!(json["changed_files_page"]["omitted_count"], 1);
+    assert!(json["changed_files_page"]["next_offset"].is_null());
+}
+
+#[test]
+fn cli_diff_json_inside_mount_counts_nul_utf8_like_regular_diff() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    dirty_overlay_file(&state_dir, "README.md", b"# hello\0\n");
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    let out = oak_with_mounts_root(dest, &["diff", "--json"], &mounts_root);
+
+    assert!(
+        out.status.success(),
+        "diff --json failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be diff JSON");
+    let file = &json["changed_files"][0];
+    assert_eq!(file["path"], "README.md");
+    assert_eq!(file["additions"], 1);
+    assert_eq!(file["deletions"], 1);
+    assert!(file["binary_or_large"].is_null());
+    assert!(file["stats_available"].is_null());
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -1896,9 +1896,12 @@ fn main() {
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak diff --json` is not supported inside mounts yet".to_string(),
-                    ))
+                    commands::mount::diff_json(
+                        &dest,
+                        &paths,
+                        changed_files_limit,
+                        changed_files_offset,
+                    )
                 } else {
                     commands::mount::diff(&dest, print, &paths, stat, name_only)
                 }

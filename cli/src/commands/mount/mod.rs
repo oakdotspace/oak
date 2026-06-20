@@ -9,7 +9,10 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use oak_core::{Blob, FileChange, FileMode, Hash, Manifest, ManifestEntry, OakError, Result};
+use oak_core::{
+    Blob, ChangeType, FileChange, FileDiff, FileMode, Hash, Manifest, ManifestEntry, OakError,
+    Result,
+};
 use oak_core::{Repository, SqliteRepository};
 use serde::Serialize;
 
@@ -459,6 +462,343 @@ pub fn diff(
 
     super::diff::print_formatted(&formatted);
     Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct MountDiffJson {
+    schema_version: u32,
+    kind: &'static str,
+    diff_mode: &'static str,
+    branch: Option<String>,
+    against: Option<String>,
+    branch_head: Option<String>,
+    parent: Option<String>,
+    changed_file_count: usize,
+    changed_files: Vec<MountDiffFileJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed_files_page: Option<MountChangedFilesPageJson>,
+    merge_lineage_evidence: MountDiffLineageJson,
+    caveats: Vec<String>,
+    recommended_next_commands: Vec<String>,
+    mount: MountStatusCompactMountJson,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct MountDiffFileJson {
+    path: String,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_path: Option<String>,
+    #[serde(skip_serializing_if = "is_none_or_zero")]
+    additions: Option<usize>,
+    #[serde(skip_serializing_if = "is_none_or_zero")]
+    deletions: Option<usize>,
+    #[serde(skip_serializing_if = "is_false")]
+    binary_or_large: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    stats_available: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct MountChangedFilesPageJson {
+    total_count: usize,
+    offset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+    returned_count: usize,
+    omitted_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_page_command: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct MountDiffLineageJson {
+    branch_parent: Option<String>,
+    branch_own_head: Option<String>,
+    branch_effective_head: Option<String>,
+    against_head: Option<String>,
+    comparison_head: Option<String>,
+    comparison_source: String,
+    fork_point: Option<String>,
+    branch_commit_count: usize,
+    caveats: Vec<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn is_none_or_zero(value: &Option<usize>) -> bool {
+    value.is_none_or(|count| count == 0)
+}
+
+pub fn diff_json(
+    dest: &Path,
+    paths: &[PathBuf],
+    changed_files_limit: Option<usize>,
+    changed_files_offset: usize,
+) -> Result<()> {
+    if changed_files_limit == Some(0) {
+        return Err(OakError::InvalidArgument(
+            "--changed-files-limit must be greater than 0".to_string(),
+        ));
+    }
+
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let overlay = load_overlay_meta(&state_dir)?;
+    let dirty_overlay = dirty_overlay_json(&overlay);
+    let parent_hash = cache
+        .get_branch_head(&cfg.virtual_branch)?
+        .ok_or_else(|| OakError::Server("virtual branch has no head".into()))?;
+    let parent_commit = cache
+        .get_commit(&parent_hash)?
+        .ok_or_else(|| OakError::Server("virtual branch head commit missing".into()))?;
+    let parent_manifest = cache
+        .get_manifest(&parent_commit.manifest_hash)?
+        .ok_or_else(|| OakError::Server("parent manifest missing".into()))?;
+    let filters = mount_diff_filters(&cfg, paths)?;
+    let dirty_blobs = overlay_dirty_blob_hashes(&cfg, &state_dir, &overlay)?;
+    let new_manifest = build_committed_manifest(&parent_manifest, &overlay, &dirty_blobs);
+    let changes = parent_manifest.diff(&new_manifest);
+    let changes = super::diff::filter_changes(changes, &filters);
+    let changed_files = summarize_mount_changes(&cache, &cfg, &state_dir, &overlay, &changes)?;
+    let changed_file_count = changed_files.len();
+
+    let next_command = changed_files_limit.map(|limit| {
+        format!(
+            "oak diff --json --changed-files-limit {limit} --changed-files-offset {}",
+            changed_files_offset.saturating_add(limit)
+        )
+    });
+    let (changed_files, changed_files_page) = window_mount_diff_files(
+        changed_files,
+        changed_files_limit,
+        changed_files_offset,
+        next_command,
+    );
+    let mut recommended_next_commands = Vec::new();
+    if changed_files_page
+        .as_ref()
+        .is_some_and(|page| page.omitted_count > 0)
+    {
+        recommended_next_commands.push("oak diff --json".to_string());
+    }
+    if changed_file_count > 0 {
+        recommended_next_commands.push("oak diff --print".to_string());
+        recommended_next_commands
+            .push("oak mount finish <path> --desc-file <file> --json".to_string());
+    } else {
+        recommended_next_commands.push("oak status --json".to_string());
+    }
+
+    output::print_json(&MountDiffJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        kind: "working_tree_diff",
+        diff_mode: "working_tree",
+        branch: Some(cfg.virtual_branch.clone()),
+        against: Some("HEAD".to_string()),
+        branch_head: Some(parent_hash.to_string()),
+        parent: Some(cfg.base_branch.clone()),
+        changed_file_count,
+        changed_files,
+        changed_files_page,
+        merge_lineage_evidence: MountDiffLineageJson {
+            branch_parent: Some(cfg.base_branch.clone()),
+            branch_own_head: Some(parent_hash.to_string()),
+            branch_effective_head: Some(parent_hash.to_string()),
+            against_head: Some(parent_hash.to_string()),
+            comparison_head: Some(parent_hash.to_string()),
+            comparison_source: "mount_overlay_vs_head".to_string(),
+            fork_point: None,
+            branch_commit_count: 0,
+            caveats: Vec::new(),
+        },
+        caveats: vec!["Mount diff was computed from local overlay state only.".to_string()],
+        recommended_next_commands,
+        mount: MountStatusCompactMountJson {
+            context: mount_context_json(&cfg),
+            dirty_overlay,
+            unpushed_commit_count: state::unpushed_commit_count(&state_dir),
+        },
+    })
+}
+
+fn mount_diff_filters(cfg: &MountConfig, paths: &[PathBuf]) -> Result<Vec<String>> {
+    let cwd = std::env::current_dir().map_err(OakError::Io)?;
+    paths
+        .iter()
+        .map(|p| crate::pathutil::repo_relative_str(&cwd, &cfg.mount_point, &p.to_string_lossy()))
+        .collect()
+}
+
+fn overlay_dirty_blob_hashes(
+    cfg: &MountConfig,
+    state_dir: &Path,
+    overlay: &OverlayMeta,
+) -> Result<HashMap<String, Hash>> {
+    let overlay_root = overlay_dir(state_dir);
+    let mut dirty_blobs = HashMap::new();
+    for (path, dirty) in &overlay.dirty {
+        let read_from = if dirty.in_place {
+            cfg.mount_point.join(path)
+        } else {
+            overlay_root.join(&dirty.overlay_file)
+        };
+        let content = fs::read(&read_from).map_err(OakError::Io)?;
+        dirty_blobs.insert(path.clone(), Blob::new(content).hash);
+    }
+    Ok(dirty_blobs)
+}
+
+fn window_mount_diff_files(
+    files: Vec<MountDiffFileJson>,
+    limit: Option<usize>,
+    offset: usize,
+    next_page_command: Option<String>,
+) -> (Vec<MountDiffFileJson>, Option<MountChangedFilesPageJson>) {
+    if limit.is_none() && offset == 0 {
+        return (files, None);
+    }
+
+    let total_count = files.len();
+    let start = offset.min(total_count);
+    let end = limit
+        .map(|limit| start.saturating_add(limit).min(total_count))
+        .unwrap_or(total_count);
+    let returned = files[start..end].to_vec();
+    let next_offset = (end < total_count).then_some(end);
+    let next_page_command = next_offset.and(next_page_command);
+    let returned_count = returned.len();
+    let page = Some(MountChangedFilesPageJson {
+        total_count,
+        offset,
+        limit,
+        returned_count,
+        omitted_count: total_count.saturating_sub(returned_count),
+        next_offset,
+        next_page_command,
+    });
+    (returned, page)
+}
+
+fn summarize_mount_changes(
+    repo: &dyn Repository,
+    cfg: &MountConfig,
+    state_dir: &Path,
+    overlay: &OverlayMeta,
+    changes: &[FileChange],
+) -> Result<Vec<MountDiffFileJson>> {
+    changes
+        .iter()
+        .map(|change| {
+            let old_bytes = bytes_for_hash(repo, change.old_blob_hash.as_ref())?;
+            let new_bytes = match change.change_type {
+                ChangeType::Deleted => None,
+                _ => Some(mount_new_bytes(repo, cfg, state_dir, overlay, change)?),
+            };
+            Ok(mount_file_summary(
+                change,
+                old_bytes.as_deref(),
+                new_bytes.as_deref(),
+            ))
+        })
+        .collect()
+}
+
+fn bytes_for_hash(repo: &dyn Repository, hash: Option<&Hash>) -> Result<Option<Vec<u8>>> {
+    let Some(hash) = hash else {
+        return Ok(None);
+    };
+    Ok(repo.get_blob(hash)?.map(|blob| blob.content))
+}
+
+fn mount_new_bytes(
+    repo: &dyn Repository,
+    cfg: &MountConfig,
+    state_dir: &Path,
+    overlay: &OverlayMeta,
+    change: &FileChange,
+) -> Result<Vec<u8>> {
+    if let Some(dirty) = overlay.dirty.get(&change.path) {
+        let path = if dirty.in_place {
+            cfg.mount_point.join(&change.path)
+        } else {
+            overlay_dir(state_dir).join(&dirty.overlay_file)
+        };
+        return fs::read(path).map_err(OakError::Io);
+    }
+    if let Some(hash) = change.new_blob_hash.as_ref() {
+        if let Some(blob) = repo.get_blob(hash)? {
+            return Ok(blob.content);
+        }
+    }
+    fs::read(cfg.mount_point.join(&change.path)).map_err(OakError::Io)
+}
+
+fn mount_file_summary(
+    change: &FileChange,
+    old_bytes: Option<&[u8]>,
+    new_bytes: Option<&[u8]>,
+) -> MountDiffFileJson {
+    let missing_blob = (change.old_blob_hash.is_some() && old_bytes.is_none())
+        || (change.new_blob_hash.is_some() && new_bytes.is_none());
+    if missing_blob {
+        return MountDiffFileJson {
+            path: change.path.clone(),
+            status: output::change_type_name(change.change_type),
+            old_path: change.old_path.clone(),
+            additions: None,
+            deletions: None,
+            binary_or_large: true,
+            stats_available: false,
+        };
+    }
+
+    let (additions, deletions, binary_or_large, stats_available) =
+        mount_line_stats(old_bytes.unwrap_or(&[]), new_bytes.unwrap_or(&[]));
+    MountDiffFileJson {
+        path: change.path.clone(),
+        status: output::change_type_name(change.change_type),
+        old_path: change.old_path.clone(),
+        additions,
+        deletions,
+        binary_or_large,
+        stats_available,
+    }
+}
+
+fn mount_line_stats(
+    old_bytes: &[u8],
+    new_bytes: &[u8],
+) -> (Option<usize>, Option<usize>, bool, bool) {
+    const MAX_STAT_BYTES: usize = 1024 * 1024;
+    if old_bytes.len() > MAX_STAT_BYTES || new_bytes.len() > MAX_STAT_BYTES {
+        return (None, None, true, false);
+    }
+    let (Ok(old), Ok(new)) = (
+        std::str::from_utf8(old_bytes),
+        std::str::from_utf8(new_bytes),
+    ) else {
+        return (None, None, true, false);
+    };
+    let diff = FileDiff::new("", old, new);
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for line in &diff.lines {
+        match line {
+            oak_core::DiffLine::Added(_) => additions += 1,
+            oak_core::DiffLine::Removed(_) => deletions += 1,
+            oak_core::DiffLine::Context(_) => {}
+        }
+    }
+    (Some(additions), Some(deletions), false, true)
 }
 
 // ---------------------------------------------------------------------------
