@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use dialoguer::Confirm;
 use oak_core::{
-    detect_renames_by_content, BlobSource, BranchStatus, ChangeType, FileChange, FileMode, Hash,
-    IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig, Result,
+    detect_renames_by_content, BlobSource, BranchStatus, ChangeType, CommitPhaseError, FileChange,
+    FileMode, Hash, IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig,
+    Result,
 };
 use oak_core::{Repository, StatCacheEntry};
 use rayon::prelude::*;
@@ -619,14 +620,6 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     let _lock =
         crate::workdir_lock::WorkdirLock::acquire_wait(&ctx.oak_dir, Duration::from_secs(2))?;
 
-    // Run pre-commit hook BEFORE opening the repo so a hook that mutates
-    // working-tree files (e.g. `cargo fmt`) is reflected in the scan below.
-    // We hold the workdir lock across the hook so two parallel commits can't
-    // race on the same scripts.
-    if !no_verify {
-        hooks::run_hook(&work_tree, "pre-commit", true)?;
-    }
-
     let repo = ctx.open()?;
     output::vlog("commit: opened repo + acquired workdir lock");
 
@@ -643,6 +636,18 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
 
     if branch.status == BranchStatus::Closed {
         return Err(OakError::BranchClosed(branch_name.clone()));
+    }
+
+    if push_after_commit {
+        preflight_push_after_commit(repo.as_ref())?;
+    }
+
+    // Run pre-commit hook before scanning so a hook that mutates working-tree
+    // files (e.g. `cargo fmt`) is reflected in the commit. For `--push`, the
+    // publish preflight above runs first so a missing link/auth never changes
+    // the tree or HEAD before failing.
+    if !no_verify {
+        hooks::run_hook(&work_tree, "pre-commit", true)?;
     }
 
     let ignore = IgnorePatterns::new(&work_tree)?;
@@ -888,7 +893,29 @@ fn finalize_commit_outcome(
 
     if opts.push && outcome.unpushed_commit_count > 0 {
         outcome.remote_contacted = true;
-        push_pending_commits(work_tree, repo, opts.json || opts.quiet)?;
+        if let Err(err) = push_pending_commits(work_tree, repo, opts.json || opts.quiet) {
+            let remaining = unmerged_commit_count(repo, &outcome.branch)
+                .unwrap_or(outcome.unpushed_commit_count);
+            return Err(OakError::CommitPhaseFailed(Box::new(CommitPhaseError {
+                phase: "push".to_string(),
+                committed: outcome.committed,
+                pushed: false,
+                published: false,
+                remote_contacted: true,
+                branch: outcome.branch.clone(),
+                head_before: outcome.head_before.clone(),
+                head_after: outcome.head_after.clone(),
+                unpushed_commit_count: remaining,
+                message: format!(
+                    "commit saved locally, but push failed: {err}. Retry with `oak push`."
+                ),
+                retry_command: Some("oak push".to_string()),
+                manual_recovery_commands: vec![
+                    "oak status --json".to_string(),
+                    "oak push".to_string(),
+                ],
+            })));
+        }
         outcome.pushed = true;
         outcome.published = true;
         outcome.unpushed_commit_count = 0;
@@ -952,16 +979,53 @@ fn print_commit_human(outcome: &CommitOutcome, unselected: usize) {
     }
 }
 
+fn preflight_push_after_commit(repo: &dyn Repository) -> Result<()> {
+    let remote = push_remote_url(repo)?;
+    let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
+        OakError::Config(
+            "This repository is not linked to an Oak remote repo. Run `oak push --repo <org>/<repo>` once to link it before using `oak commit --push`."
+                .to_string(),
+        )
+    })?;
+    let _repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
+        OakError::Config(
+            "Repository metadata is missing the remote repo name. Re-clone with `oak clone <org>/<repo>` or re-link with `oak push --repo <org>/<repo>` before using `oak commit --push`."
+                .to_string(),
+        )
+    })?;
+    if owner.trim().is_empty() {
+        return Err(OakError::Config(
+            "Repository metadata has an empty remote owner. Re-link with `oak push --repo <org>/<repo>` before using `oak commit --push`."
+                .to_string(),
+        ));
+    }
+
+    let has_token = std::env::var("OAK_API_KEY").ok().is_some()
+        || repo.get_metadata(MetadataKey::ApiKey)?.is_some()
+        || super::credentials::get_token_for_server(&remote).is_some();
+    if !has_token {
+        return Err(OakError::Config(format!(
+            "No Oak credentials found for {remote}. Run `oak login -r {remote}` before using `oak commit --push`."
+        )));
+    }
+
+    Ok(())
+}
+
+fn push_remote_url(repo: &dyn Repository) -> Result<String> {
+    Ok(repo
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .unwrap_or_else(|| {
+            std::env::var("OAK_REMOTE").unwrap_or_else(|_| "https://oak.space".to_string())
+        }))
+}
+
 fn push_pending_commits(
     work_tree: &Path,
     repo: &dyn Repository,
     suppress_output: bool,
 ) -> Result<()> {
-    let remote = repo
-        .get_metadata(MetadataKey::RemoteUrl)?
-        .unwrap_or_else(|| {
-            std::env::var("OAK_REMOTE").unwrap_or_else(|_| "https://oak.space".to_string())
-        });
+    let remote = push_remote_url(repo)?;
     output::vlog(&format!("commit: explicit --push to {remote}"));
     let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
     if suppress_output {

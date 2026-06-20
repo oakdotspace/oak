@@ -30,6 +30,28 @@ impl std::fmt::Display for FinishPhaseError {
     }
 }
 
+#[derive(Debug)]
+pub struct CommitPhaseError {
+    pub phase: String,
+    pub committed: bool,
+    pub pushed: bool,
+    pub published: bool,
+    pub remote_contacted: bool,
+    pub branch: String,
+    pub head_before: Option<String>,
+    pub head_after: Option<String>,
+    pub unpushed_commit_count: usize,
+    pub message: String,
+    pub retry_command: Option<String>,
+    pub manual_recovery_commands: Vec<String>,
+}
+
+impl std::fmt::Display for CommitPhaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum OakError {
     #[error(
@@ -144,6 +166,9 @@ pub enum OakError {
 
     #[error("{0}")]
     FinishPhaseFailed(Box<FinishPhaseError>),
+
+    #[error("{0}")]
+    CommitPhaseFailed(Box<CommitPhaseError>),
 
     #[error(
         "Repository is locked by another process. If no other process is running, remove .oak/wdlock"

@@ -299,6 +299,8 @@ pub struct JsonErrorBody {
     pub recommended_next_commands: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish: Option<FinishErrorJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitErrorJson>,
 }
 
 #[derive(Debug, Serialize)]
@@ -311,31 +313,52 @@ pub struct FinishErrorJson {
     pub blocker: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct CommitErrorJson {
+    pub phase: String,
+    pub committed: bool,
+    pub pushed: bool,
+    pub published: bool,
+    pub remote_contacted: bool,
+    pub branch: String,
+    pub head_before: Option<String>,
+    pub head_after: Option<String>,
+    pub unpushed_commit_count: usize,
+    pub retry_command: Option<String>,
+    pub manual_recovery_commands: Vec<String>,
+}
+
 impl JsonErrorEnvelope {
     pub fn from_error(err: &oak_core::OakError) -> Self {
         Self::from_error_with_path(err, None)
     }
 
     pub fn from_error_with_path(err: &oak_core::OakError, cwd: Option<&std::path::Path>) -> Self {
-        let (code, recommended_next_commands, finish): (
+        let (code, recommended_next_commands, finish, commit): (
             &str,
             Vec<String>,
             Option<FinishErrorJson>,
+            Option<CommitErrorJson>,
         ) = match err {
             oak_core::OakError::RepoNotFound => (
                 "repo_not_found",
                 vec!["oak init".to_string(), "oak clone <repo>".to_string()],
                 None,
+                None,
             ),
-            oak_core::OakError::RepoLocked => {
-                ("repo_locked", vec!["oak status --json".to_string()], None)
-            }
+            oak_core::OakError::RepoLocked => (
+                "repo_locked",
+                vec!["oak status --json".to_string()],
+                None,
+                None,
+            ),
             oak_core::OakError::MergeInProgress => (
                 "merge_in_progress",
                 vec![
                     "oak merge --continue".to_string(),
                     "oak merge --abort".to_string(),
                 ],
+                None,
                 None,
             ),
             oak_core::OakError::MergeConflict(_) | oak_core::OakError::ConflictDetected => (
@@ -347,18 +370,21 @@ impl JsonErrorEnvelope {
                     "oak pull --abort".to_string(),
                 ],
                 None,
+                None,
             ),
             oak_core::OakError::UncommittedChanges | oak_core::OakError::DirtyWorkingTree(_) => (
                 "dirty_worktree",
                 vec!["oak status --json".to_string()],
                 None,
+                None,
             ),
             oak_core::OakError::InvalidArgument(_) | oak_core::OakError::InvalidPath(_) => {
-                ("invalid_argument", Vec::new(), None)
+                ("invalid_argument", Vec::new(), None, None)
             }
             oak_core::OakError::Config(_) | oak_core::OakError::RemoteNotConfigured => (
                 "configuration_error",
                 vec!["oak info --json".to_string()],
+                None,
                 None,
             ),
             oak_core::OakError::FinishPreflight(details) => {
@@ -382,6 +408,7 @@ impl JsonErrorEnvelope {
                         manual_recovery_commands: details.manual_recovery_commands.clone(),
                         blocker: Some(details.blocker.clone()),
                     }),
+                    None,
                 )
             }
             oak_core::OakError::FinishPhaseFailed(details) => {
@@ -400,16 +427,46 @@ impl JsonErrorEnvelope {
                         manual_recovery_commands: details.manual_recovery_commands.clone(),
                         blocker: None,
                     }),
+                    None,
+                )
+            }
+            oak_core::OakError::CommitPhaseFailed(details) => {
+                let mut commands = details.manual_recovery_commands.clone();
+                if let Some(retry) = &details.retry_command {
+                    if !commands.iter().any(|cmd| cmd == retry) {
+                        commands.insert(0, retry.clone());
+                    }
+                }
+                (
+                    "commit_phase_failed",
+                    commands,
+                    None,
+                    Some(CommitErrorJson {
+                        phase: details.phase.clone(),
+                        committed: details.committed,
+                        pushed: details.pushed,
+                        published: details.published,
+                        remote_contacted: details.remote_contacted,
+                        branch: details.branch.clone(),
+                        head_before: details.head_before.clone(),
+                        head_after: details.head_after.clone(),
+                        unpushed_commit_count: details.unpushed_commit_count,
+                        retry_command: details.retry_command.clone(),
+                        manual_recovery_commands: details.manual_recovery_commands.clone(),
+                    }),
                 )
             }
             oak_core::OakError::Http(_)
             | oak_core::OakError::Server(_)
             | oak_core::OakError::R2(_)
             | oak_core::OakError::RemoteRepoNotFound(_)
-            | oak_core::OakError::RemoteRepoAlreadyExists(_) => {
-                ("remote_error", vec!["oak status --json".to_string()], None)
-            }
-            _ => ("error", Vec::new(), None),
+            | oak_core::OakError::RemoteRepoAlreadyExists(_) => (
+                "remote_error",
+                vec!["oak status --json".to_string()],
+                None,
+                None,
+            ),
+            _ => ("error", Vec::new(), None, None),
         };
         JsonErrorEnvelope {
             schema_version: crate::work_state::SCHEMA_VERSION,
@@ -421,6 +478,7 @@ impl JsonErrorEnvelope {
                     .unwrap_or_default(),
                 recommended_next_commands,
                 finish,
+                commit,
             },
         }
     }

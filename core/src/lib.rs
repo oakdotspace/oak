@@ -30,7 +30,7 @@ pub use diff::{
     binary_or_large_notice, is_binary, DiffLine, FileDiff, FileStatus, Hunk, MAX_TEXT_DIFF_BYTES,
 };
 pub use engine::{detect_engine, GameEngine};
-pub use error::{FinishPhaseError, FinishPreflightError, OakError, Result};
+pub use error::{CommitPhaseError, FinishPhaseError, FinishPreflightError, OakError, Result};
 pub use hash::{hash_bytes, hash_string, Hash, HashKind};
 pub use hash_format::HashFormat;
 pub use ignore::{is_system_metadata_path, IgnorePatterns};

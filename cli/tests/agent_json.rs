@@ -1442,6 +1442,43 @@ fn commit_json_failure_uses_structured_error_envelope() {
     assert_eq!(json["error"]["recommended_next_commands"][0], "oak init");
 }
 
+#[test]
+fn commit_push_json_quiet_unlinked_preflight_does_not_commit() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let branch = current_branch(dir);
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let head_before = repo.get_branch_head(&branch).unwrap().unwrap();
+    let commit_count_before = repo.count_commits_for_branch(&branch).unwrap();
+    drop(repo);
+    std::fs::write(dir.join("tracked.txt"), "would need publish setup\n").unwrap();
+
+    let out = oak(dir, &["commit", "--push", "--json", "--quiet"]);
+
+    assert!(!out.status.success());
+    assert_eq!(stderr(&out), "");
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["error"]["code"], "configuration_error");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not linked"),
+        "expected link preflight error, got: {json}"
+    );
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    assert_eq!(
+        repo.get_branch_head(&branch).unwrap().as_ref(),
+        Some(&head_before),
+        "failed publish preflight must not move HEAD"
+    );
+    assert_eq!(
+        repo.count_commits_for_branch(&branch).unwrap(),
+        commit_count_before,
+        "failed publish preflight must not create a commit"
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn commit_push_json_quiet_contacts_remote_and_reports_publish() {
     let temp = fixture_repo();
@@ -1488,6 +1525,69 @@ async fn commit_push_json_quiet_contacts_remote_and_reports_publish() {
         server.received_requests().await.unwrap().len(),
         3,
         "commit --push should perform the push protocol once"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn commit_push_json_quiet_push_failure_reports_committed_checkpoint() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let branch_name = current_branch(dir);
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let head_before = repo.get_branch_head(&branch_name).unwrap().unwrap();
+    drop(repo);
+
+    let server = MockServer::start().await;
+    link_remote(dir, &server);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/oak/oak/branches/{branch_name}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    std::fs::write(dir.join("tracked.txt"), "checkpoint before remote outage\n").unwrap();
+
+    let out = oak(dir, &["commit", "--push", "--json", "--quiet"]);
+
+    assert_eq!(out.status.code(), Some(6));
+    assert_eq!(stderr(&out), "");
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["error"]["code"], "commit_phase_failed");
+    assert_eq!(json["error"]["commit"]["phase"], "push");
+    assert_eq!(json["error"]["commit"]["committed"], true);
+    assert_eq!(json["error"]["commit"]["pushed"], false);
+    assert_eq!(json["error"]["commit"]["published"], false);
+    assert_eq!(json["error"]["commit"]["remote_contacted"], true);
+    assert_eq!(json["error"]["commit"]["branch"], branch_name);
+    assert_eq!(json["error"]["commit"]["head_before"], head_before.as_str());
+    assert_ne!(json["error"]["commit"]["head_after"], head_before.as_str());
+    assert_eq!(json["error"]["commit"]["retry_command"], "oak push");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("commit saved locally"),
+        "expected phase-specific message, got: {json}"
+    );
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    assert_eq!(
+        repo.get_branch_head(&branch_name)
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        json["error"]["commit"]["head_after"].as_str().unwrap(),
+        "the JSON must report the local checkpoint that actually landed"
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "commit --push should attempt the push protocol once"
     );
 }
 

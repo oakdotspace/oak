@@ -1270,7 +1270,8 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         | OakError::R2(_)
         | OakError::RemoteRepoNotFound(_)
         | OakError::RemoteRepoAlreadyExists(_)
-        | OakError::FinishPhaseFailed(_) => 6,
+        | OakError::FinishPhaseFailed(_)
+        | OakError::CommitPhaseFailed(_) => 6,
         OakError::FinishPreflight(details) if details.blocker == "invalid_description" => 2,
         OakError::FinishPreflight(_) => 1,
         _ => 1,
