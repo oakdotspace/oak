@@ -8,11 +8,11 @@ use std::path::Path;
 use std::process::Command;
 
 use oak_cli::commands::switch::WorktreePolicy;
-use oak_core::{ChangeType, Manifest, MetadataKey};
+use oak_core::{hash_bytes, ChangeType, Hash, Manifest, MetadataKey};
 use oak_core::{Repository, SqliteRepository};
 use serde_json::json;
 use tempfile::TempDir;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_partial_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The branch name `oak init` creates locally under the new branch model.
@@ -1618,6 +1618,229 @@ async fn test_switch_fetches_branch_that_exists_only_on_remote() {
     assert_eq!(
         fs::read_to_string(temp.path().join("README.md")).unwrap(),
         "main content\n"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_switch_hydrates_missing_local_branch_blob_from_remote() {
+    use oak_core::{Branch, Commit, FileChange, FileMode, ManifestEntry};
+
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    let repo = open_repo(temp.path());
+    let main_hash = seed_main_commit(&repo, "README.md", "main content\n");
+    materialize_commit(temp.path(), &repo, &main_hash);
+    repo.set_branch_head(DEFAULT_BRANCH, &main_hash).unwrap();
+    repo.set_head(&main_hash).unwrap();
+
+    let content = b"hydrated from remote\n".to_vec();
+    let missing_blob = hash_bytes(&content);
+    let manifest = Manifest::new(vec![ManifestEntry {
+        path: "remote.txt".to_string(),
+        blob_hash: missing_blob.clone(),
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&manifest).unwrap();
+    let commit = Commit::new(
+        "incomplete-local".to_string(),
+        Some(main_hash.clone()),
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        None,
+        vec![FileChange {
+            path: "remote.txt".to_string(),
+            change_type: ChangeType::Added,
+            old_blob_hash: None,
+            new_blob_hash: Some(missing_blob.clone()),
+            old_path: None,
+            old_mode: None,
+            new_mode: Some(FileMode::Regular),
+        }],
+    )
+    .unwrap();
+    repo.store_commit(&commit).unwrap();
+    repo.store_branch(&Branch::new(
+        "incomplete-local".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("incomplete-local", &commit.hash)
+        .unwrap();
+    assert!(!repo.has_blob(&missing_blob).unwrap(), "precondition");
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/blobs/info"))
+        .and(body_partial_json(
+            json!({ "hashes": [missing_blob.as_str()] }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "blobs": [{
+                "hash": missing_blob.as_str(),
+                "size": content.len(),
+                "chunks": [{
+                    "hash": missing_blob.as_str(),
+                    "offset": 0,
+                    "size": content.len(),
+                }]
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/chunks/download"))
+        .and(body_partial_json(
+            json!({ "hashes": [missing_blob.as_str()] }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunks": [{
+                "hash": missing_blob.as_str(),
+                "content": content,
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    drop(repo);
+
+    write_file(temp.path(), "dirty.txt", "discard me\n");
+
+    let worktree = temp.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        oak_cli::commands::switch::run_with_policy(
+            &worktree,
+            Some("incomplete-local"),
+            false,
+            WorktreePolicy::Discard,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let repo = open_repo(temp.path());
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some("incomplete-local")
+    );
+    assert!(repo.has_blob(&missing_blob).unwrap());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("remote.txt")).unwrap(),
+        "hydrated from remote\n"
+    );
+    assert!(
+        !temp.path().join("dirty.txt").exists(),
+        "--clean should discard only after the missing blob is hydrated"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_switch_missing_remote_blob_leaves_checkout_unchanged() {
+    use oak_core::{Branch, Commit, FileChange, FileMode, ManifestEntry};
+
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    let repo = open_repo(temp.path());
+    let main_hash = seed_main_commit(&repo, "README.md", "main content\n");
+    materialize_commit(temp.path(), &repo, &main_hash);
+    repo.set_branch_head(DEFAULT_BRANCH, &main_hash).unwrap();
+    repo.set_head(&main_hash).unwrap();
+
+    let missing_blob = Hash::from_hex(&"b".repeat(64)).unwrap();
+    let manifest = Manifest::new(vec![ManifestEntry {
+        path: "remote.txt".to_string(),
+        blob_hash: missing_blob.clone(),
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&manifest).unwrap();
+    let commit = Commit::new(
+        "incomplete-local".to_string(),
+        Some(main_hash.clone()),
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        None,
+        vec![FileChange {
+            path: "remote.txt".to_string(),
+            change_type: ChangeType::Added,
+            old_blob_hash: None,
+            new_blob_hash: Some(missing_blob.clone()),
+            old_path: None,
+            old_mode: None,
+            new_mode: Some(FileMode::Regular),
+        }],
+    )
+    .unwrap();
+    repo.store_commit(&commit).unwrap();
+    repo.store_branch(&Branch::new(
+        "incomplete-local".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("incomplete-local", &commit.hash)
+        .unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/blobs/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "blobs": [] })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    drop(repo);
+
+    write_file(temp.path(), "dirty.txt", "must survive failed switch\n");
+
+    let worktree = temp.path().to_path_buf();
+    let err = tokio::task::spawn_blocking(move || {
+        oak_cli::commands::switch::run_with_policy(
+            &worktree,
+            Some("incomplete-local"),
+            false,
+            WorktreePolicy::Discard,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("could not hydrate") && msg.contains(missing_blob.as_str()),
+        "expected hydration failure with missing hash, got: {msg}"
+    );
+
+    let repo = open_repo(temp.path());
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some(DEFAULT_BRANCH)
+    );
+    assert_eq!(
+        repo.get_branch_head(DEFAULT_BRANCH).unwrap().as_ref(),
+        Some(&main_hash)
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("dirty.txt")).unwrap(),
+        "must survive failed switch\n"
+    );
+    assert!(
+        !temp.path().join("remote.txt").exists(),
+        "failed hydration must not partially materialize the target branch"
     );
 }
 

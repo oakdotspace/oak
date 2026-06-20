@@ -93,6 +93,7 @@ pub fn run_with_policy(
             .get_manifest(&commit.manifest_hash)?
             .unwrap_or_else(oak_core::Manifest::empty);
 
+        ensure_manifest_blobs_available(&ctx, &manifest, name)?;
         update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
 
         repo.set_current_branch("")?;
@@ -114,7 +115,7 @@ pub fn run_with_policy(
         if repo.get_branch_head(name)?.is_none() {
             fetch_remote_branch(&ctx, &lock, name)?;
         }
-        if try_switch_to_branch(&lock, root, repo.as_ref(), name)? {
+        if try_switch_to_branch(&ctx, &lock, root, repo.as_ref(), name)? {
             return Ok(());
         }
     }
@@ -127,6 +128,7 @@ pub fn run_with_policy(
                 .get_manifest(&commit.manifest_hash)?
                 .unwrap_or_else(oak_core::Manifest::empty);
 
+            ensure_manifest_blobs_available(&ctx, &manifest, name)?;
             update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
 
             repo.set_current_branch("")?;
@@ -145,7 +147,7 @@ pub fn run_with_policy(
     // so fetch it into local storage and switch onto it when found.
     if !looks_like_hash
         && fetch_remote_branch(&ctx, &lock, name)?
-        && try_switch_to_branch(&lock, root, repo.as_ref(), name)?
+        && try_switch_to_branch(&ctx, &lock, root, repo.as_ref(), name)?
     {
         return Ok(());
     }
@@ -171,6 +173,7 @@ pub fn run_with_policy(
 /// repoint the current-branch/HEAD metadata. Returns false when no branch
 /// row named `name` exists.
 fn try_switch_to_branch(
+    ctx: &crate::resolve::RepoContext,
     lock: &WorkdirLock,
     root: &Path,
     repo: &dyn Repository,
@@ -191,6 +194,7 @@ fn try_switch_to_branch(
         oak_core::Manifest::empty()
     };
 
+    ensure_manifest_blobs_available(ctx, &manifest, &branch.name)?;
     update_working_dir(lock, root, repo, &manifest)?;
 
     repo.set_current_branch(&branch.name)?;
@@ -200,6 +204,70 @@ fn try_switch_to_branch(
 
     output::success(&format!("Switched to branch '{}'", branch.name));
     Ok(true)
+}
+
+fn ensure_manifest_blobs_available(
+    ctx: &crate::resolve::RepoContext,
+    manifest: &Manifest,
+    target: &str,
+) -> Result<()> {
+    if !matches!(ctx.backend, Backend::Sqlite) {
+        return Ok(());
+    }
+
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let mut missing = Vec::new();
+    for entry in &manifest.entries {
+        if !repo.has_blob(&entry.blob_hash)? {
+            missing.push(entry.blob_hash.clone());
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    missing.dedup();
+
+    let count = missing.len();
+    let first = missing
+        .first()
+        .map(|h| h.as_str().to_string())
+        .unwrap_or_default();
+    let Some(remote) = repo
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .map(|r| r.trim_end_matches('/').to_string())
+        .filter(|r| !r.is_empty())
+    else {
+        return Err(OakError::Server(format!(
+            "branch '{target}' references {count} blob(s) missing locally and no remote is configured to hydrate them. First missing: {first}"
+        )));
+    };
+
+    let (owner, repo_name) = super::read_repo_identity(&repo)?;
+    let api_key = std::env::var("OAK_API_KEY")
+        .ok()
+        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
+        .or_else(|| super::credentials::get_token_for_server(&remote));
+
+    output::info(&format!(
+        "Fetching {count} missing blob(s) for '{target}' from {remote}…"
+    ));
+    let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
+    rt.block_on(super::blob_fetch::ensure_blobs_local(
+        &repo,
+        &remote,
+        &owner,
+        &repo_name,
+        api_key.as_deref(),
+        &missing,
+    ))
+    .map_err(|e| {
+        OakError::Server(format!(
+            "branch '{target}' references {count} blob(s) missing locally, and Oak could not hydrate them from the remote. First missing: {first}. Cause: {e}"
+        ))
+    })?;
+
+    Ok(())
 }
 
 /// `oak switch <name>` fallback when `<name>` isn't materialized locally —
