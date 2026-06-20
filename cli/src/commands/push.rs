@@ -90,12 +90,43 @@ struct BranchHeadResponse {
     head: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteRepoPreflight {
+    Exists,
+    MissingWillCreate,
+}
+
 /// Helper to add auth header to a request builder
 fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
     if let Some(key) = api_key {
         builder.header("authorization", format!("Bearer {key}"))
     } else {
         builder
+    }
+}
+
+pub(crate) async fn preflight_remote_repo(
+    client: &reqwest::Client,
+    remote: &str,
+    endpoint_path: &str,
+    api_key: Option<&str>,
+) -> Result<RemoteRepoPreflight> {
+    let remote = remote.trim_end_matches('/');
+    let resp = with_auth(client.get(format!("{remote}/api/{endpoint_path}")), api_key)
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+
+    if resp.status().is_success() {
+        let _repo_info: RepoResponse = resp
+            .json()
+            .await
+            .map_err(|e| OakError::Http(e.to_string()))?;
+        Ok(RemoteRepoPreflight::Exists)
+    } else if resp.status().as_u16() == 404 {
+        Ok(RemoteRepoPreflight::MissingWillCreate)
+    } else {
+        Err(crate::http::server_error(resp).await)
     }
 }
 

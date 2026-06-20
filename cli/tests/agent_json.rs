@@ -14,7 +14,12 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const AGENT_STATE_SCHEMA_VERSION: i64 = 2;
 
 fn oak(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oak"))
+    oak_with_env(dir, args, &[])
+}
+
+fn oak_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oak"));
+    command
         .args(args)
         .current_dir(dir)
         .env("OAK_NO_UPDATE_CHECK", "1")
@@ -22,9 +27,11 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
         .env_remove("OAK_API_KEY")
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("oak binary should run")
+        .stdin(std::process::Stdio::null());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("oak binary should run")
 }
 
 fn stdout(out: &Output) -> String {
@@ -1209,6 +1216,14 @@ async fn finish_desc_file_json_finishes_clean_unpushed_zero_branch() {
         repo.set_metadata(MetadataKey::ApiKey, "test-token")
             .unwrap();
     }
+    Mock::given(method("GET"))
+        .and(path("/api/oak/agent-json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/api/oak/agent-json/push"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1249,6 +1264,11 @@ async fn finish_desc_file_json_finishes_clean_unpushed_zero_branch() {
     assert_eq!(json["description_synced"], true);
     assert_eq!(json["unpushed_before"], 0);
     assert_eq!(json["unpushed_after"], 0);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "finish should preflight the remote repo before metadata sync"
+    );
 }
 
 #[test]
@@ -1367,6 +1387,229 @@ async fn finish_json_auth_preflight_leaves_description_dirty_tree_and_head_uncha
     assert_eq!(
         std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
         "dirty before auth failed finish\n"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_json_remote_preflight_leaves_description_dirty_tree_and_head_unchanged() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    assert!(oak(dir, &["desc", "before remote finish"]).status.success());
+    let server = MockServer::start().await;
+    link_remote(dir, &server);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let branch = current_branch(dir);
+    let head_before = repo.get_branch_head(&branch).unwrap().unwrap();
+    let commit_count_before = repo.count_commits_for_branch(&branch).unwrap();
+    drop(repo);
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "dirty before remote failed finish\n",
+    )
+    .unwrap();
+    let desc_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(desc_file.path(), "new finish description").unwrap();
+
+    let out = oak(
+        dir,
+        &[
+            "finish",
+            "--desc-file",
+            desc_file.path().to_str().unwrap(),
+            "--json",
+        ],
+    );
+
+    assert!(!out.status.success());
+    assert_eq!(stderr(&out), "");
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["error"]["code"], "finish_preflight_failed");
+    assert_eq!(json["error"]["finish"]["phase"], "preflight");
+    assert_eq!(json["error"]["finish"]["blocker"], "remote_unreachable");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("before mutating local state"),
+        "expected remote preflight message, got: {json}"
+    );
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let branch_after = repo.get_branch(&branch).unwrap().unwrap();
+    assert_eq!(
+        branch_after.description.as_deref(),
+        Some("before remote finish")
+    );
+    assert_eq!(repo.get_branch_head(&branch).unwrap().unwrap(), head_before);
+    assert_eq!(
+        repo.count_commits_for_branch(&branch).unwrap(),
+        commit_count_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "dirty before remote failed finish\n"
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "finish should perform only the read-only remote preflight"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_json_allows_missing_repo_preflight_when_push_will_create() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let head = SqliteRepository::open(&dir.join(".oak/oak.db"))
+        .unwrap()
+        .get_branch_head(&current_branch(dir))
+        .unwrap()
+        .unwrap()
+        .to_string();
+    let server = MockServer::start().await;
+    link_remote(dir, &server);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/oak/branches/{}",
+            current_branch(dir)
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/repos"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "new_head": head,
+            "message": "ok"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let desc_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(desc_file.path(), "finish with first publish").unwrap();
+
+    let out = oak(
+        dir,
+        &[
+            "finish",
+            "--desc-file",
+            desc_file.path().to_str().unwrap(),
+            "--json",
+        ],
+    );
+
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json = json_stdout(&out);
+    assert_eq!(json["phase"], "complete");
+    assert_eq!(json["committed"], false);
+    assert_eq!(json["pushed"], true);
+    assert_eq!(json["description_synced"], true);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_json_preflight_follows_trusted_remote_move() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let head = SqliteRepository::open(&dir.join(".oak/oak.db"))
+        .unwrap()
+        .get_branch_head(&current_branch(dir))
+        .unwrap()
+        .unwrap()
+        .to_string();
+    let old_server = MockServer::start().await;
+    let new_server = MockServer::start().await;
+    link_remote(dir, &old_server);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "Location",
+            format!("{}/api/oak/oak", new_server.uri()).as_str(),
+        ))
+        .expect(1)
+        .mount(&old_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
+        .expect(2)
+        .mount(&new_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/oak/branches/{}",
+            current_branch(dir)
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&new_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "new_head": head,
+            "message": "ok"
+        })))
+        .expect(1)
+        .mount(&new_server)
+        .await;
+    let desc_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(desc_file.path(), "finish after remote move").unwrap();
+
+    let out = oak_with_env(
+        dir,
+        &[
+            "finish",
+            "--desc-file",
+            desc_file.path().to_str().unwrap(),
+            "--json",
+        ],
+        &[("OAK_TRUSTED_REMOTES", new_server.uri().as_str())],
+    );
+
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json = json_stdout(&out);
+    assert_eq!(json["phase"], "complete");
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    assert_eq!(
+        repo.get_metadata(MetadataKey::RemoteUrl)
+            .unwrap()
+            .as_deref(),
+        Some(new_server.uri().as_str())
     );
 }
 
