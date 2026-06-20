@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use crate::commands;
 use crate::output;
+use crate::output::AgentRecommendedActionKindJson as ActionKind;
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Full `oak agent state --json` v2 removes the redundant top-level
@@ -487,7 +488,7 @@ fn recommended_action(
         command = "oak push --repo <org>/<repo>".to_string();
     }
     let kind = if progress_state.in_progress {
-        "resolve_conflict"
+        ActionKind::ResolveConflict
     } else {
         action_kind_for_command(&command)
     };
@@ -520,7 +521,7 @@ fn recommended_action(
     );
 
     output::AgentRecommendedActionJson {
-        kind: kind.to_string(),
+        kind,
         command,
         mutates: action_mutates(kind),
         needs_network,
@@ -531,30 +532,40 @@ fn recommended_action(
     }
 }
 
-fn action_kind_for_command(command: &str) -> &'static str {
+fn action_kind_for_command(command: &str) -> ActionKind {
     match command {
-        "oak commit" => "commit",
-        "oak commit --push" => "commit_push",
-        "oak push" => "push",
-        _ if command.starts_with("oak push ") => "push",
-        "oak pull" | "oak pull --continue" | "oak pull --abort" => "pull",
-        "oak merge" | "oak merge --continue" | "oak merge --abort" => "merge",
-        "oak status --json" | "oak agent state --json" | "oak status --porcelain" => "inspect",
-        _ if command.starts_with("oak finish ") => "finish",
-        _ if command.starts_with("oak close ") => "close_branch",
-        _ if command.starts_with("oak branch review ") => "review_branch",
-        _ => "inspect",
+        "oak commit" => ActionKind::Commit,
+        "oak commit --push" => ActionKind::CommitPush,
+        "oak push" => ActionKind::Push,
+        _ if command.starts_with("oak push ") => ActionKind::Push,
+        "oak pull" | "oak pull --continue" | "oak pull --abort" => ActionKind::Pull,
+        "oak merge" | "oak merge --continue" | "oak merge --abort" => ActionKind::Merge,
+        "oak status --json" | "oak agent state --json" | "oak status --porcelain" => {
+            ActionKind::Inspect
+        }
+        _ if command.starts_with("oak finish ") => ActionKind::Finish,
+        _ if command.starts_with("oak close ") => ActionKind::CloseBranch,
+        _ if command.starts_with("oak branch review ") => ActionKind::ReviewBranch,
+        _ => ActionKind::Inspect,
     }
 }
 
-fn action_mutates(kind: &str) -> bool {
-    !matches!(kind, "inspect" | "review_branch" | "noop")
+fn action_mutates(kind: ActionKind) -> bool {
+    !matches!(
+        kind,
+        ActionKind::Inspect | ActionKind::ReviewBranch | ActionKind::Noop
+    )
 }
 
-fn action_needs_network(kind: &str) -> bool {
+fn action_needs_network(kind: ActionKind) -> bool {
     matches!(
         kind,
-        "commit_push" | "push" | "finish" | "pull" | "close_branch" | "review_branch"
+        ActionKind::CommitPush
+            | ActionKind::Push
+            | ActionKind::Finish
+            | ActionKind::Pull
+            | ActionKind::CloseBranch
+            | ActionKind::ReviewBranch
     )
 }
 
@@ -585,7 +596,7 @@ fn remote_freshness(
 
 #[allow(clippy::too_many_arguments)]
 fn action_risk_notes(
-    kind: &str,
+    kind: ActionKind,
     context: WorkContext,
     dirty: bool,
     needs_pull: bool,
@@ -605,27 +616,30 @@ fn action_risk_notes(
     if !refresh_errors.is_empty() {
         notes.push("remote_refresh_degraded".to_string());
     }
-    if kind == "commit" {
+    if kind == ActionKind::Commit {
         notes.push("commit_is_local_checkpoint_only".to_string());
     }
-    if kind == "commit_push" {
+    if kind == ActionKind::CommitPush {
         notes.push("commit_push_contacts_remote".to_string());
     }
-    if kind == "finish" && dirty {
+    if kind == ActionKind::Finish && dirty {
         notes.push("finish_will_commit_and_push".to_string());
     }
-    if kind == "pull" {
+    if kind == ActionKind::Pull {
         notes.push("pull_updates_working_tree".to_string());
     }
-    if needs_pull && kind != "pull" {
+    if needs_pull && kind != ActionKind::Pull {
         notes.push("pull_required_after_checkpoint".to_string());
     }
     if (needs_push || unpushed_commit_count > 0)
-        && !matches!(kind, "push" | "finish" | "commit_push")
+        && !matches!(
+            kind,
+            ActionKind::Push | ActionKind::Finish | ActionKind::CommitPush
+        )
     {
         notes.push("unpushed_commits_remain".to_string());
     }
-    if context == WorkContext::Mount && matches!(kind, "finish" | "push") {
+    if context == WorkContext::Mount && matches!(kind, ActionKind::Finish | ActionKind::Push) {
         notes.push("mount_state_will_change".to_string());
     }
     notes
@@ -858,7 +872,8 @@ mod tests {
             Some("needs_pull"),
         );
 
-        assert_eq!(action.kind, "pull");
+        assert_eq!(action.kind, ActionKind::Pull);
+        assert_eq!(serde_json::to_value(action.kind).unwrap(), "pull");
         assert_eq!(action.command, "oak pull");
         assert!(action.mutates);
         assert!(action.needs_network);

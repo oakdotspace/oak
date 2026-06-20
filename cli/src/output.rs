@@ -678,7 +678,7 @@ pub struct AgentStateCompactJson {
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct AgentRecommendedActionJson {
-    pub kind: String,
+    pub kind: AgentRecommendedActionKindJson,
     pub command: String,
     pub mutates: bool,
     pub needs_network: bool,
@@ -688,6 +688,22 @@ pub struct AgentRecommendedActionJson {
     pub blocking_reason: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub risk_notes: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRecommendedActionKindJson {
+    Inspect,
+    Commit,
+    CommitPush,
+    Push,
+    Finish,
+    Pull,
+    ResolveConflict,
+    CloseBranch,
+    ReviewBranch,
+    Merge,
+    Noop,
 }
 
 impl From<AgentStateJson> for AgentStateCompactJson {
