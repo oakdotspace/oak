@@ -26,7 +26,7 @@ hashing (no SQLite/git) with default features off:
 
 ```toml
 [dependencies]
-oakvcs-core = { version = "0.98.0", default-features = false }
+oakvcs-core = { version = "0.99.0", default-features = false }
 ```
 
 The crate is published as `oakvcs-core` but imported as `oak_core`.
@@ -36,7 +36,7 @@ Add the default `local-repo` feature when you also want the on-disk
 
 ## Installing the CLI
 
-Oak is in **public beta** (v0.98.0). The quickest way in is the prebuilt
+Oak is in **public beta** (v0.99.0). The quickest way in is the prebuilt
 `oak` binary:
 
 ```bash

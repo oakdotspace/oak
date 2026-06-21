@@ -9,6 +9,11 @@
 // OakFS module is currently registered with the system. Everything else
 // (mounting, the filesystem) is driven by the `oak` CLI; this app does not need
 // to run to mount.
+//
+// Styling tracks the oak.space web redesign: a black & white, square-cornered,
+// monospace "terminal" aesthetic. Hue is reserved for the brand mark (the
+// canonical oak green) and genuinely semantic states (amber = warning). See
+// crates/oak-web/src/layout.rs in the oakspace repo for the source tokens.
 
 import SwiftUI
 
@@ -17,7 +22,7 @@ struct OakMounterApp: App {
     var body: some Scene {
         WindowGroup("Oak Mount") {
             ContentView()
-                .frame(width: 480, height: 600)
+                .frame(width: 480, height: 580)
                 .preferredColorScheme(.dark)
         }
         .windowResizability(.contentSize)
@@ -26,15 +31,29 @@ struct OakMounterApp: App {
 
 // MARK: - Theme
 
+/// Mirrors oak.space's dark-mode design tokens (`--oak-paper`, `--oak-ink`,
+/// `--oak-line`, `--oak-brand`, …). The site leans hard into black & white;
+/// green is the constant brand mark and amber is the lone semantic warning.
 private enum Theme {
-    static let green = Color(red: 0.471, green: 0.631, blue: 0.267)      // #78A144
-    static let greenBright = Color(red: 0.557, green: 0.733, blue: 0.318) // #8EBB51
-    static let bgTop = Color(red: 0.102, green: 0.118, blue: 0.075)       // #1A1E13
-    static let bgBottom = Color(red: 0.035, green: 0.039, blue: 0.024)    // #090A06
-    static let card = Color.white.opacity(0.04)
-    static let cardStroke = Color.white.opacity(0.07)
-    static let textPrimary = Color.white.opacity(0.92)
-    static let textSecondary = Color.white.opacity(0.55)
+    // Core — pure black on near-white, the dark-mode oak.space chrome.
+    static let bg = Color(red: 0, green: 0, blue: 0)                       // #000000  --oak-paper
+    static let panel = Color(red: 0.078, green: 0.078, blue: 0.078)       // #141414  --oak-paper-2
+    static let line = Color(red: 0.251, green: 0.251, blue: 0.251)        // #404040  --oak-line
+    static let lineStrong = Color(red: 0.353, green: 0.353, blue: 0.353)  // #5A5A5A  --oak-line-strong
+    static let ink = Color(red: 0.961, green: 0.961, blue: 0.961)         // #F5F5F5  --oak-ink
+    static let inkSoft = Color(red: 0.627, green: 0.627, blue: 0.627)     // #A0A0A0  --oak-ink-soft
+    static let inkMute = Color(red: 0.45, green: 0.45, blue: 0.45)        // #737373  muted chrome
+
+    // Brand + semantic accents (used sparingly).
+    static let brand = Color(red: 0.561, green: 0.808, blue: 0.275)       // #8FCE46  --oak-brand
+    static let amber = Color(red: 0.902, green: 0.667, blue: 0.353)       // #E6AA5A  --oak-amber
+    static let vermilion = Color(red: 0.941, green: 0.510, blue: 0.471)   // #F08278  --oak-vermilion
+
+    /// Shared monospace face — the redesign's terminal aesthetic. SF Mono via
+    /// the `.monospaced` design is the native stand-in for the web's Geist Mono.
+    static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        .system(size: size, weight: weight, design: .monospaced)
+    }
 }
 
 // MARK: - Extension status
@@ -69,10 +88,10 @@ enum ExtensionStatus: Equatable {
 
     var tint: Color {
         switch self {
-        case .enabled: return Theme.greenBright
-        case .installedNotEnabled: return Color(red: 0.92, green: 0.70, blue: 0.30)
-        case .notInstalled, .unknown: return Color.white.opacity(0.35)
-        case .checking: return Color.white.opacity(0.35)
+        case .enabled: return Theme.brand
+        case .installedNotEnabled: return Theme.amber
+        case .notInstalled, .unknown: return Theme.inkMute
+        case .checking: return Theme.inkMute
         }
     }
 }
@@ -117,18 +136,17 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Theme.bgTop, Theme.bgBottom],
-                           startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
+            // Flat pure black — the oak.space dark-mode page background.
+            Theme.bg.ignoresSafeArea()
 
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 20) {
                 header
                 statusCard
                 stepsCard
                 Spacer(minLength: 0)
                 footer
             }
-            .padding(28)
+            .padding(26)
         }
         .onAppear(perform: refresh)
         // Re-check whenever the window comes back to the foreground (e.g. the
@@ -141,14 +159,15 @@ struct ContentView: View {
     private var header: some View {
         HStack(spacing: 16) {
             AppMark()
-                .frame(width: 64, height: 64)
-            VStack(alignment: .leading, spacing: 3) {
+                .frame(width: 58, height: 58)
+            VStack(alignment: .leading, spacing: 4) {
                 Text("Oak Mount")
-                    .font(.system(size: 26, weight: .bold))
-                    .foregroundStyle(Theme.textPrimary)
+                    .font(Theme.mono(22, .bold))
+                    .kerning(-0.5)
+                    .foregroundStyle(Theme.ink)
                 Text("File-system extension for `oak mount`")
-                    .font(.system(size: 13))
-                    .foregroundStyle(Theme.textSecondary)
+                    .font(Theme.mono(11.5))
+                    .foregroundStyle(Theme.inkSoft)
             }
         }
     }
@@ -157,40 +176,36 @@ struct ContentView: View {
     private var statusCard: some View {
         HStack(alignment: .top, spacing: 14) {
             StatusDot(status: status)
-                .padding(.top, 2)
+                .padding(.top, 3)
             VStack(alignment: .leading, spacing: 4) {
                 Text(status.label)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
+                    .font(Theme.mono(13.5, .semibold))
+                    .foregroundStyle(Theme.ink)
                 Text(.init(status.detail))
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.textSecondary)
+                    .font(Theme.mono(11.5))
+                    .foregroundStyle(Theme.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
             Button(action: refresh) {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.textSecondary)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.inkSoft)
             }
             .buttonStyle(.plain)
             .help("Re-check extension status")
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14)
-            .strokeBorder(Theme.cardStroke, lineWidth: 1))
+        .oakCard()
     }
 
     // The one-time enable instructions.
     private var stepsCard: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Enable in three steps")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.textSecondary)
+                .font(Theme.mono(11, .semibold))
+                .foregroundStyle(Theme.inkMute)
                 .textCase(.uppercase)
-                .kerning(0.6)
+                .kerning(1.4)
 
             Step(number: 1, text: "Keep **Oak Mount** in your Applications folder.")
             Step(number: 2, text: "Open **Login Items & Extensions**, then **File System Extensions**.")
@@ -206,21 +221,17 @@ struct ContentView: View {
             .buttonStyle(PrimaryButtonStyle())
             .padding(.top, 2)
         }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14)
-            .strokeBorder(Theme.cardStroke, lineWidth: 1))
+        .oakCard(padding: 18)
     }
 
     private var footer: some View {
         HStack(spacing: 6) {
-            Text("No kernel extension required — built on FSKit.")
+            Text("Built on FSKit — no kernel extension required.")
             Spacer()
             Text("v\(appVersion)")
         }
-        .font(.system(size: 11))
-        .foregroundStyle(Theme.textSecondary.opacity(0.8))
+        .font(Theme.mono(10.5))
+        .foregroundStyle(Theme.inkMute)
     }
 
     private var appVersion: String {
@@ -246,21 +257,49 @@ struct ContentView: View {
 
 // MARK: - Pieces
 
-/// The app icon, drawn from the asset catalog so it always matches the bundle.
+/// Square card surface — flat panel fill with a 1px neutral hairline, square
+/// corners. Mirrors the web `.surface` treatment (`bg-oak-paper-2` + border,
+/// `--radius-* : 0`).
+private extension View {
+    func oakCard(padding: CGFloat = 16) -> some View {
+        self
+            .padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.panel)
+            .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
+    }
+}
+
+/// The Oak brand mark — the pixel-art compass glyph from the oak.space web
+/// chrome (`OAK_MARK_SVG`), redrawn as crisp cells in the brand green inside a
+/// square tile. A literal reproduction of the 19×19 grid so it matches the site
+/// exactly.
 private struct AppMark: View {
+    // (x, y, width, height) cells on the 19×19 grid, straight from OAK_MARK_SVG.
+    private static let cells: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+        (9, 0, 1, 1), (8, 1, 3, 1), (7, 2, 5, 1), (6, 3, 7, 1), (9, 4, 1, 1), (9, 5, 1, 1),
+        (3, 6, 1, 1), (6, 6, 7, 1), (15, 6, 1, 1),
+        (2, 7, 2, 1), (6, 7, 7, 1), (15, 7, 2, 1),
+        (1, 8, 3, 1), (6, 8, 3, 1), (10, 8, 3, 1), (15, 8, 3, 1),
+        (0, 9, 8, 1), (11, 9, 8, 1),
+        (1, 10, 3, 1), (6, 10, 3, 1), (10, 10, 3, 1), (15, 10, 3, 1),
+        (2, 11, 2, 1), (6, 11, 7, 1), (15, 11, 2, 1),
+        (3, 12, 1, 1), (6, 12, 7, 1), (15, 12, 1, 1),
+        (9, 13, 1, 1), (9, 14, 1, 1),
+        (6, 15, 7, 1), (7, 16, 5, 1), (8, 17, 3, 1), (9, 18, 1, 1),
+    ]
+
     var body: some View {
-        Group {
-            if let icon = NSImage(named: "AppIcon") {
-                Image(nsImage: icon).resizable()
-            } else {
-                RoundedRectangle(cornerRadius: 14).fill(Theme.bgBottom)
+        Canvas { ctx, size in
+            let u = size.width / 19.0
+            for c in Self.cells {
+                let rect = CGRect(x: c.0 * u, y: c.1 * u, width: c.2 * u, height: c.3 * u)
+                ctx.fill(Path(rect), with: .color(Theme.brand))
             }
         }
-        .aspectRatio(1, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
-        .shadow(color: .black.opacity(0.4), radius: 6, y: 3)
+        .padding(11)
+        .background(Theme.panel)
+        .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
     }
 }
 
@@ -269,8 +308,8 @@ private struct StatusDot: View {
     var body: some View {
         Circle()
             .fill(status.tint)
-            .frame(width: 11, height: 11)
-            .overlay(Circle().fill(status.tint).blur(radius: 5).opacity(0.8))
+            .frame(width: 10, height: 10)
+            .overlay(Circle().fill(status.tint).blur(radius: 5).opacity(0.7))
             .overlay(Circle().strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
     }
 }
@@ -280,15 +319,16 @@ private struct Step: View {
     let text: String
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
+            // Circles survive the square-corner rule (avatars, dots, badges).
             Text("\(number)")
-                .font(.system(size: 12, weight: .bold, design: .rounded))
-                .foregroundStyle(Theme.greenBright)
-                .frame(width: 24, height: 24)
-                .background(Theme.green.opacity(0.15), in: Circle())
-                .overlay(Circle().strokeBorder(Theme.green.opacity(0.35), lineWidth: 1))
+                .font(Theme.mono(11, .bold))
+                .foregroundStyle(Theme.ink)
+                .frame(width: 22, height: 22)
+                .background(Color.white.opacity(0.04), in: Circle())
+                .overlay(Circle().strokeBorder(Theme.line, lineWidth: 1))
             Text(.init(text))
-                .font(.system(size: 13.5))
-                .foregroundStyle(Theme.textPrimary)
+                .font(Theme.mono(12.5))
+                .foregroundStyle(Theme.ink)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 0)
@@ -296,19 +336,17 @@ private struct Step: View {
     }
 }
 
+/// Primary action — flat brand-green fill, near-black label, square corners.
+/// Matches the web `.btn-oak-brand` (the brand-accented primary button).
 private struct PrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 13.5, weight: .semibold))
-            .foregroundStyle(.black.opacity(0.85))
+            .font(Theme.mono(12.5, .semibold))
+            .foregroundStyle(Color.black.opacity(0.88))
             .padding(.vertical, 10)
-            .background(
-                LinearGradient(colors: [Theme.greenBright, Theme.green],
-                               startPoint: .top, endPoint: .bottom),
-                in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
-            .opacity(configuration.isPressed ? 0.85 : 1)
-            .scaleEffect(configuration.isPressed ? 0.99 : 1)
+            .background(Theme.brand)
+            .overlay(Rectangle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+            .brightness(configuration.isPressed ? -0.05 : 0)
+            .opacity(configuration.isPressed ? 0.92 : 1)
     }
 }
