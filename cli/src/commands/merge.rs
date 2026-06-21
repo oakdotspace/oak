@@ -865,10 +865,19 @@ pub(crate) async fn merge_to_main_via_server(
         return Err(server_merge_conflict_error(branch_name, &body));
     }
     if !resp.status().is_success() {
-        return Err(OakError::Server(format!(
-            "Merge failed: {}",
-            crate::http::error_text(resp).await
-        )));
+        let status = resp.status();
+        let body = crate::http::error_text(resp).await;
+        // The server refuses to merge a branch it has already closed — merged
+        // here earlier but the local row never caught up, merged in the web UI,
+        // or landed by another agent — with `400 … is already closed`. The work
+        // is already on main, so don't dead-end the user with an error: recover
+        // the way `oak pull` does and switch them onto a fresh branch.
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && body.to_lowercase().contains("already closed")
+        {
+            return recover_already_closed_branch(lock, repo, root, branch_name).await;
+        }
+        return Err(OakError::Server(format!("Merge failed: {body}")));
     }
 
     let merged: MergeResponse = resp
@@ -921,14 +930,29 @@ pub(crate) async fn merge_to_main_via_server(
         },
     };
 
-    // Create a fresh personal branch parented onto main and switch to
-    // it. Two cases:
-    //   * Auto-sync worked → seed at main's new HEAD and reset the
-    //     working tree. The new branch starts with zero local commits,
-    //     in perfect sync with main.
-    //   * Auto-sync failed → fall back to seeding at the just-merged
-    //     branch's old tip. The working tree already matches that
-    //     manifest, so we don't need to touch it.
+    // The branch's work is now on main. Retire it and switch the user onto a
+    // fresh branch parented on main — seeded at main's new HEAD when auto-sync
+    // produced one, otherwise at the just-merged branch's tip (worktree left
+    // as-is). See `switch_to_fresh_main_branch`.
+    switch_to_fresh_main_branch(lock, repo, root, branch_name, new_main_head)
+}
+
+/// Retire `branch_name` and move the user onto a fresh personal branch
+/// parented on main.
+///
+/// With `new_main_head` known (auto-sync after a server merge, or a successful
+/// main refresh during recovery) the new branch seeds there and the working
+/// tree is reset to match — a clean start in perfect sync with main. Without
+/// it, the new branch seeds at the retired branch's own tip and the working
+/// tree is left untouched, so nothing is silently discarded on the fallback
+/// path.
+fn switch_to_fresh_main_branch(
+    lock: &WorkdirLock,
+    repo: &dyn Repository,
+    root: &Path,
+    branch_name: &str,
+    new_main_head: Option<Hash>,
+) -> Result<()> {
     let new_branch_name = next_open_personal_branch_name(repo)?;
     let new_br = oak_core::Branch::new(new_branch_name.clone(), None, Some("main".to_string()));
     repo.store_branch(&new_br)?;
@@ -978,6 +1002,71 @@ pub(crate) async fn merge_to_main_via_server(
     ));
 
     Ok(())
+}
+
+/// Recover from a server merge rejected because the branch is already closed.
+///
+/// A `400 … is already closed` means the branch's work is already on main: it
+/// was merged here earlier (and the local row never caught up), merged in the
+/// web UI, or landed by another agent. Rather than surface a hard error,
+/// mirror `oak pull` — refresh main, retire the closed branch, and switch the
+/// user onto a fresh branch parented on main.
+///
+/// Only the *current* branch triggers the switch; an explicit
+/// `oak merge <other-branch>` for an already-closed branch just reports the
+/// fact, since yanking the working tree out from under a branch the user isn't
+/// standing on would be surprising.
+async fn recover_already_closed_branch(
+    lock: &WorkdirLock,
+    repo: &dyn Repository,
+    root: &Path,
+    branch_name: &str,
+) -> Result<()> {
+    let current_branch = repo.get_current_branch_name()?;
+    if current_branch.as_deref() != Some(branch_name) {
+        // Best-effort: mirror the server's closed state and drop the stale row
+        // so it stops cluttering `oak switch`. Don't move the user.
+        let _ = repo.update_branch_status(branch_name, BranchStatus::Closed);
+        let _ = repo.delete_branch(branch_name);
+        output::success(&format!(
+            "Branch '{branch_name}' is already merged onto main — nothing to do."
+        ));
+        return Ok(());
+    }
+
+    // Refresh main so its history carries the squash commit whose
+    // `merge_parent_hash` points at this branch's tip — the ancestry the
+    // reconcile uses to prove the branch landed and to reset the worktree. We
+    // want the side effect (main's commits in local storage), not the returned
+    // head. (Don't mark the branch closed yet: the reconcile plan treats a
+    // closed current branch as a no-op.)
+    if let Err(e) = super::sync::fetch_parent_from_server(repo, "main").await {
+        output::warning(&format!("Couldn't refresh main locally: {e}"));
+    }
+
+    // Preferred path: reconcile exactly like `oak pull`. It only resets the
+    // working tree to main once it can prove from main's history that this
+    // branch landed there, so it's safe even if the branch was closed without
+    // merging. The merge flow already rejected a dirty tree, so a reset here
+    // can't clobber uncommitted work.
+    if let Some(plan) = plan_remote_merge_reconcile(repo, RemoteMergeReconcileScope::CurrentBranch)?
+    {
+        if let Some(reconciled) = apply_remote_merge_reconcile(lock, repo, root, true, plan)? {
+            print_remote_merge_reconcile(&reconciled);
+            return Ok(());
+        }
+    }
+
+    // Fallback: main's local history doesn't prove the squash landed (an older
+    // server, a closed-but-unmerged branch, or the refresh above failed). Still
+    // honor the intent — get the user off the dead branch onto a fresh one
+    // parented on main — but seed at the branch's own tip and leave the working
+    // tree untouched so nothing is discarded.
+    let _ = repo.update_branch_status(branch_name, BranchStatus::Closed);
+    output::info(&format!(
+        "Branch '{branch_name}' is already closed on the server; switching you to a fresh branch."
+    ));
+    switch_to_fresh_main_branch(lock, repo, root, branch_name, None)
 }
 
 /// Render a server-side squash-merge conflict (HTTP 409) the way the local
@@ -1493,6 +1582,152 @@ mod tests {
             },
             blob_hash,
         )
+    }
+
+    /// Seed `main` (holding README.md) and a current `feature` branch parented
+    /// on it (holding README.md + feature.txt). Returns the repo plus the two
+    /// heads and feature's manifest so callers can drive the branch-transition
+    /// helpers and assert against a known starting point.
+    fn seed_main_and_feature(db_dir: &Path) -> (oak_core::SqliteRepository, Hash, Hash, Manifest) {
+        let repo = oak_core::SqliteRepository::open(&db_dir.join("oak.db")).unwrap();
+
+        let (readme_entry, readme_blob) = manifest_entry(&repo, "README.md", "base\n");
+        let main_manifest_hash = repo.put_manifest(vec![readme_entry.clone()]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "README.md".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(readme_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("feature").unwrap();
+
+        let (feature_entry, feature_blob) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest = Manifest::new(vec![readme_entry, feature_entry]);
+        let feature_manifest_hash = repo.put_manifest(feature_manifest.entries.clone()).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(main_head.clone()),
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "feature.txt".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(feature_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(oak_core::FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+        repo.set_head(&feature_head).unwrap();
+
+        (repo, main_head, feature_head, feature_manifest)
+    }
+
+    // The success path (and a successful already-closed recovery) hands the
+    // helper main's fresh head: the new branch seeds there and the worktree is
+    // reset to main, dropping feature-only files.
+    #[test]
+    fn switch_to_fresh_main_branch_seeds_at_main_and_resets_worktree() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        let (repo, main_head, _feature_head, feature_manifest) = seed_main_and_feature(temp.path());
+
+        let lock = crate::workdir_lock::WorkdirLock::acquire(temp.path()).unwrap();
+        crate::commands::reset::reset_to_manifest(&lock, &root, &repo, &feature_manifest).unwrap();
+        assert!(root.join("feature.txt").exists());
+
+        switch_to_fresh_main_branch(&lock, &repo, &root, "feature", Some(main_head.clone()))
+            .unwrap();
+
+        let current = repo.get_current_branch_name().unwrap().unwrap();
+        assert_ne!(current, "feature");
+        assert_eq!(
+            repo.get_branch(&current)
+                .unwrap()
+                .unwrap()
+                .parent_branch
+                .as_deref(),
+            Some("main")
+        );
+        assert_eq!(repo.get_branch_head(&current).unwrap(), Some(main_head.clone()));
+        assert_eq!(repo.get_head().unwrap(), Some(main_head));
+        assert!(
+            repo.get_branch("feature").unwrap().is_none(),
+            "retired branch should be removed locally"
+        );
+        // Worktree was reset to main: the feature-only file is gone.
+        assert!(!root.join("feature.txt").exists());
+        assert!(root.join("README.md").exists());
+    }
+
+    // The fallback path (already-closed recovery that can't prove the squash
+    // landed) passes `None`: the new branch seeds at the retired branch's own
+    // tip and the worktree is left untouched so nothing is discarded.
+    #[test]
+    fn switch_to_fresh_main_branch_fallback_seeds_at_branch_tip_without_reset() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        let (repo, _main_head, feature_head, feature_manifest) = seed_main_and_feature(temp.path());
+
+        let lock = crate::workdir_lock::WorkdirLock::acquire(temp.path()).unwrap();
+        crate::commands::reset::reset_to_manifest(&lock, &root, &repo, &feature_manifest).unwrap();
+        assert!(root.join("feature.txt").exists());
+
+        switch_to_fresh_main_branch(&lock, &repo, &root, "feature", None).unwrap();
+
+        let current = repo.get_current_branch_name().unwrap().unwrap();
+        assert_ne!(current, "feature");
+        assert_eq!(
+            repo.get_branch(&current)
+                .unwrap()
+                .unwrap()
+                .parent_branch
+                .as_deref(),
+            Some("main")
+        );
+        // Seeded at feature's own tip, not main.
+        assert_eq!(
+            repo.get_branch_head(&current).unwrap(),
+            Some(feature_head.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(feature_head));
+        assert!(repo.get_branch("feature").unwrap().is_none());
+        // Worktree untouched: feature work is preserved on the fresh branch.
+        assert!(root.join("feature.txt").exists());
+        assert!(root.join("README.md").exists());
     }
 
     #[test]
