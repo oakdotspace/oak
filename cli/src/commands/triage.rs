@@ -726,7 +726,7 @@ pub async fn remote_branch_triage_json(
                     None,
                     analysis_depth,
                     true,
-                    true,
+                    false,
                     vec![format!("remote_prepare_failed: {error}")],
                 ));
                 continue;
@@ -922,7 +922,7 @@ fn deferred_row(
         } else {
             "summary"
         },
-        analysis_budget_exhausted: false,
+        analysis_budget_exhausted: limit_deferred,
         close_allowed: false,
         vcs_merge_safe: None,
         merge_allowed: false,
@@ -1162,6 +1162,24 @@ mod tests {
             row.recommended_action_detail.kind,
             output::AgentRecommendedActionKindJson::ReviewBranch
         );
+        assert!(row.recommended_action_detail.needs_network);
+        assert_eq!(row.recommended_action_detail.remote_freshness, "degraded");
+    }
+
+    #[test]
+    fn remote_prepare_failure_is_not_budget_exhaustion() {
+        let row = deferred_row(
+            "remote-feature",
+            Some("abc123".to_string()),
+            None,
+            AnalysisDepth::Full,
+            true,
+            false,
+            vec!["remote_prepare_failed: timeout".to_string()],
+        );
+
+        assert_eq!(row.reason, "analysis_failed");
+        assert!(!row.analysis_budget_exhausted);
         assert!(row.recommended_action_detail.needs_network);
         assert_eq!(row.recommended_action_detail.remote_freshness, "degraded");
     }

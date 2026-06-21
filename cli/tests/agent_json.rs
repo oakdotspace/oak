@@ -2952,6 +2952,10 @@ fn branch_review_triage_empty_branch_recommends_close() {
     assert_eq!(review["checks"]["known_passed"], false);
     assert_eq!(review["checks"]["source"], Value::Null);
     assert_eq!(review["vcs_merge_safe"], Value::Null);
+    assert_eq!(
+        review["recommended_next_commands"],
+        serde_json::json!(["oak close empty-branch --reason stale --json"])
+    );
 }
 
 #[test]
@@ -2977,6 +2981,10 @@ fn branch_review_triage_superseded_exact_when_target_matches_branch() {
     assert_eq!(review["contribution"], "superseded_exact");
     assert_eq!(review["changed_file_count"], 0);
     assert_eq!(review["merge_allowed"], false);
+    assert_eq!(
+        review["recommended_next_commands"],
+        serde_json::json!(["oak close feature-superseded --reason stale --json"])
+    );
 }
 
 #[test]
@@ -3609,6 +3617,16 @@ fn branch_triage_json_limit_defers_remaining_branches_honestly() {
             .count(),
         3
     );
+    assert!(rows
+        .iter()
+        .filter(|row| {
+            row["missing_data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "analysis_deferred_by_limit")
+        })
+        .all(|row| row["analysis_budget_exhausted"].as_bool() == Some(true)));
 }
 
 #[test]

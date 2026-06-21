@@ -92,7 +92,13 @@ mod tests {
     #[test]
     fn remote_conflict_review_recommends_non_destructive_switch() {
         assert_eq!(
-            review_recommendations("remote-feature", true, Some(&merge_preview(Some(false)))),
+            review_recommendations(
+                "remote-feature",
+                true,
+                Some(&merge_preview(Some(false))),
+                RecommendedAction::Resolve,
+                "oak switch remote-feature",
+            ),
             vec!["oak switch remote-feature", "oak pull", "oak merge"]
         );
     }
@@ -471,7 +477,13 @@ pub fn branch_review_json(
         "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
     );
 
-    let recommended = review_recommendations(branch, false, preview.as_ref());
+    let recommended = review_recommendations(
+        branch,
+        false,
+        preview.as_ref(),
+        triage.recommended_action,
+        &triage.recommended_action_detail.command,
+    );
 
     output::print_json(&review_json(
         branch,
@@ -556,7 +568,13 @@ pub async fn remote_branch_review_json(
             .to_string(),
     );
 
-    let recommended = review_recommendations(branch, true, preview.as_ref());
+    let recommended = review_recommendations(
+        branch,
+        true,
+        preview.as_ref(),
+        triage.recommended_action,
+        &triage.recommended_action_detail.command,
+    );
 
     output::print_json(&review_json(
         branch,
@@ -920,8 +938,13 @@ fn review_recommendations(
     branch: &str,
     remote: bool,
     preview: Option<&ReviewMergePreviewJson>,
+    triage_action: RecommendedAction,
+    triage_command: &str,
 ) -> Vec<String> {
     let remote_flag = if remote { " --remote" } else { "" };
+    if triage_action == RecommendedAction::Close {
+        return vec![triage_command.to_string()];
+    }
     let Some(preview) = preview else {
         return vec![format!(
             "oak branch review {branch}{remote_flag} --merge-preview --json"
