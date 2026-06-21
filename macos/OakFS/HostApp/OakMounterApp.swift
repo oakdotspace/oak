@@ -10,10 +10,13 @@
 // (mounting, the filesystem) is driven by the `oak` CLI; this app does not need
 // to run to mount.
 //
-// Styling tracks the oak.space web redesign: a black & white, square-cornered,
-// monospace "terminal" aesthetic. Hue is reserved for the brand mark (the
-// canonical oak green) and genuinely semantic states (amber = warning). See
-// crates/oak-web/src/layout.rs in the oakspace repo for the source tokens.
+// Styling tracks the oak.space **marketing homepage**: a strictly black & white,
+// square-cornered, monospace "terminal" aesthetic. The homepage is fully
+// monochrome — pure-black canvas, pure-white ink, neutral-grey hairlines, an
+// inverted white primary button, and the oak mark rendered in ink (no green:
+// the page shows the glyph in `text-oak-ink` and inverts its hero tree to
+// white). See INDEX_HEAD_EXTRAS in crates/oak-web/src/pages.rs (the `--home-*` /
+// `--hp-mono` tokens) in the oakspace repo for the source values.
 
 import SwiftUI
 
@@ -31,26 +34,24 @@ struct OakMounterApp: App {
 
 // MARK: - Theme
 
-/// Mirrors oak.space's dark-mode design tokens (`--oak-paper`, `--oak-ink`,
-/// `--oak-line`, `--oak-brand`, …). The site leans hard into black & white;
-/// green is the constant brand mark and amber is the lone semantic warning.
+/// Mirrors the oak.space **marketing homepage** tokens (`--home-bg`,
+/// `--home-fg`, `--home-border`, `--hp-mono`). That page is strictly
+/// black-and-white — in dark mode a pure-black canvas, pure-white ink, and
+/// neutral-grey hairlines. No hue: the homepage shows the oak glyph in
+/// `text-oak-ink` and inverts its hero tree to white, so this app is monochrome
+/// too. Secondary text is white dialed down in opacity, matching the page's
+/// `text-home-fg/80` · `/55`.
 private enum Theme {
-    // Core — pure black on near-white, the dark-mode oak.space chrome.
-    static let bg = Color(red: 0, green: 0, blue: 0)                       // #000000  --oak-paper
-    static let panel = Color(red: 0.078, green: 0.078, blue: 0.078)       // #141414  --oak-paper-2
-    static let line = Color(red: 0.251, green: 0.251, blue: 0.251)        // #404040  --oak-line
-    static let lineStrong = Color(red: 0.353, green: 0.353, blue: 0.353)  // #5A5A5A  --oak-line-strong
-    static let ink = Color(red: 0.961, green: 0.961, blue: 0.961)         // #F5F5F5  --oak-ink
-    static let inkSoft = Color(red: 0.627, green: 0.627, blue: 0.627)     // #A0A0A0  --oak-ink-soft
-    static let inkMute = Color(red: 0.45, green: 0.45, blue: 0.45)        // #737373  muted chrome
+    // Core — the homepage's dark-mode palette: pure-white ink on pure black.
+    static let bg = Color(red: 0, green: 0, blue: 0)                 // #000000  --home-bg
+    static let panel = Color(red: 0.039, green: 0.039, blue: 0.039) // #0A0A0A  card fill (≈ --hp-paper)
+    static let line = Color(red: 0.251, green: 0.251, blue: 0.251)  // #404040  --home-border
+    static let ink = Color.white                                    // #FFFFFF  --home-fg
+    static let inkSoft = Color(white: 0.80)                         // text-home-fg/80
+    static let inkMute = Color(white: 0.55)                         // text-home-fg/55 — eyebrows, footer
 
-    // Brand + semantic accents (used sparingly).
-    static let brand = Color(red: 0.561, green: 0.808, blue: 0.275)       // #8FCE46  --oak-brand
-    static let amber = Color(red: 0.902, green: 0.667, blue: 0.353)       // #E6AA5A  --oak-amber
-    static let vermilion = Color(red: 0.941, green: 0.510, blue: 0.471)   // #F08278  --oak-vermilion
-
-    /// Shared monospace face — the redesign's terminal aesthetic. SF Mono via
-    /// the `.monospaced` design is the native stand-in for the web's Geist Mono.
+    /// Shared monospace face — the homepage's `--hp-mono` (Geist Mono). SF Mono
+    /// via the `.monospaced` design is the native stand-in.
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
     }
@@ -83,15 +84,6 @@ enum ExtensionStatus: Equatable {
         case .installedNotEnabled: return "Turn it on under File System Extensions to start mounting."
         case .notInstalled: return "Keep this app in /Applications, then enable it in System Settings."
         case .unknown: return "Open System Settings to check the extension manually."
-        }
-    }
-
-    var tint: Color {
-        switch self {
-        case .enabled: return Theme.brand
-        case .installedNotEnabled: return Theme.amber
-        case .notInstalled, .unknown: return Theme.inkMute
-        case .checking: return Theme.inkMute
         }
     }
 }
@@ -257,9 +249,9 @@ struct ContentView: View {
 
 // MARK: - Pieces
 
-/// Square card surface — flat panel fill with a 1px neutral hairline, square
-/// corners. Mirrors the web `.surface` treatment (`bg-oak-paper-2` + border,
-/// `--radius-* : 0`).
+/// Square card surface — a near-black panel fill with a 1px neutral hairline
+/// (`--home-border`) and square corners, like the homepage's bordered install
+/// box and benchmark tables (`bg-home-bg` + `border-home-border`, radius 0).
 private extension View {
     func oakCard(padding: CGFloat = 16) -> some View {
         self
@@ -271,9 +263,10 @@ private extension View {
 }
 
 /// The Oak brand mark — the pixel-art compass glyph from the oak.space web
-/// chrome (`OAK_MARK_SVG`), redrawn as crisp cells in the brand green inside a
-/// square tile. A literal reproduction of the 19×19 grid so it matches the site
-/// exactly.
+/// chrome (`OAK_MARK_SVG`), redrawn as crisp cells in ink (white) inside a
+/// square tile, matching the homepage, which renders the glyph in
+/// `text-oak-ink` and inverts its hero tree to white. A literal reproduction of
+/// the 19×19 grid so it matches the site exactly.
 private struct AppMark: View {
     // (x, y, width, height) cells on the 19×19 grid, straight from OAK_MARK_SVG.
     private static let cells: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
@@ -294,7 +287,7 @@ private struct AppMark: View {
             let u = size.width / 19.0
             for c in Self.cells {
                 let rect = CGRect(x: c.0 * u, y: c.1 * u, width: c.2 * u, height: c.3 * u)
-                ctx.fill(Path(rect), with: .color(Theme.brand))
+                ctx.fill(Path(rect), with: .color(Theme.ink))
             }
         }
         .padding(11)
@@ -303,14 +296,25 @@ private struct AppMark: View {
     }
 }
 
+/// Monochrome status indicator, flat (no glow) to match the homepage. Enabled
+/// reads as a solid white dot; "installed but off" as a hollow ring (attention
+/// needed); everything else as a dim grey dot. The text label beside it carries
+/// the precise state, so the dot only signals on / attention / off — no hue
+/// required.
 private struct StatusDot: View {
     let status: ExtensionStatus
     var body: some View {
-        Circle()
-            .fill(status.tint)
-            .frame(width: 10, height: 10)
-            .overlay(Circle().fill(status.tint).blur(radius: 5).opacity(0.7))
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
+        Group {
+            switch status {
+            case .enabled:
+                Circle().fill(Theme.ink)
+            case .installedNotEnabled:
+                Circle().strokeBorder(Theme.ink, lineWidth: 1.5)
+            case .notInstalled, .unknown, .checking:
+                Circle().fill(Theme.inkMute)
+            }
+        }
+        .frame(width: 10, height: 10)
     }
 }
 
@@ -336,17 +340,17 @@ private struct Step: View {
     }
 }
 
-/// Primary action — flat brand-green fill, near-black label, square corners.
-/// Matches the web `.btn-oak-brand` (the brand-accented primary button).
+/// Primary action — the homepage's inverted button: a solid white fill with a
+/// black label and square corners (`bg-home-fg` · `text-home-bg`, the
+/// `rounded-md` collapsed to 0 by the site's `--radius-*: 0` override). Press
+/// dims to 85% opacity, matching the page's `hover:opacity-85`.
 private struct PrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(Theme.mono(12.5, .semibold))
-            .foregroundStyle(Color.black.opacity(0.88))
+            .foregroundStyle(Theme.bg)
             .padding(.vertical, 10)
-            .background(Theme.brand)
-            .overlay(Rectangle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
-            .brightness(configuration.isPressed ? -0.05 : 0)
-            .opacity(configuration.isPressed ? 0.92 : 1)
+            .background(Theme.ink)
+            .opacity(configuration.isPressed ? 0.85 : 1)
     }
 }

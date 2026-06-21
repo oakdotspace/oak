@@ -237,88 +237,153 @@ async fn respond(stream: &mut tokio::net::TcpStream, body: &str) -> std::io::Res
     stream.shutdown().await
 }
 
-// The success page is also a little stay-a-while game: click on the grass to
-// plant oak trees. Self-contained — no external assets, since this is served
-// once from a one-shot loopback listener that exits the moment we hand the
-// token back to the CLI.
-const OK_PAGE: &str = r#"<!doctype html>
-<html><head><meta charset="utf-8"><title>Oak CLI authorized</title>
+// The success page doubles as a little stay-a-while game: a monochrome
+// "garden" memory match — flip the tiles to pair up Yarndings 20 glyphs
+// (flowers, a leaf, a heart, a cat, a smiley). Styled to oak.space: black
+// & white, monospace, square tiles, with a matched pair inverting to a
+// solid fill the way the homepage's buttons do. The only external asset is
+// the Yarndings 20 webfont, which the *browser* pulls from Google Fonts
+// (not this loopback listener); if it can't, the tiles fall back to plain
+// letters and the game still plays. Otherwise self-contained, since this is
+// served once from a one-shot loopback listener that exits the moment we
+// hand the token back to the CLI.
+const OK_PAGE: &str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>oak · signed in</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Yarndings+20&display=swap" rel="stylesheet">
 <style>
-html,body{margin:0;padding:0;height:100%}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1f2937;background:linear-gradient(to bottom,#e0f2fe 0%,#f0f9ff 55%,#fde68a 60%,#a3e635 60.2%,#65a30d 100%);overflow:hidden;user-select:none;cursor:crosshair}
-.banner{position:absolute;top:36px;left:50%;transform:translateX(-50%);background:rgba(255,255,255,0.95);border:1px solid #d1d5db;border-radius:12px;padding:18px 32px;text-align:center;box-shadow:0 6px 24px rgba(0,0,0,0.08);z-index:10;max-width:440px}
-.banner h1{margin:0 0 4px;font-size:22px;color:#15803d}
-.banner p{margin:0;color:#4b5563;font-size:14px}
-.counter{position:absolute;top:36px;right:32px;background:rgba(255,255,255,0.92);border-radius:999px;padding:8px 14px;font-size:13px;color:#15803d;font-weight:600;z-index:10;box-shadow:0 2px 10px rgba(0,0,0,0.06)}
-.hint{position:absolute;bottom:24px;left:50%;transform:translateX(-50%);color:#166534;font-size:13px;background:rgba(255,255,255,0.78);padding:6px 16px;border-radius:999px;z-index:10;pointer-events:none}
-#stage{position:absolute;inset:0;width:100%;height:100%}
-.tree{transform:scale(0);transform-origin:0 0;transition:transform 1.6s cubic-bezier(.2,.8,.2,1.05)}
-.acorn{transform:translateY(-40px);opacity:0;transition:transform .55s cubic-bezier(.4,1.4,.5,1),opacity .55s ease}
-.acorn.dropped{transform:translateY(0);opacity:1}
+:root{
+  --bg:255 255 255;--fg:0 0 0;--border:218 218 218;
+  --tile:248 248 248;--tile-line:198 198 198;
+  --mono:'Geist Mono','JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+  --yarn:'Yarndings 20',var(--mono);
+}
+@media(prefers-color-scheme:dark){:root{
+  --bg:0 0 0;--fg:255 255 255;--border:64 64 64;
+  --tile:22 22 22;--tile-line:84 84 84;
+}}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:rgb(var(--bg));color:rgb(var(--fg));font-family:var(--mono);
+  font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased;
+  display:flex;align-items:center;justify-content:center;padding:24px;user-select:none}
+.wrap{width:100%;max-width:432px}
+.brand{display:flex;align-items:center;gap:7px;margin-bottom:22px;font-weight:600;letter-spacing:-.02em}
+.brand .mark{width:16px;height:16px}
+.brand .name{font-size:14px}
+h1{margin:0 0 5px;font-size:16px;font-weight:600;letter-spacing:-.01em}
+h1 .ok{margin-right:8px;font-weight:400}
+.sub{margin:0 0 22px;color:rgb(var(--fg)/.62)}
+.board{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.card{aspect-ratio:1;background:none;border:0;padding:0;perspective:680px;cursor:pointer;font-family:inherit}
+.card[disabled]{cursor:default}
+.inner{display:block;position:relative;width:100%;height:100%;transform-style:preserve-3d;
+  transition:transform .42s cubic-bezier(.2,.7,.2,1)}
+.card.flipped .inner{transform:rotateY(180deg)}
+.face{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  border:1px solid rgb(var(--tile-line));backface-visibility:hidden;-webkit-backface-visibility:hidden}
+.back{background:rgb(var(--tile))}
+.back .m{width:18px;height:18px;color:rgb(var(--fg)/.32)}
+.front{background:rgb(var(--bg));transform:rotateY(180deg);
+  font-family:var(--yarn);font-size:clamp(24px,7.4vw,36px);color:rgb(var(--fg))}
+.card:not([disabled]):hover .back{border-color:rgb(var(--fg)/.55);background:rgb(var(--fg)/.08)}
+.card.matched .front{background:rgb(var(--fg));border-color:rgb(var(--fg));color:rgb(var(--bg))}
+.card.matched .inner{animation:pop .45s ease}
+@keyframes pop{0%{transform:rotateY(180deg) scale(1)}45%{transform:rotateY(180deg) scale(1.09)}
+  100%{transform:rotateY(180deg) scale(1)}}
+.status{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:20px;color:rgb(var(--fg)/.62)}
+.counts{font-variant-numeric:tabular-nums}
+.counts b{color:rgb(var(--fg));font-weight:600}
+.again{font-family:inherit;font-size:13px;font-weight:600;color:rgb(var(--bg));background:rgb(var(--fg));
+  border:1px solid rgb(var(--fg));padding:6px 14px;cursor:pointer;transition:opacity .15s ease}
+.again:hover{opacity:.85}
+.msg{min-height:1.3em;margin:14px 0 0;color:rgb(var(--fg)/.62)}
+.msg.win{color:rgb(var(--fg));font-weight:600}
+.msg .y{font-family:var(--yarn);font-weight:400}
 </style></head>
 <body>
-<svg id="stage" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
-<div class="counter">🌳 <span id="count">0</span> oak<span id="plural"></span></div>
-<div class="banner"><h1>You're signed in</h1><p>You can close this tab and return to the terminal.</p></div>
-<div class="hint">…or click the grass to plant some oak trees 🌰</div>
+<div class="wrap">
+  <svg style="position:absolute;width:0;height:0" aria-hidden="true"><symbol id="oak-mark" viewBox="0 0 19 19" fill="currentColor" shape-rendering="crispEdges"><rect x="9" y="0" width="1" height="1"/><rect x="8" y="1" width="3" height="1"/><rect x="7" y="2" width="5" height="1"/><rect x="6" y="3" width="7" height="1"/><rect x="9" y="4" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="3" y="6" width="1" height="1"/><rect x="6" y="6" width="7" height="1"/><rect x="15" y="6" width="1" height="1"/><rect x="2" y="7" width="2" height="1"/><rect x="6" y="7" width="7" height="1"/><rect x="15" y="7" width="2" height="1"/><rect x="1" y="8" width="3" height="1"/><rect x="6" y="8" width="3" height="1"/><rect x="10" y="8" width="3" height="1"/><rect x="15" y="8" width="3" height="1"/><rect x="0" y="9" width="8" height="1"/><rect x="11" y="9" width="8" height="1"/><rect x="1" y="10" width="3" height="1"/><rect x="6" y="10" width="3" height="1"/><rect x="10" y="10" width="3" height="1"/><rect x="15" y="10" width="3" height="1"/><rect x="2" y="11" width="2" height="1"/><rect x="6" y="11" width="7" height="1"/><rect x="15" y="11" width="2" height="1"/><rect x="3" y="12" width="1" height="1"/><rect x="6" y="12" width="7" height="1"/><rect x="15" y="12" width="1" height="1"/><rect x="9" y="13" width="1" height="1"/><rect x="9" y="14" width="1" height="1"/><rect x="6" y="15" width="7" height="1"/><rect x="7" y="16" width="5" height="1"/><rect x="8" y="17" width="3" height="1"/><rect x="9" y="18" width="1" height="1"/></symbol></svg>
+  <div class="brand"><svg class="mark" aria-hidden="true"><use href="#oak-mark"/></svg><span class="name">oak</span></div>
+  <h1><span class="ok">✓</span>you're signed in</h1>
+  <p class="sub">close this tab and head back to your terminal — or tend the garden while you wait.</p>
+  <div class="board" id="board" aria-label="memory match garden"></div>
+  <div class="status">
+    <span class="counts">moves <b id="moves">0</b> &middot; pairs <b id="pairs">0</b>/8</span>
+    <button class="again" id="again" type="button">plant again ↻</button>
+  </div>
+  <p class="msg" id="msg"></p>
+</div>
 <script>
 (function(){
-const NS='http://www.w3.org/2000/svg';
-const stage=document.getElementById('stage');
-const countEl=document.getElementById('count');
-const pluralEl=document.getElementById('plural');
-const GREENS=['#166534','#15803d','#14532d','#3f6212','#4d7c0f'];
-const BARKS=['#78350f','#7c2d12','#92400e'];
-let count=0;
-function groundY(){return window.innerHeight*0.6}
-function sizeStage(){stage.setAttribute('viewBox','0 0 '+window.innerWidth+' '+window.innerHeight)}
-sizeStage();window.addEventListener('resize',sizeStage);
-function el(name,attrs){const n=document.createElementNS(NS,name);for(const k in attrs)n.setAttribute(k,attrs[k]);return n}
-function plant(x,y){
-  if(y<groundY())return false;
-  const r=Math.random;
-  const trunk=28+r()*30, crown=36+r()*26, lean=(r()-0.5)*6;
-  const tint=GREENS[(r()*GREENS.length)|0], bark=BARKS[(r()*BARKS.length)|0];
-  const wrap=el('g',{transform:'translate('+x+' '+y+')'});
-  // Falling acorn that lands and turns into the tree.
-  const acorn=el('g',{class:'acorn'});
-  acorn.appendChild(el('ellipse',{cx:0,cy:-4,rx:4,ry:5,fill:'#92400e'}));
-  acorn.appendChild(el('path',{d:'M -4 -7 Q 0 -11 4 -7 Z',fill:'#451a03'}));
-  wrap.appendChild(acorn);
-  // The tree itself, starts hidden.
-  const tree=el('g',{class:'tree'});
-  tree.appendChild(el('rect',{x:-4,y:-trunk,width:8,height:trunk,rx:2,fill:bark}));
-  const lobes=5;
-  for(let i=0;i<lobes;i++){
-    const a=(i/lobes)*Math.PI*2;
-    tree.appendChild(el('circle',{cx:Math.cos(a)*crown*0.45,cy:-trunk-6+Math.sin(a)*crown*0.35,r:crown*0.5,fill:tint,'fill-opacity':0.94}));
+  // Each letter renders as a Yarndings 20 glyph: f flower · d daisy · h leaf
+  // · E clover · y heart · u smile · { cat · W sparkle. Match the pairs.
+  var SYMBOLS=["f","d","h","E","y","u","{","W"];
+  var board=document.getElementById("board"),
+      movesEl=document.getElementById("moves"),
+      pairsEl=document.getElementById("pairs"),
+      msgEl=document.getElementById("msg"),
+      again=document.getElementById("again");
+  var first=null,lock=false,moves=0,pairs=0;
+  function shuffle(a){for(var i=a.length-1;i>0;i--){var j=Math.floor(Math.random()*(i+1)),t=a[i];a[i]=a[j];a[j]=t;}return a;}
+  function reset(){
+    board.innerHTML="";first=null;lock=false;moves=0;pairs=0;
+    movesEl.textContent="0";pairsEl.textContent="0";msgEl.textContent="";msgEl.className="msg";
+    shuffle(SYMBOLS.concat(SYMBOLS)).forEach(function(sym){
+      var c=document.createElement("button");
+      c.type="button";c.className="card";c.dataset.sym=sym;c.setAttribute("aria-label","card");
+      c.innerHTML='<span class="inner"><span class="face back"><svg class="m" aria-hidden="true"><use href="#oak-mark"/></svg></span>'+
+                  '<span class="face front">'+sym+'</span></span>';
+      c.addEventListener("click",function(){flip(c);});
+      board.appendChild(c);
+    });
   }
-  // Center crown blob for a fuller canopy.
-  tree.appendChild(el('circle',{cx:0,cy:-trunk-8,r:crown*0.42,fill:tint}));
-  // A couple of decorative acorns on the tree.
-  const nAcorns=2+((r()*3)|0);
-  for(let i=0;i<nAcorns;i++){
-    tree.appendChild(el('circle',{cx:(r()-0.5)*crown*0.8,cy:-trunk-4+(r()-0.5)*crown*0.55,r:2.4,fill:'#7c2d12'}));
+  function flip(c){
+    if(lock||c.classList.contains("flipped")||c.classList.contains("matched"))return;
+    c.classList.add("flipped");
+    if(!first){first=c;return;}
+    moves++;movesEl.textContent=moves;
+    if(c.dataset.sym===first.dataset.sym){
+      c.classList.add("matched");first.classList.add("matched");
+      c.disabled=true;first.disabled=true;first=null;
+      pairs++;pairsEl.textContent=pairs;
+      if(pairs===SYMBOLS.length){
+        msgEl.className="msg win";
+        msgEl.innerHTML='garden complete in '+moves+' moves &nbsp;<span class="y">d</span>';
+      }
+    }else{
+      lock=true;var a=first,b=c;first=null;
+      setTimeout(function(){a.classList.remove("flipped");b.classList.remove("flipped");lock=false;},720);
+    }
   }
-  wrap.appendChild(tree);
-  stage.appendChild(wrap);
-  // Sort wraps by their translate-y so trees lower on screen render in front.
-  const kids=Array.prototype.slice.call(stage.children);
-  kids.sort((a,b)=>{const ma=/translate\([^ ]+ ([-\d.]+)\)/.exec(a.getAttribute('transform'));const mb=/translate\([^ ]+ ([-\d.]+)\)/.exec(b.getAttribute('transform'));return parseFloat(ma[1])-parseFloat(mb[1])});
-  kids.forEach(k=>stage.appendChild(k));
-  // Animate: acorn drops, then tree springs up.
-  requestAnimationFrame(()=>{acorn.classList.add('dropped')});
-  setTimeout(()=>{acorn.style.opacity='0';tree.style.transform='scale(1) rotate('+lean+'deg)'},420);
-  count++;countEl.textContent=count;pluralEl.textContent=count===1?'':'s';
-  return true;
-}
-document.addEventListener('click',e=>plant(e.clientX,e.clientY));
-// Seed a couple of trees so the world isn't empty when you arrive.
-setTimeout(()=>plant(window.innerWidth*0.28,groundY()+30),300);
-setTimeout(()=>plant(window.innerWidth*0.74,groundY()+60),650);
+  again.addEventListener("click",reset);
+  reset();
 })();
-</script></body></html>"#;
+</script>
+</body></html>"##;
 
-const FAIL_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Oak CLI authorization failed</title>
-<style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#fafafa;color:#1f2937;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:32px 40px;text-align:center;max-width:420px}h1{margin:0 0 8px;font-size:22px;color:#b91c1c}p{margin:0;color:#4b5563;font-size:14px}</style>
-</head><body><div class="card"><h1>Authorization failed</h1><p>Return to the terminal and run <code>oak login</code> again.</p></div></body></html>"#;
+const FAIL_PAGE: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>oak · authorization failed</title>
+<style>
+:root{--bg:255 255 255;--fg:0 0 0}
+@media(prefers-color-scheme:dark){:root{--bg:0 0 0;--fg:255 255 255}}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+  background:rgb(var(--bg));color:rgb(var(--fg));padding:24px;
+  font-family:'Geist Mono','JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased}
+.card{max-width:420px}
+.mark{display:flex;align-items:center;gap:7px;font-weight:600;letter-spacing:-.02em;margin-bottom:18px}
+.mark svg{width:16px;height:16px}
+h1{margin:0 0 6px;font-size:16px;font-weight:600;letter-spacing:-.01em}
+p{margin:0;color:rgb(var(--fg)/.62)}
+code{font-family:inherit;border:1px solid rgb(var(--fg)/.25);padding:1px 6px}
+</style></head>
+<body><div class="card"><div class="mark"><svg viewBox="0 0 19 19" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true"><rect x="9" y="0" width="1" height="1"/><rect x="8" y="1" width="3" height="1"/><rect x="7" y="2" width="5" height="1"/><rect x="6" y="3" width="7" height="1"/><rect x="9" y="4" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="3" y="6" width="1" height="1"/><rect x="6" y="6" width="7" height="1"/><rect x="15" y="6" width="1" height="1"/><rect x="2" y="7" width="2" height="1"/><rect x="6" y="7" width="7" height="1"/><rect x="15" y="7" width="2" height="1"/><rect x="1" y="8" width="3" height="1"/><rect x="6" y="8" width="3" height="1"/><rect x="10" y="8" width="3" height="1"/><rect x="15" y="8" width="3" height="1"/><rect x="0" y="9" width="8" height="1"/><rect x="11" y="9" width="8" height="1"/><rect x="1" y="10" width="3" height="1"/><rect x="6" y="10" width="3" height="1"/><rect x="10" y="10" width="3" height="1"/><rect x="15" y="10" width="3" height="1"/><rect x="2" y="11" width="2" height="1"/><rect x="6" y="11" width="7" height="1"/><rect x="15" y="11" width="2" height="1"/><rect x="3" y="12" width="1" height="1"/><rect x="6" y="12" width="7" height="1"/><rect x="15" y="12" width="1" height="1"/><rect x="9" y="13" width="1" height="1"/><rect x="9" y="14" width="1" height="1"/><rect x="6" y="15" width="7" height="1"/><rect x="7" y="16" width="5" height="1"/><rect x="8" y="17" width="3" height="1"/><rect x="9" y="18" width="1" height="1"/></svg><span>oak</span></div>
+<h1>authorization failed</h1>
+<p>head back to your terminal and run <code>oak login</code> again.</p>
+</div></body></html>"#;

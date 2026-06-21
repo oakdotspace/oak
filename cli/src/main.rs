@@ -2391,10 +2391,11 @@ fn print_help() {
 
     let version = env!("CARGO_PKG_VERSION");
 
-    // Bordered banner in brand green, with the version on the next line.
-    help_line(&format!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET}"));
-    help_line(&format!("{BRIGHT_GREEN}{BOLD}↟ Oak VCS ↟{RESET}"));
-    help_line(&format!("{BRIGHT_GREEN}{BOLD}↟↟↟↟↟↟↟↟↟↟↟{RESET}"));
+    // Monochrome wordmark banner. The old green tree-glyph mark is retired
+    // — the oak symbol is now the compass mark used on oak.space, which a
+    // terminal can't render faithfully, so the banner leads with the
+    // wordmark instead.
+    help_line(&format!("{BOLD}Oak VCS{RESET}"));
     help_line(&format!("{DIM}v{version}{RESET}\n"));
     help_line(&format!(
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[flags] [args]{RESET}\n"
