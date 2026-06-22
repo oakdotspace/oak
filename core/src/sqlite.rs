@@ -362,10 +362,30 @@ fn run_migrations(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Restrict a freshly-created repo database to owner-only access (`0600`).
+///
+/// The repo `oak.db` can hold the user's API token (persisted on `oak clone`
+/// / `oak create`), so it must not land at the umask default (typically
+/// `0644`, world-readable) inside the working tree — mirroring the `0600`
+/// handling of `~/.oak/credentials`. No-op on non-Unix; best-effort (a chmod
+/// failure must not break opening the repo).
+fn harden_db_file_permissions(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+    }
+}
+
 impl SqliteRepository {
     /// Open or create a SQLite repository at the given path
     pub fn open(db_path: &Path) -> Result<Self> {
         let conn = Connection::open(db_path).map_err(|e| OakError::Database(e.to_string()))?;
+        harden_db_file_permissions(db_path);
 
         // Enable WAL mode for concurrent multi-process access
         conn.execute_batch("PRAGMA journal_mode=WAL;")
@@ -390,6 +410,7 @@ impl SqliteRepository {
     /// nothing else points at it.
     pub fn open_relaxed(db_path: &Path) -> Result<Self> {
         let conn = Connection::open(db_path).map_err(|e| OakError::Database(e.to_string()))?;
+        harden_db_file_permissions(db_path);
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF;")
             .map_err(|e| OakError::Database(e.to_string()))?;
         run_migrations(&conn)?;
