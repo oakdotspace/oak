@@ -64,6 +64,7 @@ fn save_state(path: &PathBuf, state: &State) {
 /// redirect-based lookup with `oak upgrade` (see [`fetch_latest_tag`]) so the
 /// daily notifier and the upgrade command always agree on "latest".
 async fn fetch_latest() -> Option<String> {
+    crate::http::ensure_crypto_provider();
     let client = reqwest::Client::builder()
         .user_agent(crate::http::USER_AGENT)
         .timeout(Duration::from_secs(2))

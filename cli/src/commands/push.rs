@@ -39,6 +39,7 @@ fn max_concurrent_transfers() -> usize {
 /// `OAK_UPLOAD_CONCURRENCY` up to the real link ceiling. We keep up to
 /// `concurrency` connections warm for reuse across the batch.
 fn upload_client(concurrency: usize) -> reqwest::Client {
+    crate::http::ensure_crypto_provider();
     reqwest::Client::builder()
         .user_agent(crate::http::USER_AGENT)
         .http1_only()

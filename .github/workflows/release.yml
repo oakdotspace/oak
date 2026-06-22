@@ -1,10 +1,11 @@
 name: Release
 
 # Build, sign, and publish a STABLE, tagged `oak` release to GitHub Releases —
-# the CLI for all four platforms plus the signed macOS "Oak Mount" app.
+# the CLI for all five platform targets (2 darwin, 2 linux, 1 windows) plus the
+# signed macOS "Oak Mount" app.
 #
 # Manually triggered (workflow_dispatch). Jobs:
-#   cli     — build + Developer-ID-sign the four CLI binaries (reusable _build-cli)
+#   cli     — build + Developer-ID-sign the five CLI binaries (reusable _build-cli)
 #   app     — build the signed OakFS app .zip (reusable _build-macos-app)
 #   release — minisign every client-installed artifact, then publish a vX.Y.Z
 #             GitHub Release (marked --latest) carrying the binaries, the .app
@@ -105,7 +106,7 @@ jobs:
         working-directory: target/releases
         run: |
           set -euo pipefail
-          ASSETS=(oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64)
+          ASSETS=(oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64 oak-windows-x86_64.exe)
           if [ -f OakMount.zip ]; then
             ASSETS+=(OakMount.zip)
           fi
@@ -157,8 +158,10 @@ jobs:
           cd target/releases
           ASSETS=(
             oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64
+            oak-windows-x86_64.exe
             oak-darwin-arm64.minisig oak-darwin-x86_64.minisig
             oak-linux-x86_64.minisig oak-linux-arm64.minisig
+            oak-windows-x86_64.exe.minisig
             SHA256SUMS
           )
           # The signed OakFS app rides along when the app job produced it (it
@@ -193,7 +196,7 @@ jobs:
       # SEPARATE distribution channel from the GitHub Release above: `oak upgrade`
       # resolves GitHub's /releases/latest, but the `curl … | sh` install script
       # reads /api/releases — so without this step a fresh GitHub release leaves
-      # install.sh serving the previous version. Pushes the four CLI binaries
+      # install.sh serving the previous version. Pushes the five CLI binaries
       # (+minisigs) AND the macOS "Oak Mount" app (platform darwin-mounter), so
       # install.sh's darwin step can fetch the matching app. Reuses the Makefile's
       # upload-release target (single source of truth with `make release-all`);

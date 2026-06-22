@@ -206,7 +206,22 @@ pub(crate) fn terminate_pid(pid: u32) {
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
 }
 
-#[cfg(not(unix))]
+/// Windows has no signals; ask the kernel to terminate the process directly.
+/// Best-effort — a vanished or inaccessible pid just no-ops.
+#[cfg(windows)]
+pub(crate) fn terminate_pid(pid: u32) {
+    use windows::Win32::Foundation::{CloseHandle, FALSE};
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    // SAFETY: we close every handle we open and pass valid arguments.
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, FALSE, pid) {
+            let _ = TerminateProcess(handle, 1);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn terminate_pid(_pid: u32) {}
 
 /// Best-effort cleanup after a failed spawn, so a failed mount leaves nothing
@@ -275,7 +290,19 @@ fn detach(cmd: &mut std::process::Command) {
     }
 }
 
-#[cfg(not(unix))]
+/// Detach the spawned mount on Windows: DETACHED_PROCESS drops the inherited
+/// console so the daemon outlives the launching terminal, and
+/// CREATE_NEW_PROCESS_GROUP keeps a parent Ctrl-C/Ctrl-Break from propagating
+/// to it.
+#[cfg(windows)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(not(any(unix, windows)))]
 fn detach(_cmd: &mut std::process::Command) {}
 
 /// A per-destination log file in the system temp dir for the detached mount.

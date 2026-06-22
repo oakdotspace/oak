@@ -255,10 +255,35 @@ pub fn pid_alive(pid: u32) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// Probe process existence on Windows: open it for query and check whether it
+/// still reports `STILL_ACTIVE`. A process that legitimately exited with code
+/// 259 reads as alive — a rare, harmless false-positive that keeps teardown
+/// conservative. A pid we can't open (gone, or access-denied) reads as dead.
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, FALSE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // STILL_ACTIVE (STATUS_PENDING, 259): GetExitCodeProcess reports this for a
+    // process that hasn't exited yet.
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: we close every handle we open and pass a valid out-pointer.
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) else {
+            return false;
+        };
+        let mut code: u32 = 0;
+        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE;
+        let _ = CloseHandle(handle);
+        alive
+    }
+}
+
 /// No cheap existence probe is wired up on this platform; assume a recorded
 /// pid is alive so teardown stays conservative (refuses rather than deleting
 /// state out from under a possibly-running daemon).
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn pid_alive(_pid: u32) -> bool {
     true
 }

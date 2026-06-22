@@ -10,7 +10,7 @@ name: Canary
 # directly (see cli/src/commands/upgrade.rs, CANARY_TAG).
 #
 # Jobs reuse the same builders as the stable release:
-#   cli     — the four CLI binaries (reusable _build-cli)
+#   cli     — the five CLI binaries (reusable _build-cli)
 #   app     — the signed OakFS app .zip (reusable _build-macos-app)
 #   publish — minisign the release artifacts, then recreate the rolling `canary`
 #             pre-release at this commit with all assets
@@ -84,7 +84,7 @@ jobs:
         working-directory: target/releases
         run: |
           set -euo pipefail
-          ASSETS=(oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64)
+          ASSETS=(oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64 oak-windows-x86_64.exe)
           if [ -f OakMount.zip ]; then
             ASSETS+=(OakMount.zip)
           fi
@@ -106,8 +106,10 @@ jobs:
           cd target/releases
           ASSETS=(
             oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64
+            oak-windows-x86_64.exe
             oak-darwin-arm64.minisig oak-darwin-x86_64.minisig
             oak-linux-x86_64.minisig oak-linux-arm64.minisig
+            oak-windows-x86_64.exe.minisig
             SHA256SUMS
           )
           if [ "${APP_BUILT:-false}" = "true" ] && [ -f OakMount.zip ]; then

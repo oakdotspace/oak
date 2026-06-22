@@ -55,6 +55,7 @@ VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/["
 .PHONY: build install test fmt lint check ci macos-app \
         release-proof \
         build-release-all build-release-macos build-release-linux \
+        build-release-windows \
         sign-release notarize-mac \
         upload-release release-all
 
@@ -213,6 +214,25 @@ build-release-linux:
 	cp target/aarch64-unknown-linux-gnu/release/oak target/releases/oak-linux-arm64
 	@echo "Verify the binaries do not hard-link libfuse:  ldd target/releases/oak-linux-x86_64 | grep -i fuse  (expect no output)"
 
+# Windows half of the release: the x86_64 windows-msvc binary. The `oak mount`
+# backend here is ProjFS (the `windows` crate's bindings — no FUSE, no external
+# helper), so the binary is self-contained; the user enables the "Windows
+# Projected File System" optional feature once per machine (see the README and
+# cli/src/commands/mount/projfs_fs.rs).
+#
+# MUST run on a Windows host with the MSVC toolchain (the ProjFS bindings link
+# against Win32, so this cannot cross-compile from macOS/Linux). reqwest is on
+# rustls + the `ring` crypto provider (NOT aws-lc-rs), so no NASM/CMake/C
+# toolchain is needed — only the Rust + MSVC linker the runner already has.
+# Invoked through Git Bash on the GitHub windows runner (shell: bash).
+build-release-windows:
+	@[ "$$(uname -s 2>/dev/null | cut -c1-5)" != "Linux" ] && [ "$$(uname -s 2>/dev/null)" != "Darwin" ] || { echo "Error: build-release-windows must run on a Windows host (ProjFS bindings cannot cross-compile)."; exit 1; }
+	@echo "Building windows-x86_64..."
+	@mkdir -p target/releases
+	@rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-msvc" || { echo "Error: rust target x86_64-pc-windows-msvc not installed. Install with: rustup target add x86_64-pc-windows-msvc"; exit 1; }
+	$(CARGO) build --release --package oakvcs-cli --target x86_64-pc-windows-msvc
+	cp target/x86_64-pc-windows-msvc/release/oak.exe target/releases/oak-windows-x86_64.exe
+
 # minisign-sign every release artifact in target/releases/ that clients verify
 # directly, writing a <artifact>.minisig sidecar next to each. Run automatically
 # at the end of build-release-all; also runnable standalone to re-sign. No-op
@@ -223,7 +243,7 @@ sign-release:
 	else \
 		command -v $(MINISIGN) >/dev/null || { echo "Error: '$(MINISIGN)' not found (try 'brew install minisign') but MINISIGN_SECKEY is set."; exit 1; }; \
 		[ -f "$(MINISIGN_SECKEY)" ] || { echo "Error: MINISIGN_SECKEY '$(MINISIGN_SECKEY)' does not exist."; exit 1; }; \
-		for artifact in oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64 OakMount.zip; do \
+		for artifact in oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64 oak-windows-x86_64.exe OakMount.zip; do \
 			[ -f "target/releases/$$artifact" ] || continue; \
 			echo "Signing $$artifact (minisign)..."; \
 			if [ -n "$(MINISIGN_PASSWORD)" ]; then \
@@ -262,8 +282,9 @@ upload-release:
 	@if [ -z "$(VERSION)" ]; then echo "VERSION is required. Usage: make upload-release VERSION=v0.94.0"; exit 1; fi
 	@if [ -z "$(OAK_ADMIN_API_KEY)" ]; then echo "OAK_ADMIN_API_KEY is required"; exit 1; fi
 	@OAK_URL=$${OAK_URL:-https://oak.space}; \
-	for platform in darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64; do \
+	for platform in darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64 windows-x86_64; do \
 		binary="target/releases/oak-$$platform"; \
+		case "$$platform" in windows-*) binary="$$binary.exe";; esac; \
 		if [ -f "$$binary" ]; then \
 			echo "Uploading $$platform..."; \
 			sig_arg=""; \

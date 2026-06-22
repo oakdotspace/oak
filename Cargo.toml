@@ -37,7 +37,18 @@ futures-util = "0.3"
 
 # HTTP
 axum = { version = "0.8", features = ["multipart"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "webpki-roots", "stream", "charset", "http2", "form", "query", "multipart", "gzip"] }
+# `rustls-no-provider` (not `rustls`) keeps reqwest off the default aws-lc-rs
+# crypto backend, which pulls aws-lc-sys — a C/asm library needing NASM + CMake
+# + a C toolchain to build. That's a hard blocker for `cargo install oakvcs-cli`
+# and for the windows-msvc build. We pin `ring` instead (see the `rustls` dep
+# below) and install it as the process-default CryptoProvider at CLI startup
+# (cli/src/main.rs).
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "webpki-roots", "stream", "charset", "http2", "form", "query", "multipart", "gzip"] }
+# The crypto provider for reqwest's rustls. `ring` ships prebuilt assembly and
+# compiles cleanly on every release target — including windows-msvc — with no
+# C/NASM toolchain, unlike the default aws-lc-rs. Pulled into the CLI so it can
+# install the provider; see the reqwest note above.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 # CLI
 clap = { version = "4.5", features = ["derive", "env"] }

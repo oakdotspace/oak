@@ -84,6 +84,7 @@ fn parse_tag_from_location(location: &str) -> Option<String> {
 /// them via a redirect to its object store). Carries the standard CLI
 /// User-Agent — Cloudflare's bot rules reject UA-less requests.
 fn download_client() -> Result<reqwest::Client> {
+    crate::http::ensure_crypto_provider();
     reqwest::Client::builder()
         .user_agent(crate::http::USER_AGENT)
         .build()
@@ -177,7 +178,11 @@ async fn download_and_verify(
     platform: &str,
 ) -> Result<Vec<u8>> {
     let repo = release_repo();
-    let binary_url = format!("https://github.com/{repo}/releases/download/{tag}/oak-{platform}");
+    // Windows release assets carry a `.exe` suffix (`oak-windows-x86_64.exe`);
+    // every other platform's asset is extensionless. The `.minisig` sidecar is
+    // appended to whatever asset name this produces.
+    let asset = format!("oak-{platform}{}", env::consts::EXE_SUFFIX);
+    let binary_url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
 
     // Asset downloads follow redirects (GitHub serves release assets via a
     // redirect to its object store).
@@ -297,6 +302,7 @@ pub async fn run(force: bool, canary: bool) -> Result<()> {
 
     // Latest-version lookup needs redirects DISABLED so we can read the
     // `Location` header off GitHub's `/releases/latest` 302.
+    crate::http::ensure_crypto_provider();
     let latest_client = reqwest::Client::builder()
         .user_agent(crate::http::USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())

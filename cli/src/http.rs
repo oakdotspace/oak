@@ -38,10 +38,31 @@ pub const USER_AGENT: &str = concat!("oak-cli/", env!("CARGO_PKG_VERSION"));
 /// whose driver task died (e.g. its tokio runtime ended — the CLI builds
 /// more than one) is evicted on checkout and replaced with a fresh dial,
 /// the same cost as the old per-call behavior.
+/// Install the process-default rustls [`CryptoProvider`] exactly once.
+///
+/// reqwest is built on `rustls-no-provider` (see the workspace Cargo.toml — we
+/// keep aws-lc-sys out of the build so the CLI compiles with no C/NASM
+/// toolchain, on Windows in particular). The trade-off is that constructing
+/// *any* `reqwest::Client` panics with "no process-level CryptoProvider
+/// available" unless a provider was installed first. `main()` installs it at
+/// startup, but library code paths and tests build clients without going
+/// through `main`, so every client constructor calls this first. Idempotent
+/// and cheap after the first call.
+///
+/// [`CryptoProvider`]: rustls::crypto::CryptoProvider
+pub fn ensure_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Err means a provider is already installed — fine, that's the goal.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 pub fn api_client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
+            ensure_crypto_provider();
             reqwest::Client::builder()
                 .user_agent(USER_AGENT)
                 .redirect(reqwest::redirect::Policy::none())

@@ -1309,6 +1309,12 @@ fn main() {
 
     let cli = Cli::parse();
 
+    // reqwest uses rustls with no built-in crypto provider (we keep aws-lc-sys
+    // out of the build — see Cargo.toml). Install `ring` as the process-default
+    // CryptoProvider before any TLS happens. Every client constructor also does
+    // this, so library/test paths are covered too.
+    oak_cli::http::ensure_crypto_provider();
+
     // CLI commands only log when OAK_LOG is set; there's no long-running
     // process here that wants always-on logging.
     init_logging(false);

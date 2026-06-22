@@ -1,9 +1,11 @@
 name: Build CLI binaries
 
-# Reusable build of the `oak` CLI for all four release targets, one native
-# runner per OS (the Linux fuser backend can't cross-compile from macOS — see
-# the root Makefile). Wraps `make build-release-macos` / `build-release-linux`.
-# Uploads two artifacts the caller collects: `oak-darwin` and `oak-linux`.
+# Reusable build of the `oak` CLI for all five release targets (2 darwin, 2
+# linux, 1 windows), one native runner per OS — neither the Linux fuser backend
+# nor the Windows ProjFS backend cross-compiles, so each builds on its own host
+# (see the root Makefile). Wraps `make build-release-macos` /
+# `build-release-linux` / `build-release-windows`. Uploads three artifacts the
+# caller collects: `oak-darwin`, `oak-linux`, and `oak-windows`.
 #
 # Called by release.yml (stable) and canary.yml (canary) with `secrets:
 # inherit`. macOS binaries are Developer-ID-signed when the cert secret is
@@ -108,3 +110,33 @@ jobs:
           path: |
             target/releases/oak-linux-x86_64
             target/releases/oak-linux-arm64
+
+  # The Windows `oak mount` backend is ProjFS (the `windows` crate's Win32
+  # bindings — no FUSE, no external helper), so the binary is self-contained.
+  # Built on a native Windows runner: the ProjFS bindings link against Win32 and
+  # cannot cross-compile. reqwest is on rustls + the `ring` crypto provider, so
+  # no NASM/CMake/C toolchain is needed beyond the MSVC linker the runner ships.
+  # The Makefile target runs through Git Bash (shell: bash) for parity with the
+  # macOS/Linux halves.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94"
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows binary (x86_64-msvc)
+        shell: bash
+        run: make build-release-windows
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: oak-windows
+          if-no-files-found: error
+          path: |
+            target/releases/oak-windows-x86_64.exe

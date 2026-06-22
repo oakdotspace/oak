@@ -37,6 +37,7 @@ pub(crate) fn max_concurrent_downloads() -> usize {
 /// being multiplexed onto one throttled HTTP/2 connection — the download
 /// counterpart of the upload client in `push.rs`.
 pub(crate) fn download_client(concurrency: usize) -> reqwest::Client {
+    crate::http::ensure_crypto_provider();
     reqwest::Client::builder()
         .user_agent(crate::http::USER_AGENT)
         .http1_only()

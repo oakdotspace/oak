@@ -957,6 +957,14 @@ mod tests {
     use oak_core::protocol::BranchPushData;
     use oak_core::{Branch, Commit};
 
+    /// A reqwest client for tests. reqwest is on `rustls-no-provider`, so
+    /// building a client panics unless the process-default crypto provider is
+    /// installed first (these tests don't go through `main`).
+    fn test_client() -> reqwest::Client {
+        crate::http::ensure_crypto_provider();
+        reqwest::Client::new()
+    }
+
     /// Spin the real router on an ephemeral port; returns its base URL.
     async fn spawn_server(root: PathBuf) -> String {
         let state = ServeState { root, token: None };
@@ -1036,7 +1044,7 @@ mod tests {
         let head = seed_branch(&root, "feature-x", "old desc");
         let base = spawn_server(root.clone()).await;
 
-        let resp: PushResponse = reqwest::Client::new()
+        let resp: PushResponse = test_client()
             .post(format!("{base}/api/oak/oak/push"))
             .json(&metadata_only_push("feature-x", "new desc"))
             .send()
@@ -1070,7 +1078,7 @@ mod tests {
         seed_branch(&root, "feature-y", "v1");
         let base = spawn_server(root.clone()).await;
 
-        let client = reqwest::Client::new();
+        let client = test_client();
         for desc in ["v2", "v3"] {
             let resp: PushResponse = client
                 .post(format!("{base}/api/oak/oak/push"))
@@ -1105,7 +1113,7 @@ mod tests {
         }
         let base = spawn_server(root.clone()).await;
 
-        let resp: PushResponse = reqwest::Client::new()
+        let resp: PushResponse = test_client()
             .post(format!("{base}/api/oak/oak/push"))
             .json(&metadata_only_push(
                 "feature-z",
@@ -1148,7 +1156,7 @@ mod tests {
         let head = seed_branch(&root, "feature-close", "old desc");
         let base = spawn_server(root.clone()).await;
 
-        let resp: PushResponse = reqwest::Client::new()
+        let resp: PushResponse = test_client()
             .post(format!("{base}/api/oak/oak/push"))
             .json(&metadata_only_push_with_status(
                 "feature-close",

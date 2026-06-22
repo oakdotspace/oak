@@ -46,7 +46,27 @@ curl -fsSL oak.space/install | sh
 The installer supports **macOS (Apple Silicon)** and **Linux (x86_64)**.
 After install, `oak upgrade` updates the binary in place.
 
-Prefer to build from crates.io? Install with Cargo instead:
+### Windows (x86_64)
+
+The `curl … | sh` installer is Unix-only. On Windows, grab the prebuilt
+`oak-windows-x86_64.exe` from the [latest GitHub
+release](https://github.com/oakdotspace/oak/releases/latest) (rename it to
+`oak.exe` and put it on your `PATH`), or build from crates.io with
+`cargo install oakvcs-cli`. `oak upgrade` then updates it in place.
+
+`oak mount` on Windows uses the **Projected File System (ProjFS)**, an optional
+Windows feature. Enable it once per machine from an elevated PowerShell:
+
+```powershell
+Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart
+```
+
+(or Settings → Apps → Optional features → "Windows Projected File System").
+Everything else — clone, push, pull, commit — works without it.
+
+Prefer to build from crates.io? Install with Cargo instead (works on macOS,
+Linux, and Windows — the TLS stack uses rustls + `ring`, so no C/NASM build
+toolchain is required):
 
 ```bash
 cargo install oakvcs-cli   # builds and installs the `oak` binary
