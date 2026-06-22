@@ -1681,7 +1681,10 @@ mod tests {
                 .as_deref(),
             Some("main")
         );
-        assert_eq!(repo.get_branch_head(&current).unwrap(), Some(main_head.clone()));
+        assert_eq!(
+            repo.get_branch_head(&current).unwrap(),
+            Some(main_head.clone())
+        );
         assert_eq!(repo.get_head().unwrap(), Some(main_head));
         assert!(
             repo.get_branch("feature").unwrap().is_none(),
