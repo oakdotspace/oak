@@ -2354,9 +2354,8 @@ fn main() {
                             // `<org>/<repo>` is used verbatim.
                             match commands::repo::resolve_repo_spec(&remote, &spec) {
                                 Ok(resolved) => {
-                                    let abs_dest = dest.map(|d| {
-                                        if d.is_absolute() { d } else { cwd.join(d) }
-                                    });
+                                    let abs_dest =
+                                        dest.map(|d| if d.is_absolute() { d } else { cwd.join(d) });
                                     rt.block_on(commands::mount::mount_one(
                                         &remote, &resolved, abs_dest, &cwd,
                                     ))
