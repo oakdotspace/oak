@@ -19,12 +19,9 @@ use super::push;
 
 use crate::output;
 
-/// Get the author name from environment or default
+/// Get the author name from environment, Oak login identity, or OS fallback.
 pub fn get_author() -> String {
-    std::env::var("OAK_AUTHOR")
-        .or_else(|_| std::env::var("USER"))
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".to_string())
+    super::credentials::preferred_author_name("unknown")
 }
 
 /// Scan the working directory and create manifest entries.

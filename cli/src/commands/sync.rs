@@ -293,10 +293,7 @@ fn complete_sync(
         })
         .collect();
 
-    let author = std::env::var("OAK_AUTHOR")
-        .or_else(|_| std::env::var("USER"))
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".to_string());
+    let author = super::commit::get_author();
 
     // Create sync commit on the CURRENT branch (not the parent). Sync
     // commits don't carry a message — feature-branch commits never do.

@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
 
+pub const DEFAULT_REMOTE: &str = "https://oak.space";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Credential {
     pub server: String,
@@ -122,6 +124,36 @@ pub fn get_username_for_server(server: &str) -> Option<String> {
         .map(|c| c.username)
 }
 
+/// Resolve the default author identity for local commits and personal branch
+/// names. `OAK_AUTHOR` is the explicit override; otherwise prefer the same
+/// locally-stored account name that `oak whoami` prints for the default remote,
+/// falling back to the OS user only when the user is not logged in.
+pub fn preferred_author_name(fallback: &str) -> String {
+    choose_author_name(
+        std::env::var("OAK_AUTHOR").ok().as_deref(),
+        get_username_for_server(DEFAULT_REMOTE).as_deref(),
+        std::env::var("USER").ok().as_deref(),
+        std::env::var("USERNAME").ok().as_deref(),
+        fallback,
+    )
+}
+
+fn choose_author_name(
+    oak_author: Option<&str>,
+    oak_username: Option<&str>,
+    user: Option<&str>,
+    username: Option<&str>,
+    fallback: &str,
+) -> String {
+    [oak_author, oak_username, user, username]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
 /// Copy the stored credential for `old_server` to `new_server`, so a host
 /// move (the old origin redirecting to a new one) keeps the user logged in —
 /// tokens are keyed by server URL, so without this `get_token_for_server`
@@ -170,7 +202,7 @@ fn migrated_credential(
 mod tests {
     use std::fs;
 
-    use super::{migrated_credential, save_credential_to_path, Credential};
+    use super::{choose_author_name, migrated_credential, save_credential_to_path, Credential};
 
     fn cred(server: &str, token: &str) -> Credential {
         Credential {
@@ -222,5 +254,49 @@ mod tests {
 
         assert!(err.to_string().contains("Invalid credentials file"));
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn author_prefers_explicit_oak_author() {
+        assert_eq!(
+            choose_author_name(
+                Some("override"),
+                Some("oak-user"),
+                Some("machine"),
+                Some("windows"),
+                "fallback",
+            ),
+            "override"
+        );
+    }
+
+    #[test]
+    fn author_prefers_oak_whoami_over_machine_user() {
+        assert_eq!(
+            choose_author_name(None, Some("caviar"), Some("sanjayk"), None, "fallback"),
+            "caviar"
+        );
+    }
+
+    #[test]
+    fn author_falls_back_to_machine_user_when_logged_out() {
+        assert_eq!(
+            choose_author_name(None, None, Some("sanjayk"), Some("winuser"), "fallback"),
+            "sanjayk"
+        );
+    }
+
+    #[test]
+    fn author_ignores_empty_values() {
+        assert_eq!(
+            choose_author_name(
+                Some("  "),
+                Some(" caviar "),
+                Some("sanjayk"),
+                None,
+                "fallback"
+            ),
+            "caviar"
+        );
     }
 }

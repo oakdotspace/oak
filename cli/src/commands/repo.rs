@@ -385,13 +385,24 @@ fn resolve_clone_spec(
             Some(username) => format!("{username}/{spec}"),
             None => {
                 return Err(OakError::Server(format!(
-                    "No login for {remote}; run `oak login` first, or specify the org explicitly (e.g. `oak clone <org>/{spec}`)"
+                    "No login for {remote}; run `oak login` first, or specify the org explicitly (e.g. `<org>/{spec}`)"
                 )));
             }
         }
     };
 
     super::parse_owner_repo(&resolved)
+}
+
+/// Resolve a repo spec — `<org>/<repo>` verbatim, or a bare `<repo>` filled in
+/// with the logged-in username as the owner — into a canonical `<owner>/<repo>`
+/// string. This is the same resolution `oak clone` uses, so `oak mount foo`
+/// and `oak clone foo` target the same repo in your personal org. Errors when
+/// a bare repo is given but you're not logged in to `remote`.
+pub fn resolve_repo_spec(remote: &str, spec: &str) -> Result<String> {
+    let username = super::credentials::get_username_for_server(remote);
+    let (owner, name) = resolve_clone_spec(remote, spec, username.as_deref())?;
+    Ok(format!("{owner}/{name}"))
 }
 
 /// Clone a single repo from the server.

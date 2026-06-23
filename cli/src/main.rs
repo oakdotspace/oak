@@ -568,10 +568,9 @@ enum Commands {
     /// live and hands your terminal back.
     ///
     /// Forms:
-    ///   oak mount                  mount every repo you can see under
-    ///                              ~/oaktree/<org>/<repo>
-    ///   oak mount <org>            mount every repo in that org under ~/oaktree
-    ///   oak mount <org>/<repo>     mount that repo at ./<repo>
+    ///   oak mount                       print this help
+    ///   oak mount <repo>                mount your org's repo at ./<repo>
+    ///   oak mount <org>/<repo>          mount that repo at ./<repo>
     ///   oak mount <org>/<repo> <dest>   mount that repo at <dest>
     ///
     /// Inside a mount, the normal commands (`oak status`, `oak commit`,
@@ -586,8 +585,8 @@ enum Commands {
         #[command(subcommand)]
         action: Option<MountCommands>,
 
-        /// What to mount: `<org>` (every repo in the org) or
-        /// `<org>/<repo>` (one repo). Omit to mount every repo you can see.
+        /// What to mount: `<repo>` (in your org) or `<org>/<repo>`.
+        /// Omit to print this help.
         #[arg(value_name = "ORG/REPO")]
         spec: Option<String>,
 
@@ -2333,19 +2332,37 @@ fn main() {
                     std::process::exit(1);
                 }
                 None => {
-                    // No subcommand: the spec decides what to mount.
-                    //   (none)        → every repo, under ~/oaktree
-                    //   <owner>       → every repo in that org, under ~/oaktree
+                    // No subcommand: the spec names a single repo to mount.
+                    //   (none)                → print help
+                    //   <repo> [dest]         → one repo in your org, at <dest>
                     //   <owner>/<repo> [dest] → one repo at <dest> (or ./<repo>)
                     match spec {
-                        None => rt.block_on(commands::mount::mount_all(&remote, None)),
-                        Some(spec) if !spec.contains('/') => {
-                            rt.block_on(commands::mount::mount_all(&remote, Some(&spec)))
+                        None => {
+                            // Bare `oak mount` prints the subcommand help: a
+                            // mount target must be named explicitly.
+                            use clap::CommandFactory;
+                            let mut app = Cli::command();
+                            let _ = match app.find_subcommand_mut("mount") {
+                                Some(sub) => sub.clone().print_help(),
+                                None => app.print_help(),
+                            };
+                            Ok(())
                         }
                         Some(spec) => {
-                            let abs_dest =
-                                dest.map(|d| if d.is_absolute() { d } else { cwd.join(d) });
-                            rt.block_on(commands::mount::mount_one(&remote, &spec, abs_dest, &cwd))
+                            // Resolve a bare `<repo>` to `<username>/<repo>` from
+                            // the logged-in identity, exactly like `oak clone`;
+                            // `<org>/<repo>` is used verbatim.
+                            match commands::repo::resolve_repo_spec(&remote, &spec) {
+                                Ok(resolved) => {
+                                    let abs_dest = dest.map(|d| {
+                                        if d.is_absolute() { d } else { cwd.join(d) }
+                                    });
+                                    rt.block_on(commands::mount::mount_one(
+                                        &remote, &resolved, abs_dest, &cwd,
+                                    ))
+                                }
+                                Err(e) => Err(e),
+                            }
                         }
                     }
                 }

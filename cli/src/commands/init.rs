@@ -255,8 +255,9 @@ See `oak --help` for the full command reference.
 /// cheap (branch-per-session is the expected workflow), so we don't bother
 /// trying to recycle prior names.
 ///
-/// Author derivation: `OAK_AUTHOR`, then `USER`, then `USERNAME`, falling
-/// back to `"work"`. Whitespace, slashes, and uppercase are sanitized.
+/// Author derivation: `OAK_AUTHOR`, then the locally stored `oak whoami`
+/// username for the default remote, then `USER`, then `USERNAME`, falling back
+/// to `"work"`. Whitespace, slashes, and uppercase are sanitized.
 pub fn default_local_branch_name() -> String {
     format!("{}-{}", author_slug(), random_branch_suffix())
 }
@@ -265,10 +266,7 @@ pub fn default_local_branch_name() -> String {
 /// that want the un-suffixed author component (display, search) can reuse
 /// the exact same derivation.
 pub fn author_slug() -> String {
-    let raw = std::env::var("OAK_AUTHOR")
-        .or_else(|_| std::env::var("USER"))
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "work".to_string());
+    let raw = super::credentials::preferred_author_name("work");
 
     let cleaned: String = raw
         .trim()

@@ -565,10 +565,7 @@ fn complete_merge(
         })
         .collect();
 
-    let author = std::env::var("OAK_AUTHOR")
-        .or_else(|_| std::env::var("USER"))
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".to_string());
+    let author = super::commit::get_author();
 
     // Local merge commits don't carry messages: a real message only gets
     // attached when the server squash-merges a feature branch onto main,

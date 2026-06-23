@@ -848,8 +848,9 @@ fn mount_line_stats(
 // `__serve` subcommand the detached child invokes.
 // ---------------------------------------------------------------------------
 
-/// The well-known directory under which `oak mount` (no `owner/repo`) lays out
-/// repos, one mountpoint per repo at `~/oaktree/<owner>/<repo>`.
+/// The well-known directory (`~/oaktree`) where repos can be laid out one
+/// mountpoint per repo at `~/oaktree/<owner>/<repo>`. `oak mount end` (no dest)
+/// sweeps everything beneath it.
 fn oaktree_root() -> Result<PathBuf> {
     let home = dirs::home_dir()
         .ok_or_else(|| OakError::Server("could not determine home directory".into()))?;
@@ -876,70 +877,6 @@ pub async fn mount_one(remote: &str, spec: &str, dest: Option<PathBuf>, cwd: &Pa
     output::info(&format!("Mounting {spec} at {}...", dest.display()));
     spawn::spawn_detached(remote, spec, &dest)?;
     output::success(&format!("Mounted {spec} at {}", dest.display()));
-    Ok(())
-}
-
-/// `oak mount` / `oak mount <owner>` — mount every repo the user can see (or
-/// every repo in `owner`'s org when given) under `~/oaktree/<owner>/<repo>`,
-/// each as its own background daemon.
-pub async fn mount_all(remote: &str, owner: Option<&str>) -> Result<()> {
-    let token = token_for(remote);
-    output::info(&format!("Listing repositories on {remote}..."));
-    let mut repos = remote::list_repos(remote, token.as_deref()).await?;
-    if let Some(owner) = owner {
-        repos.retain(|(o, _)| o == owner);
-        if repos.is_empty() {
-            return Err(OakError::Server(format!(
-                "no repositories found for '{owner}' on {remote}"
-            )));
-        }
-    }
-    if repos.is_empty() {
-        output::info("No repositories to mount.");
-        return Ok(());
-    }
-
-    // One Oak Mount app serves every mount on the machine, so check/install it
-    // once up front (macOS only) rather than per-repo.
-    #[cfg(target_os = "macos")]
-    fskit::ensure_mounter_ready().await?;
-
-    let root = oaktree_root()?;
-    output::info(&format!(
-        "Mounting {} repo(s) under {}...",
-        repos.len(),
-        root.display()
-    ));
-
-    let mut mounted = 0usize;
-    let mut skipped = 0usize;
-    let mut failed: Vec<(String, String)> = Vec::new();
-    for (o, repo) in &repos {
-        let dest = root.join(o).join(repo);
-        let spec = format!("{o}/{repo}");
-        // Skip only live mounts; stale registrations are respawned/remounted
-        // by `spawn_detached`.
-        if spawn::plan_spawn(&dest)? == spawn::SpawnPlan::AlreadyLive {
-            skipped += 1;
-            continue;
-        }
-        match spawn::spawn_detached(remote, &spec, &dest) {
-            Ok(()) => {
-                mounted += 1;
-                output::item(&format!("{spec} -> {}", dest.display()));
-            }
-            Err(e) => failed.push((spec, e.to_string())),
-        }
-    }
-
-    output::success(&format!(
-        "Mounted {mounted}, skipped {skipped} (already mounted), failed {}.",
-        failed.len()
-    ));
-    for (spec, err) in &failed {
-        output::warning(&format!("{spec}: {err}"));
-    }
-    output::info(&format!("Explore your repos under {}", root.display()));
     Ok(())
 }
 
@@ -3027,7 +2964,7 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
 }
 
 /// `oak mount end` with no dest — tear down every mount under `~/oaktree`.
-/// The counterpart to a bare `oak mount`: one call cleans up the whole tree.
+/// One call cleans up the whole tree.
 pub fn end_all(force: bool) -> Result<()> {
     let root = oaktree_root()?;
     // The index stores canonical, absolute paths; canonicalize the root the
