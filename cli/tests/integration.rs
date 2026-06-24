@@ -8,7 +8,10 @@ use std::path::Path;
 use std::process::Command;
 
 use oak_cli::commands::switch::WorktreePolicy;
-use oak_core::{hash_bytes, ChangeType, Hash, Manifest, MetadataKey};
+use oak_core::{
+    hash_bytes, ChangeType, Commit, FileMode, Hash, Manifest, MetadataKey, Tree, TreeEntry,
+    TreeEntryKind,
+};
 use oak_core::{Repository, SqliteRepository};
 use serde_json::json;
 use tempfile::TempDir;
@@ -1520,7 +1523,28 @@ async fn test_switch_create_without_name_fetches_remote_main_when_not_recently_c
 
     let remote_content = b"remote main\n".to_vec();
     let remote_blob = oak_core::Blob::new(remote_content.clone());
-    let remote_head = oak_core::hash_bytes(b"remote main head");
+    let remote_tree = Tree::new(vec![TreeEntry {
+        name: "remote.txt".to_string(),
+        kind: TreeEntryKind::Blob,
+        hash: remote_blob.hash.clone(),
+        mode: FileMode::Regular,
+    }])
+    .unwrap();
+    let remote_manifest_hash = remote_tree.hash.clone();
+    let remote_timestamp = chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap();
+    let remote_commit = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        remote_manifest_hash.clone(),
+        "<remote>".to_string(),
+        None,
+        Vec::new(),
+        remote_timestamp,
+    )
+    .unwrap();
+    let remote_head = remote_commit.hash.clone();
+    let remote_tree_wire = oak_core::protocol::tree_to_wire(&remote_tree);
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -1528,17 +1552,6 @@ async fn test_switch_create_without_name_fetches_remote_main_when_not_recently_c
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "head": remote_head.as_str()
         })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/oak/oak/tree/{}", remote_head.as_str())))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "name": "remote.txt",
-            "path": "remote.txt",
-            "kind": "blob",
-            "blob_hash": remote_blob.hash.as_str()
-        }])))
         .expect(1)
         .mount(&server)
         .await;
@@ -1556,7 +1569,16 @@ async fn test_switch_create_without_name_fetches_remote_main_when_not_recently_c
     Mock::given(method("POST"))
         .and(path("/api/oak/oak/commits/info"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "commits": []
+            "commits": [{
+                "hash": remote_head.as_str(),
+                "branch_name": "main",
+                "parent_hash": null,
+                "manifest_hash": remote_manifest_hash.as_str(),
+                "author": "<remote>",
+                "timestamp": remote_timestamp.to_rfc3339(),
+                "files": []
+            }],
+            "trees": [remote_tree_wire]
         })))
         .expect(1)
         .mount(&server)

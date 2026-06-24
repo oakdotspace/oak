@@ -29,7 +29,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{FileMode, Hash, Tree, TreeEntry, TreeEntryKind};
+use crate::{ChangeType, Commit, FileChange, FileMode, Hash, Tree, TreeEntry, TreeEntryKind};
 
 // ---------------------------------------------------------------------------
 // Repository metadata
@@ -400,12 +400,18 @@ pub fn tree_data_to_core(td: &TreeData) -> Result<Tree, String> {
             "blob" => TreeEntryKind::Blob,
             other => return Err(format!("invalid tree entry kind: {other}")),
         };
-        let mode = match e.mode.as_str() {
-            "executable" => FileMode::Executable,
-            "symlink" => FileMode::Symlink,
-            // "tree" or "regular" or anything else falls back to Regular,
-            // which is also the canonical mode for tree entries.
-            _ => FileMode::Regular,
+        let mode = match (kind, e.mode.as_str()) {
+            (TreeEntryKind::Tree, "tree") => FileMode::Regular,
+            (TreeEntryKind::Blob, "regular") => FileMode::Regular,
+            (TreeEntryKind::Blob, "executable") => FileMode::Executable,
+            (TreeEntryKind::Blob, "symlink") => FileMode::Symlink,
+            _ => {
+                return Err(format!(
+                    "invalid tree entry mode {:?} for kind {}",
+                    e.mode,
+                    e.kind.as_str()
+                ))
+            }
         };
         entries.push(TreeEntry {
             name: e.name.clone(),
@@ -426,6 +432,84 @@ pub fn tree_data_to_core(td: &TreeData) -> Result<Tree, String> {
         ));
     }
     Ok(tree)
+}
+
+fn wire_hash(field: &str, value: &str) -> Result<Hash, String> {
+    Hash::from_hex(value).map_err(|e| format!("invalid {field} hash {value:?}: {e}"))
+}
+
+fn wire_optional_hash(field: &str, value: Option<&String>) -> Result<Option<Hash>, String> {
+    value.map(|s| wire_hash(field, s)).transpose()
+}
+
+fn file_change_data_to_core(f: &FileChangeData, index: usize) -> Result<FileChange, String> {
+    crate::tree::validate_tree_path(&f.path)
+        .map_err(|e| format!("invalid file change #{index} path: {e}"))?;
+    if let Some(old_path) = &f.old_path {
+        crate::tree::validate_tree_path(old_path)
+            .map_err(|e| format!("invalid file change #{index} old_path: {e}"))?;
+    }
+
+    let change_type = match f.change_type.as_str() {
+        "added" => ChangeType::Added,
+        "modified" => ChangeType::Modified,
+        "deleted" => ChangeType::Deleted,
+        "renamed" => ChangeType::Renamed,
+        other => return Err(format!("invalid file change #{index} type: {other}")),
+    };
+
+    Ok(FileChange {
+        path: f.path.clone(),
+        change_type,
+        old_blob_hash: wire_optional_hash("old blob", f.old_blob_hash.as_ref())?,
+        new_blob_hash: wire_optional_hash("new blob", f.new_blob_hash.as_ref())?,
+        old_path: f.old_path.clone(),
+        old_mode: None,
+        new_mode: None,
+    })
+}
+
+/// Convert a wire [`CommitData`] to a core [`Commit`].
+///
+/// The wire claim is untrusted: validate every hash-position string, validate
+/// commit fields through [`Commit::with_timestamp`], recompute the current Oak
+/// commit hash from canonical fields, and reject any payload whose claimed hash
+/// does not match the recomputed value.
+pub fn commit_data_to_core(cd: &CommitData) -> Result<Commit, String> {
+    let claimed_hash = wire_hash("commit", &cd.hash)?;
+    let parent_hash = wire_optional_hash("parent", cd.parent_hash.as_ref())?;
+    let merge_parent_hash = wire_optional_hash("merge parent", cd.merge_parent_hash.as_ref())?;
+    let manifest_hash = wire_hash("manifest", &cd.manifest_hash)?;
+    let timestamp = chrono::DateTime::parse_from_rfc3339(&cd.timestamp)
+        .map_err(|e| format!("invalid commit timestamp {:?}: {e}", cd.timestamp))?
+        .with_timezone(&chrono::Utc);
+    let files: Vec<FileChange> = cd
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| file_change_data_to_core(f, i))
+        .collect::<Result<_, _>>()?;
+
+    let commit = Commit::with_timestamp(
+        cd.branch_name.clone(),
+        parent_hash,
+        merge_parent_hash,
+        manifest_hash,
+        cd.author.clone(),
+        cd.message.clone(),
+        files,
+        timestamp,
+    )
+    .map_err(|e| e.to_string())?;
+
+    if commit.hash != claimed_hash {
+        return Err(format!(
+            "commit hash mismatch: peer claimed {}, canonical fields hash to {}",
+            cd.hash, commit.hash
+        ));
+    }
+
+    Ok(commit)
 }
 
 /// Convert a core [`Tree`] to wire [`TreeData`].
@@ -506,5 +590,111 @@ mod tests {
         let back = tree_data_to_core(&wire).expect("order must not affect validity");
         assert_eq!(back.hash, tree.hash);
         assert_eq!(back.entries[0].name, "a.txt");
+    }
+
+    #[test]
+    fn tree_data_to_core_rejects_invalid_mode() {
+        let tree = sample_tree();
+        let mut wire = tree_to_wire(&tree);
+        wire.entries[0].mode = "mystery".to_string();
+        let err = tree_data_to_core(&wire).expect_err("invalid mode must be rejected");
+        assert!(
+            err.contains("invalid tree entry mode"),
+            "unexpected error: {err}"
+        );
+    }
+
+    fn commit_to_wire(commit: &Commit) -> CommitData {
+        CommitData {
+            hash: commit.hash.to_string(),
+            branch_name: commit.branch_name.clone(),
+            parent_hash: commit.parent_hash.as_ref().map(|h| h.to_string()),
+            merge_parent_hash: commit.merge_parent_hash.as_ref().map(|h| h.to_string()),
+            manifest_hash: commit.manifest_hash.to_string(),
+            author: commit.author.clone(),
+            message: commit.message.clone(),
+            timestamp: commit.timestamp.to_rfc3339(),
+            files: commit
+                .files
+                .iter()
+                .map(|f| FileChangeData {
+                    path: f.path.clone(),
+                    change_type: match f.change_type {
+                        ChangeType::Added => "added".to_string(),
+                        ChangeType::Modified => "modified".to_string(),
+                        ChangeType::Deleted => "deleted".to_string(),
+                        ChangeType::Renamed => "renamed".to_string(),
+                    },
+                    old_blob_hash: f.old_blob_hash.as_ref().map(|h| h.to_string()),
+                    new_blob_hash: f.new_blob_hash.as_ref().map(|h| h.to_string()),
+                    old_path: f.old_path.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn sample_commit() -> CommitData {
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-06-24T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let commit = Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            Tree::empty_hash(),
+            "tester".to_string(),
+            None,
+            vec![FileChange {
+                path: "src/lib.rs".to_string(),
+                change_type: ChangeType::Modified,
+                old_blob_hash: Some(Hash::from_hex(&"11".repeat(32)).unwrap()),
+                new_blob_hash: Some(Hash::from_hex(&"22".repeat(32)).unwrap()),
+                old_path: None,
+                old_mode: None,
+                new_mode: None,
+            }],
+            timestamp,
+        )
+        .unwrap();
+        commit_to_wire(&commit)
+    }
+
+    #[test]
+    fn commit_data_to_core_round_trips_valid_commit() {
+        let wire = sample_commit();
+        let commit = commit_data_to_core(&wire).expect("valid commit must convert");
+        assert_eq!(commit.hash.to_string(), wire.hash);
+        assert_eq!(commit.branch_name, "main");
+        assert_eq!(commit.files.len(), 1);
+    }
+
+    #[test]
+    fn commit_data_to_core_rejects_hash_mismatch() {
+        let mut wire = sample_commit();
+        wire.hash = "99".repeat(32);
+        let err = commit_data_to_core(&wire).expect_err("tampered commit hash must be rejected");
+        assert!(
+            err.contains("commit hash mismatch"),
+            "expected a commit hash mismatch, got: {err}"
+        );
+    }
+
+    #[test]
+    fn commit_data_to_core_rejects_invalid_hash_fields_and_change_types() {
+        let mut wire = sample_commit();
+        wire.parent_hash = Some("not-a-hash".to_string());
+        let err = commit_data_to_core(&wire).expect_err("invalid parent hash must be rejected");
+        assert!(
+            err.contains("invalid parent hash"),
+            "unexpected error: {err}"
+        );
+
+        let mut wire = sample_commit();
+        wire.files[0].change_type = "rewritten".to_string();
+        let err = commit_data_to_core(&wire).expect_err("invalid change type must be rejected");
+        assert!(
+            err.contains("invalid file change #0 type"),
+            "unexpected error: {err}"
+        );
     }
 }

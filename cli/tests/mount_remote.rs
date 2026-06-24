@@ -165,43 +165,55 @@ async fn fetch_blob_sizes_empty_input_is_noop() {
 
 #[tokio::test]
 async fn fetch_commit_into_cache_stores_commit_and_manifest() {
-    use oak_core::Hash;
+    use oak_core::{Commit, FileMode, Hash, Tree, TreeEntry, TreeEntryKind};
     use oak_core::{Repository, SqliteRepository};
     use tempfile::TempDir;
 
     let server = MockServer::start().await;
-    // Full-length hex: tree entries and hash-position wire fields are
-    // validated as real hashes now, so abbreviated placeholders are rejected.
-    let commit_hash = "deadbeef".repeat(8);
-    let manifest_hash = "abcd1234".repeat(8);
-    let blob_hash = "f00f".repeat(16);
+    let blob_hash = Hash::from_hex(&"f00f".repeat(16)).unwrap();
+    let tree = Tree::new(vec![TreeEntry {
+        name: "README.md".to_string(),
+        kind: TreeEntryKind::Blob,
+        hash: blob_hash.clone(),
+        mode: FileMode::Regular,
+    }])
+    .unwrap();
+    let manifest_hash = tree.hash.clone();
+    let timestamp = chrono::DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let commit_hash = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        manifest_hash.clone(),
+        "alice".to_string(),
+        Some("initial".to_string()),
+        Vec::new(),
+        timestamp,
+    )
+    .unwrap()
+    .hash;
+    let tree_wire = oak_core::protocol::tree_to_wire(&tree);
 
     Mock::given(method("POST"))
         .and(path("/api/oak/myrepo/commits/info"))
-        .and(body_partial_json(json!({"hashes": [&commit_hash]})))
+        .and(body_partial_json(json!({"hashes": [commit_hash.as_str()]})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "commits": [{
-                "hash": commit_hash,
+                "hash": commit_hash.as_str(),
                 "branch_name": "main",
                 "parent_hash": null,
-                "manifest_hash": manifest_hash,
+                "manifest_hash": manifest_hash.as_str(),
                 "author": "alice",
                 "message": "initial",
-                "timestamp": "2026-04-01T12:00:00Z",
+                "timestamp": timestamp.to_rfc3339(),
                 "files": []
             }],
             // Server response shape switched from `manifests:` (flat
             // path -> blob list) to `trees:` (per-directory entries with
             // kind/mode). See `oak_server::api::repos::TreeData`.
-            "trees": [{
-                "hash": manifest_hash,
-                "entries": [{
-                    "name": "README.md",
-                    "kind": "blob",
-                    "hash": blob_hash,
-                    "mode": "regular"
-                }]
-            }]
+            "trees": [tree_wire]
         })))
         .expect(1)
         .mount(&server)
@@ -218,7 +230,7 @@ async fn fetch_commit_into_cache_stores_commit_and_manifest() {
         .store_branch(&oak_core::Branch::new("main".into(), None, None))
         .unwrap();
 
-    let head = Hash(commit_hash.clone());
+    let head = commit_hash.clone();
     remote::fetch_commit_into_cache(&cache, &server.uri(), "oak", "myrepo", &head, None)
         .await
         .expect("should populate cache");
@@ -227,7 +239,7 @@ async fn fetch_commit_into_cache_stores_commit_and_manifest() {
     // blobs (mount only fetches blobs lazily).
     let commit = cache.get_commit(&head).unwrap().expect("commit stored");
     assert_eq!(commit.message, Some("initial".to_string()));
-    assert_eq!(commit.manifest_hash.as_str(), manifest_hash);
+    assert_eq!(commit.manifest_hash, manifest_hash);
 
     let manifest = cache
         .get_manifest(&commit.manifest_hash)
@@ -235,10 +247,10 @@ async fn fetch_commit_into_cache_stores_commit_and_manifest() {
         .expect("manifest stored");
     assert_eq!(manifest.entries.len(), 1);
     assert_eq!(manifest.entries[0].path, "README.md");
-    assert_eq!(manifest.entries[0].blob_hash.as_str(), blob_hash);
+    assert_eq!(manifest.entries[0].blob_hash, blob_hash);
 
     assert!(
-        cache.get_blob(&Hash(blob_hash)).unwrap().is_none(),
+        cache.get_blob(&blob_hash).unwrap().is_none(),
         "blob should NOT be downloaded by fetch_commit_into_cache"
     );
 }

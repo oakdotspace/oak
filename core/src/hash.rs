@@ -13,6 +13,8 @@ pub enum HashKind {
     /// 32-byte SHA-256 (git's sha256 object format, 64 hex chars).
     /// Indistinguishable from BLAKE3 by length alone — backends disambiguate by context.
     GitSha256,
+    /// Not a recognized canonical hash length.
+    Unknown,
 }
 
 /// A content hash. The underlying algorithm depends on the backend that produced it:
@@ -42,7 +44,13 @@ impl Hash {
 
     /// Get a short version of the hash (first 12 characters)
     pub fn short(&self) -> &str {
-        &self.0[..12.min(self.0.len())]
+        let end = self
+            .0
+            .char_indices()
+            .map(|(idx, _)| idx)
+            .nth(12)
+            .unwrap_or(self.0.len());
+        &self.0[..end]
     }
 
     /// Best-effort algorithm identification from hex length.
@@ -52,7 +60,8 @@ impl Hash {
     pub fn kind(&self) -> HashKind {
         match self.0.len() {
             40 => HashKind::GitSha1,
-            _ => HashKind::Blake3,
+            64 => HashKind::Blake3,
+            _ => HashKind::Unknown,
         }
     }
 }
@@ -153,6 +162,17 @@ mod tests {
     fn test_hash_short() {
         let hash = hash_bytes(b"test");
         assert_eq!(hash.short().len(), 12);
+    }
+
+    #[test]
+    fn test_hash_short_handles_non_ascii_without_panicking() {
+        let hash = Hash("é".repeat(20));
+        assert_eq!(hash.short(), "éééééééééééé");
+    }
+
+    #[test]
+    fn test_hash_kind_reports_unknown_length() {
+        assert_eq!(Hash("abc".to_string()).kind(), HashKind::Unknown);
     }
 
     #[test]

@@ -605,7 +605,7 @@ fn conflict_take_ours_rewrites_checkout_marker_file() {
 }
 
 #[test]
-fn conflict_take_ours_uses_recorded_blob_when_content_contains_separator_line() {
+fn conflict_take_ours_errors_when_content_contains_ambiguous_separator_line() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
@@ -623,27 +623,24 @@ fn conflict_take_ours_uses_recorded_blob_when_content_contains_separator_line() 
     )
     .unwrap();
 
+    let before = std::fs::read_to_string(dir.join("tracked.txt")).unwrap();
     let out = oak(dir, &["conflict", "take", "tracked.txt", "--ours"]);
 
-    assert!(
-        out.status.success(),
-        "command failed\nstdout:\n{}\nstderr:\n{}",
-        stdout(&out),
-        stderr(&out)
-    );
-    assert!(
-        stderr(&out).contains("Re-derived 'tracked.txt' from recorded conflict state"),
-        "expected recorded-state fallback warning, got stderr:\n{}",
-        stderr(&out)
-    );
+    assert!(!out.status.success());
     assert_eq!(
         std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
-        ours
+        before,
+        "malformed marker file must not be overwritten"
+    );
+    assert!(
+        stderr(&out).contains("malformed conflict markers"),
+        "expected malformed marker error, got stderr:\n{}",
+        stderr(&out)
     );
 }
 
 #[test]
-fn conflict_take_ours_uses_recorded_blob_when_content_contains_theirs_marker_line() {
+fn conflict_take_ours_json_errors_when_content_contains_ambiguous_theirs_marker_line() {
     let temp = fixture_repo();
     let dir = temp.path();
     let base = seed_local_main_from_current_head(dir);
@@ -661,22 +658,26 @@ fn conflict_take_ours_uses_recorded_blob_when_content_contains_theirs_marker_lin
     )
     .unwrap();
 
-    let out = oak(dir, &["conflict", "take", "tracked.txt", "--ours"]);
+    let before = std::fs::read_to_string(dir.join("tracked.txt")).unwrap();
+    let out = oak(
+        dir,
+        &["conflict", "take", "tracked.txt", "--ours", "--json"],
+    );
 
-    assert!(
-        out.status.success(),
-        "command failed\nstdout:\n{}\nstderr:\n{}",
-        stdout(&out),
-        stderr(&out)
-    );
-    assert!(
-        stderr(&out).contains("Re-derived 'tracked.txt' from recorded conflict state"),
-        "expected recorded-state fallback warning, got stderr:\n{}",
-        stderr(&out)
-    );
+    assert!(!out.status.success());
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be JSON");
+    assert_eq!(json["schema_version"], 1);
     assert_eq!(
         std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
-        ours
+        before,
+        "malformed marker file must not be overwritten"
+    );
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("malformed conflict markers"),
+        "{json}"
     );
 }
 

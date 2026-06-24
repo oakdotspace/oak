@@ -1,10 +1,8 @@
 use std::fs;
 use std::path::Path;
 
-use oak_core::{
-    Branch, BranchStatus, ChangeType, Commit, FileChange, FileMode, Hash, ManifestEntry,
-    MetadataKey, OakError, Result,
-};
+use oak_core::protocol::{BranchPullData, PullResponse};
+use oak_core::{Branch, BranchStatus, Hash, ManifestEntry, MetadataKey, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 use serde::Deserialize;
 
@@ -24,75 +22,6 @@ struct RepoInfo {
     head: Option<String>,
     owner: Option<String>,
     updated_at: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[allow(dead_code)]
-struct PullResponse {
-    head: Option<String>,
-    branch: Option<BranchPullData>,
-    #[serde(default)]
-    branches: Vec<BranchPullData>,
-    commits: Vec<CommitData>,
-    blobs: Vec<BlobData>,
-    #[serde(default)]
-    trees: Vec<TreeData>,
-}
-
-#[derive(Deserialize)]
-struct BranchPullData {
-    name: String,
-    description: Option<String>,
-    parent_branch: Option<String>,
-    status: String,
-    created_at: String,
-    #[serde(default)]
-    close_reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CommitData {
-    hash: String,
-    branch_name: String,
-    parent_hash: Option<String>,
-    #[serde(default)]
-    merge_parent_hash: Option<String>,
-    manifest_hash: String,
-    author: String,
-    // Nullable on the wire: only present for main-branch squash-merges,
-    // where it carries the merged branch's description.
-    #[serde(default)]
-    message: Option<String>,
-    timestamp: String,
-    files: Vec<FileChangeData>,
-}
-
-#[derive(Deserialize)]
-struct FileChangeData {
-    path: String,
-    change_type: String,
-    old_blob_hash: Option<String>,
-    new_blob_hash: Option<String>,
-    #[serde(default)]
-    old_path: Option<String>,
-}
-
-// Wire-format blob entry. Same struct used by `oak pull` — keeps both
-// flows on a single chunked-fetch path (see `pull::fetch_and_store_blobs`).
-use super::pull::BlobData;
-
-#[derive(Deserialize)]
-struct TreeData {
-    hash: String,
-    entries: Vec<TreeEntryData>,
-}
-
-#[derive(Deserialize)]
-struct TreeEntryData {
-    name: String,
-    kind: String,
-    hash: String,
-    mode: String,
 }
 
 /// Format a relative time string from an RFC3339 timestamp
@@ -721,33 +650,7 @@ async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) 
 
     // Store tree objects
     for tree_data in &pull_resp.trees {
-        let mut entries = Vec::with_capacity(tree_data.entries.len());
-        for e in &tree_data.entries {
-            let kind = match e.kind.as_str() {
-                "tree" => oak_core::TreeEntryKind::Tree,
-                "blob" => oak_core::TreeEntryKind::Blob,
-                other => {
-                    return Err(OakError::Server(format!(
-                        "invalid tree entry kind from server: {other}"
-                    )))
-                }
-            };
-            let mode = match e.mode.as_str() {
-                "executable" => FileMode::Executable,
-                "symlink" => FileMode::Symlink,
-                _ => FileMode::Regular,
-            };
-            entries.push(oak_core::TreeEntry {
-                name: e.name.clone(),
-                kind,
-                hash: Hash(e.hash.clone()),
-                mode,
-            });
-        }
-        let tree = oak_core::Tree {
-            hash: Hash(tree_data.hash.clone()),
-            entries,
-        };
+        let tree = super::pull::wire_to_core_tree(tree_data)?;
         repo.store_tree(&tree)?;
         rows_since_flush += 1;
         if rows_since_flush >= BULK_FLUSH_ROWS {
@@ -818,40 +721,7 @@ async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) 
     let mut branch_heads: std::collections::HashMap<String, Hash> =
         std::collections::HashMap::new();
     for commit_data in &pull_resp.commits {
-        let files: Vec<FileChange> = commit_data
-            .files
-            .iter()
-            .map(|f| FileChange {
-                path: f.path.clone(),
-                change_type: match f.change_type.as_str() {
-                    "added" => ChangeType::Added,
-                    "deleted" => ChangeType::Deleted,
-                    "renamed" => ChangeType::Renamed,
-                    _ => ChangeType::Modified,
-                },
-                old_blob_hash: f.old_blob_hash.clone().map(Hash),
-                new_blob_hash: f.new_blob_hash.clone().map(Hash),
-                old_path: f.old_path.clone(),
-                old_mode: None,
-                new_mode: None,
-            })
-            .collect();
-
-        let timestamp = chrono::DateTime::parse_from_rfc3339(&commit_data.timestamp)
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .with_timezone(&chrono::Utc);
-
-        let commit = Commit {
-            hash: Hash(commit_data.hash.clone()),
-            branch_name: commit_data.branch_name.clone(),
-            parent_hash: commit_data.parent_hash.clone().map(Hash),
-            merge_parent_hash: commit_data.merge_parent_hash.clone().map(Hash),
-            manifest_hash: Hash(commit_data.manifest_hash.clone()),
-            author: commit_data.author.clone(),
-            message: commit_data.message.clone(),
-            timestamp,
-            files,
-        };
+        let commit = super::pull::commit_from_pull_data(commit_data)?;
 
         // Track latest commit per branch (last one written wins, list is ASC order)
         branch_heads.insert(commit.branch_name.clone(), commit.hash.clone());
@@ -868,6 +738,15 @@ async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) 
     // Set branch heads for every branch we received commits for
     for (branch_name, head_hash) in &branch_heads {
         repo.set_branch_head(branch_name, head_hash)?;
+    }
+    if let Some((branch_name, head_hash)) = super::pull::response_head_for_branch(pull_resp, None)?
+    {
+        if repo.get_commit(&head_hash)?.is_none() {
+            return Err(OakError::Server(format!(
+                "response head for branch '{branch_name}' points at missing commit {head_hash}"
+            )));
+        }
+        repo.set_branch_head(&branch_name, &head_hash)?;
     }
 
     bulk.commit()?;
@@ -931,8 +810,7 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
                 )));
             }
         };
-        fs::write(&write_path, &blob.content)?;
-        crate::file_permissions::apply_file_permissions(&write_path, entry.mode)?;
+        crate::materialize::materialize_path(&write_path, entry.mode, &blob.content)?;
         write_pb.inc(1);
     }
     write_pb.finish_and_clear();

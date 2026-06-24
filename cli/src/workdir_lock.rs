@@ -2,7 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use oak_core::{OakError, Result};
 
@@ -41,12 +41,14 @@ impl WorkdirLock {
                     return Ok(WorkdirLock { lock_path });
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if lock_is_stale(&lock_path)? {
-                        match fs::remove_file(&lock_path) {
-                            Ok(()) => continue,
-                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                            Err(e) => return Err(OakError::Io(e)),
+                    if let Some(snapshot) = stale_lock_snapshot(&lock_path)? {
+                        if remove_if_unchanged(&lock_path, &snapshot)? {
+                            continue;
                         }
+                        // Another process changed the lock while we were
+                        // reaping a stale one. Loop so create_new gets the
+                        // first chance to prove whether it still exists.
+                        continue;
                     }
                     return Err(OakError::RepoLocked);
                 }
@@ -83,20 +85,83 @@ impl Drop for WorkdirLock {
     }
 }
 
-fn lock_is_stale(lock_path: &Path) -> Result<bool> {
+#[derive(Debug)]
+struct LockSnapshot {
+    contents: String,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn stale_lock_snapshot(lock_path: &Path) -> Result<Option<LockSnapshot>> {
+    let meta = match fs::metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(Some(LockSnapshot {
+                contents: String::new(),
+                len: 0,
+                modified: None,
+            }))
+        }
+        Err(e) => return Err(OakError::Io(e)),
+    };
+    let contents = match fs::read_to_string(lock_path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(Some(LockSnapshot {
+                contents: String::new(),
+                len: 0,
+                modified: None,
+            }))
+        }
+        Err(e) => return Err(OakError::Io(e)),
+    };
+    let Ok(pid) = contents.trim().parse::<u32>() else {
+        let snapshot = LockSnapshot {
+            contents,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        // Another process may have atomically created the lockfile but not
+        // written its PID yet. Treat malformed contents as locked rather than
+        // deleting a live contender's lock; only reclaim it after it is old
+        // enough to be a crashed partial acquisition.
+        return Ok(lock_age(lock_path)
+            .is_some_and(|age| age > Duration::from_secs(30))
+            .then_some(snapshot));
+    };
+    let snapshot = LockSnapshot {
+        contents,
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    };
+    Ok((!is_process_alive(pid)).then_some(snapshot))
+}
+
+fn remove_if_unchanged(lock_path: &Path, snapshot: &LockSnapshot) -> Result<bool> {
+    if snapshot.modified.is_none() && snapshot.contents.is_empty() {
+        return Ok(true);
+    }
+    let meta = match fs::metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(OakError::Io(e)),
+    };
     let contents = match fs::read_to_string(lock_path) {
         Ok(contents) => contents,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(OakError::Io(e)),
     };
-    let Ok(pid) = contents.trim().parse::<u32>() else {
-        // Another process may have atomically created the lockfile but not
-        // written its PID yet. Treat malformed contents as locked rather than
-        // deleting a live contender's lock; only reclaim it after it is old
-        // enough to be a crashed partial acquisition.
-        return Ok(lock_age(lock_path).is_some_and(|age| age > Duration::from_secs(30)));
-    };
-    Ok(!is_process_alive(pid))
+    if contents != snapshot.contents
+        || meta.len() != snapshot.len
+        || meta.modified().ok() != snapshot.modified
+    {
+        return Ok(false);
+    }
+    match fs::remove_file(lock_path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(OakError::Io(e)),
+    }
 }
 
 fn lock_age(lock_path: &Path) -> Option<Duration> {
@@ -126,8 +191,9 @@ fn is_process_alive(pid: u32) -> bool {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
-        // Conservative: assume stale on unknown platforms
-        false
+        // Fail safe where we do not have a real liveness probe: keep the lock
+        // rather than allowing concurrent working-tree writers.
+        true
     }
 }
 

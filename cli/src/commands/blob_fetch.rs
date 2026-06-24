@@ -22,10 +22,8 @@
 
 use std::sync::Arc;
 
-use oak_core::{
-    reassemble_chunks, Blob, ChangeType, ChunkInfo, Commit, FileChange, FileMode, Hash, OakError,
-    Result,
-};
+use oak_core::protocol::{CommitData, TreeData};
+use oak_core::{reassemble_chunks, Blob, ChunkInfo, Hash, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -107,49 +105,6 @@ struct CommitInfoRequest<'a> {
 }
 
 #[derive(Deserialize)]
-struct FileChangeData {
-    path: String,
-    change_type: String,
-    #[serde(default)]
-    old_blob_hash: Option<String>,
-    #[serde(default)]
-    new_blob_hash: Option<String>,
-    #[serde(default)]
-    old_path: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CommitData {
-    hash: String,
-    branch_name: String,
-    #[serde(default)]
-    parent_hash: Option<String>,
-    #[serde(default)]
-    merge_parent_hash: Option<String>,
-    manifest_hash: String,
-    author: String,
-    #[serde(default)]
-    message: Option<String>,
-    timestamp: String,
-    #[serde(default)]
-    files: Vec<FileChangeData>,
-}
-
-#[derive(Deserialize)]
-struct TreeEntryData {
-    name: String,
-    kind: String,
-    hash: String,
-    mode: String,
-}
-
-#[derive(Deserialize)]
-struct TreeData {
-    hash: String,
-    entries: Vec<TreeEntryData>,
-}
-
-#[derive(Deserialize)]
 struct CommitInfoResponse {
     commits: Vec<CommitData>,
     #[serde(default)]
@@ -221,70 +176,15 @@ pub async fn ensure_commits_local(
     }
 
     // Store tree objects first — commits reference the root tree by hash.
-    for tree_data in info.trees {
-        let mut entries = Vec::with_capacity(tree_data.entries.len());
-        for e in tree_data.entries {
-            let kind = match e.kind.as_str() {
-                "tree" => oak_core::TreeEntryKind::Tree,
-                "blob" => oak_core::TreeEntryKind::Blob,
-                other => {
-                    return Err(OakError::Server(format!(
-                        "invalid tree entry kind from server: {other}"
-                    )))
-                }
-            };
-            let mode = match e.mode.as_str() {
-                "executable" => FileMode::Executable,
-                "symlink" => FileMode::Symlink,
-                _ => FileMode::Regular,
-            };
-            entries.push(oak_core::TreeEntry {
-                name: e.name,
-                kind,
-                hash: Hash(e.hash),
-                mode,
-            });
-        }
-        let tree = oak_core::Tree {
-            hash: Hash(tree_data.hash),
-            entries,
-        };
+    for tree_data in &info.trees {
+        let tree = oak_core::protocol::tree_data_to_core(tree_data)
+            .map_err(|e| OakError::Server(format!("invalid tree object from server: {e}")))?;
         repo.store_tree(&tree)?;
     }
 
-    for commit_data in info.commits {
-        let timestamp = chrono::DateTime::parse_from_rfc3339(&commit_data.timestamp)
-            .map_err(|e| OakError::Config(format!("invalid commit timestamp: {e}")))?
-            .with_timezone(&chrono::Utc);
-        let files: Vec<FileChange> = commit_data
-            .files
-            .into_iter()
-            .map(|f| FileChange {
-                path: f.path,
-                change_type: match f.change_type.as_str() {
-                    "modified" => ChangeType::Modified,
-                    "deleted" => ChangeType::Deleted,
-                    "renamed" => ChangeType::Renamed,
-                    _ => ChangeType::Added,
-                },
-                old_blob_hash: f.old_blob_hash.map(Hash),
-                new_blob_hash: f.new_blob_hash.map(Hash),
-                old_path: f.old_path,
-                old_mode: None,
-                new_mode: None,
-            })
-            .collect();
-        let commit = Commit {
-            hash: Hash(commit_data.hash),
-            branch_name: commit_data.branch_name,
-            parent_hash: commit_data.parent_hash.map(Hash),
-            merge_parent_hash: commit_data.merge_parent_hash.map(Hash),
-            manifest_hash: Hash(commit_data.manifest_hash),
-            author: commit_data.author,
-            message: commit_data.message,
-            timestamp,
-            files,
-        };
+    for commit_data in &info.commits {
+        let commit = oak_core::protocol::commit_data_to_core(commit_data)
+            .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?;
         repo.store_commit(&commit)?;
     }
 

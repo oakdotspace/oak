@@ -509,15 +509,22 @@ pub fn clear_sync_state(state_dir: &Path) -> Result<()> {
 }
 
 /// Map an in-mount logical path (e.g. `src/main.rs`) to the overlay file name.
-/// We flatten with `/` → `__` so the overlay dir stays one level deep, which
-/// makes the rename/delete bookkeeping much simpler than mirroring the tree.
+/// Keep the overlay dir one level deep, but make the mapping injective: a plain
+/// slash-flattening scheme aliases paths such as `a/b` and `a__b`.
 pub fn overlay_filename_for(path: &str) -> String {
-    let mut s = String::with_capacity(path.len());
-    for ch in path.chars() {
-        match ch {
-            '/' => s.push_str("__"),
-            '\\' => s.push_str("__"),
-            _ => s.push(ch),
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut s = String::with_capacity(path.len() + 2);
+    s.push_str("p_");
+    for &b in path.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' => {
+                s.push(char::from(b));
+            }
+            _ => {
+                s.push('%');
+                s.push(char::from(HEX[(b >> 4) as usize]));
+                s.push(char::from(HEX[(b & 0x0f) as usize]));
+            }
         }
     }
     s
@@ -530,14 +537,18 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn overlay_filename_flattens_slashes() {
-        assert_eq!(overlay_filename_for("foo.rs"), "foo.rs");
-        assert_eq!(overlay_filename_for("src/foo.rs"), "src__foo.rs");
-        assert_eq!(overlay_filename_for("a/b/c/file.txt"), "a__b__c__file.txt");
-        assert_eq!(overlay_filename_for(""), "");
-        // Backslash also flattened (defensive — we don't expect Windows
-        // paths to flow into here, but the function shouldn't blow up).
-        assert_eq!(overlay_filename_for("a\\b\\c"), "a__b__c");
+    fn overlay_filename_is_injective_for_separator_like_paths() {
+        assert_eq!(overlay_filename_for("foo.rs"), "p_foo.rs");
+        assert_eq!(overlay_filename_for("src/foo.rs"), "p_src%2Ffoo.rs");
+        assert_eq!(
+            overlay_filename_for("a/b/c/file.txt"),
+            "p_a%2Fb%2Fc%2Ffile.txt"
+        );
+        assert_eq!(overlay_filename_for(""), "p_");
+        // Backslash is escaped too (defensive — we don't expect Windows paths
+        // to flow into here, but it must not alias slash or literal "__").
+        assert_eq!(overlay_filename_for("a\\b\\c"), "p_a%5Cb%5Cc");
+        assert_ne!(overlay_filename_for("a/b"), overlay_filename_for("a__b"));
     }
 
     #[test]

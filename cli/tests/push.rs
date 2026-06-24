@@ -1,8 +1,8 @@
 use chrono::Utc;
 use oak_cli::output;
 use oak_core::{
-    Branch, ChangeType, FileChange, FileMode, ManifestEntry, MetadataKey, OakError, Repository,
-    SqliteRepository,
+    Branch, ChangeType, Commit, FileChange, FileMode, ManifestEntry, MetadataKey, OakError,
+    Repository, SqliteRepository,
 };
 use tempfile::TempDir;
 use wiremock::matchers::{body_json, method, path};
@@ -447,22 +447,34 @@ async fn push_self_heals_when_remote_head_is_a_moved_seed() {
             .iter()
             .map(|t| serde_json::to_value(oak_core::protocol::tree_to_wire(t)).unwrap())
             .collect();
-        (root.to_string(), wire)
+        (root, wire)
     };
-    let seed: String = "a1".repeat(32);
+    let seed_timestamp = chrono::DateTime::from_timestamp(1_700_001_000, 0).unwrap();
+    let seed = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        root.clone(),
+        "<remote>".to_string(),
+        Some("merged something else".to_string()),
+        Vec::new(),
+        seed_timestamp,
+    )
+    .unwrap()
+    .hash;
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/oak/oak"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": seed
+            "head": seed.as_str()
         })))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path(format!("/api/oak/oak/branches/{branch_name}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": seed
+            "head": seed.as_str()
         })))
         .mount(&server)
         .await;
@@ -471,13 +483,13 @@ async fn push_self_heals_when_remote_head_is_a_moved_seed() {
         .and(path("/api/oak/oak/commits/info"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "commits": [{
-                "hash": seed,
+                "hash": seed.as_str(),
                 "branch_name": "main",
                 "parent_hash": null,
-                "manifest_hash": root,
+                "manifest_hash": root.as_str(),
                 "author": "<remote>",
                 "message": "merged something else",
-                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "timestamp": seed_timestamp.to_rfc3339(),
                 "files": []
             }],
             "trees": wire_trees
@@ -562,7 +574,7 @@ async fn push_self_heals_when_remote_head_is_a_moved_seed() {
     let commit = repo.get_commit(&new_head).unwrap().unwrap();
     assert_eq!(
         commit.parent_hash.as_ref().map(|h| h.to_string()),
-        Some(seed.clone())
+        Some(seed.to_string())
     );
     assert_eq!(commit.merge_parent_hash, Some(old_tip.clone()));
     assert!(repo.get_commit(&old_tip).unwrap().is_some());
@@ -576,7 +588,7 @@ async fn push_self_heals_when_remote_head_is_a_moved_seed() {
     // Canonical main: the moved seed is recorded under the server's hash.
     assert_eq!(
         repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
-        Some(seed)
+        Some(seed.to_string())
     );
 }
 
@@ -663,32 +675,32 @@ async fn push_self_heals_when_seed_is_already_ingested_but_not_ancestor() {
 
     // The moved seed, already fully materialized locally (commit row +
     // empty tree) — exactly what a deferred self-heal leaves behind.
-    let seed: String = "a1".repeat(32);
-    repo.store_commit(&oak_core::Commit {
-        hash: oak_core::Hash(seed.clone()),
-        branch_name: "main".to_string(),
-        parent_hash: None,
-        merge_parent_hash: None,
-        manifest_hash: oak_core::Tree::empty_hash(),
-        author: "<remote>".to_string(),
-        message: None,
-        timestamp: Utc::now(),
-        files: Vec::new(),
-    })
+    let seed_timestamp = chrono::DateTime::from_timestamp(1_700_001_100, 0).unwrap();
+    let seed = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        oak_core::Tree::empty_hash(),
+        "<remote>".to_string(),
+        None,
+        Vec::new(),
+        seed_timestamp,
+    )
     .unwrap();
+    repo.store_commit(&seed).unwrap();
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/oak/oak"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": seed
+            "head": seed.hash.as_str()
         })))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path(format!("/api/oak/oak/branches/{branch_name}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": seed
+            "head": seed.hash.as_str()
         })))
         .mount(&server)
         .await;
@@ -726,7 +738,7 @@ async fn push_self_heals_when_seed_is_already_ingested_but_not_ancestor() {
     let commit = repo.get_commit(&new_head).unwrap().unwrap();
     assert_eq!(
         commit.parent_hash.as_ref().map(|h| h.to_string()),
-        Some(seed)
+        Some(seed.hash.to_string())
     );
     assert_eq!(commit.merge_parent_hash, Some(old_tip));
 }

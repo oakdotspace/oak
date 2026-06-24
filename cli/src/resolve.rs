@@ -69,10 +69,10 @@ impl RepoContext {
 /// creating it, so read-only commands stay filesystem-pure. Returns
 /// `RepoNotFound` if no ancestor has either marker.
 pub fn resolve(path: &Path) -> Result<RepoContext> {
-    // Canonicalize so `..` and symlinks don't confuse the walk. Fall back to
-    // the raw path if canonicalization fails (e.g., path doesn't exist on disk
-    // — uncommon in practice since `cwd` is the typical caller).
-    let start = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Canonicalize so `..` and symlinks don't confuse the walk. If the exact
+    // path doesn't exist, anchor resolution at the nearest existing ancestor
+    // rather than walking a raw path chain.
+    let start = canonical_resolution_start(path)?;
     // `$HOME/.oak` is Oak's *global* state directory (credentials, mounts,
     // server-data, a shared oak.db) — not a repository. If we let the walk
     // treat it as a repo root, running an oak command from `$HOME` (or any
@@ -115,9 +115,31 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
     }
 }
 
+fn canonical_resolution_start(path: &Path) -> Result<PathBuf> {
+    if let Ok(path) = fs::canonicalize(path) {
+        return Ok(path);
+    }
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(OakError::Io)?.join(path)
+    };
+
+    for ancestor in absolute.ancestors().skip(1) {
+        if ancestor.exists() {
+            return fs::canonicalize(ancestor).map_err(OakError::Io);
+        }
+    }
+
+    std::env::current_dir()
+        .map_err(OakError::Io)
+        .and_then(|cwd| fs::canonicalize(cwd).map_err(OakError::Io))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resolve;
+    use super::{canonical_resolution_start, resolve};
     use oak_core::OakError;
 
     #[test]
@@ -148,5 +170,15 @@ mod tests {
             matches!(err, OakError::RepoNotFound),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn nonexistent_path_resolution_starts_at_canonical_existing_ancestor() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let real = temp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let start = canonical_resolution_start(&real.join("missing/child")).unwrap();
+
+        assert_eq!(start, std::fs::canonicalize(&real).unwrap());
     }
 }

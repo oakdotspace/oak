@@ -7,7 +7,7 @@ use oak_core::{
     ManifestEntry, MergeConflict, MetadataKey, OakError, Result,
 };
 use oak_core::{Repository, SqliteRepository};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
 use crate::output;
@@ -194,6 +194,19 @@ async fn run_once(
         // Save merge state in the backend's sidecar dir.
         let merge_head_path = ctx.oak_dir.join("MERGE_HEAD");
         let merge_msg_path = ctx.oak_dir.join("MERGE_MSG");
+        let merge_state_path = ctx.oak_dir.join("MERGE_STATE");
+        repo.store_manifest(&merged_manifest)?;
+        let state = MergeState {
+            merged_manifest_hash: merged_manifest.hash.0.clone(),
+            conflict_paths: conflict_paths
+                .iter()
+                .chain(binary_conflict_paths.iter())
+                .cloned()
+                .collect(),
+        };
+        let state_json = serde_json::to_string_pretty(&state)
+            .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+        crate::atomic_file::write_atomic(&merge_state_path, state_json)?;
         fs::write(&merge_head_path, format!("{parent_name}\n{branch_name}"))?;
         fs::write(
             &merge_msg_path,
@@ -227,6 +240,7 @@ async fn run_once(
         parent_head,
         Some(branch_head.clone()),
         &merged_manifest,
+        true,
     )?;
 
     Ok(())
@@ -242,6 +256,12 @@ pub(crate) struct ConflictResolution {
     pub entries: Vec<ManifestEntry>,
     pub conflict_paths: Vec<String>,
     pub binary_conflict_paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct MergeState {
+    merged_manifest_hash: String,
+    conflict_paths: Vec<String>,
 }
 
 pub(crate) fn resolve_conflicts_with_markers(
@@ -439,30 +459,56 @@ pub(crate) fn find_lca_manifest_with_parent(
     };
     let b_ancestor_set: HashSet<String> = b_ancestors.iter().map(|h| h.to_string()).collect();
 
-    // The first ancestor of branch_a that also appears in branch_b's history is the LCA
+    // The first ancestor of branch_a that also appears in branch_b's history is the LCA.
     for hash in &a_ancestors {
         if b_ancestor_set.contains(&hash.to_string()) {
-            if let Some(commit) = repo.get_commit(hash)? {
-                if let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? {
-                    return Ok(manifest);
-                }
-            }
+            let commit = repo
+                .get_commit(hash)?
+                .ok_or_else(|| OakError::CommitNotFound(hash.to_string()))?;
+            let manifest = repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
+                OakError::MergeFailed(format!(
+                    "common ancestor commit {hash} references missing manifest {}",
+                    commit.manifest_hash
+                ))
+            })?;
+            return Ok(manifest);
         }
     }
 
-    // Fallback: try parent of first commit on branch_a
-    let a_commits = repo.get_commits_for_branch(branch_a)?;
-    if let Some(first_commit) = a_commits.first() {
-        if let Some(ref parent_hash) = first_commit.parent_hash {
-            if let Some(parent_commit) = repo.get_commit(parent_hash)? {
-                if let Some(manifest) = repo.get_manifest(&parent_commit.manifest_hash)? {
-                    return Ok(manifest);
-                }
-            }
-        }
+    // Oak can have a branch whose metadata says it is parented to `branch_b`,
+    // while its first local commit has no parent because the parent branch
+    // (usually remote-only `main`) was not materialized locally when the
+    // branch was created. In that narrow root-seeded shape, the empty
+    // repository tree is the declared fork point. Keep this explicit and
+    // metadata-gated so unrelated disjoint histories still fail clearly.
+    if declared_root_base(repo, branch_a, branch_b, &a_ancestors)? {
+        return Ok(Manifest::empty());
     }
 
-    Ok(Manifest::empty())
+    Err(OakError::MergeFailed(format!(
+        "no verified common ancestor found between '{branch_a}' and '{branch_b}'"
+    )))
+}
+
+fn declared_root_base(
+    repo: &dyn Repository,
+    branch_a: &str,
+    branch_b: &str,
+    a_ancestors: &[Hash],
+) -> Result<bool> {
+    let Some(branch) = repo.get_branch(branch_a)? else {
+        return Ok(false);
+    };
+    if branch.parent_branch.as_deref() != Some(branch_b) {
+        return Ok(false);
+    }
+    let Some(root) = a_ancestors.last() else {
+        return Ok(false);
+    };
+    let Some(root_commit) = repo.get_commit(root)? else {
+        return Ok(false);
+    };
+    Ok(root_commit.parent_hash.is_none() && root_commit.merge_parent_hash.is_none())
 }
 
 /// Collect ancestor commit hashes starting from a specific head hash using BFS.
@@ -540,6 +586,7 @@ fn complete_merge(
     parent_head: Option<Hash>,
     branch_head: Option<Hash>,
     merged_manifest: &Manifest,
+    update_workdir: bool,
 ) -> Result<()> {
     let parent_manifest = if let Some(ref ph) = parent_head {
         let pc = repo
@@ -580,16 +627,20 @@ fn complete_merge(
         chrono::Utc::now(),
         file_changes,
     )?;
+
+    if update_workdir {
+        // Reset before removing or closing the source branch. If the worktree
+        // update fails, the checkout still points at the branch being resolved.
+        crate::commands::reset::reset_to_manifest(lock, root, repo, merged_manifest)?;
+    }
+
+    repo.set_current_branch(parent_name)?;
     // The merged-from branch's work now lives on the parent — drop its row
     // so it stops showing up in `oak switch` / `oak branch list`. Backends
     // without delete support (git sidecar) fall back to closing it; both
     // calls are metadata-only and tolerated as best-effort.
     let _ = repo.update_branch_status(branch_name, BranchStatus::Closed);
-    repo.set_current_branch(parent_name)?;
     let removed = repo.delete_branch(branch_name).is_ok();
-
-    // Update working directory to merged state
-    crate::commands::reset::reset_to_manifest(lock, root, repo, merged_manifest)?;
 
     output::success(&format!(
         "Merged '{}{}{}' into '{}{}{}'",
@@ -618,6 +669,185 @@ fn complete_merge(
     Ok(())
 }
 
+fn load_merge_state(repo: &dyn Repository, path: &Path) -> Result<Option<MergeState>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)?;
+    let state: MergeState = serde_json::from_str(&raw).map_err(|e| {
+        OakError::Io(std::io::Error::other(format!(
+            "invalid merge state '{}': {e}",
+            path.display()
+        )))
+    })?;
+    if repo
+        .get_manifest(&Hash(state.merged_manifest_hash.clone()))?
+        .is_none()
+    {
+        return Err(OakError::MergeFailed(format!(
+            "merge state references missing manifest {}",
+            state.merged_manifest_hash
+        )));
+    }
+    Ok(Some(state))
+}
+
+fn recompute_merge_state(
+    repo: &dyn Repository,
+    branch_name: &str,
+    parent_name: &str,
+) -> Result<MergeState> {
+    let branch_head = repo
+        .get_branch_head(branch_name)?
+        .ok_or_else(|| OakError::BranchNotFound(branch_name.to_string()))?;
+    let parent_head = repo
+        .get_branch_head(parent_name)?
+        .ok_or_else(|| OakError::BranchNotFound(parent_name.to_string()))?;
+    let branch_commit = repo
+        .get_commit(&branch_head)?
+        .ok_or_else(|| OakError::CommitNotFound(branch_head.to_string()))?;
+    let parent_commit = repo
+        .get_commit(&parent_head)?
+        .ok_or_else(|| OakError::CommitNotFound(parent_head.to_string()))?;
+    let branch_manifest = repo
+        .get_manifest(&branch_commit.manifest_hash)?
+        .unwrap_or_else(Manifest::empty);
+    let parent_manifest = repo
+        .get_manifest(&parent_commit.manifest_hash)?
+        .unwrap_or_else(Manifest::empty);
+    let base_manifest =
+        find_lca_manifest_with_parent(repo, branch_name, parent_name, Some(&parent_head))?;
+
+    let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
+    let mut merged_entries = outcome.clean_entries;
+    let resolution = resolve_conflicts_with_markers(
+        repo,
+        &base_manifest,
+        outcome.conflicts,
+        branch_name,
+        parent_name,
+    )?;
+    merged_entries.extend(resolution.entries);
+    let merged_manifest = Manifest::new(merged_entries);
+    repo.store_manifest(&merged_manifest)?;
+
+    Ok(MergeState {
+        merged_manifest_hash: merged_manifest.hash.0,
+        conflict_paths: resolution
+            .conflict_paths
+            .into_iter()
+            .chain(resolution.binary_conflict_paths)
+            .collect(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scope_merge_commit_to_recorded_merge(
+    _lock: &WorkdirLock,
+    repo: &dyn Repository,
+    root: &Path,
+    ignore: &IgnorePatterns,
+    merged: &Manifest,
+    scanned: &Manifest,
+    conflict_paths: &[String],
+    branch_head: Option<&Hash>,
+) -> Result<Manifest> {
+    use std::collections::HashMap;
+
+    let conflicts: HashSet<&str> = conflict_paths.iter().map(|s| s.as_str()).collect();
+    let disk: HashMap<&str, &ManifestEntry> = scanned
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+    let merged_by_path: HashMap<&str, &ManifestEntry> = merged
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+
+    let mut entries = Vec::with_capacity(merged.entries.len());
+    for entry in &merged.entries {
+        if conflicts.contains(entry.path.as_str()) {
+            if let Some(resolved) = disk.get(entry.path.as_str()) {
+                entries.push((*resolved).clone());
+            }
+        } else {
+            entries.push(entry.clone());
+        }
+    }
+    let final_manifest = Manifest::new(entries);
+    let final_paths: HashSet<&str> = final_manifest
+        .entries
+        .iter()
+        .map(|e| e.path.as_str())
+        .collect();
+
+    let mut deleted: HashSet<String> = HashSet::new();
+    if let Some(bh) = branch_head {
+        let branch_manifest = repo
+            .get_commit(bh)?
+            .and_then(|c| repo.get_manifest(&c.manifest_hash).ok().flatten())
+            .unwrap_or_else(Manifest::empty);
+        for entry in &branch_manifest.entries {
+            if final_paths.contains(entry.path.as_str()) {
+                continue;
+            }
+            let Some(on_disk) = disk.get(entry.path.as_str()) else {
+                continue;
+            };
+            if on_disk.blob_hash != entry.blob_hash || on_disk.mode != entry.mode {
+                continue;
+            }
+            let file_path = root.join(&entry.path);
+            match fs::symlink_metadata(&file_path) {
+                Ok(md) if !md.is_dir() => fs::remove_file(&file_path)?,
+                _ => continue,
+            }
+            deleted.insert(entry.path.clone());
+        }
+    }
+    if !deleted.is_empty() {
+        let deleted_list: Vec<String> = deleted.iter().cloned().collect();
+        repo.update_stat_cache(&[], &deleted_list)?;
+        crate::materialize::prune_emptied_dirs(root, ignore, &deleted_list)?;
+    }
+
+    let mut dirty = Vec::new();
+    for entry in &scanned.entries {
+        if conflicts.contains(entry.path.as_str()) || deleted.contains(&entry.path) {
+            continue;
+        }
+        match merged_by_path.get(entry.path.as_str()) {
+            Some(m) if m.blob_hash == entry.blob_hash && m.mode == entry.mode => {}
+            _ => dirty.push(entry.path.clone()),
+        }
+    }
+    for entry in &merged.entries {
+        if !conflicts.contains(entry.path.as_str()) && !disk.contains_key(entry.path.as_str()) {
+            dirty.push(format!("{} (locally deleted)", entry.path));
+        }
+    }
+
+    if !dirty.is_empty() {
+        dirty.sort();
+        output::warning(&format!(
+            "{} file(s) with local changes unrelated to this merge were NOT included in the merge commit and remain uncommitted:",
+            dirty.len()
+        ));
+        const LIST_LIMIT: usize = 10;
+        for path in dirty.iter().take(LIST_LIMIT) {
+            output::info(&format!("  {path}"));
+        }
+        if dirty.len() > LIST_LIMIT {
+            output::info(&format!("  … and {} more", dirty.len() - LIST_LIMIT));
+        }
+        output::info("Review them with 'oak status'; a plain 'oak commit' will include them.");
+    }
+
+    Ok(final_manifest)
+}
+
 /// Continue a merge after conflicts have been resolved
 fn merge_continue(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
@@ -627,6 +857,7 @@ fn merge_continue(path: &Path) -> Result<()> {
 
     let merge_head_path = ctx.oak_dir.join("MERGE_HEAD");
     let merge_msg_path = ctx.oak_dir.join("MERGE_MSG");
+    let merge_state_path = ctx.oak_dir.join("MERGE_STATE");
 
     if !merge_head_path.exists() {
         return Err(OakError::NoMergeInProgress);
@@ -644,9 +875,17 @@ fn merge_continue(path: &Path) -> Result<()> {
         .ok_or_else(|| OakError::MergeFailed("corrupt MERGE_HEAD".to_string()))?
         .to_string();
 
-    // Scan working directory for remaining conflict markers
     let ignore = IgnorePatterns::new(root)?;
-    let conflicted = find_conflict_markers(root, root, &ignore)?;
+    let merge_state = match load_merge_state(repo.as_ref(), &merge_state_path)? {
+        Some(state) => state,
+        None => recompute_merge_state(repo.as_ref(), &branch_name, &parent_name).map_err(|e| {
+            OakError::MergeFailed(format!(
+                "merge state is missing and the merge result could not be reconstructed: {e}"
+            ))
+        })?,
+    };
+
+    let conflicted = find_conflict_marker_delimiters_in_paths(root, &merge_state.conflict_paths)?;
 
     if !conflicted.is_empty() {
         output::error(&format!(
@@ -660,16 +899,32 @@ fn merge_continue(path: &Path) -> Result<()> {
         return Err(OakError::MergeConflict(conflicted.len()));
     }
 
-    // No conflicts remain - build manifest from working directory and complete
-    // merge. Use the no-cache scan so the merge commit reflects on-disk content
-    // and never echoes a stale path-keyed stat-cache row from another branch
-    // (the foreign-blob bug); this runs once per conflicted merge.
+    // Re-hash the working tree from disk, then scope the merge commit to the
+    // recorded merge result plus the user's conflict resolutions.
     let entries =
         crate::commands::commit::scan_working_dir_no_cache(root, root, repo.as_ref(), &ignore)?;
-    let merged_manifest = Manifest::new(entries);
+    let scanned = Manifest::new(entries);
 
     let parent_head = repo.get_branch_head(&parent_name)?;
     let branch_head = repo.get_branch_head(&branch_name)?;
+    let recorded = repo
+        .get_manifest(&Hash(merge_state.merged_manifest_hash.clone()))?
+        .ok_or_else(|| {
+            OakError::MergeFailed(format!(
+                "merge state references missing manifest {}",
+                merge_state.merged_manifest_hash
+            ))
+        })?;
+    let merged_manifest = scope_merge_commit_to_recorded_merge(
+        &lock,
+        repo.as_ref(),
+        root,
+        &ignore,
+        &recorded,
+        &scanned,
+        &merge_state.conflict_paths,
+        branch_head.as_ref(),
+    )?;
 
     complete_merge(
         &lock,
@@ -680,11 +935,13 @@ fn merge_continue(path: &Path) -> Result<()> {
         parent_head,
         branch_head,
         &merged_manifest,
+        false,
     )?;
 
     // Clean up merge state files
     fs::remove_file(&merge_head_path)?;
     fs::remove_file(&merge_msg_path)?;
+    fs::remove_file(&merge_state_path).ok();
 
     Ok(())
 }
@@ -698,6 +955,7 @@ fn merge_abort(path: &Path) -> Result<()> {
 
     let merge_head_path = ctx.oak_dir.join("MERGE_HEAD");
     let merge_msg_path = ctx.oak_dir.join("MERGE_MSG");
+    let merge_state_path = ctx.oak_dir.join("MERGE_STATE");
 
     if !merge_head_path.exists() {
         return Err(OakError::NoMergeInProgress);
@@ -727,6 +985,7 @@ fn merge_abort(path: &Path) -> Result<()> {
     // Clean up merge state files
     fs::remove_file(&merge_head_path).ok();
     fs::remove_file(&merge_msg_path).ok();
+    fs::remove_file(&merge_state_path).ok();
 
     output::success("Merge aborted, working directory restored");
 
@@ -747,16 +1006,17 @@ pub(crate) fn find_conflict_markers(
 
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
         let path = entry.path();
         let relative = path.strip_prefix(root).unwrap();
 
-        if ignore.is_ignored(relative, path.is_dir()) {
+        if ignore.is_ignored(relative, file_type.is_dir()) {
             continue;
         }
 
-        if path.is_dir() {
+        if file_type.is_dir() {
             conflicted.extend(find_conflict_markers(&path, root, ignore)?);
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             if let Ok(content) = fs::read_to_string(&path) {
                 if content_has_conflict_markers(&content) {
                     conflicted.push(relative.to_string_lossy().to_string());
@@ -765,6 +1025,73 @@ pub(crate) fn find_conflict_markers(
         }
     }
 
+    Ok(conflicted)
+}
+
+pub(crate) fn find_conflict_marker_delimiters(
+    dir: &Path,
+    root: &Path,
+    ignore: &IgnorePatterns,
+) -> Result<Vec<String>> {
+    let mut conflicted = Vec::new();
+
+    if !dir.exists() {
+        return Ok(conflicted);
+    }
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        let relative = path.strip_prefix(root).unwrap();
+
+        if ignore.is_ignored(relative, file_type.is_dir()) {
+            continue;
+        }
+
+        if file_type.is_dir() {
+            conflicted.extend(find_conflict_marker_delimiters(&path, root, ignore)?);
+        } else if file_type.is_file() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if content_has_conflict_marker_delimiter(&content) {
+                    conflicted.push(relative.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+
+    Ok(conflicted)
+}
+
+pub(crate) fn find_conflict_marker_delimiters_in_paths(
+    root: &Path,
+    paths: &[String],
+) -> Result<Vec<String>> {
+    let mut conflicted = Vec::new();
+    for rel in paths {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(OakError::InvalidPath(format!(
+                "merge state path '{rel}' is not inside this checkout"
+            )));
+        }
+        let path = root.join(rel_path);
+        let Ok(md) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !md.file_type().is_file() {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&path) {
+            if content_has_conflict_marker_delimiter(&content) {
+                conflicted.push(rel.clone());
+            }
+        }
+    }
     Ok(conflicted)
 }
 
@@ -779,6 +1106,19 @@ pub(crate) fn content_has_conflict_markers(content: &str) -> bool {
     let has_ours = content.lines().any(|l| l.starts_with(OURS_MARKER));
     let has_theirs = content.lines().any(|l| l.starts_with(THEIRS_MARKER));
     has_ours && has_theirs
+}
+
+/// True if `content` contains any conflict marker delimiter at column 0.
+///
+/// Continue paths use this stricter predicate so a hand-edited file with a
+/// stray `<<<<<<<`, `=======`, or `>>>>>>>` line cannot be committed as a
+/// supposedly resolved conflict.
+pub(crate) fn content_has_conflict_marker_delimiter(content: &str) -> bool {
+    content.lines().any(|line| {
+        line.starts_with(OURS_MARKER)
+            || line.starts_with("=======")
+            || line.starts_with(THEIRS_MARKER)
+    })
 }
 
 #[derive(Deserialize)]
@@ -1581,6 +1921,78 @@ mod tests {
         )
     }
 
+    #[test]
+    fn lca_manifest_errors_without_verified_common_ancestor() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("left".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("right".to_string(), None, None))
+            .unwrap();
+
+        let (left_entry, _) = manifest_entry(&repo, "left.txt", "left\n");
+        let left_manifest_hash = repo.put_manifest(vec![left_entry]).unwrap();
+        let left_head = repo
+            .put_commit(
+                "left".to_string(),
+                None,
+                None,
+                left_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("left", &left_head).unwrap();
+
+        let (right_entry, _) = manifest_entry(&repo, "right.txt", "right\n");
+        let right_manifest_hash = repo.put_manifest(vec![right_entry]).unwrap();
+        let right_head = repo
+            .put_commit(
+                "right".to_string(),
+                None,
+                None,
+                right_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("right", &right_head).unwrap();
+
+        let err =
+            find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap_err();
+        assert!(
+            matches!(err, OakError::MergeFailed(ref msg) if msg.contains("no verified common ancestor")),
+            "expected clear no-common-ancestor error, got {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_conflict_markers_does_not_follow_symlinked_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            outside.path().join("conflicted.txt"),
+            format!("{OURS_MARKER} ours\nours\n=======\ntheirs\n{THEIRS_MARKER} theirs\n"),
+        )
+        .unwrap();
+        symlink(outside.path(), temp.path().join("linked-outside")).unwrap();
+
+        let ignore = IgnorePatterns::new(temp.path()).unwrap();
+        let conflicted = find_conflict_markers(temp.path(), temp.path(), &ignore).unwrap();
+        assert!(
+            conflicted.is_empty(),
+            "scanner must not follow symlinked dirs outside repo: {conflicted:?}"
+        );
+    }
+
     /// Seed `main` (holding README.md) and a current `feature` branch parented
     /// on it (holding README.md + feature.txt). Returns the repo plus the two
     /// heads and feature's manifest so callers can drive the branch-transition
@@ -2247,6 +2659,22 @@ mod tests {
     fn conflict_markers_require_both_sides() {
         let only_ours = format!("{OURS_MARKER} feature\nour change\n");
         assert!(!content_has_conflict_markers(&only_ours));
+    }
+
+    /// Continue-time checks reject any column-zero delimiter, including
+    /// malformed one-sided marker fragments.
+    #[test]
+    fn conflict_marker_delimiters_detect_stray_column_zero_markers() {
+        assert!(content_has_conflict_marker_delimiter(&format!(
+            "{OURS_MARKER} feature\nresolved\n"
+        )));
+        assert!(content_has_conflict_marker_delimiter("resolved\n=======\n"));
+        assert!(content_has_conflict_marker_delimiter(&format!(
+            "resolved\n{THEIRS_MARKER} main\n"
+        )));
+        assert!(!content_has_conflict_marker_delimiter(&format!(
+            "    {OURS_MARKER} in a string\n    =======\n    {THEIRS_MARKER} in a string\n"
+        )));
     }
 
     /// `prune_merged_branches` removes exactly the branches whose tips main's

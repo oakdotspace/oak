@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oak_core::{
-    three_way_merge_manifests, Blob, Commit, FileChange, FileMode, Hash, IgnorePatterns, Manifest,
+    three_way_merge_manifests, Blob, Commit, FileChange, Hash, IgnorePatterns, Manifest,
     ManifestEntry, MetadataKey, OakError, Result,
 };
 use oak_core::{Repository, SqliteRepository};
@@ -451,9 +451,25 @@ pub fn sync_continue(path: &Path) -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(|s| Hash(s.to_string()));
 
-    // Scan working directory for remaining conflict markers
+    // Read the scoped sync state before scanning for conflict delimiters so
+    // current syncs only inspect the paths that actually conflicted. Older
+    // paused syncs have no SYNC_STATE, so they keep the legacy whole-tree
+    // fallback.
+    let sync_state_path = root.join(".oak/SYNC_STATE");
+    let state: Option<SyncState> = fs::read_to_string(&sync_state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    // Scan working directory for remaining conflict marker delimiters. This
+    // intentionally rejects stray column-zero marker lines, not just balanced
+    // conflict blocks.
     let ignore = IgnorePatterns::new(root)?;
-    let conflicted = super::merge::find_conflict_markers(root, root, &ignore)?;
+    let conflicted = match &state {
+        Some(state) => {
+            super::merge::find_conflict_marker_delimiters_in_paths(root, &state.conflict_paths)?
+        }
+        None => super::merge::find_conflict_marker_delimiters(root, root, &ignore)?,
+    };
 
     if !conflicted.is_empty() {
         output::error(&format!(
@@ -482,10 +498,6 @@ pub fn sync_continue(path: &Path) -> Result<()> {
     // binary) fall back to the legacy whole-tree snapshot — which sweeps
     // unrelated dirty files into the sync commit, the behavior SYNC_STATE
     // exists to prevent.
-    let sync_state_path = root.join(".oak/SYNC_STATE");
-    let state: Option<SyncState> = fs::read_to_string(&sync_state_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
     let recorded_merge: Option<Manifest> = state
         .as_ref()
         .and_then(|s| {
@@ -1003,14 +1015,6 @@ struct RepoInfoResponse {
     head: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct TreeEntryResponse {
-    name: String,
-    path: String,
-    kind: String, // "blob" | "tree"
-    blob_hash: String,
-}
-
 /// Fetch the parent branch's HEAD commit + manifest + missing blobs from
 /// the remote, materialize them in local storage, and return the head
 /// hash. Always re-reads from the server — local state for `main` is
@@ -1116,32 +1120,18 @@ pub(crate) async fn fetch_parent_from_server(
     )
     .await;
 
-    // 3. Resolve the head's manifest entries. Canonical path: rebuild from
-    //    the server's tree objects. Fallback (older server without
-    //    `/commits/info` trees): walk the `tree` endpoint, which loses the
-    //    executable bit and recomputes the root hash locally.
+    // 3. Resolve the head's manifest entries from the server's canonical tree
+    //    objects. Older servers that omit `/commits/info` trees cannot provide
+    //    enough data to preserve file modes or the server's manifest hash, so
+    //    fail instead of publishing a guessed local main.
     let canonical: Option<(Hash, Vec<ManifestEntry>)> = meta
         .manifest_hash
         .as_ref()
         .and_then(|mh| entries_from_trees(mh, &meta.trees).map(|entries| (mh.clone(), entries)));
-    let (head_manifest_hash, entries) = match &canonical {
-        Some((mh, entries)) => (mh.clone(), entries.clone()),
-        None => {
-            let entries = walk_remote_tree(
-                &client,
-                &remote,
-                &owner,
-                &repo_name,
-                &head_str,
-                api_key.as_deref(),
-            )
-            .await?;
-            // `Manifest::new` recomputes the root hash from the entries;
-            // hashing is deterministic and content-addressed, so for repos
-            // without executable/symlink entries this matches the server's
-            // manifest hash for the commit.
-            (Manifest::new(entries.clone()).hash, entries)
-        }
+    let Some((head_manifest_hash, entries)) = canonical else {
+        return Err(OakError::Server(
+            "remote commit metadata did not include canonical tree objects; update the server before syncing this parent branch".to_string(),
+        ));
     };
 
     // 4. Fetch any blob we don't already have.
@@ -1184,28 +1174,16 @@ pub(crate) async fn fetch_parent_from_server(
         output::info(&format!("  downloaded {fetched} new file(s)"));
     }
 
-    // 5. Store the manifest. On the canonical path the server's own tree
-    //    objects are stored, so `get_manifest(head_manifest_hash)` resolves
-    //    the exact tree the server has (modes included). On the fallback
-    //    path the tree is rebuilt from the walked entries.
-    match &canonical {
-        Some(_) => {
-            for tree in &meta.trees {
-                repo.store_tree(tree)?;
-            }
-        }
-        None => repo.store_manifest(&Manifest::new(entries))?,
+    // 5. Store the server's own tree objects so `get_manifest(head_manifest_hash)`
+    //    resolves the exact tree the server has, including file modes.
+    for tree in &meta.trees {
+        repo.store_tree(tree)?;
     }
 
-    // 6. Synthesize a local commit row for the parent's HEAD. `hash` is
-    //    copied verbatim from the server — that's the commit's
-    //    authoritative identity. `author` / `message` / `timestamp` are
-    //    all inputs to that hash (see `Commit::with_timestamp`), so we
-    //    fill them from the server's response; otherwise the local row
-    //    would carry metadata inconsistent with its own hash and would
-    //    surface wrong values in `oak log` and `oak export`. If the
-    //    metadata fetch failed (older server, network error) we fall back
-    //    to placeholders so the sync still completes.
+    // 6. Synthesize a local commit row for the parent's HEAD only after the
+    //    server provides every field needed to recompute its content address.
+    //    Storing a row under the server's hash with placeholder metadata breaks
+    //    the content-addressed invariant and corrupts later ancestry walks.
     let head_parent = meta.parent_hash.clone();
     let files = if meta.files.is_empty() {
         // Best effort only: fetch paths prefer server-provided file rows.
@@ -1215,17 +1193,28 @@ pub(crate) async fn fetch_parent_from_server(
     } else {
         meta.files
     };
-    let commit = Commit {
-        hash: head_hash.clone(),
-        branch_name: parent_name.to_string(),
-        parent_hash: meta.parent_hash,
-        merge_parent_hash: meta.merge_parent_hash,
-        manifest_hash: head_manifest_hash,
-        author: meta.author.unwrap_or_else(|| "<remote>".to_string()),
-        message: meta.message,
-        timestamp: meta.timestamp.unwrap_or_else(chrono::Utc::now),
+    let author = meta.author.ok_or_else(|| {
+        OakError::Server("remote commit metadata omitted author for parent head".to_string())
+    })?;
+    let timestamp = meta.timestamp.ok_or_else(|| {
+        OakError::Server("remote commit metadata omitted timestamp for parent head".to_string())
+    })?;
+    let commit = Commit::with_timestamp(
+        parent_name.to_string(),
+        meta.parent_hash,
+        meta.merge_parent_hash,
+        head_manifest_hash,
+        author,
+        meta.message,
         files,
-    };
+        timestamp,
+    )?;
+    if commit.hash != head_hash {
+        return Err(OakError::InvalidHash(format!(
+            "remote commit hash mismatch: server claimed {}, metadata hashes to {}",
+            head_hash, commit.hash
+        )));
+    }
     repo.store_commit(&commit)?;
 
     // 6b. Backfill the parent commit chain.
@@ -1287,17 +1276,28 @@ pub(crate) async fn fetch_parent_from_server(
         } else {
             ameta.files
         };
-        let ancestor_commit = Commit {
-            hash: ancestor_hash.clone(),
-            branch_name: parent_name.to_string(),
-            parent_hash: ameta.parent_hash,
-            merge_parent_hash: ameta.merge_parent_hash,
-            manifest_hash: ancestor_manifest_hash,
-            author: ameta.author.unwrap_or_else(|| "<remote>".to_string()),
-            message: ameta.message,
-            timestamp: ameta.timestamp.unwrap_or_else(chrono::Utc::now),
-            files,
+        let Some(author) = ameta.author else {
+            break;
         };
+        let Some(timestamp) = ameta.timestamp else {
+            break;
+        };
+        let ancestor_commit = Commit::with_timestamp(
+            parent_name.to_string(),
+            ameta.parent_hash,
+            ameta.merge_parent_hash,
+            ancestor_manifest_hash,
+            author,
+            ameta.message,
+            files,
+            timestamp,
+        )?;
+        if ancestor_commit.hash != ancestor_hash {
+            return Err(OakError::InvalidHash(format!(
+                "remote ancestor commit hash mismatch: server claimed {}, metadata hashes to {}",
+                ancestor_hash, ancestor_commit.hash
+            )));
+        }
         repo.store_commit(&ancestor_commit)?;
         backfilled += 1;
         next = ancestor_parent;
@@ -1621,66 +1621,6 @@ fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest
     }
 }
 
-/// Recursively walk the `tree` endpoint for `commit`, returning a flat
-/// list of (path, blob_hash, mode) entries. Mode is reconstructed from
-/// the path (the tree endpoint doesn't surface the executable bit today,
-/// so non-executable Regular is used — this is acceptable because
-/// downstream consumers just need the hash to do a 3-way merge).
-async fn walk_remote_tree(
-    client: &reqwest::Client,
-    remote: &str,
-    owner: &str,
-    repo_name: &str,
-    commit: &str,
-    api_key: Option<&str>,
-) -> Result<Vec<ManifestEntry>> {
-    let mut out = Vec::new();
-    // (server-side path, "" at the root)
-    let mut stack: Vec<String> = vec![String::new()];
-    while let Some(dir) = stack.pop() {
-        // Root listing hits the no-path route — the server's nested
-        // `tree/{commit}/{*path}` route can't match an empty wildcard, so
-        // a trailing slash here would 404. Subdirectories take the
-        // nested route as usual.
-        let url = if dir.is_empty() {
-            format!("{remote}/api/{owner}/{repo_name}/tree/{commit}")
-        } else {
-            format!("{remote}/api/{owner}/{repo_name}/tree/{commit}/{dir}")
-        };
-        let resp = with_auth(client.get(&url), api_key)
-            .send()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(OakError::Server(format!(
-                "tree listing failed for '{dir}': {}",
-                crate::http::error_text(resp).await
-            )));
-        }
-        let entries: Vec<TreeEntryResponse> = resp
-            .json()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
-        for e in entries {
-            match e.kind.as_str() {
-                "tree" => stack.push(e.path),
-                "blob" => out.push(ManifestEntry {
-                    path: e.path,
-                    blob_hash: Hash(e.blob_hash),
-                    mode: FileMode::Regular,
-                }),
-                other => {
-                    return Err(OakError::Server(format!(
-                        "unknown tree entry kind '{other}' for {}",
-                        e.name
-                    )));
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod canonical_main_tests {
     use super::*;
@@ -1717,7 +1657,7 @@ mod canonical_main_tests {
 
     /// Invariant 1, canonical path: with `/commits/info` shipping trees, the
     /// synthesized main row carries the server's commit AND manifest hashes
-    /// verbatim — and file modes survive (the tree-walk fallback loses them).
+    /// verbatim, and file modes survive.
     #[tokio::test(flavor = "current_thread")]
     async fn fetch_parent_stores_server_hashes_verbatim_via_commit_info_trees() {
         let temp = TempDir::new().unwrap();
@@ -1738,8 +1678,29 @@ mod canonical_main_tests {
                 mode: FileMode::Executable,
             }],
         );
-        let head: String = "ab".repeat(32);
-        let parent: String = "cd".repeat(32);
+        let parent = Hash("cd".repeat(32));
+        let timestamp = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let files = vec![FileChange {
+            path: "tool.sh".to_string(),
+            change_type: oak_core::ChangeType::Added,
+            old_blob_hash: None,
+            new_blob_hash: Some(blob_hash.clone()),
+            old_path: None,
+            old_mode: None,
+            new_mode: None,
+        }];
+        let head_commit = Commit::with_timestamp(
+            "main".to_string(),
+            Some(parent.clone()),
+            None,
+            root.clone(),
+            "alice".to_string(),
+            Some("squash".to_string()),
+            files,
+            timestamp,
+        )
+        .unwrap();
+        let head = head_commit.hash.to_string();
 
         Mock::given(method("GET"))
             .and(urlpath("/api/oak/oak"))
@@ -1754,11 +1715,11 @@ mod canonical_main_tests {
                 "commits": [{
                     "hash": head,
                     "branch_name": "main",
-                    "parent_hash": parent.clone(),
+                    "parent_hash": parent.to_string(),
                     "manifest_hash": root.to_string(),
                     "author": "alice",
                     "message": "squash",
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": timestamp.to_rfc3339(),
                     "files": [{
                         "path": "tool.sh",
                         "change_type": "added",
@@ -1788,7 +1749,7 @@ mod canonical_main_tests {
         assert_eq!(commit.message.as_deref(), Some("squash"));
         assert_eq!(
             commit.parent_hash.as_ref().map(|h| h.to_string()),
-            Some(parent)
+            Some(parent.to_string())
         );
         assert_eq!(commit.files.len(), 1);
         assert_eq!(commit.files[0].path, "tool.sh");
@@ -1826,19 +1787,20 @@ mod canonical_main_tests {
                 mode: FileMode::Regular,
             }],
         );
-        let head: String = "dd".repeat(32);
-        repo.store_commit(&Commit {
-            hash: Hash(head.clone()),
-            branch_name: "main".to_string(),
-            parent_hash: None,
-            merge_parent_hash: None,
-            manifest_hash: root.clone(),
-            author: "<remote>".to_string(),
-            message: Some("main head".to_string()),
-            timestamp: chrono::Utc::now(),
-            files: Vec::new(),
-        })
+        let timestamp = chrono::DateTime::from_timestamp(1_700_000_100, 0).unwrap();
+        let head_commit = Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            root.clone(),
+            "<remote>".to_string(),
+            Some("main head".to_string()),
+            Vec::new(),
+            timestamp,
+        )
         .unwrap();
+        let head = head_commit.hash.to_string();
+        repo.store_commit(&head_commit).unwrap();
         repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
             .unwrap();
         repo.set_branch_head("main", &Hash(head.clone())).unwrap();
@@ -1864,7 +1826,7 @@ mod canonical_main_tests {
                     "manifest_hash": root.to_string(),
                     "author": "<remote>",
                     "message": "main head",
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": timestamp.to_rfc3339(),
                     "files": []
                 }],
                 "trees": wire_trees
@@ -1892,17 +1854,15 @@ mod canonical_main_tests {
         );
     }
 
-    /// Invariant 1, fallback path (older server without `/commits/info`):
-    /// the tree-walk reconstruction still stores the server's COMMIT hash
-    /// verbatim — never a locally minted one.
+    /// Invariant 1: older servers without canonical tree objects cannot safely
+    /// hydrate `main`, because the legacy tree listing omits file modes and
+    /// would force a locally recomputed manifest hash.
     #[tokio::test(flavor = "current_thread")]
-    async fn fetch_parent_fallback_tree_walk_keeps_server_commit_hash() {
+    async fn fetch_parent_without_commit_info_trees_fails_closed() {
         let temp = TempDir::new().unwrap();
         let server = MockServer::start().await;
         let repo = open_linked_repo(&temp, &server.uri());
 
-        let content = b"readme\n";
-        let blob_hash = oak_core::hash_bytes(content);
         let head: String = "cd".repeat(32);
 
         Mock::given(method("GET"))
@@ -1912,34 +1872,33 @@ mod canonical_main_tests {
             })))
             .mount(&server)
             .await;
-        // No /commits/info mock: wiremock answers 404, like an older server.
-        Mock::given(method("GET"))
-            .and(urlpath(format!("/api/oak/oak/tree/{head}")))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
-                    "name": "README.md",
-                    "path": "README.md",
-                    "kind": "blob",
-                    "blob_hash": blob_hash.to_string()
-                }])),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(urlpath(format!("/api/oak/oak/raw/{head}/README.md")))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [{
+                    "hash": head,
+                    "branch_name": "main",
+                    "parent_hash": null,
+                    "manifest_hash": "ab".repeat(32),
+                    "author": "<remote>",
+                    "message": "main head",
+                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "files": []
+                }],
+                "trees": []
+            })))
             .mount(&server)
             .await;
 
-        let got = fetch_parent_from_server(&repo, "main").await.unwrap();
-        assert_eq!(got.as_ref().map(|h| h.to_string()), Some(head.clone()));
-        let commit = repo.get_commit(&Hash(head.clone())).unwrap().unwrap();
-        assert_eq!(commit.branch_name, "main");
-        assert!(repo.get_manifest(&commit.manifest_hash).unwrap().is_some());
-        assert_eq!(
-            repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
-            Some(head)
+        let err = fetch_parent_from_server(&repo, "main")
+            .await
+            .expect_err("missing canonical tree objects must fail closed");
+        assert!(
+            err.to_string().contains("canonical tree objects"),
+            "unexpected error: {err}"
         );
+        assert!(repo.get_commit(&Hash(head)).unwrap().is_none());
+        assert!(repo.get_branch_head("main").unwrap().is_none());
     }
 
     #[test]
@@ -2179,7 +2138,19 @@ mod canonical_main_tests {
         .unwrap();
         repo.set_branch_head("fresh", &synthetic).unwrap();
 
-        let canonical: String = "fa".repeat(32);
+        let timestamp = chrono::DateTime::from_timestamp(1_700_000_200, 0).unwrap();
+        let canonical_commit = Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            root.clone(),
+            "<remote>".to_string(),
+            None,
+            Vec::new(),
+            timestamp,
+        )
+        .unwrap();
+        let canonical = canonical_commit.hash.to_string();
         Mock::given(method("GET"))
             .and(urlpath("/api/oak/oak"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -2196,7 +2167,7 @@ mod canonical_main_tests {
                     "parent_hash": null,
                     "manifest_hash": root.to_string(),
                     "author": "<remote>",
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": timestamp.to_rfc3339(),
                     "files": []
                 }],
                 "trees": wire_trees

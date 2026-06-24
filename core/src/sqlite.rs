@@ -151,10 +151,17 @@ fn decode_blob(content: Vec<u8>, codec: i64) -> Result<Vec<u8>> {
 /// `tree_entries` rows. `conn` may be a plain connection, a transaction, or a
 /// savepoint (all deref to `Connection`).
 fn insert_tree_row(conn: &Connection, tree: &Tree) -> Result<()> {
-    let content = zstd_compress(&tree.canonical_bytes())?;
+    let canonical = Tree::new(tree.entries.clone())?;
+    if canonical.hash != tree.hash {
+        return Err(OakError::InvalidHash(format!(
+            "tree {} does not match content hash {}",
+            tree.hash, canonical.hash
+        )));
+    }
+    let content = zstd_compress(&canonical.canonical_bytes())?;
     conn.execute(
         "INSERT OR IGNORE INTO trees (hash, content) VALUES (?1, ?2)",
-        params![tree.hash.as_str(), content],
+        params![canonical.hash.as_str(), content],
     )
     .map_err(|e| OakError::Database(e.to_string()))?;
     Ok(())
@@ -823,7 +830,8 @@ impl BulkImporter {
     /// Insert a commit (plus its `commit_files`, if any) and tick the batch
     /// counter. Flushes the current transaction when the threshold is hit.
     pub fn store_commit(&mut self, commit: &Commit) -> Result<()> {
-        self.conn
+        let inserted = self
+            .conn
             .execute(
                 "INSERT OR IGNORE INTO commits (hash, branch_name, parent_hash, merge_parent_hash, manifest_hash, author, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
@@ -838,6 +846,10 @@ impl BulkImporter {
                 ],
             )
             .map_err(|e| OakError::Database(e.to_string()))?;
+
+        if inserted == 0 {
+            return Ok(());
+        }
 
         for file in &commit.files {
             let change_type_str = match file.change_type {
@@ -1115,10 +1127,13 @@ impl Repository for SqliteRepository {
             // what ended the insert loop).
             drop(receiver);
             budget.close();
-            (
-                producer.join().expect("blob batch producer panicked"),
-                consumer_result,
-            )
+            let producer_result = match producer.join() {
+                Ok(result) => result,
+                Err(_) => Err(OakError::Database(
+                    "blob batch producer panicked".to_string(),
+                )),
+            };
+            (producer_result, consumer_result)
         });
         consumer_result?;
         producer_result?;
@@ -1221,6 +1236,13 @@ impl Repository for SqliteRepository {
             None => Ok(None), // no such tree
             Some(Some(content)) => {
                 let raw = zstd_decompress(&content)?;
+                let actual = hash_bytes(&raw);
+                if &actual != hash {
+                    return Err(OakError::InvalidHash(format!(
+                        "tree {} does not match stored content hash {}",
+                        hash, actual
+                    )));
+                }
                 Ok(Some(Tree::from_canonical_bytes(hash.clone(), &raw)?))
             }
             Some(None) => Ok(Some(read_tree_entries(&conn, hash)?)), // legacy fallback
@@ -1626,7 +1648,8 @@ impl Repository for SqliteRepository {
             .savepoint()
             .map_err(|e| OakError::Database(e.to_string()))?;
 
-        tx.execute(
+        let inserted = tx
+            .execute(
             "INSERT OR IGNORE INTO commits (hash, branch_name, parent_hash, merge_parent_hash, manifest_hash, author, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 commit.hash.as_str(),
@@ -1639,28 +1662,30 @@ impl Repository for SqliteRepository {
                 commit.timestamp.to_rfc3339(),
             ],
         )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-
-        for file in &commit.files {
-            let change_type_str = match file.change_type {
-                ChangeType::Added => "added",
-                ChangeType::Modified => "modified",
-                ChangeType::Deleted => "deleted",
-                ChangeType::Renamed => "renamed",
-            };
-
-            tx.execute(
-                "INSERT INTO commit_files (commit_hash, path, change_type, old_blob_hash, new_blob_hash, old_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    commit.hash.as_str(),
-                    file.path,
-                    change_type_str,
-                    file.old_blob_hash.as_ref().map(|h| h.as_str()),
-                    file.new_blob_hash.as_ref().map(|h| h.as_str()),
-                    file.old_path,
-                ],
-            )
             .map_err(|e| OakError::Database(e.to_string()))?;
+
+        if inserted != 0 {
+            for file in &commit.files {
+                let change_type_str = match file.change_type {
+                    ChangeType::Added => "added",
+                    ChangeType::Modified => "modified",
+                    ChangeType::Deleted => "deleted",
+                    ChangeType::Renamed => "renamed",
+                };
+
+                tx.execute(
+                    "INSERT INTO commit_files (commit_hash, path, change_type, old_blob_hash, new_blob_hash, old_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        commit.hash.as_str(),
+                        file.path,
+                        change_type_str,
+                        file.old_blob_hash.as_ref().map(|h| h.as_str()),
+                        file.new_blob_hash.as_ref().map(|h| h.as_str()),
+                        file.old_path,
+                    ],
+                )
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            }
         }
 
         tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
@@ -2120,7 +2145,8 @@ impl Repository for SqliteRepository {
         }
 
         // Store commit + files
-        tx.execute(
+        let inserted = tx
+            .execute(
             "INSERT OR IGNORE INTO commits (hash, branch_name, parent_hash, merge_parent_hash, manifest_hash, author, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 commit.hash.as_str(),
@@ -2133,27 +2159,29 @@ impl Repository for SqliteRepository {
                 commit.timestamp.to_rfc3339(),
             ],
         )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-
-        for file in &commit.files {
-            let change_type_str = match file.change_type {
-                ChangeType::Added => "added",
-                ChangeType::Modified => "modified",
-                ChangeType::Deleted => "deleted",
-                ChangeType::Renamed => "renamed",
-            };
-            tx.execute(
-                "INSERT INTO commit_files (commit_hash, path, change_type, old_blob_hash, new_blob_hash, old_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    commit.hash.as_str(),
-                    file.path,
-                    change_type_str,
-                    file.old_blob_hash.as_ref().map(|h| h.as_str()),
-                    file.new_blob_hash.as_ref().map(|h| h.as_str()),
-                    file.old_path,
-                ],
-            )
             .map_err(|e| OakError::Database(e.to_string()))?;
+
+        if inserted != 0 {
+            for file in &commit.files {
+                let change_type_str = match file.change_type {
+                    ChangeType::Added => "added",
+                    ChangeType::Modified => "modified",
+                    ChangeType::Deleted => "deleted",
+                    ChangeType::Renamed => "renamed",
+                };
+                tx.execute(
+                    "INSERT INTO commit_files (commit_hash, path, change_type, old_blob_hash, new_blob_hash, old_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        commit.hash.as_str(),
+                        file.path,
+                        change_type_str,
+                        file.old_blob_hash.as_ref().map(|h| h.as_str()),
+                        file.new_blob_hash.as_ref().map(|h| h.as_str()),
+                        file.old_path,
+                    ],
+                )
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            }
         }
 
         // Update branch head
@@ -2220,7 +2248,8 @@ impl Repository for SqliteRepository {
             insert_tree_row(&tx, tree)?;
         }
 
-        tx.execute(
+        let inserted = tx
+            .execute(
             "INSERT OR IGNORE INTO commits (hash, branch_name, parent_hash, merge_parent_hash, manifest_hash, author, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 commit.hash.as_str(),
@@ -2233,27 +2262,29 @@ impl Repository for SqliteRepository {
                 commit.timestamp.to_rfc3339(),
             ],
         )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-
-        for file in &commit.files {
-            let change_type_str = match file.change_type {
-                ChangeType::Added => "added",
-                ChangeType::Modified => "modified",
-                ChangeType::Deleted => "deleted",
-                ChangeType::Renamed => "renamed",
-            };
-            tx.execute(
-                "INSERT INTO commit_files (commit_hash, path, change_type, old_blob_hash, new_blob_hash, old_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    commit.hash.as_str(),
-                    file.path.as_str(),
-                    change_type_str,
-                    file.old_blob_hash.as_ref().map(|h| h.as_str()),
-                    file.new_blob_hash.as_ref().map(|h| h.as_str()),
-                    file.old_path.as_deref(),
-                ],
-            )
             .map_err(|e| OakError::Database(e.to_string()))?;
+
+        if inserted != 0 {
+            for file in &commit.files {
+                let change_type_str = match file.change_type {
+                    ChangeType::Added => "added",
+                    ChangeType::Modified => "modified",
+                    ChangeType::Deleted => "deleted",
+                    ChangeType::Renamed => "renamed",
+                };
+                tx.execute(
+                    "INSERT INTO commit_files (commit_hash, path, change_type, old_blob_hash, new_blob_hash, old_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        commit.hash.as_str(),
+                        file.path.as_str(),
+                        change_type_str,
+                        file.old_blob_hash.as_ref().map(|h| h.as_str()),
+                        file.new_blob_hash.as_ref().map(|h| h.as_str()),
+                        file.old_path.as_deref(),
+                    ],
+                )
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            }
         }
 
         tx.execute(
@@ -2369,6 +2400,56 @@ mod tests {
         let manifest = Manifest::new(entries);
         let walked_manifest = Manifest::new(walked);
         assert_eq!(manifest.hash, walked_manifest.hash);
+    }
+
+    #[test]
+    fn store_tree_rejects_mismatched_storage_hash() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            name: "a.txt".to_string(),
+            kind: TreeEntryKind::Blob,
+            hash: Hash::from_hex(&"a".repeat(64)).unwrap(),
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
+        let mut tampered = tree.clone();
+        tampered.hash = Hash::from_hex(&"b".repeat(64)).unwrap();
+
+        let err = repo.store_tree(&tampered).unwrap_err();
+        assert!(
+            matches!(err, OakError::InvalidHash(_)),
+            "expected invalid hash error, got {err:?}"
+        );
+        assert!(!repo.has_tree(&tampered.hash).unwrap());
+        assert!(repo.get_tree(&tampered.hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn get_tree_rejects_compressed_row_under_mismatched_hash() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            name: "a.txt".to_string(),
+            kind: TreeEntryKind::Blob,
+            hash: Hash::from_hex(&"a".repeat(64)).unwrap(),
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
+        let claimed = Hash::from_hex(&"c".repeat(64)).unwrap();
+        let content = zstd_compress(&tree.canonical_bytes()).unwrap();
+        {
+            let conn = repo.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO trees (hash, content) VALUES (?1, ?2)",
+                rusqlite::params![claimed.as_str(), content],
+            )
+            .unwrap();
+        }
+
+        let err = repo.get_tree(&claimed).unwrap_err();
+        assert!(
+            matches!(err, OakError::InvalidHash(_)),
+            "expected invalid hash error, got {err:?}"
+        );
     }
 
     #[test]
@@ -2740,6 +2821,52 @@ mod tests {
         assert_eq!(retrieved.branch_name, "main");
         assert_eq!(retrieved.message, Some("Initial commit".to_string()));
         assert_eq!(retrieved.files.len(), 1);
+    }
+
+    #[test]
+    fn store_commit_is_idempotent_for_file_changes() {
+        let repo = SqliteRepository::in_memory().unwrap();
+
+        let blob = Blob::from_str("content");
+        repo.store_blob(&blob).unwrap();
+        let manifest = Manifest::new(vec![ManifestEntry {
+            path: "test.txt".to_string(),
+            blob_hash: blob.hash.clone(),
+            mode: FileMode::Regular,
+        }]);
+        repo.store_manifest(&manifest).unwrap();
+
+        let commit = Commit::new(
+            "main".to_string(),
+            None,
+            None,
+            manifest.hash.clone(),
+            "Test Author".to_string(),
+            Some("Initial commit".to_string()),
+            vec![FileChange {
+                path: "test.txt".to_string(),
+                change_type: ChangeType::Added,
+                old_blob_hash: None,
+                new_blob_hash: Some(blob.hash.clone()),
+                old_path: None,
+                old_mode: None,
+                new_mode: None,
+            }],
+        )
+        .unwrap();
+
+        repo.store_commit(&commit).unwrap();
+        repo.store_commit(&commit).unwrap();
+
+        let conn = repo.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commit_files WHERE commit_hash = ?1",
+                rusqlite::params![commit.hash.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -3695,10 +3822,19 @@ mod tests {
             manifest_hash.clone(),
             "tester <t@example.com>".to_string(),
             None,
-            Vec::new(),
+            vec![FileChange {
+                path: "a.txt".to_string(),
+                change_type: ChangeType::Added,
+                old_blob_hash: None,
+                new_blob_hash: Some(blob_hash.clone()),
+                old_path: None,
+                old_mode: None,
+                new_mode: None,
+            }],
             ts,
         )
         .unwrap();
+        importer.store_commit(&c1).unwrap();
         importer.store_commit(&c1).unwrap();
         // Re-using the same entries on commit 2 exercises the in-memory
         // tree cache: build_tree returns the same subtree hashes, which the
@@ -3726,6 +3862,17 @@ mod tests {
         let manifest = repo.get_manifest(&manifest_hash).unwrap().unwrap();
         assert_eq!(manifest.entries.len(), 1);
         assert_eq!(manifest.entries[0].path, "a.txt");
+        let commit_file_count: i64 = repo
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM commit_files WHERE commit_hash = ?1",
+                rusqlite::params![c1.hash.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(commit_file_count, 1);
     }
 
     #[test]

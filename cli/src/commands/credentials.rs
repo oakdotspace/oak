@@ -1,10 +1,17 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::atomic_file;
+
 pub const DEFAULT_REMOTE: &str = "https://oak.space";
+const CREDENTIAL_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const STALE_CREDENTIAL_LOCK_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Credential {
@@ -46,12 +53,10 @@ pub fn save_credential(cred: Credential) -> Result<()> {
 }
 
 fn save_credential_to_path(path: &Path, cred: Credential) -> Result<()> {
-    // Ensure ~/.oak/ directory exists
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let _lock = CredentialFileLock::acquire_for(path)?;
 
     let mut creds = load_credentials_from_path(path)?;
+    pause_after_credentials_load_for_tests();
 
     // Replace existing credential for this server, or append
     if let Some(existing) = creds.iter_mut().find(|c| c.server == cred.server) {
@@ -62,14 +67,7 @@ fn save_credential_to_path(path: &Path, cred: Credential) -> Result<()> {
 
     let json = serde_json::to_string_pretty(&creds)
         .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
-    fs::write(path, json)?;
-
-    // Set restrictive permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
+    atomic_file::write_atomic_private(path, json)?;
 
     Ok(())
 }
@@ -80,7 +78,16 @@ fn save_credential_to_path(path: &Path, cred: Credential) -> Result<()> {
 /// credentials are left untouched.
 pub fn remove_credential(server: &str) -> Result<bool> {
     let path = credentials_path()?;
-    let mut creds = load_credentials()?;
+    remove_credential_from_path(&path, server)
+}
+
+fn remove_credential_from_path(path: &Path, server: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+
+    let _lock = CredentialFileLock::acquire_for(path)?;
+    let mut creds = load_credentials_from_path(path)?;
 
     let normalized = server.trim_end_matches('/');
     let before = creds.len();
@@ -91,17 +98,145 @@ pub fn remove_credential(server: &str) -> Result<bool> {
 
     let json = serde_json::to_string_pretty(&creds)
         .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
-    fs::write(&path, json)?;
-
-    // Preserve restrictive permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
+    atomic_file::write_atomic_private(path, json)?;
 
     Ok(true)
 }
+
+struct CredentialFileLock {
+    lock_path: PathBuf,
+}
+
+impl CredentialFileLock {
+    fn acquire_for(credentials_path: &Path) -> Result<Self> {
+        let lock_path = credential_lock_path(credentials_path)?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let start = Instant::now();
+        loop {
+            match create_lock_file(&lock_path) {
+                Ok(mut file) => {
+                    let pid = std::process::id();
+                    if let Err(e) = writeln!(file, "{pid}") {
+                        let _ = fs::remove_file(&lock_path);
+                        return Err(OakError::Io(e));
+                    }
+                    if let Err(e) = file.sync_all() {
+                        let _ = fs::remove_file(&lock_path);
+                        return Err(OakError::Io(e));
+                    }
+                    return Ok(Self { lock_path });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if credential_lock_is_stale(&lock_path)? {
+                        match fs::remove_file(&lock_path) {
+                            Ok(()) => continue,
+                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                            Err(e) => return Err(OakError::Io(e)),
+                        }
+                    }
+                    if start.elapsed() >= CREDENTIAL_LOCK_TIMEOUT {
+                        return Err(OakError::Io(io::Error::new(
+                            ErrorKind::TimedOut,
+                            "credentials file is locked by another process",
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(OakError::Io(e)),
+            }
+        }
+    }
+}
+
+impl Drop for CredentialFileLock {
+    fn drop(&mut self) {
+        if let Ok(contents) = fs::read_to_string(&self.lock_path) {
+            if contents.trim() == std::process::id().to_string() {
+                let _ = fs::remove_file(&self.lock_path);
+            }
+        }
+    }
+}
+
+fn credential_lock_path(credentials_path: &Path) -> Result<PathBuf> {
+    let file_name = credentials_path.file_name().ok_or_else(|| {
+        OakError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            "credentials path has no file name",
+        ))
+    })?;
+    Ok(credentials_path.with_file_name(format!(".{}.lock", file_name.to_string_lossy())))
+}
+
+fn create_lock_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn credential_lock_is_stale(lock_path: &Path) -> Result<bool> {
+    let contents = match fs::read_to_string(lock_path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(OakError::Io(e)),
+    };
+    let Ok(pid) = contents.trim().parse::<u32>() else {
+        return Ok(lock_age(lock_path).is_some_and(|age| age > STALE_CREDENTIAL_LOCK_AGE));
+    };
+    Ok(!is_process_alive(pid))
+}
+
+fn lock_age(lock_path: &Path) -> Option<Duration> {
+    fs::metadata(lock_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(test)]
+fn pause_after_credentials_load_for_tests() {
+    let pause_ms = SAVE_CREDENTIAL_PAUSE_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if pause_ms > 0 {
+        thread::sleep(Duration::from_millis(pause_ms));
+    }
+}
+
+#[cfg(not(test))]
+fn pause_after_credentials_load_for_tests() {}
+
+#[cfg(test)]
+static SAVE_CREDENTIAL_PAUSE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Get the token for a given server URL
 pub fn get_token_for_server(server: &str) -> Option<String> {
@@ -201,8 +336,14 @@ fn migrated_credential(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
 
-    use super::{choose_author_name, migrated_credential, save_credential_to_path, Credential};
+    use super::{
+        choose_author_name, credential_lock_path, load_credentials_from_path, migrated_credential,
+        remove_credential_from_path, save_credential_to_path, Credential, SAVE_CREDENTIAL_PAUSE_MS,
+    };
 
     fn cred(server: &str, token: &str) -> Credential {
         Credential {
@@ -254,6 +395,116 @@ mod tests {
 
         assert!(err.to_string().contains("Invalid credentials file"));
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_credential_to_path_creates_owner_only_credentials_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("credentials");
+
+        save_credential_to_path(&path, cred("https://oak.space", "tok-new")).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_credential_to_path_replaces_world_readable_file_with_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("credentials");
+        fs::write(&path, "[]").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        save_credential_to_path(&path, cred("https://oak.space", "tok-new")).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn remove_credential_to_path_rewrites_atomically_and_cleans_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("credentials");
+
+        save_credential_to_path(&path, cred("https://one.example", "tok-one")).unwrap();
+        save_credential_to_path(&path, cred("https://two.example", "tok-two")).unwrap();
+
+        assert!(remove_credential_from_path(&path, "https://one.example").unwrap());
+        let creds = load_credentials_from_path(&path).unwrap();
+
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].server, "https://two.example");
+        assert!(
+            !credential_lock_path(&path).unwrap().exists(),
+            "credentials lock should be removed after save/remove completes"
+        );
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "credential writes should not leave temp files behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_save_credential_to_path_preserves_all_entries() {
+        struct PauseReset;
+        impl Drop for PauseReset {
+            fn drop(&mut self) {
+                SAVE_CREDENTIAL_PAUSE_MS.store(0, Ordering::SeqCst);
+            }
+        }
+
+        let _reset = PauseReset;
+        SAVE_CREDENTIAL_PAUSE_MS.store(20, Ordering::SeqCst);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("credentials");
+        let worker_count = 8;
+        let barrier = Arc::new(Barrier::new(worker_count));
+        let mut handles = Vec::new();
+
+        for i in 0..worker_count {
+            let barrier = Arc::clone(&barrier);
+            let path = path.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                save_credential_to_path(
+                    &path,
+                    Credential {
+                        server: format!("https://server-{i}.example"),
+                        token: format!("tok-{i}"),
+                        username: format!("user-{i}"),
+                    },
+                )
+                .unwrap();
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let mut servers: Vec<_> = load_credentials_from_path(&path)
+            .unwrap()
+            .into_iter()
+            .map(|cred| cred.server)
+            .collect();
+        servers.sort();
+
+        assert_eq!(servers.len(), worker_count);
+        for i in 0..worker_count {
+            assert!(servers.contains(&format!("https://server-{i}.example")));
+        }
     }
 
     #[test]

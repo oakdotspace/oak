@@ -471,8 +471,8 @@ impl MountCore {
     // ---- attribute / lookup ---------------------------------------------
 
     /// Build a neutral attr for a node.
-    fn node_attr(&self, node: &Node) -> NodeAttr {
-        let mtime = self.mtime_for_node(node);
+    fn node_attr(&self, node: &Node, overlay: &OverlayMeta) -> NodeAttr {
+        let mtime = self.mtime_for_node(node, overlay);
         match &node.kind {
             NodeKind::Directory { .. } => NodeAttr {
                 ino: node.ino,
@@ -496,10 +496,15 @@ impl MountCore {
 
     /// Pick the mtime to report for a node. Dirty files use their overlay
     /// file's actual mtime; everything else returns the head commit timestamp.
-    fn mtime_for_node(&self, node: &Node) -> SystemTime {
+    fn mtime_for_node(&self, node: &Node, overlay: &OverlayMeta) -> SystemTime {
         if let NodeKind::File { .. } = &node.kind {
-            let overlay_name = state::overlay_filename_for(&node.path);
-            let overlay_path = self.overlay_dir.join(overlay_name);
+            let overlay_file = overlay
+                .dirty
+                .get(&node.path)
+                .filter(|dirty| !dirty.in_place && !dirty.overlay_file.is_empty())
+                .map(|dirty| dirty.overlay_file.clone())
+                .unwrap_or_else(|| state::overlay_filename_for(&node.path));
+            let overlay_path = self.overlay_dir.join(overlay_file);
             if let Ok(meta) = std::fs::metadata(&overlay_path) {
                 if let Ok(t) = meta.modified() {
                     return t;
@@ -509,10 +514,28 @@ impl MountCore {
         self.base_mtime
     }
 
+    fn overlay_file_for_path(&self, path: &str) -> String {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .overlay
+            .dirty
+            .get(path)
+            .filter(|dirty| !dirty.in_place && !dirty.overlay_file.is_empty())
+            .map(|dirty| dirty.overlay_file.clone())
+            .unwrap_or_else(|| state::overlay_filename_for(path))
+    }
+
+    fn overlay_path_for(&self, path: &str) -> PathBuf {
+        self.overlay_dir.join(self.overlay_file_for_path(path))
+    }
+
     /// `getattr`: attributes for an inode, or None if it doesn't exist.
     pub fn attr(&self, ino: u64) -> Option<NodeAttr> {
         let inner = self.inner.lock().unwrap();
-        inner.nodes.get(&ino).map(|n| self.node_attr(n))
+        inner
+            .nodes
+            .get(&ino)
+            .map(|n| self.node_attr(n, &inner.overlay))
     }
 
     fn ensure_dir_loaded(&self, inner: &mut Inner, ino: u64) -> std::result::Result<(), i32> {
@@ -607,7 +630,10 @@ impl MountCore {
         self.ensure_dir_loaded(&mut inner, parent).ok()?;
         let parent_node = inner.nodes.get(&parent)?;
         let &child_ino = parent_node.children.get(name)?;
-        inner.nodes.get(&child_ino).map(|n| self.node_attr(n))
+        inner
+            .nodes
+            .get(&child_ino)
+            .map(|n| self.node_attr(n, &inner.overlay))
     }
 
     /// `readdir`: directory contents including `.` and `..`. Errors with
@@ -666,8 +692,7 @@ impl MountCore {
         };
 
         // 1. Overlay
-        let overlay_name = state::overlay_filename_for(&path);
-        let overlay_path = self.overlay_dir.join(&overlay_name);
+        let overlay_path = self.overlay_path_for(&path);
         if overlay_path.exists() {
             return std::fs::read(&overlay_path).map(Some);
         }
@@ -709,8 +734,7 @@ impl MountCore {
         };
 
         // 1. Overlay (writes made this session).
-        let overlay_name = state::overlay_filename_for(&path);
-        let overlay_path = self.overlay_dir.join(&overlay_name);
+        let overlay_path = self.overlay_path_for(&path);
         if overlay_path.exists() {
             return std::fs::read(&overlay_path).map(ReadSource::Ready);
         }
@@ -797,7 +821,7 @@ impl MountCore {
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
             node.path.clone()
         };
-        let overlay_name = state::overlay_filename_for(&path);
+        let overlay_name = self.overlay_file_for_path(&path);
         let overlay_path = self.overlay_dir.join(&overlay_name);
         if !overlay_path.exists() {
             let content = self.read_full(ino)?.unwrap_or_default();
@@ -950,7 +974,7 @@ impl MountCore {
         Ok(inner
             .nodes
             .get(&new_ino)
-            .map(|n| self.node_attr(n))
+            .map(|n| self.node_attr(n, &inner.overlay))
             .unwrap_or(NodeAttr {
                 ino: new_ino,
                 size: 0,
@@ -1009,7 +1033,7 @@ impl MountCore {
     /// `unlink`: remove a file. Records a deletion if the file came from the
     /// base manifest; drops the dirty overlay otherwise.
     pub fn unlink(&self, parent: u64, name: &OsStr) -> std::result::Result<(), i32> {
-        let path = {
+        let (path, removed_overlay_file) = {
             let mut inner = self.inner.lock().unwrap();
             self.ensure_dir_loaded(&mut inner, parent)?;
             let parent_node = inner.nodes.get(&parent).ok_or(libc::ENOENT)?;
@@ -1031,13 +1055,20 @@ impl MountCore {
                     ..
                 }
             );
-            inner.overlay.dirty.remove(&child.path);
+            let removed_overlay_file = inner
+                .overlay
+                .dirty
+                .remove(&child.path)
+                .filter(|dirty| !dirty.in_place && !dirty.overlay_file.is_empty())
+                .map(|dirty| dirty.overlay_file);
             if was_in_base && !inner.overlay.deletions.contains(&child.path) {
                 inner.overlay.deletions.push(child.path.clone());
             }
-            child.path
+            (child.path, removed_overlay_file)
         };
-        let overlay_path = self.overlay_dir.join(state::overlay_filename_for(&path));
+        let overlay_path = self
+            .overlay_dir
+            .join(removed_overlay_file.unwrap_or_else(|| state::overlay_filename_for(&path)));
         if overlay_path.exists() {
             let _ = std::fs::remove_file(&overlay_path);
         }
@@ -1104,10 +1135,16 @@ impl MountCore {
             }
 
             if let Some(de) = inner.overlay.dirty.remove(&old_path) {
-                let new_overlay = state::overlay_filename_for(&new_path);
-                let from = self.overlay_dir.join(&de.overlay_file);
-                let to = self.overlay_dir.join(&new_overlay);
-                let _ = std::fs::rename(&from, &to);
+                let new_overlay = if de.in_place {
+                    de.overlay_file.clone()
+                } else {
+                    state::overlay_filename_for(&new_path)
+                };
+                if !de.in_place && !de.overlay_file.is_empty() {
+                    let from = self.overlay_dir.join(&de.overlay_file);
+                    let to = self.overlay_dir.join(&new_overlay);
+                    let _ = std::fs::rename(&from, &to);
+                }
                 inner.overlay.dirty.insert(
                     new_path.clone(),
                     DirtyEntry {
@@ -1162,7 +1199,7 @@ impl MountCore {
         inner
             .nodes
             .get(&ino)
-            .map(|n| self.node_attr(n))
+            .map(|n| self.node_attr(n, &inner.overlay))
             .ok_or(libc::ENOENT)
     }
 
@@ -2045,6 +2082,27 @@ mod tests {
         assert_eq!(n, 11);
         assert_eq!(core.read_full(attr.ino).unwrap().unwrap(), b"hello world");
         assert_eq!(core.attr(attr.ino).unwrap().size, 11);
+    }
+
+    #[test]
+    fn dirty_overlay_paths_do_not_alias_separator_lookalikes() {
+        let (core, _cache, _rt, _dir) = build_core(&[("a/b", b"------"), ("a__b", b"------")]);
+        let nested = ino_of(&core, "a/b").expect("nested file");
+        let flat = ino_of(&core, "a__b").expect("flat file");
+
+        core.write(nested, 0, b"NESTED").expect("write nested");
+        core.write(flat, 0, b"FLAT!!").expect("write flat");
+
+        assert_eq!(core.read_full(nested).unwrap().unwrap(), b"NESTED");
+        assert_eq!(core.read_full(flat).unwrap().unwrap(), b"FLAT!!");
+
+        let inner = core.inner.lock().unwrap();
+        let nested_overlay = &inner.overlay.dirty.get("a/b").unwrap().overlay_file;
+        let flat_overlay = &inner.overlay.dirty.get("a__b").unwrap().overlay_file;
+        assert_ne!(
+            nested_overlay, flat_overlay,
+            "overlay filenames must be injective for distinct logical paths"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use oak_core::{Hash, Manifest, OakError, Repository, Result};
+use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::output;
@@ -235,21 +235,11 @@ fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<
         )));
     }
 
-    let resolved_content;
-    if let Some(resolved) = take_side_from_markers(&content, side) {
-        resolved_content = resolved;
-    } else if let Some(resolved) =
-        take_side_from_recorded_merge(&ctx, snapshot.kind.as_deref(), &rel, side)?
-    {
-        output::warning(&format!(
-            "Re-derived '{rel}' from recorded conflict state; manual edits to this file were replaced."
-        ));
-        resolved_content = resolved;
-    } else {
+    let Some(resolved_content) = take_side_from_markers(&content, side) else {
         return Err(OakError::MergeFailed(format!(
             "'{rel}' has malformed conflict markers; edit it manually before continuing"
         )));
-    }
+    };
 
     fs::write(&file_path, &resolved_content)?;
     warn_if_unbalanced_delimiters(&rel, &resolved_content);
@@ -277,107 +267,6 @@ fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<
     })
 }
 
-fn take_side_from_recorded_merge(
-    ctx: &crate::resolve::RepoContext,
-    kind: Option<&str>,
-    rel: &str,
-    side: TakeSide,
-) -> Result<Option<String>> {
-    let repo = ctx.open()?;
-    let Some(sides) = conflict_sides(ctx, repo.as_ref(), kind)? else {
-        return Ok(None);
-    };
-    let (Some(ours_head), Some(theirs_head)) = (&sides.ours_head, &sides.theirs_head) else {
-        return Ok(None);
-    };
-
-    let base_manifest = crate::commands::merge::find_lca_manifest_with_parent(
-        repo.as_ref(),
-        &sides.branch_name,
-        &sides.parent_name,
-        Some(theirs_head),
-    )?;
-    let ours_manifest = manifest_for_head(repo.as_ref(), ours_head)?;
-    let theirs_manifest = manifest_for_head(repo.as_ref(), theirs_head)?;
-
-    let Some(ours_text) = text_for_manifest_path(repo.as_ref(), &ours_manifest, rel)? else {
-        return Ok(None);
-    };
-    let Some(theirs_text) = text_for_manifest_path(repo.as_ref(), &theirs_manifest, rel)? else {
-        return Ok(None);
-    };
-    let base_text = text_for_manifest_path(repo.as_ref(), &base_manifest, rel)?.unwrap_or_default();
-
-    let marker_len = safe_conflict_marker_len(&base_text, &ours_text, &theirs_text);
-    let ours_marker = "<".repeat(marker_len);
-    let separator_marker = "=".repeat(marker_len);
-    let theirs_marker = ">".repeat(marker_len);
-    let mut options = diffy::MergeOptions::new();
-    options
-        .set_conflict_marker_length(marker_len)
-        .set_conflict_style(diffy::ConflictStyle::Merge);
-    let merged = match options.merge(&base_text, &ours_text, &theirs_text) {
-        Ok(clean) => clean,
-        Err(conflicted) => conflicted,
-    };
-    Ok(Some(
-        take_side_from_markers_with_markers(
-            &merged,
-            side,
-            &ours_marker,
-            &separator_marker,
-            &theirs_marker,
-        )
-        .unwrap_or(merged),
-    ))
-}
-
-struct ConflictSides {
-    branch_name: String,
-    parent_name: String,
-    ours_head: Option<Hash>,
-    theirs_head: Option<Hash>,
-}
-
-fn conflict_sides(
-    ctx: &crate::resolve::RepoContext,
-    repo: &dyn Repository,
-    kind: Option<&str>,
-) -> Result<Option<ConflictSides>> {
-    match kind {
-        Some("merge") => {
-            let merge_head = read_merge_head(&ctx.oak_dir.join("MERGE_HEAD"))?;
-            let ours = crate::commands::commit::resolve_effective_head(repo, &merge_head.branch)?;
-            let theirs =
-                crate::commands::commit::resolve_effective_head(repo, &merge_head.parent_branch)?;
-            Ok(Some(ConflictSides {
-                branch_name: merge_head.branch,
-                parent_name: merge_head.parent_branch,
-                ours_head: ours,
-                theirs_head: theirs,
-            }))
-        }
-        Some("sync") => {
-            let sync_head_path = state_file_path(ctx, "SYNC_HEAD");
-            let sync_head = read_sync_head(&sync_head_path)?;
-            let ours = crate::commands::commit::resolve_effective_head(repo, &sync_head.branch)?;
-            let theirs = match sync_head.parent_head.as_deref() {
-                Some(hash) => Some(Hash(hash.to_string())),
-                None => {
-                    crate::commands::commit::resolve_effective_head(repo, &sync_head.parent_branch)?
-                }
-            };
-            Ok(Some(ConflictSides {
-                branch_name: sync_head.branch,
-                parent_name: sync_head.parent_branch,
-                ours_head: ours,
-                theirs_head: theirs,
-            }))
-        }
-        _ => Ok(None),
-    }
-}
-
 /// Sidecar state files live under `.oak/` in the work tree on mount backends;
 /// fall back to the repo's oak_dir for plain checkouts.
 fn state_file_path(ctx: &crate::resolve::RepoContext, name: &str) -> std::path::PathBuf {
@@ -387,28 +276,6 @@ fn state_file_path(ctx: &crate::resolve::RepoContext, name: &str) -> std::path::
     } else {
         ctx.oak_dir.join(name)
     }
-}
-
-fn manifest_for_head(repo: &dyn Repository, head: &Hash) -> Result<Manifest> {
-    let commit = repo
-        .get_commit(head)?
-        .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
-    repo.get_manifest(&commit.manifest_hash)
-        .map(|manifest| manifest.unwrap_or_else(Manifest::empty))
-}
-
-fn text_for_manifest_path(
-    repo: &dyn Repository,
-    manifest: &Manifest,
-    rel: &str,
-) -> Result<Option<String>> {
-    let Some(entry) = manifest.entries.iter().find(|entry| entry.path == rel) else {
-        return Ok(None);
-    };
-    let blob = repo
-        .get_blob(&entry.blob_hash)?
-        .ok_or_else(|| OakError::BlobNotFound(entry.blob_hash.to_string()))?;
-    Ok(String::from_utf8(blob.content).ok())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -729,27 +596,6 @@ fn take_side_from_markers_with_markers(
 
 fn is_separator_line(line: &str, separator_marker: &str) -> bool {
     line.trim_end_matches(['\r', '\n']) == separator_marker
-}
-
-fn safe_conflict_marker_len(base: &str, ours: &str, theirs: &str) -> usize {
-    [base, ours, theirs]
-        .into_iter()
-        .flat_map(split_lines_keep_endings)
-        .map(conflict_marker_prefix_len)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
-        .max(7)
-}
-
-fn conflict_marker_prefix_len(line: &str) -> usize {
-    let Some(first) = line.chars().next() else {
-        return 0;
-    };
-    if !matches!(first, '<' | '=' | '>') {
-        return 0;
-    }
-    line.chars().take_while(|ch| *ch == first).count()
 }
 
 fn split_lines_keep_endings(s: &str) -> Vec<&str> {

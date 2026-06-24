@@ -1,7 +1,7 @@
 use chrono::Utc;
 use oak_cli::output;
 use oak_core::{
-    Branch, ChangeType, FileChange, FileMode, Hash, ManifestEntry, MetadataKey, OakError,
+    Branch, ChangeType, Commit, FileChange, FileMode, Hash, ManifestEntry, MetadataKey, OakError,
     Repository, SqliteRepository,
 };
 use tempfile::TempDir;
@@ -245,8 +245,9 @@ fn seed_diverged_workdir(temp: &TempDir, server_uri: &str) -> (SqliteRepository,
 /// and serves the seed's commit metadata + trees + blob bytes.
 async fn mount_moved_seed_server(
     server: &MockServer,
-    seed: &str,
+    seed: &Hash,
     root: &str,
+    timestamp: chrono::DateTime<Utc>,
     wire_trees: &[serde_json::Value],
     theirs_path: &str,
     theirs_content: &[u8],
@@ -260,7 +261,7 @@ async fn mount_moved_seed_server(
     Mock::given(method("GET"))
         .and(path("/api/oak/oak"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": seed
+            "head": seed.as_str()
         })))
         .mount(server)
         .await;
@@ -268,13 +269,13 @@ async fn mount_moved_seed_server(
         .and(path("/api/oak/oak/commits/info"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "commits": [{
-                "hash": seed,
+                "hash": seed.as_str(),
                 "branch_name": "main",
                 "parent_hash": null,
                 "manifest_hash": root,
                 "author": "<remote>",
                 "message": "merged something",
-                "timestamp": Utc::now().to_rfc3339(),
+                "timestamp": timestamp.to_rfc3339(),
                 "files": []
             }],
             "trees": wire_trees
@@ -282,14 +283,17 @@ async fn mount_moved_seed_server(
         .mount(server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("/api/oak/oak/raw/{seed}/{theirs_path}")))
+        .and(path(format!(
+            "/api/oak/oak/raw/{}/{theirs_path}",
+            seed.as_str()
+        )))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(theirs_content.to_vec()))
         .mount(server)
         .await;
     Mock::given(method("GET"))
         .and(path("/api/oak/oak/branches/tester"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": seed
+            "head": seed.as_str()
         })))
         .mount(server)
         .await;
@@ -312,11 +316,24 @@ async fn pull_409_reparents_branch_onto_moved_seed() {
         blob_hash: theirs_blob,
         mode: FileMode::Regular,
     }]);
-    let seed: String = "e".repeat(64);
+    let seed_timestamp = chrono::DateTime::from_timestamp(1_700_000_500, 0).unwrap();
+    let seed = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        Hash(root.clone()),
+        "<remote>".to_string(),
+        Some("merged something".to_string()),
+        Vec::new(),
+        seed_timestamp,
+    )
+    .unwrap()
+    .hash;
     mount_moved_seed_server(
         &server,
         &seed,
         &root,
+        seed_timestamp,
         &wire_trees,
         "theirs.txt",
         theirs_content,
@@ -350,7 +367,7 @@ async fn pull_409_reparents_branch_onto_moved_seed() {
     let commit = repo.get_commit(&new_head).unwrap().unwrap();
     assert_eq!(
         commit.parent_hash.as_ref().map(|h| h.to_string()),
-        Some(seed.clone()),
+        Some(seed.to_string()),
         "re-parent commit must extend the server's branch head"
     );
     assert_eq!(
@@ -379,7 +396,7 @@ async fn pull_409_reparents_branch_onto_moved_seed() {
     assert!(repo.get_commit(&old_tip).unwrap().is_some());
     assert_eq!(
         repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
-        Some(seed)
+        Some(seed.to_string())
     );
 }
 
@@ -400,11 +417,24 @@ async fn pull_409_overlapping_edits_route_to_existing_conflict_flow() {
         blob_hash: theirs_blob,
         mode: FileMode::Regular,
     }]);
-    let seed: String = "d".repeat(64);
+    let seed_timestamp = chrono::DateTime::from_timestamp(1_700_000_600, 0).unwrap();
+    let seed = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        Hash(root.clone()),
+        "<remote>".to_string(),
+        Some("merged something".to_string()),
+        Vec::new(),
+        seed_timestamp,
+    )
+    .unwrap()
+    .hash;
     mount_moved_seed_server(
         &server,
         &seed,
         &root,
+        seed_timestamp,
         &wire_trees,
         "ours.txt",
         theirs_content,
@@ -441,7 +471,7 @@ async fn pull_409_overlapping_edits_route_to_existing_conflict_flow() {
     let lines: Vec<&str> = sync_head.lines().collect();
     assert_eq!(lines[0], "main");
     assert_eq!(lines[1], "tester");
-    assert_eq!(lines[2], seed);
+    assert_eq!(lines[2], seed.as_str());
     assert_eq!(
         lines[3],
         old_tip.as_str(),
@@ -464,7 +494,7 @@ async fn pull_409_overlapping_edits_route_to_existing_conflict_flow() {
     let commit = repo.get_commit(&new_head).unwrap().unwrap();
     assert_eq!(
         commit.parent_hash.as_ref().map(|h| h.to_string()),
-        Some(seed),
+        Some(seed.to_string()),
         "resolved commit must re-seed the branch on the server's head"
     );
     assert_eq!(commit.merge_parent_hash, Some(old_tip));
@@ -564,11 +594,24 @@ async fn pull_force_parks_local_commits_instead_of_discarding() {
 
     // Forced pull returns the remote's branch state: one unrelated commit
     // with an empty tree.
-    let remote_commit: String = "c".repeat(64);
+    let remote_manifest = oak_core::Tree::empty_hash();
+    let remote_timestamp = chrono::DateTime::from_timestamp(1_700_000_700, 0).unwrap();
+    let remote_commit = Commit::with_timestamp(
+        "tester".to_string(),
+        None,
+        None,
+        remote_manifest.clone(),
+        "other".to_string(),
+        None,
+        Vec::new(),
+        remote_timestamp,
+    )
+    .unwrap()
+    .hash;
     Mock::given(method("GET"))
         .and(path("/api/oak/oak/pull"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": remote_commit,
+            "head": remote_commit.as_str(),
             "branch": {
                 "name": "tester",
                 "description": null,
@@ -578,12 +621,12 @@ async fn pull_force_parks_local_commits_instead_of_discarding() {
             },
             "branches": [],
             "commits": [{
-                "hash": remote_commit,
+                "hash": remote_commit.as_str(),
                 "branch_name": "tester",
                 "parent_hash": null,
-                "manifest_hash": oak_core::Tree::empty_hash().to_string(),
+                "manifest_hash": remote_manifest.as_str(),
                 "author": "other",
-                "timestamp": Utc::now().to_rfc3339(),
+                "timestamp": remote_timestamp.to_rfc3339(),
                 "files": []
             }],
             "blobs": [],
@@ -624,7 +667,7 @@ async fn pull_force_parks_local_commits_instead_of_discarding() {
         repo.get_branch_head("tester")
             .unwrap()
             .map(|h| h.to_string()),
-        Some(remote_commit)
+        Some(remote_commit.to_string())
     );
     let orphan = repo
         .list_branches()
@@ -654,11 +697,24 @@ async fn pull_fast_forward_refuses_to_clobber_uncommitted_edits() {
     std::fs::write(temp.path().join("ours.txt"), "MY UNCOMMITTED WORK\n").unwrap();
 
     // Server fast-forwards `tester` to a new commit (parented on our tip).
-    let remote_commit: String = "c".repeat(64);
+    let remote_manifest = oak_core::Tree::empty_hash();
+    let remote_timestamp = chrono::DateTime::from_timestamp(1_700_000_800, 0).unwrap();
+    let remote_commit = Commit::with_timestamp(
+        "tester".to_string(),
+        Some(old_tip.clone()),
+        None,
+        remote_manifest.clone(),
+        "other".to_string(),
+        None,
+        Vec::new(),
+        remote_timestamp,
+    )
+    .unwrap()
+    .hash;
     Mock::given(method("GET"))
         .and(path("/api/oak/oak/pull"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": remote_commit,
+            "head": remote_commit.as_str(),
             "branch": {
                 "name": "tester",
                 "description": null,
@@ -668,12 +724,12 @@ async fn pull_fast_forward_refuses_to_clobber_uncommitted_edits() {
             },
             "branches": [],
             "commits": [{
-                "hash": remote_commit,
+                "hash": remote_commit.as_str(),
                 "branch_name": "tester",
                 "parent_hash": old_tip.to_string(),
-                "manifest_hash": oak_core::Tree::empty_hash().to_string(),
+                "manifest_hash": remote_manifest.as_str(),
                 "author": "other",
-                "timestamp": Utc::now().to_rfc3339(),
+                "timestamp": remote_timestamp.to_rfc3339(),
                 "files": []
             }],
             "blobs": [],
@@ -729,11 +785,24 @@ async fn pull_force_overwrites_dirty_tree() {
 
     std::fs::write(temp.path().join("ours.txt"), "MY UNCOMMITTED WORK\n").unwrap();
 
-    let remote_commit: String = "c".repeat(64);
+    let remote_manifest = oak_core::Tree::empty_hash();
+    let remote_timestamp = chrono::DateTime::from_timestamp(1_700_000_900, 0).unwrap();
+    let remote_commit = Commit::with_timestamp(
+        "tester".to_string(),
+        Some(old_tip.clone()),
+        None,
+        remote_manifest.clone(),
+        "other".to_string(),
+        None,
+        Vec::new(),
+        remote_timestamp,
+    )
+    .unwrap()
+    .hash;
     Mock::given(method("GET"))
         .and(path("/api/oak/oak/pull"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": remote_commit,
+            "head": remote_commit.as_str(),
             "branch": {
                 "name": "tester",
                 "description": null,
@@ -743,12 +812,12 @@ async fn pull_force_overwrites_dirty_tree() {
             },
             "branches": [],
             "commits": [{
-                "hash": remote_commit,
+                "hash": remote_commit.as_str(),
                 "branch_name": "tester",
                 "parent_hash": old_tip.to_string(),
-                "manifest_hash": oak_core::Tree::empty_hash().to_string(),
+                "manifest_hash": remote_manifest.as_str(),
                 "author": "other",
-                "timestamp": Utc::now().to_rfc3339(),
+                "timestamp": remote_timestamp.to_rfc3339(),
                 "files": []
             }],
             "blobs": [],

@@ -67,10 +67,12 @@ pub fn chunk_content(content: &[u8]) -> Vec<(ChunkInfo, Vec<u8>)> {
         .map(|chunk| {
             let data = content[chunk.offset..chunk.offset + chunk.length].to_vec();
             let hash = hash_bytes(&data);
+            let length = u32::try_from(chunk.length)
+                .expect("FastCDC chunk length must fit in u32; check MAX_CHUNK_SIZE");
             let info = ChunkInfo {
                 hash,
                 offset: chunk.offset as u64,
-                length: chunk.length as u32,
+                length,
             };
             (info, data)
         })

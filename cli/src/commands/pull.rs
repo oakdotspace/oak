@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use oak_core::{
-    reassemble_chunks, Blob, Branch, BranchStatus, ChangeType, ChunkInfo, CloseReason, Commit,
-    FileChange, Hash, Manifest, MetadataKey, OakError, Result,
+    reassemble_chunks, Blob, Branch, BranchStatus, ChunkInfo, CloseReason, Commit, Hash, Manifest,
+    MetadataKey, OakError, Result,
 };
 use oak_core::{Repository, SqliteRepository};
 use tokio::sync::Semaphore;
@@ -159,8 +159,9 @@ use oak_core::protocol::{
     PullResponse, TreeData,
 };
 
-fn wire_to_core_tree(td: &TreeData) -> oak_core::Result<oak_core::Tree> {
-    oak_core::protocol::tree_data_to_core(td).map_err(OakError::Database)
+pub(crate) fn wire_to_core_tree(td: &TreeData) -> oak_core::Result<oak_core::Tree> {
+    oak_core::protocol::tree_data_to_core(td)
+        .map_err(|e| OakError::Server(format!("invalid tree object from server: {e}")))
 }
 
 fn branch_from_pull_data(br_data: &BranchData) -> Result<Branch> {
@@ -183,41 +184,34 @@ fn branch_from_pull_data(br_data: &BranchData) -> Result<Branch> {
     })
 }
 
-fn commit_from_pull_data(commit_data: &CommitData) -> Result<Commit> {
-    let files: Vec<FileChange> = commit_data
-        .files
-        .iter()
-        .map(|f| FileChange {
-            path: f.path.clone(),
-            change_type: match f.change_type.as_str() {
-                "added" => ChangeType::Added,
-                "deleted" => ChangeType::Deleted,
-                "renamed" => ChangeType::Renamed,
-                _ => ChangeType::Modified,
-            },
-            old_blob_hash: f.old_blob_hash.clone().map(Hash),
-            new_blob_hash: f.new_blob_hash.clone().map(Hash),
-            old_path: f.old_path.clone(),
-            old_mode: None,
-            new_mode: None,
-        })
-        .collect();
+pub(crate) fn commit_from_pull_data(commit_data: &CommitData) -> Result<Commit> {
+    oak_core::protocol::commit_data_to_core(commit_data)
+        .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))
+}
 
-    let timestamp = chrono::DateTime::parse_from_rfc3339(&commit_data.timestamp)
-        .map_err(|e| OakError::Database(e.to_string()))?
-        .with_timezone(&chrono::Utc);
-
-    Ok(Commit {
-        hash: Hash(commit_data.hash.clone()),
-        branch_name: commit_data.branch_name.clone(),
-        parent_hash: commit_data.parent_hash.clone().map(Hash),
-        merge_parent_hash: commit_data.merge_parent_hash.clone().map(Hash),
-        manifest_hash: Hash(commit_data.manifest_hash.clone()),
-        author: commit_data.author.clone(),
-        message: commit_data.message.clone(),
-        timestamp,
-        files,
-    })
+pub(crate) fn response_head_for_branch(
+    pull_resp: &PullResponse,
+    requested_branch: Option<&str>,
+) -> Result<Option<(String, Hash)>> {
+    let Some(head_str) = pull_resp.head.as_deref() else {
+        return Ok(None);
+    };
+    let head = Hash::from_hex(head_str).map_err(|e| {
+        OakError::Server(format!(
+            "invalid response head from server {head_str:?}: {e}"
+        ))
+    })?;
+    let branch_name = requested_branch
+        .map(str::to_string)
+        .or_else(|| pull_resp.branch.as_ref().map(|b| b.name.clone()))
+        .or_else(|| {
+            pull_resp
+                .branches
+                .iter()
+                .find(|b| b.name == oak_core::DEFAULT_BRANCH)
+                .map(|b| b.name.clone())
+        });
+    Ok(branch_name.map(|name| (name, head)))
 }
 
 /// Helper to add auth header to a request builder
@@ -1047,6 +1041,7 @@ fn publish_pull_refs(
 
     let (renames_applied, highest_rename_id) =
         apply_pull_renames(repo, &pull_resp.renames, last_rename_id)?;
+    let response_head = response_head_for_branch(pull_resp, branch_name)?;
 
     if let Some(br_data) = &pull_resp.branch {
         let br = branch_from_pull_data(br_data)?;
@@ -1085,23 +1080,15 @@ fn publish_pull_refs(
         }
     }
 
-    // `branch_heads` rows are learned from commit rows below, so a branch with
-    // no commits of its own never gets one. Fall back to the head the server
-    // reported for the requested branch — only when that commit is already in
-    // local storage and there's no local head to overwrite.
-    if let (Some(name), Some(head_str)) = (branch_name, pull_resp.head.as_deref()) {
-        if !branch_heads_seen.contains_key(name) && repo.get_branch_head(name)?.is_none() {
-            let head = Hash(head_str.to_string());
-            if repo.get_commit(&head)?.is_some() {
-                repo.set_branch_head(name, &head)?;
-            }
-        }
-    }
-
     let mut orphaned_branch = None;
     if force {
         if let (Some(branch), Some(old_tip)) = (branch_name, local_head) {
-            if let Some(new_branch_head) = branch_heads_seen.get(branch) {
+            let new_branch_head = response_head
+                .as_ref()
+                .filter(|(name, _)| name == branch)
+                .map(|(_, head)| head)
+                .or_else(|| branch_heads_seen.get(branch));
+            if let Some(new_branch_head) = new_branch_head {
                 if new_branch_head != old_tip
                     && !super::sync::local_history_contains(repo, new_branch_head, old_tip)?
                 {
@@ -1114,6 +1101,11 @@ fn publish_pull_refs(
     for (br_name, br_head) in branch_heads_seen {
         ensure_commit_present(repo, br_head, &format!("branch '{br_name}' head"))?;
         repo.set_branch_head(br_name, br_head)?;
+    }
+
+    if let Some((branch, head)) = &response_head {
+        ensure_commit_present(repo, head, &format!("response head for branch '{branch}'"))?;
+        repo.set_branch_head(branch, head)?;
     }
 
     if let Some(head) = new_head {
@@ -1216,8 +1208,16 @@ pub async fn pull_async(
         .json()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
+    let response_head = response_head_for_branch(&pull_resp, branch_name)?;
 
     if pull_resp.commits.is_empty() {
+        if let Some((branch, head)) = &response_head {
+            ensure_commit_present(repo, head, &format!("response head for branch '{branch}'"))?;
+        }
+        let new_head = response_head
+            .as_ref()
+            .map(|(_, head)| head.clone())
+            .or_else(|| local_head.cloned());
         let published = publish_pull_refs(
             repo,
             &pull_resp,
@@ -1225,7 +1225,7 @@ pub async fn pull_async(
             local_head,
             force,
             &std::collections::HashMap::new(),
-            local_head,
+            new_head.as_ref(),
             last_rename_id,
         )?;
         if published.renames_applied > 0 {
@@ -1255,14 +1255,22 @@ pub async fn pull_async(
     .await?;
 
     let branch_heads_seen = stage_pull_objects(repo, &pull_resp)?;
+    if let Some((branch, head)) = &response_head {
+        ensure_commit_present(repo, head, &format!("response head for branch '{branch}'"))?;
+    }
 
     // Determine the head to advance the current branch / global head to.
-    // Prefer the head of the current branch from this payload; if the
-    // payload had no commits on the current branch, fall back to the
-    // local head (no change).
-    let new_head: Option<Hash> = branch_name
-        .and_then(|n| branch_heads_seen.get(n).cloned())
-        .or_else(|| local_head.cloned());
+    // Prefer the server's explicit response head for the requested branch; if
+    // an older server omits it, fall back to the last commit seen for the
+    // branch, then to the local head (no change).
+    let new_head: Option<Hash> = response_head
+        .as_ref()
+        .map(|(_, head)| head.clone())
+        .or_else(|| {
+            branch_name
+                .and_then(|n| branch_heads_seen.get(n).cloned())
+                .or_else(|| local_head.cloned())
+        });
 
     // Refuse to materialize over uncommitted work BEFORE moving any pointers,
     // so a refused pull is a clean, retryable no-op. `update_working_dir`
@@ -1574,7 +1582,10 @@ mod pull_ingest_publish_tests {
         PullResponse,
     };
     use oak_core::protocol::{BlobData, FileChangeData};
-    use oak_core::{Branch, Hash, MetadataKey, Repository, SqliteRepository};
+    use oak_core::{
+        Branch, ChangeType, Commit, FileChange, Hash, MetadataKey, Repository, SqliteRepository,
+        Tree,
+    };
     use tempfile::TempDir;
 
     fn repo() -> (TempDir, SqliteRepository) {
@@ -1594,36 +1605,80 @@ mod pull_ingest_publish_tests {
         }
     }
 
-    fn commit(branch_name: &str, hash: &str) -> CommitData {
+    fn commit_to_wire(commit: &Commit) -> CommitData {
         CommitData {
-            hash: hash.to_string(),
-            branch_name: branch_name.to_string(),
-            parent_hash: None,
-            merge_parent_hash: None,
-            manifest_hash: "f".repeat(64),
-            author: "test".to_string(),
-            message: Some("test commit".to_string()),
-            timestamp: "2026-06-16T00:00:00Z".to_string(),
-            files: vec![FileChangeData {
-                path: "src/lib.rs".to_string(),
-                change_type: "modified".to_string(),
-                old_blob_hash: None,
-                new_blob_hash: Some("b".repeat(64)),
-                old_path: None,
-            }],
+            hash: commit.hash.to_string(),
+            branch_name: commit.branch_name.clone(),
+            parent_hash: commit.parent_hash.as_ref().map(|h| h.to_string()),
+            merge_parent_hash: commit.merge_parent_hash.as_ref().map(|h| h.to_string()),
+            manifest_hash: commit.manifest_hash.to_string(),
+            author: commit.author.clone(),
+            message: commit.message.clone(),
+            timestamp: commit.timestamp.to_rfc3339(),
+            files: commit
+                .files
+                .iter()
+                .map(|f| FileChangeData {
+                    path: f.path.clone(),
+                    change_type: match f.change_type {
+                        ChangeType::Added => "added".to_string(),
+                        ChangeType::Modified => "modified".to_string(),
+                        ChangeType::Deleted => "deleted".to_string(),
+                        ChangeType::Renamed => "renamed".to_string(),
+                    },
+                    old_blob_hash: f.old_blob_hash.as_ref().map(|h| h.to_string()),
+                    new_blob_hash: f.new_blob_hash.as_ref().map(|h| h.to_string()),
+                    old_path: f.old_path.clone(),
+                })
+                .collect(),
         }
     }
 
-    fn response_for(branch_name: &str, commit_hash: &str) -> PullResponse {
-        PullResponse {
-            head: Some(commit_hash.to_string()),
-            branch: None,
-            branches: vec![branch(branch_name)],
-            commits: vec![commit(branch_name, commit_hash)],
-            blobs: Vec::<BlobData>::new(),
-            trees: Vec::new(),
-            renames: Vec::new(),
-        }
+    fn wire_commit(
+        branch_name: &str,
+        parent_hash: Option<Hash>,
+        timestamp: &str,
+    ) -> (CommitData, Hash) {
+        let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let commit = Commit::with_timestamp(
+            branch_name.to_string(),
+            parent_hash,
+            None,
+            Tree::empty_hash(),
+            "test".to_string(),
+            Some("test commit".to_string()),
+            vec![FileChange {
+                path: "src/lib.rs".to_string(),
+                change_type: ChangeType::Modified,
+                old_blob_hash: None,
+                new_blob_hash: Some(Hash::from_hex(&"b".repeat(64)).unwrap()),
+                old_path: None,
+                old_mode: None,
+                new_mode: None,
+            }],
+            timestamp,
+        )
+        .unwrap();
+        let hash = commit.hash.clone();
+        (commit_to_wire(&commit), hash)
+    }
+
+    fn response_for(branch_name: &str) -> (PullResponse, Hash) {
+        let (commit, commit_hash) = wire_commit(branch_name, None, "2026-06-16T00:00:00Z");
+        (
+            PullResponse {
+                head: Some(commit_hash.to_string()),
+                branch: None,
+                branches: vec![branch(branch_name)],
+                commits: vec![commit],
+                blobs: Vec::<BlobData>::new(),
+                trees: Vec::new(),
+                renames: Vec::new(),
+            },
+            commit_hash,
+        )
     }
 
     #[test]
@@ -1633,13 +1688,12 @@ mod pull_ingest_publish_tests {
             .unwrap();
         repo.set_current_branch("main").unwrap();
 
-        let commit_hash = "a".repeat(64);
-        let pull = response_for("feature", &commit_hash);
+        let (pull, commit_hash) = response_for("feature");
 
         let heads = stage_pull_objects(&repo, &pull).unwrap();
 
-        assert_eq!(heads.get("feature"), Some(&Hash(commit_hash.clone())));
-        assert!(repo.get_commit(&Hash(commit_hash)).unwrap().is_some());
+        assert_eq!(heads.get("feature"), Some(&commit_hash));
+        assert!(repo.get_commit(&commit_hash).unwrap().is_some());
         assert!(repo.get_branch("feature").unwrap().is_none());
         assert!(repo.get_branch_head("feature").unwrap().is_none());
         assert_eq!(
@@ -1689,7 +1743,7 @@ mod pull_ingest_publish_tests {
     #[test]
     fn publish_refs_rejects_missing_commit_head_and_rolls_back() {
         let (_temp, repo) = repo();
-        let missing_hash = Hash("d".repeat(64));
+        let missing_hash = Hash::from_hex(&"d".repeat(64)).unwrap();
         let pull = PullResponse {
             head: Some(missing_hash.to_string()),
             branch: Some(branch("feature")),
@@ -1730,8 +1784,7 @@ mod pull_ingest_publish_tests {
             .unwrap();
         repo.set_current_branch("old").unwrap();
 
-        let commit_hash = "c".repeat(64);
-        let mut pull = response_for("new", &commit_hash);
+        let (mut pull, commit_hash) = response_for("new");
         pull.renames = vec![BranchRenameData {
             id: 42,
             old_name: "old".to_string(),
@@ -1747,7 +1800,7 @@ mod pull_ingest_publish_tests {
             None,
             false,
             &heads,
-            Some(&Hash(commit_hash.clone())),
+            Some(&commit_hash),
             0,
         )
         .unwrap();
@@ -1761,15 +1814,63 @@ mod pull_ingest_publish_tests {
         );
         assert_eq!(
             repo.get_branch_head("new").unwrap(),
-            Some(Hash(commit_hash.clone()))
+            Some(commit_hash.clone())
         );
-        assert_eq!(repo.get_head().unwrap(), Some(Hash(commit_hash)));
+        assert_eq!(repo.get_head().unwrap(), Some(commit_hash));
         assert_eq!(
             repo.get_metadata(MetadataKey::LastRenameId)
                 .unwrap()
                 .as_deref(),
             Some("42")
         );
+    }
+
+    #[test]
+    fn staging_pull_objects_rejects_mismatched_commit_hash() {
+        let (_temp, repo) = repo();
+        let (mut pull, original_hash) = response_for("feature");
+        pull.commits[0].hash = "d".repeat(64);
+
+        let err = stage_pull_objects(&repo, &pull).unwrap_err();
+        assert!(
+            err.to_string().contains("commit hash mismatch"),
+            "unexpected error: {err}"
+        );
+        assert!(repo.get_commit(&original_hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn publish_refs_prefers_response_head_over_payload_order() {
+        let (_temp, repo) = repo();
+        let (base, base_hash) = wire_commit("feature", None, "2026-06-16T00:00:00Z");
+        let (tip, tip_hash) =
+            wire_commit("feature", Some(base_hash.clone()), "2026-06-16T00:01:00Z");
+        let pull = PullResponse {
+            head: Some(tip_hash.to_string()),
+            branch: Some(branch("feature")),
+            branches: vec![branch("feature")],
+            commits: vec![tip, base],
+            blobs: Vec::<BlobData>::new(),
+            trees: Vec::new(),
+            renames: Vec::new(),
+        };
+
+        let heads = stage_pull_objects(&repo, &pull).unwrap();
+        assert_eq!(heads.get("feature"), Some(&base_hash));
+
+        publish_pull_refs(
+            &repo,
+            &pull,
+            Some("feature"),
+            None,
+            false,
+            &heads,
+            Some(&tip_hash),
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(repo.get_branch_head("feature").unwrap(), Some(tip_hash));
     }
 }
 

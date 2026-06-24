@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use oak_core::{hash_bytes, Hash};
+use oak_core::{hash_bytes, Commit, Hash};
 use oak_core::{Repository, SqliteRepository};
 use serde_json::json;
 use tempfile::TempDir;
@@ -319,7 +319,21 @@ async fn test_ensure_commits_local_fetches_missing_commit() {
     // Use an empty manifest to keep the commit payload self-contained —
     // SQLite FKs require referenced blobs to exist if we include entries.
     let manifest_hash = oak_core::Manifest::empty().hash;
-    let commit_hash = Hash::from_hex(&"b".repeat(64)).unwrap();
+    let timestamp = chrono::DateTime::parse_from_rfc3339("2026-04-23T10:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let commit_hash = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        manifest_hash.clone(),
+        "tester".to_string(),
+        Some("seed".to_string()),
+        Vec::new(),
+        timestamp,
+    )
+    .unwrap()
+    .hash;
 
     let server = MockServer::start().await;
     Mock::given(method("POST"))

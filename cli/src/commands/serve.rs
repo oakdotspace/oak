@@ -11,7 +11,8 @@
 //!   * **No organizations, users, or auth model.** Repos are addressed as
 //!     `{owner}/{name}` purely as a directory namespace — `owner` carries no
 //!     permission meaning. An optional `--token` shared secret is the only
-//!     access control, and it's off by default.
+//!     access control. The server binds loopback by default; widening the bind
+//!     address requires a token.
 //!
 //! Point the CLI at it with `oak clone <host>/<owner>/<name>`, `oak push`,
 //! `oak pull` — unchanged. Because this server never configures R2, every
@@ -20,7 +21,7 @@
 //! supports in production. No client changes are required.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -43,7 +44,7 @@ use oak_core::protocol::{
 };
 use oak_core::{
     collect_tree_objects, reassemble_chunks, Blob, Branch, BranchStatus, ChangeType, ChunkInfo,
-    CloseReason, Commit, FileChange, Hash, OakError, Repository, Result, SqliteRepository, Tree,
+    CloseReason, Commit, Hash, OakError, Repository, Result, SqliteRepository, Tree,
 };
 
 /// Shared server state. Cheap to clone (a path + an `Arc`), as axum requires.
@@ -583,40 +584,9 @@ async fn push(
         // Commits + branch heads. Commits arrive oldest-first, so the last one
         // seen per branch is that branch's new head.
         let mut heads: HashMap<String, Hash> = HashMap::new();
-        // Hash-position strings in pushed commits are untrusted wire data:
-        // they get embedded verbatim in descendants' hash preimages, so
-        // anything that isn't real hex is rejected, not stored.
-        let wire_hash =
-            |s: &String| Hash::from_hex(s).map_err(|e| ServeError::bad_request(e.to_string()));
         for c in &req.commits {
-            let mut files: Vec<FileChange> = Vec::with_capacity(c.files.len());
-            for f in &c.files {
-                files.push(FileChange {
-                    path: f.path.clone(),
-                    change_type: match f.change_type.as_str() {
-                        "added" => ChangeType::Added,
-                        "deleted" => ChangeType::Deleted,
-                        "renamed" => ChangeType::Renamed,
-                        _ => ChangeType::Modified,
-                    },
-                    old_blob_hash: f.old_blob_hash.as_ref().map(wire_hash).transpose()?,
-                    new_blob_hash: f.new_blob_hash.as_ref().map(wire_hash).transpose()?,
-                    old_path: f.old_path.clone(),
-                    old_mode: None,
-                    new_mode: None,
-                });
-            }
-            let commit = Commit {
-                hash: wire_hash(&c.hash)?,
-                branch_name: c.branch_name.clone(),
-                parent_hash: c.parent_hash.as_ref().map(wire_hash).transpose()?,
-                merge_parent_hash: c.merge_parent_hash.as_ref().map(wire_hash).transpose()?,
-                manifest_hash: wire_hash(&c.manifest_hash)?,
-                author: c.author.clone(),
-                message: c.message.clone(),
-                timestamp: parse_ts(&c.timestamp)?,
-                files,
-            };
+            let commit =
+                oak_core::protocol::commit_data_to_core(c).map_err(ServeError::bad_request)?;
             repo.store_commit(&commit)?;
             heads.insert(commit.branch_name.clone(), commit.hash.clone());
             rows_since_flush += 1;
@@ -873,6 +843,19 @@ async fn confirm_chunks_uploaded(
 // Auth middleware + router
 // ---------------------------------------------------------------------------
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for idx in 0..max_len {
+        let left = a.get(idx).copied().unwrap_or(0);
+        let right = b.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(left ^ right);
+    }
+    diff == 0
+}
+
 /// Optional shared-secret gate. Active only when `--token` is set.
 async fn require_token(
     State(state): State<ServeState>,
@@ -885,7 +868,7 @@ async fn require_token(
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|h| h.strip_prefix("Bearer "));
-        if presented != Some(expected.as_str()) {
+        if presented.is_none_or(|presented| !constant_time_eq(presented, expected)) {
             return Err(ServeError::new(
                 StatusCode::UNAUTHORIZED,
                 "missing or invalid bearer token",
@@ -917,7 +900,20 @@ fn build_router(state: ServeState) -> Router {
 }
 
 /// Entry point for `oak serve` (run on the CLI's shared tokio runtime).
-pub async fn run(dir: PathBuf, port: u16, token: Option<String>) -> Result<()> {
+pub async fn run(dir: PathBuf, host: IpAddr, port: u16, token: Option<String>) -> Result<()> {
+    let token = match token {
+        Some(token) if token.trim().is_empty() => {
+            return Err(OakError::Server(
+                "--token must not be empty or whitespace".to_string(),
+            ));
+        }
+        other => other,
+    };
+    if !host.is_loopback() && token.is_none() {
+        return Err(OakError::Server(
+            "refusing to bind oak serve on a non-loopback address without --token".to_string(),
+        ));
+    }
     std::fs::create_dir_all(&dir)?;
     let root = dir.canonicalize().unwrap_or(dir);
     let has_token = token.is_some();
@@ -927,7 +923,7 @@ pub async fn run(dir: PathBuf, port: u16, token: Option<String>) -> Result<()> {
     };
     let app = build_router(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let addr = SocketAddr::new(host, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| OakError::Server(format!("failed to bind {addr}: {e}")))?;
@@ -939,9 +935,10 @@ pub async fn run(dir: PathBuf, port: u16, token: Option<String>) -> Result<()> {
         if has_token {
             "shared bearer token required"
         } else {
-            "open (no token — use --token to require one)"
+            "open on loopback only (use --token before widening --host)"
         }
     );
+    println!("warning: owner paths are namespaces only; any accepted client can access every repo under this data dir");
     println!("clone with:  oak clone http://<host>:{port}/<owner>/<name>");
 
     axum::serve(listener, app)
@@ -963,6 +960,45 @@ mod tests {
     fn test_client() -> reqwest::Client {
         crate::http::ensure_crypto_provider();
         reqwest::Client::new()
+    }
+
+    #[test]
+    fn token_compare_matches_exact_values_only() {
+        assert!(constant_time_eq("secret", "secret"));
+        assert!(!constant_time_eq("secret", "secreu"));
+        assert!(!constant_time_eq("secret", "secret-longer"));
+        assert!(!constant_time_eq("secret-longer", "secret"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_refuses_non_loopback_without_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run(dir.path().join("data"), "0.0.0.0".parse().unwrap(), 0, None)
+            .await
+            .expect_err("non-loopback bind without token must fail before listening");
+
+        assert!(
+            err.to_string().contains("non-loopback"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_rejects_empty_token_before_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run(
+            dir.path().join("data"),
+            "0.0.0.0".parse().unwrap(),
+            0,
+            Some("  ".to_string()),
+        )
+        .await
+        .expect_err("empty token must not count as public-bind protection");
+
+        assert!(
+            err.to_string().contains("must not be empty"),
+            "unexpected error: {err}"
+        );
     }
 
     /// Spin the real router on an ephemeral port; returns its base URL.
@@ -1067,6 +1103,60 @@ mod tests {
             Some(head),
             "a commit-less push must never move a branch head"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn push_rejects_mismatched_commit_hash() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let base = spawn_server(root.clone()).await;
+
+        let commit = Commit::new(
+            "feature-x".to_string(),
+            None,
+            None,
+            Tree::empty_hash(),
+            "tester".to_string(),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let mut wire = commit_to_wire(&commit);
+        wire.hash = "d".repeat(64);
+        let req = PushRequest {
+            expected_head: None,
+            expected_branch_head: None,
+            force: false,
+            branch: Some(BranchPushData {
+                name: "feature-x".to_string(),
+                description: Some("feature".to_string()),
+                parent_branch: Some("main".to_string()),
+                status: "open".to_string(),
+                created_at: Utc::now().to_rfc3339(),
+                close_reason: None,
+            }),
+            commits: vec![wire],
+            blobs: Vec::new(),
+            trees: Vec::new(),
+        };
+
+        let resp = test_client()
+            .post(format!("{base}/api/oak/oak/push"))
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err: ErrorResponse = resp.json().await.unwrap();
+        assert!(
+            err.error.contains("commit hash mismatch"),
+            "unexpected error: {}",
+            err.error
+        );
+
+        let repo = open_for_write(&root, "oak", "oak").unwrap();
+        assert!(repo.get_commit(&commit.hash).unwrap().is_none());
+        assert!(repo.get_branch("feature-x").unwrap().is_none());
     }
 
     /// `store_branch` is insert-if-absent; the push handler must still apply

@@ -2,6 +2,7 @@ use oak_cli::commands;
 use oak_cli::output;
 
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use clap::builder::styling::{AnsiColor, Styles};
@@ -342,8 +343,13 @@ enum Commands {
         #[arg(short, long, default_value_t = 8080)]
         port: u16,
 
+        /// Host/IP address to bind. Defaults to loopback; binding a non-loopback
+        /// address requires --token.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
+
         /// Optional shared bearer token required on every request. When unset,
-        /// the server is open (intended for localhost / trusted networks).
+        /// the server is open only on loopback.
         #[arg(long, env = "OAK_SERVE_TOKEN")]
         token: Option<String>,
     },
@@ -2014,13 +2020,18 @@ fn main() {
             }
         }
 
-        Commands::Serve { dir, port, token } => {
+        Commands::Serve {
+            dir,
+            port,
+            host,
+            token,
+        } => {
             let target = if dir.is_absolute() {
                 dir
             } else {
                 cwd.join(dir)
             };
-            rt.block_on(commands::serve::run(target, port, token))
+            rt.block_on(commands::serve::run(target, host, port, token))
         }
 
         Commands::Push {
