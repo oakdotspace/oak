@@ -356,9 +356,9 @@ enum Commands {
 
     /// Push commits to remote server
     Push {
-        /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        /// Remote server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
+        #[arg(short, long)]
+        remote: Option<String>,
 
         /// Force push: overwrite remote history even when diverged
         #[arg(short, long)]
@@ -376,9 +376,9 @@ enum Commands {
     /// current branch from the remote, then merge in any changes from the
     /// parent branch (what `oak sync` used to do).
     Pull {
-        /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        /// Remote server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
+        #[arg(short, long)]
+        remote: Option<String>,
 
         /// Force pull: discard local commits not on remote and sync with remote HEAD
         #[arg(short, long)]
@@ -397,9 +397,9 @@ enum Commands {
     /// working tree or running a merge. Useful for previewing what's new on
     /// main before deciding to `oak pull` or `oak merge`.
     Fetch {
-        /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        /// Remote server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
+        #[arg(short, long)]
+        remote: Option<String>,
     },
 
     /// Reset working directory to HEAD (discard uncommitted changes)
@@ -416,8 +416,8 @@ enum Commands {
     /// opens an interactive repo picker.
     Clone {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        #[arg(short, long)]
+        remote: Option<String>,
 
         /// Repository spec in `org/repo` form (e.g. `oak/oak`). A bare
         /// `repo` is allowed when logged in — it defaults to your personal
@@ -504,22 +504,22 @@ enum Commands {
     /// Log in to an Oak server
     Login {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        #[arg(short, long)]
+        remote: Option<String>,
     },
 
     /// Log out of an Oak server
     Logout {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        #[arg(short, long)]
+        remote: Option<String>,
     },
 
     /// Print the logged-in username for an Oak server
     Whoami {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        #[arg(short, long)]
+        remote: Option<String>,
     },
 
     /// Open the project in the web browser
@@ -601,8 +601,8 @@ enum Commands {
         dest: Option<PathBuf>,
 
         /// Remote server URL.
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        #[arg(short, long)]
+        remote: Option<String>,
     },
 
     /// Manage Oak spaces: directories where an agent works across one org's
@@ -815,8 +815,8 @@ enum SpaceCommands {
         dest: Option<PathBuf>,
 
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        #[arg(short, long)]
+        remote: Option<String>,
     },
 
     /// List the repos in the space's org so you can pick which to mount for a
@@ -828,8 +828,8 @@ enum SpaceCommands {
         org: Option<String>,
 
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        #[arg(short, long)]
+        remote: Option<String>,
     },
 
     /// Tear down finished mounts in a space — those whose working tree is
@@ -899,8 +899,8 @@ enum MountCommands {
     #[command(name = "__serve", hide = true)]
     Serve {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        #[arg(short, long)]
+        remote: Option<String>,
 
         /// Repository spec in `org/repo` form (e.g. `oak/oak`)
         spec: String,
@@ -928,8 +928,8 @@ enum MountCommands {
     #[command(hide = true)]
     WorktreeCreate {
         /// Remote server URL
-        #[arg(short, long, env = "OAK_REMOTE", default_value = "https://oak.space")]
-        remote: String,
+        #[arg(short, long)]
+        remote: Option<String>,
 
         /// Repository spec in `org/repo` form (e.g. `oak/oak`)
         spec: String,
@@ -970,7 +970,7 @@ enum SiteCommands {
         #[arg(short, long, value_name = "ORG/REPO")]
         repo: Option<String>,
         /// Remote server URL
-        #[arg(long, env = "OAK_REMOTE")]
+        #[arg(long)]
         remote: Option<String>,
         /// Branch whose head is served (default: main; currently always main)
         #[arg(short, long)]
@@ -987,7 +987,7 @@ enum SiteCommands {
         #[arg(short, long)]
         organization: Option<String>,
         /// Remote server URL
-        #[arg(long, env = "OAK_REMOTE")]
+        #[arg(long)]
         remote: Option<String>,
     },
 
@@ -998,14 +998,14 @@ enum SiteCommands {
         #[arg(short, long)]
         organization: Option<String>,
         /// Remote server URL
-        #[arg(long, env = "OAK_REMOTE")]
+        #[arg(long)]
         remote: Option<String>,
     },
 
     /// List all organization sites the caller can see.
     List {
         /// Remote server URL
-        #[arg(long, env = "OAK_REMOTE")]
+        #[arg(long)]
         remote: Option<String>,
     },
 }
@@ -1278,6 +1278,14 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         | OakError::FinishPhaseFailed(_)
         | OakError::CommitPhaseFailed(_) => 6,
         OakError::FinishPreflight(details) if details.blocker == "invalid_description" => 2,
+        OakError::FinishPreflight(details)
+            if matches!(
+                details.blocker.as_str(),
+                "auth_missing" | "auth_failed" | "remote_unreachable" | "remote_repo_missing"
+            ) =>
+        {
+            6
+        }
         OakError::FinishPreflight(_) => 1,
         _ => 1,
     }
@@ -2045,7 +2053,12 @@ fn main() {
                 // and `repo` flags from the top-level are ignored here.
                 rt.block_on(commands::mount::push(&dest))
             } else {
-                rt.block_on(commands::push::run(&cwd, &remote, force, repo.as_deref()))
+                rt.block_on(commands::push::run(
+                    &cwd,
+                    remote.as_deref(),
+                    force,
+                    repo.as_deref(),
+                ))
             }
         }
 
@@ -2061,11 +2074,17 @@ fn main() {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 rt.block_on(commands::mount::pull::run(&dest, force, r#continue, abort))
             } else {
-                rt.block_on(commands::pull::run(&cwd, &remote, force, r#continue, abort))
+                rt.block_on(commands::pull::run(
+                    &cwd,
+                    remote.as_deref(),
+                    force,
+                    r#continue,
+                    abort,
+                ))
             }
         }
 
-        Commands::Fetch { remote: _ } => rt.block_on(commands::fetch::run(&cwd)),
+        Commands::Fetch { remote } => rt.block_on(commands::fetch::run(&cwd, remote.as_deref())),
 
         Commands::Reset { path, force } => commands::reset::run(&cwd, path.as_deref(), force),
 
@@ -2078,61 +2097,64 @@ fn main() {
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
             full: _,
-        } => match name {
-            None => {
-                if branch.is_some() {
-                    Err(oak_core::OakError::Io(std::io::Error::other(
-                        "clone --branch requires ORG/REPO",
-                    )))
-                } else {
-                    if dest.is_some() {
-                        output::warning(
-                            "Destination is ignored when using the interactive clone picker",
-                        );
-                    }
-                    rt.block_on(commands::repo::clone_interactive(&remote, &cwd, shallow))
-                }
-            }
-            Some(name) => {
-                // If `name` looks like a git remote URL, hand off to the git
-                // converter instead of treating it as an oak `owner/repo` spec.
-                if commands::git_clone::looks_like_git_url(&name) {
+        } => (|| {
+            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            match name {
+                None => {
                     if branch.is_some() {
                         Err(oak_core::OakError::Io(std::io::Error::other(
-                            "clone --branch is only supported for Oak repositories",
+                            "clone --branch requires ORG/REPO",
                         )))
                     } else {
-                        commands::git_clone::run(&name, dest, &cwd)
-                    }
-                } else {
-                    // If no destination is given, derive it from the repo name (the
-                    // segment after `/` in the spec). Falls back to the spec verbatim
-                    // if it doesn't contain a `/` — `repo::clone_repo` will then reject the
-                    // spec with a clearer error than a path-related one.
-                    let dest = dest.unwrap_or_else(|| {
-                        let leaf = name.rsplit('/').next().unwrap_or(&name);
-                        PathBuf::from(leaf)
-                    });
-                    let full_dest = if dest.is_absolute() {
-                        dest
-                    } else {
-                        cwd.join(dest)
-                    };
-                    match rt.block_on(commands::repo::clone_repo(
-                        &remote, &name, &full_dest, shallow,
-                    )) {
-                        Ok(()) => {
-                            if let Some(branch) = branch {
-                                commands::switch::run(&full_dest, Some(&branch), false)
-                            } else {
-                                Ok(())
-                            }
+                        if dest.is_some() {
+                            output::warning(
+                                "Destination is ignored when using the interactive clone picker",
+                            );
                         }
-                        Err(e) => Err(e),
+                        rt.block_on(commands::repo::clone_interactive(&remote, &cwd, shallow))
+                    }
+                }
+                Some(name) => {
+                    // If `name` looks like a git remote URL, hand off to the git
+                    // converter instead of treating it as an oak `owner/repo` spec.
+                    if commands::git_clone::looks_like_git_url(&name) {
+                        if branch.is_some() {
+                            Err(oak_core::OakError::Io(std::io::Error::other(
+                                "clone --branch is only supported for Oak repositories",
+                            )))
+                        } else {
+                            commands::git_clone::run(&name, dest, &cwd)
+                        }
+                    } else {
+                        // If no destination is given, derive it from the repo name (the
+                        // segment after `/` in the spec). Falls back to the spec verbatim
+                        // if it doesn't contain a `/` — `repo::clone_repo` will then reject the
+                        // spec with a clearer error than a path-related one.
+                        let dest = dest.unwrap_or_else(|| {
+                            let leaf = name.rsplit('/').next().unwrap_or(&name);
+                            PathBuf::from(leaf)
+                        });
+                        let full_dest = if dest.is_absolute() {
+                            dest
+                        } else {
+                            cwd.join(dest)
+                        };
+                        match rt.block_on(commands::repo::clone_repo(
+                            &remote, &name, &full_dest, shallow,
+                        )) {
+                            Ok(()) => {
+                                if let Some(branch) = branch {
+                                    commands::switch::run(&full_dest, Some(&branch), false)
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                 }
             }
-        },
+        })(),
 
         Commands::Site { action } => match action {
             SiteCommands::Enable {
@@ -2140,32 +2162,42 @@ fn main() {
                 remote,
                 branch,
                 source,
-            } => rt.block_on(commands::site::enable(
-                &cwd,
-                repo.as_deref(),
-                remote.as_deref(),
-                branch.as_deref(),
-                source.as_deref(),
-            )),
+            } => (|| {
+                let remote = remote_arg_or_env(remote.as_deref())?;
+                rt.block_on(commands::site::enable(
+                    &cwd,
+                    repo.as_deref(),
+                    remote.as_deref(),
+                    branch.as_deref(),
+                    source.as_deref(),
+                ))
+            })(),
             SiteCommands::Disable {
                 organization,
                 remote,
-            } => rt.block_on(commands::site::disable(
-                &cwd,
-                organization.as_deref(),
-                remote.as_deref(),
-            )),
+            } => (|| {
+                let remote = remote_arg_or_env(remote.as_deref())?;
+                rt.block_on(commands::site::disable(
+                    &cwd,
+                    organization.as_deref(),
+                    remote.as_deref(),
+                ))
+            })(),
             SiteCommands::Show {
                 organization,
                 remote,
-            } => rt.block_on(commands::site::show(
-                &cwd,
-                organization.as_deref(),
-                remote.as_deref(),
-            )),
-            SiteCommands::List { remote } => {
+            } => (|| {
+                let remote = remote_arg_or_env(remote.as_deref())?;
+                rt.block_on(commands::site::show(
+                    &cwd,
+                    organization.as_deref(),
+                    remote.as_deref(),
+                ))
+            })(),
+            SiteCommands::List { remote } => (|| {
+                let remote = remote_arg_or_env(remote.as_deref())?;
                 rt.block_on(commands::site::list(&cwd, remote.as_deref()))
-            }
+            })(),
         },
 
         Commands::Archive { output } => commands::archive::run(&cwd, output.as_deref()),
@@ -2232,11 +2264,20 @@ fn main() {
             }
         }
 
-        Commands::Login { remote } => commands::login::run(&remote),
+        Commands::Login { remote } => (|| {
+            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            commands::login::run(&remote)
+        })(),
 
-        Commands::Logout { remote } => commands::logout::run(&remote),
+        Commands::Logout { remote } => (|| {
+            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            commands::logout::run(&remote)
+        })(),
 
-        Commands::Whoami { remote } => commands::whoami::run(&remote),
+        Commands::Whoami { remote } => (|| {
+            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            commands::whoami::run(&remote)
+        })(),
 
         Commands::Open => commands::open::run(&cwd),
 
@@ -2252,7 +2293,8 @@ fn main() {
             spec,
             dest,
             remote,
-        } => {
+        } => (|| {
+            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
             // `oak mount` is always available — it is no longer behind the
             // `OAK_FEATURES=mount` gate.
             match action {
@@ -2301,7 +2343,8 @@ fn main() {
                     spec,
                     dest,
                     branch,
-                }) => {
+                }) => (|| {
+                    let remote = remote_arg_or_env_or_default(remote.as_deref())?;
                     let abs_dest = if dest.is_absolute() {
                         dest
                     } else {
@@ -2313,7 +2356,7 @@ fn main() {
                         &abs_dest,
                         branch.as_deref(),
                     ))
-                }
+                })(),
                 Some(MountCommands::Resume { dest }) => {
                     let abs_dest = if dest.is_absolute() {
                         dest
@@ -2322,9 +2365,10 @@ fn main() {
                     };
                     rt.block_on(commands::mount::serve_resume(&abs_dest))
                 }
-                Some(MountCommands::WorktreeCreate { remote, spec }) => {
+                Some(MountCommands::WorktreeCreate { remote, spec }) => (|| {
+                    let remote = remote_arg_or_env_or_default(remote.as_deref())?;
                     commands::mount::worktree::worktree_create(&remote, &spec)
-                }
+                })(),
                 Some(MountCommands::WorktreeRemove) => commands::mount::worktree::worktree_remove(),
                 #[cfg(target_os = "macos")]
                 Some(MountCommands::FskitBroker) => commands::mount::fskit::broker::run(),
@@ -2377,16 +2421,18 @@ fn main() {
                     }
                 }
             }
-        }
+        })(),
 
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         Commands::Space { action } => match action {
-            SpaceCommands::New { spec, dest, remote } => {
+            SpaceCommands::New { spec, dest, remote } => (|| {
+                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
                 rt.block_on(commands::spaces::new(&spec, dest.as_deref(), &cwd, &remote))
-            }
-            SpaceCommands::Repos { org, remote } => {
+            })(),
+            SpaceCommands::Repos { org, remote } => (|| {
+                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
                 rt.block_on(commands::spaces::repos(org.as_deref(), &cwd, &remote))
-            }
+            })(),
             SpaceCommands::Clean { dest, force } => {
                 commands::spaces::clean(dest.as_deref(), &cwd, force)
             }
@@ -2410,6 +2456,20 @@ fn main() {
     if !skip_version_notice {
         commands::version_check::maybe_notify(&rt);
     }
+}
+
+fn remote_arg_or_env(remote: Option<&str>) -> oak_core::Result<Option<String>> {
+    let explicit = match remote {
+        Some(remote) => Some(commands::push::normalize_remote_url(remote).ok_or_else(|| {
+            oak_core::OakError::InvalidArgument("remote URL cannot be empty".to_string())
+        })?),
+        None => None,
+    };
+    Ok(explicit.or_else(commands::push::env_remote_override))
+}
+
+fn remote_arg_or_env_or_default(remote: Option<&str>) -> oak_core::Result<String> {
+    Ok(remote_arg_or_env(remote)?.unwrap_or_else(|| commands::push::DEFAULT_REMOTE.to_string()))
 }
 
 /// Print one help line. The `colors` constants render as nothing when stdout

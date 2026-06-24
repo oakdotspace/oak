@@ -41,6 +41,7 @@ struct FinishRemotePreflight {
     remote: String,
     owner: String,
     repo_name: String,
+    persist_remote: bool,
 }
 
 async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
@@ -100,7 +101,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
             &[],
         ));
     }
-    let mut remote_preflight = require_finish_remote_preconditions(repo.as_ref())?;
+    let mut remote_preflight = require_finish_remote_preconditions(&ctx.work_tree, repo.as_ref())?;
     let head_before = crate::commands::commit::resolve_effective_head(repo.as_ref(), &branch_name)?
         .map(|h| h.to_string());
     let (changes, _, _) = crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
@@ -169,21 +170,27 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     let mut pushed = false;
     let description_synced;
     if unpushed > 0 {
-        crate::commands::push::run(&ctx.work_tree, &remote_preflight.remote, false, None)
-            .await
-            .map_err(|e| {
-                finish_phase_failed(
-                    "push",
-                    &completed_phases,
-                    &["push", "metadata_sync"],
-                    format!(
+        crate::commands::push::run_resolved(
+            &ctx.work_tree,
+            &remote_preflight.remote,
+            remote_preflight.persist_remote,
+            false,
+            None,
+        )
+        .await
+        .map_err(|e| {
+            finish_phase_failed(
+                "push",
+                &completed_phases,
+                &["push", "metadata_sync"],
+                format!(
                     "finish could not push {unpushed} unpushed commit(s) on '{branch_name}': {e}. \
                      Run `oak push` to retry."
-                    ),
-                    Some("oak push".to_string()),
-                    &["oak finish --desc-file <file> --json"],
-                )
-            })?;
+                ),
+                Some("oak push".to_string()),
+                &["oak finish --desc-file <file> --json"],
+            )
+        })?;
         pushed = true;
         completed_phases.push("push".to_string());
         description_synced = true;
@@ -256,21 +263,25 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     })
 }
 
-fn require_finish_remote_preconditions(repo: &dyn Repository) -> Result<FinishRemotePreflight> {
-    let remote = repo.get_metadata(MetadataKey::RemoteUrl)?.ok_or_else(|| {
-        finish_preflight_error(
+fn require_finish_remote_preconditions(
+    path: &Path,
+    repo: &dyn Repository,
+) -> Result<FinishRemotePreflight> {
+    let remote = crate::commands::push::resolve_push_remote(path, None)?;
+    if remote.source == crate::commands::push::PushRemoteSource::Default {
+        return Err(finish_preflight_error(
             "remote_not_configured",
             "oak finish requires a linked remote before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout, or run `oak push` if it is already configured.",
-            Some("oak push --repo <org>/<repo>".to_string()),
+            Some(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()),
             &["oak info --json"],
-        )
-    })?;
-    let remote = remote.trim_end_matches('/').to_string();
+        ));
+    }
+    let remote_url = remote.url.trim_end_matches('/').to_string();
     let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
         finish_preflight_error(
             "remote_identity_missing",
             "oak finish requires a linked remote owner before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout.",
-            Some("oak push --repo <org>/<repo>".to_string()),
+            Some(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()),
             &["oak info --json"],
         )
     })?;
@@ -278,25 +289,37 @@ fn require_finish_remote_preconditions(repo: &dyn Repository) -> Result<FinishRe
         finish_preflight_error(
             "remote_identity_missing",
             "oak finish requires a linked remote repository name before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout.",
-            Some("oak push --repo <org>/<repo>".to_string()),
+            Some(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()),
             &["oak info --json"],
         )
     })?;
-    if finish_auth_token(repo, &remote).is_none() {
+    if finish_auth_token(repo, &remote_url).is_none() {
         return Err(finish_preflight_error(
             "auth_missing",
             format!(
-                "oak finish requires credentials for {remote} before it can finalize. Run `oak login -r {remote}` and retry."
+                "oak finish requires credentials for {remote_url} before it can finalize. Run `oak login -r {remote_url}` and retry."
             ),
-            Some(format!("oak login -r {remote}")),
+            Some(format!("oak login -r {remote_url}")),
             &["oak status --json"],
         ));
     }
     Ok(FinishRemotePreflight {
-        remote,
+        remote: remote_url,
         owner,
         repo_name,
+        persist_remote: remote.persist,
     })
+}
+
+fn finish_missing_remote_repo_error(remote: &str, endpoint: &str) -> OakError {
+    finish_preflight_error(
+        "remote_repo_missing",
+        format!(
+            "oak finish reached {endpoint} at {remote}, but the remote repo does not exist and this finish has no push phase to create it."
+        ),
+        Some("oak push".to_string()),
+        &["oak status --json"],
+    )
 }
 
 async fn preflight_finish_remote_status(
@@ -327,7 +350,13 @@ async fn preflight_finish_remote_status(
         ),
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             let old_remote = remote_preflight.remote.clone();
-            crate::commands::follow_remote_move(path, &old_remote, &origin)?;
+            if remote_preflight.persist_remote {
+                crate::commands::follow_remote_move(path, &old_remote, &origin)?;
+            } else {
+                output::info(&format!(
+                    "Remote {old_remote} has moved to {origin} — retrying for this command"
+                ));
+            }
             remote_preflight.remote = origin.trim_end_matches('/').to_string();
             let token = finish_auth_token(repo, &remote_preflight.remote);
             match crate::commands::push::preflight_remote_repo(
@@ -360,17 +389,6 @@ async fn preflight_finish_remote_status(
             e,
         )),
     }
-}
-
-fn finish_missing_remote_repo_error(remote: &str, endpoint: &str) -> OakError {
-    finish_preflight_error(
-        "remote_repo_missing",
-        format!(
-            "oak finish reached {endpoint} at {remote}, but the remote repo does not exist and this finish has no push phase to create it."
-        ),
-        Some("oak push".to_string()),
-        &["oak status --json"],
-    )
 }
 
 fn finish_remote_preflight_error(remote: &str, endpoint: &str, error: OakError) -> OakError {

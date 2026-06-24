@@ -22,21 +22,39 @@ use crate::output;
 /// that lives server-only and gets out of sync with the local DB. Other
 /// branches you've already pulled stay in sync via normal `oak pull`.
 ///
-/// The remote comes from the repo's stored `RemoteUrl`; when that host
-/// answers with a redirect to a trusted Oak host, the stored remote is
-/// updated and the fetch retried once — see `follow_remote_move`.
-pub async fn run(path: &Path) -> Result<()> {
-    match run_once(path).await {
+/// The remote follows the same explicit/env/stored/default precedence as push.
+/// Stored remotes use the repo metadata path so trusted redirects update the
+/// stored remote; one-shot explicit/env/default remotes retry without
+/// rewriting an already-linked checkout.
+pub async fn run(path: &Path, remote_url: Option<&str>) -> Result<()> {
+    let remote = match super::push::resolve_push_remote(path, remote_url)? {
+        resolved if resolved.source == super::push::PushRemoteSource::Stored => None,
+        resolved => Some(resolved),
+    };
+
+    match run_once(path, remote.as_ref().map(|remote| remote.url.as_str())).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
-            let old = super::stored_remote_url(path)?.unwrap_or_default();
-            super::follow_remote_move(path, &old, &origin)?;
-            run_once(path).await
+            if let Some(remote) = &remote {
+                if remote.persist {
+                    super::follow_remote_move(path, &remote.url, &origin)?;
+                } else {
+                    output::info(&format!(
+                        "Remote {} has moved to {origin} — retrying for this command",
+                        remote.url
+                    ));
+                }
+                run_once(path, Some(&origin)).await
+            } else {
+                let old = super::stored_remote_url(path)?.unwrap_or_default();
+                super::follow_remote_move(path, &old, &origin)?;
+                run_once(path, None).await
+            }
         }
         result => result,
     }
 }
 
-async fn run_once(path: &Path) -> Result<()> {
+async fn run_once(path: &Path, remote_url: Option<&str>) -> Result<()> {
     let activity = output::activity("Preparing fetch...");
     let ctx = crate::resolve::resolve(path)?;
     let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
@@ -45,7 +63,8 @@ async fn run_once(path: &Path) -> Result<()> {
 
     let before = repo.get_branch_head("main").ok().flatten();
     activity.set_message("Fetching main from remote...");
-    let after = super::sync::fetch_parent_from_server(&repo, "main").await?;
+    let after =
+        super::sync::fetch_parent_from_server_with_remote(&repo, "main", remote_url).await?;
     activity.finish_and_clear();
 
     match (before.as_ref(), after.as_ref()) {

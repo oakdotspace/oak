@@ -45,20 +45,28 @@ struct ApiError {
 
 /// Resolve the remote URL the CLI should hit. CLI arg wins; otherwise the
 /// repo's stored remote; otherwise the public default.
-fn resolve_remote(work_path: &Path, override_remote: Option<&str>) -> String {
-    if let Some(r) = override_remote {
-        return r.trim_end_matches('/').to_string();
+fn resolve_remote(work_path: &Path, override_remote: Option<&str>) -> Result<String> {
+    if let Some(remote) = override_remote {
+        let Some(remote) = super::push::normalize_remote_url(remote) else {
+            return Err(OakError::InvalidArgument(
+                "remote URL cannot be empty".to_string(),
+            ));
+        };
+        return Ok(remote);
+    }
+    if let Some(r) = super::push::env_remote_override() {
+        return Ok(r);
     }
     if let Ok(ctx) = crate::resolve::resolve(work_path) {
         if let Ok(repo) = ctx.open() {
             if let Ok(Some(url)) = repo.get_remote_url() {
                 if !url.trim().is_empty() {
-                    return url.trim_end_matches('/').to_string();
+                    return Ok(url.trim_end_matches('/').to_string());
                 }
             }
         }
     }
-    DEFAULT_REMOTE.to_string()
+    Ok(DEFAULT_REMOTE.to_string())
 }
 
 /// Resolve `(owner, name)` from either an explicit `--repo` flag or the
@@ -139,7 +147,7 @@ pub async fn enable(
     source_dir: Option<&str>,
 ) -> Result<()> {
     let (owner, name) = resolve_repo(work_path, repo_arg)?;
-    let remote = resolve_remote(work_path, remote_arg);
+    let remote = resolve_remote(work_path, remote_arg)?;
     let token = get_token_for_server(&remote);
 
     let mut body = serde_json::json!({ "repo": name });
@@ -179,7 +187,7 @@ pub async fn disable(
     remote_arg: Option<&str>,
 ) -> Result<()> {
     let slug = resolve_organization(work_path, organization_arg)?;
-    let remote = resolve_remote(work_path, remote_arg);
+    let remote = resolve_remote(work_path, remote_arg)?;
     let token = get_token_for_server(&remote);
 
     let client = crate::http::api_client();
@@ -206,7 +214,7 @@ pub async fn show(
     remote_arg: Option<&str>,
 ) -> Result<()> {
     let slug = resolve_organization(work_path, organization_arg)?;
-    let remote = resolve_remote(work_path, remote_arg);
+    let remote = resolve_remote(work_path, remote_arg)?;
 
     let client = crate::http::api_client();
     let resp = client
@@ -233,7 +241,7 @@ pub async fn show(
 
 /// `oak site list` — list all organization sites the caller can see.
 pub async fn list(work_path: &Path, remote_arg: Option<&str>) -> Result<()> {
-    let remote = resolve_remote(work_path, remote_arg);
+    let remote = resolve_remote(work_path, remote_arg)?;
     let token = get_token_for_server(&remote);
     if token.is_none() {
         return Err(OakError::Server(
@@ -299,5 +307,15 @@ mod tests {
                 "{slug:?} should be InvalidArgument, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_remote_rejects_explicit_blank_before_fallback() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let err = resolve_remote(temp.path(), Some(" \t ")).unwrap_err();
+        assert!(
+            matches!(err, OakError::InvalidArgument(_)),
+            "expected InvalidArgument, got {err:?}"
+        );
     }
 }

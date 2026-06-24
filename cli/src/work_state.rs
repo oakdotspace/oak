@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use oak_core::{MetadataKey, Result, SqliteRepository};
+use oak_core::{BranchStatus, MetadataKey, Result, SqliteRepository};
 use serde::Deserialize;
 
 use crate::agent_action::{self, AgentActionContext, AgentActionState, RemoteFreshnessInput};
@@ -134,6 +134,9 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
     let dirty = !changes.is_empty();
     let branch_description = branch.as_ref().and_then(|b| b.description.clone());
     let branch_description_present = description_present(branch_description.as_deref());
+    let branch_closed = branch
+        .as_ref()
+        .is_some_and(|branch| branch.status == BranchStatus::Closed);
     let local_head = head.as_ref().map(ToString::to_string);
     let local_parent_head = branch
         .as_ref()
@@ -225,6 +228,7 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
     let can_finish = can_finish(
         &progress.json,
         branch_name.as_deref(),
+        branch_closed,
         needs_pull,
         remote_configured,
         remote_auth_configured,
@@ -233,12 +237,14 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
     let blocking_reason = blocking_reason(
         &progress.json,
         branch_name.as_deref(),
+        branch_closed,
         needs_pull,
         remote_configured,
         remote_auth_configured,
     );
     let recommended_next_commands = checkout_next_commands(
         can_finish,
+        branch_closed,
         progress.json.in_progress,
         dirty,
         needs_pull,
@@ -305,7 +311,7 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
     let overlay = commands::mount::state::load_overlay_meta(&state_dir)?;
     let changes = commands::mount::overlay_status_changes(&overlay);
     let progress_state = commands::mount::mount_progress_state(&state_dir)?;
-    let (branch, branch_description, _parent, head, _branch_status) =
+    let (branch, branch_description, _parent, head, branch_status) =
         commands::mount::branch_snapshot(&cache, &cfg)?;
     let unpushed_commit_count = commands::mount::state::unpushed_commit_count(&state_dir);
     let dirty = !changes.is_empty();
@@ -313,15 +319,31 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
     let needs_push = unpushed_commit_count > 0;
     // Mounts are always remote-backed: cfg.owner/cfg.repo/cfg.remote_url are always
     // Some, so a mount always has a configured remote.
-    let can_finish = can_finish(&progress_state, branch.as_deref(), false, true, true);
+    let branch_closed = branch_status.as_deref() == Some("closed");
+    let can_finish = can_finish(
+        &progress_state,
+        branch.as_deref(),
+        branch_closed,
+        false,
+        true,
+        true,
+    );
     let finish_eligible = can_finish;
-    let blocking_reason = blocking_reason(&progress_state, branch.as_deref(), false, true, true);
+    let blocking_reason = blocking_reason(
+        &progress_state,
+        branch.as_deref(),
+        branch_closed,
+        false,
+        true,
+        true,
+    );
     let refresh_errors: Vec<String> = refresh
         .then(|| "refresh is not supported inside mounts yet".to_string())
         .into_iter()
         .collect();
     let recommended_next_commands = mount_next_commands(
         finish_eligible,
+        branch_closed,
         progress_state.in_progress,
         dirty,
         unpushed_commit_count,
@@ -414,6 +436,7 @@ pub fn checkout_progress_state(ctx: &crate::resolve::RepoContext) -> CheckoutPro
 #[allow(clippy::too_many_arguments)]
 fn checkout_next_commands(
     finish_eligible: bool,
+    branch_closed: bool,
     in_progress: bool,
     dirty: bool,
     needs_pull: bool,
@@ -427,6 +450,8 @@ fn checkout_next_commands(
 ) -> Vec<String> {
     if in_progress {
         progress_next_commands.to_vec()
+    } else if branch_closed {
+        vec!["oak status --json".to_string()]
     } else if remote_configured && !remote_auth_configured {
         let mut commands = vec![format!(
             "oak login -r {}",
@@ -455,7 +480,14 @@ fn checkout_next_commands(
     } else if dirty {
         vec!["oak commit".to_string()]
     } else if needs_push || unpushed_commit_count > 0 {
-        vec!["oak push".to_string(), "oak merge".to_string()]
+        vec![
+            if remote_configured {
+                "oak push".to_string()
+            } else {
+                commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()
+            },
+            "oak merge".to_string(),
+        ]
     } else if local_work_commit_count > 0 || finish_eligible {
         vec!["oak finish --desc-file <file> --json".to_string()]
     } else {
@@ -532,6 +564,7 @@ fn refreshed_unpushed_commit_count(
 
 fn mount_next_commands(
     finish_eligible: bool,
+    branch_closed: bool,
     in_progress: bool,
     dirty: bool,
     unpushed_commit_count: usize,
@@ -539,6 +572,8 @@ fn mount_next_commands(
 ) -> Vec<String> {
     if in_progress {
         progress_next_commands.to_vec()
+    } else if branch_closed {
+        vec!["oak status --json".to_string()]
     } else if finish_eligible && (dirty || unpushed_commit_count > 0) {
         let mut commands = vec!["oak finish --desc-file <file> --json".to_string()];
         if dirty {
@@ -566,6 +601,7 @@ fn description_present(description: Option<&str>) -> bool {
 fn can_finish(
     progress_state: &output::ProgressStateJson,
     branch_name: Option<&str>,
+    branch_closed: bool,
     needs_pull: bool,
     remote_configured: bool,
     remote_auth_configured: bool,
@@ -573,6 +609,7 @@ fn can_finish(
     blocking_reason(
         progress_state,
         branch_name,
+        branch_closed,
         needs_pull,
         remote_configured,
         remote_auth_configured,
@@ -583,6 +620,7 @@ fn can_finish(
 fn blocking_reason(
     progress_state: &output::ProgressStateJson,
     branch_name: Option<&str>,
+    branch_closed: bool,
     needs_pull: bool,
     remote_configured: bool,
     remote_auth_configured: bool,
@@ -599,6 +637,9 @@ fn blocking_reason(
     }
     if branch_name.is_none() {
         return Some("no_current_branch".to_string());
+    }
+    if branch_closed {
+        return Some("branch_closed".to_string());
     }
     // `oak finish` commits and then pushes; with no remote the push fails after the
     // commit has already mutated the branch. Block finish honestly when there is no
@@ -673,6 +714,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             true,
             false,
             0,
@@ -688,10 +730,84 @@ mod tests {
 
     #[test]
     fn checkout_next_commands_checkpoint_dirty_tree_before_pull() {
-        let commands =
-            checkout_next_commands(false, false, true, true, false, 0, 0, true, true, None, &[]);
+        let commands = checkout_next_commands(
+            false,
+            false,
+            false,
+            true,
+            true,
+            false,
+            0,
+            0,
+            true,
+            true,
+            None,
+            &[],
+        );
 
         assert_eq!(commands, vec!["oak commit", "oak pull"]);
+    }
+
+    #[test]
+    fn checkout_next_commands_inspect_only_for_closed_branch() {
+        let commands = checkout_next_commands(
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            1,
+            1,
+            true,
+            true,
+            None,
+            &[],
+        );
+
+        assert_eq!(commands, vec!["oak status --json"]);
+    }
+
+    #[test]
+    fn checkout_next_commands_preserve_progress_commands_for_closed_branch() {
+        let progress_commands = vec![
+            "oak merge --continue".to_string(),
+            "oak merge --abort".to_string(),
+        ];
+        let commands = checkout_next_commands(
+            false,
+            true,
+            true,
+            false,
+            false,
+            true,
+            1,
+            1,
+            true,
+            true,
+            None,
+            &progress_commands,
+        );
+
+        assert_eq!(commands, progress_commands);
+    }
+
+    #[test]
+    fn mount_next_commands_inspect_only_for_closed_branch() {
+        let commands = mount_next_commands(false, true, false, false, 1, &[]);
+
+        assert_eq!(commands, vec!["oak status --json"]);
+    }
+
+    #[test]
+    fn mount_next_commands_preserve_progress_commands_for_closed_branch() {
+        let progress_commands = vec![
+            "oak pull --continue".to_string(),
+            "oak pull --abort".to_string(),
+        ];
+        let commands = mount_next_commands(false, true, true, false, 1, &progress_commands);
+
+        assert_eq!(commands, progress_commands);
     }
 
     #[test]

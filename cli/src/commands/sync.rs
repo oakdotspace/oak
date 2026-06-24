@@ -42,12 +42,15 @@ struct SyncState {
 /// squash-merged remotely and local branch rotation completed instead of
 /// creating a sync commit on the old branch.
 pub async fn sync_from_parent(path: &Path) -> Result<()> {
-    sync_from_parent_for_pull(path, None).await.map(|_| ())
+    sync_from_parent_for_pull(path, None, None)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) async fn sync_from_parent_for_pull(
     path: &Path,
     branch_open_at_pull_start: Option<&str>,
+    remote_override: Option<&str>,
 ) -> Result<Option<super::merge::RemoteMergeReconcile>> {
     let ctx = crate::resolve::resolve(path)?;
     let root = &ctx.work_tree;
@@ -108,7 +111,7 @@ pub(crate) async fn sync_from_parent_for_pull(
     // and using a stale head silently produces a sync commit pointing at
     // the wrong LCA, which later merges then 409 on.
     let parent_head = if parent_name == "main" {
-        fetch_parent_from_server(&repo, &parent_name).await?
+        fetch_parent_from_server_with_remote(&repo, &parent_name, remote_override).await?
     } else {
         repo.get_branch_head(&parent_name)?
     };
@@ -1038,6 +1041,14 @@ pub(crate) async fn fetch_parent_from_server(
     repo: &dyn Repository,
     parent_name: &str,
 ) -> Result<Option<Hash>> {
+    fetch_parent_from_server_with_remote(repo, parent_name, None).await
+}
+
+pub(crate) async fn fetch_parent_from_server_with_remote(
+    repo: &dyn Repository,
+    parent_name: &str,
+    remote_override: Option<&str>,
+) -> Result<Option<Hash>> {
     // We only know how to fetch `main` automatically — that's the parent
     // that doesn't get pushed under the normal personal-branch model.
     // For any other parent, surface a clear "ran out of options" error
@@ -1049,9 +1060,13 @@ pub(crate) async fn fetch_parent_from_server(
         )));
     }
 
-    let remote = repo.get_metadata(MetadataKey::RemoteUrl)?.ok_or_else(|| {
-        OakError::Server("Repository has no remote configured. Run `oak push` first.".into())
-    })?;
+    let remote = if let Some(remote) = remote_override {
+        remote.trim_end_matches('/').to_string()
+    } else {
+        repo.get_metadata(MetadataKey::RemoteUrl)?.ok_or_else(|| {
+            OakError::Server("Repository has no remote configured. Run `oak push` first.".into())
+        })?
+    };
     let remote = remote.trim_end_matches('/').to_string();
     let (owner, repo_name) = super::read_repo_identity(repo)?;
     let api_key = std::env::var("OAK_API_KEY")

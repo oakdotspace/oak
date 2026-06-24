@@ -358,7 +358,7 @@ async fn push_and_pull_follow_move_to_trusted_origin() {
 
     let _env = set_trusted_remotes(&[new_push.uri(), new_pull.uri()]).await;
 
-    oak_cli::commands::push::run(push_dir.path(), &old_push.uri(), false, None)
+    oak_cli::commands::push::run(push_dir.path(), Some(&old_push.uri()), false, None)
         .await
         .expect("push must follow the trusted move and succeed");
     assert_eq!(
@@ -367,7 +367,7 @@ async fn push_and_pull_follow_move_to_trusted_origin() {
         "push must persist the new origin as this repo's remote"
     );
 
-    oak_cli::commands::pull::run(pull_dir.path(), &old_pull.uri(), false, false, false)
+    oak_cli::commands::pull::run(pull_dir.path(), Some(&old_pull.uri()), false, false, false)
         .await
         .expect("pull must follow the trusted move and succeed");
     assert_eq!(
@@ -395,7 +395,7 @@ async fn push_does_not_follow_move_to_untrusted_origin() {
         .mount(&server)
         .await;
 
-    let msg = oak_cli::commands::push::run(dir.path(), &server.uri(), false, None)
+    let msg = oak_cli::commands::push::run(dir.path(), Some(&server.uri()), false, None)
         .await
         .expect_err("untrusted move must not be auto-followed")
         .to_string();
@@ -451,7 +451,7 @@ async fn fetch_follows_move_to_trusted_origin() {
 
     let _env = set_trusted_remotes(&[new_server.uri()]).await;
 
-    oak_cli::commands::fetch::run(dir.path())
+    oak_cli::commands::fetch::run(dir.path(), None)
         .await
         .expect("fetch must follow the trusted move and succeed");
     assert_eq!(

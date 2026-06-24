@@ -293,7 +293,7 @@ pub fn from_progress_command(
         .cloned()
         .unwrap_or_else(|| "oak status --json".to_string());
     if !remote.remote_configured && command == "oak push" {
-        command = "oak push --repo <org>/<repo>".to_string();
+        command = crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string();
     }
     build(AgentActionDetailInput {
         context,

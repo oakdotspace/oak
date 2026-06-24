@@ -550,6 +550,7 @@ struct CommitOutcome {
     pushed: bool,
     published: bool,
     remote_contacted: bool,
+    remote_configured: bool,
     branch: String,
     head_before: Option<String>,
     head_after: Option<String>,
@@ -581,7 +582,11 @@ impl CommitOutcome {
                 .len()
                 .saturating_sub(output::COMPACT_CHANGE_LIMIT),
             unpushed_commit_count: self.unpushed_commit_count,
-            next_commands: commit_next_commands(self.unpushed_commit_count, self.pushed),
+            next_commands: commit_next_commands(
+                self.unpushed_commit_count,
+                self.pushed,
+                self.remote_configured,
+            ),
         }
     }
 }
@@ -634,9 +639,12 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     if branch.status == BranchStatus::Closed {
         return Err(OakError::BranchClosed(branch_name.clone()));
     }
+    let remote_configured = repo.get_metadata(MetadataKey::RemoteUrl)?.is_some()
+        && repo.get_metadata(MetadataKey::RepoOwner)?.is_some()
+        && repo.get_metadata(MetadataKey::RepoName)?.is_some();
 
     if push_after_commit {
-        preflight_push_after_commit(repo.as_ref())?;
+        preflight_push_after_commit(&work_tree, repo.as_ref())?;
     }
 
     // Run pre-commit hook before scanning so a hook that mutates working-tree
@@ -700,6 +708,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
             pushed: false,
             published: false,
             remote_contacted: false,
+            remote_configured,
             branch: branch_name.clone(),
             head_before: parent_hash.as_ref().map(|h| h.to_string()),
             head_after: parent_hash.as_ref().map(|h| h.to_string()),
@@ -734,6 +743,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
             pushed: false,
             published: false,
             remote_contacted: false,
+            remote_configured,
             branch: branch_name.clone(),
             head_before: parent_hash.as_ref().map(|h| h.to_string()),
             head_after: parent_hash.as_ref().map(|h| h.to_string()),
@@ -805,6 +815,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         pushed: false,
         published: false,
         remote_contacted: false,
+        remote_configured,
         branch: branch_name.clone(),
         head_before: parent_hash.as_ref().map(|h| h.to_string()),
         head_after: Some(commit_hash.to_string()),
@@ -976,25 +987,32 @@ fn print_commit_human(outcome: &CommitOutcome, unselected: usize) {
     }
 }
 
-fn preflight_push_after_commit(repo: &dyn Repository) -> Result<()> {
-    let remote = push_remote_url(repo)?;
+fn preflight_push_after_commit(work_tree: &Path, repo: &dyn Repository) -> Result<()> {
+    let remote = push::resolve_push_remote(work_tree, None)?;
+    if remote.source == push::PushRemoteSource::Default {
+        return Err(OakError::Config(format!(
+            "This repository is not linked to an Oak remote repo. Run `{}` once to link it before using `oak commit --push`.",
+            push::PUSH_REPO_PLACEHOLDER_COMMAND
+        )));
+    }
+    let remote = remote.url;
     let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
-        OakError::Config(
-            "This repository is not linked to an Oak remote repo. Run `oak push --repo <org>/<repo>` once to link it before using `oak commit --push`."
-                .to_string(),
-        )
+        OakError::Config(format!(
+            "This repository is not linked to an Oak remote repo. Run `{}` once to link it before using `oak commit --push`.",
+            push::PUSH_REPO_PLACEHOLDER_COMMAND
+        ))
     })?;
     let _repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
-        OakError::Config(
-            "Repository metadata is missing the remote repo name. Re-clone with `oak clone <org>/<repo>` or re-link with `oak push --repo <org>/<repo>` before using `oak commit --push`."
-                .to_string(),
-        )
+        OakError::Config(format!(
+            "Repository metadata is missing the remote repo name. Re-clone with `oak clone <org>/<repo>` or re-link with `{}` before using `oak commit --push`.",
+            push::PUSH_REPO_PLACEHOLDER_COMMAND
+        ))
     })?;
     if owner.trim().is_empty() {
-        return Err(OakError::Config(
-            "Repository metadata has an empty remote owner. Re-link with `oak push --repo <org>/<repo>` before using `oak commit --push`."
-                .to_string(),
-        ));
+        return Err(OakError::Config(format!(
+            "Repository metadata has an empty remote owner. Re-link with `{}` before using `oak commit --push`.",
+            push::PUSH_REPO_PLACEHOLDER_COMMAND
+        )));
     }
 
     let has_token = std::env::var("OAK_API_KEY").ok().is_some()
@@ -1009,30 +1027,34 @@ fn preflight_push_after_commit(repo: &dyn Repository) -> Result<()> {
     Ok(())
 }
 
-fn push_remote_url(repo: &dyn Repository) -> Result<String> {
-    Ok(repo
-        .get_metadata(MetadataKey::RemoteUrl)?
-        .unwrap_or_else(|| {
-            std::env::var("OAK_REMOTE").unwrap_or_else(|_| "https://oak.space".to_string())
-        }))
-}
-
 fn push_pending_commits(
     work_tree: &Path,
-    repo: &dyn Repository,
+    _repo: &dyn Repository,
     suppress_output: bool,
 ) -> Result<()> {
-    let remote = push_remote_url(repo)?;
-    output::vlog(&format!("commit: explicit --push to {remote}"));
+    let remote = push::resolve_push_remote(work_tree, None)?;
+    output::vlog(&format!("commit: --push to {}", remote.url));
     let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
     if suppress_output {
         output::begin_capture();
-        let result = rt.block_on(push::run(work_tree, &remote, false, None));
+        let result = rt.block_on(push::run_resolved(
+            work_tree,
+            &remote.url,
+            remote.persist,
+            false,
+            None,
+        ));
         let _captured = output::end_capture();
         result
     } else {
         output::print_line("");
-        rt.block_on(push::run(work_tree, &remote, false, None))
+        rt.block_on(push::run_resolved(
+            work_tree,
+            &remote.url,
+            remote.persist,
+            false,
+            None,
+        ))
     }
 }
 
@@ -1049,10 +1071,18 @@ fn commit_change_counts(changes: &[FileChange]) -> output::StatusChangeCountsJso
     counts
 }
 
-fn commit_next_commands(unpushed_commit_count: usize, pushed: bool) -> Vec<String> {
+fn commit_next_commands(
+    unpushed_commit_count: usize,
+    pushed: bool,
+    remote_configured: bool,
+) -> Vec<String> {
     if unpushed_commit_count > 0 {
         vec![
-            "oak push".to_string(),
+            if remote_configured {
+                "oak push".to_string()
+            } else {
+                push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()
+            },
             "oak finish --desc-file <file> --json".to_string(),
         ]
     } else if pushed {

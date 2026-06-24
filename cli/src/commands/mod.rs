@@ -146,10 +146,16 @@ where
 /// was created before this version and needs to be re-cloned.
 pub fn read_repo_identity(repo: &dyn Repository) -> Result<(String, String)> {
     let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
-        OakError::Config("This repository is not linked to an Oak remote. Run `oak push --repo <org>/<repo>` to link and publish it, or re-clone with `oak clone <org>/<repo>`.".to_string())
+        OakError::Config(format!(
+            "This repository is not linked to an Oak remote. Run `{}` to link and publish it, or re-clone with `oak clone <org>/<repo>`.",
+            push::PUSH_REPO_PLACEHOLDER_COMMAND
+        ))
     })?;
     let name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
-        OakError::Config("This repository is missing remote repo metadata. Run `oak push --repo <org>/<repo>` to repair and publish it, or re-clone with `oak clone <org>/<repo>`.".to_string())
+        OakError::Config(format!(
+            "This repository is missing remote repo metadata. Run `{}` to repair and publish it, or re-clone with `oak clone <org>/<repo>`.",
+            push::PUSH_REPO_PLACEHOLDER_COMMAND
+        ))
     })?;
     Ok((owner, name))
 }

@@ -290,6 +290,7 @@ async fn close_branch_inner(
         name,
         "Branch status synced to server",
         "couldn't sync branch status to server",
+        !json,
     )
     .await;
 
@@ -774,6 +775,7 @@ pub async fn edit_current_branch(path: &Path, description: &str) -> Result<()> {
         &name,
         "Description synced to server",
         "couldn't sync to server",
+        true,
     )
     .await;
 
@@ -790,6 +792,7 @@ async fn sync_branch_metadata_to_server(
     branch_name: &str,
     success_message: &str,
     warning_action: &str,
+    emit_success: bool,
 ) {
     let Ok(Some(remote)) = repo.get_metadata(MetadataKey::RemoteUrl) else {
         return;
@@ -815,7 +818,8 @@ async fn sync_branch_metadata_to_server(
     )
     .await
     {
-        Ok(()) => output::success(success_message),
+        Ok(()) if emit_success => output::success(success_message),
+        Ok(()) => {}
         Err(e) => output::warning(&format!(
             "Saved locally but {warning_action}: {e}. Run `oak push` to retry."
         )),

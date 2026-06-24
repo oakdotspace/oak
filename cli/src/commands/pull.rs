@@ -795,15 +795,44 @@ pub(crate) fn warn_repaired_blobs(repaired: usize) {
 /// pull retried once against the new origin — see `follow_remote_move`.
 pub async fn run(
     path: &Path,
-    remote_url: &str,
+    remote_url: Option<&str>,
     force: bool,
     continue_after_conflict: bool,
     abort: bool,
 ) -> Result<()> {
-    match run_once(path, remote_url, force, continue_after_conflict, abort).await {
+    if continue_after_conflict || abort {
+        return run_once(path, "", false, force, continue_after_conflict, abort).await;
+    }
+
+    let remote = super::push::resolve_push_remote(path, remote_url)?;
+    match run_once(
+        path,
+        &remote.url,
+        remote.persist,
+        force,
+        continue_after_conflict,
+        abort,
+    )
+    .await
+    {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
-            super::follow_remote_move(path, remote_url, &origin)?;
-            run_once(path, &origin, force, continue_after_conflict, abort).await
+            if remote.persist {
+                super::follow_remote_move(path, &remote.url, &origin)?;
+            } else {
+                output::info(&format!(
+                    "Remote {} has moved to {origin} — retrying for this command",
+                    remote.url
+                ));
+            }
+            run_once(
+                path,
+                &origin,
+                remote.persist,
+                force,
+                continue_after_conflict,
+                abort,
+            )
+            .await
         }
         result => result,
     }
@@ -812,6 +841,7 @@ pub async fn run(
 async fn run_once(
     path: &Path,
     remote_url: &str,
+    persist_remote: bool,
     force: bool,
     continue_after_conflict: bool,
     abort: bool,
@@ -831,12 +861,18 @@ async fn run_once(
     let branch_open_at_pull_start = current_open_branch_name(path)?;
 
     // Phase 2: fetch current branch
-    fetch_current_branch(path, remote_url, force).await?;
+    fetch_current_branch(path, remote_url, persist_remote, force).await?;
 
     // Phase 3: sync parent into current branch. The branch may have no
     // parent (e.g. detached or a freshly-init'd repo with no remote yet);
     // surface those as success — there's nothing to sync.
-    match super::sync::sync_from_parent_for_pull(path, branch_open_at_pull_start.as_deref()).await {
+    match super::sync::sync_from_parent_for_pull(
+        path,
+        branch_open_at_pull_start.as_deref(),
+        Some(remote_url),
+    )
+    .await
+    {
         Ok(Some(reconciled)) => super::merge::print_remote_merge_reconcile(&reconciled),
         Ok(None) => {}
         Err(OakError::BranchNotFound(msg)) if msg.contains("no parent to sync from") => {}
@@ -874,15 +910,21 @@ fn current_open_branch_name(path: &Path) -> Result<Option<String>> {
 /// Phase 2 of `oak pull`: fetch any new commits on the current branch from
 /// the server and fast-forward the working tree. Was the entire body of
 /// `oak pull` before `oak sync` was folded in.
-pub async fn fetch_current_branch(path: &Path, remote_url: &str, force: bool) -> Result<()> {
+pub async fn fetch_current_branch(
+    path: &Path,
+    remote_url: &str,
+    persist_remote: bool,
+    force: bool,
+) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
     let db_path = ctx.db_path()?;
     let work_tree = ctx.work_tree.clone();
     let repo = SqliteRepository::open(&db_path)?;
 
-    // Save remote URL for future use
-    repo.set_metadata(MetadataKey::RemoteUrl, remote_url)?;
+    if persist_remote {
+        repo.set_metadata(MetadataKey::RemoteUrl, remote_url)?;
+    }
 
     // Get local head
     let branch_name = repo.get_current_branch_name().ok().flatten();

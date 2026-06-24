@@ -105,9 +105,14 @@ async fn push_repo_flag_links_and_creates_repo_non_interactively() {
         .await;
 
     output::begin_capture();
-    oak_cli::commands::push::run(temp.path(), &server.uri(), false, Some("agents/widget"))
-        .await
-        .unwrap();
+    oak_cli::commands::push::run(
+        temp.path(),
+        Some(&server.uri()),
+        false,
+        Some("agents/widget"),
+    )
+    .await
+    .unwrap();
     let captured = output::end_capture();
 
     assert!(
@@ -142,7 +147,7 @@ async fn push_unlinked_noninteractive_is_local_configuration_error() {
     let server = MockServer::start().await;
 
     output::begin_capture();
-    let err = oak_cli::commands::push::run(temp.path(), &server.uri(), false, None)
+    let err = oak_cli::commands::push::run(temp.path(), Some(&server.uri()), false, None)
         .await
         .unwrap_err();
     let captured = output::end_capture();
@@ -166,6 +171,67 @@ async fn push_unlinked_noninteractive_is_local_configuration_error() {
         "unexpected captured output: {captured}"
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bare_push_uses_stored_remote_for_linked_repo() {
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+    let server = MockServer::start().await;
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "agents").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "widget").unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/agents/widget"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = oak_cli::commands::push::run(temp.path(), None, false, None)
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.to_string().contains("503"),
+        "expected mock server failure, got: {err}"
+    );
+    assert_eq!(
+        repo.get_metadata(MetadataKey::RemoteUrl).unwrap(),
+        Some(server.uri()),
+        "bare push must not rewrite a linked non-default remote"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn explicit_empty_remote_is_rejected_without_rewriting_stored_remote() {
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let stored = "https://stored.example";
+    repo.set_metadata(MetadataKey::RemoteUrl, stored).unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "agents").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "widget").unwrap();
+
+    let err = oak_cli::commands::push::run(temp.path(), Some("  \t  "), false, None)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, OakError::InvalidArgument(_)),
+        "expected invalid remote argument, got: {err}"
+    );
+    assert_eq!(
+        repo.get_metadata(MetadataKey::RemoteUrl)
+            .unwrap()
+            .as_deref(),
+        Some(stored),
+        "invalid explicit remote must not corrupt stored metadata"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

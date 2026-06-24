@@ -18,6 +18,34 @@ use crate::output;
 /// link's real ceiling — a single 1 MB-chunk stream leaves a fast uplink idle.
 /// Override with `OAK_UPLOAD_CONCURRENCY` for very fast or very slow links.
 const DEFAULT_CONCURRENT_TRANSFERS: usize = 32;
+pub const DEFAULT_REMOTE: &str = "https://oak.space";
+pub const PUSH_REPO_PLACEHOLDER_COMMAND: &str = "oak push --repo <org>/<repo>";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushRemoteSource {
+    Explicit,
+    Env,
+    Stored,
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedPushRemote {
+    pub(crate) url: String,
+    pub(crate) persist: bool,
+    pub(crate) source: PushRemoteSource,
+}
+
+pub fn normalize_remote_url(remote: &str) -> Option<String> {
+    let remote = remote.trim().trim_end_matches('/');
+    (!remote.is_empty()).then(|| remote.to_string())
+}
+
+pub fn env_remote_override() -> Option<String> {
+    std::env::var("OAK_REMOTE")
+        .ok()
+        .and_then(|remote| normalize_remote_url(&remote))
+}
 
 /// Resolve the chunk-upload concurrency, honoring `OAK_UPLOAD_CONCURRENCY`.
 fn max_concurrent_transfers() -> usize {
@@ -157,22 +185,86 @@ fn push_success(msg: &str) {
 /// `RemoteMoved` error's "re-run with `-r`" message instead.
 pub async fn run(
     path: &Path,
-    remote_url: &str,
+    remote_url: Option<&str>,
     force: bool,
     repo_spec: Option<&str>,
 ) -> Result<()> {
-    match run_once(path, remote_url, force, repo_spec).await {
+    let remote = resolve_push_remote(path, remote_url)?;
+    run_resolved(path, &remote.url, remote.persist, force, repo_spec).await
+}
+
+pub(crate) async fn run_resolved(
+    path: &Path,
+    remote_url: &str,
+    persist_remote: bool,
+    force: bool,
+    repo_spec: Option<&str>,
+) -> Result<()> {
+    match run_once(path, remote_url, persist_remote, force, repo_spec).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
-            super::follow_remote_move(path, remote_url, &origin)?;
-            run_once(path, &origin, force, repo_spec).await
+            if persist_remote {
+                super::follow_remote_move(path, remote_url, &origin)?;
+            } else {
+                output::info(&format!(
+                    "Remote {remote_url} has moved to {origin} — retrying for this command"
+                ));
+            }
+            run_once(path, &origin, persist_remote, force, repo_spec).await
         }
         result => result,
     }
 }
 
+pub(crate) fn resolve_push_remote(
+    path: &Path,
+    explicit_remote: Option<&str>,
+) -> Result<ResolvedPushRemote> {
+    if let Some(remote) = explicit_remote {
+        let Some(remote) = normalize_remote_url(remote) else {
+            return Err(OakError::InvalidArgument(
+                "remote URL cannot be empty".to_string(),
+            ));
+        };
+        return Ok(ResolvedPushRemote {
+            url: remote,
+            persist: true,
+            source: PushRemoteSource::Explicit,
+        });
+    }
+
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let stored_remote = repo
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .and_then(|remote| normalize_remote_url(&remote));
+
+    if let Some(remote) = env_remote_override() {
+        return Ok(ResolvedPushRemote {
+            url: remote,
+            persist: stored_remote.is_none(),
+            source: PushRemoteSource::Env,
+        });
+    }
+
+    if let Some(remote) = stored_remote {
+        return Ok(ResolvedPushRemote {
+            url: remote,
+            persist: true,
+            source: PushRemoteSource::Stored,
+        });
+    }
+
+    Ok(ResolvedPushRemote {
+        url: DEFAULT_REMOTE.to_string(),
+        persist: true,
+        source: PushRemoteSource::Default,
+    })
+}
+
 async fn run_once(
     path: &Path,
     remote_url: &str,
+    persist_remote: bool,
     force: bool,
     repo_spec: Option<&str>,
 ) -> Result<()> {
@@ -181,8 +273,9 @@ async fn run_once(
     let work_tree = ctx.work_tree.clone();
     let repo = SqliteRepository::open(&db_path)?;
 
-    // Save remote URL for future use
-    repo.set_metadata(MetadataKey::RemoteUrl, remote_url)?;
+    if persist_remote {
+        repo.set_metadata(MetadataKey::RemoteUrl, remote_url)?;
+    }
 
     // Get current branch name
     let branch_name = repo.get_current_branch_name().ok().flatten();

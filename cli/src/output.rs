@@ -381,9 +381,18 @@ impl JsonErrorEnvelope {
             oak_core::OakError::InvalidArgument(_) | oak_core::OakError::InvalidPath(_) => {
                 ("invalid_argument", Vec::new(), None, None)
             }
-            oak_core::OakError::Config(_) | oak_core::OakError::RemoteNotConfigured => (
+            oak_core::OakError::Config(message) => (
                 "configuration_error",
-                vec!["oak info --json".to_string()],
+                config_recommended_commands(message),
+                None,
+                None,
+            ),
+            oak_core::OakError::RemoteNotConfigured => (
+                "configuration_error",
+                vec![
+                    crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string(),
+                    "oak info --json".to_string(),
+                ],
                 None,
                 None,
             ),
@@ -506,6 +515,31 @@ fn finish_recommended_commands(
         commands.push("oak agent state --json".to_string());
     }
     commands
+}
+
+fn config_recommended_commands(message: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    if message.contains(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND) {
+        push_unique_command(
+            &mut commands,
+            crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND,
+        );
+    }
+    if let Some(login_command) = backticked_command_starting_with(message, "oak login") {
+        push_unique_command(&mut commands, &login_command);
+    }
+    push_unique_command(&mut commands, "oak info --json");
+    commands
+}
+
+fn backticked_command_starting_with(message: &str, prefix: &str) -> Option<String> {
+    message
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::trim)
+        .find(|command| command.starts_with(prefix))
+        .map(str::to_string)
 }
 
 #[derive(Debug, Serialize)]
@@ -1631,6 +1665,31 @@ mod tests {
         assert_eq!(
             envelope.error.recommended_next_commands,
             vec!["oak info --json".to_string()]
+        );
+
+        let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::Config(
+            format!(
+                "This repository is not linked to an Oak remote repo. Run `{}` once to link it before using `oak commit --push`.",
+                crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND
+            ),
+        ));
+        assert_eq!(
+            envelope.error.recommended_next_commands,
+            vec![
+                crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string(),
+                "oak info --json".to_string()
+            ]
+        );
+
+        let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::Config(
+            "No Oak credentials found for https://example.test. Run `oak login -r https://example.test` before using `oak commit --push`.".to_string(),
+        ));
+        assert_eq!(
+            envelope.error.recommended_next_commands,
+            vec![
+                "oak login -r https://example.test".to_string(),
+                "oak info --json".to_string()
+            ]
         );
     }
 
