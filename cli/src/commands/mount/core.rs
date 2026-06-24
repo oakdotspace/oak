@@ -1326,15 +1326,15 @@ impl MountCore {
     }
 
     /// Size for a committed base blob when serving attributes. Prefer the
-    /// startup size map. When that map is empty, the mount deliberately skipped
-    /// all-repo blob metadata prefetch, so avoid a per-file SQLite miss storm
-    /// while hydrating wide directories.
+    /// startup size map, but always fall back to the local cache when a hash is
+    /// missing — including when the whole startup map is empty (a cold lazy
+    /// mount that skipped all-repo blob metadata prefetch). `blob_size` reads
+    /// the chunk-length index (or the blob record) and returns `None` only on a
+    /// genuine cache miss, so a wide-directory listing degrades to a cheap
+    /// indexed probe per file rather than the old hard `size 0`.
     fn base_blob_size(&self, hash: &Hash) -> Option<u64> {
         if let Some(size) = self.base_sizes.get(hash.as_str()) {
             return Some(*size);
-        }
-        if self.base_sizes.is_empty() {
-            return None;
         }
         self.blob_size(hash)
     }
@@ -2048,8 +2048,9 @@ mod tests {
             .lookup(src.ino, OsStr::new("foo.txt"))
             .expect("foo lookup");
         assert_eq!(
-            foo.size, 0,
-            "a cold lazy mount reports unknown base-blob sizes as 0"
+            foo.size, 5,
+            "an empty startup size map falls back to the cached blob size \
+             rather than statting the file as size 0"
         );
         assert_eq!(
             core.read_full(foo.ino).unwrap().unwrap(),

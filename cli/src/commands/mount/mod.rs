@@ -880,6 +880,58 @@ pub async fn mount_one(remote: &str, spec: &str, dest: Option<PathBuf>, cwd: &Pa
     Ok(())
 }
 
+/// Build the `getattr` stat-size map (`blob_hash -> size`) a mount serves
+/// attributes from. Without it the FUSE/FSKit layer stats every base file as
+/// size 0 and the kernel then treats them as empty (EOF at 0), so reads return
+/// nothing even though content hydrates lazily. Local first: persisted chunk
+/// refs, then cached blob records; only blobs not present locally need a single
+/// `blobs/info` round trip. A remote failure degrades the unresolved sizes to
+/// absent (they stat as 0 until a remount with the remote reachable) rather
+/// than blocking the mount, which must come up even offline.
+///
+/// Shared by the fresh `serve` cold path and `serve_resume` so the two can't
+/// drift — both must seed sizes or the mount serves empty files.
+async fn rebuild_base_sizes(
+    cache: &SqliteRepository,
+    manifest_hash: &Hash,
+    remote_url: &str,
+    owner: &str,
+    repo: &str,
+    token: Option<&str>,
+) -> Result<HashMap<String, u64>> {
+    let manifest = cache
+        .get_manifest(manifest_hash)?
+        .ok_or_else(|| OakError::Server("head manifest missing".into()))?;
+    let mut sizes: HashMap<String, u64> = HashMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in &manifest.entries {
+        if !seen.insert(entry.blob_hash.as_str()) {
+            continue;
+        }
+        let chunks = cache.get_blob_chunks(&entry.blob_hash)?;
+        if let Some(chunks) = chunks.filter(|c| !c.is_empty()) {
+            let total = chunks.iter().map(|c| c.length as u64).sum();
+            sizes.insert(entry.blob_hash.as_str().to_string(), total);
+        } else if let Some(blob) = cache.get_blob(&entry.blob_hash)? {
+            sizes.insert(entry.blob_hash.as_str().to_string(), blob.size);
+        } else {
+            missing.push(entry.blob_hash.as_str().to_string());
+        }
+    }
+    if !missing.is_empty() {
+        match remote::fetch_blob_sizes(cache, remote_url, owner, repo, &missing, token).await {
+            Ok(fetched) => sizes.extend(fetched),
+            Err(e) => output::warning(&format!(
+                "couldn't fetch sizes for {} blob(s): {e}; they'll stat as empty until \
+                 remounted with the remote reachable",
+                missing.len()
+            )),
+        }
+    }
+    Ok(sizes)
+}
+
 // ---------------------------------------------------------------------------
 // `oak mount __serve` — the blocking foreground server (spawned detached)
 // ---------------------------------------------------------------------------
@@ -1065,13 +1117,23 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         entries: Vec::new(),
     };
 
+    // Seed the stat-size map so `getattr` reports real sizes from the first
+    // listing. The repo-cache fast path already carries them; otherwise derive
+    // them from the just-fetched manifest (local cache first, one `blobs/info`
+    // round trip for the rest). Skipping this left every base file statting as
+    // size 0, which the kernel then serves as an empty file.
     let sizes: HashMap<String, u64> = match cached_sizes {
         Some(sizes) => sizes,
         None => {
-            output::info(
-                "Deferring blob metadata fetch; files without cached metadata may stat as size 0.",
-            );
-            HashMap::new()
+            rebuild_base_sizes(
+                &cache,
+                &head_commit_obj.manifest_hash,
+                remote,
+                &owner,
+                &name,
+                token.as_deref(),
+            )
+            .await?
         }
     };
 
@@ -1145,47 +1207,19 @@ pub async fn serve_resume(dest: &Path) -> Result<()> {
         .get_manifest(&head_commit.manifest_hash)?
         .ok_or_else(|| OakError::Server("head manifest missing".into()))?;
 
-    // Rebuild the stat-size table the backend serves `getattr` from, local
-    // first: persisted chunk refs, then cached blob content. Only blobs never
-    // touched since the original mount need the remote, and a failure there
-    // degrades those sizes to 0 instead of blocking the resume — the mount
-    // must come back even offline, and reads still hydrate lazily.
-    let mut sizes: HashMap<String, u64> = HashMap::new();
-    let mut missing: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for entry in &manifest.entries {
-        if !seen.insert(entry.blob_hash.as_str()) {
-            continue;
-        }
-        let chunks = cache.get_blob_chunks(&entry.blob_hash)?;
-        if let Some(chunks) = chunks.filter(|c| !c.is_empty()) {
-            let total = chunks.iter().map(|c| c.length as u64).sum();
-            sizes.insert(entry.blob_hash.as_str().to_string(), total);
-        } else if let Some(blob) = cache.get_blob(&entry.blob_hash)? {
-            sizes.insert(entry.blob_hash.as_str().to_string(), blob.size);
-        } else {
-            missing.push(entry.blob_hash.as_str().to_string());
-        }
-    }
-    if !missing.is_empty() {
-        match remote::fetch_blob_sizes(
-            &cache,
-            &cfg.remote_url,
-            &cfg.owner,
-            &cfg.repo,
-            &missing,
-            token.as_deref(),
-        )
-        .await
-        {
-            Ok(fetched) => sizes.extend(fetched),
-            Err(e) => output::warning(&format!(
-                "couldn't fetch sizes for {} blob(s): {e}; they'll stat as empty until \
-                 remounted with the remote reachable",
-                missing.len()
-            )),
-        }
-    }
+    // Rebuild the stat-size table the backend serves `getattr` from (shared
+    // with the fresh `serve` cold path). Local first, one `blobs/info` round
+    // trip for anything not cached; an offline failure degrades those sizes to
+    // 0 instead of blocking the resume, and reads still hydrate lazily.
+    let sizes = rebuild_base_sizes(
+        &cache,
+        &head_commit.manifest_hash,
+        &cfg.remote_url,
+        &cfg.owner,
+        &cfg.repo,
+        token.as_deref(),
+    )
+    .await?;
 
     output::success(&format!(
         "Resuming mount {}/{} at {} (virtual branch {}).",
