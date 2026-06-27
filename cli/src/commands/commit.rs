@@ -206,6 +206,20 @@ fn scan_working_dir_inner(
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }
+
+                // The metadata dir is otherwise skipped, but `.oak/workflows/`
+                // holds tracked native-CI workflow files. Descend into it like
+                // a normal subdirectory so its files are walked; the ignore
+                // rules (which carve `.oak/workflows/` out of the blanket
+                // `.oak/` exclusion) decide what's tracked.
+                let workflows = path.join("workflows");
+                if let Ok(md) = fs::symlink_metadata(&workflows) {
+                    if md.file_type().is_dir()
+                        && !ignore.is_ignored(Path::new(".oak/workflows"), true)
+                    {
+                        subdirs.push(workflows);
+                    }
+                }
                 continue;
             }
 

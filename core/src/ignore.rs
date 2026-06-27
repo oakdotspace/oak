@@ -139,6 +139,18 @@ impl IgnorePatterns {
             return false;
         }
 
+        // - `.oak/workflows/`: native-CI workflow definitions. Like
+        //   `.oak/attributes`, these are tracked and read server-side from the
+        //   commit (see Oak's native-CI design). Both the directory itself and
+        //   everything under it are version-controlled, so the directory stays
+        //   walkable and its files are never ignored.
+        if path_str == ".oak/workflows"
+            || path_str == ".oak/workflows/"
+            || path_str.starts_with(".oak/workflows/")
+        {
+            return false;
+        }
+
         // The `.oak` directory itself must not be ignored as a *directory* so
         // the working-tree walker can descend into it and see the
         // version-controlled entries above. Files directly under `.oak` that
@@ -194,6 +206,20 @@ mod tests {
         assert!(!patterns.is_ignored(Path::new(".oak"), true));
         assert!(patterns.is_ignored(Path::new(".oak/oak.db"), false));
         assert!(patterns.is_ignored(Path::new(".oak/internal"), true));
+    }
+
+    #[test]
+    fn test_tracks_oak_workflows() {
+        let temp = TempDir::new().unwrap();
+        let patterns = IgnorePatterns::empty(temp.path());
+        // CI workflow definitions under `.oak/workflows/` are version-controlled
+        // (read server-side from the commit), so the directory stays walkable
+        // and its files are not ignored — unlike the rest of `.oak/`.
+        assert!(!patterns.is_ignored(Path::new(".oak/workflows"), true));
+        assert!(!patterns.is_ignored(Path::new(".oak/workflows/ci.yml"), false));
+        assert!(!patterns.is_ignored(Path::new(".oak/workflows/deploy.yaml"), false));
+        // Other `.oak/` contents remain ignored.
+        assert!(patterns.is_ignored(Path::new(".oak/oak.db"), false));
     }
 
     #[test]
