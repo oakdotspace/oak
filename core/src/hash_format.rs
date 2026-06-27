@@ -253,6 +253,15 @@ mod tests {
     }
 
     // ---- v1 stability (golden values + equivalence with the live paths) ----
+    //
+    // STOP: the hex values pinned below are the v1 content-addressing format,
+    // which is FROZEN. Every object on every existing server (oak.space and
+    // every user's repos) was hashed this way. If a change to the hashing code
+    // makes one of these assertions fail, the fix is to REVERT the change, not
+    // to update the expected value — updating it re-breaks compatibility with
+    // all stored data (clones/mounts fail with "commit hash mismatch"). A new
+    // format must be a new `HashFormat` variant behind an explicit migration,
+    // never an edit to these constants. See the module docs for why.
 
     /// BLAKE3 of the empty input — the v1 hash shared by the empty blob, the
     /// empty-tree sentinel, and the empty chunk (the v1 weakness v2 removes).
@@ -487,6 +496,146 @@ mod tests {
     }
 
     // ---- format flag plumbing ----
+
+    // ---- v1 commit timestamp serialization (regression guard) ----
+    //
+    // The v1 commit preimage embeds `timestamp.to_rfc3339()` (see
+    // `hash_commit`). Real commits carry subsecond precision and arbitrary UTC
+    // offsets — e.g. the oak.space `main` HEAD at the time of writing was
+    // `2026-06-27T04:33:39.965405+00:00` (microseconds). The other v1 golden
+    // tests all use a *clean* whole-second UTC timestamp, so a change to how
+    // fractional seconds or the offset render (e.g. switching to
+    // `SecondsFormat::Nanos`, a `Z` suffix, or truncating sub-seconds) would
+    // silently change the hash of every real commit while leaving those goldens
+    // green — and break verification against every already-stored commit on the
+    // server. These cases pin that exact behavior.
+
+    /// `DateTime<Utc>::to_rfc3339()` is the only timestamp serialization the v1
+    /// commit hash depends on. Pin its observable contract directly so a chrono
+    /// bump or a deliberate format swap is caught in isolation, with a readable
+    /// diff, before it cascades into a commit-hash change.
+    #[test]
+    fn rfc3339_timestamp_rendering_is_stable() {
+        use chrono::DateTime;
+        let render = |s: &str| {
+            DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .with_timezone(&Utc)
+                .to_rfc3339()
+        };
+        // Subsecond digits auto-scale to 0/3/6/9 places; UTC always renders as
+        // a literal `+00:00` offset (never `Z`); a non-UTC offset normalizes to
+        // UTC. Each of these is a property a careless change would flip.
+        assert_eq!(
+            render("2024-01-02T03:04:05+00:00"),
+            "2024-01-02T03:04:05+00:00"
+        );
+        assert_eq!(
+            render("2026-06-27T04:33:39.250+00:00"),
+            "2026-06-27T04:33:39.250+00:00"
+        );
+        assert_eq!(
+            render("2026-06-27T04:33:39.965405+00:00"),
+            "2026-06-27T04:33:39.965405+00:00"
+        );
+        assert_eq!(
+            render("2026-06-27T04:33:39.123456789+00:00"),
+            "2026-06-27T04:33:39.123456789+00:00"
+        );
+        // Wire timestamps arrive as strings, get parsed, then re-rendered when
+        // the commit hash is recomputed for verification (see
+        // `protocol::commit_data_to_core`). A `+05:30` offset must collapse to
+        // the canonical UTC form, or the recomputed hash would never match.
+        assert_eq!(
+            render("2026-06-27T04:33:39.965405+05:30"),
+            "2026-06-26T23:03:39.965405+00:00"
+        );
+    }
+
+    /// Golden v1 commit hashes for timestamps with real-world precision and
+    /// offsets. Same commit fields, only the timestamp varies, so a drift in
+    /// timestamp serialization is the only thing that can move these.
+    #[test]
+    fn v1_commit_timestamp_precision_golden() {
+        use chrono::DateTime;
+        let manifest = hash_string("manifest");
+        let parent = hash_string("parent");
+        let commit_hash = |rfc: &str| {
+            let ts = DateTime::parse_from_rfc3339(rfc)
+                .unwrap()
+                .with_timezone(&Utc);
+            hash_commit(
+                HashFormat::V1,
+                &CommitFields {
+                    branch_name: "main",
+                    parent_hash: Some(&parent),
+                    merge_parent_hash: None,
+                    manifest_hash: &manifest,
+                    author: "Zach <zach@oak.space>",
+                    message: Some("subject\n\nbody"),
+                    timestamp: &ts,
+                    files: &[],
+                },
+            )
+            .0
+        };
+        // (input timestamp, pinned commit hash) — these must never change.
+        for (rfc, expected) in [
+            (
+                "2024-01-02T03:04:05+00:00",
+                "e4fe01caceba2c8fb905de9477af391e9c9ac50195f48025e922f70608868ae0",
+            ),
+            (
+                "2026-06-27T04:33:39.250+00:00",
+                "7a667e00cf11830eb56b2014827566dd92fd379be836f49cbcb24939dc367081",
+            ),
+            (
+                "2026-06-27T04:33:39.965405+00:00",
+                "ed0e25d76ab3af99c91b19a0b96e7e3ae8e972c92a3bf8106b392813f29506a9",
+            ),
+            (
+                "2026-06-27T04:33:39.123456789+00:00",
+                "bd691a79fccc1a680c59ab7fdeb06d0506af828d62703605d35e72cf55798070",
+            ),
+            (
+                "2026-06-27T04:33:39.965405+05:30",
+                "5154b359afbae5b4a92afcb076867baf531ce6d19c3cc3ebe4ee15f159575065",
+            ),
+        ] {
+            assert_eq!(commit_hash(rfc), expected, "commit hash drift for {rfc}");
+        }
+    }
+
+    /// A merge commit (both `parent_hash` and `merge_parent_hash` set) exercises
+    /// two hash-position fields the single-parent goldens leave empty. Pinned so
+    /// a change to how those fields serialize is caught.
+    #[test]
+    fn v1_merge_commit_golden() {
+        use chrono::DateTime;
+        let manifest = hash_string("manifest");
+        let parent = hash_string("parent");
+        let merge = hash_string("merge");
+        let ts = DateTime::parse_from_rfc3339("2026-06-27T04:33:39.965405+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let h = hash_commit(
+            HashFormat::V1,
+            &CommitFields {
+                branch_name: "main",
+                parent_hash: Some(&parent),
+                merge_parent_hash: Some(&merge),
+                manifest_hash: &manifest,
+                author: "tester",
+                message: Some("merge"),
+                timestamp: &ts,
+                files: &[],
+            },
+        );
+        assert_eq!(
+            h.as_str(),
+            "1375c4cb565921d18c3a06c5b6366ba4aa802c71d228cc4e32f750b1f5d4c99d"
+        );
+    }
 
     #[test]
     fn format_flag_defaults_to_v1_and_rejects_unknown() {

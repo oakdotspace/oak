@@ -668,6 +668,24 @@ mod tests {
         assert_eq!(commit.files.len(), 1);
     }
 
+    /// Pin the actual commit hash produced for `sample_commit`'s fixed inputs.
+    ///
+    /// `commit_data_to_core_round_trips_valid_commit` only proves the wire hash
+    /// and the recomputed hash agree — but both are produced by the same code,
+    /// so a change to the commit hash format moves them together and that test
+    /// stays green. This freezes the concrete value, so any drift in the v1
+    /// commit preimage is caught at the exact boundary where it would otherwise
+    /// surface in production: a server commit failing `commit hash mismatch`
+    /// against a client that hashes differently.
+    #[test]
+    fn commit_data_to_core_hash_is_stable() {
+        let wire = sample_commit();
+        assert_eq!(
+            wire.hash,
+            "93dd864faf6f23324fa2010c7f6d51b5aa456686586a2b65c132575661866b0a"
+        );
+    }
+
     #[test]
     fn commit_data_to_core_rejects_hash_mismatch() {
         let mut wire = sample_commit();
