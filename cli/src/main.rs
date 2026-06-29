@@ -525,6 +525,26 @@ enum Commands {
     /// Open the project in the web browser
     Open,
 
+    /// Print a shell-completion script for `oak` to stdout.
+    ///
+    /// Source it from your shell's startup file to get tab-completion of
+    /// subcommands and flags. For example, with bash:
+    ///
+    ///   oak completions bash > ~/.local/share/bash-completion/completions/oak
+    ///
+    /// or, to load it for the current session only:
+    ///
+    ///   source <(oak completions bash)
+    ///
+    /// zsh, fish, elvish, and powershell are supported too — pass the matching
+    /// shell name.
+    #[command(verbatim_doc_comment)]
+    Completions {
+        /// Shell to generate completions for.
+        #[arg(value_name = "SHELL")]
+        shell: clap_complete::Shell,
+    },
+
     /// Split a branch's commits into independent branches (and reorder/drop).
     ///
     /// Like `git rebase -i` / `sl histedit`, plus a split step. Opens an
@@ -1345,7 +1365,10 @@ fn main() {
 
     // `oak upgrade` already does its own version check; skip the daily notice
     // for it to avoid a redundant prompt.
-    let skip_version_notice = matches!(cli.command, Commands::Upgrade { .. });
+    let skip_version_notice = matches!(
+        cli.command,
+        Commands::Upgrade { .. } | Commands::Completions { .. }
+    );
     let skip_version_notice = skip_version_notice || command_outputs_structured(&cli.command);
     let json_error_envelope = command_outputs_json_error_envelope(&cli.command);
     output::configure_activity(command_outputs_structured(&cli.command));
@@ -2281,6 +2304,14 @@ fn main() {
 
         Commands::Open => commands::open::run(&cwd),
 
+        Commands::Completions { shell } => {
+            use clap::CommandFactory;
+            let mut cmd = Cli::command();
+            let bin_name = cmd.get_name().to_string();
+            clap_complete::generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+            Ok(())
+        }
+
         Commands::Split {
             from,
             plan,
@@ -2667,6 +2698,12 @@ fn print_help() {
     );
     print_cmd("archive", "[-o OUTPUT]", "Create a zip archive", WHITE);
     print_cmd("open", "", "Open the project in a browser", WHITE);
+    print_cmd(
+        "completions",
+        "SHELL",
+        "Print a shell-completion script (bash, zsh, …)",
+        WHITE,
+    );
     print_cmd("upgrade", "[-f] [--canary]", "Upgrade the Oak CLI", WHITE);
 
     help_line(&format!(

@@ -36,6 +36,8 @@ oak-core = { workspace = true }
 # banner. oak-cli is the only crate that depends on clap, so this stays
 # scoped here and doesn't pull anstream into the server/web builds.
 clap = { workspace = true, features = ["color"] }
+# Generates the shell-completion scripts emitted by `oak completions <shell>`.
+clap_complete = { workspace = true }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -52,6 +52,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 
 # CLI
 clap = { version = "4.5", features = ["derive", "env"] }
+# Shell-completion script generation for `oak completions <shell>`. Kept in
+# lockstep with clap's major.minor so the derived `Command` stays compatible.
+clap_complete = "4.5"
 
 # TUI
 ratatui = "0.30"
