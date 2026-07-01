@@ -72,6 +72,30 @@ toolchain is required):
 cargo install oakvcs-cli   # builds and installs the `oak` binary
 ```
 
+## Working with large monorepos
+
+Two ways to avoid pulling a whole monorepo:
+
+- **Lazy mounts** — `oak mount <org>/<repo>` puts a working tree on top of the
+  remote and hydrates files on demand (FSKit on macOS, FUSE on Linux, ProjFS on
+  Windows). Best default for very large repos.
+- **Sparse (partial) clones** — Perforce-style, when you want a plain on-disk
+  checkout scoped to a subtree:
+
+  ```bash
+  oak clone acme/monorepo --path services/api --path libs/shared
+  oak sparse add libs/proto   # widen the cone
+  oak sparse disable          # back to a full checkout
+  ```
+
+  Only files under the cone are downloaded and written; the rest of the tree
+  is listed but its content is withheld, and commits carry the out-of-cone
+  paths forward untouched (narrowing never deletes them). The same
+  withhold-content mechanism powers server-side **path permissions**
+  (directory-level read access set by repo admins). `OAK_ALLOW_PARTIAL_CLONE=1`
+  is a separate recovery flag that skips, rather than errors on, blobs a broken
+  server failed to ship.
+
 ## Building from source
 
 ```bash

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use oak_core::{
     reassemble_chunks, Blob, Branch, BranchStatus, ChunkInfo, CloseReason, Commit, Hash, Manifest,
-    MetadataKey, OakError, Result,
+    MetadataKey, OakError, Result, SparseCone,
 };
 use oak_core::{Repository, SqliteRepository};
 use tokio::sync::Semaphore;
@@ -1207,6 +1207,18 @@ pub async fn pull_async(
         params.push(format!("since_rename_id={last_rename_id}"));
     }
 
+    // Sparse checkout: ask the server to ship only the blobs reachable from the
+    // active cone. Out-of-cone files still come back in the tree structure (so
+    // the manifest hash verifies) but with their content withheld.
+    if let Some(cone) =
+        SparseCone::from_metadata(repo.get_metadata(MetadataKey::SparsePaths)?.as_deref())
+    {
+        params.push(format!(
+            "paths={}",
+            urlencoding::encode(&cone.prefixes().join(","))
+        ));
+    }
+
     if !params.is_empty() {
         url = format!("{}{}{}", url, separator, params.join("&"));
     }
@@ -1526,6 +1538,14 @@ pub(crate) fn update_working_dir(
         .ok()
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
 
+    // In a sparse checkout, out-of-cone files are intentionally withheld by the
+    // server, so their absence here is expected — not a broken pull. Only
+    // in-cone entries must have their blobs present.
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(oak_core::MetadataKey::SparsePaths)?
+            .as_deref(),
+    );
+
     // Same rationale as `clone_repo`'s `write_working_directory`: a silent
     // skip on a missing blob produces a partial working tree that
     // masquerades as "everything modified" in `oak status`. Surface the gap
@@ -1534,6 +1554,9 @@ pub(crate) fn update_working_dir(
     // state. Checked up front so the error fires before any file is touched.
     if !allow_partial {
         for entry in &manifest.entries {
+            if cone.as_ref().is_some_and(|c| !c.covers(&entry.path)) {
+                continue;
+            }
             if !repo.has_blob(&entry.blob_hash)? {
                 return Err(OakError::Server(format!(
                     "pull is missing blob {} for '{}'. The server didn't ship \

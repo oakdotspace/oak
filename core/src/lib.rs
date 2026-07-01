@@ -12,6 +12,10 @@ pub mod merge;
 /// CLI client, the hosted server, and `oak serve`). Not gated behind
 /// `local-repo` — server-side consumers need it with `default-features = false`.
 pub mod protocol;
+/// Sparse-checkout cone matching (Perforce-style partial clones). Pure path
+/// logic with no I/O, so it is available to both the CLI client and any
+/// server-side consumer without the `local-repo` feature.
+pub mod sparse;
 pub mod tree;
 
 // Client-side local repository, gated behind the default `local-repo` feature.
@@ -37,6 +41,7 @@ pub use ignore::{is_system_metadata_path, IgnorePatterns};
 pub use merge::{
     three_way_merge_manifests, three_way_merge_text, MergeConflict, MergeOutcome, TextMerge,
 };
+pub use sparse::SparseCone;
 pub use tree::{
     build_tree, collect_tree_objects, diff_trees, flatten_tree, normalize_path, resolve_path,
     subtree_at_path, validate_entry_name, validate_tree_path, BuiltTree, Tree, TreeEntry,
@@ -777,6 +782,11 @@ pub enum MetadataKey {
     /// Absent means v1; nothing writes this key yet — v2 is prepared but
     /// cannot be enabled until an explicit migration ships.
     HashFormat,
+    /// Active sparse-checkout cone: a newline-separated list of path prefixes
+    /// the working tree is scoped to (see [`crate::sparse`]). Absent or empty
+    /// means a full (non-sparse) checkout. Written by `oak clone --path` and
+    /// `oak sparse`.
+    SparsePaths,
 }
 
 impl MetadataKey {
@@ -791,6 +801,7 @@ impl MetadataKey {
             MetadataKey::LastRenameId => "last_rename_id",
             MetadataKey::MainLastCheckedAt => "main_last_checked_at",
             MetadataKey::HashFormat => "hash_format",
+            MetadataKey::SparsePaths => "sparse_paths",
         }
     }
 }

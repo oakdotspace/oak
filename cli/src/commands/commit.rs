@@ -746,11 +746,26 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // selected keeps its parent-commit state in the new manifest and stays a
     // working-tree change for a later commit.
     let filters = super::diff::resolve_filters(path, &work_tree, &opts.paths)?;
-    let unselected = {
+    let mut unselected = {
         let total = changes.len();
         changes = super::diff::filter_changes(changes, &filters);
         total - changes.len()
     };
+
+    // Sparse checkout: out-of-cone files aren't materialized, so the working-
+    // tree scan can't see them and the diff above reports each one as a
+    // deletion. Drop those phantom changes and force the carry-forward path
+    // (`scoped_manifest_entries` below), so a sparse commit preserves the
+    // out-of-cone tree verbatim instead of erasing it.
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    );
+    if let Some(c) = &cone {
+        let total = changes.len();
+        changes.retain(|ch| c.covers(&ch.path));
+        unselected += total - changes.len();
+    }
+
     if changes.is_empty() {
         let mut outcome = CommitOutcome {
             committed: false,
@@ -793,7 +808,11 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // (BLAKE3 for sqlite, tree/commit OIDs for git), then advance refs through
     // one backend-aware transition. A scoped commit stores the parent manifest
     // with only the selected changes applied, not the full working-tree snapshot.
-    let entries = if unselected == 0 {
+    // A sparse checkout must always carry forward the out-of-cone tree, even
+    // when `unselected == 0`: the working-tree scan omits those paths, so
+    // `new_manifest` lacks them and only the parent-manifest-based scoped build
+    // preserves them.
+    let entries = if unselected == 0 && cone.is_none() {
         new_manifest.entries.clone()
     } else {
         scoped_manifest_entries(&old_manifest, &new_manifest, &changes)
@@ -1408,6 +1427,15 @@ fn compute_changes_inner(
         },
         &RenameConfig::default(),
     )?;
+
+    // Sparse checkout: out-of-cone files aren't on disk, so the scan reports
+    // each as a deletion. Hide those phantom changes so `oak status`/`oak diff`
+    // reflect only the checked-out cone (commit carries the rest forward).
+    if let Some(cone) =
+        oak_core::SparseCone::from_metadata(repo.get_metadata(MetadataKey::SparsePaths)?.as_deref())
+    {
+        changes.retain(|ch| cone.covers(&ch.path));
+    }
 
     Ok((changes, head, branch_name, scan.ephemeral_blobs))
 }

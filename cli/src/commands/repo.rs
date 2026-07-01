@@ -2,7 +2,9 @@ use std::fs;
 use std::path::Path;
 
 use oak_core::protocol::{BranchPullData, PullResponse};
-use oak_core::{Branch, BranchStatus, Hash, ManifestEntry, MetadataKey, OakError, Result};
+use oak_core::{
+    Branch, BranchStatus, Hash, ManifestEntry, MetadataKey, OakError, Result, SparseCone,
+};
 use oak_core::{Repository, SqliteRepository};
 use serde::Deserialize;
 
@@ -280,16 +282,30 @@ pub async fn create(remote: &str, spec: &str, description: Option<&str>) -> Resu
 /// `remote`) is used as the owner, so `oak clone foo` works for repos in your
 /// personal organization.
 pub async fn clone_repo(remote: &str, spec: &str, dest: &Path, shallow: bool) -> Result<()> {
+    clone_repo_sparse(remote, spec, dest, shallow, None).await
+}
+
+/// Clone, optionally scoping the working tree to a [`SparseCone`] (a
+/// Perforce-style partial clone). `sparse: None` is a full checkout; `Some`
+/// stores the cone in the repo and asks the server to ship only the blobs
+/// reachable from those paths.
+pub async fn clone_repo_sparse(
+    remote: &str,
+    spec: &str,
+    dest: &Path,
+    shallow: bool,
+    sparse: Option<SparseCone>,
+) -> Result<()> {
     let username = super::credentials::get_username_for_server(remote);
     let (owner, name) = resolve_clone_spec(remote, spec, username.as_deref())?;
 
     // A redirect to a trusted Oak host means the remote has moved; retry
     // once against the new origin. Safe to re-run from scratch: the failed
     // attempt's cleanup already removed the `.oak` dir it created.
-    match get_single_repo(remote, &owner, &name, dest, shallow).await {
+    match get_single_repo(remote, &owner, &name, dest, shallow, sparse.clone()).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             note_clone_remote_move(remote, &origin)?;
-            get_single_repo(&origin, &owner, &name, dest, shallow).await
+            get_single_repo(&origin, &owner, &name, dest, shallow, sparse).await
         }
         result => result,
     }
@@ -347,6 +363,7 @@ async fn get_single_repo(
     name: &str,
     dest: &Path,
     shallow: bool,
+    sparse: Option<SparseCone>,
 ) -> Result<()> {
     let client = crate::http::api_client();
 
@@ -382,6 +399,12 @@ async fn get_single_repo(
     repo.set_metadata(MetadataKey::RepoOwner, owner)?;
     repo.set_metadata(MetadataKey::RepoName, name)?;
 
+    // Persist the sparse cone before materializing so `write_working_directory`
+    // (and every later command) scopes the working tree to it.
+    if let Some(ref cone) = sparse {
+        repo.set_metadata(MetadataKey::SparsePaths, &cone.to_metadata())?;
+    }
+
     output::info(&format!("Cloning '{owner}/{name}' from {remote}..."));
 
     // Pull all data. Auth lookup matches push/pull: OAK_API_KEY env var
@@ -405,6 +428,13 @@ async fn get_single_repo(
     let mut req = client.get(pull_url);
     if let Some(ref t) = token {
         req = req.header("authorization", format!("Bearer {t}"));
+    }
+    // Sparse clone: tell the server to ship only the blobs reachable from the
+    // cone's paths. The tree structure still comes back in full (the client
+    // verifies the manifest hash), so out-of-cone files are listed but their
+    // content is withheld and never materialized.
+    if let Some(ref cone) = sparse {
+        req = req.query(&[("paths", cone.prefixes().join(","))]);
     }
     let mut resp = req
         .send()
@@ -759,7 +789,17 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
     let commit = repo.get_commit(head)?.unwrap();
     let manifest = repo.get_manifest(&commit.manifest_hash)?.unwrap();
 
-    let entries_to_write: Vec<&ManifestEntry> = manifest.entries.iter().collect();
+    // A sparse clone scopes the working tree to the active cone: out-of-cone
+    // blobs were never shipped by the server, so we neither write them nor
+    // treat their absence as a broken clone.
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    );
+    let entries_to_write: Vec<&ManifestEntry> = manifest
+        .entries
+        .iter()
+        .filter(|e| cone.as_ref().is_none_or(|c| c.covers(&e.path)))
+        .collect();
 
     let write_pb = indicatif::ProgressBar::new(entries_to_write.len() as u64);
     write_pb.set_style(

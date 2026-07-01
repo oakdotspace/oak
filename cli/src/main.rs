@@ -29,7 +29,13 @@ Exit codes:
   3 repository locked (retryable)
   4 dirty working tree blocked the operation
   5 merge/sync conflicts or in-progress conflict state
-  6 network, server, or auth failure";
+  6 network, server, or auth failure
+
+Partial clones:
+  oak clone <org>/<repo> --path <prefix>   sparse (partial) clone, Perforce-style
+  oak sparse                               manage the checked-out cone
+  OAK_ALLOW_PARTIAL_CLONE=1                 recovery: skip blobs a broken server
+                                           failed to ship (instead of erroring)";
 
 #[derive(Parser)]
 #[command(name = "oak")]
@@ -441,6 +447,15 @@ enum Commands {
         #[arg(long)]
         shallow: bool,
 
+        /// Sparse (partial) clone: check out only the files under these path
+        /// prefixes, Perforce-style. Repeatable (`--path src --path docs/api`)
+        /// or comma-separated. The repo's full tree is still listed, but the
+        /// content of out-of-cone files is not downloaded or written to disk —
+        /// commits carry those paths forward untouched. Manage the cone later
+        /// with `oak sparse`.
+        #[arg(long = "path", value_name = "PREFIX")]
+        paths: Vec<String>,
+
         /// Deprecated no-op: full history is now the default. Accepted so
         /// existing `oak clone --full` invocations keep working.
         #[arg(long, hide = true, conflicts_with = "shallow")]
@@ -451,6 +466,21 @@ enum Commands {
     Site {
         #[command(subcommand)]
         action: SiteCommands,
+    },
+
+    /// Manage a sparse (partial) checkout — Perforce-style.
+    ///
+    /// A sparse checkout scopes the working tree to a set of path prefixes
+    /// (the "cone"). Files outside the cone aren't written to disk and their
+    /// content isn't downloaded, but they stay in the repo and commits carry
+    /// them forward untouched. With no subcommand, prints the active cone.
+    Sparse {
+        #[command(subcommand)]
+        action: Option<SparseCommands>,
+
+        /// Emit machine-readable JSON (for the default list view).
+        #[arg(long)]
+        json: bool,
     },
 
     /// Create a zip archive of the current directory
@@ -1028,6 +1058,35 @@ enum SiteCommands {
         #[arg(long)]
         remote: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum SparseCommands {
+    /// Show the active cone (default when no subcommand is given).
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Replace the cone with exactly these path prefixes, then re-sync the
+    /// working tree. Repeatable or comma-separated.
+    Set {
+        /// Path prefixes to scope the checkout to (e.g. `src docs/api`).
+        #[arg(value_name = "PREFIX", required = true)]
+        paths: Vec<String>,
+    },
+
+    /// Add path prefixes to the existing cone, then re-sync the working tree.
+    Add {
+        /// Path prefixes to include (e.g. `libs/shared`).
+        #[arg(value_name = "PREFIX", required = true)]
+        paths: Vec<String>,
+    },
+
+    /// Drop the cone and return to a full checkout. Files whose content was
+    /// never downloaded are reported — run `oak pull` to hydrate them.
+    Disable,
 }
 
 #[derive(Subcommand)]
@@ -2117,11 +2176,26 @@ fn main() {
             dest,
             branch,
             shallow,
+            paths,
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
             full: _,
         } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            // A `--path a,b --path c` flatten: split each value on commas so
+            // both repeatable and comma-separated forms work.
+            let sparse = oak_core::SparseCone::new(paths.iter().flat_map(|p| p.split(',')));
+            if sparse.is_some()
+                && (name.is_none()
+                    || name
+                        .as_deref()
+                        .is_some_and(commands::git_clone::looks_like_git_url))
+            {
+                return Err(oak_core::OakError::InvalidArgument(
+                    "clone --path requires an ORG/REPO Oak spec (not the interactive picker or a git URL)"
+                        .to_string(),
+                ));
+            }
             match name {
                 None => {
                     if branch.is_some() {
@@ -2162,8 +2236,12 @@ fn main() {
                         } else {
                             cwd.join(dest)
                         };
-                        match rt.block_on(commands::repo::clone_repo(
-                            &remote, &name, &full_dest, shallow,
+                        match rt.block_on(commands::repo::clone_repo_sparse(
+                            &remote,
+                            &name,
+                            &full_dest,
+                            shallow,
+                            sparse.clone(),
                         )) {
                             Ok(()) => {
                                 if let Some(branch) = branch {
@@ -2222,6 +2300,20 @@ fn main() {
                 rt.block_on(commands::site::list(&cwd, remote.as_deref()))
             })(),
         },
+
+        Commands::Sparse { action, json } => {
+            use commands::sparse::SparseAction;
+            let action = match action {
+                None => SparseAction::List { json },
+                Some(SparseCommands::List { json: sub }) => {
+                    SparseAction::List { json: json || sub }
+                }
+                Some(SparseCommands::Set { paths }) => SparseAction::Set { paths },
+                Some(SparseCommands::Add { paths }) => SparseAction::Add { paths },
+                Some(SparseCommands::Disable) => SparseAction::Disable,
+            };
+            commands::sparse::run(&cwd, action)
+        }
 
         Commands::Archive { output } => commands::archive::run(&cwd, output.as_deref()),
 

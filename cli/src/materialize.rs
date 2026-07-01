@@ -94,7 +94,18 @@ pub fn apply_manifest(
 ) -> Result<ApplyReport> {
     let activity = output::activity("Writing working tree...");
     let ignore = IgnorePatterns::new(root)?;
-    let matches = |p: &str| opts.filter.is_none_or(|f| f(p));
+    // A sparse checkout scopes every materialization to the active cone: paths
+    // outside it are never written, and the out-of-cone files an existing tree
+    // already lacks are never treated as deletions. Loading it here makes every
+    // caller (switch, reset, pull, restore, merge write-out) cone-aware for
+    // free — out-of-cone manifest entries are skipped before their (withheld)
+    // blobs are ever requested.
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(oak_core::MetadataKey::SparsePaths)?
+            .as_deref(),
+    );
+    let matches =
+        |p: &str| opts.filter.is_none_or(|f| f(p)) && cone.as_ref().is_none_or(|c| c.covers(p));
     let target_paths: HashSet<&str> = target.entries.iter().map(|e| e.path.as_str()).collect();
     let replaceable_paths = replaceable_directory_paths(repo, &opts)?;
 
@@ -196,7 +207,8 @@ pub fn apply_manifest(
     // else. Filtered or fast-forward applies leave untouched paths' rows
     // valid, so they only upsert what was written and prune what was deleted.
     activity.set_message("Refreshing stat cache...");
-    let full_mirror = matches!(opts.delete, DeleteScope::Untracked) && opts.filter.is_none();
+    let full_mirror =
+        matches!(opts.delete, DeleteScope::Untracked) && opts.filter.is_none() && cone.is_none();
     if full_mirror {
         crate::commands::commit::refresh_stat_cache_after_materialize(repo, cache_upserts)?;
     } else {
