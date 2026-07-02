@@ -6,7 +6,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use oak_core::Repository;
-use oak_core::{ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash, ManifestEntry, Result};
+use oak_core::{
+    ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash, ManifestEntry, OakError, Result,
+};
 
 use crate::output;
 
@@ -22,22 +24,24 @@ use crate::output;
 /// mode change): it emits a "differ" notice instead. (It used to gate every file
 /// on `FileDiff::has_changes`, which dropped binary edits that status/commit
 /// still counted.)
-pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool, name_only: bool) -> Result<()> {
+///
+/// With `branch: true`, the pre-image is the current branch's fork point on
+/// its parent instead of HEAD, so the diff covers the branch's whole
+/// contribution — its commits plus the dirty working tree.
+pub fn run(
+    path: &Path,
+    paths: &[std::path::PathBuf],
+    stat: bool,
+    name_only: bool,
+    branch: bool,
+) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
 
     let filters = resolve_filters(path, &work_tree, paths)?;
-    let (changes, head, _branch, worktree_blobs) =
-        super::commit::compute_changes_for_status_with_ephemeral(repo.as_ref(), &work_tree)?;
-    // Before filtering, so a path-scoped diff still surfaces a mass drop of
-    // tracked-but-now-ignored files elsewhere in the tree.
-    super::commit::warn_tracked_now_ignored(
-        &changes,
-        &work_tree,
-        "will be removed from the branch by the next commit",
-    );
-    let changes = filter_changes(changes, &filters);
+    let source = collect_source(repo.as_ref(), &work_tree, branch)?;
+    let changes = filter_changes(source.changes, &filters);
     if changes.is_empty() {
         output::info(no_differences_message(&filters));
         return Ok(());
@@ -50,18 +54,17 @@ pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool, name_only: boo
         return Ok(());
     }
 
-    let activity = output::activity("Loading HEAD manifest...");
-    let head_manifest = head_manifest_for(repo.as_ref(), &head)?;
-    let head_files = manifest_file_map(&head_manifest);
+    let activity = output::activity("Loading pre-image manifest...");
+    let base_files = manifest_file_map(&source.base_manifest);
 
     if stat {
         activity.set_message("Computing diff statistics...");
         let rows = render_stat_with_worktree_blobs(
             repo.as_ref(),
             &work_tree,
-            &head_files,
+            &base_files,
             &changes,
-            &worktree_blobs,
+            &source.worktree_blobs,
         )?;
         activity.finish_and_clear();
         for line in rows {
@@ -74,10 +77,71 @@ pub fn run(path: &Path, paths: &[std::path::PathBuf], stat: bool, name_only: boo
     print_changes(
         repo.as_ref(),
         &work_tree,
-        &head_files,
+        &base_files,
         &changes,
-        &worktree_blobs,
+        &source.worktree_blobs,
     )
+}
+
+/// The inputs one diff invocation renders from: the change set, the pre-image
+/// manifest those changes were computed against (HEAD or the branch fork
+/// point), the ephemeral blobs hashed off the working tree, and a scope label
+/// for the browser title.
+struct DiffSource {
+    changes: Vec<FileChange>,
+    base_manifest: Option<oak_core::Manifest>,
+    worktree_blobs: HashMap<Hash, Vec<u8>>,
+    scope_label: String,
+}
+
+fn collect_source(repo: &dyn Repository, work_tree: &Path, branch: bool) -> Result<DiffSource> {
+    if branch {
+        return branch_source(repo, work_tree);
+    }
+    let (changes, head, _branch, worktree_blobs) =
+        super::commit::compute_changes_for_status_with_ephemeral(repo, work_tree)?;
+    // Before filtering, so a path-scoped diff still surfaces a mass drop of
+    // tracked-but-now-ignored files elsewhere in the tree.
+    super::commit::warn_tracked_now_ignored(
+        &changes,
+        work_tree,
+        "will be removed from the branch by the next commit",
+    );
+    Ok(DiffSource {
+        changes,
+        base_manifest: head_manifest_for(repo, &head)?,
+        worktree_blobs,
+        scope_label: "working tree".to_string(),
+    })
+}
+
+/// `--branch`: diff the branch's whole contribution — committed work plus the
+/// dirty working tree — against its fork point on the parent branch.
+fn branch_source(repo: &dyn Repository, work_tree: &Path) -> Result<DiffSource> {
+    let branch = repo.get_current_branch_name()?.ok_or_else(|| {
+        OakError::InvalidArgument("--branch requires an active branch".to_string())
+    })?;
+    let row = repo
+        .get_branch(&branch)?
+        .ok_or_else(|| OakError::BranchNotFound(branch.clone()))?;
+    let Some(parent) = row.parent_branch else {
+        return Err(OakError::InvalidArgument(format!(
+            "branch '{branch}' has no parent branch to diff against; --branch shows a feature branch's changes since it forked"
+        )));
+    };
+    let (base_manifest, caveats) =
+        super::review::branch_fork_base_manifest(repo, &branch, &parent)?;
+    for caveat in &caveats {
+        output::warning(caveat);
+    }
+    let (changes, worktree_blobs) =
+        super::commit::compute_worktree_changes_vs_manifest(repo, work_tree, &base_manifest)?;
+    Ok(DiffSource {
+        changes,
+        base_manifest: Some(base_manifest),
+        worktree_blobs,
+        scope_label: format!("branch {branch} vs {parent}"),
+    })
 }
 
 pub(crate) fn render_name_only(changes: &[FileChange]) -> Vec<String> {
@@ -684,9 +748,9 @@ fn build_entries_with_worktree_blobs(
 /// Falls back to the stat summary when stdout is not a terminal. Agents and
 /// scripts usually need path/count signal first, not full hunks; callers that
 /// need patches can still request them explicitly with `oak diff --print`.
-pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
+pub fn run_tui(path: &Path, paths: &[std::path::PathBuf], branch: bool) -> Result<()> {
     if !io::stdout().is_terminal() {
-        return run_stat_with_row_limit(path, paths, None);
+        return run_stat_with_row_limit(path, paths, None, branch);
     }
 
     let ctx = crate::resolve::resolve(path)?;
@@ -694,67 +758,54 @@ pub fn run_tui(path: &Path, paths: &[std::path::PathBuf]) -> Result<()> {
     let repo = ctx.open()?;
 
     // Same authoritative change set + pre-image lookup `render` builds,
-    // restricted to the user's paths exactly like the printed diff.
+    // restricted to the user's paths exactly like the printed diff. Warnings
+    // and caveats are emitted before the alt-screen TUI takes over; the
+    // terminal shows them again once the browser exits.
     let filters = resolve_filters(path, &work_tree, paths)?;
-    let (changes, head, _branch, worktree_blobs) =
-        super::commit::compute_changes_for_status_with_ephemeral(repo.as_ref(), &work_tree)?;
-    // Emitted before the alt-screen TUI takes over; the terminal shows it
-    // again once the browser exits.
-    super::commit::warn_tracked_now_ignored(
-        &changes,
-        &work_tree,
-        "will be removed from the branch by the next commit",
-    );
-    let changes = filter_changes(changes, &filters);
+    let source = collect_source(repo.as_ref(), &work_tree, branch)?;
+    let changes = filter_changes(source.changes, &filters);
     if changes.is_empty() {
         output::info(no_differences_message(&filters));
         return Ok(());
     }
-    let head_manifest = head_manifest_for(repo.as_ref(), &head)?;
-    let head_files = manifest_file_map(&head_manifest);
+    let base_files = manifest_file_map(&source.base_manifest);
 
     let entries = build_entries_with_worktree_blobs(
         repo.as_ref(),
         &work_tree,
-        &head_files,
+        &base_files,
         &changes,
-        &worktree_blobs,
+        &source.worktree_blobs,
     )?;
-    run_tui_entries(entries, "working tree")
+    run_tui_entries(entries, &source.scope_label)
 }
 
 fn run_stat_with_row_limit(
     path: &Path,
     paths: &[std::path::PathBuf],
     max_rows: Option<usize>,
+    branch: bool,
 ) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
 
     let filters = resolve_filters(path, &work_tree, paths)?;
-    let (changes, head, _branch, worktree_blobs) =
-        super::commit::compute_changes_for_status_with_ephemeral(repo.as_ref(), &work_tree)?;
-    super::commit::warn_tracked_now_ignored(
-        &changes,
-        &work_tree,
-        "will be removed from the branch by the next commit",
-    );
-    let changes = filter_changes(changes, &filters);
+    let source = collect_source(repo.as_ref(), &work_tree, branch)?;
+    let changes = filter_changes(source.changes, &filters);
     if changes.is_empty() {
         output::info(no_differences_message(&filters));
         return Ok(());
     }
 
-    let head_manifest = head_manifest_for(repo.as_ref(), &head)?;
-    let head_files = manifest_file_map(&head_manifest);
+    let base_files = manifest_file_map(&source.base_manifest);
     for line in render_stat_with_limit(
         repo.as_ref(),
         &work_tree,
-        &head_files,
+        &base_files,
         &changes,
         max_rows,
-        &worktree_blobs,
+        &source.worktree_blobs,
     )? {
         output::print_line(&line);
     }

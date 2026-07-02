@@ -1384,8 +1384,6 @@ fn compute_changes_inner(
     work_tree: &Path,
     store_misses: bool,
 ) -> Result<StatusChangesWithBlobs> {
-    let ignore = IgnorePatterns::new(work_tree)?;
-
     // Determine the current head: prefer DB branch, fall back to legacy head.
     // For a branch with no commits of its own, walk parent_branch so status
     // diffs against the parent's manifest rather than an empty one.
@@ -1402,6 +1400,40 @@ fn compute_changes_inner(
         branch_name.as_deref().unwrap_or("HEAD"),
     )?;
 
+    let (changes, ephemeral_blobs) =
+        scan_changes_vs_manifest(repo, work_tree, &old_manifest, store_misses)?;
+    Ok((changes, head, branch_name, ephemeral_blobs))
+}
+
+/// Change set plus the ephemeral blob cache built while scanning the working
+/// tree: `(changes, hash→bytes for blobs hashed in-memory but not persisted)`.
+type ChangesWithEphemeralBlobs = (Vec<FileChange>, HashMap<Hash, Vec<u8>>);
+
+/// Working-tree change set against an arbitrary base manifest, without
+/// persisting dirty blobs. Same scan/rename/sparse rules as the status change
+/// set — only the pre-image differs. This is what `oak diff --branch` uses to
+/// diff the branch's whole contribution (commits plus dirty files) against its
+/// fork point.
+pub(crate) fn compute_worktree_changes_vs_manifest(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    base_manifest: &Manifest,
+) -> Result<ChangesWithEphemeralBlobs> {
+    scan_changes_vs_manifest(repo, work_tree, base_manifest, false)
+}
+
+/// Scan the working tree and diff it against `old_manifest` — the shared core
+/// behind status/diff/commit change sets. `store_misses` persists dirty blobs
+/// (the commit path); otherwise hashed-but-unstored bytes come back in the
+/// ephemeral map.
+fn scan_changes_vs_manifest(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    old_manifest: &Manifest,
+    store_misses: bool,
+) -> Result<ChangesWithEphemeralBlobs> {
+    let ignore = IgnorePatterns::new(work_tree)?;
+
     let scan = if store_misses {
         scan_working_dir_inner(work_tree, work_tree, repo, &ignore, true, true)?
     } else {
@@ -1411,7 +1443,7 @@ fn compute_changes_inner(
 
     // Compute file changes. Same two-pass logic as commit: exact-hash
     // renames here, then content-similarity to catch rename-with-edit.
-    let activity = output::activity("Comparing against HEAD...");
+    let activity = output::activity("Comparing snapshots...");
     let mut changes = old_manifest.diff_entries_with_renames(&scan.entries);
     activity.set_message("Checking rename candidates...");
     detect_renames_by_content(
@@ -1435,7 +1467,7 @@ fn compute_changes_inner(
         changes.retain(|ch| cone.covers(&ch.path));
     }
 
-    Ok((changes, head, branch_name, scan.ephemeral_blobs))
+    Ok((changes, scan.ephemeral_blobs))
 }
 
 fn manifest_for_head_or_empty(

@@ -732,6 +732,75 @@ fn diff_name_only_rejects_ambiguous_modes() {
     }
 }
 
+/// Like [`fixture_repo`], but the branch's work is split across a commit and
+/// the dirty tree: `src/a.txt` committed on a feature branch, `docs/x.md`
+/// modified but uncommitted.
+fn branch_fixture_repo() -> tempfile::TempDir {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    std::fs::write(dir.join("src/a.txt"), "a\nb\n").unwrap();
+    std::fs::write(dir.join("docs/x.md"), "x\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    assert!(oak(dir, &["switch", "-c", "feature"]).status.success());
+    std::fs::write(dir.join("src/a.txt"), "a\nB\nc\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("docs/x.md"), "x\ny\n").unwrap();
+    temp
+}
+
+#[test]
+fn diff_branch_covers_commits_and_dirty_worktree() {
+    let temp = branch_fixture_repo();
+
+    // Plain diff sees only the dirty file.
+    let text = stdout(&oak(temp.path(), &["diff", "--stat"]));
+    assert_eq!(text, "M docs/x.md  +1 -0\n1 file changed, +1 -0\n");
+
+    // --branch sees the committed branch work plus the dirty file, diffed
+    // against the fork point — and a plain offline fork must not spray
+    // caveats about main's absent local head.
+    let out = oak(temp.path(), &["diff", "--branch", "--stat"]);
+    let text = stdout(&out);
+    assert_no_ansi("diff --branch --stat", &text);
+    assert_eq!(
+        text,
+        "M docs/x.md  +1 -0\n\
+         M src/a.txt  +2 -1\n\
+         2 files changed, +3 -1\n"
+    );
+    assert_eq!(stderr(&out), "", "offline branch diff should not warn");
+
+    let text = stdout(&oak(temp.path(), &["diff", "--branch", "--print"]));
+    assert_no_ansi("diff --branch --print", &text);
+    assert!(
+        text.contains("diff --oak a/src/a.txt b/src/a.txt"),
+        "committed change missing: {text}"
+    );
+    assert!(text.contains("+B"), "committed hunk missing: {text}");
+    assert!(text.contains("+y"), "dirty hunk missing: {text}");
+}
+
+#[test]
+fn diff_branch_scopes_paths_and_rejects_json() {
+    let temp = branch_fixture_repo();
+
+    let text = stdout(&oak(temp.path(), &["diff", "--branch", "--name-only", "src"]));
+    assert_eq!(text, "src/a.txt\n", "got: {text}");
+
+    // --branch output has no JSON shape yet; agents get `oak branch diff
+    // --json` for that, so the combination is a usage error.
+    let out = oak(temp.path(), &["diff", "--branch", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "usage error expected, stderr: {}",
+        stderr(&out)
+    );
+}
+
 #[test]
 fn piped_diff_lists_every_changed_path() {
     let temp = many_dirty_files_repo(8);

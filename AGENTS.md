@@ -14,6 +14,7 @@ Git**. Do not run `git` commands; use `oak` instead.
 ```bash
 oak status          # show changed files
 oak diff            # show changes vs HEAD
+oak diff --branch   # show the whole branch's diff (commits + dirty files) vs its fork point on main
 oak commit          # local checkpoint only (no message — no -m; never pushes)
 oak commit --push   # checkpoint, then publish the branch
 oak commit <paths>  # checkpoint only the changes under the given files/directories

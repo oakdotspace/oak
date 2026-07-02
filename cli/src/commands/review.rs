@@ -2659,6 +2659,46 @@ pub(crate) fn branch_comparison(
     })
 }
 
+/// The manifest a branch's whole contribution should be diffed against: the
+/// fork point between `branch` and `against` (the same base `oak branch diff
+/// --diff-mode contribution` uses), so the diff shows what the branch changed
+/// without picking up unrelated movement on `against`. Falls back to the empty
+/// tree — with a caveat — when no fork point can be found.
+pub(crate) fn branch_fork_base_manifest(
+    repo: &dyn Repository,
+    branch: &str,
+    against: &str,
+) -> Result<(Manifest, Vec<String>)> {
+    let comparison = branch_comparison(repo, branch, against)?;
+    match comparison.fork_point.as_ref() {
+        Some(fork) => {
+            // A branch that never merged `against` in forks exactly at its
+            // first commit's parent, so an absent local `against` head loses
+            // nothing — drop branch_comparison's caveats about it rather than
+            // warning on every offline diff. Once a merge commit pulls
+            // `against` in, the true fork point depends on its head, so the
+            // caveats stay.
+            let pulled_against_in = repo
+                .get_commits_for_branch(branch)?
+                .iter()
+                .any(|c| c.merge_parent_hash.is_some());
+            let caveats = if pulled_against_in {
+                comparison.caveats.clone()
+            } else {
+                Vec::new()
+            };
+            Ok((manifest_for_head(repo, Some(fork))?, caveats))
+        }
+        None => {
+            let mut caveats = comparison.caveats.clone();
+            caveats.push(format!(
+                "Fork point between branch '{branch}' and '{against}' was unavailable; compared against the empty tree."
+            ));
+            Ok((Manifest::empty(), caveats))
+        }
+    }
+}
+
 fn manifest_for_head(repo: &dyn Repository, head: Option<&Hash>) -> Result<Manifest> {
     let Some(head) = head else {
         return Ok(Manifest::empty());

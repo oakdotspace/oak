@@ -307,7 +307,7 @@ fn test_diff_shows_changes() {
     write_file(temp.path(), "file.txt", "line one\nline modified\n");
 
     // Diff should succeed (it prints to stdout)
-    oak_cli::commands::diff::run(temp.path(), &[], false, false).unwrap();
+    oak_cli::commands::diff::run(temp.path(), &[], false, false, false).unwrap();
 }
 
 #[test]
@@ -396,7 +396,7 @@ fn test_diff_stat_and_name_only_do_not_store_dirty_blobs() {
     write_file(temp.path(), "two.txt", two_dirty);
 
     oak_cli::output::begin_capture();
-    oak_cli::commands::diff::run(temp.path(), &[], true, false).unwrap();
+    oak_cli::commands::diff::run(temp.path(), &[], true, false, false).unwrap();
     let stat = oak_cli::output::end_capture();
     assert!(
         stat.contains("M one.txt") && stat.contains("M two.txt"),
@@ -408,7 +408,7 @@ fn test_diff_stat_and_name_only_do_not_store_dirty_blobs() {
     );
 
     oak_cli::output::begin_capture();
-    oak_cli::commands::diff::run(temp.path(), &[], false, true).unwrap();
+    oak_cli::commands::diff::run(temp.path(), &[], false, true, false).unwrap();
     let names = oak_cli::output::end_capture();
     assert!(
         names.contains("one.txt") && names.contains("two.txt"),

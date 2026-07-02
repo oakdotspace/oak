@@ -256,6 +256,12 @@ enum Commands {
         /// Show only changed file paths
         #[arg(long, conflicts_with = "json")]
         name_only: bool,
+
+        /// Diff the whole branch — its commits plus uncommitted changes —
+        /// against its fork point on the parent branch, instead of only
+        /// uncommitted changes vs HEAD
+        #[arg(long, conflicts_with = "json")]
+        branch: bool,
     },
 
     /// Show the status of the working directory
@@ -2020,9 +2026,14 @@ fn main() {
             print,
             stat,
             name_only,
+            branch,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if json {
+                if branch {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "oak diff --branch is not supported inside a mount; use `oak branch diff <branch>` instead".to_string(),
+                    ))
+                } else if json {
                     commands::mount::diff_json(
                         &dest,
                         &paths,
@@ -2040,9 +2051,9 @@ fn main() {
                     changed_files_offset,
                 )
             } else if print || stat || name_only {
-                commands::diff::run(&cwd, &paths, stat, name_only)
+                commands::diff::run(&cwd, &paths, stat, name_only, branch)
             } else {
-                commands::diff::run_tui(&cwd, &paths)
+                commands::diff::run_tui(&cwd, &paths, branch)
             }
         }
 
