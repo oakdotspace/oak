@@ -129,6 +129,39 @@ pub enum OakError {
     #[error("Merge failed: {0}")]
     MergeFailed(String),
 
+    #[error(
+        "Incomplete ancestry while finding common ancestor between '{left}' and '{right}'. Missing commit(s): {missing}. Run 'oak fetch' or 'oak pull --force' to repair local history."
+    )]
+    IncompleteAncestry {
+        left: String,
+        right: String,
+        missing: String,
+    },
+
+    #[error(
+        "Incomplete manifest data while merging '{left}' with '{right}'. Missing manifest(s): {missing}. Run 'oak fetch' or 'oak pull --force' to repair local history."
+    )]
+    IncompleteManifestData {
+        left: String,
+        right: String,
+        missing: String,
+    },
+
+    #[error(
+        "Incomplete commit data while reading {context}. Missing commit(s): {missing}. Run 'oak fetch' or 'oak pull --force' to repair local history."
+    )]
+    IncompleteCommitData { context: String, missing: String },
+
+    #[error(
+        "Incomplete blob data while reading {context}. Missing blob(s): {missing}. Run 'oak fetch' or 'oak pull --force' to repair local history."
+    )]
+    IncompleteBlobData { context: String, missing: String },
+
+    #[error(
+        "No verified common ancestor found between '{left}' and '{right}'. Run 'oak fetch' or 'oak pull --force' to repair local history."
+    )]
+    NoVerifiedCommonAncestor { left: String, right: String },
+
     #[error("Merge conflict: {0} file(s) modified on both branches since fork")]
     MergeConflict(usize),
 

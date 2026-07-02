@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -132,9 +132,12 @@ async fn run_once(
         .get_branch_head(&branch_name)?
         .ok_or(OakError::NoCommits)?;
 
-    let branch_commit = repo
-        .get_commit(&branch_head)?
-        .ok_or_else(|| OakError::CommitNotFound(branch_head.to_string()))?;
+    let branch_commit =
+        repo.get_commit(&branch_head)?
+            .ok_or_else(|| OakError::IncompleteCommitData {
+                context: format!("branch head for '{branch_name}'"),
+                missing: branch_head.short().to_string(),
+            })?;
 
     // Get the parent branch's head commit (if any)
     let parent_head = repo.get_branch_head(&parent_name)?;
@@ -142,21 +145,27 @@ async fn run_once(
     let parent_commit = if let Some(ref ph) = parent_head {
         Some(
             repo.get_commit(ph)?
-                .ok_or_else(|| OakError::CommitNotFound(ph.to_string()))?,
+                .ok_or_else(|| OakError::IncompleteCommitData {
+                    context: format!("parent head for '{parent_name}'"),
+                    missing: ph.short().to_string(),
+                })?,
         )
     } else {
         None
     };
 
     // Get manifests
-    let branch_manifest = repo
-        .get_manifest(&branch_commit.manifest_hash)?
-        .unwrap_or_else(Manifest::empty);
+    let branch_manifest = manifest_for_commit_or_unavailable(
+        repo.as_ref(),
+        &branch_commit,
+        &branch_name,
+        &parent_name,
+    )?;
 
     let parent_manifest = match &parent_commit {
-        Some(c) => repo
-            .get_manifest(&c.manifest_hash)?
-            .unwrap_or_else(Manifest::empty),
+        Some(c) => {
+            manifest_for_commit_or_unavailable(repo.as_ref(), c, &branch_name, &parent_name)?
+        }
         None => Manifest::empty(),
     };
 
@@ -284,12 +293,18 @@ pub(crate) fn resolve_conflicts_with_markers(
         match (branch_entry, parent_entry) {
             (Some(be), Some(pe)) => {
                 // Both modified differently
-                let bb = repo
-                    .get_blob(&be.blob_hash)?
-                    .ok_or_else(|| OakError::BlobNotFound(be.blob_hash.to_string()))?;
-                let pb = repo
-                    .get_blob(&pe.blob_hash)?
-                    .ok_or_else(|| OakError::BlobNotFound(pe.blob_hash.to_string()))?;
+                let bb = repo.get_blob(&be.blob_hash)?.ok_or_else(|| {
+                    incomplete_blob_error(
+                        &format!("conflict resolution for '{path}'"),
+                        std::slice::from_ref(&be.blob_hash),
+                    )
+                })?;
+                let pb = repo.get_blob(&pe.blob_hash)?.ok_or_else(|| {
+                    incomplete_blob_error(
+                        &format!("conflict resolution for '{path}'"),
+                        std::slice::from_ref(&pe.blob_hash),
+                    )
+                })?;
                 // The base (LCA) version is what makes diffy's 3-way merge
                 // pinpoint just the diverging hunks. If the path didn't
                 // exist in the LCA — added on both sides with different
@@ -450,28 +465,107 @@ pub(crate) fn find_lca_manifest_with_parent(
     branch_b: &str,
     branch_b_head: Option<&Hash>,
 ) -> Result<Manifest> {
+    match resolve_merge_base(repo, branch_a, branch_b, branch_b_head)? {
+        MergeBaseResolution::CommonAncestor(manifest)
+        | MergeBaseResolution::DeclaredRoot(manifest) => Ok(manifest),
+        MergeBaseResolution::Unavailable(reason) => Err(reason.to_error(branch_a, branch_b)),
+    }
+}
+
+pub(crate) enum MergeBaseResolution {
+    CommonAncestor(Manifest),
+    DeclaredRoot(Manifest),
+    Unavailable(MergeBaseUnavailable),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum MergeBaseUnavailable {
+    IncompleteAncestry { missing: Vec<Hash> },
+    IncompleteManifestData { missing: Vec<Hash> },
+    IncompleteBlobData { missing: Vec<Hash> },
+    NoVerifiedCommonAncestor,
+}
+
+impl MergeBaseUnavailable {
+    pub(crate) fn to_error(&self, left: &str, right: &str) -> OakError {
+        match self {
+            MergeBaseUnavailable::IncompleteAncestry { missing } => {
+                incomplete_ancestry_error(left, right, missing)
+            }
+            MergeBaseUnavailable::IncompleteManifestData { missing } => {
+                incomplete_manifest_error(left, right, missing)
+            }
+            MergeBaseUnavailable::IncompleteBlobData { missing } => incomplete_blob_error(
+                &format!("merge base between '{left}' and '{right}'"),
+                missing,
+            ),
+            MergeBaseUnavailable::NoVerifiedCommonAncestor => OakError::NoVerifiedCommonAncestor {
+                left: left.to_string(),
+                right: right.to_string(),
+            },
+        }
+    }
+}
+
+/// Resolve the merge base between two branches.
+///
+/// This is the central contract for merge-base availability:
+/// - mutating callers convert [`MergeBaseUnavailable`] into a hard error;
+/// - read-only prediction callers can degrade to "prediction unavailable";
+/// - the only virtual base is the narrow, metadata-declared root-seeded branch
+///   shape where Oak historically created a branch before its parent was
+///   materialized locally.
+pub(crate) fn resolve_merge_base(
+    repo: &dyn Repository,
+    branch_a: &str,
+    branch_b: &str,
+    branch_b_head: Option<&Hash>,
+) -> Result<MergeBaseResolution> {
     // Collect ancestor hashes for both branches
-    let a_ancestors = collect_ancestors(repo, branch_a)?;
-    let b_ancestors = if let Some(head) = branch_b_head {
+    let a_walk = collect_ancestors(repo, branch_a)?;
+    let b_walk = if let Some(head) = branch_b_head {
         collect_ancestors_from_head(repo, head)?
     } else {
         collect_ancestors(repo, branch_b)?
     };
-    let b_ancestor_set: HashSet<String> = b_ancestors.iter().map(|h| h.to_string()).collect();
+    let b_ancestor_set: HashSet<String> = b_walk.ancestors.iter().map(|h| h.to_string()).collect();
 
     // The first ancestor of branch_a that also appears in branch_b's history is the LCA.
-    for hash in &a_ancestors {
+    for hash in &a_walk.ancestors {
         if b_ancestor_set.contains(&hash.to_string()) {
-            let commit = repo
-                .get_commit(hash)?
-                .ok_or_else(|| OakError::CommitNotFound(hash.to_string()))?;
-            let manifest = repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
-                OakError::MergeFailed(format!(
-                    "common ancestor commit {hash} references missing manifest {}",
-                    commit.manifest_hash
-                ))
-            })?;
-            return Ok(manifest);
+            let a_depth = a_walk.depth(hash).unwrap_or(usize::MAX);
+            let b_depth = b_walk.depth(hash).unwrap_or(usize::MAX);
+            let missing_edges = missing_edges_that_can_hide_lca(&a_walk, a_depth, &b_walk, b_depth);
+            if !missing_edges.is_empty() {
+                return Ok(MergeBaseResolution::Unavailable(
+                    MergeBaseUnavailable::IncompleteAncestry {
+                        missing: missing_edges,
+                    },
+                ));
+            }
+            let Some(commit) = repo.get_commit(hash)? else {
+                return Ok(MergeBaseResolution::Unavailable(
+                    MergeBaseUnavailable::IncompleteAncestry {
+                        missing: vec![hash.clone()],
+                    },
+                ));
+            };
+            let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? else {
+                return Ok(MergeBaseResolution::Unavailable(
+                    MergeBaseUnavailable::IncompleteManifestData {
+                        missing: vec![commit.manifest_hash.clone()],
+                    },
+                ));
+            };
+            let missing_blobs = missing_blobs_in_manifest(repo, &manifest)?;
+            if !missing_blobs.is_empty() {
+                return Ok(MergeBaseResolution::Unavailable(
+                    MergeBaseUnavailable::IncompleteBlobData {
+                        missing: missing_blobs,
+                    },
+                ));
+            }
+            return Ok(MergeBaseResolution::CommonAncestor(manifest));
         }
     }
 
@@ -481,13 +575,88 @@ pub(crate) fn find_lca_manifest_with_parent(
     // branch was created. In that narrow root-seeded shape, the empty
     // repository tree is the declared fork point. Keep this explicit and
     // metadata-gated so unrelated disjoint histories still fail clearly.
-    if declared_root_base(repo, branch_a, branch_b, &a_ancestors)? {
-        return Ok(Manifest::empty());
+    if declared_root_base(repo, branch_a, branch_b, &a_walk.ancestors)? {
+        return Ok(MergeBaseResolution::DeclaredRoot(Manifest::empty()));
     }
 
-    Err(OakError::MergeFailed(format!(
-        "no verified common ancestor found between '{branch_a}' and '{branch_b}'"
-    )))
+    let missing_edges = all_missing_edges(&a_walk, &b_walk);
+    if !missing_edges.is_empty() {
+        return Ok(MergeBaseResolution::Unavailable(
+            MergeBaseUnavailable::IncompleteAncestry {
+                missing: missing_edges,
+            },
+        ));
+    }
+
+    Ok(MergeBaseResolution::Unavailable(
+        MergeBaseUnavailable::NoVerifiedCommonAncestor,
+    ))
+}
+
+fn incomplete_ancestry_error(left: &str, right: &str, missing_edges: &[Hash]) -> OakError {
+    let missing = format_missing_hashes(missing_edges);
+    OakError::IncompleteAncestry {
+        left: left.to_string(),
+        right: right.to_string(),
+        missing,
+    }
+}
+
+pub(crate) fn incomplete_manifest_error(
+    left: &str,
+    right: &str,
+    missing_manifests: &[Hash],
+) -> OakError {
+    let missing = format_missing_hashes(missing_manifests);
+    OakError::IncompleteManifestData {
+        left: left.to_string(),
+        right: right.to_string(),
+        missing,
+    }
+}
+
+pub(crate) fn incomplete_blob_error(context: &str, missing_blobs: &[Hash]) -> OakError {
+    let missing = format_missing_hashes(missing_blobs);
+    OakError::IncompleteBlobData {
+        context: context.to_string(),
+        missing,
+    }
+}
+
+fn format_missing_hashes(hashes: &[Hash]) -> String {
+    let mut missing: Vec<String> = hashes.iter().map(|h| h.short().to_string()).collect();
+    missing.sort();
+    missing.dedup();
+    missing.join(", ")
+}
+
+pub(crate) fn manifest_for_commit_or_unavailable(
+    repo: &dyn Repository,
+    commit: &Commit,
+    left: &str,
+    right: &str,
+) -> Result<Manifest> {
+    let manifest = repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
+        incomplete_manifest_error(left, right, std::slice::from_ref(&commit.manifest_hash))
+    })?;
+    let missing_blobs = missing_blobs_in_manifest(repo, &manifest)?;
+    if !missing_blobs.is_empty() {
+        return Err(incomplete_blob_error(
+            &format!("snapshot for '{left}' while merging with '{right}'"),
+            &missing_blobs,
+        ));
+    }
+    Ok(manifest)
+}
+
+fn missing_blobs_in_manifest(repo: &dyn Repository, manifest: &Manifest) -> Result<Vec<Hash>> {
+    let mut missing_blobs = Vec::new();
+    for entry in &manifest.entries {
+        if repo.get_blob(&entry.blob_hash)?.is_none() {
+            missing_blobs.push(entry.blob_hash.clone());
+        }
+    }
+    Ok(missing_blobs)
 }
 
 fn declared_root_base(
@@ -502,50 +671,117 @@ fn declared_root_base(
     if branch.parent_branch.as_deref() != Some(branch_b) {
         return Ok(false);
     }
-    let Some(root) = a_ancestors.last() else {
-        return Ok(false);
-    };
-    let Some(root_commit) = repo.get_commit(root)? else {
-        return Ok(false);
-    };
-    Ok(root_commit.parent_hash.is_none() && root_commit.merge_parent_hash.is_none())
+    let mut root_count = 0usize;
+    let mut branch_owned_root_count = 0usize;
+    for hash in a_ancestors {
+        let Some(commit) = repo.get_commit(hash)? else {
+            continue;
+        };
+        if commit.parent_hash.is_none() && commit.merge_parent_hash.is_none() {
+            root_count += 1;
+            if commit.branch_name == branch_a {
+                branch_owned_root_count += 1;
+            }
+            if root_count > 1 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(root_count == 1 && branch_owned_root_count == 1)
+}
+
+#[derive(Debug, Default)]
+struct AncestorWalk {
+    ancestors: Vec<Hash>,
+    depths: HashMap<String, usize>,
+    missing_edges: Vec<MissingEdge>,
+}
+
+impl AncestorWalk {
+    fn depth(&self, hash: &Hash) -> Option<usize> {
+        self.depths.get(hash.as_str()).copied()
+    }
+}
+
+#[derive(Debug)]
+struct MissingEdge {
+    hash: Hash,
+    depth: usize,
+}
+
+fn missing_edges_that_can_hide_lca(
+    a_walk: &AncestorWalk,
+    a_candidate_depth: usize,
+    b_walk: &AncestorWalk,
+    b_candidate_depth: usize,
+) -> Vec<Hash> {
+    a_walk
+        .missing_edges
+        .iter()
+        .filter(|edge| edge.depth <= a_candidate_depth)
+        .chain(
+            b_walk
+                .missing_edges
+                .iter()
+                .filter(|edge| edge.depth <= b_candidate_depth),
+        )
+        .map(|edge| edge.hash.clone())
+        .collect()
+}
+
+fn all_missing_edges(a_walk: &AncestorWalk, b_walk: &AncestorWalk) -> Vec<Hash> {
+    a_walk
+        .missing_edges
+        .iter()
+        .chain(b_walk.missing_edges.iter())
+        .map(|edge| edge.hash.clone())
+        .collect()
 }
 
 /// Collect ancestor commit hashes starting from a specific head hash using BFS.
 /// Follows both parent_hash and merge_parent_hash to correctly traverse the DAG.
-fn collect_ancestors_from_head(repo: &dyn Repository, head: &Hash) -> Result<Vec<Hash>> {
+fn collect_ancestors_from_head(repo: &dyn Repository, head: &Hash) -> Result<AncestorWalk> {
     let mut ancestors = Vec::new();
+    let mut depths = HashMap::new();
+    let mut missing_edges = Vec::new();
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
-    queue.push_back(head.clone());
+    queue.push_back((head.clone(), 0usize));
 
-    while let Some(hash) = queue.pop_front() {
+    while let Some((hash, depth)) = queue.pop_front() {
         if !visited.insert(hash.to_string()) {
             continue;
         }
-        ancestors.push(hash.clone());
-        if let Some(commit) = repo.get_commit(&hash)? {
-            if let Some(parent) = commit.parent_hash {
-                queue.push_back(parent);
-            }
-            if let Some(merge_parent) = commit.merge_parent_hash {
-                queue.push_back(merge_parent);
-            }
+        let Some(commit) = repo.get_commit(&hash)? else {
+            missing_edges.push(MissingEdge { hash, depth });
+            continue;
+        };
+        depths.insert(hash.to_string(), depth);
+        ancestors.push(hash);
+        if let Some(parent) = commit.parent_hash {
+            queue.push_back((parent, depth + 1));
+        }
+        if let Some(merge_parent) = commit.merge_parent_hash {
+            queue.push_back((merge_parent, depth + 1));
         }
     }
 
-    Ok(ancestors)
+    Ok(AncestorWalk {
+        ancestors,
+        depths,
+        missing_edges,
+    })
 }
 
 /// Collect ancestor commit hashes for a branch using BFS.
 /// Follows both parent_hash and merge_parent_hash to correctly
 /// traverse the full DAG including merge commits.
-fn collect_ancestors(repo: &dyn Repository, branch_name: &str) -> Result<Vec<Hash>> {
+fn collect_ancestors(repo: &dyn Repository, branch_name: &str) -> Result<AncestorWalk> {
     let head = repo.get_branch_head(branch_name)?;
     if let Some(h) = head {
         collect_ancestors_from_head(repo, &h)
     } else {
-        Ok(Vec::new())
+        Ok(AncestorWalk::default())
     }
 }
 
@@ -591,9 +827,11 @@ fn complete_merge(
     let parent_manifest = if let Some(ref ph) = parent_head {
         let pc = repo
             .get_commit(ph)?
-            .ok_or_else(|| OakError::CommitNotFound(ph.to_string()))?;
-        repo.get_manifest(&pc.manifest_hash)?
-            .unwrap_or_else(Manifest::empty)
+            .ok_or_else(|| OakError::IncompleteCommitData {
+                context: format!("parent head for '{parent_name}'"),
+                missing: ph.short().to_string(),
+            })?;
+        manifest_for_commit_or_unavailable(repo, &pc, branch_name, parent_name)?
     } else {
         Manifest::empty()
     };
@@ -684,10 +922,11 @@ fn load_merge_state(repo: &dyn Repository, path: &Path) -> Result<Option<MergeSt
         .get_manifest(&Hash(state.merged_manifest_hash.clone()))?
         .is_none()
     {
-        return Err(OakError::MergeFailed(format!(
-            "merge state references missing manifest {}",
-            state.merged_manifest_hash
-        )));
+        return Err(incomplete_manifest_error(
+            "merge state",
+            "recorded merge",
+            std::slice::from_ref(&Hash(state.merged_manifest_hash)),
+        ));
     }
     Ok(Some(state))
 }
@@ -703,18 +942,22 @@ fn recompute_merge_state(
     let parent_head = repo
         .get_branch_head(parent_name)?
         .ok_or_else(|| OakError::BranchNotFound(parent_name.to_string()))?;
-    let branch_commit = repo
-        .get_commit(&branch_head)?
-        .ok_or_else(|| OakError::CommitNotFound(branch_head.to_string()))?;
-    let parent_commit = repo
-        .get_commit(&parent_head)?
-        .ok_or_else(|| OakError::CommitNotFound(parent_head.to_string()))?;
-    let branch_manifest = repo
-        .get_manifest(&branch_commit.manifest_hash)?
-        .unwrap_or_else(Manifest::empty);
-    let parent_manifest = repo
-        .get_manifest(&parent_commit.manifest_hash)?
-        .unwrap_or_else(Manifest::empty);
+    let branch_commit =
+        repo.get_commit(&branch_head)?
+            .ok_or_else(|| OakError::IncompleteCommitData {
+                context: format!("branch head for '{branch_name}'"),
+                missing: branch_head.short().to_string(),
+            })?;
+    let parent_commit =
+        repo.get_commit(&parent_head)?
+            .ok_or_else(|| OakError::IncompleteCommitData {
+                context: format!("parent head for '{parent_name}'"),
+                missing: parent_head.short().to_string(),
+            })?;
+    let branch_manifest =
+        manifest_for_commit_or_unavailable(repo, &branch_commit, branch_name, parent_name)?;
+    let parent_manifest =
+        manifest_for_commit_or_unavailable(repo, &parent_commit, branch_name, parent_name)?;
     let base_manifest =
         find_lca_manifest_with_parent(repo, branch_name, parent_name, Some(&parent_head))?;
 
@@ -750,6 +993,8 @@ fn scope_merge_commit_to_recorded_merge(
     merged: &Manifest,
     scanned: &Manifest,
     conflict_paths: &[String],
+    branch_name: &str,
+    parent_name: &str,
     branch_head: Option<&Hash>,
 ) -> Result<Manifest> {
     use std::collections::HashMap;
@@ -785,10 +1030,14 @@ fn scope_merge_commit_to_recorded_merge(
 
     let mut deleted: HashSet<String> = HashSet::new();
     if let Some(bh) = branch_head {
-        let branch_manifest = repo
+        let branch_commit = repo
             .get_commit(bh)?
-            .and_then(|c| repo.get_manifest(&c.manifest_hash).ok().flatten())
-            .unwrap_or_else(Manifest::empty);
+            .ok_or_else(|| OakError::IncompleteCommitData {
+                context: format!("branch head for '{branch_name}'"),
+                missing: bh.short().to_string(),
+            })?;
+        let branch_manifest =
+            manifest_for_commit_or_unavailable(repo, &branch_commit, branch_name, parent_name)?;
         for entry in &branch_manifest.entries {
             if final_paths.contains(entry.path.as_str()) {
                 continue;
@@ -878,11 +1127,24 @@ fn merge_continue(path: &Path) -> Result<()> {
     let ignore = IgnorePatterns::new(root)?;
     let merge_state = match load_merge_state(repo.as_ref(), &merge_state_path)? {
         Some(state) => state,
-        None => recompute_merge_state(repo.as_ref(), &branch_name, &parent_name).map_err(|e| {
-            OakError::MergeFailed(format!(
-                "merge state is missing and the merge result could not be reconstructed: {e}"
-            ))
-        })?,
+        None => match recompute_merge_state(repo.as_ref(), &branch_name, &parent_name) {
+            Ok(state) => state,
+            Err(
+                e @ (OakError::IncompleteAncestry { .. }
+                | OakError::IncompleteManifestData { .. }
+                | OakError::IncompleteCommitData { .. }
+                | OakError::IncompleteBlobData { .. }
+                | OakError::NoVerifiedCommonAncestor { .. }),
+            ) => return Err(e),
+            Err(OakError::MergeFailed(msg)) if msg.contains("no verified common ancestor") => {
+                return Err(OakError::MergeFailed(msg));
+            }
+            Err(e) => {
+                return Err(OakError::MergeFailed(format!(
+                    "merge state is missing and the merge result could not be reconstructed: {e}"
+                )));
+            }
+        },
     };
 
     let conflicted = find_conflict_marker_delimiters_in_paths(root, &merge_state.conflict_paths)?;
@@ -923,6 +1185,8 @@ fn merge_continue(path: &Path) -> Result<()> {
         &recorded,
         &scanned,
         &merge_state.conflict_paths,
+        &branch_name,
+        &parent_name,
         branch_head.as_ref(),
     )?;
 
@@ -961,35 +1225,221 @@ fn merge_abort(path: &Path) -> Result<()> {
         return Err(OakError::NoMergeInProgress);
     }
 
-    // Read merge state to get the current branch name
-    let merge_head_content = fs::read_to_string(&merge_head_path)?;
-    let mut lines = merge_head_content.lines();
-    let _parent_name = lines.next();
-    let branch_name = lines
-        .next()
-        .ok_or_else(|| OakError::MergeFailed("corrupt MERGE_HEAD".to_string()))?
-        .to_string();
+    let restore_status = abort_recorded_merge_state(
+        &lock,
+        root,
+        repo.as_ref(),
+        &merge_head_path,
+        &merge_msg_path,
+        &merge_state_path,
+    );
 
-    // Reset working directory to the current branch's HEAD
-    let head_hash = repo.get_branch_head(&branch_name)?;
-    if let Some(ref h) = head_hash {
-        let commit = repo
-            .get_commit(h)?
-            .ok_or_else(|| OakError::CommitNotFound(h.to_string()))?;
-        let manifest = repo
-            .get_manifest(&commit.manifest_hash)?
-            .unwrap_or_else(Manifest::empty);
-        crate::commands::reset::reset_to_manifest(&lock, root, repo.as_ref(), &manifest)?;
+    if restore_status == AbortRestoreStatus::Restored {
+        output::success("Merge aborted, working directory restored");
+    } else if restore_status == AbortRestoreStatus::PartiallyRestored {
+        output::success(
+            "Merge aborted; working directory partially restored and untracked files preserved",
+        );
+    } else {
+        output::success("Merge aborted; working directory left unchanged");
     }
 
-    // Clean up merge state files
-    fs::remove_file(&merge_head_path).ok();
-    fs::remove_file(&merge_msg_path).ok();
-    fs::remove_file(&merge_state_path).ok();
-
-    output::success("Merge aborted, working directory restored");
-
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AbortRestoreStatus {
+    Restored,
+    PartiallyRestored,
+    LeftUnchanged,
+}
+
+pub(crate) fn abort_recorded_merge_state(
+    lock: &WorkdirLock,
+    root: &Path,
+    repo: &dyn Repository,
+    head_path: &Path,
+    msg_path: &Path,
+    state_path: &Path,
+) -> AbortRestoreStatus {
+    let head_content = match fs::read_to_string(head_path) {
+        Ok(content) => content,
+        Err(err) => {
+            output::warning(&format!(
+                "Could not read in-progress state '{}': {err}; state files will be cleared and the working tree left unchanged.",
+                head_path.display()
+            ));
+            clear_in_progress_state(head_path, msg_path, state_path);
+            return AbortRestoreStatus::LeftUnchanged;
+        }
+    };
+    let mut lines = head_content.lines();
+    let parent_name = lines.next().unwrap_or("_abort").to_string();
+    let Some(branch_name) = lines.next().map(str::to_string) else {
+        output::warning(
+            "In-progress state is corrupt; state files will be cleared and the working tree left unchanged.",
+        );
+        clear_in_progress_state(head_path, msg_path, state_path);
+        return AbortRestoreStatus::LeftUnchanged;
+    };
+
+    let recorded_manifest = abort_recorded_manifest(repo, state_path);
+    let restore_status = restore_abort_worktree(
+        lock,
+        root,
+        repo,
+        &branch_name,
+        &parent_name,
+        recorded_manifest,
+    );
+    clear_in_progress_state(head_path, msg_path, state_path);
+    restore_status
+}
+
+fn restore_abort_worktree(
+    lock: &WorkdirLock,
+    root: &Path,
+    repo: &dyn Repository,
+    branch_name: &str,
+    parent_name: &str,
+    recorded_manifest: Option<Manifest>,
+) -> AbortRestoreStatus {
+    let head_hash = match repo.get_branch_head(branch_name) {
+        Ok(head) => head,
+        Err(err) => {
+            output::warning(&format!(
+                "Could not read current branch HEAD; state was cleared, but the working tree was left unchanged: {err}"
+            ));
+            return AbortRestoreStatus::LeftUnchanged;
+        }
+    };
+    let Some(head_hash) = head_hash else {
+        output::warning(
+            "Current branch has no HEAD; state was cleared, but the working tree was left unchanged.",
+        );
+        return AbortRestoreStatus::LeftUnchanged;
+    };
+    let commit = match repo.get_commit(&head_hash) {
+        Ok(Some(commit)) => commit,
+        Ok(None) => {
+            output::warning(&format!(
+                "Current branch HEAD commit {} is missing locally; state was cleared, but the working tree was left unchanged.",
+                head_hash.short()
+            ));
+            output::warning(
+                "Run `oak fetch` or `oak pull --force` to repair local history before committing.",
+            );
+            return AbortRestoreStatus::LeftUnchanged;
+        }
+        Err(err) => {
+            output::warning(&format!(
+                "Could not load current branch HEAD commit; state was cleared, but the working tree was left unchanged: {err}"
+            ));
+            return AbortRestoreStatus::LeftUnchanged;
+        }
+    };
+    let manifest = match manifest_for_commit_or_unavailable(repo, &commit, branch_name, parent_name)
+    {
+        Ok(manifest) => manifest,
+        Err(
+            err @ (OakError::IncompleteManifestData { .. }
+            | OakError::IncompleteCommitData { .. }
+            | OakError::IncompleteBlobData { .. }),
+        ) => {
+            output::warning(&format!(
+                "Current branch snapshot is incomplete locally; state was cleared, but the working tree was left unchanged: {err}"
+            ));
+            output::warning(
+                "Run `oak fetch` or `oak pull --force` to repair local history before committing.",
+            );
+            return AbortRestoreStatus::LeftUnchanged;
+        }
+        Err(err) => {
+            output::warning(&format!(
+                "Could not load current branch snapshot; state was cleared, but the working tree was left unchanged: {err}"
+            ));
+            return AbortRestoreStatus::LeftUnchanged;
+        }
+    };
+    let delete = recorded_manifest
+        .as_ref()
+        .map(|old| DeleteScope::TrackedRemoved { old })
+        .unwrap_or(DeleteScope::Nothing);
+    match apply_manifest(
+        lock,
+        root,
+        repo,
+        &manifest,
+        ApplyOpts {
+            delete,
+            ..ApplyOpts::default()
+        },
+    ) {
+        Ok(_) if recorded_manifest.is_some() => AbortRestoreStatus::Restored,
+        Ok(_) => {
+            output::warning(
+                "Recorded merge result was unavailable; merge-added paths may remain in the working tree.",
+            );
+            AbortRestoreStatus::PartiallyRestored
+        }
+        Err(err) => {
+            output::warning(&format!(
+                "Could not restore the working tree while aborting; state was cleared, but files may still contain conflict content: {err}"
+            ));
+            AbortRestoreStatus::PartiallyRestored
+        }
+    }
+}
+
+fn clear_in_progress_state(head_path: &Path, msg_path: &Path, state_path: &Path) {
+    fs::remove_file(head_path).ok();
+    fs::remove_file(msg_path).ok();
+    fs::remove_file(state_path).ok();
+}
+
+fn abort_recorded_manifest(repo: &dyn Repository, state_path: &Path) -> Option<Manifest> {
+    if !state_path.exists() {
+        return None;
+    }
+    let raw = match fs::read_to_string(state_path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            output::warning(&format!(
+                "Could not read merge state for tracked cleanup: {err}"
+            ));
+            return None;
+        }
+    };
+    #[derive(Deserialize)]
+    struct RecordedState {
+        merged_manifest_hash: String,
+    }
+    let state: RecordedState = match serde_json::from_str(&raw) {
+        Ok(state) => state,
+        Err(err) => {
+            output::warning(&format!(
+                "Could not parse merge state for tracked cleanup: {err}"
+            ));
+            return None;
+        }
+    };
+    let manifest_hash = Hash(state.merged_manifest_hash);
+    match repo.get_manifest(&manifest_hash) {
+        Ok(Some(manifest)) => Some(manifest),
+        Ok(None) => {
+            output::warning(&format!(
+                "Recorded merge manifest {} is missing; preserving untracked and merge-added paths.",
+                manifest_hash.short()
+            ));
+            None
+        }
+        Err(err) => {
+            output::warning(&format!(
+                "Could not load merge manifest for tracked cleanup: {err}"
+            ));
+            None
+        }
+    }
 }
 
 /// Recursively scan for files containing conflict markers
@@ -1966,9 +2416,959 @@ mod tests {
         let err =
             find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap_err();
         assert!(
-            matches!(err, OakError::MergeFailed(ref msg) if msg.contains("no verified common ancestor")),
+            matches!(
+                err,
+                OakError::NoVerifiedCommonAncestor {
+                    ref left,
+                    ref right
+                } if left == "left" && right == "right"
+            ),
             "expected clear no-common-ancestor error, got {err}"
         );
+    }
+
+    #[test]
+    fn lca_manifest_allows_declared_root_base_despite_branch_side_gap() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new(
+            "left".to_string(),
+            None,
+            Some("right".to_string()),
+        ))
+        .unwrap();
+        repo.store_branch(&oak_core::Branch::new("right".to_string(), None, None))
+            .unwrap();
+
+        let missing_parent = Hash("ab".repeat(32));
+        let (root_entry, _) = manifest_entry(&repo, "root.txt", "root\n");
+        let root_manifest_hash = repo.put_manifest(vec![root_entry]).unwrap();
+        let root_head = repo
+            .put_commit(
+                "left".to_string(),
+                None,
+                None,
+                root_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (left_entry, _) = manifest_entry(&repo, "left.txt", "left\n");
+        let left_manifest_hash = repo.put_manifest(vec![left_entry]).unwrap();
+        let left_head = repo
+            .put_commit(
+                "left".to_string(),
+                Some(root_head),
+                Some(missing_parent.clone()),
+                left_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("left", &left_head).unwrap();
+
+        let (right_entry, _) = manifest_entry(&repo, "right.txt", "right\n");
+        let right_manifest_hash = repo.put_manifest(vec![right_entry]).unwrap();
+        let right_head = repo
+            .put_commit(
+                "right".to_string(),
+                None,
+                None,
+                right_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("right", &right_head).unwrap();
+
+        let manifest =
+            find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap();
+        assert!(
+            manifest.entries.is_empty(),
+            "declared root-seeded branch should use the empty repository tree"
+        );
+    }
+
+    #[test]
+    fn lca_manifest_reports_incomplete_ancestry_without_verified_root() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new(
+            "left".to_string(),
+            None,
+            Some("right".to_string()),
+        ))
+        .unwrap();
+        repo.store_branch(&oak_core::Branch::new("right".to_string(), None, None))
+            .unwrap();
+
+        let missing_parent = Hash("ab".repeat(32));
+        let (left_entry, _) = manifest_entry(&repo, "left.txt", "left\n");
+        let left_manifest_hash = repo.put_manifest(vec![left_entry]).unwrap();
+        let left_head = repo
+            .put_commit(
+                "left".to_string(),
+                Some(missing_parent.clone()),
+                None,
+                left_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("left", &left_head).unwrap();
+
+        let (right_entry, _) = manifest_entry(&repo, "right.txt", "right\n");
+        let right_manifest_hash = repo.put_manifest(vec![right_entry]).unwrap();
+        let right_head = repo
+            .put_commit(
+                "right".to_string(),
+                None,
+                None,
+                right_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("right", &right_head).unwrap();
+
+        let err =
+            find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OakError::IncompleteAncestry {
+                    ref left,
+                    ref right,
+                    ref missing
+                } if left == "left" && right == "right" && missing.contains(missing_parent.short())
+            ),
+            "expected incomplete-ancestry error, got {err}"
+        );
+    }
+
+    #[test]
+    fn lca_manifest_reports_incomplete_ancestry_before_stale_common_base() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("left".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("right".to_string(), None, None))
+            .unwrap();
+
+        let (base_entry, _) = manifest_entry(&repo, "base.txt", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let missing_merge_parent = Hash("cd".repeat(32));
+        let (left_entry, _) = manifest_entry(&repo, "left.txt", "left\n");
+        let left_manifest_hash = repo.put_manifest(vec![left_entry]).unwrap();
+        let left_head = repo
+            .put_commit(
+                "left".to_string(),
+                Some(base_head.clone()),
+                Some(missing_merge_parent.clone()),
+                left_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("left", &left_head).unwrap();
+        repo.set_branch_head("right", &base_head).unwrap();
+
+        let err =
+            find_lca_manifest_with_parent(&repo, "left", "right", Some(&base_head)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OakError::IncompleteAncestry {
+                    ref left,
+                    ref right,
+                    ref missing
+                } if left == "left" && right == "right" && missing.contains(missing_merge_parent.short())
+            ),
+            "expected incomplete-ancestry error instead of stale base, got {err}"
+        );
+    }
+
+    #[test]
+    fn lca_manifest_allows_missing_history_older_than_selected_base() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("left".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("right".to_string(), None, None))
+            .unwrap();
+
+        let missing_older_parent = Hash("ef".repeat(32));
+        let (base_entry, _) = manifest_entry(&repo, "base.txt", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                Some(missing_older_parent),
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (left_entry, _) = manifest_entry(&repo, "left.txt", "left\n");
+        let left_manifest_hash = repo
+            .put_manifest(vec![base_entry.clone(), left_entry])
+            .unwrap();
+        let left_head = repo
+            .put_commit(
+                "left".to_string(),
+                Some(base_head.clone()),
+                None,
+                left_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("left", &left_head).unwrap();
+        repo.set_branch_head("right", &base_head).unwrap();
+
+        let manifest =
+            find_lca_manifest_with_parent(&repo, "left", "right", Some(&base_head)).unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].path, base_entry.path);
+        assert_eq!(manifest.entries[0].blob_hash, base_entry.blob_hash);
+        assert_eq!(manifest.entries[0].mode, base_entry.mode);
+    }
+
+    #[test]
+    fn lca_manifest_allows_declared_root_base_despite_parent_side_gap() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new(
+            "left".to_string(),
+            None,
+            Some("right".to_string()),
+        ))
+        .unwrap();
+        repo.store_branch(&oak_core::Branch::new("right".to_string(), None, None))
+            .unwrap();
+
+        let (left_entry, _) = manifest_entry(&repo, "left.txt", "left\n");
+        let left_manifest_hash = repo.put_manifest(vec![left_entry]).unwrap();
+        let left_head = repo
+            .put_commit(
+                "left".to_string(),
+                None,
+                None,
+                left_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("left", &left_head).unwrap();
+
+        let missing_right_parent = Hash("98".repeat(32));
+        let (right_entry, _) = manifest_entry(&repo, "right.txt", "right\n");
+        let right_manifest_hash = repo.put_manifest(vec![right_entry]).unwrap();
+        let right_head = repo
+            .put_commit(
+                "right".to_string(),
+                Some(missing_right_parent),
+                None,
+                right_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("right", &right_head).unwrap();
+
+        let manifest =
+            find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap();
+        assert!(
+            manifest.entries.is_empty(),
+            "declared root-seeded branch should use the empty repository tree"
+        );
+    }
+
+    #[test]
+    fn lca_manifest_does_not_use_merge_parent_root_as_declared_empty_base() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new(
+            "left".to_string(),
+            None,
+            Some("right".to_string()),
+        ))
+        .unwrap();
+        repo.store_branch(&oak_core::Branch::new("right".to_string(), None, None))
+            .unwrap();
+
+        let (left_root_entry, _) = manifest_entry(&repo, "left-root.txt", "left root\n");
+        let left_root_manifest = repo.put_manifest(vec![left_root_entry]).unwrap();
+        let left_root = repo
+            .put_commit(
+                "left".to_string(),
+                None,
+                None,
+                left_root_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (foreign_root_entry, _) = manifest_entry(&repo, "foreign-root.txt", "foreign root\n");
+        let foreign_root_manifest = repo.put_manifest(vec![foreign_root_entry]).unwrap();
+        let foreign_root = repo
+            .put_commit(
+                "other".to_string(),
+                None,
+                None,
+                foreign_root_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (left_entry, _) = manifest_entry(&repo, "left.txt", "left\n");
+        let left_manifest = repo.put_manifest(vec![left_entry]).unwrap();
+        let left_head = repo
+            .put_commit(
+                "left".to_string(),
+                Some(left_root),
+                Some(foreign_root),
+                left_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("left", &left_head).unwrap();
+
+        let (right_entry, _) = manifest_entry(&repo, "right.txt", "right\n");
+        let right_manifest = repo.put_manifest(vec![right_entry]).unwrap();
+        let right_head = repo
+            .put_commit(
+                "right".to_string(),
+                None,
+                None,
+                right_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("right", &right_head).unwrap();
+
+        let err =
+            find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OakError::NoVerifiedCommonAncestor {
+                    ref left,
+                    ref right
+                } if left == "left" && right == "right"
+            ),
+            "merge-parent root must not trigger empty-base fallback, got {err}"
+        );
+    }
+
+    #[test]
+    fn merge_continue_preserves_incomplete_ancestry_when_recomputing_state() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+
+        let (base_entry, _) = manifest_entry(&repo, "base.txt", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("main", &base_head).unwrap();
+
+        let missing_edge = Hash("12".repeat(32));
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![base_entry, feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base_head),
+                Some(missing_edge),
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+        repo.set_current_branch("feature").unwrap();
+        repo.set_head(&feature_head).unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_HEAD"), "main\nfeature\n").unwrap();
+
+        let err = merge_continue(temp.path()).unwrap_err();
+        assert!(
+            matches!(err, OakError::IncompleteAncestry { .. }),
+            "expected typed incomplete ancestry error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn recompute_merge_state_fails_when_parent_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+
+        let missing_manifest = Hash("44".repeat(32));
+        let parent_commit = Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            missing_manifest.clone(),
+            "tester".to_string(),
+            None,
+            Vec::new(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let parent_head = parent_commit.hash.clone();
+        repo.store_commit(&parent_commit).unwrap();
+        repo.set_branch_head("main", &parent_head).unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(parent_head),
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let err = recompute_merge_state(&repo, "feature", "main").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OakError::IncompleteManifestData {
+                    ref left,
+                    ref right,
+                    ref missing
+                } if left == "feature" && right == "main" && missing.contains(missing_manifest.short())
+            ),
+            "expected typed missing-manifest error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn merge_continue_fails_closed_when_recorded_merge_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+        let blob = repo.put_blob(b"work\n".to_vec()).unwrap();
+        let manifest_hash = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: blob,
+                mode: oak_core::FileMode::Regular,
+            }])
+            .unwrap();
+        let head = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("feature", &head).unwrap();
+        repo.set_head(&head).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "work\n").unwrap();
+
+        let missing_merged_manifest = Hash("54".repeat(32));
+        std::fs::write(temp.path().join(".oak/MERGE_HEAD"), "main\nfeature\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_MSG"), "merge\n").unwrap();
+        std::fs::write(
+            temp.path().join(".oak/MERGE_STATE"),
+            serde_json::to_string(&MergeState {
+                merged_manifest_hash: missing_merged_manifest.to_string(),
+                conflict_paths: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        output::begin_capture();
+        let err = merge_continue(temp.path())
+            .expect_err("missing recorded merge manifest must fail closed");
+        let _ = output::end_capture();
+
+        assert!(
+            matches!(
+                err,
+                OakError::IncompleteManifestData {
+                    ref left,
+                    ref right,
+                    ref missing
+                } if left == "merge state"
+                    && right == "recorded merge"
+                    && missing.contains(missing_merged_manifest.short())
+            ),
+            "expected typed missing-manifest error, got {err:?}"
+        );
+        assert!(temp.path().join(".oak/MERGE_HEAD").exists());
+        assert!(temp.path().join(".oak/MERGE_STATE").exists());
+    }
+
+    #[test]
+    fn merge_abort_clears_state_when_head_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+        let missing_manifest = Hash("55".repeat(32));
+        let head_commit = Commit::with_timestamp(
+            "feature".to_string(),
+            None,
+            None,
+            missing_manifest,
+            "tester".to_string(),
+            None,
+            Vec::new(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let head = head_commit.hash.clone();
+        repo.store_commit(&head_commit).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &head).unwrap();
+        repo.set_head(&head).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "conflict markers stay\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_HEAD"), "main\nfeature\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_MSG"), "merge\n").unwrap();
+        std::fs::write(
+            temp.path().join(".oak/MERGE_STATE"),
+            serde_json::to_string(&MergeState {
+                merged_manifest_hash: Hash("56".repeat(32)).to_string(),
+                conflict_paths: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        output::begin_capture();
+        merge_abort(temp.path())
+            .expect("abort should clear merge state even if HEAD is incomplete");
+        let captured = output::end_capture();
+
+        assert!(
+            captured.contains("working directory left unchanged"),
+            "expected explicit partial abort message, got {captured:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "conflict markers stay\n"
+        );
+        assert!(!temp.path().join(".oak/MERGE_HEAD").exists());
+        assert!(!temp.path().join(".oak/MERGE_MSG").exists());
+        assert!(!temp.path().join(".oak/MERGE_STATE").exists());
+    }
+
+    #[test]
+    fn merge_abort_clears_state_when_head_commit_row_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+        let head = Hash("57".repeat(32));
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("feature").unwrap();
+        repo.set_foreign_keys(false).unwrap();
+        repo.set_branch_head("feature", &head).unwrap();
+        repo.set_head(&head).unwrap();
+        repo.set_foreign_keys(true).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "conflict markers stay\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_HEAD"), "main\nfeature\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_MSG"), "merge\n").unwrap();
+
+        output::begin_capture();
+        merge_abort(temp.path())
+            .expect("abort should clear merge state even if HEAD row is missing");
+        let captured = output::end_capture();
+
+        assert!(
+            captured.contains("working directory left unchanged"),
+            "expected honest unchanged-worktree message, got {captured:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "conflict markers stay\n"
+        );
+        assert!(!temp.path().join(".oak/MERGE_HEAD").exists());
+        assert!(!temp.path().join(".oak/MERGE_MSG").exists());
+    }
+
+    #[test]
+    fn merge_abort_clears_state_when_head_blob_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+        let missing_blob = Hash("58".repeat(32));
+        repo.set_foreign_keys(false).unwrap();
+        let head_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: missing_blob,
+                mode: oak_core::FileMode::Regular,
+            }])
+            .unwrap();
+        repo.set_foreign_keys(true).unwrap();
+        let head = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                head_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &head).unwrap();
+        repo.set_head(&head).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "conflict markers stay\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_HEAD"), "main\nfeature\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_MSG"), "merge\n").unwrap();
+
+        output::begin_capture();
+        merge_abort(temp.path())
+            .expect("abort should clear merge state even if HEAD blob is missing");
+        let captured = output::end_capture();
+
+        assert!(
+            captured.contains("working directory left unchanged"),
+            "expected honest unchanged-worktree message, got {captured:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "conflict markers stay\n"
+        );
+        assert!(!temp.path().join(".oak/MERGE_HEAD").exists());
+        assert!(!temp.path().join(".oak/MERGE_MSG").exists());
+    }
+
+    #[test]
+    fn merge_abort_clears_truncated_merge_head() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let _repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "conflict markers stay\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_HEAD"), "main\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_MSG"), "merge\n").unwrap();
+
+        output::begin_capture();
+        merge_abort(temp.path()).expect("abort should clear corrupt merge state");
+        let captured = output::end_capture();
+
+        assert!(
+            captured.contains("working directory left unchanged"),
+            "expected honest unchanged-worktree message, got {captured:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "conflict markers stay\n"
+        );
+        assert!(!temp.path().join(".oak/MERGE_HEAD").exists());
+        assert!(!temp.path().join(".oak/MERGE_MSG").exists());
+    }
+
+    #[test]
+    fn merge_abort_preserves_untracked_files() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+        let head_blob = repo.put_blob(b"head\n".to_vec()).unwrap();
+        let head_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: head_blob,
+                mode: oak_core::FileMode::Regular,
+            }])
+            .unwrap();
+        let head = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                head_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &head).unwrap();
+        repo.set_head(&head).unwrap();
+
+        let merged_tracked_blob = repo.put_blob(b"merged\n".to_vec()).unwrap();
+        let merge_added_blob = repo.put_blob(b"from parent\n".to_vec()).unwrap();
+        let merged_manifest = repo
+            .put_manifest(vec![
+                ManifestEntry {
+                    path: "tracked.txt".to_string(),
+                    blob_hash: merged_tracked_blob,
+                    mode: oak_core::FileMode::Regular,
+                },
+                ManifestEntry {
+                    path: "parent-added.txt".to_string(),
+                    blob_hash: merge_added_blob,
+                    mode: oak_core::FileMode::Regular,
+                },
+            ])
+            .unwrap();
+
+        std::fs::write(temp.path().join("tracked.txt"), "conflicted\n").unwrap();
+        std::fs::write(temp.path().join("parent-added.txt"), "from parent\n").unwrap();
+        std::fs::write(temp.path().join("scratch.txt"), "keep me\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_HEAD"), "main\nfeature\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_MSG"), "merge\n").unwrap();
+        std::fs::write(
+            temp.path().join(".oak/MERGE_STATE"),
+            serde_json::to_string(&MergeState {
+                merged_manifest_hash: merged_manifest.to_string(),
+                conflict_paths: vec!["tracked.txt".to_string()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        output::begin_capture();
+        merge_abort(temp.path()).expect("abort should restore HEAD without deleting scratch files");
+        let _ = output::end_capture();
+
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "head\n"
+        );
+        assert!(
+            !temp.path().join("parent-added.txt").exists(),
+            "tracked merge addition should be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("scratch.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert!(!temp.path().join(".oak/MERGE_HEAD").exists());
+        assert!(!temp.path().join(".oak/MERGE_STATE").exists());
+    }
+
+    #[test]
+    fn merge_abort_with_corrupt_merge_state_reports_partial_restore() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+        let head_blob = repo.put_blob(b"head\n".to_vec()).unwrap();
+        let head_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: head_blob,
+                mode: oak_core::FileMode::Regular,
+            }])
+            .unwrap();
+        let head = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                head_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &head).unwrap();
+        repo.set_head(&head).unwrap();
+
+        std::fs::write(temp.path().join("tracked.txt"), "conflicted\n").unwrap();
+        std::fs::write(
+            temp.path().join("parent-added.txt"),
+            format!("{OURS_MARKER}\nours\n=======\ntheirs\n{THEIRS_MARKER}\n"),
+        )
+        .unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_HEAD"), "main\nfeature\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_MSG"), "merge\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_STATE"), "{not json").unwrap();
+
+        output::begin_capture();
+        merge_abort(temp.path()).expect("abort should clear corrupt merge state");
+        let captured = output::end_capture();
+
+        assert!(
+            captured.contains("partially restored"),
+            "expected partial restore message, got {captured:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "head\n"
+        );
+        assert!(
+            temp.path().join("parent-added.txt").exists(),
+            "without recorded merge state, merge-added paths must be preserved"
+        );
+        assert!(!temp.path().join(".oak/MERGE_HEAD").exists());
+        assert!(!temp.path().join(".oak/MERGE_STATE").exists());
+    }
+
+    #[test]
+    fn merge_abort_without_head_reports_worktree_left_unchanged() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("feature").unwrap();
+
+        std::fs::write(temp.path().join("scratch.txt"), "keep me\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_HEAD"), "main\nfeature\n").unwrap();
+        std::fs::write(temp.path().join(".oak/MERGE_MSG"), "merge\n").unwrap();
+
+        output::begin_capture();
+        merge_abort(temp.path()).expect("headless abort should still clear merge state");
+        let captured = output::end_capture();
+
+        assert!(
+            captured.contains("working directory left unchanged"),
+            "expected honest unchanged-worktree message, got {captured:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("scratch.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert!(!temp.path().join(".oak/MERGE_HEAD").exists());
+        assert!(!temp.path().join(".oak/MERGE_MSG").exists());
     }
 
     #[cfg(unix)]

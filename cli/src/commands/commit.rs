@@ -689,15 +689,8 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     let is_first_commit = parent_hash.is_none();
 
     // Get old manifest for comparison
-    let old_manifest = if let Some(ref head_hash) = parent_hash {
-        let head_commit = repo
-            .get_commit(head_hash)?
-            .ok_or_else(|| OakError::CommitNotFound(head_hash.to_string()))?;
-        repo.get_manifest(&head_commit.manifest_hash)?
-            .unwrap_or_else(Manifest::empty)
-    } else {
-        Manifest::empty()
-    };
+    let old_manifest =
+        manifest_for_head_or_empty(repo.as_ref(), parent_hash.as_ref(), &branch_name)?;
 
     let new_manifest = Manifest::new(entries);
 
@@ -1357,6 +1350,18 @@ pub fn worktree_is_clean_without_storing_blobs(
     Ok(compute_changes_for_status(repo, work_tree)?.0.is_empty())
 }
 
+pub(crate) fn worktree_has_no_unignored_files_without_storing_blobs(
+    repo: &dyn Repository,
+    work_tree: &Path,
+) -> Result<bool> {
+    let ignore = IgnorePatterns::new(work_tree)?;
+    Ok(
+        scan_working_dir_for_changes(work_tree, work_tree, repo, &ignore)?
+            .entries
+            .is_empty(),
+    )
+}
+
 /// Status changes plus the ephemeral blob cache built while scanning the
 /// working tree: `(changes, head, branch description, hash→bytes for blobs that
 /// were hashed in-memory but not persisted)`.
@@ -1391,18 +1396,11 @@ fn compute_changes_inner(
     };
 
     // Get old manifest for comparison
-    let old_manifest = if let Some(ref head_hash) = head {
-        // Try loading as a commit first (new model)
-        if let Some(head_commit) = repo.get_commit(head_hash)? {
-            repo.get_manifest(&head_commit.manifest_hash)?
-                .unwrap_or_else(Manifest::empty)
-        } else {
-            // No commit found -- no manifest to compare against
-            Manifest::empty()
-        }
-    } else {
-        Manifest::empty()
-    };
+    let old_manifest = manifest_for_head_or_empty(
+        repo,
+        head.as_ref(),
+        branch_name.as_deref().unwrap_or("HEAD"),
+    )?;
 
     let scan = if store_misses {
         scan_working_dir_inner(work_tree, work_tree, repo, &ignore, true, true)?
@@ -1438,4 +1436,139 @@ fn compute_changes_inner(
     }
 
     Ok((changes, head, branch_name, scan.ephemeral_blobs))
+}
+
+fn manifest_for_head_or_empty(
+    repo: &dyn Repository,
+    head: Option<&Hash>,
+    branch_name: &str,
+) -> Result<Manifest> {
+    let Some(head_hash) = head else {
+        return Ok(Manifest::empty());
+    };
+    let Some(head_commit) = repo.get_commit(head_hash)? else {
+        return Err(OakError::IncompleteCommitData {
+            context: format!("effective HEAD for branch '{branch_name}'"),
+            missing: head_hash.short().to_string(),
+        });
+    };
+    super::merge::manifest_for_commit_or_unavailable(repo, &head_commit, branch_name, "HEAD")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo_with_missing_head_manifest() -> (tempfile::TempDir, oak_core::SqliteRepository, Hash) {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+        let missing_manifest = Hash("62".repeat(32));
+        let head_commit = oak_core::Commit::with_timestamp(
+            "feature".to_string(),
+            None,
+            None,
+            missing_manifest,
+            "tester".to_string(),
+            None,
+            Vec::new(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let head = head_commit.hash.clone();
+        repo.store_commit(&head_commit).unwrap();
+        repo.store_branch(&oak_core::Branch::new("feature".to_string(), None, None))
+            .unwrap();
+        repo.set_current_branch("feature").unwrap();
+        repo.set_branch_head("feature", &head).unwrap();
+        repo.set_head(&head).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "new work\n").unwrap();
+
+        (temp, repo, head)
+    }
+
+    fn repo_with_missing_head_commit() -> (tempfile::TempDir, oak_core::SqliteRepository, Hash) {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+        let head = Hash("63".repeat(32));
+        repo.store_branch(&oak_core::Branch::new("feature".to_string(), None, None))
+            .unwrap();
+        repo.set_current_branch("feature").unwrap();
+        repo.set_foreign_keys(false).unwrap();
+        repo.set_branch_head("feature", &head).unwrap();
+        repo.set_head(&head).unwrap();
+        repo.set_foreign_keys(true).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "new work\n").unwrap();
+
+        (temp, repo, head)
+    }
+
+    #[test]
+    fn status_fails_closed_when_head_manifest_is_missing() {
+        let (temp, repo, _head) = repo_with_missing_head_manifest();
+
+        let err = compute_changes_for_status(&repo, temp.path())
+            .expect_err("status must not compare against an empty synthetic baseline");
+
+        assert!(
+            matches!(err, OakError::IncompleteManifestData { .. }),
+            "expected typed missing-manifest error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn commit_fails_closed_when_parent_manifest_is_missing() {
+        let (temp, repo, head) = repo_with_missing_head_manifest();
+
+        let err = run_with_options(
+            temp.path(),
+            CommitOptions {
+                no_verify: true,
+                ..CommitOptions::default()
+            },
+        )
+        .expect_err("commit must not record all files as added against a missing baseline");
+
+        assert!(
+            matches!(err, OakError::IncompleteManifestData { .. }),
+            "expected typed missing-manifest error, got {err:?}"
+        );
+        assert_eq!(repo.get_branch_head("feature").unwrap(), Some(head));
+    }
+
+    #[test]
+    fn status_fails_closed_when_head_commit_row_is_missing() {
+        let (temp, repo, _head) = repo_with_missing_head_commit();
+
+        let err = compute_changes_for_status(&repo, temp.path())
+            .expect_err("status must not compare against an empty synthetic baseline");
+
+        assert!(
+            matches!(err, OakError::IncompleteCommitData { .. }),
+            "expected typed missing-commit error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn commit_fails_closed_when_parent_commit_row_is_missing() {
+        let (temp, repo, head) = repo_with_missing_head_commit();
+
+        let err = run_with_options(
+            temp.path(),
+            CommitOptions {
+                no_verify: true,
+                ..CommitOptions::default()
+            },
+        )
+        .expect_err("commit must not record all files as added against a missing parent row");
+
+        assert!(
+            matches!(err, OakError::IncompleteCommitData { .. }),
+            "expected typed missing-commit error, got {err:?}"
+        );
+        assert_eq!(repo.get_branch_head("feature").unwrap(), Some(head));
+    }
 }

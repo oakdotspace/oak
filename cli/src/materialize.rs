@@ -32,6 +32,7 @@ pub enum DeleteScope<'a> {
 }
 
 /// What to do when a manifest entry's blob isn't in local storage.
+#[derive(Clone, Copy)]
 pub enum MissingBlobs {
     /// Hard-error with `BlobNotFound`. A silent skip produces a partial tree
     /// that masquerades as "everything modified" — and the next unattended
@@ -111,6 +112,23 @@ pub fn apply_manifest(
 
     let mut report = ApplyReport::default();
 
+    // Fail before touching the working tree. Otherwise a missing blob late in
+    // the manifest can leave an abort/reset/switch half-applied.
+    if matches!(opts.missing_blobs, MissingBlobs::Error) {
+        let mut missing_blobs = Vec::new();
+        for entry in &target.entries {
+            if matches(&entry.path) && repo.get_blob(&entry.blob_hash)?.is_none() {
+                missing_blobs.push((entry.blob_hash.clone(), entry.path.clone()));
+            }
+        }
+        if !missing_blobs.is_empty() {
+            return Err(OakError::IncompleteBlobData {
+                context: format_missing_blob_context(&missing_blobs),
+                missing: format_missing_blob_hashes(&missing_blobs),
+            });
+        }
+    }
+
     // Write every matching entry, collecting a fresh stat-cache row per
     // regular file. The cache is keyed by path only and shared across every
     // branch in the working dir, so a row left over from another branch's
@@ -133,10 +151,10 @@ pub fn apply_manifest(
                     continue;
                 }
                 MissingBlobs::Error => {
-                    return Err(OakError::BlobNotFound(format!(
-                        "{} for '{}'",
-                        entry.blob_hash, entry.path
-                    )));
+                    return Err(OakError::IncompleteBlobData {
+                        context: format!("working tree materialization for '{}'", entry.path),
+                        missing: entry.blob_hash.to_string(),
+                    });
                 }
             },
         };
@@ -216,6 +234,31 @@ pub fn apply_manifest(
     }
 
     Ok(report)
+}
+
+fn format_missing_blob_context(missing: &[(oak_core::Hash, String)]) -> String {
+    let mut paths: Vec<String> = missing.iter().map(|(_, path)| path.clone()).collect();
+    paths.sort();
+    paths.dedup();
+    if paths.len() == 1 {
+        format!("working tree materialization for '{}'", paths[0])
+    } else {
+        format!(
+            "working tree materialization for {} path(s): {}",
+            paths.len(),
+            paths.join(", ")
+        )
+    }
+}
+
+fn format_missing_blob_hashes(missing_blobs: &[(oak_core::Hash, String)]) -> String {
+    let mut missing: Vec<String> = missing_blobs
+        .iter()
+        .map(|(hash, _)| hash.to_string())
+        .collect();
+    missing.sort();
+    missing.dedup();
+    missing.join(", ")
 }
 
 /// Write one materialized entry to disk, replacing whatever is currently at
@@ -537,6 +580,40 @@ mod tests {
             msg.contains("core/src/tree.rs"),
             "missing blob errors should identify the affected path: {msg}"
         );
+    }
+
+    #[test]
+    fn missing_blob_preflight_does_not_partially_write_tree() {
+        let temp = TempDir::new().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        fs::create_dir(&oak_dir).unwrap();
+        let lock = WorkdirLock::acquire(&oak_dir).unwrap();
+        let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+        let present = repo.put_blob(b"new first\n".to_vec()).unwrap();
+        let missing = Hash("b".repeat(64));
+        fs::write(temp.path().join("first.txt"), "old first\n").unwrap();
+        let manifest = Manifest::new(vec![
+            ManifestEntry {
+                path: "first.txt".to_string(),
+                blob_hash: present,
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "second.txt".to_string(),
+                blob_hash: missing,
+                mode: FileMode::Regular,
+            },
+        ]);
+
+        let err = apply_manifest(&lock, temp.path(), &repo, &manifest, ApplyOpts::default())
+            .expect_err("missing blob should fail before writing any path");
+
+        assert!(matches!(err, OakError::IncompleteBlobData { .. }));
+        assert_eq!(
+            fs::read_to_string(temp.path().join("first.txt")).unwrap(),
+            "old first\n"
+        );
+        assert!(!temp.path().join("second.txt").exists());
     }
 
     #[test]

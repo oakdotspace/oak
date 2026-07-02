@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use oak_core::protocol::{CommitData, TreeData};
-use oak_core::{reassemble_chunks, Blob, ChunkInfo, Hash, OakError, Result};
+use oak_core::{reassemble_chunks, Blob, ChunkInfo, Hash, Manifest, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -182,10 +182,26 @@ pub async fn ensure_commits_local(
         repo.store_tree(&tree)?;
     }
 
+    let mut commits = Vec::new();
     for commit_data in &info.commits {
         let commit = oak_core::protocol::commit_data_to_core(commit_data)
             .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?;
-        repo.store_commit(&commit)?;
+        if repo.get_manifest(&commit.manifest_hash)?.is_none() {
+            if commit.manifest_hash == Manifest::empty().hash {
+                repo.store_manifest(&Manifest::empty())?;
+            } else {
+                return Err(OakError::IncompleteManifestData {
+                    left: "remote commit fetch".to_string(),
+                    right: "server response".to_string(),
+                    missing: commit.manifest_hash.short().to_string(),
+                });
+            }
+        }
+        commits.push(commit);
+    }
+
+    for commit in &commits {
+        repo.store_commit(commit)?;
     }
 
     Ok(())
@@ -458,4 +474,79 @@ pub async fn ensure_blobs_local(
     super::pull::warn_repaired_blobs(repaired);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oak_core::protocol::CommitData;
+    use oak_core::{Commit, Repository};
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path as urlpath};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ensure_commits_local_refuses_commit_when_manifest_tree_is_missing() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let server = MockServer::start().await;
+
+        let missing_manifest = Hash("e1".repeat(32));
+        let commit = Commit::with_timestamp(
+            "dep".to_string(),
+            None,
+            None,
+            missing_manifest.clone(),
+            "tester".to_string(),
+            None,
+            Vec::new(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let wire = CommitData {
+            hash: commit.hash.to_string(),
+            branch_name: commit.branch_name.clone(),
+            parent_hash: None,
+            merge_parent_hash: None,
+            manifest_hash: missing_manifest.to_string(),
+            author: commit.author.clone(),
+            message: None,
+            timestamp: commit.timestamp.to_rfc3339(),
+            files: Vec::new(),
+        };
+
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [wire],
+                "trees": []
+            })))
+            .mount(&server)
+            .await;
+
+        let err = ensure_commits_local(
+            &repo,
+            &server.uri(),
+            "oak",
+            "oak",
+            None,
+            std::slice::from_ref(&commit.hash),
+        )
+        .await
+        .expect_err("commit without its manifest tree must be rejected");
+
+        assert!(
+            matches!(
+                err,
+                OakError::IncompleteManifestData {
+                    ref missing, ..
+                } if missing.contains(missing_manifest.short())
+            ),
+            "expected typed missing-manifest error, got {err:?}"
+        );
+        assert!(
+            repo.get_commit(&commit.hash).unwrap().is_none(),
+            "commit row must not be stored without its manifest"
+        );
+    }
 }

@@ -1347,6 +1347,11 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         OakError::ConflictDetected
         | OakError::LocalCommitsNotInRemoteHistory
         | OakError::RemoteCommitsNotInLocalHistory
+        | OakError::IncompleteAncestry { .. }
+        | OakError::IncompleteManifestData { .. }
+        | OakError::IncompleteCommitData { .. }
+        | OakError::IncompleteBlobData { .. }
+        | OakError::NoVerifiedCommonAncestor { .. }
         | OakError::MergeConflict(_)
         | OakError::MergeInProgress => 5,
         OakError::Http(_)
@@ -2879,6 +2884,32 @@ mod tests {
             } => (create, clean, discard),
             _ => panic!("expected the Switch subcommand"),
         }
+    }
+
+    #[test]
+    fn merge_base_unavailable_errors_use_conflict_exit_code() {
+        assert_eq!(
+            exit_code(&oak_core::OakError::NoVerifiedCommonAncestor {
+                left: "topic".to_string(),
+                right: "main".to_string(),
+            }),
+            5
+        );
+        assert_eq!(
+            exit_code(&oak_core::OakError::IncompleteManifestData {
+                left: "topic".to_string(),
+                right: "main".to_string(),
+                missing: "abc123".to_string(),
+            }),
+            5
+        );
+        assert_eq!(
+            exit_code(&oak_core::OakError::IncompleteCommitData {
+                context: "effective HEAD for branch 'topic'".to_string(),
+                missing: "def456".to_string(),
+            }),
+            5
+        );
     }
 
     #[test]

@@ -372,6 +372,56 @@ impl JsonErrorEnvelope {
                 None,
                 None,
             ),
+            oak_core::OakError::IncompleteAncestry { .. } => (
+                "incomplete_ancestry",
+                vec![
+                    "oak fetch".to_string(),
+                    "oak pull --force".to_string(),
+                    "oak status --json".to_string(),
+                ],
+                None,
+                None,
+            ),
+            oak_core::OakError::IncompleteManifestData { .. } => (
+                "incomplete_manifest_data",
+                vec![
+                    "oak fetch".to_string(),
+                    "oak pull --force".to_string(),
+                    "oak status --json".to_string(),
+                ],
+                None,
+                None,
+            ),
+            oak_core::OakError::IncompleteCommitData { .. } => (
+                "incomplete_commit_data",
+                vec![
+                    "oak fetch".to_string(),
+                    "oak pull --force".to_string(),
+                    "oak status --json".to_string(),
+                ],
+                None,
+                None,
+            ),
+            oak_core::OakError::IncompleteBlobData { .. } => (
+                "incomplete_blob_data",
+                vec![
+                    "oak fetch".to_string(),
+                    "oak pull --force".to_string(),
+                    "oak status --json".to_string(),
+                ],
+                None,
+                None,
+            ),
+            oak_core::OakError::NoVerifiedCommonAncestor { .. } => (
+                "no_verified_common_ancestor",
+                vec![
+                    "oak fetch".to_string(),
+                    "oak pull --force".to_string(),
+                    "oak status --json".to_string(),
+                ],
+                None,
+                None,
+            ),
             oak_core::OakError::UncommittedChanges | oak_core::OakError::DirtyWorkingTree(_) => (
                 "dirty_worktree",
                 vec!["oak status --json".to_string()],
@@ -1689,6 +1739,62 @@ mod tests {
             vec![
                 "oak login -r https://example.test".to_string(),
                 "oak info --json".to_string()
+            ]
+        );
+
+        let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::IncompleteAncestry {
+            left: "topic".to_string(),
+            right: "main".to_string(),
+            missing: "abc123".to_string(),
+        });
+        assert_eq!(envelope.error.code, "incomplete_ancestry");
+        assert_eq!(
+            envelope.error.recommended_next_commands,
+            vec![
+                "oak fetch".to_string(),
+                "oak pull --force".to_string(),
+                "oak status --json".to_string()
+            ]
+        );
+
+        let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::IncompleteManifestData {
+            left: "topic".to_string(),
+            right: "main".to_string(),
+            missing: "def456".to_string(),
+        });
+        assert_eq!(envelope.error.code, "incomplete_manifest_data");
+        assert!(envelope
+            .error
+            .message
+            .contains("Missing manifest(s): def456"));
+
+        let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::IncompleteCommitData {
+            context: "effective HEAD for branch 'topic'".to_string(),
+            missing: "abc123".to_string(),
+        });
+        assert_eq!(envelope.error.code, "incomplete_commit_data");
+        assert!(envelope.error.message.contains("Missing commit(s): abc123"));
+        assert_eq!(
+            envelope.error.recommended_next_commands,
+            vec![
+                "oak fetch".to_string(),
+                "oak pull --force".to_string(),
+                "oak status --json".to_string()
+            ]
+        );
+
+        let envelope =
+            JsonErrorEnvelope::from_error(&oak_core::OakError::NoVerifiedCommonAncestor {
+                left: "topic".to_string(),
+                right: "main".to_string(),
+            });
+        assert_eq!(envelope.error.code, "no_verified_common_ancestor");
+        assert_eq!(
+            envelope.error.recommended_next_commands,
+            vec![
+                "oak fetch".to_string(),
+                "oak pull --force".to_string(),
+                "oak status --json".to_string()
             ]
         );
     }

@@ -51,6 +51,18 @@ impl DiffMode {
 mod tests {
     use super::*;
 
+    fn manifest_entry(repo: &dyn Repository, path: &str, content: &str) -> (ManifestEntry, Hash) {
+        let blob_hash = repo.put_blob(content.as_bytes().to_vec()).unwrap();
+        (
+            ManifestEntry {
+                path: path.to_string(),
+                blob_hash: blob_hash.clone(),
+                mode: FileMode::Regular,
+            },
+            blob_hash,
+        )
+    }
+
     fn merge_preview(clean: Option<bool>) -> ReviewMergePreviewJson {
         ReviewMergePreviewJson {
             schema_version: SCHEMA_VERSION,
@@ -112,6 +124,1130 @@ mod tests {
                 "oak branch review remote-feature --remote --merge-preview --json",
                 "oak switch remote-feature",
             ]
+        );
+    }
+
+    #[test]
+    fn merge_preview_degrades_when_parent_ancestry_is_incomplete() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (base_entry, _) = manifest_entry(&repo, "base.txt", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let missing_merge_parent = Hash("ab".repeat(32));
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![base_entry, feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base_head.clone()),
+                Some(missing_merge_parent),
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &base_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert!(!preview.prediction_available);
+        assert_eq!(preview.clean, None);
+        assert!(
+            preview
+                .caveats
+                .iter()
+                .any(|caveat| caveat.contains("parent ancestry incomplete locally")),
+            "expected incomplete ancestry caveat, got {:?}",
+            preview.caveats
+        );
+        assert_eq!(
+            preview.recommended_next_commands,
+            vec!["oak fetch".to_string(), "oak pull".to_string()]
+        );
+    }
+
+    #[test]
+    fn merge_preview_degrades_when_no_verified_common_ancestor() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (main_entry, _) = manifest_entry(&repo, "main.txt", "main\n");
+        let main_manifest_hash = repo.put_manifest(vec![main_entry]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (feature_root_entry, _) = manifest_entry(&repo, "feature-root.txt", "feature root\n");
+        let feature_root_manifest = repo.put_manifest(vec![feature_root_entry]).unwrap();
+        let feature_root = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                feature_root_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (foreign_root_entry, _) = manifest_entry(&repo, "foreign-root.txt", "foreign root\n");
+        let foreign_root_manifest = repo.put_manifest(vec![foreign_root_entry]).unwrap();
+        let foreign_root = repo
+            .put_commit(
+                "other".to_string(),
+                None,
+                None,
+                foreign_root_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(feature_root),
+                Some(foreign_root),
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert!(!preview.prediction_available);
+        assert_eq!(preview.clean, None);
+        assert!(
+            preview
+                .caveats
+                .iter()
+                .any(|caveat| caveat.contains("No verified common ancestor")),
+            "expected no-common-ancestor caveat, got {:?}",
+            preview.caveats
+        );
+    }
+
+    #[test]
+    fn merge_preview_degrades_when_parent_head_commit_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        let missing_main_head = Hash("aa".repeat(32));
+        repo.set_foreign_keys(false).unwrap();
+        repo.set_branch_head("main", &missing_main_head).unwrap();
+        repo.set_foreign_keys(true).unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert!(!preview.prediction_available);
+        assert_eq!(preview.clean, None);
+        assert!(
+            preview
+                .caveats
+                .iter()
+                .any(|caveat| caveat.contains("snapshot is incomplete locally")),
+            "expected missing snapshot caveat, got {:?}",
+            preview.caveats
+        );
+    }
+
+    #[test]
+    fn merge_preview_degrades_when_branch_head_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (main_entry, _) = manifest_entry(&repo, "main.txt", "main\n");
+        let main_manifest_hash = repo.put_manifest(vec![main_entry]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let missing_feature_manifest = Hash("bc".repeat(32));
+        let feature_commit = oak_core::Commit::with_timestamp(
+            "feature".to_string(),
+            Some(main_head.clone()),
+            None,
+            missing_feature_manifest,
+            "tester".to_string(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let feature_head = feature_commit.hash.clone();
+        repo.store_commit(&feature_commit).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert!(!preview.prediction_available);
+        assert_eq!(preview.clean, None);
+        assert!(
+            preview
+                .caveats
+                .iter()
+                .any(|caveat| caveat.contains("Branch 'feature' snapshot is incomplete locally")),
+            "expected missing branch snapshot caveat, got {:?}",
+            preview.caveats
+        );
+    }
+
+    #[test]
+    fn merge_preview_degrades_when_parent_head_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let missing_main_manifest = Hash("bd".repeat(32));
+        let main_commit = oak_core::Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            missing_main_manifest,
+            "tester".to_string(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let main_head = main_commit.hash.clone();
+        repo.store_commit(&main_commit).unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert!(!preview.prediction_available);
+        assert_eq!(preview.clean, None);
+        assert!(
+            preview
+                .caveats
+                .iter()
+                .any(|caveat| caveat.contains("Parent 'main' snapshot is incomplete locally")),
+            "expected missing parent snapshot caveat, got {:?}",
+            preview.caveats
+        );
+    }
+
+    #[test]
+    fn merge_preview_degrades_when_common_ancestor_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let missing_base_manifest = Hash("cc".repeat(32));
+        let base_commit = oak_core::Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            missing_base_manifest,
+            "tester".to_string(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let base_head = base_commit.hash.clone();
+        repo.store_commit(&base_commit).unwrap();
+
+        let (main_entry, _) = manifest_entry(&repo, "main.txt", "main\n");
+        let main_manifest_hash = repo.put_manifest(vec![main_entry]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                Some(base_head.clone()),
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base_head),
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert!(!preview.prediction_available);
+        assert_eq!(preview.clean, None);
+        assert!(
+            preview
+                .caveats
+                .iter()
+                .any(|caveat| caveat.contains("manifest data is incomplete locally")),
+            "expected incomplete manifest caveat, got {:?}",
+            preview.caveats
+        );
+    }
+
+    #[test]
+    fn net_merge_diff_degrades_when_ancestry_is_incomplete() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (base_entry, _) = manifest_entry(&repo, "base.txt", "base\n");
+        let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let missing_merge_parent = Hash("cd".repeat(32));
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![base_entry, feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base_head.clone()),
+                Some(missing_merge_parent),
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &base_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+        let computed =
+            compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::NetMerge).unwrap();
+
+        assert_eq!(computed.changed_file_count, 0);
+        assert_eq!(computed.lineage_comparison_source, "net_merge_unavailable");
+        assert!(
+            computed
+                .extra_caveats
+                .iter()
+                .any(|caveat| caveat.contains("ancestry is incomplete locally")),
+            "expected incomplete ancestry caveat, got {:?}",
+            computed.extra_caveats
+        );
+    }
+
+    #[test]
+    fn net_merge_diff_degrades_when_against_head_commit_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        let missing_main_head = Hash("bb".repeat(32));
+        repo.set_foreign_keys(false).unwrap();
+        repo.set_branch_head("main", &missing_main_head).unwrap();
+        repo.set_foreign_keys(true).unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+        let computed =
+            compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::NetMerge).unwrap();
+
+        assert_eq!(computed.changed_file_count, 0);
+        assert_eq!(computed.lineage_comparison_source, "net_merge_unavailable");
+        assert!(
+            computed
+                .extra_caveats
+                .iter()
+                .any(|caveat| caveat.contains("snapshot is incomplete locally")),
+            "expected missing snapshot caveat, got {:?}",
+            computed.extra_caveats
+        );
+    }
+
+    #[test]
+    fn net_merge_diff_degrades_when_against_head_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let missing_main_manifest = Hash("be".repeat(32));
+        let main_commit = oak_core::Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            missing_main_manifest,
+            "tester".to_string(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let main_head = main_commit.hash.clone();
+        repo.store_commit(&main_commit).unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+        let computed =
+            compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::NetMerge).unwrap();
+
+        assert_eq!(computed.changed_file_count, 0);
+        assert_eq!(computed.lineage_comparison_source, "net_merge_unavailable");
+        assert!(
+            computed
+                .extra_caveats
+                .iter()
+                .any(|caveat| caveat.contains("snapshot is incomplete locally")),
+            "expected missing snapshot caveat, got {:?}",
+            computed.extra_caveats
+        );
+    }
+
+    #[test]
+    fn net_merge_diff_degrades_when_branch_head_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (main_entry, _) = manifest_entry(&repo, "main.txt", "main\n");
+        let main_manifest_hash = repo.put_manifest(vec![main_entry]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let missing_feature_manifest = Hash("bf".repeat(32));
+        let feature_commit = oak_core::Commit::with_timestamp(
+            "feature".to_string(),
+            Some(main_head.clone()),
+            None,
+            missing_feature_manifest,
+            "tester".to_string(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let feature_head = feature_commit.hash.clone();
+        repo.store_commit(&feature_commit).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+        let computed =
+            compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::NetMerge).unwrap();
+
+        assert_eq!(computed.changed_file_count, 0);
+        assert_eq!(computed.lineage_comparison_source, "net_merge_unavailable");
+        assert!(
+            computed
+                .extra_caveats
+                .iter()
+                .any(|caveat| caveat.contains("snapshot is incomplete locally")),
+            "expected missing branch snapshot caveat, got {:?}",
+            computed.extra_caveats
+        );
+    }
+
+    #[test]
+    fn net_merge_diff_degrades_when_no_verified_common_ancestor() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (main_entry, _) = manifest_entry(&repo, "main.txt", "main\n");
+        let main_manifest_hash = repo.put_manifest(vec![main_entry]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (feature_root_entry, _) = manifest_entry(&repo, "feature-root.txt", "feature root\n");
+        let feature_root_manifest = repo.put_manifest(vec![feature_root_entry]).unwrap();
+        let feature_root = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                feature_root_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (foreign_root_entry, _) = manifest_entry(&repo, "foreign-root.txt", "foreign root\n");
+        let foreign_root_manifest = repo.put_manifest(vec![foreign_root_entry]).unwrap();
+        let foreign_root = repo
+            .put_commit(
+                "other".to_string(),
+                None,
+                None,
+                foreign_root_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(feature_root),
+                Some(foreign_root),
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+        let computed =
+            compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::NetMerge).unwrap();
+
+        assert_eq!(computed.changed_file_count, 0);
+        assert_eq!(computed.lineage_comparison_source, "net_merge_unavailable");
+        assert!(
+            computed
+                .extra_caveats
+                .iter()
+                .any(|caveat| caveat.contains("No verified common ancestor")),
+            "expected no-common-ancestor caveat, got {:?}",
+            computed.extra_caveats
+        );
+    }
+
+    #[test]
+    fn tree_diff_degrades_when_branch_head_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (main_entry, _) = manifest_entry(&repo, "main.txt", "main\n");
+        let main_manifest_hash = repo.put_manifest(vec![main_entry]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let missing_feature_manifest = Hash("c1".repeat(32));
+        let feature_commit = oak_core::Commit::with_timestamp(
+            "feature".to_string(),
+            Some(main_head.clone()),
+            None,
+            missing_feature_manifest,
+            "tester".to_string(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let feature_head = feature_commit.hash.clone();
+        repo.store_commit(&feature_commit).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+        let computed =
+            compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::Tree).unwrap();
+
+        assert_eq!(computed.changed_file_count, 0);
+        assert_eq!(computed.lineage_comparison_source, "diff_unavailable");
+        assert!(computed
+            .identical
+            .as_ref()
+            .is_some_and(|json| !json.available));
+        assert!(
+            computed
+                .extra_caveats
+                .iter()
+                .any(|caveat| caveat.contains("tree diff is unavailable")),
+            "expected unavailable tree caveat, got {:?}",
+            computed.extra_caveats
+        );
+    }
+
+    #[test]
+    fn tree_diff_degrades_when_comparison_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let missing_main_manifest = Hash("c2".repeat(32));
+        let main_commit = oak_core::Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            missing_main_manifest,
+            "tester".to_string(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let main_head = main_commit.hash.clone();
+        repo.store_commit(&main_commit).unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                None,
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+        let computed =
+            compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::Tree).unwrap();
+
+        assert_eq!(computed.changed_file_count, 0);
+        assert_eq!(computed.lineage_comparison_source, "diff_unavailable");
+        assert!(computed
+            .identical
+            .as_ref()
+            .is_some_and(|json| !json.available));
+        assert!(
+            computed
+                .extra_caveats
+                .iter()
+                .any(|caveat| caveat.contains("Comparison snapshot")),
+            "expected unavailable comparison caveat, got {:?}",
+            computed.extra_caveats
+        );
+    }
+
+    #[test]
+    fn contribution_diff_degrades_when_fork_manifest_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let missing_base_manifest = Hash("c3".repeat(32));
+        let base_commit = oak_core::Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            missing_base_manifest,
+            "tester".to_string(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let base_head = base_commit.hash.clone();
+        repo.store_commit(&base_commit).unwrap();
+
+        let (main_entry, _) = manifest_entry(&repo, "main.txt", "main\n");
+        let main_manifest_hash = repo.put_manifest(vec![main_entry]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                Some(base_head.clone()),
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest_hash = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base_head),
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+        let computed = compute_branch_diff(
+            &repo,
+            &comparison,
+            "feature",
+            "main",
+            DiffMode::Contribution,
+        )
+        .unwrap();
+
+        assert_eq!(computed.changed_file_count, 0);
+        assert_eq!(
+            computed.lineage_comparison_source,
+            "contribution_unavailable"
+        );
+        assert!(computed
+            .identical
+            .as_ref()
+            .is_some_and(|json| !json.available));
+        assert!(
+            computed
+                .extra_caveats
+                .iter()
+                .any(|caveat| caveat.contains("Fork point snapshot")),
+            "expected fork snapshot caveat, got {:?}",
+            computed.extra_caveats
+        );
+    }
+
+    #[test]
+    fn branch_review_marks_missing_branch_snapshot_as_missing_data() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (main_entry, _) = manifest_entry(&repo, "main.txt", "main\n");
+        let main_manifest_hash = repo.put_manifest(vec![main_entry]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let missing_feature_manifest = Hash("c4".repeat(32));
+        let feature_commit = oak_core::Commit::with_timestamp(
+            "feature".to_string(),
+            Some(main_head.clone()),
+            None,
+            missing_feature_manifest,
+            "tester".to_string(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let feature_head = feature_commit.hash.clone();
+        repo.store_commit(&feature_commit).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let (_comparison, triage) =
+            branch_triage_evidence(&repo, "feature", "main", false, false).unwrap();
+
+        assert_eq!(triage.contribution, ContributionState::Unknown);
+        assert_eq!(triage.unique_contribution.changed_file_count, 0);
+        assert!(triage
+            .missing_data
+            .iter()
+            .any(|item| item == "local_snapshot_unavailable"));
+    }
+
+    #[test]
+    fn branch_comparison_does_not_report_stale_fork_when_missing_edge_can_hide_lca() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (base_entry, _) = manifest_entry(&repo, "base.txt", "base\n");
+        let base_manifest = repo.put_manifest(vec![base_entry]).unwrap();
+        let base = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest = repo.put_manifest(vec![feature_entry]).unwrap();
+        let missing_merge_parent = Hash("d1".repeat(32));
+        let feature = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base.clone()),
+                Some(missing_merge_parent.clone()),
+                feature_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &base).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+
+        assert_eq!(comparison.fork_point, None);
+        assert!(
+            comparison
+                .caveats
+                .iter()
+                .any(|caveat| caveat.contains("Local lineage is incomplete")
+                    && caveat.contains(missing_merge_parent.short())),
+            "expected incomplete lineage caveat, got {:?}",
+            comparison.caveats
+        );
+    }
+
+    #[test]
+    fn branch_comparison_does_not_report_missing_commit_as_fork_point() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let missing_parent = Hash("d2".repeat(32));
+        let (main_entry, _) = manifest_entry(&repo, "main.txt", "main\n");
+        let main_manifest = repo.put_manifest(vec![main_entry]).unwrap();
+        let main = repo
+            .put_commit(
+                "main".to_string(),
+                Some(missing_parent.clone()),
+                None,
+                main_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_manifest = repo.put_manifest(vec![feature_entry]).unwrap();
+        let feature = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(missing_parent.clone()),
+                None,
+                feature_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+
+        assert_eq!(comparison.fork_point, None);
+        assert!(
+            comparison
+                .caveats
+                .iter()
+                .any(|caveat| caveat.contains("Local lineage is incomplete")
+                    && caveat.contains(missing_parent.short())),
+            "expected incomplete lineage caveat, got {:?}",
+            comparison.caveats
         );
     }
 }
@@ -296,7 +1432,9 @@ pub(crate) struct BranchComparison {
     pub(crate) fork_point: Option<Hash>,
     branch_commit_count: usize,
     branch_manifest: Manifest,
+    branch_snapshot_available: bool,
     comparison_manifest: Manifest,
+    comparison_snapshot_available: bool,
     caveats: Vec<String>,
 }
 
@@ -422,19 +1560,16 @@ pub fn branch_review_json(
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let comparison = branch_comparison(repo.as_ref(), branch, against)?;
-    let changes = comparison
-        .comparison_manifest
-        .diff(&comparison.branch_manifest);
-    let changed_files_all = summarize_manifest_changes(repo.as_ref(), &changes)?;
-    let changed_file_count = changed_files_all.len();
+    let tree_evidence = tree_diff_evidence(repo.as_ref(), &comparison, branch, against)?;
+    let changed_file_count = tree_evidence.changed_file_count;
     let merge_preview_data = merge_preview_for_branch(repo.as_ref(), branch)?;
     let triage = branch_triage_json(
         repo.as_ref(),
         branch,
         false,
         &comparison,
-        &changes,
-        &changed_files_all,
+        &tree_evidence.changes,
+        &tree_evidence.changed_files,
         &merge_preview_data,
     )?;
     let preview = if merge_preview {
@@ -449,7 +1584,7 @@ pub fn branch_review_json(
         });
         Some(review_merge_preview_json(
             merge_preview_data,
-            &changed_files_all,
+            &tree_evidence.changed_files,
             changed_files_limit,
             changed_files_offset,
             preview_next_command,
@@ -467,12 +1602,13 @@ pub fn branch_review_json(
         )
     });
     let (changed_files, changed_files_page) = window_changed_files(
-        &changed_files_all,
+        &tree_evidence.changed_files,
         changed_files_limit,
         changed_files_offset,
         next_command,
     );
     let mut caveats = comparison.caveats.clone();
+    caveats.extend(tree_evidence.extra_caveats.clone());
     caveats.push(
         "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
     );
@@ -492,6 +1628,7 @@ pub fn branch_review_json(
         changed_file_count,
         changed_files,
         changed_files_page,
+        tree_evidence.identical,
         preview,
         caveats,
         recommended,
@@ -512,19 +1649,16 @@ pub async fn remote_branch_review_json(
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let comparison = branch_comparison(repo.as_ref(), branch, against)?;
-    let changes = comparison
-        .comparison_manifest
-        .diff(&comparison.branch_manifest);
-    let changed_files_all = summarize_manifest_changes(repo.as_ref(), &changes)?;
-    let changed_file_count = changed_files_all.len();
+    let tree_evidence = tree_diff_evidence(repo.as_ref(), &comparison, branch, against)?;
+    let changed_file_count = tree_evidence.changed_file_count;
     let merge_preview_data = merge_preview_for_branch(repo.as_ref(), branch)?;
     let triage = branch_triage_json(
         repo.as_ref(),
         branch,
         true,
         &comparison,
-        &changes,
-        &changed_files_all,
+        &tree_evidence.changes,
+        &tree_evidence.changed_files,
         &merge_preview_data,
     )?;
     let preview = if merge_preview {
@@ -539,7 +1673,7 @@ pub async fn remote_branch_review_json(
         });
         Some(review_merge_preview_json(
             merge_preview_data,
-            &changed_files_all,
+            &tree_evidence.changed_files,
             changed_files_limit,
             changed_files_offset,
             preview_next_command,
@@ -557,12 +1691,13 @@ pub async fn remote_branch_review_json(
         )
     });
     let (changed_files, changed_files_page) = window_changed_files(
-        &changed_files_all,
+        &tree_evidence.changed_files,
         changed_files_limit,
         changed_files_offset,
         next_command,
     );
     let mut caveats = comparison.caveats.clone();
+    caveats.extend(tree_evidence.extra_caveats.clone());
     caveats.push(
         "Remote branch metadata and manifests were refreshed without switching the checkout."
             .to_string(),
@@ -583,6 +1718,7 @@ pub async fn remote_branch_review_json(
         changed_file_count,
         changed_files,
         changed_files_page,
+        tree_evidence.identical,
         preview,
         caveats,
         recommended,
@@ -737,7 +1873,7 @@ pub(crate) fn merge_preview_for_branch(
         .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?;
     let parent = branch_row.parent_branch.clone();
     let branch_head = crate::commands::commit::resolve_effective_head(repo, branch)?;
-    let branch_manifest = manifest_for_head(repo, branch_head.as_ref())?;
+    let branch_manifest_result = manifest_for_head(repo, branch_head.as_ref());
     let parent_head = match parent.as_deref() {
         Some(name) => repo.get_branch_head(name)?,
         None => None,
@@ -758,6 +1894,24 @@ pub(crate) fn merge_preview_for_branch(
             caveats,
         ));
     };
+    let branch_manifest = match branch_manifest_result {
+        Ok(manifest) => manifest,
+        Err(err) if is_local_merge_data_unavailable(&err) => {
+            caveats.push(format!(
+                "Branch '{branch}' snapshot is incomplete locally; remote conflict prediction is unavailable."
+            ));
+            return Ok(unavailable_merge_preview(
+                branch,
+                parent,
+                branch_head,
+                parent_head,
+                &comparison,
+                "branch snapshot unavailable locally",
+                caveats,
+            ));
+        }
+        Err(err) => return Err(err),
+    };
     let Some(parent_head_hash) = parent_head.as_ref() else {
         caveats.push(format!(
             "Parent '{parent_name}' has no local head; remote conflict prediction is unavailable."
@@ -773,13 +1927,48 @@ pub(crate) fn merge_preview_for_branch(
         ));
     };
 
-    let parent_manifest = manifest_for_head(repo, Some(parent_head_hash))?;
-    let base_manifest = crate::commands::merge::find_lca_manifest_with_parent(
+    let base_manifest = match crate::commands::merge::resolve_merge_base(
         repo,
         branch,
         parent_name,
         Some(parent_head_hash),
-    )?;
+    ) {
+        Ok(
+            crate::commands::merge::MergeBaseResolution::CommonAncestor(base_manifest)
+            | crate::commands::merge::MergeBaseResolution::DeclaredRoot(base_manifest),
+        ) => base_manifest,
+        Ok(crate::commands::merge::MergeBaseResolution::Unavailable(reason)) => {
+            caveats.push(merge_base_unavailable_caveat(parent_name, &reason));
+            return Ok(unavailable_merge_preview(
+                branch,
+                parent,
+                branch_head,
+                parent_head,
+                &comparison,
+                merge_base_unavailable_reason(&reason),
+                caveats,
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    let parent_manifest = match manifest_for_head(repo, Some(parent_head_hash)) {
+        Ok(manifest) => manifest,
+        Err(err) if is_local_merge_data_unavailable(&err) => {
+            caveats.push(format!(
+                "Parent '{parent_name}' snapshot is incomplete locally; remote conflict prediction is unavailable."
+            ));
+            return Ok(unavailable_merge_preview(
+                branch,
+                parent,
+                branch_head,
+                parent_head,
+                &comparison,
+                "parent snapshot unavailable locally",
+                caveats,
+            ));
+        }
+        Err(err) => return Err(err),
+    };
     let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
     let target_risk =
         target_risk_from_manifest_conflicts(repo, &base_manifest, &outcome.conflicts)?;
@@ -997,6 +2186,45 @@ fn unavailable_merge_preview(
     }
 }
 
+fn merge_base_unavailable_caveat(
+    parent_name: &str,
+    reason: &crate::commands::merge::MergeBaseUnavailable,
+) -> String {
+    match reason {
+        crate::commands::merge::MergeBaseUnavailable::IncompleteAncestry { .. } => format!(
+            "Parent '{parent_name}' ancestry is incomplete locally; remote conflict prediction is unavailable."
+        ),
+        crate::commands::merge::MergeBaseUnavailable::IncompleteManifestData { .. } => format!(
+            "Parent '{parent_name}' manifest data is incomplete locally; remote conflict prediction is unavailable."
+        ),
+        crate::commands::merge::MergeBaseUnavailable::IncompleteBlobData { .. } => format!(
+            "Parent '{parent_name}' blob data is incomplete locally; remote conflict prediction is unavailable."
+        ),
+        crate::commands::merge::MergeBaseUnavailable::NoVerifiedCommonAncestor => format!(
+            "No verified common ancestor with parent '{parent_name}' was found locally; remote conflict prediction is unavailable."
+        ),
+    }
+}
+
+fn merge_base_unavailable_reason(
+    reason: &crate::commands::merge::MergeBaseUnavailable,
+) -> &'static str {
+    match reason {
+        crate::commands::merge::MergeBaseUnavailable::IncompleteAncestry { .. } => {
+            "parent ancestry incomplete locally"
+        }
+        crate::commands::merge::MergeBaseUnavailable::IncompleteManifestData { .. } => {
+            "parent manifest data incomplete locally"
+        }
+        crate::commands::merge::MergeBaseUnavailable::IncompleteBlobData { .. } => {
+            "parent blob data incomplete locally"
+        }
+        crate::commands::merge::MergeBaseUnavailable::NoVerifiedCommonAncestor => {
+            "no verified common ancestor locally"
+        }
+    }
+}
+
 struct BranchDiffComputed {
     changed_files: Vec<FileSummaryJson>,
     changed_file_count: usize,
@@ -1008,9 +2236,18 @@ struct BranchDiffComputed {
 
 struct PredictedMergeAgainst {
     available: bool,
+    against_manifest: Option<Manifest>,
     merged_manifest: Manifest,
     conflict_count: usize,
     caveats: Vec<String>,
+}
+
+struct TreeDiffEvidence {
+    changes: Vec<FileChange>,
+    changed_files: Vec<FileSummaryJson>,
+    changed_file_count: usize,
+    identical: IdenticalFilesJson,
+    extra_caveats: Vec<String>,
 }
 
 fn compute_branch_diff(
@@ -1022,33 +2259,54 @@ fn compute_branch_diff(
 ) -> Result<BranchDiffComputed> {
     match diff_mode {
         DiffMode::Tree => {
-            let changes = comparison
-                .comparison_manifest
-                .diff(&comparison.branch_manifest);
-            let changed_files = summarize_manifest_changes(repo, &changes)?;
+            let evidence = tree_diff_evidence(repo, comparison, branch, against)?;
+            let unavailable =
+                !comparison.branch_snapshot_available || !comparison.comparison_snapshot_available;
             Ok(BranchDiffComputed {
-                changed_file_count: changed_files.len(),
-                changed_files,
-                identical: Some(identical_files(
-                    &comparison.branch_manifest,
-                    &comparison.comparison_manifest,
-                    against,
-                )),
+                changed_file_count: evidence.changed_file_count,
+                changed_files: evidence.changed_files,
+                identical: Some(evidence.identical),
                 lineage_comparison_head: comparison.comparison_head.clone(),
-                lineage_comparison_source: comparison.comparison_source.clone(),
-                extra_caveats: Vec::new(),
+                lineage_comparison_source: if unavailable {
+                    "diff_unavailable".to_string()
+                } else {
+                    comparison.comparison_source.clone()
+                },
+                extra_caveats: evidence.extra_caveats,
             })
         }
         DiffMode::Contribution => {
             let mut extra_caveats = Vec::new();
+            if !comparison.branch_snapshot_available {
+                extra_caveats.push(format!(
+                    "Branch '{branch}' snapshot is incomplete locally; contribution diff is unavailable."
+                ));
+                return Ok(unavailable_branch_diff(
+                    comparison.fork_point.clone(),
+                    against,
+                    "contribution_unavailable",
+                    extra_caveats,
+                ));
+            }
             let (fork_manifest, fork_head, source) = if let Some(fork) =
                 comparison.fork_point.as_ref()
             {
-                (
-                    manifest_for_head(repo, Some(fork))?,
-                    Some(fork.clone()),
-                    "fork_point".to_string(),
-                )
+                match manifest_for_head(repo, Some(fork)) {
+                    Ok(manifest) => (manifest, Some(fork.clone()), "fork_point".to_string()),
+                    Err(err) if is_local_merge_data_unavailable(&err) => {
+                        extra_caveats.push(
+                            "Fork point snapshot is incomplete locally; contribution diff is unavailable."
+                                .to_string(),
+                        );
+                        return Ok(unavailable_branch_diff(
+                            Some(fork.clone()),
+                            against,
+                            "contribution_unavailable",
+                            extra_caveats,
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
             } else {
                 extra_caveats.push(
                         "Fork point between branch and against was unavailable; compared against the empty tree."
@@ -1077,6 +2335,19 @@ fn compute_branch_diff(
         }
         DiffMode::NetMerge => {
             let mut extra_caveats = Vec::new();
+            if !comparison.branch_snapshot_available || !comparison.comparison_snapshot_available {
+                extra_caveats.push(format!(
+                    "Branch or against snapshot is incomplete locally; net-merge prediction is unavailable."
+                ));
+                return Ok(BranchDiffComputed {
+                    changed_file_count: 0,
+                    changed_files: Vec::new(),
+                    identical: None,
+                    lineage_comparison_head: comparison.against_head.clone(),
+                    lineage_comparison_source: "net_merge_unavailable".to_string(),
+                    extra_caveats,
+                });
+            }
             let Some(against_head) = comparison.against_head.as_ref() else {
                 extra_caveats.push(format!(
                     "Against branch '{against}' has no local head; net-merge prediction is unavailable."
@@ -1090,14 +2361,12 @@ fn compute_branch_diff(
                     extra_caveats,
                 });
             };
-            let against_manifest = manifest_for_head(repo, Some(against_head))?;
             let prediction = predict_merge_against(
                 repo,
                 branch,
                 against,
                 &comparison.branch_manifest,
                 against_head,
-                &against_manifest,
             )?;
             extra_caveats.extend(prediction.caveats);
             if !prediction.available {
@@ -1110,6 +2379,10 @@ fn compute_branch_diff(
                     extra_caveats,
                 });
             }
+            let against_manifest = prediction
+                .against_manifest
+                .as_ref()
+                .expect("available net-merge prediction includes against manifest");
             let changes = against_manifest.diff(&prediction.merged_manifest);
             let changed_files = summarize_manifest_changes(repo, &changes)?;
             if prediction.conflict_count > 0 {
@@ -1134,24 +2407,108 @@ fn compute_branch_diff(
     }
 }
 
+fn tree_diff_evidence(
+    repo: &dyn Repository,
+    comparison: &BranchComparison,
+    branch: &str,
+    against: &str,
+) -> Result<TreeDiffEvidence> {
+    let mut caveats = Vec::new();
+    if !comparison.branch_snapshot_available {
+        caveats.push(format!(
+            "Branch '{branch}' snapshot is incomplete locally; tree diff is unavailable."
+        ));
+    }
+    if !comparison.comparison_snapshot_available {
+        caveats.push(format!(
+            "Comparison snapshot for branch '{against}' is incomplete locally; tree diff is unavailable."
+        ));
+    }
+    if !caveats.is_empty() {
+        return Ok(TreeDiffEvidence {
+            changes: Vec::new(),
+            changed_files: Vec::new(),
+            changed_file_count: 0,
+            identical: identical_files_unavailable(against, caveats.clone()),
+            extra_caveats: caveats,
+        });
+    }
+
+    let changes = comparison
+        .comparison_manifest
+        .diff(&comparison.branch_manifest);
+    let changed_files = summarize_manifest_changes(repo, &changes)?;
+    Ok(TreeDiffEvidence {
+        changed_file_count: changed_files.len(),
+        changed_files,
+        identical: identical_files(
+            &comparison.branch_manifest,
+            &comparison.comparison_manifest,
+            against,
+        ),
+        changes,
+        extra_caveats: Vec::new(),
+    })
+}
+
+fn unavailable_branch_diff(
+    comparison_head: Option<Hash>,
+    against: &str,
+    source: &str,
+    extra_caveats: Vec<String>,
+) -> BranchDiffComputed {
+    BranchDiffComputed {
+        changed_file_count: 0,
+        changed_files: Vec::new(),
+        identical: Some(identical_files_unavailable(against, extra_caveats.clone())),
+        lineage_comparison_head: comparison_head,
+        lineage_comparison_source: source.to_string(),
+        extra_caveats,
+    }
+}
+
 fn predict_merge_against(
     repo: &dyn Repository,
     branch: &str,
     against: &str,
     branch_manifest: &Manifest,
     against_head: &Hash,
-    against_manifest: &Manifest,
 ) -> Result<PredictedMergeAgainst> {
-    let base_manifest = crate::commands::merge::find_lca_manifest_with_parent(
-        repo,
-        branch,
-        against,
-        Some(against_head),
-    )?;
-    let outcome = three_way_merge_manifests(&base_manifest, branch_manifest, against_manifest);
+    let resolution =
+        crate::commands::merge::resolve_merge_base(repo, branch, against, Some(against_head))?;
+    let base_manifest = match resolution {
+        crate::commands::merge::MergeBaseResolution::CommonAncestor(base_manifest)
+        | crate::commands::merge::MergeBaseResolution::DeclaredRoot(base_manifest) => base_manifest,
+        crate::commands::merge::MergeBaseResolution::Unavailable(reason) => {
+            return Ok(PredictedMergeAgainst {
+                available: false,
+                against_manifest: None,
+                merged_manifest: Manifest::empty(),
+                conflict_count: 0,
+                caveats: vec![merge_base_unavailable_caveat(against, &reason)],
+            });
+        }
+    };
+    let against_manifest = match manifest_for_head(repo, Some(against_head)) {
+        Ok(manifest) => manifest,
+        Err(err) if is_local_merge_data_unavailable(&err) => {
+            return Ok(PredictedMergeAgainst {
+                available: false,
+                against_manifest: None,
+                merged_manifest: Manifest::empty(),
+                conflict_count: 0,
+                caveats: vec![format!(
+                    "Against branch '{against}' snapshot is incomplete locally; net-merge prediction is unavailable."
+                )],
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let outcome = three_way_merge_manifests(&base_manifest, branch_manifest, &against_manifest);
     let conflicts = predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, against)?;
     Ok(PredictedMergeAgainst {
         available: true,
+        against_manifest: Some(against_manifest),
         merged_manifest: Manifest::new(outcome.clean_entries),
         conflict_count: conflicts.len(),
         caveats: Vec::new(),
@@ -1219,40 +2576,68 @@ pub(crate) fn branch_comparison(
         .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?;
     let branch_own_head = repo.get_branch_head(branch)?;
     let branch_head = crate::commands::commit::resolve_effective_head(repo, branch)?;
-    let branch_manifest = manifest_for_head(repo, branch_head.as_ref())?;
+    let mut caveats = Vec::new();
+    let (branch_manifest, branch_snapshot_available) = match manifest_for_head(
+        repo,
+        branch_head.as_ref(),
+    ) {
+        Ok(manifest) => (manifest, true),
+        Err(err) if is_local_merge_data_unavailable(&err) => {
+            caveats.push(format!(
+                "Branch '{branch}' snapshot is incomplete locally; read-only merge prediction may be unavailable."
+            ));
+            (Manifest::empty(), false)
+        }
+        Err(err) => return Err(err),
+    };
     let against_head = repo.get_branch_head(against)?;
     let commits = repo.get_commits_for_branch(branch)?;
     let fork_head = commits.first().and_then(|c| c.parent_hash.clone());
-    let (comparison_head, comparison_source, mut caveats) = if against_head.is_some() {
-        (
-            against_head.clone(),
-            format!("local_branch_head:{against}"),
-            Vec::new(),
-        )
+    let (comparison_head, comparison_source) = if against_head.is_some() {
+        (against_head.clone(), format!("local_branch_head:{against}"))
     } else if let Some(fork) = fork_head.clone() {
+        caveats.push(format!(
+            "Against branch '{against}' has no local head; compared against the first branch commit's parent instead."
+        ));
         (
             Some(fork),
             "branch_first_commit_parent_fallback".to_string(),
-            vec![format!(
-                "Against branch '{against}' has no local head; compared against the first branch commit's parent instead."
-            )],
         )
     } else {
-        (
-            None,
-            "empty_tree_fallback".to_string(),
-            vec![format!(
-                "Against branch '{against}' has no local head and no branch fork point was found; compared against the empty tree."
-            )],
-        )
+        caveats.push(format!(
+            "Against branch '{against}' has no local head and no branch fork point was found; compared against the empty tree."
+        ));
+        (None, "empty_tree_fallback".to_string())
     };
     if against == DEFAULT_BRANCH && against_head.is_none() {
         caveats.push("Local main may be absent because Oak treats main as server-owned; this command does not fetch it.".to_string());
     }
-    let comparison_manifest = manifest_for_head(repo, comparison_head.as_ref())?;
+    let (comparison_manifest, comparison_snapshot_available) = match manifest_for_head(
+        repo,
+        comparison_head.as_ref(),
+    ) {
+        Ok(manifest) => (manifest, true),
+        Err(err) if is_local_merge_data_unavailable(&err) => {
+            caveats.push(format!(
+                    "Comparison head for branch '{against}' is incomplete locally; read-only merge prediction may be unavailable."
+                ));
+            (Manifest::empty(), false)
+        }
+        Err(err) => return Err(err),
+    };
     let fork_point = match (branch_head.as_ref(), comparison_head.as_ref()) {
         (Some(branch_head), Some(comparison_head)) => {
-            first_common_ancestor(repo, branch_head, comparison_head)?
+            match first_common_ancestor(repo, branch_head, comparison_head)? {
+                ForkPointResolution::Found(hash) => Some(hash),
+                ForkPointResolution::Unavailable { missing } => {
+                    caveats.push(format!(
+                    "Local lineage is incomplete; fork point is unavailable because commit(s) {} are missing. Run 'oak fetch' or 'oak pull --force' to repair local history.",
+                    format_missing_hashes(&missing)
+                ));
+                    None
+                }
+                ForkPointResolution::None => None,
+            }
         }
         _ => None,
     };
@@ -1267,7 +2652,9 @@ pub(crate) fn branch_comparison(
         fork_point,
         branch_commit_count: commits.len(),
         branch_manifest,
+        branch_snapshot_available,
         comparison_manifest,
+        comparison_snapshot_available,
         caveats,
     })
 }
@@ -1279,9 +2666,19 @@ fn manifest_for_head(repo: &dyn Repository, head: Option<&Hash>) -> Result<Manif
     let commit = repo
         .get_commit(head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
-    Ok(repo
-        .get_manifest(&commit.manifest_hash)?
-        .unwrap_or_else(Manifest::empty))
+    repo.get_manifest(&commit.manifest_hash)?
+        .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))
+}
+
+fn is_local_merge_data_unavailable(err: &OakError) -> bool {
+    matches!(
+        err,
+        OakError::CommitNotFound(_)
+            | OakError::ManifestNotFound(_)
+            | OakError::IncompleteCommitData { .. }
+            | OakError::IncompleteManifestData { .. }
+            | OakError::IncompleteBlobData { .. }
+    )
 }
 
 fn summarize_manifest_changes(
@@ -1416,6 +2813,16 @@ fn identical_files(
         caveats: vec![format!(
             "files_sample is capped at {IDENTICAL_SAMPLE_LIMIT} paths."
         )],
+    }
+}
+
+fn identical_files_unavailable(against: &str, caveats: Vec<String>) -> IdenticalFilesJson {
+    IdenticalFilesJson {
+        available: false,
+        against: against.to_string(),
+        count: 0,
+        files_sample: Vec::new(),
+        caveats,
     }
 }
 
@@ -1576,36 +2983,123 @@ fn mode_change_reverted(
     parent_changed_mode && branch_mode != parent_mode
 }
 
-fn first_common_ancestor(repo: &dyn Repository, left: &Hash, right: &Hash) -> Result<Option<Hash>> {
-    let left_ancestors = collect_ancestors(repo, left)?;
-    let right_ancestors: HashSet<String> = collect_ancestors(repo, right)?
-        .into_iter()
-        .map(|hash| hash.to_string())
-        .collect();
-    Ok(left_ancestors
-        .into_iter()
-        .find(|hash| right_ancestors.contains(&hash.to_string())))
+enum ForkPointResolution {
+    Found(Hash),
+    Unavailable { missing: Vec<Hash> },
+    None,
 }
 
-fn collect_ancestors(repo: &dyn Repository, head: &Hash) -> Result<Vec<Hash>> {
+fn first_common_ancestor(
+    repo: &dyn Repository,
+    left: &Hash,
+    right: &Hash,
+) -> Result<ForkPointResolution> {
+    let left_walk = collect_ancestors(repo, left)?;
+    let right_walk = collect_ancestors(repo, right)?;
+    let right_ancestors: HashSet<String> = right_walk
+        .ancestors
+        .iter()
+        .map(|hash| hash.to_string())
+        .collect();
+    for hash in &left_walk.ancestors {
+        if right_ancestors.contains(&hash.to_string()) {
+            let left_depth = left_walk.depth(hash).unwrap_or(usize::MAX);
+            let right_depth = right_walk.depth(hash).unwrap_or(usize::MAX);
+            let missing =
+                missing_edges_that_can_hide_fork(&left_walk, left_depth, &right_walk, right_depth);
+            if !missing.is_empty() {
+                return Ok(ForkPointResolution::Unavailable { missing });
+            }
+            return Ok(ForkPointResolution::Found(hash.clone()));
+        }
+    }
+    let missing = all_missing_edges(&left_walk, &right_walk);
+    if !missing.is_empty() {
+        return Ok(ForkPointResolution::Unavailable { missing });
+    }
+    Ok(ForkPointResolution::None)
+}
+
+#[derive(Default)]
+struct ReviewAncestorWalk {
+    ancestors: Vec<Hash>,
+    depths: HashMap<String, usize>,
+    missing_edges: Vec<ReviewMissingEdge>,
+}
+
+impl ReviewAncestorWalk {
+    fn depth(&self, hash: &Hash) -> Option<usize> {
+        self.depths.get(hash.as_str()).copied()
+    }
+}
+
+struct ReviewMissingEdge {
+    hash: Hash,
+    depth: usize,
+}
+
+fn collect_ancestors(repo: &dyn Repository, head: &Hash) -> Result<ReviewAncestorWalk> {
     let mut out = Vec::new();
-    let mut queue = VecDeque::from([head.clone()]);
+    let mut depths = HashMap::new();
+    let mut missing_edges = Vec::new();
+    let mut queue = VecDeque::from([(head.clone(), 0usize)]);
     let mut seen = HashSet::new();
-    while let Some(hash) = queue.pop_front() {
+    while let Some((hash, depth)) = queue.pop_front() {
         if !seen.insert(hash.to_string()) {
             continue;
         }
-        out.push(hash.clone());
-        if let Some(commit) = repo.get_commit(&hash)? {
-            if let Some(parent) = commit.parent_hash {
-                queue.push_back(parent);
-            }
-            if let Some(merge_parent) = commit.merge_parent_hash {
-                queue.push_back(merge_parent);
-            }
+        let Some(commit) = repo.get_commit(&hash)? else {
+            missing_edges.push(ReviewMissingEdge { hash, depth });
+            continue;
+        };
+        depths.insert(hash.to_string(), depth);
+        out.push(hash);
+        if let Some(parent) = commit.parent_hash {
+            queue.push_back((parent, depth + 1));
+        }
+        if let Some(merge_parent) = commit.merge_parent_hash {
+            queue.push_back((merge_parent, depth + 1));
         }
     }
-    Ok(out)
+    Ok(ReviewAncestorWalk {
+        ancestors: out,
+        depths,
+        missing_edges,
+    })
+}
+
+fn missing_edges_that_can_hide_fork(
+    left: &ReviewAncestorWalk,
+    left_depth: usize,
+    right: &ReviewAncestorWalk,
+    right_depth: usize,
+) -> Vec<Hash> {
+    left.missing_edges
+        .iter()
+        .filter(|edge| edge.depth <= left_depth)
+        .chain(
+            right
+                .missing_edges
+                .iter()
+                .filter(|edge| edge.depth <= right_depth),
+        )
+        .map(|edge| edge.hash.clone())
+        .collect()
+}
+
+fn all_missing_edges(left: &ReviewAncestorWalk, right: &ReviewAncestorWalk) -> Vec<Hash> {
+    left.missing_edges
+        .iter()
+        .chain(right.missing_edges.iter())
+        .map(|edge| edge.hash.clone())
+        .collect()
+}
+
+fn format_missing_hashes(hashes: &[Hash]) -> String {
+    let mut missing: Vec<String> = hashes.iter().map(|h| h.short().to_string()).collect();
+    missing.sort();
+    missing.dedup();
+    missing.join(", ")
 }
 
 fn lineage_json(comparison: &BranchComparison) -> LineageJson {
@@ -1652,10 +3146,7 @@ pub(crate) fn branch_triage_evidence(
     include_merge_preview: bool,
 ) -> Result<(BranchComparison, BranchTriageJson)> {
     let comparison = branch_comparison(repo, branch, against)?;
-    let changes = comparison
-        .comparison_manifest
-        .diff(&comparison.branch_manifest);
-    let changed_files = summarize_manifest_changes(repo, &changes)?;
+    let tree_evidence = tree_diff_evidence(repo, &comparison, branch, against)?;
     let merge_preview = if include_merge_preview {
         merge_preview_for_branch(repo, branch)?
     } else {
@@ -1666,8 +3157,8 @@ pub(crate) fn branch_triage_evidence(
         branch,
         remote,
         &comparison,
-        &changes,
-        &changed_files,
+        &tree_evidence.changes,
+        &tree_evidence.changed_files,
         &merge_preview,
     )?;
     Ok((comparison, triage))
@@ -1697,6 +3188,8 @@ fn branch_triage_json(
             branch_manifest: &comparison.branch_manifest,
             against_manifest: &comparison.comparison_manifest,
             missing_blob_paths: &missing_blob_paths,
+            local_snapshot_missing: !comparison.branch_snapshot_available
+                || !comparison.comparison_snapshot_available,
             against_head_missing: comparison.against_head.is_none(),
             merge_preview,
         },
@@ -1711,6 +3204,7 @@ fn review_json(
     changed_file_count: usize,
     changed_files: Vec<FileSummaryJson>,
     changed_files_page: Option<ChangedFilesPageJson>,
+    files_identical_to_against: IdenticalFilesJson,
     merge_preview: Option<ReviewMergePreviewJson>,
     caveats: Vec<String>,
     recommended_next_commands: Vec<String>,
@@ -1725,11 +3219,7 @@ fn review_json(
         changed_file_count,
         changed_files,
         changed_files_page,
-        files_identical_to_against: identical_files(
-            &comparison.branch_manifest,
-            &comparison.comparison_manifest,
-            against,
-        ),
+        files_identical_to_against,
         merge_lineage_evidence: lineage_json(comparison),
         merge_preview,
         recommended_action: triage.recommended_action,

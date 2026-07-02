@@ -93,6 +93,7 @@ pub struct BranchTriageInput<'a> {
     pub branch_manifest: &'a Manifest,
     pub against_manifest: &'a Manifest,
     pub missing_blob_paths: &'a [String],
+    pub local_snapshot_missing: bool,
     pub against_head_missing: bool,
     pub(crate) merge_preview: &'a MergePreviewJson,
 }
@@ -108,6 +109,9 @@ pub fn derive_branch_triage(
     );
 
     let mut missing_data = Vec::new();
+    if input.local_snapshot_missing {
+        missing_data.push("local_snapshot_unavailable".to_string());
+    }
     if input.against_head_missing {
         missing_data.push("against_head_unavailable".to_string());
     }
@@ -124,6 +128,7 @@ pub fn derive_branch_triage(
         input.branch_commit_count,
         input.changed_files,
         input.missing_blob_paths,
+        input.local_snapshot_missing,
         input.branch_manifest,
         input.against_manifest,
         input.against_head_missing,
@@ -143,6 +148,7 @@ pub fn derive_branch_triage(
     let has_merge_safety_unknown = mergeability == Mergeability::Unknown
         || target_risk == TargetRisk::Unknown
         || contribution == ContributionState::Unknown
+        || input.local_snapshot_missing
         || !input.missing_blob_paths.is_empty()
         || input.against_head_missing;
 
@@ -437,11 +443,12 @@ fn contribution_state(
     branch_commit_count: usize,
     changed_files: &[FileChange],
     missing_blob_paths: &[String],
+    local_snapshot_missing: bool,
     branch_manifest: &Manifest,
     against_manifest: &Manifest,
     against_head_missing: bool,
 ) -> Result<ContributionState> {
-    if !missing_blob_paths.is_empty() {
+    if local_snapshot_missing || !missing_blob_paths.is_empty() {
         return Ok(ContributionState::Unknown);
     }
     if branch_commit_count == 0 {

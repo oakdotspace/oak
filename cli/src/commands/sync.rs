@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +11,7 @@ use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic_file;
+use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -90,18 +92,11 @@ pub(crate) async fn sync_from_parent_for_pull(
         OakError::BranchNotFound(format!("branch '{branch_name}' has no parent to sync from"))
     })?;
 
-    // Get the current branch's head commit
-    let branch_head = repo
-        .get_branch_head(&branch_name)?
-        .ok_or(OakError::NoCommits)?;
-
-    let branch_commit = repo.get_commit(&branch_head)?.ok_or_else(|| {
-        OakError::Server(format!(
-            "Branch head commit {} not in local storage. \
-             Run 'oak pull --force' to recover.",
-            &branch_head.0[..12.min(branch_head.0.len())]
-        ))
-    })?;
+    // Get the current branch's head commit. A zero-commit branch may be
+    // genuinely headless; if its parent exists and the worktree is clean, the
+    // empty-branch reseed path below can initialize it from the parent without
+    // requiring a stale local head row first.
+    let branch_head = repo.get_branch_head(&branch_name)?;
 
     // Parent's head. The local DB doesn't carry a `main` branch row by
     // design (schema comment in branches table), and earlier versions of
@@ -126,6 +121,63 @@ pub(crate) async fn sync_from_parent_for_pull(
         return Ok(None);
     }
 
+    let parent_commit = if let Some(ref ph) = parent_head {
+        Some(
+            repo.get_commit(ph)?
+                .ok_or_else(|| OakError::IncompleteCommitData {
+                    context: format!("parent head for '{parent_name}'"),
+                    missing: ph.short().to_string(),
+                })?,
+        )
+    } else {
+        None
+    };
+
+    let parent_manifest = match &parent_commit {
+        Some(c) => {
+            super::merge::manifest_for_commit_or_unavailable(&repo, c, &branch_name, &parent_name)?
+        }
+        None => Manifest::empty(),
+    };
+
+    if repo.count_commits_for_branch(&branch_name)? == 0
+        && parent_head.as_ref() != branch_head.as_ref()
+    {
+        let parent_head = parent_head.as_ref().expect("checked as Some above");
+        let branch_seed_manifest = if let Some(branch_head) = &branch_head {
+            let branch_commit = repo.get_commit(branch_head)?.ok_or_else(|| {
+                missing_branch_head_error(&branch_name, &parent_name, branch_head)
+            })?;
+            if !branch_head_is_empty_parent_seed(&repo, branch_head, parent_head)? {
+                return Err(OakError::IncompleteAncestry {
+                    left: branch_name.clone(),
+                    right: parent_name.clone(),
+                    missing: branch_head.short().to_string(),
+                });
+            }
+            Some(super::merge::manifest_for_commit_or_unavailable(
+                &repo,
+                &branch_commit,
+                &branch_name,
+                &parent_name,
+            )?)
+        } else {
+            None
+        };
+        reseed_empty_branch_from_parent(
+            &lock,
+            &repo,
+            root,
+            &branch_name,
+            &parent_name,
+            branch_head.as_ref(),
+            branch_seed_manifest.as_ref(),
+            parent_head,
+            &parent_manifest,
+        )?;
+        return Ok(None);
+    }
+
     if parent_name == "main" {
         if let Some(plan) = super::merge::plan_remote_merge_reconcile(
             &repo,
@@ -147,26 +199,17 @@ pub(crate) async fn sync_from_parent_for_pull(
         }
     }
 
-    let parent_commit = if let Some(ref ph) = parent_head {
-        Some(
-            repo.get_commit(ph)?
-                .ok_or_else(|| OakError::CommitNotFound(ph.to_string()))?,
-        )
-    } else {
-        None
-    };
+    let branch_head = branch_head.ok_or(OakError::NoCommits)?;
+    let branch_commit = repo
+        .get_commit(&branch_head)?
+        .ok_or_else(|| missing_branch_head_error(&branch_name, &parent_name, &branch_head))?;
 
-    // Get manifests
-    let branch_manifest = repo
-        .get_manifest(&branch_commit.manifest_hash)?
-        .unwrap_or_else(Manifest::empty);
-
-    let parent_manifest = match &parent_commit {
-        Some(c) => repo
-            .get_manifest(&c.manifest_hash)?
-            .unwrap_or_else(Manifest::empty),
-        None => Manifest::empty(),
-    };
+    let branch_manifest = super::merge::manifest_for_commit_or_unavailable(
+        &repo,
+        &branch_commit,
+        &branch_name,
+        &parent_name,
+    )?;
 
     // Find the LCA manifest, passing the parent head that was just fetched from server.
     // This ensures that even when the parent is "main" (which has no local branch row),
@@ -245,6 +288,76 @@ pub(crate) async fn sync_from_parent_for_pull(
     Ok(None)
 }
 
+fn reseed_empty_branch_from_parent(
+    lock: &WorkdirLock,
+    repo: &SqliteRepository,
+    root: &Path,
+    branch_name: &str,
+    parent_name: &str,
+    branch_head: Option<&Hash>,
+    branch_seed_manifest: Option<&Manifest>,
+    parent_head: &Hash,
+    parent_manifest: &Manifest,
+) -> Result<()> {
+    if !empty_branch_worktree_is_clean(repo, root, branch_head)? {
+        return Err(OakError::DirtyWorkingTree(format!(
+            "Branch '{branch_name}' has no commits, but the working tree has uncommitted changes; commit or reset before updating from parent '{parent_name}'."
+        )));
+    }
+
+    apply_manifest(
+        lock,
+        root,
+        repo,
+        parent_manifest,
+        ApplyOpts {
+            delete: branch_seed_manifest
+                .map(|old| DeleteScope::TrackedRemoved { old })
+                .unwrap_or(DeleteScope::Nothing),
+            clean_empty_dirs: branch_seed_manifest.is_some(),
+            ..ApplyOpts::default()
+        },
+    )?;
+    repo.set_branch_head(branch_name, parent_head)?;
+    repo.set_head(parent_head)?;
+    output::success(&format!(
+        "Updated empty branch '{branch_name}' to parent '{parent_name}' at {}",
+        parent_head.short()
+    ));
+    Ok(())
+}
+
+fn empty_branch_worktree_is_clean(
+    repo: &dyn Repository,
+    root: &Path,
+    branch_head: Option<&Hash>,
+) -> Result<bool> {
+    if branch_head.is_some() {
+        return super::commit::worktree_is_clean_without_storing_blobs(repo, root);
+    }
+
+    super::commit::worktree_has_no_unignored_files_without_storing_blobs(repo, root)
+}
+
+fn branch_head_is_empty_parent_seed(
+    repo: &dyn Repository,
+    branch_head: &Hash,
+    parent_head: &Hash,
+) -> Result<bool> {
+    if local_history_contains(repo, parent_head, branch_head)? {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn missing_branch_head_error(branch_name: &str, parent_name: &str, branch_head: &Hash) -> OakError {
+    OakError::IncompleteAncestry {
+        left: branch_name.to_string(),
+        right: parent_name.to_string(),
+        missing: branch_head.short().to_string(),
+    }
+}
+
 /// Complete the sync: create commit on the current branch, update head.
 ///
 /// `merge_parent` is the parent branch's HEAD at sync time. Stamping it on
@@ -275,9 +388,11 @@ fn complete_sync(
     let current_manifest = if let Some(ref bh) = branch_head {
         let bc = repo
             .get_commit(bh)?
-            .ok_or_else(|| OakError::CommitNotFound(bh.to_string()))?;
-        repo.get_manifest(&bc.manifest_hash)?
-            .unwrap_or_else(Manifest::empty)
+            .ok_or_else(|| OakError::IncompleteCommitData {
+                context: format!("branch head for '{branch_name}'"),
+                missing: bh.short().to_string(),
+            })?;
+        super::merge::manifest_for_commit_or_unavailable(repo, &bc, branch_name, parent_name)?
     } else {
         Manifest::empty()
     };
@@ -459,9 +574,7 @@ pub fn sync_continue(path: &Path) -> Result<()> {
     // paused syncs have no SYNC_STATE, so they keep the legacy whole-tree
     // fallback.
     let sync_state_path = root.join(".oak/SYNC_STATE");
-    let state: Option<SyncState> = fs::read_to_string(&sync_state_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
+    let state: Option<SyncState> = load_sync_state(&sync_state_path)?;
 
     // Scan working directory for remaining conflict marker delimiters. This
     // intentionally rejects stray column-zero marker lines, not just balanced
@@ -501,16 +614,16 @@ pub fn sync_continue(path: &Path) -> Result<()> {
     // binary) fall back to the legacy whole-tree snapshot — which sweeps
     // unrelated dirty files into the sync commit, the behavior SYNC_STATE
     // exists to prevent.
-    let recorded_merge: Option<Manifest> = state
-        .as_ref()
-        .and_then(|s| {
-            repo.get_manifest(&Hash(s.merged_manifest_hash.clone()))
-                .ok()
-        })
-        .flatten();
-
-    let (final_manifest, update_workdir) = match (&state, recorded_merge) {
-        (Some(state), Some(merged)) => {
+    let (final_manifest, update_workdir) = match &state {
+        Some(state) => {
+            let merged_manifest_hash = Hash(state.merged_manifest_hash.clone());
+            let Some(merged) = repo.get_manifest(&merged_manifest_hash)? else {
+                return Err(super::merge::incomplete_manifest_error(
+                    &branch_name,
+                    &parent_name,
+                    std::slice::from_ref(&merged_manifest_hash),
+                ));
+            };
             let scoped = scope_sync_commit_to_merge(
                 &lock,
                 &repo,
@@ -519,13 +632,15 @@ pub fn sync_continue(path: &Path) -> Result<()> {
                 &merged,
                 &scanned,
                 &state.conflict_paths,
+                &branch_name,
+                &parent_name,
                 branch_head.as_ref(),
             )?;
             // The tree already holds the merge write-out, the user's
             // resolutions, and their unrelated dirty files — don't reset it.
             (scoped, false)
         }
-        _ => (scanned, true),
+        None => (scanned, true),
     };
 
     // A re-parent sync parents the resolved commit on the recorded parent
@@ -556,6 +671,18 @@ pub fn sync_continue(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn load_sync_state(path: &Path) -> Result<Option<SyncState>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let state = serde_json::from_str(&raw).map_err(|e| {
+        OakError::MergeFailed(format!("invalid sync state '{}': {e}", path.display()))
+    })?;
+    Ok(Some(state))
+}
+
 /// Build the manifest a conflicted sync should actually commit: the recorded
 /// 3-way merge result with each conflicted path replaced by the user's
 /// on-disk resolution (a conflict path missing from disk was resolved by
@@ -582,6 +709,8 @@ fn scope_sync_commit_to_merge(
     merged: &Manifest,
     scanned: &Manifest,
     conflict_paths: &[String],
+    branch_name: &str,
+    parent_name: &str,
     branch_head: Option<&Hash>,
 ) -> Result<Manifest> {
     use std::collections::{HashMap, HashSet};
@@ -623,10 +752,18 @@ fn scope_sync_commit_to_merge(
     // modifications is left on disk and reported instead.
     let mut deleted: HashSet<String> = HashSet::new();
     if let Some(bh) = branch_head {
-        let branch_manifest = repo
+        let branch_commit = repo
             .get_commit(bh)?
-            .and_then(|c| repo.get_manifest(&c.manifest_hash).ok().flatten())
-            .unwrap_or_else(Manifest::empty);
+            .ok_or_else(|| OakError::IncompleteCommitData {
+                context: format!("branch head for '{branch_name}'"),
+                missing: bh.short().to_string(),
+            })?;
+        let branch_manifest = super::merge::manifest_for_commit_or_unavailable(
+            repo,
+            &branch_commit,
+            branch_name,
+            parent_name,
+        )?;
         for entry in &branch_manifest.entries {
             if final_paths.contains(entry.path.as_str()) {
                 continue;
@@ -711,33 +848,25 @@ pub fn sync_abort(path: &Path) -> Result<()> {
         return Err(OakError::MergeFailed("No sync in progress.".to_string()));
     }
 
-    // Read sync state to get the current branch name
-    let sync_head_content = fs::read_to_string(&sync_head_path)?;
-    let mut lines = sync_head_content.lines();
-    let _parent_name = lines.next();
-    let branch_name = lines
-        .next()
-        .ok_or_else(|| OakError::MergeFailed("corrupt SYNC_HEAD".to_string()))?
-        .to_string();
+    let sync_state_path = root.join(".oak/SYNC_STATE");
+    let restore_status = super::merge::abort_recorded_merge_state(
+        &lock,
+        root,
+        &repo,
+        &sync_head_path,
+        &sync_msg_path,
+        &sync_state_path,
+    );
 
-    // Reset working directory to the current branch's HEAD
-    let head_hash = repo.get_branch_head(&branch_name)?;
-    if let Some(ref h) = head_hash {
-        let commit = repo
-            .get_commit(h)?
-            .ok_or_else(|| OakError::CommitNotFound(h.to_string()))?;
-        let manifest = repo
-            .get_manifest(&commit.manifest_hash)?
-            .unwrap_or_else(Manifest::empty);
-        crate::commands::reset::reset_to_manifest(&lock, root, &repo, &manifest)?;
+    if restore_status == super::merge::AbortRestoreStatus::Restored {
+        output::success("Sync aborted, working directory restored");
+    } else if restore_status == super::merge::AbortRestoreStatus::PartiallyRestored {
+        output::success(
+            "Sync aborted; working directory partially restored and untracked files preserved",
+        );
+    } else {
+        output::success("Sync aborted; working directory left unchanged");
     }
-
-    // Clean up sync state files
-    fs::remove_file(&sync_head_path).ok();
-    fs::remove_file(&sync_msg_path).ok();
-    fs::remove_file(root.join(".oak/SYNC_STATE")).ok();
-
-    output::success("Sync aborted, working directory restored");
 
     Ok(())
 }
@@ -917,10 +1046,16 @@ pub(crate) async fn prepare_reparent(
     // the parent-sync phase, so a file's merge identity can't drift.
     let ours_commit = repo
         .get_commit(&old_tip)?
-        .ok_or_else(|| OakError::CommitNotFound(old_tip.to_string()))?;
-    let ours = repo
-        .get_manifest(&ours_commit.manifest_hash)?
-        .unwrap_or_else(Manifest::empty);
+        .ok_or_else(|| OakError::IncompleteCommitData {
+            context: format!("branch tip for '{branch_name}' before reparenting"),
+            missing: old_tip.short().to_string(),
+        })?;
+    let ours = super::merge::manifest_for_commit_or_unavailable(
+        repo,
+        &ours_commit,
+        branch_name,
+        oak_core::DEFAULT_BRANCH,
+    )?;
     let base = super::merge::find_lca_manifest_with_parent(
         repo,
         branch_name,
@@ -1114,6 +1249,53 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
     // found" during materialization.
     let local_head = repo.get_branch_head(parent_name)?;
     if local_head.as_ref() == Some(&head_hash) && parent_snapshot_is_hydrated(repo, &head_hash)? {
+        let local_commit =
+            repo.get_commit(&head_hash)?
+                .ok_or_else(|| OakError::IncompleteCommitData {
+                    context: format!("parent head for '{parent_name}'"),
+                    missing: head_hash.short().to_string(),
+                })?;
+        let local_parent = local_commit.parent_hash.clone();
+        let local_merge_parent = local_commit.merge_parent_hash.clone();
+        let parentless_head_with_other_main_commits = local_parent.is_none()
+            && local_merge_parent.is_none()
+            && repo
+                .get_commits_for_branch(parent_name)?
+                .into_iter()
+                .any(|commit| commit.hash != head_hash);
+        if parentless_head_with_other_main_commits
+            || local_ancestry_has_missing_edges(
+                repo,
+                [local_parent.clone(), local_merge_parent.clone()],
+            )?
+        {
+            let head_meta = fetch_commit_metadata(
+                &client,
+                &remote,
+                &owner,
+                &repo_name,
+                &head_hash,
+                api_key.as_deref(),
+            )
+            .await;
+            let report = backfill_parent_ancestor_chain(
+                repo,
+                &client,
+                &remote,
+                &owner,
+                &repo_name,
+                parent_name,
+                vec![
+                    local_parent,
+                    local_merge_parent,
+                    head_meta.parent_hash,
+                    head_meta.merge_parent_hash,
+                ],
+                api_key.as_deref(),
+            )
+            .await?;
+            report_parent_backfill(parent_name, &report);
+        }
         reconcile_synthetic_main(repo, &head_hash)?;
         ensure_branch_row(repo, parent_name)?;
         record_parent_checked(repo, parent_name);
@@ -1200,13 +1382,14 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
     //    Storing a row under the server's hash with placeholder metadata breaks
     //    the content-addressed invariant and corrupts later ancestry walks.
     let head_parent = meta.parent_hash.clone();
-    let files = if meta.files.is_empty() {
+    let head_merge_parent = meta.merge_parent_hash.clone();
+    let files = if let Some(files) = meta.files {
+        files
+    } else {
         // Best effort only: fetch paths prefer server-provided file rows.
         // The manifest diff can only succeed when both sides are already
         // local; otherwise it returns empty rather than inventing changes.
         files_for_remote_commit(repo, head_parent.as_ref(), &head_manifest_hash)?
-    } else {
-        meta.files
     };
     let author = meta.author.ok_or_else(|| {
         OakError::Server("remote commit metadata omitted author for parent head".to_string())
@@ -1233,69 +1416,97 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
     repo.store_commit(&commit)?;
 
     // 6b. Backfill the parent commit chain.
-    //
-    // Step 6 synthesizes *only* the parent's head. Without its ancestors the
-    // local `main` history is a single disconnected node, so the LCA finder
-    // (which walks `parent_hash` pointers via `repo.get_commit`) can't bridge
-    // from main's head back to a feature branch's fork point — the walk dies
-    // at the first missing commit. The LCA then collapses to an empty
-    // manifest and every changed file becomes a whole-file conflict (the
-    // reported "37 conflicts on a clean tree" bug). Walk down `parent_hash`,
-    // synthesizing a faithful row per ancestor, until we reach a commit
-    // already stored locally (typically the branch's fork point, whose
-    // manifest the LCA finder then returns) or the chain ends.
-    //
-    // Rows are content-addressed: each synthesized row keeps the server's
-    // hash and is filled from the server's `parent_hash` / `manifest_hash` /
-    // author / message / timestamp so it stays consistent with its own hash.
-    // We do *not* fetch each ancestor's manifest object — the LCA finder only
-    // loads the manifest of the LCA commit itself (already stored as the fork
-    // point), and intermediate rows are needed only for ancestry traversal.
-    //
-    // `MAX_CHAIN_BACKFILL` bounds the walk against a pathological history; a
-    // metadata-fetch miss (older server, network error, or a commit whose
-    // `manifest_hash` the server didn't return) stops the walk rather than
-    // storing an inconsistent row — strictly no worse than the pre-fix state.
+    let report = backfill_parent_ancestor_chain(
+        repo,
+        &client,
+        &remote,
+        &owner,
+        &repo_name,
+        parent_name,
+        vec![head_parent, head_merge_parent],
+        api_key.as_deref(),
+    )
+    .await?;
+    report_parent_backfill(parent_name, &report);
+
+    // 6c. Reconcile swap (Invariant 1): a local synthetic `main` commit
+    //     whose manifest equals this canonical head's is the same snapshot
+    //     under a non-canonical identity. Repoint anything still anchored
+    //     on it (branch heads, HEAD) to the canonical hash. The synthetic
+    //     rows themselves are kept — commits are never deleted.
+    reconcile_synthetic_main(repo, &head_hash)?;
+
+    // 7. Branch row + head pointer.
+    ensure_branch_row(repo, parent_name)?;
+    repo.set_branch_head(parent_name, &head_hash)?;
+    record_parent_checked(repo, parent_name);
+
+    Ok(Some(head_hash))
+}
+
+/// Backfill missing ancestor rows for a server-only parent branch.
+///
+/// Fetching a parent head without its ancestors leaves the LCA walk unable to
+/// connect that head back to a local fork point. This helper stores faithful
+/// content-addressed rows for any missing parent or merge-parent edge the
+/// server can describe. It intentionally does not invent placeholder rows: if
+/// the server omits fields required by the commit hash, the remaining gap stays
+/// missing and the merge path reports `IncompleteAncestry` instead of
+/// fabricating a base.
+async fn backfill_parent_ancestor_chain(
+    repo: &dyn Repository,
+    client: &reqwest::Client,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    parent_name: &str,
+    roots: Vec<Option<Hash>>,
+    api_key: Option<&str>,
+) -> Result<BackfillReport> {
     const MAX_CHAIN_BACKFILL: usize = 100_000;
-    let mut next = head_parent;
-    let mut backfilled = 0usize;
-    while let Some(ancestor_hash) = next {
-        if backfilled >= MAX_CHAIN_BACKFILL {
+
+    let mut queue = std::collections::VecDeque::new();
+    for root in roots.into_iter().flatten() {
+        queue.push_back(root);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut report = BackfillReport::default();
+
+    while let Some(ancestor_hash) = queue.pop_front() {
+        if report.linked >= MAX_CHAIN_BACKFILL {
+            report.incomplete = true;
             break;
+        }
+        if !seen.insert(ancestor_hash.to_string()) {
+            continue;
         }
         // Reaching history we already have means the chain is connected from
         // here on — its ancestors were stored by an earlier clone/pull.
         if repo.get_commit(&ancestor_hash)?.is_some() {
-            break;
+            continue;
         }
-        let ameta = fetch_commit_metadata(
-            &client,
-            &remote,
-            &owner,
-            &repo_name,
-            &ancestor_hash,
-            api_key.as_deref(),
-        )
-        .await;
+        let ameta =
+            fetch_commit_metadata(client, remote, owner, repo_name, &ancestor_hash, api_key).await;
         // Without the server's manifest_hash we can't store a faithful row
-        // (the commit's hash derives from it); stop rather than corrupt the
-        // chain with a placeholder.
+        // (the commit's hash derives from it); stop this edge rather than
+        // corrupting the chain with a placeholder.
         let Some(ancestor_manifest_hash) = ameta.manifest_hash else {
-            break;
+            report.incomplete = true;
+            continue;
         };
         let ancestor_parent = ameta.parent_hash.clone();
-        let files = if ameta.files.is_empty() {
-            // Ancestor backfill does not fetch ancestor tree objects, so this
-            // is only a conservative local-history fallback.
-            files_for_remote_commit(repo, ancestor_parent.as_ref(), &ancestor_manifest_hash)?
-        } else {
-            ameta.files
+        let ancestor_merge_parent = ameta.merge_parent_hash.clone();
+        let Some(files) = ameta.files else {
+            report.incomplete = true;
+            continue;
         };
         let Some(author) = ameta.author else {
-            break;
+            report.incomplete = true;
+            continue;
         };
         let Some(timestamp) = ameta.timestamp else {
-            break;
+            report.incomplete = true;
+            continue;
         };
         let ancestor_commit = Commit::with_timestamp(
             parent_name.to_string(),
@@ -1314,28 +1525,35 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
             )));
         }
         repo.store_commit(&ancestor_commit)?;
-        backfilled += 1;
-        next = ancestor_parent;
+        report.linked += 1;
+        queue.extend(
+            [ancestor_parent, ancestor_merge_parent]
+                .into_iter()
+                .flatten(),
+        );
     }
-    if backfilled > 0 {
+
+    Ok(report)
+}
+
+#[derive(Default)]
+struct BackfillReport {
+    linked: usize,
+    incomplete: bool,
+}
+
+fn report_parent_backfill(parent_name: &str, report: &BackfillReport) {
+    if report.linked > 0 {
         output::info(&format!(
-            "  linked {backfilled} ancestor commit(s) of '{parent_name}'"
+            "  linked {} ancestor commit(s) of '{parent_name}'",
+            report.linked
         ));
     }
-
-    // 6c. Reconcile swap (Invariant 1): a local synthetic `main` commit
-    //     whose manifest equals this canonical head's is the same snapshot
-    //     under a non-canonical identity. Repoint anything still anchored
-    //     on it (branch heads, HEAD) to the canonical hash. The synthetic
-    //     rows themselves are kept — commits are never deleted.
-    reconcile_synthetic_main(repo, &head_hash)?;
-
-    // 7. Branch row + head pointer.
-    ensure_branch_row(repo, parent_name)?;
-    repo.set_branch_head(parent_name, &head_hash)?;
-    record_parent_checked(repo, parent_name);
-
-    Ok(Some(head_hash))
+    if report.incomplete {
+        output::warning(&format!(
+            "Parent ancestry for '{parent_name}' is still incomplete; run 'oak pull --force' if a merge reports incomplete ancestry."
+        ));
+    }
 }
 
 fn parent_snapshot_is_hydrated(repo: &dyn Repository, head: &Hash) -> Result<bool> {
@@ -1351,6 +1569,38 @@ fn parent_snapshot_is_hydrated(repo: &dyn Repository, head: &Hash) -> Result<boo
         }
     }
     Ok(true)
+}
+
+fn local_ancestry_has_missing_edges(
+    repo: &dyn Repository,
+    roots: impl IntoIterator<Item = Option<Hash>>,
+) -> Result<bool> {
+    const MAX_LOCAL_ANCESTRY_WALK: usize = 100_000;
+    let mut queue = std::collections::VecDeque::new();
+    for root in roots.into_iter().flatten() {
+        queue.push_back(root);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut walked = 0usize;
+    while let Some(hash) = queue.pop_front() {
+        if !seen.insert(hash.to_string()) {
+            continue;
+        }
+        if walked >= MAX_LOCAL_ANCESTRY_WALK {
+            return Ok(true);
+        }
+        walked += 1;
+        let Some(commit) = repo.get_commit(&hash)? else {
+            return Ok(true);
+        };
+        if let Some(parent) = commit.parent_hash {
+            queue.push_back(parent);
+        }
+        if let Some(merge_parent) = commit.merge_parent_hash {
+            queue.push_back(merge_parent);
+        }
+    }
+    Ok(false)
 }
 
 /// Flatten a commit's tree objects (as shipped by `/commits/info`) into flat
@@ -1525,8 +1775,7 @@ struct CommitInfoEntry {
     message: Option<String>,
     #[serde(default)]
     timestamp: Option<String>,
-    #[serde(default)]
-    files: Vec<oak_core::protocol::FileChangeData>,
+    files: Option<Vec<oak_core::protocol::FileChangeData>>,
 }
 
 /// Subset of a commit's server-side metadata used to synthesize a
@@ -1544,7 +1793,7 @@ struct RemoteCommitMeta {
     author: Option<String>,
     message: Option<String>,
     timestamp: Option<chrono::DateTime<chrono::Utc>>,
-    files: Vec<FileChange>,
+    files: Option<Vec<FileChange>>,
     /// Tree objects for the commit, when the server shipped them with
     /// `/commits/info`. Storing these (instead of re-walking the `tree`
     /// endpoint) preserves file modes and — critically — makes the local
@@ -1594,7 +1843,9 @@ async fn fetch_commit_metadata(
         Some(e) => e,
         None => return RemoteCommitMeta::default(),
     };
-    let files = entry.files.into_iter().map(file_change_from_wire).collect();
+    let files = entry
+        .files
+        .map(|files| files.into_iter().map(file_change_from_wire).collect());
     RemoteCommitMeta {
         parent_hash: entry.parent_hash.map(Hash),
         merge_parent_hash: entry.merge_parent_hash.map(Hash),
@@ -1652,6 +1903,15 @@ mod canonical_main_tests {
         repo
     }
 
+    fn open_linked_worktree_repo(temp: &TempDir, remote: &str) -> SqliteRepository {
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+        repo.set_metadata(MetadataKey::RemoteUrl, remote).unwrap();
+        repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+        repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+        repo
+    }
+
     /// Real content-addressed tree fixture: root hash + wire-shaped trees.
     fn tree_fixture(
         repo: &SqliteRepository,
@@ -1668,6 +1928,1063 @@ mod canonical_main_tests {
             .map(|t| serde_json::to_value(oak_core::protocol::tree_to_wire(t)).unwrap())
             .collect();
         (root, wire)
+    }
+
+    fn main_commit_with_manifest(
+        manifest_hash: Hash,
+        parent_hash: Option<Hash>,
+        message: &str,
+    ) -> Commit {
+        Commit::with_timestamp(
+            "main".to_string(),
+            parent_hash,
+            None,
+            manifest_hash,
+            "<remote>".to_string(),
+            Some(message.to_string()),
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn commit_info_json(commit: &Commit) -> serde_json::Value {
+        serde_json::json!({
+            "hash": commit.hash.to_string(),
+            "branch_name": "main",
+            "parent_hash": commit.parent_hash.as_ref().map(|h| h.to_string()),
+            "merge_parent_hash": commit.merge_parent_hash.as_ref().map(|h| h.to_string()),
+            "manifest_hash": commit.manifest_hash.to_string(),
+            "author": commit.author.clone(),
+            "message": commit.message.clone(),
+            "timestamp": commit.timestamp.to_rfc3339(),
+            "files": []
+        })
+    }
+
+    async fn mount_main_head(
+        server: &MockServer,
+        head_commit: &Commit,
+        wire_trees: Vec<serde_json::Value>,
+    ) {
+        mount_main_head_with_commits(server, head_commit, vec![head_commit], wire_trees).await;
+    }
+
+    async fn mount_main_head_with_commits(
+        server: &MockServer,
+        head_commit: &Commit,
+        commits: Vec<&Commit>,
+        wire_trees: Vec<serde_json::Value>,
+    ) {
+        let commit_entries: Vec<serde_json::Value> =
+            commits.into_iter().map(commit_info_json).collect();
+        Mock::given(method("GET"))
+            .and(urlpath("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": head_commit.hash.to_string()
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": commit_entries,
+                "trees": wire_trees
+            })))
+            .mount(server)
+            .await;
+    }
+
+    fn seed_empty_topic_at_old_main(repo: &SqliteRepository, worktree: &std::path::Path) -> Hash {
+        let old_blob = repo.put_blob(b"old\n".to_vec()).unwrap();
+        let old_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: old_blob.clone(),
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let old_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                old_manifest,
+                "tester".to_string(),
+                Some("old main".to_string()),
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "tracked.txt".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(old_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &old_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("topic").unwrap();
+        repo.set_branch_head("topic", &old_head).unwrap();
+        repo.set_head(&old_head).unwrap();
+        std::fs::write(worktree.join("tracked.txt"), "old\n").unwrap();
+        old_head
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_reseeds_clean_empty_branch_to_latest_parent_without_conflict() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_worktree_repo(&temp, &server.uri());
+        let old_head = seed_empty_topic_at_old_main(&repo, temp.path());
+
+        let new_blob = repo.put_blob(b"new\n".to_vec()).unwrap();
+        let (new_manifest, wire_trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: new_blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        let parent_commit =
+            main_commit_with_manifest(new_manifest, Some(old_head.clone()), "new main");
+        mount_main_head(&server, &parent_commit, wire_trees).await;
+
+        output::begin_capture();
+        sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri()))
+            .await
+            .expect("empty branch should reseed to latest parent");
+        let captured = output::end_capture();
+
+        assert!(
+            captured.contains("Updated empty branch 'topic' to parent 'main'"),
+            "expected reseed message, got {captured:?}"
+        );
+        assert_eq!(
+            repo.get_branch_head("topic").unwrap(),
+            Some(parent_commit.hash.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(parent_commit.hash.clone()));
+        assert_eq!(repo.count_commits_for_branch("topic").unwrap(), 0);
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "new\n"
+        );
+        assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+        assert!(!temp.path().join(".oak/SYNC_STATE").exists());
+        assert_ne!(repo.get_branch_head("topic").unwrap(), Some(old_head));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_empty_branch_with_untracked_file_fails_without_deleting_it() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_worktree_repo(&temp, &server.uri());
+        let old_head = seed_empty_topic_at_old_main(&repo, temp.path());
+        std::fs::write(temp.path().join("untracked.txt"), "keep me\n").unwrap();
+
+        let new_blob = repo.put_blob(b"new\n".to_vec()).unwrap();
+        let (new_manifest, wire_trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: new_blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        let parent_commit =
+            main_commit_with_manifest(new_manifest, Some(old_head.clone()), "new main");
+        mount_main_head(&server, &parent_commit, wire_trees).await;
+
+        output::begin_capture();
+        let err = match sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri()))
+            .await
+        {
+            Ok(_) => panic!("untracked file must block empty branch reseed"),
+            Err(err) => err,
+        };
+        let _ = output::end_capture();
+
+        assert!(
+            matches!(err, OakError::DirtyWorkingTree(ref msg) if msg.contains("has no commits")),
+            "expected dirty empty-branch error, got {err:?}"
+        );
+        assert_eq!(
+            repo.get_branch_head("topic").unwrap(),
+            Some(old_head.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(old_head));
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("untracked.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+        assert!(!temp.path().join(".oak/SYNC_STATE").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_empty_branch_reseed_preserves_ignored_untracked_files() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_worktree_repo(&temp, &server.uri());
+        let old_head = seed_empty_topic_at_old_main(&repo, temp.path());
+        std::fs::write(temp.path().join(".DS_Store"), "ignore me\n").unwrap();
+
+        let (parent_manifest, wire_trees) = tree_fixture(&repo, Vec::new());
+        let parent_commit =
+            main_commit_with_manifest(parent_manifest, Some(old_head.clone()), "empty parent");
+        mount_main_head(&server, &parent_commit, wire_trees).await;
+
+        output::begin_capture();
+        sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri()))
+            .await
+            .expect("ignored untracked files must not block or be deleted by reseed");
+        let _ = output::end_capture();
+
+        assert_eq!(
+            repo.get_branch_head("topic").unwrap(),
+            Some(parent_commit.hash.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(parent_commit.hash));
+        assert!(
+            !temp.path().join("tracked.txt").exists(),
+            "tracked file removed by parent should be deleted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join(".DS_Store")).unwrap(),
+            "ignore me\n",
+            "ignored untracked file should be structurally preserved"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_reseeds_headless_empty_branch_to_latest_parent() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_worktree_repo(&temp, &server.uri());
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("topic").unwrap();
+
+        let parent_blob = repo.put_blob(b"parent\n".to_vec()).unwrap();
+        let (parent_manifest, wire_trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: parent_blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        let parent_commit = main_commit_with_manifest(parent_manifest, None, "parent");
+        mount_main_head(&server, &parent_commit, wire_trees).await;
+
+        output::begin_capture();
+        sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri()))
+            .await
+            .expect("headless empty branch should seed from parent");
+        let _ = output::end_capture();
+
+        assert_eq!(
+            repo.get_branch_head("topic").unwrap(),
+            Some(parent_commit.hash.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(parent_commit.hash));
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "parent\n"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_zero_count_branch_does_not_reseed_foreign_branch_work() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_worktree_repo(&temp, &server.uri());
+
+        let foreign_blob = repo.put_blob(b"foreign\n".to_vec()).unwrap();
+        let foreign_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: foreign_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let foreign_head = repo
+            .put_commit(
+                "other".to_string(),
+                None,
+                None,
+                foreign_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("topic").unwrap();
+        repo.set_branch_head("topic", &foreign_head).unwrap();
+        repo.set_head(&foreign_head).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "foreign\n").unwrap();
+
+        let parent_blob = repo.put_blob(b"parent\n".to_vec()).unwrap();
+        let (parent_manifest, wire_trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: parent_blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        let parent_commit = main_commit_with_manifest(parent_manifest, None, "parent");
+        mount_main_head(&server, &parent_commit, wire_trees).await;
+
+        output::begin_capture();
+        let err = match sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri()))
+            .await
+        {
+            Ok(_) => panic!("foreign branch work must not be silently reseeded away"),
+            Err(err) => err,
+        };
+        let _ = output::end_capture();
+
+        assert!(
+            matches!(err, OakError::IncompleteAncestry { .. }),
+            "expected fail-closed ancestry error, got {err:?}"
+        );
+        assert_eq!(repo.get_branch_head("topic").unwrap(), Some(foreign_head));
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "foreign\n"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_zero_count_branch_with_missing_head_fails_without_reseed() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_worktree_repo(&temp, &server.uri());
+
+        let missing_head = Hash("56".repeat(32));
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("topic").unwrap();
+        repo.set_foreign_keys(false).unwrap();
+        repo.set_branch_head("topic", &missing_head).unwrap();
+        repo.set_foreign_keys(true).unwrap();
+        repo.set_head(&missing_head).unwrap();
+
+        let parent_blob = repo.put_blob(b"parent\n".to_vec()).unwrap();
+        let (parent_manifest, wire_trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: parent_blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        let parent_commit = main_commit_with_manifest(parent_manifest, None, "parent");
+        mount_main_head(&server, &parent_commit, wire_trees).await;
+
+        output::begin_capture();
+        let err = match sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri()))
+            .await
+        {
+            Ok(_) => panic!("missing branch head row must fail closed"),
+            Err(err) => err,
+        };
+        let _ = output::end_capture();
+
+        assert!(
+            matches!(
+                err,
+                OakError::IncompleteAncestry {
+                    ref left,
+                    ref right,
+                    ref missing
+                } if left == "topic" && right == "main" && missing.contains(missing_head.short())
+            ),
+            "expected typed missing-head ancestry error, got {err:?}"
+        );
+        assert_eq!(
+            repo.get_branch_head("topic").unwrap(),
+            Some(missing_head.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(missing_head));
+        assert!(!temp.path().join("tracked.txt").exists());
+        assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+        assert!(!temp.path().join(".oak/SYNC_STATE").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_real_branch_work_fails_closed_on_incomplete_parent_ancestry() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_worktree_repo(&temp, &server.uri());
+        let old_head = seed_empty_topic_at_old_main(&repo, temp.path());
+
+        let work_blob = repo.put_blob(b"work\n".to_vec()).unwrap();
+        let work_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: work_blob.clone(),
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let topic_head = repo
+            .put_commit(
+                "topic".to_string(),
+                Some(old_head),
+                None,
+                work_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "tracked.txt".to_string(),
+                    change_type: oak_core::ChangeType::Modified,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(work_blob.clone()),
+                    old_path: None,
+                    old_mode: Some(FileMode::Regular),
+                    new_mode: Some(FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.set_branch_head("topic", &topic_head).unwrap();
+        repo.set_head(&topic_head).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "work\n").unwrap();
+
+        let parent_blob = repo.put_blob(b"parent\n".to_vec()).unwrap();
+        let (parent_manifest, wire_trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: parent_blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        let missing_parent = Hash("34".repeat(32));
+        let parent_commit =
+            main_commit_with_manifest(parent_manifest, Some(missing_parent), "parent moved");
+        mount_main_head(&server, &parent_commit, wire_trees).await;
+
+        output::begin_capture();
+        let err = match sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri()))
+            .await
+        {
+            Ok(_) => panic!("real branch work must fail closed when parent ancestry is incomplete"),
+            Err(err) => err,
+        };
+        let _ = output::end_capture();
+
+        assert!(
+            matches!(err, OakError::IncompleteAncestry { .. }),
+            "expected incomplete ancestry error, got {err:?}"
+        );
+        assert_eq!(
+            repo.get_branch_head("topic").unwrap(),
+            Some(topic_head.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(topic_head));
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "work\n"
+        );
+        assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+        assert!(!temp.path().join(".oak/SYNC_STATE").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_real_branch_work_fails_closed_when_parent_manifest_is_missing() {
+        let temp = TempDir::new().unwrap();
+        let repo = open_linked_worktree_repo(&temp, "http://unused.example");
+
+        let missing_parent_manifest = Hash("78".repeat(32));
+        let parent_commit = Commit::with_timestamp(
+            "parent".to_string(),
+            None,
+            None,
+            missing_parent_manifest.clone(),
+            "tester".to_string(),
+            None,
+            Vec::new(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let parent_head = parent_commit.hash.clone();
+        repo.store_commit(&parent_commit).unwrap();
+        repo.store_branch(&oak_core::Branch::new("parent".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("parent", &parent_head).unwrap();
+
+        let work_blob = repo.put_blob(b"work\n".to_vec()).unwrap();
+        let work_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: work_blob.clone(),
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let topic_head = repo
+            .put_commit(
+                "topic".to_string(),
+                None,
+                None,
+                work_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "tracked.txt".to_string(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(work_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".to_string(),
+            None,
+            Some("parent".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("topic").unwrap();
+        repo.set_branch_head("topic", &topic_head).unwrap();
+        repo.set_head(&topic_head).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "work\n").unwrap();
+
+        output::begin_capture();
+        let err = match sync_from_parent_for_pull(temp.path(), Some("topic"), None).await {
+            Ok(_) => panic!("missing parent manifest must fail closed"),
+            Err(err) => err,
+        };
+        let _ = output::end_capture();
+
+        assert!(
+            matches!(
+                err,
+                OakError::IncompleteManifestData {
+                    ref left,
+                    ref right,
+                    ref missing
+                } if left == "topic" && right == "parent" && missing.contains(missing_parent_manifest.short())
+            ),
+            "expected typed missing-manifest error, got {err:?}"
+        );
+        assert_eq!(repo.get_branch_head("topic").unwrap(), Some(topic_head));
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "work\n"
+        );
+        assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+        assert!(!temp.path().join(".oak/SYNC_STATE").exists());
+    }
+
+    #[test]
+    fn sync_continue_fails_closed_when_recorded_merge_manifest_is_missing() {
+        let temp = TempDir::new().unwrap();
+        let repo = open_linked_worktree_repo(&temp, "http://unused.example");
+
+        let blob = repo.put_blob(b"work\n".to_vec()).unwrap();
+        let manifest_hash = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let topic_head = repo
+            .put_commit(
+                "topic".to_string(),
+                None,
+                None,
+                manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".to_string(),
+            None,
+            Some("parent".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("topic").unwrap();
+        repo.set_branch_head("topic", &topic_head).unwrap();
+        repo.set_head(&topic_head).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "work\n").unwrap();
+
+        let missing_merged_manifest = Hash("91".repeat(32));
+        std::fs::write(
+            temp.path().join(".oak/SYNC_HEAD"),
+            format!("parent\ntopic\n{}\n", topic_head),
+        )
+        .unwrap();
+        std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
+        std::fs::write(
+            temp.path().join(".oak/SYNC_STATE"),
+            serde_json::to_string(&SyncState {
+                merged_manifest_hash: missing_merged_manifest.to_string(),
+                conflict_paths: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        output::begin_capture();
+        let err = sync_continue(temp.path()).expect_err("missing recorded manifest must abort");
+        let _ = output::end_capture();
+
+        assert!(
+            matches!(
+                err,
+                OakError::IncompleteManifestData {
+                    ref left,
+                    ref right,
+                    ref missing
+                } if left == "topic" && right == "parent" && missing.contains(missing_merged_manifest.short())
+            ),
+            "expected typed missing-manifest error, got {err:?}"
+        );
+        assert_eq!(repo.get_branch_head("topic").unwrap(), Some(topic_head));
+        assert!(temp.path().join(".oak/SYNC_HEAD").exists());
+        assert!(temp.path().join(".oak/SYNC_STATE").exists());
+    }
+
+    #[test]
+    fn sync_continue_fails_closed_when_sync_state_is_corrupt() {
+        let temp = TempDir::new().unwrap();
+        let repo = open_linked_worktree_repo(&temp, "http://unused.example");
+
+        let blob = repo.put_blob(b"work\n".to_vec()).unwrap();
+        let manifest_hash = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let topic_head = repo
+            .put_commit(
+                "topic".to_string(),
+                None,
+                None,
+                manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".to_string(),
+            None,
+            Some("parent".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("topic").unwrap();
+        repo.set_branch_head("topic", &topic_head).unwrap();
+        repo.set_head(&topic_head).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "work\n").unwrap();
+        std::fs::write(temp.path().join("scratch.txt"), "keep me\n").unwrap();
+
+        std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "parent\ntopic\n").unwrap();
+        std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
+        std::fs::write(temp.path().join(".oak/SYNC_STATE"), "{not json").unwrap();
+
+        output::begin_capture();
+        let err = sync_continue(temp.path()).expect_err("corrupt sync state must fail closed");
+        let _ = output::end_capture();
+
+        assert!(
+            matches!(err, OakError::MergeFailed(ref msg) if msg.contains("invalid sync state")),
+            "expected invalid sync state error, got {err:?}"
+        );
+        assert_eq!(repo.get_branch_head("topic").unwrap(), Some(topic_head));
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("scratch.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert!(temp.path().join(".oak/SYNC_HEAD").exists());
+        assert!(temp.path().join(".oak/SYNC_STATE").exists());
+    }
+
+    #[test]
+    fn sync_abort_preserves_untracked_files_and_removes_recorded_merge_additions() {
+        let temp = TempDir::new().unwrap();
+        let repo = open_linked_worktree_repo(&temp, "http://unused.example");
+
+        let head_blob = repo.put_blob(b"head\n".to_vec()).unwrap();
+        let head_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: head_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let topic_head = repo
+            .put_commit(
+                "topic".to_string(),
+                None,
+                None,
+                head_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".to_string(),
+            None,
+            Some("parent".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("topic").unwrap();
+        repo.set_branch_head("topic", &topic_head).unwrap();
+        repo.set_head(&topic_head).unwrap();
+
+        let merged_blob = repo.put_blob(b"merged\n".to_vec()).unwrap();
+        let parent_added_blob = repo.put_blob(b"from parent\n".to_vec()).unwrap();
+        let merged_manifest = repo
+            .put_manifest(vec![
+                ManifestEntry {
+                    path: "tracked.txt".to_string(),
+                    blob_hash: merged_blob,
+                    mode: FileMode::Regular,
+                },
+                ManifestEntry {
+                    path: "parent-added.txt".to_string(),
+                    blob_hash: parent_added_blob,
+                    mode: FileMode::Regular,
+                },
+            ])
+            .unwrap();
+
+        std::fs::write(temp.path().join("tracked.txt"), "conflicted\n").unwrap();
+        std::fs::write(temp.path().join("parent-added.txt"), "from parent\n").unwrap();
+        std::fs::write(temp.path().join("scratch.txt"), "keep me\n").unwrap();
+        std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "parent\ntopic\n").unwrap();
+        std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
+        std::fs::write(
+            temp.path().join(".oak/SYNC_STATE"),
+            serde_json::to_string(&SyncState {
+                merged_manifest_hash: merged_manifest.to_string(),
+                conflict_paths: vec!["tracked.txt".to_string()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        output::begin_capture();
+        sync_abort(temp.path()).expect("sync abort should restore without deleting scratch files");
+        let _ = output::end_capture();
+
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "head\n"
+        );
+        assert!(
+            !temp.path().join("parent-added.txt").exists(),
+            "tracked sync addition should be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("scratch.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+        assert!(!temp.path().join(".oak/SYNC_STATE").exists());
+    }
+
+    #[test]
+    fn sync_abort_without_head_reports_worktree_left_unchanged() {
+        let temp = TempDir::new().unwrap();
+        let repo = open_linked_worktree_repo(&temp, "http://unused.example");
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".to_string(),
+            None,
+            Some("parent".to_string()),
+        ))
+        .unwrap();
+        repo.set_current_branch("topic").unwrap();
+        std::fs::write(temp.path().join("scratch.txt"), "keep me\n").unwrap();
+        std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "parent\ntopic\n").unwrap();
+        std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
+
+        output::begin_capture();
+        sync_abort(temp.path()).expect("headless sync abort should still clear state");
+        let captured = output::end_capture();
+
+        assert!(
+            captured.contains("working directory left unchanged"),
+            "expected honest unchanged-worktree message, got {captured:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("scratch.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+        assert!(!temp.path().join(".oak/SYNC_MSG").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_backfills_ancestors_when_head_snapshot_already_hydrated() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        let old_blob = repo.put_blob(b"old\n".to_vec()).unwrap();
+        let old_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: old_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let old_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                old_manifest,
+                "tester".to_string(),
+                Some("old main".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        let ancestor_blob = repo.put_blob(b"ancestor\n".to_vec()).unwrap();
+        let ancestor_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: ancestor_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let ancestor_commit =
+            main_commit_with_manifest(ancestor_manifest, Some(old_head), "ancestor main");
+
+        let head_blob = repo.put_blob(b"new\n".to_vec()).unwrap();
+        let (head_manifest, wire_trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: head_blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        let head_commit = main_commit_with_manifest(
+            head_manifest,
+            Some(ancestor_commit.hash.clone()),
+            "new main",
+        );
+        repo.store_commit(&head_commit).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &head_commit.hash).unwrap();
+        assert!(
+            repo.get_commit(&ancestor_commit.hash).unwrap().is_none(),
+            "test setup should leave the parent chain incomplete"
+        );
+
+        mount_main_head_with_commits(
+            &server,
+            &head_commit,
+            vec![&head_commit, &ancestor_commit],
+            wire_trees,
+        )
+        .await;
+
+        output::begin_capture();
+        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
+            .await
+            .expect("hydrated fast path should still repair missing ancestry");
+        let captured = output::end_capture();
+
+        assert_eq!(fetched, Some(head_commit.hash));
+        assert!(
+            repo.get_commit(&ancestor_commit.hash).unwrap().is_some(),
+            "fetch should backfill the missing ancestor row"
+        );
+        assert!(
+            captured.contains("linked 1 ancestor commit(s) of 'main'"),
+            "expected backfill message, got {captured:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_skips_unverifiable_ancestor_without_failing() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        let ancestor_manifest = repo.put_manifest(Vec::new()).unwrap();
+        let ancestor_commit =
+            main_commit_with_manifest(ancestor_manifest, None, "ancestor without files field");
+        let head_manifest = repo.put_manifest(Vec::new()).unwrap();
+        let head_commit =
+            main_commit_with_manifest(head_manifest, Some(ancestor_commit.hash.clone()), "head");
+        repo.store_commit(&head_commit).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &head_commit.hash).unwrap();
+
+        Mock::given(method("GET"))
+            .and(urlpath("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": head_commit.hash.to_string()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [
+                    commit_info_json(&head_commit),
+                    {
+                        "hash": ancestor_commit.hash.to_string(),
+                        "branch_name": "main",
+                        "parent_hash": null,
+                        "merge_parent_hash": null,
+                        "manifest_hash": ancestor_commit.manifest_hash.to_string(),
+                        "author": ancestor_commit.author.clone(),
+                        "message": ancestor_commit.message.clone(),
+                        "timestamp": ancestor_commit.timestamp.to_rfc3339()
+                    }
+                ],
+                "trees": []
+            })))
+            .mount(&server)
+            .await;
+
+        output::begin_capture();
+        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
+            .await
+            .expect("unverifiable ancestor should leave the gap, not abort fetch");
+        let captured = output::end_capture();
+
+        assert_eq!(fetched, Some(head_commit.hash));
+        assert!(
+            repo.get_commit(&ancestor_commit.hash).unwrap().is_none(),
+            "ancestor without file rows must not be stored as canonical"
+        );
+        assert!(
+            !captured.contains("linked"),
+            "should not claim a backfill when no ancestor was stored: {captured:?}"
+        );
+        assert!(
+            captured.contains("Parent ancestry for 'main' is still incomplete"),
+            "should report the remaining ancestry gap: {captured:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_hydrated_complete_chain_skips_commit_info_request() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        let root_blob = repo.put_blob(b"root\n".to_vec()).unwrap();
+        let root_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: root_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let root_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                root_manifest,
+                "tester".to_string(),
+                Some("root main".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        let head_blob = repo.put_blob(b"head\n".to_vec()).unwrap();
+        let head_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: head_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let head = repo
+            .put_commit(
+                "main".to_string(),
+                Some(root_head),
+                None,
+                head_manifest,
+                "tester".to_string(),
+                Some("head main".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &head).unwrap();
+
+        Mock::given(method("GET"))
+            .and(urlpath("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": head.to_string()
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
+            .await
+            .expect("complete local chain should not need commit metadata");
+
+        assert_eq!(fetched, Some(head));
     }
 
     /// Invariant 1, canonical path: with `/commits/info` shipping trees, the
