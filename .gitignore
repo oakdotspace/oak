@@ -1,5 +1,8 @@
 # Rust
 /target/
+# Cross-target dir used by oakspace-ci's workers/oak-ci/build-oak.sh to build a
+# linux `oak` for the CI sandbox image (CARGO_TARGET_DIR).
+/target-linux-ci/
 **/*.rs.bk
 
 # Cargo.lock IS tracked — oak ships binary crates and reproducible builds

@@ -268,6 +268,7 @@ pub mod archive;
 pub mod blob_fetch;
 pub mod branch;
 pub mod checkout;
+pub mod ci_fetch;
 pub mod commit;
 pub mod conflict;
 pub mod credentials;
