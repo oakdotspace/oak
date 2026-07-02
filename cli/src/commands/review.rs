@@ -2336,9 +2336,7 @@ fn compute_branch_diff(
         DiffMode::NetMerge => {
             let mut extra_caveats = Vec::new();
             if !comparison.branch_snapshot_available || !comparison.comparison_snapshot_available {
-                extra_caveats.push(format!(
-                    "Branch or against snapshot is incomplete locally; net-merge prediction is unavailable."
-                ));
+                extra_caveats.push("Branch or against snapshot is incomplete locally; net-merge prediction is unavailable.".to_string());
                 return Ok(BranchDiffComputed {
                     changed_file_count: 0,
                     changed_files: Vec::new(),
@@ -2396,7 +2394,7 @@ fn compute_branch_diff(
                 changed_files,
                 identical: Some(identical_files(
                     &prediction.merged_manifest,
-                    &against_manifest,
+                    against_manifest,
                     against,
                 )),
                 lineage_comparison_head: comparison.against_head.clone(),

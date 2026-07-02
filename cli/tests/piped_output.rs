@@ -787,7 +787,10 @@ fn diff_branch_covers_commits_and_dirty_worktree() {
 fn diff_branch_scopes_paths_and_rejects_json() {
     let temp = branch_fixture_repo();
 
-    let text = stdout(&oak(temp.path(), &["diff", "--branch", "--name-only", "src"]));
+    let text = stdout(&oak(
+        temp.path(),
+        &["diff", "--branch", "--name-only", "src"],
+    ));
     assert_eq!(text, "src/a.txt\n", "got: {text}");
 
     // --branch output has no JSON shape yet; agents get `oak branch diff
