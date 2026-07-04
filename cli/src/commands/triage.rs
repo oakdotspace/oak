@@ -438,6 +438,7 @@ fn vcs_merge_safe_from_preview(preview: &MergePreviewJson) -> Option<bool> {
     preview.clean
 }
 
+#[allow(clippy::too_many_arguments)]
 fn contribution_state(
     repo: &dyn Repository,
     branch_commit_count: usize,

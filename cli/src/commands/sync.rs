@@ -288,6 +288,7 @@ pub(crate) async fn sync_from_parent_for_pull(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reseed_empty_branch_from_parent(
     lock: &WorkdirLock,
     repo: &SqliteRepository,
@@ -1453,6 +1454,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
 /// the server omits fields required by the commit hash, the remaining gap stays
 /// missing and the merge path reports `IncompleteAncestry` instead of
 /// fabricating a base.
+#[allow(clippy::too_many_arguments)]
 async fn backfill_parent_ancestor_chain(
     repo: &dyn Repository,
     client: &reqwest::Client,
