@@ -472,9 +472,9 @@ fn file_change_data_to_core(f: &FileChangeData, index: usize) -> Result<FileChan
 /// Convert a wire [`CommitData`] to a core [`Commit`].
 ///
 /// The wire claim is untrusted: validate every hash-position string, validate
-/// commit fields through [`Commit::with_timestamp`], recompute the current Oak
-/// commit hash from canonical fields, and reject any payload whose claimed hash
-/// does not match the recomputed value.
+/// commit fields through [`Commit::rehydrate_verified`], recompute the current
+/// Oak commit hash from canonical fields, and reject any payload whose claimed
+/// hash cannot be reproduced from them.
 pub fn commit_data_to_core(cd: &CommitData) -> Result<Commit, String> {
     let claimed_hash = wire_hash("commit", &cd.hash)?;
     let parent_hash = wire_optional_hash("parent", cd.parent_hash.as_ref())?;
@@ -490,7 +490,12 @@ pub fn commit_data_to_core(cd: &CommitData) -> Result<Commit, String> {
         .map(|(i, f)| file_change_data_to_core(f, i))
         .collect::<Result<_, _>>()?;
 
-    let commit = Commit::with_timestamp(
+    // `rehydrate_verified` (rather than a plain recompute-and-compare)
+    // tolerates microsecond-truncated timestamps on commits that hashed
+    // nanosecond ones — every squash-merge the server stored before
+    // `Commit::new` started truncating. See its docs.
+    Commit::rehydrate_verified(
+        &claimed_hash,
         cd.branch_name.clone(),
         parent_hash,
         merge_parent_hash,
@@ -500,16 +505,7 @@ pub fn commit_data_to_core(cd: &CommitData) -> Result<Commit, String> {
         files,
         timestamp,
     )
-    .map_err(|e| e.to_string())?;
-
-    if commit.hash != claimed_hash {
-        return Err(format!(
-            "commit hash mismatch: peer claimed {}, canonical fields hash to {}",
-            cd.hash, commit.hash
-        ));
-    }
-
-    Ok(commit)
+    .map_err(|e| e.to_string())
 }
 
 /// Convert a core [`Tree`] to wire [`TreeData`].
@@ -691,6 +687,49 @@ mod tests {
         let mut wire = sample_commit();
         wire.hash = "99".repeat(32);
         let err = commit_data_to_core(&wire).expect_err("tampered commit hash must be rejected");
+        assert!(
+            err.contains("commit hash mismatch"),
+            "expected a commit hash mismatch, got: {err}"
+        );
+    }
+
+    /// A commit hashed with a nanosecond timestamp whose stored/wire timestamp
+    /// was truncated to microseconds (Postgres `TIMESTAMPTZ`) must still
+    /// verify — with the lost digits provably recovered, not trusted. Every
+    /// squash-merge the server created before `Commit::new` truncated is in
+    /// this state.
+    #[test]
+    fn commit_data_to_core_recovers_micro_truncated_timestamp() {
+        let nano_ts = chrono::DateTime::parse_from_rfc3339("2026-07-04T08:25:15.778307228Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let commit = Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            Tree::empty_hash(),
+            "tester".to_string(),
+            Some("squash message".to_string()),
+            Vec::new(),
+            nano_ts,
+        )
+        .unwrap();
+
+        let mut wire = commit_to_wire(&commit);
+        // Simulate the microsecond truncation the server's store applied.
+        wire.timestamp = "2026-07-04T08:25:15.778307+00:00".to_string();
+
+        let back = commit_data_to_core(&wire).expect("truncated timestamp must be recovered");
+        assert_eq!(back.hash, commit.hash);
+        // The recovered timestamp is the original nanosecond one, so the
+        // returned commit is exactly self-verifying when re-stored.
+        assert_eq!(back.timestamp, nano_ts);
+
+        // Truncation tolerance must not accept genuinely wrong fields.
+        let mut tampered = commit_to_wire(&commit);
+        tampered.timestamp = "2026-07-04T08:25:15.778307+00:00".to_string();
+        tampered.author = "someone-else".to_string();
+        let err = commit_data_to_core(&tampered).expect_err("tampered fields must be rejected");
         assert!(
             err.contains("commit hash mismatch"),
             "expected a commit hash mismatch, got: {err}"

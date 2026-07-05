@@ -1398,7 +1398,11 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
     let timestamp = meta.timestamp.ok_or_else(|| {
         OakError::Server("remote commit metadata omitted timestamp for parent head".to_string())
     })?;
-    let commit = Commit::with_timestamp(
+    // `rehydrate_verified` proves the metadata reproduces the server's hash,
+    // tolerating the microsecond truncation Postgres applied to commits that
+    // hashed nanosecond timestamps (every pre-truncation squash merge).
+    let commit = Commit::rehydrate_verified(
+        &head_hash,
         parent_name.to_string(),
         meta.parent_hash,
         meta.merge_parent_hash,
@@ -1407,13 +1411,12 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
         meta.message,
         files,
         timestamp,
-    )?;
-    if commit.hash != head_hash {
-        return Err(OakError::InvalidHash(format!(
-            "remote commit hash mismatch: server claimed {}, metadata hashes to {}",
-            head_hash, commit.hash
-        )));
-    }
+    )
+    .map_err(|e| {
+        OakError::InvalidHash(format!(
+            "remote commit metadata for parent head does not reproduce its hash: {e}"
+        ))
+    })?;
     repo.store_commit(&commit)?;
 
     // 6b. Backfill the parent commit chain.
@@ -1510,7 +1513,8 @@ async fn backfill_parent_ancestor_chain(
             report.incomplete = true;
             continue;
         };
-        let ancestor_commit = Commit::with_timestamp(
+        let ancestor_commit = Commit::rehydrate_verified(
+            &ancestor_hash,
             parent_name.to_string(),
             ameta.parent_hash,
             ameta.merge_parent_hash,
@@ -1519,13 +1523,12 @@ async fn backfill_parent_ancestor_chain(
             ameta.message,
             files,
             timestamp,
-        )?;
-        if ancestor_commit.hash != ancestor_hash {
-            return Err(OakError::InvalidHash(format!(
-                "remote ancestor commit hash mismatch: server claimed {}, metadata hashes to {}",
-                ancestor_hash, ancestor_commit.hash
-            )));
-        }
+        )
+        .map_err(|e| {
+            OakError::InvalidHash(format!(
+                "remote ancestor commit metadata does not reproduce its hash: {e}"
+            ))
+        })?;
         repo.store_commit(&ancestor_commit)?;
         report.linked += 1;
         queue.extend(

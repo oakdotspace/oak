@@ -560,7 +560,16 @@ pub struct Commit {
 }
 
 impl Commit {
-    /// Create a new commit, computing the hash
+    /// Create a new commit, computing the hash.
+    ///
+    /// The timestamp is truncated to microsecond precision before hashing.
+    /// The hash preimage embeds `timestamp.to_rfc3339()`, and the
+    /// lowest-precision store a commit row must survive is the server's
+    /// Postgres `TIMESTAMPTZ` (microseconds) — a nanosecond-precision
+    /// timestamp (Linux `Utc::now()`) would hash all nine digits, get
+    /// truncated on store, and leave a row that can never reproduce its own
+    /// hash. See [`Commit::rehydrate_verified`] for how already-stored
+    /// nanosecond-hashed commits are still verified.
     pub fn new(
         branch_name: String,
         parent_hash: Option<Hash>,
@@ -578,7 +587,7 @@ impl Commit {
             author,
             message,
             files,
-            Utc::now(),
+            truncate_to_micros(Utc::now()),
         )
     }
 
@@ -636,6 +645,99 @@ impl Commit {
             files,
         })
     }
+
+    /// Reconstruct a commit from stored/wire fields, verifying that the
+    /// fields reproduce `claimed_hash` — with tolerance for
+    /// microsecond-truncated timestamps.
+    ///
+    /// Server-side Postgres stores commit timestamps as `TIMESTAMPTZ`
+    /// (microsecond precision), but every commit created on a
+    /// nanosecond-resolution clock before [`Commit::new`] started truncating
+    /// (every squash-merge the Linux server ever made) hashed all nine
+    /// subsecond digits into its preimage. The stored row therefore can't
+    /// reproduce its own hash from its own fields.
+    ///
+    /// When the exact fields don't reproduce `claimed_hash` and the
+    /// timestamp carries no sub-microsecond digits, this restores each
+    /// possible lost nanosecond tail (`1..=999`) and accepts the one that
+    /// reproduces the claimed hash — recovering, not trusting, the original
+    /// preimage: a match proves the fields are byte-identical to what was
+    /// hashed, minus precision the store dropped. The returned commit
+    /// carries the recovered timestamp, so re-storing it locally yields an
+    /// exactly self-verifying row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rehydrate_verified(
+        claimed_hash: &Hash,
+        branch_name: String,
+        parent_hash: Option<Hash>,
+        merge_parent_hash: Option<Hash>,
+        manifest_hash: Hash,
+        author: String,
+        message: Option<String>,
+        files: Vec<FileChange>,
+        timestamp: DateTime<Utc>,
+    ) -> Result<Self> {
+        validate_commit_field("branch name", &branch_name)?;
+        validate_commit_field("author", &author)?;
+
+        let fields = hash_format::CommitFields {
+            branch_name: &branch_name,
+            parent_hash: parent_hash.as_ref(),
+            merge_parent_hash: merge_parent_hash.as_ref(),
+            manifest_hash: &manifest_hash,
+            author: &author,
+            message: message.as_deref(),
+            timestamp: &timestamp,
+            files: &files,
+        };
+        let exact = hash_format::hash_commit(hash_format::HashFormat::V1, &fields);
+
+        let verified_timestamp = if &exact == claimed_hash {
+            Some(timestamp)
+        } else if timestamp.timestamp_subsec_nanos().is_multiple_of(1_000) {
+            // Microsecond-precision timestamp: try restoring a truncated
+            // nanosecond tail. ~1000 BLAKE3 hashes of a few hundred bytes —
+            // well under a millisecond, and only on the mismatch path.
+            (1..1_000).find_map(|tail| {
+                let candidate = timestamp + chrono::Duration::nanoseconds(tail);
+                let hash = hash_format::hash_commit(
+                    hash_format::HashFormat::V1,
+                    &hash_format::CommitFields {
+                        timestamp: &candidate,
+                        ..fields
+                    },
+                );
+                (&hash == claimed_hash).then_some(candidate)
+            })
+        } else {
+            None
+        };
+
+        let Some(timestamp) = verified_timestamp else {
+            return Err(OakError::InvalidHash(format!(
+                "commit hash mismatch: peer claimed {claimed_hash}, canonical fields hash to {exact}"
+            )));
+        };
+
+        Ok(Commit {
+            hash: claimed_hash.clone(),
+            branch_name,
+            parent_hash,
+            merge_parent_hash,
+            manifest_hash,
+            author,
+            message,
+            timestamp,
+            files,
+        })
+    }
+}
+
+/// Truncate a timestamp to microsecond precision — the precision of the
+/// lowest-fidelity store a commit row must survive (Postgres `TIMESTAMPTZ`).
+/// Hash preimages must only ever embed timestamps every store can reproduce.
+pub fn truncate_to_micros(ts: DateTime<Utc>) -> DateTime<Utc> {
+    ts - chrono::Duration::nanoseconds((ts.timestamp_subsec_nanos() % 1_000) as i64)
 }
 
 /// Reject control characters in a commit-hash preimage field. The preimage is

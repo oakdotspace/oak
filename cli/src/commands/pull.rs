@@ -1066,6 +1066,41 @@ fn ensure_commit_present(repo: &SqliteRepository, hash: &Hash, context: &str) ->
     )))
 }
 
+/// Resolve the server-advertised response head to one whose commit is
+/// actually present locally after staging. Servers predating the
+/// branch-scoped head fix report the repo-global head (main's tip) even for
+/// branch-scoped pulls; a branch pull never ships that commit (typical
+/// trigger: the branch was squash-merged elsewhere, so main's tip is the
+/// squash commit), and adopting it would publish a dangling ref. Fall back
+/// to the newest commit the response actually shipped for the branch, or to
+/// no advance at all — the parent-sync phase of `oak pull` converges the
+/// branch with main afterwards.
+fn resolve_response_head(
+    repo: &SqliteRepository,
+    advertised: Option<(String, Hash)>,
+    branch_heads_seen: &std::collections::HashMap<String, Hash>,
+) -> Result<Option<(String, Hash)>> {
+    let Some((branch, head)) = advertised else {
+        return Ok(None);
+    };
+    if repo.get_commit(&head)?.is_some() {
+        return Ok(Some((branch, head)));
+    }
+    let fallback = branch_heads_seen.get(&branch).cloned();
+    if let Some(ref fb) = fallback {
+        // Commits were shipped but the advertised head wasn't among them —
+        // possibly a truncated response. Publishing the newest shipped
+        // commit is consistent; flag the oddity instead of dead-ending.
+        output::warning(&format!(
+            "server advertised head {} for branch '{}' without shipping it; staying at {}",
+            head.short(),
+            branch,
+            fb.short()
+        ));
+    }
+    Ok(fallback.map(|h| (branch, h)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_pull_refs(
     repo: &SqliteRepository,
@@ -1074,6 +1109,7 @@ fn publish_pull_refs(
     local_head: Option<&Hash>,
     force: bool,
     branch_heads_seen: &std::collections::HashMap<String, Hash>,
+    response_head: Option<&(String, Hash)>,
     new_head: Option<&Hash>,
     last_rename_id: i64,
 ) -> Result<PullRefPublication> {
@@ -1083,7 +1119,6 @@ fn publish_pull_refs(
 
     let (renames_applied, highest_rename_id) =
         apply_pull_renames(repo, &pull_resp.renames, last_rename_id)?;
-    let response_head = response_head_for_branch(pull_resp, branch_name)?;
 
     if let Some(br_data) = &pull_resp.branch {
         let br = branch_from_pull_data(br_data)?;
@@ -1126,7 +1161,6 @@ fn publish_pull_refs(
     if force {
         if let (Some(branch), Some(old_tip)) = (branch_name, local_head) {
             let new_branch_head = response_head
-                .as_ref()
                 .filter(|(name, _)| name == branch)
                 .map(|(_, head)| head)
                 .or_else(|| branch_heads_seen.get(branch));
@@ -1145,7 +1179,7 @@ fn publish_pull_refs(
         repo.set_branch_head(br_name, br_head)?;
     }
 
-    if let Some((branch, head)) = &response_head {
+    if let Some((branch, head)) = response_head {
         ensure_commit_present(repo, head, &format!("response head for branch '{branch}'"))?;
         repo.set_branch_head(branch, head)?;
     }
@@ -1265,9 +1299,8 @@ pub async fn pull_async(
     let response_head = response_head_for_branch(&pull_resp, branch_name)?;
 
     if pull_resp.commits.is_empty() {
-        if let Some((branch, head)) = &response_head {
-            ensure_commit_present(repo, head, &format!("response head for branch '{branch}'"))?;
-        }
+        let response_head =
+            resolve_response_head(repo, response_head, &std::collections::HashMap::new())?;
         let new_head = response_head
             .as_ref()
             .map(|(_, head)| head.clone())
@@ -1279,6 +1312,7 @@ pub async fn pull_async(
             local_head,
             force,
             &std::collections::HashMap::new(),
+            response_head.as_ref(),
             new_head.as_ref(),
             last_rename_id,
         )?;
@@ -1309,9 +1343,7 @@ pub async fn pull_async(
     .await?;
 
     let branch_heads_seen = stage_pull_objects(repo, &pull_resp)?;
-    if let Some((branch, head)) = &response_head {
-        ensure_commit_present(repo, head, &format!("response head for branch '{branch}'"))?;
-    }
+    let response_head = resolve_response_head(repo, response_head, &branch_heads_seen)?;
 
     // Determine the head to advance the current branch / global head to.
     // Prefer the server's explicit response head for the requested branch; if
@@ -1363,6 +1395,7 @@ pub async fn pull_async(
         local_head,
         force,
         &branch_heads_seen,
+        response_head.as_ref(),
         new_head.as_ref(),
         last_rename_id,
     )?;
@@ -1643,8 +1676,8 @@ mod verify_blob_content_tests {
 #[cfg(test)]
 mod pull_ingest_publish_tests {
     use super::{
-        publish_pull_refs, stage_pull_objects, BranchData, BranchRenameData, CommitData,
-        PullResponse,
+        publish_pull_refs, resolve_response_head, stage_pull_objects, BranchData, BranchRenameData,
+        CommitData, PullResponse,
     };
     use oak_core::protocol::{BlobData, FileChangeData};
     use oak_core::{
@@ -1789,6 +1822,7 @@ mod pull_ingest_publish_tests {
             false,
             &std::collections::HashMap::new(),
             None,
+            None,
             0,
         )
         .unwrap_err();
@@ -1820,6 +1854,7 @@ mod pull_ingest_publish_tests {
         };
         let branch_heads_seen =
             std::collections::HashMap::from([("feature".to_string(), missing_hash.clone())]);
+        let response_head = ("feature".to_string(), missing_hash.clone());
 
         let err = publish_pull_refs(
             &repo,
@@ -1828,6 +1863,7 @@ mod pull_ingest_publish_tests {
             None,
             false,
             &branch_heads_seen,
+            Some(&response_head),
             Some(&missing_hash),
             0,
         )
@@ -1858,6 +1894,7 @@ mod pull_ingest_publish_tests {
         }];
 
         let heads = stage_pull_objects(&repo, &pull).unwrap();
+        let response_head = ("new".to_string(), commit_hash.clone());
         let published = publish_pull_refs(
             &repo,
             &pull,
@@ -1865,6 +1902,7 @@ mod pull_ingest_publish_tests {
             None,
             false,
             &heads,
+            Some(&response_head),
             Some(&commit_hash),
             0,
         )
@@ -1923,6 +1961,7 @@ mod pull_ingest_publish_tests {
         let heads = stage_pull_objects(&repo, &pull).unwrap();
         assert_eq!(heads.get("feature"), Some(&base_hash));
 
+        let response_head = ("feature".to_string(), tip_hash.clone());
         publish_pull_refs(
             &repo,
             &pull,
@@ -1930,12 +1969,50 @@ mod pull_ingest_publish_tests {
             None,
             false,
             &heads,
+            Some(&response_head),
             Some(&tip_hash),
             0,
         )
         .unwrap();
 
         assert_eq!(repo.get_branch_head("feature").unwrap(), Some(tip_hash));
+    }
+
+    #[test]
+    fn resolve_response_head_demotes_unshipped_head() {
+        let (_temp, repo) = repo();
+        let missing = Hash::from_hex(&"d".repeat(64)).unwrap();
+
+        // Nothing shipped for the branch and the advertised head is unknown
+        // locally: this is an old server leaking the repo-global head (main's
+        // tip) into a branch-scoped pull — e.g. after the branch was
+        // squash-merged elsewhere. Drop the head instead of dead-ending the
+        // pull; the parent-sync phase converges with main.
+        let resolved = resolve_response_head(
+            &repo,
+            Some(("feature".to_string(), missing.clone())),
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert!(resolved.is_none());
+
+        // Commits were shipped but the advertised head wasn't among them:
+        // publish the newest shipped commit rather than a dangling ref.
+        let (pull, shipped) = response_for("feature");
+        stage_pull_objects(&repo, &pull).unwrap();
+        let heads = std::collections::HashMap::from([("feature".to_string(), shipped.clone())]);
+        let resolved =
+            resolve_response_head(&repo, Some(("feature".to_string(), missing)), &heads).unwrap();
+        assert_eq!(resolved, Some(("feature".to_string(), shipped.clone())));
+
+        // A head whose commit is present resolves to itself.
+        let resolved = resolve_response_head(
+            &repo,
+            Some(("feature".to_string(), shipped.clone())),
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(resolved, Some(("feature".to_string(), shipped)));
     }
 }
 
