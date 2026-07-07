@@ -315,7 +315,15 @@ pub fn log(dest: &Path, limit: Option<usize>, oneline: bool) -> Result<()> {
         ));
     }
     if truncated {
-        output::print_line(&output::format_log_more_hint_with_mode(shown, oneline));
+        // Mount `oak log` supports no filters (they error at dispatch), so
+        // the reproduced query is always the bare window.
+        output::print_line(&output::format_log_more_hint_with_mode(
+            shown,
+            oneline,
+            &[],
+            None,
+            None,
+        ));
     } else if mount_history_bottomed_out_below_base(&walk, &cfg) {
         output::print_line("(older history not cached in this mount)");
     }
@@ -2094,6 +2102,9 @@ pub fn log_json(dest: &Path, limit: Option<usize>) -> Result<()> {
             branch: commit.branch_name.clone(),
             description_or_subject: output::commit_description_or_subject(commit),
             files_changed: commit.files.len(),
+            // No pickaxe inside mounts (filtered `oak log` errors before
+            // reaching here), so the field is always omitted.
+            pickaxe_matched_paths: Vec::new(),
         })
         .collect();
     output::print_json(&json)

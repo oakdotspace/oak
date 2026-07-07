@@ -72,6 +72,9 @@ tempfile.workspace = true
 uuid = { workspace = true }
 toml = { workspace = true }
 rayon = { workspace = true }
+# `oak log -G <regex>`: compiled once per invocation and matched against the
+# added/removed lines of each commit's diff.
+regex = { workspace = true }
 libc = "0.2"
 
 # Used by `oak clone <git-url>` to walk the cloned git history and replay it

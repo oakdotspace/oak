@@ -1163,6 +1163,52 @@ fn cli_diff_json_routes_inside_mount() {
     assert_eq!(json["recommended_next_commands"][0], "oak diff --print");
 }
 
+/// Filtered `oak log` (paths, `-S`, `-G`) is not implemented inside mounts.
+/// The refusal must hold for `--json` too: answering a filtered query with
+/// unfiltered history at exit 0 would silently lie to the caller. JSON mode
+/// gets the standard error envelope on stdout, exit 2.
+#[test]
+fn cli_log_json_filters_error_honestly_inside_mount() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    build_mount(dest);
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    for args in [
+        vec!["log", "--json", "-G", "pattern"],
+        vec!["log", "--json", "-S", "term"],
+        vec!["log", "--json", "README.md"],
+    ] {
+        let out = oak_with_mounts_root(dest, &args, &mounts_root);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "filtered log --json must be a usage error inside a mount ({args:?})\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let json: Value =
+            serde_json::from_str(&stdout(&out)).expect("stdout should be a JSON error envelope");
+        assert_eq!(json["error"]["code"], "invalid_argument", "args: {args:?}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not supported inside mounts"),
+            "args {args:?}: {json}"
+        );
+    }
+
+    // Unfiltered `log --json` still works inside the mount.
+    let out = oak_with_mounts_root(dest, &["log", "--json"], &mounts_root);
+    assert!(
+        out.status.success(),
+        "plain log --json should still work\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+}
+
 #[test]
 fn cli_diff_json_inside_mount_supports_changed_file_paging() {
     let temp_mnt = TempDir::new().unwrap();

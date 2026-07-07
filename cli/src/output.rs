@@ -901,6 +901,11 @@ pub struct LogCommitJson {
     pub branch: String,
     pub description_or_subject: String,
     pub files_changed: usize,
+    /// With `-S`/`-G`: the changed paths whose diff matched the pickaxe, so
+    /// the reader doesn't pay a follow-up diff per commit to find them.
+    /// Append-only — omitted entirely when no pickaxe is active.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pickaxe_matched_paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1294,16 +1299,55 @@ pub fn commit_description_or_subject(commit: &Commit) -> String {
 /// Always tells the reader how to widen the window, so truncation never costs
 /// an exploratory extra command.
 pub fn format_log_more_hint(shown: usize) -> String {
-    format_log_more_hint_with_mode(shown, false)
+    format_log_more_hint_with_mode(shown, false, &[], None, None)
 }
 
-pub fn format_log_more_hint_with_mode(shown: usize, oneline: bool) -> String {
-    let mode = if oneline { " --oneline" } else { "" };
-    format!(
-        "... more commits: oak log{} -n {}",
-        mode,
-        shown.saturating_mul(2).max(1)
-    )
+/// The suggested command reproduces the reader's *whole* query — `--oneline`
+/// mode, any `-S`/`-G` pickaxe, and the path filters as originally given —
+/// with a doubled `-n`. Dropping a filter here would hand whoever follows
+/// the hint a different, unrelated history. Arguments are shell-quoted so
+/// the hint is copy-pasteable even when the pattern has regex metacharacters
+/// or spaces.
+pub fn format_log_more_hint_with_mode(
+    shown: usize,
+    oneline: bool,
+    paths: &[String],
+    search: Option<&str>,
+    search_regex: Option<&str>,
+) -> String {
+    let mut cmd = String::from("oak log");
+    if oneline {
+        cmd.push_str(" --oneline");
+    }
+    if let Some(term) = search {
+        cmd.push_str(" -S ");
+        cmd.push_str(&shell_quote(term));
+    }
+    if let Some(pattern) = search_regex {
+        cmd.push_str(" -G ");
+        cmd.push_str(&shell_quote(pattern));
+    }
+    cmd.push_str(&format!(" -n {}", shown.saturating_mul(2).max(1)));
+    for path in paths {
+        cmd.push(' ');
+        cmd.push_str(&shell_quote(path));
+    }
+    format!("... more commits: {cmd}")
+}
+
+/// Quote one argument for POSIX shells: plain-safe strings pass through
+/// untouched, anything else is single-quoted (with embedded single quotes
+/// spliced as `'\''`).
+fn shell_quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@'));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
 }
 
 /// Format a commit for the log display
@@ -1693,11 +1737,31 @@ mod tests {
     fn log_more_hint_doubles_the_window() {
         assert_eq!(format_log_more_hint(20), "... more commits: oak log -n 40");
         assert_eq!(
-            format_log_more_hint_with_mode(20, true),
+            format_log_more_hint_with_mode(20, true, &[], None, None),
             "... more commits: oak log --oneline -n 40"
         );
         // Degenerate window still suggests something actionable.
         assert_eq!(format_log_more_hint(0), "... more commits: oak log -n 1");
+    }
+
+    /// The hint reproduces the reader's exact query — pickaxe and path
+    /// filters included, shell-quoted — never a filterless `oak log -n N`
+    /// that would surface unrelated commits.
+    #[test]
+    fn log_more_hint_preserves_filters_and_quotes_them() {
+        let paths = vec!["src/a.txt".to_string(), "docs dir/x.md".to_string()];
+        assert_eq!(
+            format_log_more_hint_with_mode(20, false, &paths, None, Some(r"fn \w+")),
+            r"... more commits: oak log -G 'fn \w+' -n 40 src/a.txt 'docs dir/x.md'"
+        );
+        assert_eq!(
+            format_log_more_hint_with_mode(20, false, &[], Some("it's"), None),
+            r"... more commits: oak log -S 'it'\''s' -n 40"
+        );
+        assert_eq!(
+            format_log_more_hint_with_mode(20, true, &["src".to_string()], Some("plain"), None),
+            "... more commits: oak log --oneline -S plain -n 40 src"
+        );
     }
 
     #[test]

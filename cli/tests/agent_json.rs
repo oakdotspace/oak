@@ -2495,6 +2495,72 @@ fn log_json_path_filter_respects_explicit_limit() {
 }
 
 #[test]
+fn log_json_regex_pickaxe_filters_and_reports_matched_paths() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    // One commit whose diff adds the pattern in two files, one that adds it
+    // in none.
+    std::fs::write(dir.join("a.rs"), "fn handle_error_42() {}\n").unwrap();
+    std::fs::write(dir.join("b.rs"), "fn handle_retry_7() {}\n").unwrap();
+    std::fs::write(dir.join("plain.txt"), "nothing to see\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("plain.txt"), "still nothing\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let json = json_stdout(&oak(dir, &["log", "--json", "-G", r"fn handle_\w+_\d+"]));
+    let commits = json.as_array().expect("log JSON should be an array");
+    assert_eq!(commits.len(), 1, "only the matching commit: {json}");
+    let commit = &commits[0];
+    assert_eq!(commit["files_changed"], 3);
+    // The matched paths ride along so the reader doesn't pay a follow-up
+    // diff per commit to find which files matched.
+    assert_eq!(
+        commit["pickaxe_matched_paths"]
+            .as_array()
+            .expect("matched paths listed")
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["a.rs", "b.rs"]
+    );
+
+    // Without a pickaxe the field is omitted entirely (append-only schema).
+    let json = json_stdout(&oak(dir, &["log", "--json"]));
+    let commits = json.as_array().expect("log JSON should be an array");
+    assert!(commits
+        .iter()
+        .all(|commit| commit.get("pickaxe_matched_paths").is_none()));
+
+    // A pickaxe with no matches is an empty array, not an error.
+    let json = json_stdout(&oak(dir, &["log", "--json", "-G", "no_such_pattern"]));
+    assert_eq!(json.as_array().expect("array").len(), 0);
+}
+
+#[test]
+fn log_json_invalid_regex_is_a_json_error_envelope() {
+    let temp = fixture_repo();
+
+    let out = oak(temp.path(), &["log", "--json", "-G", "unclosed["]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "invalid regex is a usage error\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    // `--json` failures speak JSON on stdout — the error envelope, not a
+    // bare stderr line an agent's parser never sees.
+    let envelope: Value =
+        serde_json::from_str(&stdout(&out)).expect("stdout should be a JSON error envelope");
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("invalid regex") && message.contains("unclosed["),
+        "envelope should carry the regex diagnostic: {message}"
+    );
+}
+
+#[test]
 fn branch_list_json_defaults_from_bare_branch_command() {
     let temp = fixture_repo();
 

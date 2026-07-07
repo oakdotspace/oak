@@ -3,7 +3,8 @@ use std::io::{self, IsTerminal};
 use std::path::Path;
 
 use oak_core::Repository;
-use oak_core::{Commit, FileChange, FileDiff, Hash, Manifest, Result};
+use oak_core::{Commit, DiffLine, FileChange, FileDiff, Hash, Result};
+use regex::Regex;
 
 use crate::output;
 use crate::resolve::RepoContext;
@@ -25,10 +26,16 @@ pub fn run(
     oneline: bool,
     paths: &[String],
     search: Option<&str>,
+    search_regex: Option<&str>,
 ) -> Result<()> {
     let work_path = path.to_path_buf();
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
+
+    // Compile the -G pattern once for the whole walk (and fail fast on a bad
+    // pattern, before any history is loaded).
+    let regex = search_regex.map(compile_search_regex).transpose()?;
+    let regex = regex.as_ref();
 
     // Get current branch name
     let branch_name = repo.get_current_branch_name().ok().flatten();
@@ -36,9 +43,8 @@ pub fn run(
     let piped = !io::stdout().is_terminal();
 
     let path_filters = normalized_path_filters(&work_path, &ctx.work_tree, paths)?;
-    let path_only_filtering = !path_filters.is_empty() && search.is_none();
-    let filtering = !path_filters.is_empty() || search.is_some();
-    let path_filter_applied_during_walk = path_only_filtering && branch_name.is_some();
+    let searching = search.is_some() || regex.is_some();
+    let filtering = !path_filters.is_empty() || searching;
 
     // Effective limit: explicit `-n` always wins; piped output defaults to
     // a window; `--oneline` uses the same compact-script window; the
@@ -49,23 +55,36 @@ pub fn run(
         None => None,
     };
 
-    // Walk one commit past an implicit piped/oneline limit so "is there more?"
-    // is answerable without walking (or loading) the entire history. Pickaxe
-    // searches still need the full history, but path-only filters can apply the
-    // same cap after matching commits are collected.
-    let walk_cap = if filtering {
-        None
-    } else {
-        effective_limit.map(|n| n.saturating_add(1))
+    // Cap the walk so "is there more?" is answerable without walking (or
+    // loading) the entire history: one commit past an *implicit*
+    // piped/oneline window (the extra commit feeds the "more" hint), exactly
+    // the window for an explicit `-n`. The cap counts *matches* — filters
+    // and pickaxes are evaluated per commit as the walk streams newest to
+    // oldest, so `-n 1 -G pat` stops diffing at the first match instead of
+    // paying to diff the entire history first (limit-after-filter semantics,
+    // as in git, are unchanged — only the evaluation order is).
+    let implicit_window = limit.is_none() && (piped || oneline);
+    let cap = match (effective_limit, implicit_window) {
+        (Some(n), true) => Some(n.saturating_add(1)),
+        (Some(n), false) => Some(n),
+        (None, _) => None,
     };
-    let matching_walk_cap = if path_only_filtering {
-        match (effective_limit, limit.is_none() && (piped || oneline)) {
-            (Some(n), true) => Some(n.saturating_add(1)),
-            (Some(n), false) => Some(n),
-            (None, _) => None,
+
+    let mut pickaxe =
+        searching.then(|| Pickaxe::new(repo.as_ref(), search, regex, &path_filters, false));
+    let mut keep = |commit: &Commit| -> Result<bool> {
+        if !path_filters.is_empty()
+            && !commit
+                .files
+                .iter()
+                .any(|change| change_matches_paths(change, &path_filters))
+        {
+            return Ok(false);
         }
-    } else {
-        None
+        match pickaxe.as_mut() {
+            Some(pickaxe) => Ok(pickaxe.evaluate(commit)?.is_some()),
+            None => Ok(true),
+        }
     };
 
     // Walk the commit graph from the branch's effective head via parent_hash.
@@ -75,34 +94,29 @@ pub fn run(
     // `oak status` and `oak commit` see at HEAD.
     let commits = match &branch_name {
         Some(name) => {
-            let walk = if path_only_filtering {
-                walk_history_from_branch_matching_paths(
-                    repo.as_ref(),
-                    name,
-                    &path_filters,
-                    matching_walk_cap,
-                )?
-            } else {
-                walk_history_from_branch(repo.as_ref(), name, walk_cap)?
-            };
+            let walk = walk_history_from_branch_filtered(repo.as_ref(), name, cap, &mut keep)?;
             warn_if_history_missing(&walk);
             walk.commits
         }
         None => {
             let mut all = repo.get_all_commits()?;
             all.reverse();
-            if let Some(cap) = walk_cap {
-                all.truncate(cap);
+            let mut kept = Vec::new();
+            for commit in all {
+                if cap.is_some_and(|cap| kept.len() >= cap) {
+                    break;
+                }
+                if keep(&commit)? {
+                    kept.push(commit);
+                }
             }
-            all
+            kept
         }
     };
 
-    let commits = if filtering && !path_filter_applied_during_walk {
-        filter_commits(repo.as_ref(), commits, &path_filters, search)?
-    } else {
-        commits
-    };
+    if let Some(caveat) = pickaxe.as_ref().and_then(Pickaxe::hydration_caveat) {
+        output::warning(&caveat);
+    }
 
     if commits.is_empty() {
         if filtering {
@@ -137,7 +151,17 @@ pub fn run(
             }
         }
         if truncated {
-            output::print_line(&output::format_log_more_hint_with_mode(shown, oneline));
+            // The hint must reproduce the reader's *exact* query — the
+            // original cwd-relative `paths` arguments and any `-S`/`-G`
+            // filter — with a doubled window. A hint that dropped the
+            // filters would send whoever follows it to unrelated commits.
+            output::print_line(&output::format_log_more_hint_with_mode(
+                shown,
+                oneline,
+                paths,
+                search,
+                search_regex,
+            ));
         }
         return Ok(());
     }
@@ -178,50 +202,76 @@ pub fn run_json(
     limit: Option<usize>,
     paths: &[String],
     search: Option<&str>,
+    search_regex: Option<&str>,
 ) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
+    // Compile the -G pattern once for the whole walk (and fail fast on a bad
+    // pattern, before any history is loaded).
+    let regex = search_regex.map(compile_search_regex).transpose()?;
+    let regex = regex.as_ref();
+
     let path_filters = normalized_path_filters(path, &ctx.work_tree, paths)?;
-    let path_only_filtering = !path_filters.is_empty() && search.is_none();
-    let filtering = !path_filters.is_empty() || search.is_some();
-    let path_filter_applied_during_walk = path_only_filtering && branch_name.is_some();
-    let walk_cap = if filtering { None } else { limit };
-    let matching_walk_cap = if path_only_filtering { limit } else { None };
+    let searching = search.is_some() || regex.is_some();
+
+    // `-n` caps *matches*, evaluated as the walk streams newest to oldest —
+    // see `run`. With a pickaxe active the evaluator also records which
+    // paths matched per commit, so the JSON rows can carry them without the
+    // reader paying for a follow-up diff per commit.
+    let mut pickaxe =
+        searching.then(|| Pickaxe::new(repo.as_ref(), search, regex, &path_filters, true));
+    let mut matched_paths: HashMap<String, Vec<String>> = HashMap::new();
+    let mut keep = |commit: &Commit| -> Result<bool> {
+        if !path_filters.is_empty()
+            && !commit
+                .files
+                .iter()
+                .any(|change| change_matches_paths(change, &path_filters))
+        {
+            return Ok(false);
+        }
+        match pickaxe.as_mut() {
+            Some(pickaxe) => match pickaxe.evaluate(commit)? {
+                Some(paths) => {
+                    matched_paths.insert(commit.hash.to_string(), paths);
+                    Ok(true)
+                }
+                None => Ok(false),
+            },
+            None => Ok(true),
+        }
+    };
 
     let commits = match &branch_name {
         Some(name) => {
-            let walk = if path_only_filtering {
-                walk_history_from_branch_matching_paths(
-                    repo.as_ref(),
-                    name,
-                    &path_filters,
-                    matching_walk_cap,
-                )?
-            } else {
-                walk_history_from_branch(repo.as_ref(), name, walk_cap)?
-            };
+            let walk = walk_history_from_branch_filtered(repo.as_ref(), name, limit, &mut keep)?;
             warn_if_history_missing(&walk);
             walk.commits
         }
         None => {
             let mut all = repo.get_all_commits()?;
             all.reverse();
-            if let Some(cap) = walk_cap {
-                all.truncate(cap);
+            let mut kept = Vec::new();
+            for commit in all {
+                if limit.is_some_and(|cap| kept.len() >= cap) {
+                    break;
+                }
+                if keep(&commit)? {
+                    kept.push(commit);
+                }
             }
-            all
+            kept
         }
     };
 
-    let mut commits = if filtering && !path_filter_applied_during_walk {
-        filter_commits(repo.as_ref(), commits, &path_filters, search)?
-    } else {
-        commits
-    };
-    if let Some(limit) = limit {
-        commits.truncate(limit);
+    // Diagnostics stay off the data channel: the document on stdout keeps
+    // its documented shape (a plain array of commit objects, so a top-level
+    // caveat field is not schema-compatible), and the honesty caveat goes to
+    // stderr like every other warning.
+    if let Some(caveat) = pickaxe.as_ref().and_then(Pickaxe::hydration_caveat) {
+        output::warning(&caveat);
     }
 
     let json: Vec<output::LogCommitJson> = commits
@@ -232,6 +282,9 @@ pub fn run_json(
             branch: commit.branch_name.clone(),
             description_or_subject: output::commit_description_or_subject(commit),
             files_changed: commit.files.len(),
+            pickaxe_matched_paths: matched_paths
+                .remove(&commit.hash.to_string())
+                .unwrap_or_default(),
         })
         .collect();
 
@@ -263,40 +316,35 @@ pub(crate) fn walk_history_from_branch(
     branch_name: &str,
     cap: Option<usize>,
 ) -> Result<HistoryWalk> {
-    let head = resolve_effective_head(repo, branch_name)?;
-    let mut commits = Vec::new();
-    let mut seen: HashSet<Hash> = HashSet::new();
-    let mut cur = head;
-    let mut stop = HistoryWalkStop::Complete;
-    while let Some(hash) = cur {
-        if cap.is_some_and(|cap| commits.len() >= cap) {
-            stop = HistoryWalkStop::CapReached;
-            break;
-        }
-        if !seen.insert(hash.clone()) {
-            break;
-        }
-        match repo.get_commit(&hash)? {
-            Some(commit) => {
-                cur = commit.parent_hash.clone();
-                commits.push(commit);
-            }
-            None => {
-                stop = HistoryWalkStop::MissingCommit(hash);
-                break;
-            }
-        }
-    }
-    Ok(HistoryWalk { commits, stop })
+    walk_history_from_branch_filtered(repo, branch_name, cap, |_| Ok(true))
 }
 
-fn walk_history_from_branch_matching_paths(
+/// [`walk_history_from_branch`] with a filter: only commits `keep` accepts
+/// are collected, and `cap` bounds the *matches*. Because `keep` runs while
+/// the walk streams newest→oldest, an expensive predicate (the `-S`/`-G`
+/// pickaxe loads and diffs blobs) is evaluated only until the window fills,
+/// never over the history behind it.
+fn walk_history_from_branch_filtered(
     repo: &dyn Repository,
     branch_name: &str,
-    filters: &[String],
     cap: Option<usize>,
+    keep: impl FnMut(&Commit) -> Result<bool>,
 ) -> Result<HistoryWalk> {
     let head = resolve_effective_head(repo, branch_name)?;
+    walk_ancestry_filtered(repo, head, cap, keep)
+}
+
+/// Walk `head`'s parent chain newest-first, collecting commits `keep`
+/// accepts, until `cap` matches are found or the chain ends. Cycle-guarded
+/// via a seen set. The early exit is a contract, not an optimization:
+/// callers pass predicates that read blobs, so "stop at the cap" is what
+/// keeps `oak log -n 1 -G pat` from diffing an entire history.
+fn walk_ancestry_filtered(
+    repo: &dyn Repository,
+    head: Option<Hash>,
+    cap: Option<usize>,
+    mut keep: impl FnMut(&Commit) -> Result<bool>,
+) -> Result<HistoryWalk> {
     let mut commits = Vec::new();
     let mut seen: HashSet<Hash> = HashSet::new();
     let mut cur = head;
@@ -312,11 +360,7 @@ fn walk_history_from_branch_matching_paths(
         match repo.get_commit(&hash)? {
             Some(commit) => {
                 cur = commit.parent_hash.clone();
-                if commit
-                    .files
-                    .iter()
-                    .any(|change| change_matches_paths(change, filters))
-                {
+                if keep(&commit)? {
                     commits.push(commit);
                 }
             }
@@ -370,85 +414,202 @@ fn change_matches_paths(change: &FileChange, filters: &[String]) -> bool {
     hit(&change.path) || change.old_path.as_deref().is_some_and(hit)
 }
 
-/// Keep only commits that touch one of `filters` and (when `search` is set)
-/// change the number of occurrences of the term — `git log -- <path>` and
-/// `git log -S<term>` semantics, composable.
-fn filter_commits(
-    repo: &dyn Repository,
-    commits: Vec<Commit>,
-    filters: &[String],
-    search: Option<&str>,
-) -> Result<Vec<Commit>> {
-    let mut kept = Vec::new();
-    for commit in commits {
-        if !commit
-            .files
-            .iter()
-            .any(|change| change_matches_paths(change, filters))
-        {
-            continue;
+/// Compile a `-G` pattern, mapping a bad pattern to a usage error (exit
+/// code 2) that carries the regex crate's own diagnostic.
+pub(crate) fn compile_search_regex(pattern: &str) -> Result<Regex> {
+    Regex::new(pattern).map_err(|e| {
+        oak_core::OakError::InvalidArgument(format!("invalid regex for -G/--search-regex: {e}"))
+    })
+}
+
+/// Streaming pickaxe evaluator for `-S` (term-count delta) and `-G` (regex
+/// over added/removed diff lines) — `git log -S` / `git log -G` semantics,
+/// composed with `oak log <path>` filters. `search` and `regex` are mutually
+/// exclusive (enforced at the CLI boundary).
+///
+/// Blob hashes come from the commit's and parent's manifests — the same
+/// source `oak log`'s TUI diff uses — so the pickaxe works even when the
+/// recorded `FileChange` rows carry no blob hashes. Holding the evaluator
+/// across a newest→oldest walk makes it cheap per step: commit N's parent
+/// manifest *is* the next-older commit's own manifest, so each manifest is
+/// loaded and indexed once (hash-keyed cache) instead of twice, and lookups
+/// are map hits instead of per-file linear scans.
+///
+/// Binary and oversized blobs are skipped by *both* pickaxes with the same
+/// gate every diff-rendering path uses ([`oak_core::is_binary`] via
+/// [`oak_core::binary_or_large_notice`], bounded by
+/// `oak_core::MAX_TEXT_DIFF_BYTES`) — matching against them is useless, and
+/// running the line differ over them is pathologically slow. This matches
+/// `git log -S/-G`, which also ignores binary files.
+struct Pickaxe<'a> {
+    repo: &'a dyn Repository,
+    search: Option<&'a str>,
+    regex: Option<&'a Regex>,
+    filters: &'a [String],
+    /// Collect *every* matched path in a commit (for `--json` rows) instead
+    /// of short-circuiting at the first matching file.
+    collect_paths: bool,
+    /// Files skipped because a recorded blob is not hydrated locally. The
+    /// diff of such a file is unknowable, so skipping is the only honest
+    /// move — but silently skipping would turn lazy clones into silent
+    /// false negatives, so the count feeds [`Pickaxe::hydration_caveat`].
+    skipped_unhydrated: usize,
+    /// The most recently loaded parent-manifest index, keyed by its
+    /// manifest hash; becomes the *commit* index of the next-older commit
+    /// in a newest→oldest walk.
+    cached_index: Option<(Hash, HashMap<String, Hash>)>,
+}
+
+impl<'a> Pickaxe<'a> {
+    fn new(
+        repo: &'a dyn Repository,
+        search: Option<&'a str>,
+        regex: Option<&'a Regex>,
+        filters: &'a [String],
+        collect_paths: bool,
+    ) -> Self {
+        Pickaxe {
+            repo,
+            search,
+            regex,
+            filters,
+            collect_paths,
+            skipped_unhydrated: 0,
+            cached_index: None,
         }
-        if let Some(term) = search {
-            if !commit_changes_term_count(repo, &commit, term, filters)? {
+    }
+
+    /// Does the diff between `commit` and its parent match the pickaxe?
+    /// Returns the matched (path-filtered) paths, or `None` for no match.
+    /// Unless `collect_paths` is set, the first matching file
+    /// short-circuits and the vec holds just that path.
+    fn evaluate(&mut self, commit: &Commit) -> Result<Option<Vec<String>>> {
+        let index = self.commit_index(commit)?;
+        let (parent_manifest_hash, parent_index) = match &commit.parent_hash {
+            Some(parent_hash) => match self.repo.get_commit(parent_hash)? {
+                Some(parent) => {
+                    let parent_index = self.load_index(&parent.manifest_hash)?;
+                    (Some(parent.manifest_hash), parent_index)
+                }
+                None => (None, HashMap::new()),
+            },
+            None => (None, HashMap::new()),
+        };
+
+        let mut matched = Vec::new();
+        for change in &commit.files {
+            if !change_matches_paths(change, self.filters) {
                 continue;
             }
+            let new_bytes = blob_bytes(self.repo, &index, &change.path)?;
+            let old_path = change.old_path.as_deref().unwrap_or(&change.path);
+            let old_bytes = blob_bytes(self.repo, &parent_index, old_path)?;
+            // Either blob unhydrated → the diff is unknowable; skip the
+            // file (counted, so the caller can say so) rather than diff
+            // real content against phantom emptiness.
+            let (Some(old_bytes), Some(new_bytes)) = (old_bytes, new_bytes) else {
+                self.skipped_unhydrated += 1;
+                continue;
+            };
+            if old_bytes == new_bytes {
+                continue;
+            }
+            if oak_core::binary_or_large_notice(&change.path, &old_bytes, &new_bytes).is_some() {
+                continue;
+            }
+            if self.file_matches(&change.path, &old_bytes, &new_bytes) {
+                matched.push(change.path.clone());
+                if !self.collect_paths {
+                    break;
+                }
+            }
         }
-        kept.push(commit);
+
+        // Hand the parent's index to the next (older) step of the walk.
+        self.cached_index = parent_manifest_hash.map(|hash| (hash, parent_index));
+
+        Ok(if matched.is_empty() {
+            None
+        } else {
+            Some(matched)
+        })
     }
-    Ok(kept)
+
+    /// One warning-worthy sentence when unhydrated blobs were skipped, so a
+    /// lazy clone's incomplete answer is never presented as a complete one.
+    fn hydration_caveat(&self) -> Option<String> {
+        (self.skipped_unhydrated > 0).then(|| {
+            format!(
+                "{} file(s) skipped: content not hydrated locally; \
+                 pickaxe results may be incomplete (run 'oak pull' to hydrate)",
+                self.skipped_unhydrated
+            )
+        })
+    }
+
+    /// Does one changed file match? `-S`: the term's occurrence count
+    /// differs between the two sides. `-G`: an added or removed diff line
+    /// matches the regex — unlike `-S`, a term that merely *moves* (same
+    /// total count) still matches, because the move shows up as removed +
+    /// added lines.
+    fn file_matches(&self, path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> bool {
+        let old_content = String::from_utf8_lossy(old_bytes);
+        let new_content = String::from_utf8_lossy(new_bytes);
+        if let Some(term) = self.search {
+            return old_content.matches(term).count() != new_content.matches(term).count();
+        }
+        if let Some(regex) = self.regex {
+            let diff = FileDiff::new(path, &old_content, &new_content);
+            return diff.lines.iter().any(|line| match line {
+                DiffLine::Added(s) | DiffLine::Removed(s) => regex.is_match(s),
+                DiffLine::Context(_) => false,
+            });
+        }
+        false
+    }
+
+    /// The commit's own manifest index: reused from the previous walk step
+    /// when the hashes line up, loaded otherwise.
+    fn commit_index(&mut self, commit: &Commit) -> Result<HashMap<String, Hash>> {
+        if let Some((hash, index)) = self.cached_index.take() {
+            if hash == commit.manifest_hash {
+                return Ok(index);
+            }
+        }
+        self.load_index(&commit.manifest_hash)
+    }
+
+    /// Load a manifest and index it by path. A missing manifest (root
+    /// commits, unfetched history) indexes as empty.
+    fn load_index(&self, manifest_hash: &Hash) -> Result<HashMap<String, Hash>> {
+        Ok(match self.repo.get_manifest(manifest_hash)? {
+            Some(manifest) => manifest
+                .entries
+                .into_iter()
+                .map(|entry| (entry.path, entry.blob_hash))
+                .collect(),
+            None => HashMap::new(),
+        })
+    }
 }
 
-/// Pickaxe predicate: did this commit add or remove occurrences of `term`
-/// in any (path-filtered) changed file? Blob hashes come from the commit's
-/// and parent's manifests — the same source `oak log`'s TUI diff uses — so
-/// this works even when the recorded `FileChange` rows carry no blob hashes.
-fn commit_changes_term_count(
+/// The content of the blob `path` points at within an indexed manifest.
+///
+/// Distinguishes two very different absences: a path missing from the
+/// manifest is a *real* empty side (the added/deleted half of a change) and
+/// yields `Some(empty)`; a path whose blob is recorded but not hydrated
+/// locally yields `None` — its content is unknown, and treating it as empty
+/// would make every line of the other side look changed (pickaxe false
+/// positives on lazily-hydrated clones).
+fn blob_bytes(
     repo: &dyn Repository,
-    commit: &Commit,
-    term: &str,
-    filters: &[String],
-) -> Result<bool> {
-    let manifest = repo
-        .get_manifest(&commit.manifest_hash)?
-        .unwrap_or_else(Manifest::empty);
-    let parent_manifest = match &commit.parent_hash {
-        Some(parent_hash) => match repo.get_commit(parent_hash)? {
-            Some(parent) => repo
-                .get_manifest(&parent.manifest_hash)?
-                .unwrap_or_else(Manifest::empty),
-            None => Manifest::empty(),
-        },
-        None => Manifest::empty(),
-    };
-    for change in &commit.files {
-        if !change_matches_paths(change, filters) {
-            continue;
-        }
-        let new_count = manifest_term_count(repo, &manifest, &change.path, term)?;
-        let old_path = change.old_path.as_deref().unwrap_or(&change.path);
-        let old_count = manifest_term_count(repo, &parent_manifest, old_path, term)?;
-        if new_count != old_count {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Occurrences of `term` in the blob `path` points at within `manifest`;
-/// zero when the path or blob is absent (added/deleted sides of a change).
-fn manifest_term_count(
-    repo: &dyn Repository,
-    manifest: &Manifest,
+    index: &HashMap<String, Hash>,
     path: &str,
-    term: &str,
-) -> Result<usize> {
-    let Some(entry) = manifest.entries.iter().find(|e| e.path == path) else {
-        return Ok(0);
+) -> Result<Option<Vec<u8>>> {
+    let Some(blob_hash) = index.get(path) else {
+        return Ok(Some(Vec::new()));
     };
-    match repo.get_blob(&entry.blob_hash)? {
-        Some(blob) => Ok(String::from_utf8_lossy(&blob.content).matches(term).count()),
-        None => Ok(0),
-    }
+    Ok(repo.get_blob(blob_hash)?.map(|b| b.content))
 }
 
 fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Result<Option<Hash>> {
@@ -1176,4 +1337,330 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
         .scroll((scroll, 0));
 
     f.render_widget(para, area);
+}
+
+#[cfg(test)]
+mod pickaxe_tests {
+    use super::*;
+    use oak_core::{ChangeType, FileChange, FileMode, ManifestEntry, SqliteRepository};
+    use tempfile::TempDir;
+
+    fn entry(path: &str, blob_hash: Hash) -> ManifestEntry {
+        ManifestEntry {
+            path: path.to_string(),
+            blob_hash,
+            mode: FileMode::Regular,
+        }
+    }
+
+    fn modified(path: &str) -> FileChange {
+        FileChange {
+            path: path.to_string(),
+            change_type: ChangeType::Modified,
+            old_path: None,
+            old_blob_hash: None,
+            new_blob_hash: None,
+            old_mode: None,
+            new_mode: None,
+        }
+    }
+
+    fn regex_matches(repo: &dyn Repository, commit: &Commit, regex: &Regex) -> bool {
+        Pickaxe::new(repo, None, Some(regex), &[], false)
+            .evaluate(commit)
+            .unwrap()
+            .is_some()
+    }
+
+    fn term_matches(repo: &dyn Repository, commit: &Commit, term: &str) -> bool {
+        Pickaxe::new(repo, Some(term), None, &[], false)
+            .evaluate(commit)
+            .unwrap()
+            .is_some()
+    }
+
+    /// A parent whose blob is recorded in the manifest but not hydrated
+    /// locally must be *skipped* by both pickaxes — diffing real content
+    /// against phantom emptiness would make every pattern in the file
+    /// match — and the skip must be counted so the caller can warn instead
+    /// of presenting an incomplete answer as a complete one. Hydrating the
+    /// blob flips the same commit to a match.
+    #[test]
+    fn pickaxes_skip_and_count_files_whose_blobs_are_not_hydrated_locally() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let old_content = b"fn hidden_original() {}\n".to_vec();
+        let old_hash = oak_core::hash_bytes(&old_content); // NOT stored
+        let parent_manifest = repo.put_manifest(vec![entry("code.rs", old_hash)]).unwrap();
+        let parent_hash = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                parent_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        let new_hash = repo.put_blob(b"fn visible_now() {}\n".to_vec()).unwrap();
+        let child_manifest = repo.put_manifest(vec![entry("code.rs", new_hash)]).unwrap();
+        let child_hash = repo
+            .put_commit(
+                "main".to_string(),
+                Some(parent_hash),
+                None,
+                child_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![modified("code.rs")],
+            )
+            .unwrap();
+        let commit = repo.get_commit(&child_hash).unwrap().unwrap();
+
+        let regex = Regex::new("visible_now").unwrap();
+        let mut pickaxe = Pickaxe::new(&repo, None, Some(&regex), &[], false);
+        assert!(
+            pickaxe.evaluate(&commit).unwrap().is_none(),
+            "-G must skip a file whose old blob is unhydrated, not match everything in it"
+        );
+        assert_eq!(
+            pickaxe.skipped_unhydrated, 1,
+            "the skip must be counted, not silent"
+        );
+        let caveat = pickaxe.hydration_caveat().expect("caveat for skipped file");
+        assert!(
+            caveat.contains("1 file(s) skipped") && caveat.contains("not hydrated"),
+            "caveat should say what was skipped and why: {caveat}"
+        );
+        assert!(
+            !term_matches(&repo, &commit, "visible_now"),
+            "-S must skip a file whose old blob is unhydrated"
+        );
+
+        // Hydrate the parent blob: now the comparison is knowable and the
+        // commit genuinely adds the pattern.
+        repo.put_blob(old_content).unwrap();
+        assert!(regex_matches(&repo, &commit, &regex));
+        assert!(term_matches(&repo, &commit, "visible_now"));
+        let mut hydrated = Pickaxe::new(&repo, None, Some(&regex), &[], false);
+        hydrated.evaluate(&commit).unwrap();
+        assert_eq!(hydrated.skipped_unhydrated, 0);
+        assert!(hydrated.hydration_caveat().is_none());
+    }
+
+    /// A path absent from the parent manifest is a *real* empty side (the
+    /// file was added); the pickaxes must still match those.
+    #[test]
+    fn pickaxes_match_added_files_against_a_true_empty_side() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let parent_manifest = repo.put_manifest(Vec::new()).unwrap();
+        let parent_hash = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                parent_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        let new_hash = repo.put_blob(b"fn brand_new() {}\n".to_vec()).unwrap();
+        let child_manifest = repo.put_manifest(vec![entry("new.rs", new_hash)]).unwrap();
+        let child_hash = repo
+            .put_commit(
+                "main".to_string(),
+                Some(parent_hash),
+                None,
+                child_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![modified("new.rs")],
+            )
+            .unwrap();
+        let commit = repo.get_commit(&child_hash).unwrap().unwrap();
+
+        let regex = Regex::new("brand_new").unwrap();
+        assert!(regex_matches(&repo, &commit, &regex));
+        assert!(term_matches(&repo, &commit, "brand_new"));
+    }
+
+    /// Both pickaxes skip binary blobs with the diff renderers' shared gate:
+    /// a term "added" inside a binary file matches neither `-S` nor `-G`,
+    /// exactly as in git.
+    #[test]
+    fn pickaxes_skip_binary_blobs_with_the_shared_gate() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let parent_manifest = repo.put_manifest(Vec::new()).unwrap();
+        let parent_hash = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                parent_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        // NUL bytes make the blob binary for `oak_core::is_binary`.
+        let new_hash = repo
+            .put_blob(b"needle\x00\x01\x02binary payload\n".to_vec())
+            .unwrap();
+        let child_manifest = repo
+            .put_manifest(vec![entry("asset.bin", new_hash)])
+            .unwrap();
+        let child_hash = repo
+            .put_commit(
+                "main".to_string(),
+                Some(parent_hash),
+                None,
+                child_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![modified("asset.bin")],
+            )
+            .unwrap();
+        let commit = repo.get_commit(&child_hash).unwrap().unwrap();
+
+        let regex = Regex::new("needle").unwrap();
+        assert!(
+            !regex_matches(&repo, &commit, &regex),
+            "-G must not match inside binary blobs"
+        );
+        assert!(
+            !term_matches(&repo, &commit, "needle"),
+            "-S must apply the same binary gate as -G"
+        );
+    }
+
+    /// With `collect_paths` the evaluator reports *every* matched path in
+    /// the commit (the `--json` contract), not just the first hit.
+    #[test]
+    fn pickaxe_collects_all_matched_paths_when_asked() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let parent_manifest = repo.put_manifest(Vec::new()).unwrap();
+        let parent_hash = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                parent_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        let a = repo.put_blob(b"alpha needle\n".to_vec()).unwrap();
+        let b = repo.put_blob(b"no match here\n".to_vec()).unwrap();
+        let c = repo.put_blob(b"another needle\n".to_vec()).unwrap();
+        let child_manifest = repo
+            .put_manifest(vec![
+                entry("a.txt", a),
+                entry("b.txt", b),
+                entry("c.txt", c),
+            ])
+            .unwrap();
+        let child_hash = repo
+            .put_commit(
+                "main".to_string(),
+                Some(parent_hash),
+                None,
+                child_manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![modified("a.txt"), modified("b.txt"), modified("c.txt")],
+            )
+            .unwrap();
+        let commit = repo.get_commit(&child_hash).unwrap().unwrap();
+
+        let regex = Regex::new("needle").unwrap();
+        let mut collecting = Pickaxe::new(&repo, None, Some(&regex), &[], true);
+        assert_eq!(
+            collecting.evaluate(&commit).unwrap().unwrap(),
+            vec!["a.txt".to_string(), "c.txt".to_string()],
+            "--json rows list every matched path"
+        );
+
+        let mut short_circuiting = Pickaxe::new(&repo, None, Some(&regex), &[], false);
+        assert_eq!(
+            short_circuiting.evaluate(&commit).unwrap().unwrap(),
+            vec!["a.txt".to_string()],
+            "without collect_paths the first hit short-circuits"
+        );
+    }
+
+    /// The filtered walk stops loading history the moment the cap is
+    /// reached: the predicate — which for a pickaxe means loading and
+    /// diffing blobs — must never run against commits older than the
+    /// requested window's last match.
+    #[test]
+    fn filtered_walk_stops_evaluating_once_the_match_cap_is_reached() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let manifest = repo.put_manifest(Vec::new()).unwrap();
+        let mut parent: Option<Hash> = None;
+        let mut heads = Vec::new();
+        for _ in 0..5 {
+            let hash = repo
+                .put_commit(
+                    "main".to_string(),
+                    parent.clone(),
+                    None,
+                    manifest.clone(),
+                    "tester".to_string(),
+                    None,
+                    chrono::Utc::now(),
+                    Vec::new(),
+                )
+                .unwrap();
+            parent = Some(hash.clone());
+            heads.push(hash);
+        }
+        let head = heads.last().cloned();
+
+        // Every commit matches: cap 2 → exactly 2 evaluations, walk stops.
+        let mut evaluated = 0;
+        let walk = walk_ancestry_filtered(&repo, head.clone(), Some(2), |_| {
+            evaluated += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(walk.commits.len(), 2);
+        assert_eq!(
+            evaluated, 2,
+            "predicate must not run past the filled window"
+        );
+        assert_eq!(walk.stop, HistoryWalkStop::CapReached);
+
+        // Sparse matches: the walk keeps going until the cap is *matched*,
+        // then stops — here the 4th-newest commit fills a cap of 2.
+        let mut evaluated = 0;
+        let walk = walk_ancestry_filtered(&repo, head, Some(2), |_| {
+            evaluated += 1;
+            Ok(evaluated % 2 == 0)
+        })
+        .unwrap();
+        assert_eq!(walk.commits.len(), 2);
+        assert_eq!(evaluated, 4, "walk stops at the second match, not before");
+        assert_eq!(walk.stop, HistoryWalkStop::CapReached);
+    }
 }

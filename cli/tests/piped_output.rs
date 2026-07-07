@@ -611,9 +611,40 @@ fn path_filtered_piped_log_keeps_more_hint_when_matches_exceed_default_window() 
         "expected 20 matching commits plus hint, got {} rows:\n{text}",
         rows.len()
     );
+    // The hint carries the path filter: following it must reproduce the
+    // same filtered query, not the unfiltered history.
     assert_eq!(
         rows.last().copied().unwrap(),
-        "... more commits: oak log -n 40"
+        "... more commits: oak log -n 40 src/a.txt"
+    );
+}
+
+#[test]
+fn pickaxe_filtered_piped_log_hint_reproduces_the_query() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+
+    // 21 commits whose diffs each add a line matching the pattern — more
+    // matches than the default piped window of 20.
+    for i in 0..21 {
+        std::fs::write(dir.join("src/a.txt"), format!("src {i}\n")).unwrap();
+        assert!(oak(dir, &["commit"]).status.success());
+    }
+
+    let text = stdout(&oak(dir, &["log", "-G", r"src \d+"]));
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        rows.len(),
+        21,
+        "expected 20 matching commits plus hint, got {} rows:\n{text}",
+        rows.len()
+    );
+    // The hint must reproduce the -G filter, shell-quoted, with a doubled
+    // window — an agent following a filterless hint would land on
+    // unrelated commits.
+    assert_eq!(
+        rows.last().copied().unwrap(),
+        r"... more commits: oak log -G 'src \d+' -n 40"
     );
 }
 
@@ -646,6 +677,110 @@ fn log_pickaxe_finds_commits_changing_term_count() {
 
     let text = stdout(&oak(dir, &["log", "-S", "no-such-term"]));
     assert_eq!(text, "No matching commits\n");
+}
+
+/// Count the commit rows in compact piped `oak log` output.
+fn commit_row_count(text: &str) -> usize {
+    text.lines()
+        .filter(|l| normalize(l).starts_with("HASH"))
+        .count()
+}
+
+#[test]
+fn log_regex_pickaxe_matches_added_lines_a_literal_search_cannot_express() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    // This commit's diff adds a line only a regex can describe generically.
+    std::fs::write(dir.join("a.rs"), "fn main() {}\nfn handle_error_42() {}\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("b.txt"), "unrelated\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let pattern = r"fn handle_\w+_\d+";
+    // -S treats the pattern as a literal string: no such substring exists.
+    let text = stdout(&oak(dir, &["log", "-S", pattern]));
+    assert_eq!(text, "No matching commits\n");
+
+    // -G matches the regex against the diff's added lines.
+    let out = oak(dir, &["log", "-v", "-G", pattern]);
+    assert!(out.status.success(), "stderr:\n{}", stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(commit_row_count(&text), 1, "got:\n{text}");
+    assert!(text.contains("M a.rs"), "got:\n{text}");
+}
+
+#[test]
+fn log_regex_pickaxe_matches_moved_term_that_count_based_search_misses() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    // Move "alpha" without changing its total occurrence count: -S sees no
+    // count delta by design, but the diff removes and re-adds the line.
+    std::fs::write(dir.join("a.txt"), "beta\ngamma\nalpha\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let text = stdout(&oak(dir, &["log", "-S", "alpha"]));
+    assert_eq!(
+        commit_row_count(&text),
+        1,
+        "-S matches only the introducing commit:\n{text}"
+    );
+
+    let text = stdout(&oak(dir, &["log", "-G", "alpha"]));
+    assert_eq!(
+        commit_row_count(&text),
+        2,
+        "-G matches the introduction and the move:\n{text}"
+    );
+}
+
+#[test]
+fn log_regex_pickaxe_rejects_invalid_pattern_as_usage_error() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let out = oak(dir, &["log", "-G", "unclosed["]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "invalid regex is a usage error\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("invalid regex") && err.contains("unclosed["),
+        "error should name the flag's regex problem clearly:\n{err}"
+    );
+}
+
+#[test]
+fn log_literal_and_regex_pickaxe_flags_conflict() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+
+    let out = oak(dir, &["log", "-S", "term", "-G", "term"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "-S with -G is a usage error\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("--search") && err.contains("--search-regex"),
+        "clap should name the conflicting flags:\n{err}"
+    );
 }
 
 // ---------------------------------------------------------------------------

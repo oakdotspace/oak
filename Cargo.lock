@@ -2946,6 +2946,7 @@ dependencies = [
  "open",
  "ratatui",
  "rayon",
+ "regex",
  "reqwest",
  "rustls",
  "serde",

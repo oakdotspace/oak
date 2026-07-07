@@ -378,9 +378,21 @@ enum Commands {
         paths: Vec<String>,
 
         /// Only show commits whose changes add or remove occurrences of TERM
-        /// (like `git log -S`)
+        /// (like `git log -S`). -S counts literal occurrences; use -G to match
+        /// a regex against changed lines instead
         #[arg(short = 'S', long = "search", value_name = "TERM")]
         search: Option<String>,
+
+        /// Only show commits whose diff has an added or removed line matching
+        /// PATTERN (like `git log -G`). -G matches a regex against changed
+        /// lines; -S counts literal occurrences
+        #[arg(
+            short = 'G',
+            long = "search-regex",
+            value_name = "PATTERN",
+            conflicts_with = "search"
+        )]
+        search_regex: Option<String>,
     },
 
     /// Run a minimal self-hosted Oak server backed by SQLite.
@@ -2287,22 +2299,42 @@ fn main() {
             json,
             paths,
             search,
+            search_regex,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if json {
-                    commands::mount::log_json(&dest, limit)
-                } else if !paths.is_empty() || search.is_some() {
+                // Checked before the JSON split so `--json` cannot bypass
+                // it: filtering isn't implemented for mounts, and answering
+                // a filtered query with unfiltered history (exit 0) would be
+                // a lie. JSON callers get the standard error envelope,
+                // exit 2.
+                if !paths.is_empty() || search.is_some() || search_regex.is_some() {
                     Err(oak_core::OakError::InvalidArgument(
-                        "`oak log <path>` / `oak log -S` are not supported inside mounts yet"
+                        "`oak log <path>` / `oak log -S` / `oak log -G` are not supported inside mounts yet"
                             .to_string(),
                     ))
+                } else if json {
+                    commands::mount::log_json(&dest, limit)
                 } else {
                     commands::mount::log(&dest, limit, oneline)
                 }
             } else if json {
-                commands::log::run_json(&cwd, limit, &paths, search.as_deref())
+                commands::log::run_json(
+                    &cwd,
+                    limit,
+                    &paths,
+                    search.as_deref(),
+                    search_regex.as_deref(),
+                )
             } else {
-                commands::log::run(&cwd, limit, verbose, oneline, &paths, search.as_deref())
+                commands::log::run(
+                    &cwd,
+                    limit,
+                    verbose,
+                    oneline,
+                    &paths,
+                    search.as_deref(),
+                    search_regex.as_deref(),
+                )
             }
         }
 

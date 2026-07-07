@@ -156,7 +156,7 @@ fn git_backed_read_commands_do_not_create_oak_sidecar() {
 
     oak_cli::commands::status::run(temp.path(), false).unwrap();
     oak_cli::commands::diff::run(temp.path(), &[], false, false, false).unwrap();
-    oak_cli::commands::log::run(temp.path(), Some(1), false, true, &[], None).unwrap();
+    oak_cli::commands::log::run(temp.path(), Some(1), false, true, &[], None, None).unwrap();
 
     assert!(
         !sidecar.exists(),
@@ -222,7 +222,7 @@ fn status_log_diff_from_subdirectory() {
 
     // None of these should fail (or panic) when invoked from a subdirectory.
     oak_cli::commands::status::run(&nested, false).unwrap();
-    oak_cli::commands::log::run(&nested, None, false, false, &[], None).unwrap();
+    oak_cli::commands::log::run(&nested, None, false, false, &[], None, None).unwrap();
     oak_cli::commands::diff::run(&nested, &[], false, false, false).unwrap();
 }
 
