@@ -706,6 +706,11 @@ impl Commit {
     /// hashed, minus precision the store dropped. The returned commit
     /// carries the recovered timestamp, so re-storing it locally yields an
     /// exactly self-verifying row.
+    ///
+    /// A second legacy class is also tolerated: commits hashed before
+    /// `merge_parent_hash` entered the v1 preimage verify against the frozen
+    /// 6-field preimage ([`hash_format::hash_commit_v1_pre_merge_parent`]),
+    /// strictly gated on the commit having no merge parent.
     #[allow(clippy::too_many_arguments)]
     pub fn rehydrate_verified(
         claimed_hash: &Hash,
@@ -753,6 +758,25 @@ impl Commit {
         } else {
             None
         };
+
+        // Second legacy class: commits hashed before `merge_parent_hash`
+        // entered the v1 preimage (~April 2026 and earlier) used a 6-field
+        // preimage with no merge_parent line at all. Their timestamps
+        // reproduce exactly, so no nanosecond-tail search is needed here.
+        //
+        // Strictly gated on `merge_parent_hash.is_none()`: every commit of
+        // that era has no merge parent, and the gate removes the only
+        // theoretical two-preimage ambiguity — a commit *with* a merge
+        // parent can only ever verify under today's 7-field rule. Accepting
+        // the 6-field match is safe because both preimages are versions of
+        // the same trusted v1 scheme over the same fields; a match still
+        // proves the fields are byte-identical to what was originally
+        // hashed.
+        let verified_timestamp = verified_timestamp.or_else(|| {
+            (merge_parent_hash.is_none()
+                && &hash_format::hash_commit_v1_pre_merge_parent(&fields) == claimed_hash)
+                .then_some(timestamp)
+        });
 
         let Some(timestamp) = verified_timestamp else {
             return Err(OakError::InvalidHash(format!(
@@ -1120,6 +1144,97 @@ mod tests {
             vec![],
         )
         .is_ok());
+    }
+
+    /// A pre-merge_parent-era commit (6-field legacy v1 preimage, no merge
+    /// parent) must rehydrate against its claimed hash — the fix that lets
+    /// post-verification binaries clone repos rooted in April-2026-era
+    /// history (e.g. oak/oakspace's root commit f15a1608).
+    #[test]
+    fn test_rehydrate_accepts_legacy_pre_merge_parent_preimage() {
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-04-12T09:30:00.123456+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let parent = hash_string("parent commit");
+        let manifest = hash_string("manifest");
+
+        // The frozen 6-field legacy preimage, rendered by hand so the test
+        // pins the byte format independently of the production hasher.
+        let legacy_preimage = format!(
+            "main\n{}\n{}\nauthor@example.com\na legacy commit\n{}",
+            parent,
+            manifest,
+            timestamp.to_rfc3339()
+        );
+        let claimed = hash_bytes(legacy_preimage.as_bytes());
+        assert_eq!(
+            claimed,
+            hash_format::hash_commit_v1_pre_merge_parent(&hash_format::CommitFields {
+                branch_name: "main",
+                parent_hash: Some(&parent),
+                merge_parent_hash: None,
+                manifest_hash: &manifest,
+                author: "author@example.com",
+                message: Some("a legacy commit"),
+                timestamp: &timestamp,
+                files: &[],
+            }),
+            "legacy hasher must reproduce the hand-rendered 6-field preimage"
+        );
+
+        // No merge parent → accepted, claimed hash and timestamp preserved.
+        let commit = Commit::rehydrate_verified(
+            &claimed,
+            "main".to_string(),
+            Some(parent.clone()),
+            None,
+            manifest.clone(),
+            "author@example.com".to_string(),
+            Some("a legacy commit".to_string()),
+            vec![],
+            timestamp,
+        )
+        .expect("legacy 6-field commit without merge parent must verify");
+        assert_eq!(commit.hash, claimed);
+        assert_eq!(commit.timestamp, timestamp);
+
+        // With a merge parent the legacy path is gated off: the same claimed
+        // hash must be rejected even though the 6-field render ignores the
+        // merge parent entirely.
+        let err = Commit::rehydrate_verified(
+            &claimed,
+            "main".to_string(),
+            Some(parent.clone()),
+            Some(hash_string("merge parent")),
+            manifest.clone(),
+            "author@example.com".to_string(),
+            Some("a legacy commit".to_string()),
+            vec![],
+            timestamp,
+        )
+        .expect_err("legacy preimage must not verify a commit with a merge parent");
+        assert!(
+            matches!(&err, OakError::InvalidHash(m) if m.contains("commit hash mismatch")),
+            "expected a commit hash mismatch, got {err:?}"
+        );
+
+        // A claimed hash matching neither preimage is still rejected.
+        let err = Commit::rehydrate_verified(
+            &hash_string("some unrelated hash"),
+            "main".to_string(),
+            Some(parent),
+            None,
+            manifest,
+            "author@example.com".to_string(),
+            Some("a legacy commit".to_string()),
+            vec![],
+            timestamp,
+        )
+        .expect_err("a hash matching neither preimage must be rejected");
+        assert!(
+            matches!(&err, OakError::InvalidHash(m) if m.contains("commit hash mismatch")),
+            "expected a commit hash mismatch, got {err:?}"
+        );
     }
 
     #[test]

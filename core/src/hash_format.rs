@@ -196,6 +196,32 @@ pub fn hash_commit(format: HashFormat, f: &CommitFields) -> Hash {
     }
 }
 
+/// Hash a commit under the **frozen legacy v1 preimage** that predates
+/// `merge_parent_hash` (commits created before ~April 2026, when the merge
+/// parent entered the preimage). Six newline-joined fields — identical to
+/// today's v1 except the `merge_parent` line is absent entirely:
+///
+/// ```text
+/// branch\nparent\nmanifest\nauthor\nmessage\ntimestamp.to_rfc3339()
+/// ```
+///
+/// This format is used **only** to verify peer-claimed hashes of commits
+/// from that era (all of which have no merge parent); nothing may ever hash
+/// a new commit with it. `f.merge_parent_hash` and `f.files` are ignored —
+/// callers must gate on `merge_parent_hash` being absent.
+pub fn hash_commit_v1_pre_merge_parent(f: &CommitFields) -> Hash {
+    let content = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        f.branch_name,
+        f.parent_hash.map(|h| h.as_str()).unwrap_or_default(),
+        f.manifest_hash,
+        f.author,
+        f.message.unwrap_or_default(),
+        f.timestamp.to_rfc3339()
+    );
+    hash_bytes(content.as_bytes())
+}
+
 /// Append one length-prefixed field: `{decimal byte length}:{bytes}`.
 fn field(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes.len().to_string().as_bytes());
