@@ -172,6 +172,46 @@ impl Manifest {
         self.diff_entries_with_renames(&other.entries)
     }
 
+    /// Compare with another manifest with *full* rename detection: exact
+    /// blob-hash renames from [`Manifest::diff_with_renames`], then
+    /// content-similarity promotion of remaining Delete+Add pairs via
+    /// [`detect_renames_by_content`].
+    ///
+    /// This is the diff every user-facing change set should go through so
+    /// `oak diff`, `oak branch diff`, `oak status`, and `oak commit` agree on
+    /// rename-with-edit. `get_content` loads blob bytes by hash (returning
+    /// `Ok(None)` for missing blobs, which skips that candidate); the
+    /// `config` caps (`max_file_bytes`, `max_candidates`) bound how much
+    /// content is ever loaded.
+    pub fn diff_with_content_renames<F>(
+        &self,
+        other: &Manifest,
+        get_content: F,
+        config: &RenameConfig,
+    ) -> Result<Vec<FileChange>>
+    where
+        F: FnMut(&Hash) -> Result<Option<Vec<u8>>>,
+    {
+        self.diff_entries_with_content_renames(&other.entries, get_content, config)
+    }
+
+    /// Entries-based variant of [`Manifest::diff_with_content_renames`], for
+    /// status-like callers that already resolved the working tree to manifest
+    /// entries (see [`Manifest::diff_entries_with_renames`]).
+    pub fn diff_entries_with_content_renames<F>(
+        &self,
+        other_entries: &[ManifestEntry],
+        get_content: F,
+        config: &RenameConfig,
+    ) -> Result<Vec<FileChange>>
+    where
+        F: FnMut(&Hash) -> Result<Option<Vec<u8>>>,
+    {
+        let mut changes = self.diff_entries_with_renames(other_entries);
+        detect_renames_by_content(&mut changes, get_content, config)?;
+        Ok(changes)
+    }
+
     /// Compare with a set of entries without first constructing a full
     /// [`Manifest`] for them.
     ///
@@ -1609,5 +1649,135 @@ mod tests {
         detect_renames_by_content(&mut changes, get_content, &config).unwrap();
         assert_eq!(changes.len(), 2);
         assert!(!changes.iter().any(|c| c.change_type == ChangeType::Renamed));
+    }
+
+    /// Build a manifest from `(path, content)` pairs plus a blob store the
+    /// content-rename diff can load from.
+    fn manifest_with_blobs(files: &[(&str, &str)]) -> (Manifest, HashMap<Hash, Vec<u8>>) {
+        let mut blobs = HashMap::new();
+        let entries = files
+            .iter()
+            .map(|(path, content)| {
+                let blob_hash = hash_string(content);
+                blobs.insert(blob_hash.clone(), content.as_bytes().to_vec());
+                ManifestEntry {
+                    path: (*path).to_string(),
+                    blob_hash,
+                    mode: FileMode::Regular,
+                }
+            })
+            .collect();
+        (Manifest::new(entries), blobs)
+    }
+
+    fn blob_loader(
+        blobs: &HashMap<Hash, Vec<u8>>,
+    ) -> impl FnMut(&Hash) -> Result<Option<Vec<u8>>> + '_ {
+        move |h: &Hash| Ok(blobs.get(h).cloned())
+    }
+
+    #[test]
+    fn test_diff_with_content_renames_detects_rename_with_edit() {
+        // 5 of 6 lines shared -> similarity 5/7 ≈ 0.71, above the 0.5 default.
+        let (old, mut blobs) = manifest_with_blobs(&[(
+            "src/old_name.rs",
+            "line one\nline two\nline three\nline four\nline five\nline six\n",
+        )]);
+        let (new, new_blobs) = manifest_with_blobs(&[(
+            "src/new_name.rs",
+            "line one\nline two\nline three\nline four\nline five\nline changed\n",
+        )]);
+        blobs.extend(new_blobs);
+
+        let changes = old
+            .diff_with_content_renames(&new, blob_loader(&blobs), &RenameConfig::default())
+            .unwrap();
+
+        assert_eq!(changes.len(), 1, "expected one rename, got {changes:?}");
+        assert_eq!(changes[0].change_type, ChangeType::Renamed);
+        assert_eq!(changes[0].path, "src/new_name.rs");
+        assert_eq!(changes[0].old_path.as_deref(), Some("src/old_name.rs"));
+        assert!(changes[0].old_blob_hash.is_some());
+        assert!(changes[0].new_blob_hash.is_some());
+    }
+
+    #[test]
+    fn test_diff_with_content_renames_below_threshold_stays_delete_add() {
+        let (old, mut blobs) =
+            manifest_with_blobs(&[("a.txt", "alpha\nbeta\ngamma\ndelta\nepsilon\n")]);
+        let (new, new_blobs) = manifest_with_blobs(&[("b.txt", "one\ntwo\nthree\nfour\nfive\n")]);
+        blobs.extend(new_blobs);
+
+        let changes = old
+            .diff_with_content_renames(&new, blob_loader(&blobs), &RenameConfig::default())
+            .unwrap();
+
+        assert_eq!(changes.len(), 2, "expected D+A, got {changes:?}");
+        assert!(changes
+            .iter()
+            .any(|c| c.path == "a.txt" && c.change_type == ChangeType::Deleted));
+        assert!(changes
+            .iter()
+            .any(|c| c.path == "b.txt" && c.change_type == ChangeType::Added));
+    }
+
+    #[test]
+    fn test_diff_with_content_renames_respects_size_cap() {
+        // Nearly identical contents, but larger than max_file_bytes on both
+        // sides — the pass must not pair them (and must not need their bytes).
+        let big_old = "shared line\n".repeat(100);
+        let big_new = format!("{}{}", "shared line\n".repeat(99), "edited line\n");
+        let (old, mut blobs) = manifest_with_blobs(&[("old_big.txt", big_old.as_str())]);
+        let (new, new_blobs) = manifest_with_blobs(&[("new_big.txt", big_new.as_str())]);
+        blobs.extend(new_blobs);
+
+        let config = RenameConfig {
+            max_file_bytes: 64,
+            ..RenameConfig::default()
+        };
+        let changes = old
+            .diff_with_content_renames(&new, blob_loader(&blobs), &config)
+            .unwrap();
+
+        assert_eq!(changes.len(), 2, "expected D+A, got {changes:?}");
+        assert!(!changes.iter().any(|c| c.change_type == ChangeType::Renamed));
+    }
+
+    #[test]
+    fn test_diff_with_content_renames_respects_max_candidates() {
+        let (old, mut blobs) = manifest_with_blobs(&[
+            ("old_a.txt", "a1\na2\na3\na4\n"),
+            ("old_b.txt", "b1\nb2\nb3\nb4\n"),
+        ]);
+        let (new, new_blobs) = manifest_with_blobs(&[
+            ("new_a.txt", "a1\na2\na3\nedited\n"),
+            ("new_b.txt", "b1\nb2\nb3\nedited\n"),
+        ]);
+        blobs.extend(new_blobs);
+
+        // 2 deletes + 2 adds = 4 candidates > 3 -> the content pass bails out.
+        let config = RenameConfig {
+            max_candidates: 3,
+            ..RenameConfig::default()
+        };
+        let changes = old
+            .diff_with_content_renames(&new, blob_loader(&blobs), &config)
+            .unwrap();
+
+        assert_eq!(changes.len(), 4, "expected 2xD + 2xA, got {changes:?}");
+        assert!(!changes.iter().any(|c| c.change_type == ChangeType::Renamed));
+
+        // With the cap lifted, the same pairs are promoted to renames.
+        let changes = old
+            .diff_with_content_renames(&new, blob_loader(&blobs), &RenameConfig::default())
+            .unwrap();
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|c| c.change_type == ChangeType::Renamed)
+                .count(),
+            2,
+            "expected both pairs renamed, got {changes:?}"
+        );
     }
 }

@@ -310,6 +310,126 @@ fn test_diff_shows_changes() {
     oak_cli::commands::diff::run(temp.path(), &[], false, false, false).unwrap();
 }
 
+/// Rename-with-edit parity: a file that was renamed *and* edited (similar
+/// enough for content-similarity rename detection) must show up as a single
+/// R entry — with its old path — in `oak diff --print` and `oak diff --json`,
+/// exactly as `oak commit`/`oak log` record it. It must never regress to a
+/// delete+add pair in the diff paths.
+#[test]
+fn test_diff_print_and_json_report_rename_with_edit() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(
+        temp.path(),
+        "old.txt",
+        "line one\nline two\nline three\nline four\nline five\nline six\n",
+    );
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    // Rename with an edit: 5 of 6 lines shared, similarity ≈ 0.71 ≥ 0.5.
+    fs::remove_file(temp.path().join("old.txt")).unwrap();
+    write_file(
+        temp.path(),
+        "new.txt",
+        "line one\nline two\nline three\nline four\nline five\nline changed\n",
+    );
+
+    let output = oak_bin(temp.path(), &["diff", "--print"]);
+    assert!(output.status.success());
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        printed.contains("rename from old.txt") && printed.contains("rename to new.txt"),
+        "diff --print must show the rename-with-edit as R with its old path:\n{printed}"
+    );
+    assert!(
+        printed.contains("+line changed"),
+        "diff --print should still show the edit hunk:\n{printed}"
+    );
+
+    let output = oak_bin(temp.path(), &["diff", "--json"]);
+    assert!(output.status.success());
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("diff --json should emit valid JSON");
+    let changed = json["changed_files"]
+        .as_array()
+        .expect("changed_files array");
+    assert_eq!(
+        changed.len(),
+        1,
+        "rename-with-edit must be one entry, not D+A: {json}"
+    );
+    assert_eq!(changed[0]["status"], "renamed");
+    assert_eq!(changed[0]["path"], "new.txt");
+    assert_eq!(changed[0]["old_path"], "old.txt");
+}
+
+/// The checkout-free branch diff (`oak branch diff`) must apply the same
+/// content-similarity rename detection as `oak diff` and the commit path, so
+/// a committed rename-with-edit reads as `renamed` there too.
+#[test]
+fn test_branch_diff_json_reports_rename_with_edit() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+
+    let main_head = seed_main_commit(
+        &repo,
+        "src/old_name.rs",
+        "line one\nline two\nline three\nline four\nline five\nline six\n",
+    );
+
+    // Feature branch commit renames the file and edits one line.
+    let blob = repo
+        .put_blob(b"line one\nline two\nline three\nline four\nline five\nline changed\n".to_vec())
+        .unwrap();
+    let manifest = Manifest::new(vec![oak_core::ManifestEntry {
+        path: "src/new_name.rs".to_string(),
+        blob_hash: blob,
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&manifest).unwrap();
+    let feature_commit = Commit::new(
+        "feature".to_string(),
+        Some(main_head),
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        None,
+        vec![],
+    )
+    .unwrap();
+    repo.store_commit(&feature_commit).unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "feature".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("feature", &feature_commit.hash)
+        .unwrap();
+
+    let output = oak_bin(temp.path(), &["branch", "diff", "feature", "--json"]);
+    assert!(
+        output.status.success(),
+        "branch diff failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("branch diff --json should emit valid JSON");
+    let changed = json["changed_files"]
+        .as_array()
+        .expect("changed_files array");
+    assert_eq!(
+        changed.len(),
+        1,
+        "rename-with-edit must be one entry, not D+A: {json}"
+    );
+    assert_eq!(changed[0]["status"], "renamed");
+    assert_eq!(changed[0]["path"], "src/new_name.rs");
+    assert_eq!(changed[0]["old_path"], "src/old_name.rs");
+}
+
 #[test]
 fn test_diff_omits_large_text_hunks_but_keeps_path() {
     let temp = TempDir::new().unwrap();

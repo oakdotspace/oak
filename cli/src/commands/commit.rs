@@ -6,9 +6,8 @@ use std::time::Duration;
 
 use dialoguer::Confirm;
 use oak_core::{
-    detect_renames_by_content, BlobSource, BranchStatus, ChangeType, CommitPhaseError, FileChange,
-    FileMode, Hash, IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig,
-    Result,
+    BlobSource, BranchStatus, ChangeType, CommitPhaseError, FileChange, FileMode, Hash,
+    IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig, Result,
 };
 use oak_core::{Repository, StatCacheEntry};
 use rayon::prelude::*;
@@ -695,11 +694,10 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     let new_manifest = Manifest::new(entries);
 
     // Compute file changes. The manifest-level diff catches exact-hash
-    // renames (pure moves with no edit); content-similarity below promotes
-    // any rename-with-edit pairs in the same pass.
-    let mut changes = old_manifest.diff(&new_manifest);
-    detect_renames_by_content(
-        &mut changes,
+    // renames (pure moves with no edit); content-similarity promotes any
+    // rename-with-edit pairs in the same pass.
+    let mut changes = old_manifest.diff_with_content_renames(
+        &new_manifest,
         |h| Ok(repo.get_blob(h)?.map(|b| b.content)),
         &RenameConfig::default(),
     )?;
@@ -1442,13 +1440,14 @@ fn scan_changes_vs_manifest(
     };
 
     // Compute file changes. Same two-pass logic as commit: exact-hash
-    // renames here, then content-similarity to catch rename-with-edit.
+    // renames, then content-similarity to catch rename-with-edit.
     let activity = output::activity("Comparing snapshots...");
-    let mut changes = old_manifest.diff_entries_with_renames(&scan.entries);
-    activity.set_message("Checking rename candidates...");
-    detect_renames_by_content(
-        &mut changes,
+    let mut changes = old_manifest.diff_entries_with_content_renames(
+        &scan.entries,
         |h| {
+            // The loader only runs during the content-similarity pass, so this
+            // flips the spinner message exactly when rename scanning starts.
+            activity.set_message("Checking rename candidates...");
             if let Some(content) = scan.ephemeral_blobs.get(h) {
                 Ok(Some(content.clone()))
             } else {

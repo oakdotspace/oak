@@ -4,8 +4,8 @@ use std::path::Path;
 
 use oak_core::{
     three_way_merge_manifests, ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash,
-    Manifest, ManifestEntry, MergeConflict, OakError, Repository, Result, SqliteRepository,
-    DEFAULT_BRANCH,
+    Manifest, ManifestEntry, MergeConflict, OakError, RenameConfig, Repository, Result,
+    SqliteRepository, DEFAULT_BRANCH,
 };
 use serde::Serialize;
 
@@ -980,6 +980,82 @@ mod tests {
             "expected unavailable comparison caveat, got {:?}",
             computed.extra_caveats
         );
+    }
+
+    /// Rename-with-edit parity: the checkout-free branch diff must report a
+    /// renamed+edited file as a single `renamed` entry (with `old_path`), the
+    /// way `oak log` records it and `oak diff` shows it — not as delete+add.
+    #[test]
+    fn tree_and_contribution_diffs_detect_rename_with_edit() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        let (old_entry, _) = manifest_entry(
+            &repo,
+            "src/old_name.rs",
+            "line one\nline two\nline three\nline four\nline five\nline six\n",
+        );
+        let main_manifest_hash = repo.put_manifest(vec![old_entry]).unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        // Renamed and edited: 5 of 6 lines shared -> similarity ≈ 0.71.
+        let (new_entry, _) = manifest_entry(
+            &repo,
+            "src/new_name.rs",
+            "line one\nline two\nline three\nline four\nline five\nline changed\n",
+        );
+        let feature_manifest_hash = repo.put_manifest(vec![new_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(main_head.clone()),
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+
+        let comparison = branch_comparison(&repo, "feature", "main").unwrap();
+        for mode in [DiffMode::Tree, DiffMode::Contribution, DiffMode::NetMerge] {
+            let computed =
+                compute_branch_diff(&repo, &comparison, "feature", "main", mode).unwrap();
+            assert_eq!(
+                computed.changed_file_count,
+                1,
+                "{} diff should collapse the rename-with-edit into one entry: {:?}",
+                mode.as_str(),
+                computed.changed_files
+            );
+            let file = &computed.changed_files[0];
+            assert_eq!(file.path, "src/new_name.rs");
+            assert_eq!(file.status, "renamed");
+            assert_eq!(file.old_path.as_deref(), Some("src/old_name.rs"));
+        }
     }
 
     #[test]
@@ -1975,7 +2051,7 @@ pub(crate) fn merge_preview_for_branch(
     let conflicts =
         predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, parent_name)?;
     let merged_manifest = Manifest::new(outcome.clean_entries);
-    let changes = parent_manifest.diff(&merged_manifest);
+    let changes = diff_manifests_with_content_renames(repo, &parent_manifest, &merged_manifest)?;
     let changed_files = summarize_manifest_changes(repo, &changes)?;
     let clean = conflicts.is_empty();
     let recommended = if clean {
@@ -2318,7 +2394,11 @@ fn compute_branch_diff(
                     "fork_point_unavailable_empty_tree".to_string(),
                 )
             };
-            let changes = fork_manifest.diff(&comparison.branch_manifest);
+            let changes = diff_manifests_with_content_renames(
+                repo,
+                &fork_manifest,
+                &comparison.branch_manifest,
+            )?;
             let changed_files = summarize_manifest_changes(repo, &changes)?;
             Ok(BranchDiffComputed {
                 changed_file_count: changed_files.len(),
@@ -2381,7 +2461,11 @@ fn compute_branch_diff(
                 .against_manifest
                 .as_ref()
                 .expect("available net-merge prediction includes against manifest");
-            let changes = against_manifest.diff(&prediction.merged_manifest);
+            let changes = diff_manifests_with_content_renames(
+                repo,
+                against_manifest,
+                &prediction.merged_manifest,
+            )?;
             let changed_files = summarize_manifest_changes(repo, &changes)?;
             if prediction.conflict_count > 0 {
                 extra_caveats.push(format!(
@@ -2432,9 +2516,11 @@ fn tree_diff_evidence(
         });
     }
 
-    let changes = comparison
-        .comparison_manifest
-        .diff(&comparison.branch_manifest);
+    let changes = diff_manifests_with_content_renames(
+        repo,
+        &comparison.comparison_manifest,
+        &comparison.branch_manifest,
+    )?;
     let changed_files = summarize_manifest_changes(repo, &changes)?;
     Ok(TreeDiffEvidence {
         changed_file_count: changed_files.len(),
@@ -2716,6 +2802,23 @@ fn is_local_merge_data_unavailable(err: &OakError) -> bool {
             | OakError::IncompleteCommitData { .. }
             | OakError::IncompleteManifestData { .. }
             | OakError::IncompleteBlobData { .. }
+    )
+}
+
+/// Manifest-to-manifest diff with full rename detection — exact-hash renames
+/// plus content-similarity promotion of rename-with-edit pairs — so the
+/// checkout-free branch diffs report the same R entries `oak log` records and
+/// `oak diff` shows. Uses the default [`RenameConfig`] caps; blobs missing
+/// locally or above the size cap simply stay Delete+Add.
+fn diff_manifests_with_content_renames(
+    repo: &dyn Repository,
+    old: &Manifest,
+    new: &Manifest,
+) -> Result<Vec<FileChange>> {
+    old.diff_with_content_renames(
+        new,
+        |h| Ok(repo.get_blob(h)?.map(|b| b.content)),
+        &RenameConfig::default(),
     )
 }
 
