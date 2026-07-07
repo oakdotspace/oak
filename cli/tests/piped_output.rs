@@ -684,8 +684,603 @@ fn diff_path_scoping_filters_files_and_reports_empty_scopes() {
     );
     assert!(!text.contains("src/a.txt"), "scope leaked: {text}");
 
-    let text = stdout(&oak(temp.path(), &["diff", "--print", "no-such-dir"]));
+    // A leading argument that is neither a revision nor an existing path is
+    // treated as a typo (like git), with `--` as the documented escape
+    // hatch for paths that no longer exist on disk.
+    let out = oak(temp.path(), &["diff", "--print", "no-such-dir"]);
+    assert_eq!(out.status.code(), Some(2), "usage error expected");
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        err.contains("'no-such-dir' is not a branch, commit, or existing path"),
+        "got: {err}"
+    );
+
+    let text = stdout(&oak(temp.path(), &["diff", "--print", "--", "no-such-dir"]));
     assert_eq!(text, "No differences in the given paths\n");
+}
+
+/// A repo with two commits and a feature branch, for endpoint diffs.
+fn endpoint_fixture_repo() -> (tempfile::TempDir, String, String) {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("base.txt"), "alpha\nbeta\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    let first = stdout(&oak(dir, &["hash"])).trim().to_string();
+    assert!(oak(dir, &["switch", "-c", "feature"]).status.success());
+    std::fs::write(dir.join("base.txt"), "alpha\nBETA\ngamma\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    let second = stdout(&oak(dir, &["hash"])).trim().to_string();
+    (temp, first, second)
+}
+
+#[test]
+fn diff_between_two_commits_prints_hunks_checkout_free() {
+    let (temp, first, second) = endpoint_fixture_repo();
+    let out = oak(temp.path(), &["diff", &first[..8], &second[..8], "--print"]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("-beta"), "got: {text}");
+    assert!(text.contains("+BETA"), "got: {text}");
+    assert!(text.contains("+gamma"), "got: {text}");
+}
+
+#[test]
+fn diff_single_branch_defaults_to_contribution_and_stat_fallback_is_self_describing() {
+    let (temp, _, _) = endpoint_fixture_repo();
+    let out = oak(temp.path(), &["diff", "feature"]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("M base.txt"), "got: {text}");
+    // Piped output degrades to stat + a footer naming the exact commands
+    // that fetch more — callers never guess flags. The invocation is the
+    // canonical resolved-explicit form (defaults spelled out), identical to
+    // the stubs in the JSON payload.
+    assert!(
+        text.contains("# hunks: oak diff feature --against main --mode contribution --print"),
+        "got: {text}"
+    );
+}
+
+#[test]
+fn diff_json_command_stubs_match_the_human_footer_spelling() {
+    let (temp, _, _) = endpoint_fixture_repo();
+    let out = oak(temp.path(), &["diff", "feature", "--json"]);
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    let recommended: Vec<&str> = json["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command.as_str().unwrap())
+        .collect();
+    // Same canonical resolved-explicit invocation the human footer prints.
+    assert!(
+        recommended.contains(&"oak diff feature --against main --mode contribution --json --hunks"),
+        "got: {recommended:?}"
+    );
+    assert!(
+        recommended.contains(&"oak diff feature --against main --mode contribution --print"),
+        "got: {recommended:?}"
+    );
+}
+
+#[test]
+fn diff_single_branch_json_reports_endpoint_diff_kind() {
+    let (temp, _, _) = endpoint_fixture_repo();
+    let out = oak(temp.path(), &["diff", "feature", "--json"]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(json["kind"], "endpoint_diff");
+    assert_eq!(json["diff_mode"], "contribution");
+    assert_eq!(json["branch"], "feature");
+    assert_eq!(json["changed_file_count"], 1);
+    assert_eq!(json["changed_files"][0]["path"], "base.txt");
+    // Endpoint diffs do not compute lineage; the field is omitted rather
+    // than emitted as an all-null stub that fakes real zeros.
+    assert!(json.get("merge_lineage_evidence").is_none(), "got: {json}");
+}
+
+#[test]
+fn endpoint_diff_reports_rename_with_edit_as_renamed() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(
+        dir.join("old.txt"),
+        "line one\nline two\nline three\nline four\nline five\nline six\n",
+    )
+    .unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    let first = stdout(&oak(dir, &["hash"])).trim().to_string();
+    assert!(oak(dir, &["switch", "-c", "renamer"]).status.success());
+    std::fs::remove_file(dir.join("old.txt")).unwrap();
+    std::fs::write(
+        dir.join("new.txt"),
+        "line one\nline two\nline three\nline four\nline five\nline changed\n",
+    )
+    .unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    let second = stdout(&oak(dir, &["hash"])).trim().to_string();
+
+    // Rename-with-edit parity: the revision-endpoint forms must report the
+    // same single R entry as `oak branch diff --json` — never D+A.
+    let assert_renamed = |json: &serde_json::Value| {
+        let changed = json["changed_files"].as_array().expect("changed_files");
+        assert_eq!(
+            changed.len(),
+            1,
+            "rename-with-edit must be one entry, not D+A: {json}"
+        );
+        assert_eq!(changed[0]["status"], "renamed");
+        assert_eq!(changed[0]["path"], "new.txt");
+        assert_eq!(changed[0]["old_path"], "old.txt");
+    };
+
+    // Single-branch endpoint (contribution mode).
+    let out = oak(dir, &["diff", "renamer", "--json"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    assert_renamed(&json);
+
+    // Commit-pair endpoint (tree diff).
+    let out = oak(dir, &["diff", &first[..8], &second[..8], "--json"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    assert_renamed(&json);
+}
+
+#[test]
+fn diff_treats_rowless_main_as_a_branch_endpoint() {
+    let (temp, _, _) = endpoint_fixture_repo();
+    // A fresh init has no local branch row for `main` (Oak treats main as
+    // server-owned), but `main` is still a branch endpoint — never a
+    // "not a branch, commit, or existing path" usage error.
+    let out = oak(temp.path(), &["diff", "main", "feature"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("M base.txt"), "got: {text}");
+    // The against-side fallback caveat surfaces on stderr, like
+    // `--against main` always did.
+    assert!(
+        stderr(&out).contains("no local head"),
+        "got: {}",
+        stderr(&out)
+    );
+
+    // `main` works in either endpoint position and alone.
+    let out = oak(temp.path(), &["diff", "feature", "main"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = oak(temp.path(), &["diff", "main", "--json"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn diff_json_hunks_attaches_patches_per_file() {
+    let (temp, _, _) = endpoint_fixture_repo();
+    let out = oak(temp.path(), &["diff", "feature", "--json", "--hunks"]);
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    let patch = json["changed_files"][0]["patch"]
+        .as_str()
+        .expect("patch attached");
+    assert!(patch.contains("-beta"), "got: {patch}");
+    assert!(patch.contains("+BETA"), "got: {patch}");
+    assert!(json.get("hunks_truncated").is_none(), "not truncated");
+}
+
+#[test]
+fn diff_json_hunks_max_bytes_truncates_with_resume_command() {
+    let (temp, _, _) = endpoint_fixture_repo();
+    let out = oak(
+        temp.path(),
+        &["diff", "feature", "--json", "--hunks", "--max-bytes", "10"],
+    );
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    assert_eq!(json["hunks_truncated"], true);
+    assert_eq!(json["changed_files"][0]["patch_omitted"], true);
+    assert!(json["changed_files"][0].get("patch").is_none());
+    // The payload names the exact per-file fetch command.
+    let recommended = json["recommended_next_commands"][0].as_str().unwrap();
+    assert!(
+        recommended.contains("--json --hunks -- base.txt"),
+        "got: {recommended}"
+    );
+}
+
+#[test]
+fn diff_json_classifies_noise_files_and_omits_source_category() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("main.rs"), "fn main() { run() }\n").unwrap();
+    std::fs::write(dir.join("Cargo.lock"), "name = \"x\"\n").unwrap();
+    std::fs::create_dir_all(dir.join("vendor")).unwrap();
+    std::fs::write(dir.join("vendor/dep.js"), "x\n").unwrap();
+    std::fs::write(dir.join("gen.rs"), "// @generated by tool\n").unwrap();
+
+    let out = oak(dir, &["diff", "--json"]);
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    let by_path: std::collections::HashMap<&str, &serde_json::Value> = json["changed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| (file["path"].as_str().unwrap(), file))
+        .collect();
+    assert_eq!(by_path["Cargo.lock"]["category"], "lockfile");
+    assert_eq!(by_path["vendor/dep.js"]["category"], "vendored");
+    assert_eq!(by_path["gen.rs"]["category"], "generated");
+    // Ordinary source omits the field entirely: absent means source.
+    assert!(by_path["main.rs"].get("category").is_none());
+}
+
+#[test]
+fn diff_exit_code_reports_differences_without_output_parsing() {
+    let (temp, first, second) = endpoint_fixture_repo();
+    let same = oak(
+        temp.path(),
+        &["diff", &first[..8], &first[..8], "--exit-code"],
+    );
+    assert_eq!(same.status.code(), Some(0));
+    let differs = oak(
+        temp.path(),
+        &["diff", &first[..8], &second[..8], "--exit-code"],
+    );
+    assert_eq!(differs.status.code(), Some(1));
+}
+
+#[test]
+fn word_diff_marks_intra_line_changes_with_plain_markers() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("f.txt"), "the quick brown fox jumps\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("f.txt"), "the quick red fox leaps\n").unwrap();
+
+    let text = stdout(&oak(dir, &["diff", "--print", "--word-diff"]));
+    assert!(text.contains("[-brown-]"), "got: {text}");
+    assert!(text.contains("{+red+}"), "got: {text}");
+    // Unchanged words stay unmarked.
+    assert!(text.contains("the quick"), "got: {text}");
+}
+
+#[test]
+fn unified_context_flag_controls_hunk_width() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("f.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("f.txt"), "one\ntwo\nTHREE\nfour\nfive\n").unwrap();
+
+    let zero = stdout(&oak(dir, &["diff", "--print", "-U", "0"]));
+    assert!(zero.contains("+THREE"), "got: {zero}");
+    assert!(!zero.contains(" two"), "no context expected: {zero}");
+
+    let one = stdout(&oak(dir, &["diff", "--print", "-U", "1"]));
+    assert!(one.contains(" two"), "got: {one}");
+    assert!(!one.contains(" one"), "only one context line: {one}");
+}
+
+/// Two sibling branches (`conf-a`, `conf-b`) editing the same line from a
+/// shared fork point — the merge prediction reports base.txt as a conflict.
+fn conflicting_branches_repo() -> tempfile::TempDir {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("base.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    assert!(oak(dir, &["switch", "-c", "conf-a"]).status.success());
+    assert!(oak(dir, &["switch", "-c", "conf-b"]).status.success());
+    std::fs::write(dir.join("base.txt"), "alpha\nBBB\ngamma\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    assert!(oak(dir, &["switch", "conf-a"]).status.success());
+    std::fs::write(dir.join("base.txt"), "alpha\nAAA\ngamma\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    temp
+}
+
+#[test]
+fn net_merge_diff_names_predicted_conflict_files_instead_of_hiding_them() {
+    let temp = conflicting_branches_repo();
+    let dir = temp.path();
+
+    let out = oak(
+        dir,
+        &["diff", "conf-a", "conf-b", "--mode", "net-merge", "--json"],
+    );
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    let conflicts = json["conflict_files"].as_array().expect("conflicts named");
+    assert!(
+        conflicts.iter().any(|path| path == "base.txt"),
+        "got: {json}"
+    );
+    assert_eq!(json["conflict_file_count"], conflicts.len() as u64);
+    // The conflicted path must NOT masquerade as a clean change — it used
+    // to surface as a synthetic "deleted" row.
+    assert!(
+        !json["changed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "base.txt"),
+        "conflict misreported as a clean change: {json}"
+    );
+}
+
+#[test]
+fn net_merge_conflicts_surface_in_every_output_style() {
+    let temp = conflicting_branches_repo();
+    let dir = temp.path();
+    let revs = ["conf-a", "conf-b", "--mode", "net-merge"];
+
+    let stat = stdout(&oak(dir, &[&["diff"][..], &revs, &["--stat"]].concat()));
+    assert!(
+        stat.contains("! base.txt  conflict predicted"),
+        "stat hides the conflict: {stat}"
+    );
+    assert!(!stat.contains("D base.txt"), "not a deletion: {stat}");
+
+    let names = stdout(&oak(
+        dir,
+        &[&["diff"][..], &revs, &["--name-only"]].concat(),
+    ));
+    assert!(
+        names.lines().any(|line| line == "base.txt"),
+        "name-only hides the conflict: {names}"
+    );
+
+    let printed = stdout(&oak(dir, &[&["diff"][..], &revs, &["--print"]].concat()));
+    assert!(
+        printed.contains("predicted conflict: base.txt"),
+        "print hides the conflict: {printed}"
+    );
+    assert!(
+        !printed.contains("-AAA"),
+        "conflict rendered as a deletion hunk: {printed}"
+    );
+}
+
+#[test]
+fn net_merge_conflicts_respect_path_filters() {
+    let temp = conflicting_branches_repo();
+    let dir = temp.path();
+    // Scoped away from base.txt: the conflict must not leak in.
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    let out = oak(
+        dir,
+        &[
+            "diff",
+            "conf-a",
+            "conf-b",
+            "--mode",
+            "net-merge",
+            "--json",
+            "--",
+            "docs",
+        ],
+    );
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    assert!(
+        json.get("conflict_files").is_none(),
+        "filtered-out conflict leaked: {json}"
+    );
+}
+
+#[test]
+fn exit_code_counts_predicted_conflicts_as_differences() {
+    let temp = conflicting_branches_repo();
+    let dir = temp.path();
+    // The only divergence between these branches is the conflicted file;
+    // --exit-code must not report them as merge-identical.
+    let out = oak(
+        dir,
+        &[
+            "diff",
+            "conf-a",
+            "conf-b",
+            "--mode",
+            "net-merge",
+            "--json",
+            "--exit-code",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
+}
+
+#[test]
+fn double_dash_forces_revision_reading_for_ambiguous_names() {
+    let (temp, _, _) = endpoint_fixture_repo();
+    // `feature` is both a branch and a directory…
+    std::fs::create_dir_all(temp.path().join("feature")).unwrap();
+    // …but a typed `--` is the disambiguation the ambiguity error suggests,
+    // so it must actually work.
+    let out = oak(temp.path(), &["diff", "feature", "--"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("M base.txt"), "got: {text}");
+}
+
+#[test]
+fn explicit_against_survives_into_footer_commands() {
+    let temp = conflicting_branches_repo();
+    let dir = temp.path();
+    let out = oak(dir, &["diff", "conf-b", "--against", "conf-a"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("oak diff conf-b --against conf-a --mode contribution --print"),
+        "footer dropped --against: {text}"
+    );
+}
+
+#[test]
+fn unified_context_applies_to_json_hunks() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("f.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("f.txt"), "one\ntwo\nTHREE\nfour\nfive\n").unwrap();
+
+    let out = oak(dir, &["diff", "--json", "--hunks", "-U", "0"]);
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    let patch = json["changed_files"][0]["patch"].as_str().unwrap();
+    assert!(patch.contains("+THREE"), "got: {patch}");
+    assert!(!patch.contains(" two"), "-U 0 must drop context: {patch}");
+}
+
+#[test]
+fn word_diff_handles_content_lines_starting_with_dashes() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("cli.txt"), "--flag value one\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    // Removed line renders as `---flag value one` — prefix heuristics would
+    // misread it as a file header and mispair the run.
+    std::fs::write(dir.join("cli.txt"), "--flag value two\n").unwrap();
+
+    let text = stdout(&oak(dir, &["diff", "--print", "--word-diff"]));
+    assert!(text.contains("[-one-]"), "got: {text}");
+    assert!(text.contains("{+two+}"), "got: {text}");
+}
+
+#[test]
+fn branch_diff_renders_human_stat_table_without_json_flag() {
+    let (temp, _, _) = endpoint_fixture_repo();
+    let out = oak(temp.path(), &["branch", "diff", "feature"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("M base.txt"), "got: {text}");
+    // The footer points at the `oak diff` endpoint spelling, where
+    // --print/--json exist.
+    assert!(
+        text.contains("# hunks: oak diff feature --against main --mode tree --print"),
+        "got: {text}"
+    );
+}
+
+#[test]
+fn diff_revision_after_path_reports_ordering_not_a_false_unknown() {
+    let (temp, _, _) = endpoint_fixture_repo();
+    std::fs::create_dir_all(temp.path().join("docs")).unwrap();
+    let out = oak(temp.path(), &["diff", "docs", "feature"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    // `feature` IS a branch — the error must name the real constraint
+    // (argument order), never deny the revision exists.
+    assert!(
+        err.contains("revisions must come before paths"),
+        "got: {err}"
+    );
+    assert!(
+        err.contains("'feature'") && err.contains("'docs'"),
+        "error should name the exact args: {err}"
+    );
+    assert!(
+        !err.contains("is not a branch"),
+        "must not deny a real branch: {err}"
+    );
+}
+
+#[test]
+fn diff_third_revision_reports_the_two_revision_limit() {
+    let (temp, first, second) = endpoint_fixture_repo();
+    let out = oak(temp.path(), &["diff", &first[..8], &second[..8], "feature"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("at most two revisions"), "got: {err}");
+    assert!(err.contains("'feature'"), "got: {err}");
+    assert!(
+        !err.contains("is not a branch"),
+        "must not deny a real branch: {err}"
+    );
+}
+
+#[test]
+fn external_difftool_still_surfaces_predicted_conflicts() {
+    let temp = conflicting_branches_repo();
+    let dir = temp.path();
+    // `true` exits 0 and ignores the two tree paths — a difftool that shows
+    // nothing. The predicted conflict must still reach the user afterwards.
+    let out = Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["diff", "conf-a", "conf-b", "--mode", "net-merge"])
+        .current_dir(dir)
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_AUTHOR", "tester")
+        .env("OAK_DIFF_TOOL", "true")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("oak binary should run");
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("predicted conflict: base.txt"),
+        "external-tool style hides the conflict: {text}"
+    );
+}
+
+#[test]
+fn truncated_hunks_name_a_fetch_command_per_omitted_file_with_quoting() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "new\n").unwrap();
+    std::fs::write(dir.join("with space.txt"), "spaced\n").unwrap();
+
+    let out = oak(dir, &["diff", "--json", "--hunks", "--max-bytes", "1"]);
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    assert_eq!(json["hunks_truncated"], true);
+    let recommended: Vec<&str> = json["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command.as_str().unwrap())
+        .collect();
+    // Every omitted file gets its own ready-to-run fetch command, and paths
+    // with shell metacharacters are quoted.
+    assert!(
+        recommended.contains(&"oak diff --json --hunks -- a.txt"),
+        "got: {recommended:?}"
+    );
+    assert!(
+        recommended.contains(&"oak diff --json --hunks -- b.txt"),
+        "got: {recommended:?}"
+    );
+    assert!(
+        recommended.contains(&"oak diff --json --hunks -- 'with space.txt'"),
+        "got: {recommended:?}"
+    );
+}
+
+#[test]
+fn diff_ambiguous_revision_and_path_names_both_invocations() {
+    let (temp, _, _) = endpoint_fixture_repo();
+    std::fs::create_dir_all(temp.path().join("feature")).unwrap();
+    let out = oak(temp.path(), &["diff", "feature"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(
+        err.contains("'feature' is both a branch and an existing path"),
+        "got: {err}"
+    );
+    assert!(err.contains("oak diff -- feature"), "got: {err}");
 }
 
 #[test]

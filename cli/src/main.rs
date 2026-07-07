@@ -227,11 +227,28 @@ enum Commands {
         force: bool,
     },
 
-    /// Browse changes between working directory and HEAD
+    /// Browse changes between the working directory, branches, or commits
     Diff {
-        /// Limit the diff to these files or directories (repo paths,
-        /// absolute, or relative to the current directory)
+        /// Revisions and/or path filters. Up to two leading arguments that
+        /// name a branch or commit (unique hash prefix, ≥ 4 hex chars)
+        /// select the diff endpoints — `oak diff <branch>` shows the
+        /// branch's contribution checkout-free, `oak diff <commit>` compares
+        /// it to the working tree, `oak diff <rev> <rev>` diffs two
+        /// revisions. Remaining arguments (or everything after `--`) limit
+        /// the diff to those files or directories
         paths: Vec<PathBuf>,
+
+        /// Base to compare a branch endpoint against (defaults to the
+        /// branch's parent)
+        #[arg(long)]
+        against: Option<String>,
+
+        /// Diff perspective for branch endpoints: contribution (fork point
+        /// vs branch — what the branch did; default for `oak diff
+        /// <branch>`), tree (base head vs branch head; default for two
+        /// revisions), or net-merge (base vs predicted merge result)
+        #[arg(long)]
+        mode: Option<String>,
 
         /// Emit machine-readable JSON summary
         #[arg(long)]
@@ -244,6 +261,17 @@ enum Commands {
         /// Start --json changed-file summaries at this offset
         #[arg(long, requires = "json", default_value_t = 0)]
         changed_files_offset: usize,
+
+        /// Include unified hunks per file in --json output (progressive
+        /// disclosure: summary first, then hunks — scope with path filters
+        /// to fetch one file's patch)
+        #[arg(long, requires = "json")]
+        hunks: bool,
+
+        /// Byte budget across all --hunks patches; files past the budget
+        /// carry "patch_omitted": true and can be fetched individually
+        #[arg(long, requires = "hunks")]
+        max_bytes: Option<usize>,
 
         /// Print the diff to stdout instead of opening the interactive browser
         #[arg(long, conflicts_with = "name_only")]
@@ -262,6 +290,20 @@ enum Commands {
         /// uncommitted changes vs HEAD
         #[arg(long, conflicts_with = "json")]
         branch: bool,
+
+        /// Exit with code 1 when differences exist and 0 when there are
+        /// none (like `git diff --exit-code`), for scripting without
+        /// parsing output
+        #[arg(long)]
+        exit_code: bool,
+
+        /// Number of context lines around hunks in printed/browsed diffs
+        #[arg(short = 'U', long = "unified", value_name = "N")]
+        unified: Option<usize>,
+
+        /// Mark intra-line changes in printed hunks with [-old-] / {+new+}
+        #[arg(long, requires = "print")]
+        word_diff: bool,
     },
 
     /// Show the status of the working directory
@@ -1408,6 +1450,24 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
     }
 }
 
+/// Whether a literal `--` appeared on the command line, and how many
+/// arguments followed it. Clap folds them into the positional list without
+/// recording the separator, but `oak diff` needs both facts: positionals
+/// after `--` are always paths, and the presence of `--` itself is the
+/// user's disambiguation that everything before it is a revision.
+fn positionals_after_double_dash() -> Option<usize> {
+    let mut seen = false;
+    let mut count = 0usize;
+    for arg in std::env::args_os().skip(1) {
+        if seen {
+            count += 1;
+        } else if arg == "--" {
+            seen = true;
+        }
+    }
+    seen.then_some(count)
+}
+
 /// Stable Oak CLI exit-code contract:
 /// 0 success; 1 generic error; 2 usage error; 3 repository locked/retryable;
 /// 4 dirty working tree blocked the operation; 5 merge/sync conflicts or an
@@ -1820,9 +1880,11 @@ fn main() {
                                     changed_files_offset,
                                 )
                             } else {
-                                Err(oak_core::OakError::InvalidArgument(
-                                    "`oak branch diff` currently requires --json".to_string(),
-                                ))
+                                // Human-readable branch diff: same endpoint
+                                // presentation `oak diff <branch>` uses —
+                                // stat table on a pipe, browser on a TTY.
+                                commands::diff::branch_diff_human(&cwd, &name, &against, diff_mode)
+                                    .map(|_| ())
                             }
                         }
                     },
@@ -2068,18 +2130,50 @@ fn main() {
 
         Commands::Diff {
             paths,
+            against,
+            mode,
             json,
             changed_files_limit,
             changed_files_offset,
+            hunks,
+            max_bytes,
             print,
             stat,
             name_only,
             branch,
+            exit_code,
+            unified,
+            word_diff,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if branch {
+                // Mount diffs have no revision-endpoint support yet; a
+                // branch name here would silently become an empty path
+                // filter, the exact quiet failure endpoint parsing
+                // eliminates elsewhere. Fail loudly instead.
+                let forced = positionals_after_double_dash().unwrap_or(0);
+                let unknown = paths
+                    .iter()
+                    .take(paths.len().saturating_sub(forced))
+                    .find(|path| !cwd.join(path).exists());
+                if let Some(arg) = unknown {
+                    Err(oak_core::OakError::InvalidArgument(format!(
+                        "'{}' is not an existing path; revision endpoints (branches/commits) are not supported inside a mount yet. For a path that no longer exists, use `oak diff -- {}`",
+                        arg.display(),
+                        arg.display()
+                    )))
+                } else if branch {
                     Err(oak_core::OakError::InvalidArgument(
                         "oak diff --branch is not supported inside a mount; use `oak branch diff <branch>` instead".to_string(),
+                    ))
+                } else if exit_code
+                    || against.is_some()
+                    || mode.is_some()
+                    || hunks
+                    || unified.is_some()
+                    || word_diff
+                {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "oak diff --exit-code/--against/--mode/--hunks/--unified/--word-diff are not supported inside a mount yet".to_string(),
                     ))
                 } else if json {
                     commands::mount::diff_json(
@@ -2091,17 +2185,34 @@ fn main() {
                 } else {
                     commands::mount::diff(&dest, print, &paths, stat, name_only)
                 }
-            } else if json {
-                commands::review::worktree_diff_json(
-                    &cwd,
-                    &paths,
-                    changed_files_limit,
-                    changed_files_offset,
-                )
-            } else if print || stat || name_only {
-                commands::diff::run(&cwd, &paths, stat, name_only, branch)
             } else {
-                commands::diff::run_tui(&cwd, &paths, branch)
+                let request = commands::diff::DiffRequest {
+                    args: paths,
+                    forced_path_count: positionals_after_double_dash(),
+                    json,
+                    json_options: commands::review::DiffJsonOptions {
+                        changed_files_limit,
+                        changed_files_offset,
+                        hunks,
+                        max_bytes,
+                        context: unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
+                    },
+                    print,
+                    stat,
+                    name_only,
+                    branch,
+                    against,
+                    mode,
+                    unified,
+                    word_diff,
+                };
+                // `--exit-code`: report "differences exist" as exit 1 without
+                // making callers parse any output, matching git's convention.
+                match commands::diff::dispatch(&cwd, request) {
+                    Ok(true) if exit_code => std::process::exit(1),
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(e),
+                }
             }
         }
 

@@ -2866,7 +2866,17 @@ fn diff_json_summarizes_working_tree_changes() {
             && f.get("deletions").is_none()
             && f.get("stats_available").is_none()
     }));
-    assert_eq!(json["recommended_next_commands"][0], "oak diff --print");
+    // Progressive disclosure: the structured hunk fetch is the first
+    // recommendation, with the human-readable print as follow-up.
+    assert_eq!(
+        json["recommended_next_commands"][0],
+        "oak diff --json --hunks"
+    );
+    assert!(json["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|command| command == "oak diff --print"));
     assert!(
         !repo.has_blob(&modified_hash).unwrap(),
         "oak diff --json must not persist modified working-tree content"
@@ -3304,14 +3314,29 @@ fn branch_diff_diff_mode_net_merge_shows_predicted_post_merge_effect() {
         .iter()
         .find(|entry| entry["path"] == "tracked.txt")
         .expect("tree diff should include tracked.txt");
-    let net_tracked = net_merge["changed_files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["path"] == "tracked.txt")
-        .expect("net-merge diff should include tracked.txt fallout");
+    // A predicted conflict must never masquerade as a clean change (it
+    // used to surface as a synthetic "deleted" row, because the conflicted
+    // path is absent from the predicted merge manifest). It belongs in
+    // conflict_files, and only there.
+    assert!(
+        !net_merge["changed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "tracked.txt"),
+        "conflicted path must not appear as a clean change: {:?}",
+        net_merge["changed_files"]
+    );
+    assert!(
+        net_merge["conflict_files"]
+            .as_array()
+            .expect("net-merge diff names conflicts")
+            .iter()
+            .any(|path| path == "tracked.txt"),
+        "got: {:?}",
+        net_merge["conflict_files"]
+    );
     assert_eq!(tree_tracked["status"], "modified");
-    assert_eq!(net_tracked["status"], "deleted");
 }
 
 #[test]

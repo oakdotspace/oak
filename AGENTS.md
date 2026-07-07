@@ -15,6 +15,10 @@ Git**. Do not run `git` commands; use `oak` instead.
 oak status          # show changed files
 oak diff            # show changes vs HEAD
 oak diff --branch   # show the whole branch's diff (commits + dirty files) vs its fork point on main
+oak diff <branch>   # checkout-free branch diff (contribution view; --mode tree|contribution|net-merge, --against <base>)
+oak diff <rev> <rev>          # diff two branches/commits (unique hash prefixes ok; paths after `--`)
+oak diff <branch> --json      # per-file summary JSON; add --hunks for patches, --max-bytes <n> to bound them
+oak diff --exit-code          # exit 1 when differences exist, 0 when none (like git)
 oak commit          # local checkpoint only (no message — no -m; never pushes)
 oak commit --push   # checkpoint, then publish the branch
 oak commit <paths>  # checkpoint only the changes under the given files/directories
@@ -41,6 +45,35 @@ unavailable. Run `oak --help` for the full command reference.
 
 > Claude Code reads `CLAUDE.md`, which is just a one-line `@AGENTS.md` import
 > pointing here — so this file is the single source of truth.
+
+## Machine-readable output contract
+
+Oak's `--json` output is a stable surface agents may build durable habits
+on. The rules:
+
+- **Schemas are append-only within a `schema_version`.** New fields may
+  appear at any time; existing fields are never removed or renamed and
+  never change meaning without a `schema_version` bump. Parse leniently:
+  ignore fields you don't recognize.
+- **Absent means default.** Optional fields are omitted when they carry
+  their default value (e.g. a missing `category` means `"source"`, a
+  missing `binary_or_large` means `false`).
+- **Every payload is self-describing.** `recommended_next_commands`
+  contains exact invocations for the natural next step — prefer running
+  one of those over guessing flags. Paged payloads carry a
+  `changed_files_page` block with `next_offset` and a ready-to-run
+  `next_page_command`.
+- **Budgets are explicit.** Hunk-emitting output honors `--max-bytes`;
+  when truncated, the payload says so (`hunks_truncated: true`, per-file
+  `patch_omitted: true`) and names the command that fetches the rest.
+- **Scripting without parsing:** `oak diff --exit-code` exits `1` when
+  differences exist and `0` when there are none (matching `git diff
+  --exit-code`), on top of the exit-code contract in `oak --help`.
+  Predicted conflicts count as differences.
+- **External diff tools:** set `OAK_DIFF_TOOL` to replace the interactive
+  browser with your own tool over two materialized trees. The tool must
+  block until you are done (the trees are temporary) — e.g.
+  `OAK_DIFF_TOOL="code --wait --diff"`.
 
 ## What an Oak Space is
 

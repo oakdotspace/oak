@@ -38,6 +38,53 @@ pub fn binary_or_large_notice(path: &str, old_bytes: &[u8], new_bytes: &[u8]) ->
     None
 }
 
+/// Byte ranges that differ between a paired removed/added line, computed
+/// with a word-level diff: `(ranges_in_old, ranges_in_new)`.
+///
+/// Powers word-level emphasis — the diff browser's intra-line highlights
+/// and `oak diff --word-diff`. Returns `None` when the pair is mostly
+/// different (similarity below 0.4): highlighting nearly everything reads
+/// worse than a plain replaced line.
+/// Byte ranges of intra-line changes, one list per side of a paired line.
+pub type InlineRanges = Vec<std::ops::Range<usize>>;
+
+pub fn inline_diff_ranges(old: &str, new: &str) -> Option<(InlineRanges, InlineRanges)> {
+    // Word tokens (whitespace runs are their own tokens, so values
+    // concatenate back to the exact input and byte offsets stay honest).
+    let diff = TextDiff::from_words(old, new);
+    if diff.ratio() < 0.4 {
+        return None;
+    }
+    let mut old_ranges: InlineRanges = Vec::new();
+    let mut new_ranges: InlineRanges = Vec::new();
+    let (mut old_pos, mut new_pos) = (0usize, 0usize);
+    for change in diff.iter_all_changes() {
+        let len = change.value().len();
+        match change.tag() {
+            ChangeTag::Equal => {
+                old_pos += len;
+                new_pos += len;
+            }
+            ChangeTag::Delete => {
+                match old_ranges.last_mut() {
+                    // Coalesce adjacent changed chars into one range.
+                    Some(last) if last.end == old_pos => last.end = old_pos + len,
+                    _ => old_ranges.push(old_pos..old_pos + len),
+                }
+                old_pos += len;
+            }
+            ChangeTag::Insert => {
+                match new_ranges.last_mut() {
+                    Some(last) if last.end == new_pos => last.end = new_pos + len,
+                    _ => new_ranges.push(new_pos..new_pos + len),
+                }
+                new_pos += len;
+            }
+        }
+    }
+    Some((old_ranges, new_ranges))
+}
+
 /// Represents a line change in a diff
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffLine {
@@ -531,5 +578,35 @@ mod tests {
         assert!(output.contains(" line4"));
         // Should NOT show line1 with context=1
         assert!(!output.contains(" line1"));
+    }
+
+    #[test]
+    fn inline_diff_ranges_marks_changed_words_with_exact_byte_offsets() {
+        let old = "the quick brown fox jumps";
+        let new = "the quick red fox leaps";
+        let (old_ranges, new_ranges) = inline_diff_ranges(old, new).expect("similar enough");
+        let old_words: Vec<&str> = old_ranges.iter().map(|r| &old[r.clone()]).collect();
+        let new_words: Vec<&str> = new_ranges.iter().map(|r| &new[r.clone()]).collect();
+        assert_eq!(old_words, vec!["brown", "jumps"]);
+        assert_eq!(new_words, vec!["red", "leaps"]);
+    }
+
+    #[test]
+    fn inline_diff_ranges_declines_mostly_different_lines() {
+        assert!(inline_diff_ranges("AAA", "BBB").is_none());
+    }
+
+    #[test]
+    fn inline_diff_ranges_handles_multibyte_content() {
+        let old = "prefix héllo suffix";
+        let new = "prefix wörld suffix";
+        let (old_ranges, new_ranges) = inline_diff_ranges(old, new).expect("similar enough");
+        // Ranges must be valid char boundaries — slicing panics otherwise.
+        for r in &old_ranges {
+            let _ = &old[r.clone()];
+        }
+        for r in &new_ranges {
+            let _ = &new[r.clone()];
+        }
     }
 }

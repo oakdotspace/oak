@@ -28,40 +28,111 @@ use crate::output;
 /// With `branch: true`, the pre-image is the current branch's fork point on
 /// its parent instead of HEAD, so the diff covers the branch's whole
 /// contribution — its commits plus the dirty working tree.
+/// Diff the working tree (or, with `branch`, the whole branch contribution)
+/// against its base and render with the requested output style. Library
+/// surface used by integration tests; the CLI goes through [`dispatch`].
 pub fn run(
     path: &Path,
     paths: &[std::path::PathBuf],
     stat: bool,
     name_only: bool,
     branch: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
 
     let filters = resolve_filters(path, &work_tree, paths)?;
     let source = collect_source(repo.as_ref(), &work_tree, branch)?;
-    let changes = filter_changes(source.changes, &filters);
-    if changes.is_empty() {
-        output::info(no_differences_message(&filters));
-        return Ok(());
+    present(
+        repo.as_ref(),
+        &work_tree,
+        source,
+        &filters,
+        stat,
+        name_only,
+        !stat && !name_only,
+        RenderOptions::default(),
+    )
+}
+
+/// Render an already-collected [`DiffSource`] through one of the output
+/// styles. The single presentation seam for every diff form — working tree,
+/// `--branch`, and revision endpoints — so they can never drift apart:
+///
+/// - `name_only` → bare paths;
+/// - `stat` → per-file counts;
+/// - `print` → colorized hunks (paged on a TTY);
+/// - otherwise → the interactive browser on a TTY, or the stat summary
+///   plus a self-describing footer when piped (signal first for scripts
+///   and agents; the footer names the exact commands that fetch more).
+#[allow(clippy::too_many_arguments)] // internal seam; every call site is in this file
+fn present(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    source: DiffSource,
+    filters: &[String],
+    stat: bool,
+    name_only: bool,
+    print: bool,
+    options: RenderOptions,
+) -> Result<bool> {
+    let changes = filter_changes(source.changes, filters);
+    // Predicted conflicts obey the user's path filters like any change row,
+    // and every output style must surface them — a conflict that only shows
+    // in one view is a conflict that gets missed.
+    let conflicts: Vec<&String> = source
+        .conflict_paths
+        .iter()
+        .filter(|path| filters.is_empty() || path_matches(path, filters))
+        .collect();
+    if changes.is_empty() && conflicts.is_empty() {
+        output::info(no_differences_message(filters));
+        return Ok(false);
     }
 
     if name_only {
         for line in render_name_only(&changes) {
             output::print_line(&line);
         }
-        return Ok(());
+        for path in &conflicts {
+            output::print_line(path);
+        }
+        return Ok(true);
     }
 
-    let activity = output::activity("Loading pre-image manifest...");
     let base_files = manifest_file_map(&source.base_manifest);
 
-    if stat {
-        activity.set_message("Computing diff statistics...");
+    // `OAK_DIFF_TOOL` replaces the built-in browser with an external tool
+    // over two materialized trees (old, new), like `git difftool -d`. It
+    // outranks the non-TTY stat fallback: setting it is an explicit ask.
+    if !print && !stat {
+        if let Ok(tool) = std::env::var("OAK_DIFF_TOOL") {
+            if !tool.trim().is_empty() {
+                run_external_difftool(
+                    &tool,
+                    repo,
+                    work_tree,
+                    &base_files,
+                    &changes,
+                    &source.worktree_blobs,
+                )?;
+                // Predicted-conflict paths are excluded from the change set
+                // the tool saw; surface them here so the external-tool style
+                // honors the every-output-shows-conflicts invariant above.
+                for path in &conflicts {
+                    output::print_line(&predicted_conflict_line(path));
+                }
+                return Ok(true);
+            }
+        }
+    }
+
+    if stat || (!print && !io::stdout().is_terminal()) {
+        let activity = output::activity("Computing diff statistics...");
         let rows = render_stat_with_worktree_blobs(
-            repo.as_ref(),
-            &work_tree,
+            repo,
+            work_tree,
             &base_files,
             &changes,
             &source.worktree_blobs,
@@ -70,17 +141,313 @@ pub fn run(
         for line in rows {
             output::print_line(&line);
         }
-        return Ok(());
+        for path in &conflicts {
+            output::print_line(&format!("! {path}  conflict predicted"));
+        }
+        if !stat {
+            // Non-TTY fallback is a stat summary by design; tell the caller
+            // exactly how to get more instead of making it guess flags.
+            output::print_line(&format!(
+                "# hunks: {stub} --print · structured: {stub} --json",
+                stub = source.command_stub
+            ));
+        }
+        return Ok(true);
     }
 
-    activity.finish_and_clear();
-    print_changes(
-        repo.as_ref(),
-        &work_tree,
+    if print {
+        print_changes(
+            repo,
+            work_tree,
+            &base_files,
+            &changes,
+            &source.worktree_blobs,
+            options,
+        )?;
+        for path in &conflicts {
+            output::print_line(&predicted_conflict_line(path));
+        }
+        return Ok(true);
+    }
+
+    let mut entries = build_entries_with_worktree_blobs(
+        repo,
+        work_tree,
         &base_files,
         &changes,
         &source.worktree_blobs,
+        options,
+    )?;
+    // Predicted-conflict paths are excluded from a net-merge change set;
+    // give them tree entries anyway so the browser can mark them instead of
+    // hiding them.
+    for path in &conflicts {
+        let path = (*path).clone();
+        entries.push(FileEntry {
+            path: path.clone(),
+            display_path: path.clone(),
+            change_type: ChangeType::Modified,
+            lines: vec![
+                format!("⚠ {path}: the merge prediction says this file would conflict."),
+                "It is excluded from the net-merge diff; run `oak merge` to resolve it for real."
+                    .to_string(),
+            ],
+            emphasis: vec![Vec::new(), Vec::new()],
+            category: None,
+            conflict: true,
+        });
+    }
+    run_tui_entries(entries, &source.scope_label)?;
+    Ok(true)
+}
+
+/// The one-line predicted-conflict marker shared by the `--print` and
+/// external-tool output styles, so no style words the invariant differently.
+fn predicted_conflict_line(path: &str) -> String {
+    format!(
+        "⚠ predicted conflict: {path} (excluded from the net-merge diff; run `oak merge` to resolve)"
     )
+}
+
+/// Materialize the old and new sides of a change set into two temp trees
+/// and hand them to `$OAK_DIFF_TOOL <old> <new>`. The tool line is split on
+/// whitespace.
+///
+/// The temp trees are deleted when the tool **exits**, so the tool must
+/// block until the user is done — like `git difftool`. GUI launchers that
+/// hand off to a running instance and return immediately need their wait
+/// flag: `OAK_DIFF_TOOL="code --wait --diff"`, not `code --diff`.
+fn run_external_difftool(
+    tool: &str,
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    changes: &[FileChange],
+    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let old_root = temp.path().join("old");
+    let new_root = temp.path().join("new");
+    fs::create_dir_all(&old_root)?;
+    fs::create_dir_all(&new_root)?;
+
+    let write_side = |root: &Path, rel: &str, bytes: &[u8]| -> Result<()> {
+        let dest = root.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dest, bytes)?;
+        Ok(())
+    };
+
+    for change in changes {
+        let (old_bytes, new_bytes) =
+            change_bytes(repo, work_tree, head_files, change, worktree_blobs)?;
+        let old_path = change.old_path.as_deref().unwrap_or(&change.path);
+        match change.change_type {
+            ChangeType::Added => write_side(&new_root, &change.path, &new_bytes)?,
+            ChangeType::Deleted => write_side(&old_root, old_path, &old_bytes)?,
+            ChangeType::Modified | ChangeType::Renamed => {
+                write_side(&old_root, old_path, &old_bytes)?;
+                write_side(&new_root, &change.path, &new_bytes)?;
+            }
+        }
+    }
+
+    let mut parts = tool.split_whitespace();
+    let program = parts
+        .next()
+        .ok_or_else(|| OakError::InvalidArgument("OAK_DIFF_TOOL is empty".to_string()))?;
+    let status = Command::new(program)
+        .args(parts)
+        .arg(&old_root)
+        .arg(&new_root)
+        .status()
+        .map_err(|err| {
+            OakError::InvalidArgument(format!("OAK_DIFF_TOOL '{tool}' failed to launch: {err}"))
+        })?;
+    // Exit code 1 conventionally means "differences found" for diff-like
+    // tools; only complain about real failures.
+    if !status.success() && status.code() != Some(1) {
+        output::warning(&format!("OAK_DIFF_TOOL exited with {status}"));
+    }
+    Ok(())
+}
+
+/// Everything `oak diff` (non-mount) can be asked to do, bundled so the
+/// dispatcher has one signature. Built in `main.rs` straight from the CLI
+/// flags.
+pub struct DiffRequest {
+    pub args: Vec<std::path::PathBuf>,
+    /// `Some(n)` when a literal `--` appeared, with `n` positionals after
+    /// it (always paths). The separator's presence also forces the leading
+    /// arguments to be read as revisions.
+    pub forced_path_count: Option<usize>,
+    pub json: bool,
+    pub json_options: super::review::DiffJsonOptions,
+    pub print: bool,
+    pub stat: bool,
+    pub name_only: bool,
+    pub branch: bool,
+    pub against: Option<String>,
+    pub mode: Option<String>,
+    /// `-U/--unified` context lines (None = default 3).
+    pub unified: Option<usize>,
+    /// `--word-diff`: mark intra-line changes in printed hunks.
+    pub word_diff: bool,
+}
+
+/// Single entry point for `oak diff` outside a mount: resolves revision
+/// endpoints, validates flag combinations, and routes to the JSON or human
+/// renderers. Returns whether differences were found (for `--exit-code`).
+pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
+    let ctx = crate::resolve::resolve(path)?;
+    let work_tree = ctx.work_tree.clone();
+    let repo = ctx.open()?;
+
+    let (endpoints, paths) = split_endpoint_args(
+        repo.as_ref(),
+        path,
+        &request.args,
+        request.forced_path_count,
+    )?;
+    let mode = request
+        .mode
+        .as_deref()
+        .map(super::review::DiffMode::parse)
+        .transpose()?;
+
+    if endpoints.is_empty() {
+        if request.against.is_some() || mode.is_some() {
+            return Err(OakError::InvalidArgument(
+                "--against/--mode require a revision endpoint, e.g. `oak diff <branch> --mode tree`"
+                    .to_string(),
+            ));
+        }
+        if request.json {
+            drop(repo);
+            return super::review::worktree_diff_json(path, &paths, request.json_options);
+        }
+        let filters = resolve_filters(path, &work_tree, &paths)?;
+        let source = collect_source(repo.as_ref(), &work_tree, request.branch)?;
+        return present(
+            repo.as_ref(),
+            &work_tree,
+            source,
+            &filters,
+            request.stat,
+            request.name_only,
+            request.print,
+            render_options(&request),
+        );
+    }
+
+    if request.branch {
+        return Err(OakError::InvalidArgument(
+            "--branch conflicts with revision endpoints; `oak diff <branch>` already diffs that branch".to_string(),
+        ));
+    }
+
+    if request.json {
+        drop(repo);
+        return super::review::endpoint_diff_json(
+            path,
+            &endpoints,
+            &paths,
+            request.against.as_deref(),
+            mode,
+            request.json_options,
+        );
+    }
+
+    let filters = resolve_filters(path, &work_tree, &paths)?;
+    let source = endpoint_source(
+        repo.as_ref(),
+        &work_tree,
+        &endpoints,
+        request.against.as_deref(),
+        mode,
+    )?;
+    present(
+        repo.as_ref(),
+        &work_tree,
+        source,
+        &filters,
+        request.stat,
+        request.name_only,
+        request.print,
+        render_options(&request),
+    )
+}
+
+fn render_options(request: &DiffRequest) -> RenderOptions {
+    RenderOptions {
+        context: request.unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
+        word_diff: request.word_diff,
+    }
+}
+
+/// Human-readable `oak branch diff <name>`: the endpoint presentation over
+/// the branch-mode manifest pair — stat table when piped, interactive
+/// browser on a TTY. The JSON twin is `review::branch_diff_json`; both
+/// resolve through `review::branch_mode_manifests`, so they can never
+/// disagree about what changed.
+pub fn branch_diff_human(
+    path: &Path,
+    branch: &str,
+    against: &str,
+    mode: super::review::DiffMode,
+) -> Result<bool> {
+    let ctx = crate::resolve::resolve(path)?;
+    let work_tree = ctx.work_tree.clone();
+    let repo = ctx.open()?;
+
+    let data = super::review::branch_mode_manifests(repo.as_ref(), branch, against, mode)?;
+    for caveat in &data.caveats {
+        output::warning(caveat);
+    }
+    let changes = data.changes(repo.as_ref())?;
+    let source = DiffSource {
+        changes,
+        base_manifest: Some(data.base),
+        worktree_blobs: HashMap::new(),
+        scope_label: format!("{branch} vs {against} ({})", mode.as_str()),
+        // `oak branch diff` itself has no --print/--hunks surface; point the
+        // footer at the `oak diff` endpoint spelling, where both exist.
+        command_stub: format!(
+            "oak diff {branch} --against {against} --mode {}",
+            mode.as_str()
+        ),
+        conflict_paths: data.conflict_paths,
+    };
+    present(
+        repo.as_ref(),
+        &work_tree,
+        source,
+        &[],
+        false,
+        false,
+        false,
+        RenderOptions::default(),
+    )
+}
+
+/// How hunks are rendered: context width (`-U`) and word-level change
+/// markers (`--word-diff`). The TUI ignores `word_diff` — it always shows
+/// intra-line emphasis natively.
+#[derive(Clone, Copy)]
+pub(crate) struct RenderOptions {
+    pub context: usize,
+    pub word_diff: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            context: oak_core::DEFAULT_CONTEXT_LINES,
+            word_diff: false,
+        }
+    }
 }
 
 /// The inputs one diff invocation renders from: the change set, the pre-image
@@ -92,6 +459,12 @@ struct DiffSource {
     base_manifest: Option<oak_core::Manifest>,
     worktree_blobs: HashMap<Hash, Vec<u8>>,
     scope_label: String,
+    /// The exact `oak diff …` invocation (minus output flags) that
+    /// reproduces this diff — used in self-describing footers.
+    command_stub: String,
+    /// Net-merge endpoints: paths predicted to conflict (excluded from the
+    /// change set; shown as ⚠ entries so they never silently disappear).
+    conflict_paths: Vec<String>,
 }
 
 fn collect_source(repo: &dyn Repository, work_tree: &Path, branch: bool) -> Result<DiffSource> {
@@ -112,6 +485,8 @@ fn collect_source(repo: &dyn Repository, work_tree: &Path, branch: bool) -> Resu
         base_manifest: head_manifest_for(repo, &head)?,
         worktree_blobs,
         scope_label: "working tree".to_string(),
+        command_stub: "oak diff".to_string(),
+        conflict_paths: Vec::new(),
     })
 }
 
@@ -141,7 +516,272 @@ fn branch_source(repo: &dyn Repository, work_tree: &Path) -> Result<DiffSource> 
         base_manifest: Some(base_manifest),
         worktree_blobs,
         scope_label: format!("branch {branch} vs {parent}"),
+        command_stub: "oak diff --branch".to_string(),
+        conflict_paths: Vec::new(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Revision endpoints
+//
+// `oak diff` accepts up to two leading revision arguments — branch names or
+// commit hashes (unique prefixes ≥ 4 hex chars) — before its path filters:
+//
+//   oak diff                     working tree vs HEAD
+//   oak diff <branch>            branch contribution vs its fork point
+//   oak diff <commit>            commit vs working tree
+//   oak diff <rev> <rev>         tree diff between two revisions
+//
+// Everything after `--` is always a path. All of this is checkout-free: no
+// endpoint form ever touches the working tree.
+// ---------------------------------------------------------------------------
+
+/// One side of an endpoint diff, as resolved from a CLI argument.
+#[derive(Debug, Clone)]
+pub(crate) enum Endpoint {
+    Branch(String),
+    Commit(Hash),
+}
+
+impl Endpoint {
+    pub(crate) fn display(&self) -> String {
+        match self {
+            Endpoint::Branch(name) => name.clone(),
+            Endpoint::Commit(hash) => hash.as_str().chars().take(12).collect(),
+        }
+    }
+
+    /// The manifest this endpoint denotes (branch effective head, or the
+    /// commit itself).
+    fn manifest(&self, repo: &dyn Repository) -> Result<oak_core::Manifest> {
+        match self {
+            Endpoint::Branch(name) => {
+                let head = super::commit::resolve_effective_head(repo, name)?;
+                super::review::manifest_for_head(repo, head.as_ref())
+            }
+            Endpoint::Commit(hash) => super::review::manifest_for_head(repo, Some(hash)),
+        }
+    }
+}
+
+/// Try to resolve one CLI argument as a revision. `None` means "not a
+/// revision" — the caller treats it as a path filter.
+fn resolve_revision(repo: &dyn Repository, arg: &str) -> Result<Option<Endpoint>> {
+    if repo.get_branch(arg)?.is_some() {
+        return Ok(Some(Endpoint::Branch(arg.to_string())));
+    }
+    let hex_like = arg.len() >= 4 && arg.chars().all(|c| c.is_ascii_hexdigit());
+    if hex_like {
+        if let Ok(hash) = super::checkout::resolve_commit_ref(repo, arg) {
+            return Ok(Some(Endpoint::Commit(hash)));
+        }
+    }
+    // The default branch usually has no local branch row (Oak treats main
+    // as server-owned), and a name recorded as some branch's parent is a
+    // real branch even when it isn't local. Both are branch endpoints; the
+    // comparison layer applies its existing head fallbacks and caveats.
+    if super::review::is_rowless_branch_name(repo, arg)? {
+        return Ok(Some(Endpoint::Branch(arg.to_string())));
+    }
+    Ok(None)
+}
+
+/// Split `oak diff`'s positional args into leading revision endpoints (at
+/// most two) and trailing path filters.
+///
+/// `forced_path_count` is how many positionals appeared after a literal
+/// `--` on the command line: those are always paths, never revisions. An
+/// argument that is both a resolvable revision *and* an existing filesystem
+/// path is ambiguous, and the error spells out both exact invocations —
+/// the user should never have to guess the disambiguation rule.
+pub(crate) fn split_endpoint_args(
+    repo: &dyn Repository,
+    cwd: &Path,
+    args: &[std::path::PathBuf],
+    forced_path_count: Option<usize>,
+) -> Result<(Vec<Endpoint>, Vec<std::path::PathBuf>)> {
+    // A typed `--` is itself the disambiguation: everything before it is a
+    // revision, so the both-revision-and-path check must not fire — that
+    // would make the error's own suggested escape hatch a dead end.
+    let double_dash = forced_path_count.is_some();
+    let candidate_count = args.len().saturating_sub(forced_path_count.unwrap_or(0));
+    let mut endpoints = Vec::new();
+    let mut paths = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        let text = arg.to_string_lossy();
+        let still_leading = index < candidate_count && index == endpoints.len();
+        let revision = if still_leading && endpoints.len() < 2 {
+            resolve_revision(repo, &text)?
+        } else {
+            None
+        };
+        match revision {
+            Some(endpoint) => {
+                if !double_dash && cwd.join(arg).exists() {
+                    let kind = match &endpoint {
+                        Endpoint::Branch(_) => "a branch",
+                        Endpoint::Commit(_) => "a commit",
+                    };
+                    return Err(OakError::InvalidArgument(format!(
+                        "'{text}' is both {kind} and an existing path\n  treat it as a revision:  oak diff {text} --\n  diff just the path:      oak diff -- {text}"
+                    )));
+                }
+                endpoints.push(endpoint);
+            }
+            None => {
+                // An argument before `--` that resolves to nothing is far
+                // more often a typo'd revision than a filter for a deleted
+                // file; fail loudly (like git) and name the escape hatch.
+                if index < candidate_count && !cwd.join(arg).exists() {
+                    // Only leading positions are read as revisions. When the
+                    // arg *would* resolve as one, "not a branch" would be a
+                    // lie — name the real constraint instead.
+                    if resolve_revision(repo, &text)?.is_some() {
+                        if endpoints.len() >= 2 {
+                            return Err(OakError::InvalidArgument(format!(
+                                "oak diff accepts at most two revisions; '{}' and '{}' are already the two, so '{text}' cannot be a third",
+                                endpoints[0].display(),
+                                endpoints[1].display(),
+                            )));
+                        }
+                        let first_path = paths
+                            .first()
+                            .map(|p: &std::path::PathBuf| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        return Err(OakError::InvalidArgument(format!(
+                            "revisions must come before paths: '{text}' appears after path '{first_path}'\n  put the revision first: oak diff {text} -- {first_path}"
+                        )));
+                    }
+                    return Err(OakError::InvalidArgument(format!(
+                        "'{text}' is not a branch, commit, or existing path\n  for a path that no longer exists: oak diff -- {text}"
+                    )));
+                }
+                paths.push(arg.clone());
+            }
+        }
+    }
+    Ok((endpoints, paths))
+}
+
+/// Build the [`DiffSource`] for resolved endpoints. This is where the
+/// endpoint forms get their semantics:
+///
+/// - one branch: checkout-free branch diff, `--mode` picks the perspective
+///   (default **contribution** — "what did this branch do"), `--against`
+///   picks the base (default: the branch's parent).
+/// - one commit: that commit vs the working tree (like `git diff <commit>`).
+/// - two revisions: tree diff base → target; when both are branches,
+///   `--mode` applies with the first revision as the base.
+fn endpoint_source(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    endpoints: &[Endpoint],
+    against: Option<&str>,
+    mode: Option<super::review::DiffMode>,
+) -> Result<DiffSource> {
+    use super::review::DiffMode;
+    match endpoints {
+        [Endpoint::Branch(branch)] => {
+            let against_name = match against {
+                Some(name) => name.to_string(),
+                None => repo
+                    .get_branch(branch)?
+                    .and_then(|row| row.parent_branch)
+                    .unwrap_or_else(|| oak_core::DEFAULT_BRANCH.to_string()),
+            };
+            let mode = mode.unwrap_or(DiffMode::Contribution);
+            let data = super::review::branch_mode_manifests(repo, branch, &against_name, mode)?;
+            for caveat in &data.caveats {
+                output::warning(caveat);
+            }
+            let changes = data.changes(repo)?;
+            // Spell the canonical invocation with defaults resolved
+            // (explicit --against and --mode), matching the JSON payload's
+            // command stubs, so both surfaces name the same command.
+            let command_stub =
+                super::review::endpoint_command_stub(endpoints, Some(&against_name), Some(mode));
+            Ok(DiffSource {
+                changes,
+                base_manifest: Some(data.base),
+                worktree_blobs: HashMap::new(),
+                scope_label: format!("{branch} vs {against_name} ({})", mode.as_str()),
+                command_stub,
+                conflict_paths: data.conflict_paths,
+            })
+        }
+        [Endpoint::Commit(hash)] => {
+            if against.is_some() || mode.is_some() {
+                return Err(OakError::InvalidArgument(
+                    "--against/--mode apply to branch endpoints; `oak diff <commit>` always compares the commit to the working tree".to_string(),
+                ));
+            }
+            let base_manifest = super::review::manifest_for_head(repo, Some(hash))?;
+            let (changes, worktree_blobs) = super::commit::compute_worktree_changes_vs_manifest(
+                repo,
+                work_tree,
+                &base_manifest,
+            )?;
+            Ok(DiffSource {
+                changes,
+                base_manifest: Some(base_manifest),
+                worktree_blobs,
+                scope_label: format!(
+                    "{} vs working tree",
+                    Endpoint::Commit(hash.clone()).display()
+                ),
+                command_stub: super::review::endpoint_command_stub(endpoints, None, None),
+                conflict_paths: Vec::new(),
+            })
+        }
+        [base, target] => {
+            if against.is_some() {
+                return Err(OakError::InvalidArgument(
+                    "--against conflicts with two explicit revisions; the first revision is the base".to_string(),
+                ));
+            }
+            if let (Endpoint::Branch(base_branch), Endpoint::Branch(target_branch)) = (base, target)
+            {
+                let mode = mode.unwrap_or(DiffMode::Tree);
+                let data =
+                    super::review::branch_mode_manifests(repo, target_branch, base_branch, mode)?;
+                for caveat in &data.caveats {
+                    output::warning(caveat);
+                }
+                let changes = data.changes(repo)?;
+                return Ok(DiffSource {
+                    changes,
+                    base_manifest: Some(data.base),
+                    worktree_blobs: HashMap::new(),
+                    scope_label: format!("{base_branch} vs {target_branch} ({})", mode.as_str()),
+                    command_stub: super::review::endpoint_command_stub(endpoints, None, Some(mode)),
+                    conflict_paths: data.conflict_paths,
+                });
+            }
+            if mode.is_some_and(|m| m != DiffMode::Tree) {
+                return Err(OakError::InvalidArgument(
+                    "--mode contribution/net-merge needs two branch endpoints; commit pairs always use a tree diff".to_string(),
+                ));
+            }
+            let base_manifest = base.manifest(repo)?;
+            let target_manifest = target.manifest(repo)?;
+            let changes = super::review::diff_manifests_with_content_renames(
+                repo,
+                &base_manifest,
+                &target_manifest,
+            )?;
+            Ok(DiffSource {
+                changes,
+                base_manifest: Some(base_manifest),
+                worktree_blobs: HashMap::new(),
+                scope_label: format!("{} vs {}", base.display(), target.display()),
+                command_stub: super::review::endpoint_command_stub(endpoints, None, None),
+                conflict_paths: Vec::new(),
+            })
+        }
+        _ => Err(OakError::InvalidArgument(
+            "oak diff accepts at most two revisions".to_string(),
+        )),
+    }
 }
 
 pub(crate) fn render_name_only(changes: &[FileChange]) -> Vec<String> {
@@ -332,17 +972,19 @@ fn print_changes(
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
     worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    options: RenderOptions,
 ) -> Result<()> {
     if io::stdout().is_terminal() {
         let activity = output::activity("Rendering text diffs...");
         let mut formatted = String::new();
         for change in changes {
-            formatted.push_str(&render_change_with_worktree_blobs(
+            formatted.push_str(&render_change_with_options(
                 repo,
                 work_tree,
                 head_files,
                 change,
                 worktree_blobs,
+                options,
             )?);
             formatted.push('\n');
         }
@@ -352,8 +994,14 @@ fn print_changes(
     }
 
     for change in changes {
-        let block =
-            render_change_with_worktree_blobs(repo, work_tree, head_files, change, worktree_blobs)?;
+        let block = render_change_with_options(
+            repo,
+            work_tree,
+            head_files,
+            change,
+            worktree_blobs,
+            options,
+        )?;
         for line in block.lines() {
             output::print_line(line);
         }
@@ -392,12 +1040,13 @@ pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange
 
     let mut formatted = String::new();
     for change in &changes {
-        formatted.push_str(&render_change_with_worktree_blobs(
+        formatted.push_str(&render_change_with_options(
             repo,
             work_tree,
             &head_files,
             change,
             &worktree_blobs,
+            RenderOptions::default(),
         )?);
         formatted.push('\n');
     }
@@ -408,7 +1057,7 @@ pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange
 /// output — a file in the change set is never dropped, even when there's no
 /// textual hunk to show.
 ///
-/// This is the colorized wrapper over [`render_change_lines`]: it takes the raw
+/// This is the colorized wrapper over [`render_change_lines_with_options`]: it takes the raw
 /// per-line block that function produces and runs each line through
 /// [`output::format_diff_line`]. So `oak diff --print` and the interactive
 /// browser render exactly the same lines, just one with ANSI codes and one with
@@ -419,23 +1068,32 @@ pub(crate) fn render_change(
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
 ) -> Result<String> {
-    render_change_with_worktree_blobs(repo, work_tree, head_files, change, &HashMap::new())
+    render_change_with_options(
+        repo,
+        work_tree,
+        head_files,
+        change,
+        &HashMap::new(),
+        RenderOptions::default(),
+    )
 }
 
-fn render_change_with_worktree_blobs(
+fn render_change_with_options(
     repo: &dyn Repository,
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
     worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    options: RenderOptions,
 ) -> Result<String> {
     let mut block = String::new();
-    for line in render_change_lines_with_worktree_blobs(
+    for line in render_change_lines_with_options(
         repo,
         work_tree,
         head_files,
         change,
         worktree_blobs,
+        options,
     )? {
         block.push_str(&output::format_diff_line(&line));
         block.push('\n');
@@ -501,6 +1159,13 @@ fn change_bytes<'a>(
         if let Some(hash) = &change.new_blob_hash {
             if let Some(bytes) = worktree_blobs.get(hash) {
                 return Ok(Cow::Borrowed(bytes.as_slice()));
+            }
+            // Committed post-image (endpoint diffs like `oak diff A B`):
+            // the new side lives in the object store, not the worktree.
+            // Worktree diffs never hit this — their ephemeral hashes are
+            // not stored — so the fall-through below still serves them.
+            if let Some(blob) = repo.get_blob(hash)? {
+                return Ok(Cow::Owned(blob.content));
             }
         }
         Ok(Cow::Owned(read_worktree_bytes(work_tree, path)?))
@@ -568,27 +1233,42 @@ fn read_worktree_bytes(work_tree: &Path, rel: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// [`render_change_lines_with_options`] with an explicit `-U` context width —
+/// the JSON `--hunks` path uses this so `-U 0` actually shrinks patches under
+/// a `--max-bytes` budget.
+pub(crate) fn render_change_lines_with_context(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    change: &FileChange,
+    context: usize,
+) -> Result<Vec<String>> {
+    render_change_lines_with_options(
+        repo,
+        work_tree,
+        head_files,
+        change,
+        &HashMap::new(),
+        RenderOptions {
+            context,
+            word_diff: false,
+        },
+    )
+}
+
 /// Compute the raw (uncolored) diff block lines for one change — the single
 /// source of truth for *what* a change's diff looks like. The first line is
 /// always the `diff --oak a/<path> b/<path>` header so the path is never
 /// dropped, even when there's no textual hunk (binary, pure rename, mode-only,
 /// trailing-newline-only). [`render_change`] colorizes these for `--print`; the
 /// TUI in [`build_entries`] styles them per-line for the browser.
-pub(crate) fn render_change_lines(
-    repo: &dyn Repository,
-    work_tree: &Path,
-    head_files: &HashMap<&str, &ManifestEntry>,
-    change: &FileChange,
-) -> Result<Vec<String>> {
-    render_change_lines_with_worktree_blobs(repo, work_tree, head_files, change, &HashMap::new())
-}
-
-fn render_change_lines_with_worktree_blobs(
+fn render_change_lines_with_options(
     repo: &dyn Repository,
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
     worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    options: RenderOptions,
 ) -> Result<Vec<String>> {
     let path = &change.path;
     let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change, worktree_blobs)?;
@@ -630,7 +1310,7 @@ fn render_change_lines_with_worktree_blobs(
     let old_str = String::from_utf8_lossy(&old_bytes);
     let new_str = String::from_utf8_lossy(&new_bytes);
     let diff = FileDiff::new(path, &old_str, &new_str);
-    let unified = diff.to_unified();
+    let unified = diff.to_unified_with_context(options.context);
 
     if !unified.is_empty() {
         // Insert the rename/mode header right after the `diff --oak` line.
@@ -657,7 +1337,103 @@ fn render_change_lines_with_worktree_blobs(
             lines.push(format!("Files a/{path} and b/{path} differ"));
         }
     }
+    if options.word_diff {
+        apply_word_diff_markers(&mut lines);
+    }
     Ok(lines)
+}
+
+/// Cap on how many lines of a removed run are paired with the following
+/// added run for intra-line diffs; beyond this the pairing is mostly noise
+/// and the char-diff cost adds up.
+const MAX_INLINE_PAIRS: usize = 32;
+
+/// Pair each removed run with the added run that follows it (index-wise)
+/// and compute the intra-line changed ranges for both sides. Returns one
+/// entry per input line: byte ranges into that exact line string (prefix
+/// included), empty when there is nothing to emphasize.
+fn compute_line_emphasis(lines: &[String]) -> Vec<Vec<std::ops::Range<usize>>> {
+    let mut emphasis: Vec<Vec<std::ops::Range<usize>>> = vec![Vec::new(); lines.len()];
+    // Only lines inside a hunk (after an `@@` header) are diff content.
+    // Prefix heuristics alone would misread content that itself starts
+    // with `--`/`++` (a removed `--flag` renders as `---flag`) as a file
+    // header, splitting runs and pairing lines against the wrong partner.
+    let mut hunk_starts = vec![false; lines.len()];
+    let mut in_hunk = false;
+    for (index, line) in lines.iter().enumerate() {
+        if line.starts_with("diff --oak") {
+            in_hunk = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        hunk_starts[index] = in_hunk;
+    }
+    let is_removed = |i: usize| hunk_starts[i] && lines[i].starts_with('-');
+    let is_added = |i: usize| hunk_starts[i] && lines[i].starts_with('+');
+    let mut i = 0;
+    while i < lines.len() {
+        if !is_removed(i) {
+            i += 1;
+            continue;
+        }
+        let removed_start = i;
+        while i < lines.len() && is_removed(i) {
+            i += 1;
+        }
+        let added_start = i;
+        while i < lines.len() && is_added(i) {
+            i += 1;
+        }
+        let pairs = (added_start - removed_start)
+            .min(i - added_start)
+            .min(MAX_INLINE_PAIRS);
+        for k in 0..pairs {
+            let old_line = &lines[removed_start + k];
+            let new_line = &lines[added_start + k];
+            if let Some((old_ranges, new_ranges)) =
+                oak_core::inline_diff_ranges(&old_line[1..], &new_line[1..])
+            {
+                // Shift past the +/- prefix byte.
+                emphasis[removed_start + k] = old_ranges
+                    .into_iter()
+                    .map(|r| r.start + 1..r.end + 1)
+                    .collect();
+                emphasis[added_start + k] = new_ranges
+                    .into_iter()
+                    .map(|r| r.start + 1..r.end + 1)
+                    .collect();
+            }
+        }
+    }
+    emphasis
+}
+
+/// `--word-diff`: wrap the intra-line changed segments of paired lines in
+/// `[-…-]` / `{+…+}` markers (plain text, works without color).
+fn apply_word_diff_markers(lines: &mut [String]) {
+    let emphasis = compute_line_emphasis(lines);
+    for (line, ranges) in lines.iter_mut().zip(emphasis) {
+        if ranges.is_empty() {
+            continue;
+        }
+        let (open, close) = if line.starts_with('-') {
+            ("[-", "-]")
+        } else {
+            ("{+", "+}")
+        };
+        let mut marked = String::with_capacity(line.len() + ranges.len() * 4);
+        let mut cursor = 0;
+        for range in &ranges {
+            marked.push_str(&line[cursor..range.start]);
+            marked.push_str(open);
+            marked.push_str(&line[range.clone()]);
+            marked.push_str(close);
+            cursor = range.end;
+        }
+        marked.push_str(&line[cursor..]);
+        *line = marked;
+    }
 }
 
 fn mode_octal(mode: FileMode) -> &'static str {
@@ -673,7 +1449,7 @@ fn mode_octal(mode: FileMode) -> &'static str {
 //
 // `oak diff` (no `--print`, attached to a terminal) opens a two-pane TUI: a
 // collapsible tree of the changed files on the left, the selected file's diff
-// on the right. The diff lines come from the very same [`render_change_lines`]
+// on the right. The diff lines come from the very same [`render_change_lines_with_options`]
 // that `--print` colorizes, so the two views never disagree about content.
 // ---------------------------------------------------------------------------
 
@@ -695,6 +1471,15 @@ pub(crate) struct FileEntry {
     display_path: String,
     change_type: ChangeType,
     lines: Vec<String>,
+    /// Per-line intra-line changed byte ranges (into the exact line string),
+    /// for word-level emphasis; empty when there is nothing to highlight.
+    emphasis: Vec<Vec<std::ops::Range<usize>>>,
+    /// Noise classification (lockfile/vendored/generated) — dimmed and
+    /// auto-collapsed in the tree. Path-based only here; byte-based checks
+    /// stay in the JSON summaries.
+    category: Option<&'static str>,
+    /// Net-merge: the merge prediction says this file would conflict.
+    conflict: bool,
 }
 
 /// Build the per-file entries the browser navigates from an already-computed
@@ -706,7 +1491,14 @@ pub(crate) fn build_entries(
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
 ) -> Result<Vec<FileEntry>> {
-    build_entries_with_worktree_blobs(repo, work_tree, head_files, changes, &HashMap::new())
+    build_entries_with_worktree_blobs(
+        repo,
+        work_tree,
+        head_files,
+        changes,
+        &HashMap::new(),
+        RenderOptions::default(),
+    )
 }
 
 fn build_entries_with_worktree_blobs(
@@ -715,101 +1507,34 @@ fn build_entries_with_worktree_blobs(
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
     worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    options: RenderOptions,
 ) -> Result<Vec<FileEntry>> {
     let mut entries = Vec::with_capacity(changes.len());
     for change in changes {
-        let lines = if worktree_blobs.is_empty() {
-            render_change_lines(repo, work_tree, head_files, change)?
-        } else {
-            render_change_lines_with_worktree_blobs(
-                repo,
-                work_tree,
-                head_files,
-                change,
-                worktree_blobs,
-            )?
-        };
+        let lines = render_change_lines_with_options(
+            repo,
+            work_tree,
+            head_files,
+            change,
+            worktree_blobs,
+            options,
+        )?;
         let display_path = match (change.change_type, &change.old_path) {
             (ChangeType::Renamed, Some(old)) => format!("{old} -> {}", change.path),
             _ => change.path.clone(),
         };
+        let emphasis = compute_line_emphasis(&lines);
         entries.push(FileEntry {
             path: change.path.clone(),
             display_path,
             change_type: change.change_type,
             lines,
+            emphasis,
+            category: super::review::classify_change(&change.path, None, None, false),
+            conflict: false,
         });
     }
     Ok(entries)
-}
-
-/// Launch the interactive file-tree diff browser for the working tree vs HEAD.
-///
-/// Falls back to the stat summary when stdout is not a terminal. Agents and
-/// scripts usually need path/count signal first, not full hunks; callers that
-/// need patches can still request them explicitly with `oak diff --print`.
-pub fn run_tui(path: &Path, paths: &[std::path::PathBuf], branch: bool) -> Result<()> {
-    if !io::stdout().is_terminal() {
-        return run_stat_with_row_limit(path, paths, None, branch);
-    }
-
-    let ctx = crate::resolve::resolve(path)?;
-    let work_tree = ctx.work_tree.clone();
-    let repo = ctx.open()?;
-
-    // Same authoritative change set + pre-image lookup `render` builds,
-    // restricted to the user's paths exactly like the printed diff. Warnings
-    // and caveats are emitted before the alt-screen TUI takes over; the
-    // terminal shows them again once the browser exits.
-    let filters = resolve_filters(path, &work_tree, paths)?;
-    let source = collect_source(repo.as_ref(), &work_tree, branch)?;
-    let changes = filter_changes(source.changes, &filters);
-    if changes.is_empty() {
-        output::info(no_differences_message(&filters));
-        return Ok(());
-    }
-    let base_files = manifest_file_map(&source.base_manifest);
-
-    let entries = build_entries_with_worktree_blobs(
-        repo.as_ref(),
-        &work_tree,
-        &base_files,
-        &changes,
-        &source.worktree_blobs,
-    )?;
-    run_tui_entries(entries, &source.scope_label)
-}
-
-fn run_stat_with_row_limit(
-    path: &Path,
-    paths: &[std::path::PathBuf],
-    max_rows: Option<usize>,
-    branch: bool,
-) -> Result<()> {
-    let ctx = crate::resolve::resolve(path)?;
-    let work_tree = ctx.work_tree.clone();
-    let repo = ctx.open()?;
-
-    let filters = resolve_filters(path, &work_tree, paths)?;
-    let source = collect_source(repo.as_ref(), &work_tree, branch)?;
-    let changes = filter_changes(source.changes, &filters);
-    if changes.is_empty() {
-        output::info(no_differences_message(&filters));
-        return Ok(());
-    }
-
-    let base_files = manifest_file_map(&source.base_manifest);
-    for line in render_stat_with_limit(
-        repo.as_ref(),
-        &work_tree,
-        &base_files,
-        &changes,
-        max_rows,
-        &source.worktree_blobs,
-    )? {
-        output::print_line(&line);
-    }
-    Ok(())
 }
 
 /// A node in the changed-files tree: either a directory (with children) or a
@@ -879,6 +1604,27 @@ fn build_tree(entries: &[FileEntry]) -> Vec<Node> {
     roots
 }
 
+/// Collapse every directory whose leaf descendants are all noise-classified
+/// (lockfiles, vendored, generated). The files stay reachable — expanding
+/// the node shows them — they just stop dominating the tree.
+fn auto_collapse_noise(nodes: &mut [Node], entries: &[FileEntry]) -> bool {
+    let mut all_noise = true;
+    for node in nodes.iter_mut() {
+        let node_noise = if node.is_dir {
+            let children_noise = auto_collapse_noise(&mut node.children, entries);
+            if children_noise {
+                node.expanded = false;
+            }
+            children_noise
+        } else {
+            node.file_idx
+                .is_some_and(|idx| entries[idx].category.is_some())
+        };
+        all_noise &= node_noise;
+    }
+    all_noise && !nodes.is_empty()
+}
+
 /// A flattened, currently-visible tree row (collapsed subtrees omitted).
 struct Row {
     depth: usize,
@@ -937,7 +1683,10 @@ struct App {
 
 impl App {
     fn new(entries: Vec<FileEntry>, title: String) -> Self {
-        let roots = build_tree(&entries);
+        let mut roots = build_tree(&entries);
+        // Fold away directories that hold nothing but noise (vendored
+        // trees, lockfiles): present, but not in the way.
+        auto_collapse_noise(&mut roots, &entries);
         let mut app = App {
             entries,
             roots,
@@ -1176,6 +1925,35 @@ fn style_diff_line(line: &str) -> Style {
     }
 }
 
+/// Build the ratatui line for one diff row: the base prefix style plus
+/// REVERSED emphasis over the intra-line changed ranges, so word-level
+/// edits pop out of long lines.
+fn styled_diff_line(line: &str, emphasis: &[std::ops::Range<usize>]) -> Line<'static> {
+    let base = style_diff_line(line);
+    if emphasis.is_empty() {
+        return Line::from(Span::styled(line.to_string(), base));
+    }
+    let highlight = base.add_modifier(Modifier::REVERSED);
+    let mut spans = Vec::with_capacity(emphasis.len() * 2 + 1);
+    let mut cursor = 0;
+    for range in emphasis {
+        // Ranges come from the same string; clamp defensively anyway.
+        let start = range.start.min(line.len());
+        let end = range.end.min(line.len());
+        if start > cursor {
+            spans.push(Span::styled(line[cursor..start].to_string(), base));
+        }
+        if end > start {
+            spans.push(Span::styled(line[start..end].to_string(), highlight));
+        }
+        cursor = end.max(cursor);
+    }
+    if cursor < line.len() {
+        spans.push(Span::styled(line[cursor..].to_string(), base));
+    }
+    Line::from(spans)
+}
+
 fn draw(f: &mut Frame, app: &mut App) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -1218,14 +1996,22 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
                     Style::default().fg(Color::Blue).bold(),
                 )]))
             } else {
-                let (letter, color) = row
-                    .file_idx
-                    .map(|i| status_glyph(app.entries[i].change_type))
-                    .unwrap_or((" ", Color::Gray));
+                let entry = row.file_idx.map(|i| &app.entries[i]);
+                let (letter, color) = match entry {
+                    Some(entry) if entry.conflict => ("!", Color::Red),
+                    Some(entry) => status_glyph(entry.change_type),
+                    None => (" ", Color::Gray),
+                };
+                let name_style = match entry {
+                    // Noise files stay visible but recede.
+                    Some(entry) if entry.category.is_some() => Style::default().fg(Color::DarkGray),
+                    Some(entry) if entry.conflict => Style::default().fg(Color::Red),
+                    _ => Style::default(),
+                };
                 ListItem::new(Line::from(vec![
                     Span::raw(indent),
                     Span::styled(format!("{letter} "), Style::default().fg(color)),
-                    Span::raw(row.name.clone()),
+                    Span::styled(row.name.clone(), name_style),
                 ]))
             }
         })
@@ -1290,9 +2076,12 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             let lines: Vec<Line> = entry
                 .lines
                 .iter()
+                .enumerate()
                 .skip(scroll)
                 .take(content_height)
-                .map(|l| Line::from(Span::styled(l.clone(), style_diff_line(l))))
+                .map(|(index, l)| {
+                    styled_diff_line(l, entry.emphasis.get(index).map_or(&[][..], |e| e))
+                })
                 .collect();
             (format!(" {} ", entry.display_path), lines)
         }
@@ -1399,12 +2188,13 @@ mod tests {
         let mut worktree_blobs = HashMap::new();
         worktree_blobs.insert(new_hash, new_bytes);
 
-        let lines = render_change_lines_with_worktree_blobs(
+        let lines = render_change_lines_with_options(
             &repo,
             temp.path(),
             &HashMap::new(),
             &change,
             &worktree_blobs,
+            RenderOptions::default(),
         )
         .unwrap();
 

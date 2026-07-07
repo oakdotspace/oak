@@ -242,7 +242,7 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         remote_configured,
         remote_auth_configured,
     );
-    let recommended_next_commands = checkout_next_commands(
+    let mut recommended_next_commands = checkout_next_commands(
         can_finish,
         branch_closed,
         progress.json.in_progress,
@@ -272,6 +272,18 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         current_branch_push_checked,
         blocking_reason.as_deref(),
     );
+    // Make diff evidence discoverable from the agent's front door: whenever
+    // there is local work to review, name the exact tier-1 command —
+    // summary JSON first, hunks on request. Appended after
+    // `recommended_action` derives so the primary action stays what the
+    // state machine chose.
+    recommended_next_commands.extend(diff_evidence_commands(
+        progress.json.in_progress,
+        branch_closed,
+        dirty,
+        local_work_commit_count,
+        branch_name.as_deref(),
+    ));
 
     Ok(AgentWorkState {
         context: WorkContext::Checkout,
@@ -431,6 +443,32 @@ pub fn checkout_progress_state(ctx: &crate::resolve::RepoContext) -> CheckoutPro
         sync_in_progress,
         json,
     }
+}
+
+/// Tier-1 diff-evidence commands for a checkout with local work: the
+/// worktree diff when the tree is dirty, plus the committed-work branch
+/// diff when the branch has commits. Both are named when both kinds of
+/// work exist — a dirty tree must never hide committed work.
+fn diff_evidence_commands(
+    in_progress: bool,
+    branch_closed: bool,
+    dirty: bool,
+    local_work_commit_count: usize,
+    branch_name: Option<&str>,
+) -> Vec<String> {
+    let mut commands = Vec::new();
+    if in_progress || branch_closed {
+        return commands;
+    }
+    if dirty {
+        commands.push("oak diff --json".to_string());
+    }
+    if local_work_commit_count > 0 {
+        if let Some(branch) = branch_name {
+            commands.push(format!("oak diff {branch} --json"));
+        }
+    }
+    commands
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -707,6 +745,33 @@ pub(crate) fn conflict_paths_for_path(path: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::output::AgentRecommendedActionKindJson as ActionKind;
+
+    #[test]
+    fn diff_evidence_recommends_both_diffs_for_dirty_tree_with_commits() {
+        // A dirty tree must not hide the branch's committed work: both the
+        // worktree diff and the branch diff are tier-1 evidence.
+        let commands = diff_evidence_commands(false, false, true, 2, Some("feature"));
+        assert_eq!(commands, vec!["oak diff --json", "oak diff feature --json"]);
+    }
+
+    #[test]
+    fn diff_evidence_recommends_single_diff_for_single_kind_of_work() {
+        assert_eq!(
+            diff_evidence_commands(false, false, true, 0, Some("feature")),
+            vec!["oak diff --json"]
+        );
+        assert_eq!(
+            diff_evidence_commands(false, false, false, 1, Some("feature")),
+            vec!["oak diff feature --json"]
+        );
+        assert!(diff_evidence_commands(false, false, false, 0, Some("feature")).is_empty());
+    }
+
+    #[test]
+    fn diff_evidence_stays_quiet_when_in_progress_or_closed() {
+        assert!(diff_evidence_commands(true, false, true, 1, Some("feature")).is_empty());
+        assert!(diff_evidence_commands(false, true, true, 1, Some("feature")).is_empty());
+    }
 
     #[test]
     fn checkout_next_commands_recommend_pull_for_clean_needs_pull() {
