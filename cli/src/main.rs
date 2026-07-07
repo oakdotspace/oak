@@ -582,6 +582,53 @@ enum Commands {
     /// Open the project in the web browser
     Open,
 
+    /// Send feedback or a feature request to the Oak team
+    ///
+    /// With no -m/--file on an interactive terminal, opens $VISUAL/$EDITOR
+    /// with a git-style commented template. Non-interactive callers must
+    /// pass -m or --file ('-' for stdin); otherwise the command exits 2
+    /// immediately instead of blocking on an editor. A contact email is
+    /// optional — pass --email, set OAK_EMAIL, or answer the one-time
+    /// interactive prompt (cached in ~/.oak/feedback.json).
+    #[command(alias = "feature-request")]
+    Feedback {
+        /// Feedback text to send
+        #[arg(
+            short = 'm',
+            long = "message",
+            value_name = "TEXT",
+            conflicts_with = "file"
+        )]
+        message: Option<String>,
+
+        /// Read the feedback text from a UTF-8 file, or '-' for stdin
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
+
+        /// Contact email so the team can follow up (optional; defaults to
+        /// OAK_EMAIL, then the cached address in ~/.oak/feedback.json)
+        #[arg(long, value_name = "EMAIL")]
+        email: Option<String>,
+
+        /// Name to attribute the feedback to (defaults to your Oak identity)
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+
+        /// Short title for the request
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+
+        /// Server base URL (default: OAK_REMOTE, then the current repo's
+        /// remote, then https://oak.space)
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+
+        /// Emit a machine-readable JSON result:
+        /// {"id": ..., "ref": "fb-N", "status": ...}
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Print a shell-completion script for `oak` to stdout.
     ///
     /// Source it from your shell's startup file to get tab-completion of
@@ -1282,6 +1329,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Close { json, .. } => *json,
         Commands::Merge { dry_run, json, .. } => *dry_run && *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
+        Commands::Feedback { json, .. } => *json,
         Commands::Agent {
             action: AgentCommands::State { json, .. },
         } => *json,
@@ -2443,6 +2491,27 @@ fn main() {
 
         Commands::Open => commands::open::run(&cwd),
 
+        Commands::Feedback {
+            message,
+            file,
+            email,
+            name,
+            title,
+            remote,
+            json,
+        } => rt.block_on(commands::feedback::run(
+            &cwd,
+            commands::feedback::FeedbackOptions {
+                message,
+                file,
+                email,
+                name,
+                title,
+                remote,
+                json,
+            },
+        )),
+
         Commands::Completions { shell } => {
             use clap::CommandFactory;
             let mut cmd = Cli::command();
@@ -2837,6 +2906,12 @@ fn print_help() {
     );
     print_cmd("archive", "[-o OUTPUT]", "Create a zip archive", WHITE);
     print_cmd("open", "", "Open the project in a browser", WHITE);
+    print_cmd(
+        "feedback",
+        "[-m TEXT|--file FILE]",
+        "Send feedback or a feature request to the Oak team",
+        WHITE,
+    );
     print_cmd(
         "completions",
         "SHELL",

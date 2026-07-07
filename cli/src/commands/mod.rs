@@ -274,6 +274,7 @@ pub mod conflict;
 pub mod credentials;
 pub mod diff;
 pub mod export;
+pub mod feedback;
 pub mod fetch;
 pub mod finish;
 pub mod git_clone;
