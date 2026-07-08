@@ -1201,12 +1201,66 @@ pub fn tracked_now_ignored<'a>(
     changes
         .iter()
         .filter(|c| c.change_type == ChangeType::Deleted)
-        .filter(|c| ignore.is_path_or_ancestors_ignored(&c.path))
-        // lstat, not stat: a now-ignored symlink still counts even when its
-        // target dangles.
-        .filter(|c| work_tree.join(&c.path).symlink_metadata().is_ok())
+        .filter(|c| is_tracked_path_now_ignored(&c.path, work_tree, ignore))
         .map(|c| c.path.as_str())
         .collect()
+}
+
+/// The single tracked-vs-ignored decision shared by every command that has to
+/// answer "is this manifest path in the newly-ignored limbo state?": true when
+/// ignore rules cover the path but it still exists on disk. The working-tree
+/// scan skips such paths, so status/diff/commit report them as pending
+/// deletions regardless of on-disk content — and `oak reset`/`oak restore`
+/// cannot clear that report by rewriting files. Status's warning
+/// ([`tracked_now_ignored`]) and reset/restore's explanation
+/// ([`explain_now_ignored_unclearable`]) both route through this predicate so
+/// the commands can never disagree about which paths are in this state (fb-25).
+pub(crate) fn is_tracked_path_now_ignored(
+    path: &str,
+    work_tree: &Path,
+    ignore: &IgnorePatterns,
+) -> bool {
+    // lstat, not stat: a now-ignored symlink still counts even when its
+    // target dangles. A path gone from disk is a genuine deletion, not limbo.
+    ignore.is_path_or_ancestors_ignored(path) && work_tree.join(path).symlink_metadata().is_ok()
+}
+
+/// How many now-ignored paths reset/restore list before eliding.
+const NOW_IGNORED_EXPLAIN_LIMIT: usize = 10;
+
+/// Explain (stderr) why `oak reset`/`oak restore` cannot clear the pending
+/// deletion `oak status` reports for tracked-but-now-ignored paths: the status
+/// scan skips them on disk, so no amount of rewriting files changes the
+/// report. Names the two real exits — drop the ignore rule, or commit the
+/// removal — instead of claiming the path is "already at HEAD state" while
+/// status disagrees (fb-25).
+pub(crate) fn explain_now_ignored_unclearable(paths: &[String], command: &str) {
+    if paths.is_empty() {
+        return;
+    }
+    let (subject, pronoun) = if paths.len() == 1 {
+        (format!("'{}' is tracked but", paths[0]), "it")
+    } else {
+        (format!("{} tracked paths are", paths.len()), "them")
+    };
+    let mut msg = format!(
+        "{subject} now matched by ignore rules, so `oak status` reports {pronoun} as pending \
+         deletion(s). `oak {command}` cannot clear this: remove the matching pattern from \
+         .oakignore/.gitignore to keep the file(s) tracked, or run `oak commit` to remove \
+         {pronoun} from the branch."
+    );
+    if paths.len() > 1 {
+        for p in paths.iter().take(NOW_IGNORED_EXPLAIN_LIMIT) {
+            msg.push_str(&format!("\n  {p}"));
+        }
+        if paths.len() > NOW_IGNORED_EXPLAIN_LIMIT {
+            msg.push_str(&format!(
+                "\n  ... and {} more",
+                paths.len() - NOW_IGNORED_EXPLAIN_LIMIT
+            ));
+        }
+    }
+    output::warning(&msg);
 }
 
 /// How many top-level groups the now-ignored warning lists before eliding.

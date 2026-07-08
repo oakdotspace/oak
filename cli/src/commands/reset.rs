@@ -179,8 +179,23 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
         )?;
     }
 
+    // Tracked paths that ignore rules now cover are in a state reset cannot
+    // clear: they're on disk, but the status scan skips them, so `oak status`
+    // reports them as pending deletions no matter what reset writes. Detect
+    // them through the same predicate status's warning uses, and explain —
+    // never claim "already at HEAD state" while status disagrees (fb-25).
+    let now_ignored: Vec<String> = manifest
+        .entries
+        .iter()
+        .filter(|e| matches_target(&e.path))
+        .filter(|e| super::commit::is_tracked_path_now_ignored(&e.path, root, &ignore))
+        .map(|e| e.path.clone())
+        .collect();
+
     if files_to_reset.is_empty() && files_to_delete.is_empty() {
-        if target_relative.is_some() {
+        if !now_ignored.is_empty() {
+            super::commit::explain_now_ignored_unclearable(&now_ignored, "reset");
+        } else if target_relative.is_some() {
             output::info("Path is already at HEAD state, nothing to reset");
         } else {
             output::info("Working directory is clean, nothing to reset");
@@ -248,6 +263,19 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
         output::success(&format!("Reset '{}'", target.display()));
     } else {
         output::success(&format!("Reset to {}", &commit.hash.to_string()[..12]));
+    }
+
+    // Even after a successful reset, now-ignored tracked paths keep showing
+    // as pending deletions in `oak status` — say why, so the lingering report
+    // is never a surprise. Re-evaluate with fresh ignore rules: the reset may
+    // have deleted an untracked .oakignore/.gitignore, un-ignoring the paths.
+    if !now_ignored.is_empty() {
+        let ignore_after = IgnorePatterns::new(root)?;
+        let still_ignored: Vec<String> = now_ignored
+            .into_iter()
+            .filter(|p| super::commit::is_tracked_path_now_ignored(p, root, &ignore_after))
+            .collect();
+        super::commit::explain_now_ignored_unclearable(&still_ignored, "reset");
     }
 
     Ok(())

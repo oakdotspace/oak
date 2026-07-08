@@ -792,6 +792,180 @@ fn test_restore_reverts_mode_only_change() {
     assert!(changes.is_empty(), "tree should be clean after restore");
 }
 
+/// fb-25 invariant: any change `oak status` reports must be actionable —
+/// `oak restore <path>`/`oak reset <path>` either clear it or explain
+/// precisely why not. The newly-ignored-but-tracked case is the one that used
+/// to break: status reported `D <path>` (its working-tree scan skips ignored
+/// paths) while reset/restore compared the on-disk file to HEAD, found it
+/// identical, and claimed "already at HEAD/source state" — an un-clearable
+/// dirty tree that blocked `oak merge`.
+#[test]
+fn test_newly_ignored_tracked_file_restore_and_reset_explain() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "debug.log", "log content");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    // Newly ignore the tracked file.
+    write_file(temp.path(), ".oakignore", "*.log\n");
+
+    // status reports the ignore-induced pending deletion.
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.path == "debug.log" && c.change_type == ChangeType::Deleted),
+        "status should report the newly-ignored tracked file as a pending deletion"
+    );
+
+    // restore must not claim the path is already at source state; it must
+    // name the ignore rules as the reason the report can't be cleared here.
+    oak_cli::output::begin_capture();
+    oak_cli::commands::restore::run(
+        temp.path(),
+        &[Path::new("debug.log").to_path_buf()],
+        None,
+        true,
+    )
+    .unwrap();
+    let out = oak_cli::output::end_capture();
+    assert!(
+        !out.contains("already at source state"),
+        "restore claimed the path clean while status disagrees: {out}"
+    );
+    assert!(
+        out.contains("ignore rules") && out.contains("debug.log"),
+        "restore should explain the ignore-induced pending deletion: {out}"
+    );
+
+    // reset likewise.
+    oak_cli::output::begin_capture();
+    oak_cli::commands::reset::run(temp.path(), Some(Path::new("debug.log")), true).unwrap();
+    let out = oak_cli::output::end_capture();
+    assert!(
+        !out.contains("already at HEAD state"),
+        "reset claimed the path clean while status disagrees: {out}"
+    );
+    assert!(
+        out.contains("ignore rules") && out.contains("debug.log"),
+        "reset should explain the ignore-induced pending deletion: {out}"
+    );
+
+    // Neither command touched the file.
+    assert_eq!(
+        fs::read_to_string(temp.path().join("debug.log")).unwrap(),
+        "log content"
+    );
+}
+
+/// A whole-tree `oak reset` that deletes an *untracked* .oakignore un-ignores
+/// the tracked file, so the limbo state is genuinely cleared: no stale
+/// "cannot clear" warning, and status agrees the tree is clean.
+#[test]
+fn test_whole_tree_reset_clears_ignore_limbo_when_ignore_file_untracked() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "debug.log", "log content");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    write_file(temp.path(), ".oakignore", "*.log\n");
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::reset::run(temp.path(), None, true).unwrap();
+    let out = oak_cli::output::end_capture();
+    assert!(
+        !out.contains("cannot clear"),
+        "reset deleted the untracked .oakignore, so the limbo warning is stale: {out}"
+    );
+    assert!(
+        !temp.path().join(".oakignore").exists(),
+        "whole-tree reset should delete the untracked .oakignore"
+    );
+
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(
+        changes.is_empty(),
+        "tree should be clean after reset removed the ignore rule, got {changes:?}"
+    );
+}
+
+/// fb-25 invariant for the ordinary change kinds: every change `oak status`
+/// reports (modified, deleted, untracked) is cleared by a whole-tree
+/// `oak reset --force`, and status agrees afterwards.
+#[test]
+fn test_reset_clears_every_status_reported_change() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "modified.txt", "original");
+    write_file(temp.path(), "deleted.txt", "to be deleted");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    write_file(temp.path(), "modified.txt", "changed");
+    fs::remove_file(temp.path().join("deleted.txt")).unwrap();
+    write_file(temp.path(), "untracked.txt", "new");
+
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert_eq!(
+        changes.len(),
+        3,
+        "expected M/D/A to be reported: {changes:?}"
+    );
+
+    oak_cli::commands::reset::run(temp.path(), None, true).unwrap();
+
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(
+        changes.is_empty(),
+        "every status-reported change must be cleared by reset, got {changes:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("modified.txt")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("deleted.txt")).unwrap(),
+        "to be deleted"
+    );
+    assert!(!temp.path().join("untracked.txt").exists());
+}
+
+/// Same invariant for `oak restore` on explicit paths: a status-reported
+/// modification and deletion are both cleared by restoring those paths.
+#[test]
+fn test_restore_clears_status_reported_modification_and_deletion() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "modified.txt", "original");
+    write_file(temp.path(), "deleted.txt", "to be deleted");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    write_file(temp.path(), "modified.txt", "changed");
+    fs::remove_file(temp.path().join("deleted.txt")).unwrap();
+
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert_eq!(changes.len(), 2, "expected M/D to be reported: {changes:?}");
+
+    oak_cli::commands::restore::run(
+        temp.path(),
+        &[
+            Path::new("modified.txt").to_path_buf(),
+            Path::new("deleted.txt").to_path_buf(),
+        ],
+        None,
+        true,
+    )
+    .unwrap();
+
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(
+        changes.is_empty(),
+        "every status-reported change must be cleared by restore, got {changes:?}"
+    );
+}
+
 #[test]
 fn test_restore_rejects_outside_directory_path() {
     let temp = TempDir::new().unwrap();

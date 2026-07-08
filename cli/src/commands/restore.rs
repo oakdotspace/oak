@@ -142,8 +142,29 @@ pub fn run(
         }
     }
 
+    // Tracked paths that ignore rules now cover are in a state restore cannot
+    // clear: they're on disk, but the status scan skips them, so `oak status`
+    // reports them as pending deletions no matter what restore writes. Detect
+    // them through the same predicate status's warning uses, and explain —
+    // never claim "already at source state" while status disagrees (fb-25).
+    // Only meaningful against HEAD: with an explicit `--source`, status isn't
+    // diffing against that commit, so there's no report to reconcile.
+    let now_ignored: Vec<String> = if source.is_none() {
+        manifest
+            .entries
+            .iter()
+            .filter(|e| matches_target(&e.path))
+            .filter(|e| super::commit::is_tracked_path_now_ignored(&e.path, root, &ignore))
+            .map(|e| e.path.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     if files_to_restore.is_empty() && files_to_delete.is_empty() {
-        if restore_all {
+        if !now_ignored.is_empty() {
+            super::commit::explain_now_ignored_unclearable(&now_ignored, "restore");
+        } else if restore_all {
             output::info("Working directory is clean, nothing to restore");
         } else {
             output::info("Specified paths are already at source state, nothing to restore");
@@ -219,6 +240,20 @@ pub fn run(
     } else {
         let path_list: Vec<String> = paths.iter().map(|p| format!("'{}'", p.display())).collect();
         output::success(&format!("Restored {}", path_list.join(", ")));
+    }
+
+    // Even after a successful restore, now-ignored tracked paths keep showing
+    // as pending deletions in `oak status` — say why, so the lingering report
+    // is never a surprise. Re-evaluate with fresh ignore rules: the restore
+    // may have deleted an untracked .oakignore/.gitignore, un-ignoring the
+    // paths.
+    if !now_ignored.is_empty() {
+        let ignore_after = IgnorePatterns::new(root)?;
+        let still_ignored: Vec<String> = now_ignored
+            .into_iter()
+            .filter(|p| super::commit::is_tracked_path_now_ignored(p, root, &ignore_after))
+            .collect();
+        super::commit::explain_now_ignored_unclearable(&still_ignored, "restore");
     }
 
     Ok(())
