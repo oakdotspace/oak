@@ -520,6 +520,141 @@ mod tests {
         );
     }
 
+    /// Fixture for modify/modify previews: a base commit on main holds
+    /// `core.rs` with `base_content` (plus an untouched bystander file),
+    /// then main advances to `parent_content` while `feature` (parented on
+    /// the base commit) rewrites it to `branch_content`.
+    fn modify_modify_fixture(
+        repo: &SqliteRepository,
+        base_content: &str,
+        branch_content: &str,
+        parent_content: &str,
+    ) {
+        let (untouched, _) = manifest_entry(repo, "untouched.txt", "same\n");
+        let (base_entry, _) = manifest_entry(repo, "core.rs", base_content);
+        let base_manifest_hash = repo
+            .put_manifest(vec![untouched.clone(), base_entry])
+            .unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (main_entry, _) = manifest_entry(repo, "core.rs", parent_content);
+        let main_manifest_hash = repo
+            .put_manifest(vec![untouched.clone(), main_entry])
+            .unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                Some(base_head.clone()),
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (feature_entry, _) = manifest_entry(repo, "core.rs", branch_content);
+        let feature_manifest_hash = repo.put_manifest(vec![untouched, feature_entry]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base_head),
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+    }
+
+    #[test]
+    fn merge_preview_reports_clean_modify_modify_as_modified() {
+        // fb-28: branch and main both modified the same file in disjoint
+        // regions. The content merge is clean, so the predicted merged tree
+        // carries the merged file — changed_files must report it as
+        // "modified" with sane counts, not as a deletion of the whole file.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let base = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
+        let branch = "BRANCH1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
+        let parent = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nPARENT8\n";
+        modify_modify_fixture(&repo, base, branch, parent);
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert!(preview.prediction_available);
+        assert_eq!(preview.clean, Some(true));
+        assert!(
+            preview.conflict_files.is_empty(),
+            "disjoint edits must not predict conflicts: {:?}",
+            preview.conflict_files
+        );
+        assert_eq!(preview.changed_file_count, Some(1));
+        let file = &preview.changed_files[0];
+        assert_eq!(file.path, "core.rs");
+        assert_eq!(
+            file.status, "modified",
+            "clean modify/modify must not be misreported: {file:?}"
+        );
+        // Relative to main's head the predicted merged tree differs only by
+        // the branch's own one-line edit; main's edit is already on the
+        // parent side, so nothing close to the whole file is "deleted".
+        assert_eq!(file.additions, Some(1));
+        assert_eq!(file.deletions, Some(1));
+    }
+
+    #[test]
+    fn merge_preview_conflicts_are_not_reported_as_deletions() {
+        // Overlapping edits: the path belongs in conflict_files and must not
+        // leak into changed_files as a phantom deletion.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let base = "line1\nline2\nline3\n";
+        let branch = "line1\nBRANCH\nline3\n";
+        let parent = "line1\nPARENT\nline3\n";
+        modify_modify_fixture(&repo, base, branch, parent);
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert!(preview.prediction_available);
+        assert_eq!(preview.clean, Some(false));
+        assert_eq!(preview.conflict_file_count, 1);
+        assert_eq!(preview.conflict_files[0].path, "core.rs");
+        assert_eq!(preview.conflict_files[0].conflict_type, "content");
+        assert!(
+            preview
+                .changed_files
+                .iter()
+                .all(|file| file.path != "core.rs"),
+            "predicted-conflict file must not appear in changed_files: {:?}",
+            preview.changed_files
+        );
+        assert_eq!(preview.changed_file_count, Some(0));
+    }
+
     #[test]
     fn net_merge_diff_degrades_when_ancestry_is_incomplete() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -2629,11 +2764,35 @@ pub(crate) fn merge_preview_for_branch(
     let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
     let target_risk =
         target_risk_from_manifest_conflicts(repo, &base_manifest, &outcome.conflicts)?;
-    let conflicts =
+    let prediction =
         predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, parent_name)?;
-    let merged_manifest = Manifest::new(outcome.clean_entries);
-    let changes = diff_manifests_with_content_renames(repo, &parent_manifest, &merged_manifest)?;
-    let changed_files = summarize_manifest_changes(repo, &changes)?;
+    // The predicted merged tree is the manifest-level clean entries plus the
+    // modify/modify files whose *content* merged cleanly. Without the latter,
+    // a file edited on both sides in disjoint regions is absent from the
+    // merged manifest and shows up in changed_files as a phantom deletion.
+    let mut merged_entries = outcome.clean_entries;
+    merged_entries.extend(prediction.resolved_entries);
+    let merged_manifest = Manifest::new(merged_entries);
+    let conflict_paths: Vec<String> = prediction
+        .conflict_files
+        .iter()
+        .map(|conflict| conflict.path.clone())
+        .collect();
+    // Predicted conflicts are reported in conflict_files; drop them from the
+    // changed-files diff so they are not disguised as deletions (same rule
+    // as the net-merge branch-diff path).
+    let changes = drop_predicted_conflicts(
+        diff_manifests_with_merged_blobs(
+            repo,
+            &parent_manifest,
+            &merged_manifest,
+            &prediction.merged_blobs,
+        )?,
+        &conflict_paths,
+    );
+    let changed_files =
+        summarize_manifest_changes_with_merged_blobs(repo, &changes, &prediction.merged_blobs)?;
+    let conflicts = prediction.conflict_files;
     let clean = conflicts.is_empty();
     let recommended = if clean {
         vec!["oak merge".to_string()]
@@ -3335,8 +3494,12 @@ fn predict_merge_against(
         Err(err) => return Err(err),
     };
     let outcome = three_way_merge_manifests(&base_manifest, branch_manifest, &against_manifest);
-    let conflicts = predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, against)?;
-    let mut conflict_paths: Vec<String> = conflicts.iter().map(|c| c.path.clone()).collect();
+    let prediction = predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, against)?;
+    let mut conflict_paths: Vec<String> = prediction
+        .conflict_files
+        .iter()
+        .map(|c| c.path.clone())
+        .collect();
     conflict_paths.sort();
     Ok(PredictedMergeAgainst {
         available: true,
@@ -3601,6 +3764,58 @@ pub(crate) fn diff_manifests_with_content_renames(
     )
 }
 
+/// [`diff_manifests_with_content_renames`], with predicted merged blobs
+/// (in-memory only — see [`MergePrediction`]) taking precedence over the
+/// store for content lookups.
+fn diff_manifests_with_merged_blobs(
+    repo: &dyn Repository,
+    old: &Manifest,
+    new: &Manifest,
+    merged_blobs: &HashMap<Hash, Vec<u8>>,
+) -> Result<Vec<FileChange>> {
+    old.diff_with_content_renames(
+        new,
+        |h| {
+            if let Some(content) = merged_blobs.get(h) {
+                return Ok(Some(content.clone()));
+            }
+            Ok(repo.get_blob(h)?.map(|b| b.content))
+        },
+        &RenameConfig::default(),
+    )
+}
+
+/// [`summarize_manifest_changes`], with predicted merged blobs (in-memory
+/// only) taking precedence over the store, so cleanly content-merged
+/// modify/modify files get real line counts instead of "blob missing".
+fn summarize_manifest_changes_with_merged_blobs(
+    repo: &dyn Repository,
+    changes: &[FileChange],
+    merged_blobs: &HashMap<Hash, Vec<u8>>,
+) -> Result<Vec<FileSummaryJson>> {
+    let lookup = |hash: Option<&Hash>| -> Result<Option<Vec<u8>>> {
+        match hash {
+            Some(hash) => match merged_blobs.get(hash) {
+                Some(content) => Ok(Some(content.clone())),
+                None => bytes_for_hash(repo, Some(hash)),
+            },
+            None => Ok(None),
+        }
+    };
+    changes
+        .iter()
+        .map(|change| {
+            let old_bytes = lookup(change.old_blob_hash.as_ref())?;
+            let new_bytes = lookup(change.new_blob_hash.as_ref())?;
+            Ok(file_summary(
+                change,
+                old_bytes.as_deref(),
+                new_bytes.as_deref(),
+            ))
+        })
+        .collect()
+}
+
 fn summarize_manifest_changes(
     repo: &dyn Repository,
     changes: &[FileChange],
@@ -3837,14 +4052,31 @@ fn identical_files_unavailable(against: &str, caveats: Vec<String>) -> Identical
     }
 }
 
+/// Content-level merge prediction over the manifest-level conflicts.
+///
+/// Splits modify/modify paths into true conflicts (`conflict_files`) and
+/// clean content merges (`resolved_entries`). A file edited on both sides in
+/// disjoint regions merges cleanly, and the predicted merged tree must carry
+/// its merged result — otherwise the path is simply absent from the merged
+/// manifest and a manifest diff misreports it as a deletion. The merged blobs
+/// exist only in memory (`merged_blobs`, keyed by content hash); prediction
+/// never writes to the blob store.
+struct MergePrediction {
+    conflict_files: Vec<ConflictFileJson>,
+    resolved_entries: Vec<ManifestEntry>,
+    merged_blobs: HashMap<Hash, Vec<u8>>,
+}
+
 fn predict_conflicts(
     repo: &dyn Repository,
     base_manifest: &Manifest,
     conflicts: Vec<MergeConflict>,
     branch_name: &str,
     parent_name: &str,
-) -> Result<Vec<ConflictFileJson>> {
+) -> Result<MergePrediction> {
     let mut predicted = Vec::new();
+    let mut resolved_entries = Vec::new();
+    let mut merged_blobs: HashMap<Hash, Vec<u8>> = HashMap::new();
     for MergeConflict {
         path,
         branch_entry,
@@ -3855,8 +4087,8 @@ fn predict_conflicts(
             (Some(be), Some(pe)) => {
                 let branch_bytes = bytes_for_hash(repo, Some(&be.blob_hash))?.unwrap_or_default();
                 let parent_bytes = bytes_for_hash(repo, Some(&pe.blob_hash))?.unwrap_or_default();
-                let base_text = base_manifest
-                    .get(&path)
+                let base_entry = base_manifest.get(&path);
+                let base_text = base_entry
                     .and_then(|entry| bytes_for_hash(repo, Some(&entry.blob_hash)).ok().flatten())
                     .and_then(|bytes| String::from_utf8(bytes).ok())
                     .unwrap_or_default();
@@ -3877,6 +4109,27 @@ fn predict_conflicts(
                                 path,
                                 conflict_type: "content",
                             });
+                        } else {
+                            // Clean content merge: this path belongs in the
+                            // predicted merged tree with its merged content,
+                            // mirroring what `oak merge` would commit.
+                            let content = merged.into_bytes();
+                            let blob_hash = oak_core::hash_bytes(&content);
+                            // Same one-side-wins rule as the manifest merge:
+                            // take the branch's mode when the branch changed
+                            // it, otherwise the parent's.
+                            let base_mode = base_entry.map(|entry| entry.mode);
+                            let mode = if Some(be.mode) != base_mode {
+                                be.mode
+                            } else {
+                                pe.mode
+                            };
+                            merged_blobs.insert(blob_hash.clone(), content);
+                            resolved_entries.push(ManifestEntry {
+                                path,
+                                blob_hash,
+                                mode,
+                            });
                         }
                     }
                     _ => predicted.push(ConflictFileJson {
@@ -3893,7 +4146,11 @@ fn predict_conflicts(
         }
     }
     predicted.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(predicted)
+    Ok(MergePrediction {
+        conflict_files: predicted,
+        resolved_entries,
+        merged_blobs,
+    })
 }
 
 fn target_risk_from_manifest_conflicts(

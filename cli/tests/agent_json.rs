@@ -3174,6 +3174,61 @@ fn branch_review_merge_preview_json_predicts_local_conflicts() {
 }
 
 #[test]
+fn branch_review_merge_preview_json_reports_clean_modify_modify_as_modified() {
+    // fb-28: branch and main both modified the same file in disjoint
+    // regions. The content merge is clean, so the preview must report the
+    // file as modified with sane counts — not as a whole-file deletion just
+    // because the path was absent from the predicted merged manifest.
+    let temp = fixture_repo();
+    let dir = temp.path();
+    std::fs::write(dir.join("tracked.txt"), "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-disjoint"])
+        .status
+        .success());
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "BRANCH\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n",
+    )
+    .unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_with_tracked_txt(dir, base, "l1\nl2\nl3\nl4\nl5\nl6\nl7\nMAIN\n");
+
+    let review = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "review",
+            "feature-disjoint",
+            "--merge-preview",
+            "--json",
+        ],
+    ));
+    let preview = &review["merge_preview"];
+    assert_eq!(preview["prediction_available"], true);
+    assert_eq!(preview["clean"], true);
+    assert_eq!(preview["conflict_file_count"], 0);
+    // The embedded preview omits changed_files when identical to the review
+    // summary; whichever list is authoritative must show a modification.
+    let changed_files = if preview["changed_files"].is_array() {
+        &preview["changed_files"]
+    } else {
+        &review["changed_files"]
+    };
+    let changed_files = changed_files.as_array().unwrap();
+    assert_eq!(changed_files.len(), 1);
+    let file = &changed_files[0];
+    assert_eq!(file["path"], "tracked.txt");
+    assert_eq!(
+        file["status"], "modified",
+        "clean modify/modify must not be misreported: {file}"
+    );
+    assert_eq!(file["additions"], 1);
+    assert_eq!(file["deletions"], 1);
+}
+
+#[test]
 fn branch_review_merge_preview_json_limit_preserves_distinct_preview_metadata() {
     let temp = fixture_repo();
     let dir = temp.path();
@@ -3207,9 +3262,12 @@ fn branch_review_merge_preview_json_limit_preserves_distinct_preview_metadata() 
     let preview = &review["merge_preview"];
     assert_eq!(preview["prediction_available"], true);
     assert_eq!(preview["clean"], false);
-    assert_eq!(preview["changed_file_count"], 3);
+    // The predicted-conflict file (tracked.txt) is reported in
+    // conflict_files only — never disguised as a changed (deleted) file —
+    // so the preview counts just the two clean additions.
+    assert_eq!(preview["changed_file_count"], 2);
     assert_eq!(preview["changed_files"].as_array().unwrap().len(), 1);
-    assert_eq!(preview["changed_files_page"]["omitted_count"], 2);
+    assert_eq!(preview["changed_files_page"]["omitted_count"], 1);
     assert_eq!(preview["conflict_files"][0]["path"], "tracked.txt");
 }
 
