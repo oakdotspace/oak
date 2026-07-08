@@ -1285,7 +1285,6 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
                 &remote,
                 &owner,
                 &repo_name,
-                parent_name,
                 vec![
                     local_parent,
                     local_merge_parent,
@@ -1398,12 +1397,16 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
     let timestamp = meta.timestamp.ok_or_else(|| {
         OakError::Server("remote commit metadata omitted timestamp for parent head".to_string())
     })?;
+    // The head of the parent branch was committed *on* the parent branch, so
+    // its own branch name and `parent_name` agree; still prefer the server's
+    // field when present since branch_name is part of the hash preimage.
+    let head_branch_name = meta.branch_name.unwrap_or_else(|| parent_name.to_string());
     // `rehydrate_verified` proves the metadata reproduces the server's hash,
     // tolerating the microsecond truncation Postgres applied to commits that
     // hashed nanosecond timestamps (every pre-truncation squash merge).
     let commit = Commit::rehydrate_verified(
         &head_hash,
-        parent_name.to_string(),
+        head_branch_name,
         meta.parent_hash,
         meta.merge_parent_hash,
         head_manifest_hash,
@@ -1426,7 +1429,6 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
         &remote,
         &owner,
         &repo_name,
-        parent_name,
         vec![head_parent, head_merge_parent],
         api_key.as_deref(),
     )
@@ -1457,14 +1459,12 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
 /// the server omits fields required by the commit hash, the remaining gap stays
 /// missing and the merge path reports `IncompleteAncestry` instead of
 /// fabricating a base.
-#[allow(clippy::too_many_arguments)]
 async fn backfill_parent_ancestor_chain(
     repo: &dyn Repository,
     client: &reqwest::Client,
     remote: &str,
     owner: &str,
     repo_name: &str,
-    parent_name: &str,
     roots: Vec<Option<Hash>>,
     api_key: Option<&str>,
 ) -> Result<BackfillReport> {
@@ -1513,9 +1513,18 @@ async fn backfill_parent_ancestor_chain(
             report.incomplete = true;
             continue;
         };
+        // The ancestor's own branch name is required: branch_name is part of
+        // the commit hash preimage, and merge-parent edges reach tips of
+        // *other* branches. Stamping `parent_name` here would make every
+        // merged feature-branch tip fail verification, so when the server
+        // omits the field the gap is left instead of guessed at.
+        let Some(branch_name) = ameta.branch_name else {
+            report.incomplete = true;
+            continue;
+        };
         let ancestor_commit = Commit::rehydrate_verified(
             &ancestor_hash,
-            parent_name.to_string(),
+            branch_name,
             ameta.parent_hash,
             ameta.merge_parent_hash,
             ancestor_manifest_hash,
@@ -1768,6 +1777,12 @@ struct CommitInfoResp {
 #[derive(Deserialize)]
 struct CommitInfoEntry {
     hash: String,
+    /// The branch the commit was created on. Part of the commit hash
+    /// preimage, so a backfilled ancestor can only verify under this exact
+    /// name — a merge-parent ancestor from a feature branch never verifies
+    /// under the parent branch's name.
+    #[serde(default)]
+    branch_name: Option<String>,
     #[serde(default)]
     parent_hash: Option<String>,
     #[serde(default)]
@@ -1789,6 +1804,11 @@ struct CommitInfoEntry {
 /// placeholders at the call site rather than erroring.
 #[derive(Default)]
 struct RemoteCommitMeta {
+    /// The branch the commit was created on — part of the commit hash
+    /// preimage (see `Commit::rehydrate_verified`), so synthesized rows must
+    /// carry this exact name for verification to succeed. `None` if the
+    /// server didn't return it or the fetch failed.
+    branch_name: Option<String>,
     parent_hash: Option<Hash>,
     merge_parent_hash: Option<Hash>,
     /// The commit's manifest hash. Needed to synthesize a faithful local row
@@ -1809,8 +1829,8 @@ struct RemoteCommitMeta {
 
 /// Best-effort fetch of a single commit's metadata from the server.
 /// Returns `parent_hash` / `merge_parent_hash` (needed by the LCA finder)
-/// plus `author` / `message` / `timestamp` — all of which are inputs to
-/// the commit content hash (see `Commit::with_timestamp`), so the caller
+/// plus `branch_name` / `author` / `message` / `timestamp` — all of which are
+/// inputs to the commit content hash (see `Commit::with_timestamp`), so the caller
 /// needs them to synthesize a local row that matches the commit it claims
 /// to be. Returns `RemoteCommitMeta::default()` (all `None`) on any
 /// failure; the caller then falls back to placeholders. Older servers
@@ -1852,6 +1872,7 @@ async fn fetch_commit_metadata(
         .files
         .map(|files| files.into_iter().map(file_change_from_wire).collect());
     RemoteCommitMeta {
+        branch_name: entry.branch_name,
         parent_hash: entry.parent_hash.map(Hash),
         merge_parent_hash: entry.merge_parent_hash.map(Hash),
         manifest_hash: entry.manifest_hash.map(Hash),
@@ -1956,7 +1977,7 @@ mod canonical_main_tests {
     fn commit_info_json(commit: &Commit) -> serde_json::Value {
         serde_json::json!({
             "hash": commit.hash.to_string(),
-            "branch_name": "main",
+            "branch_name": commit.branch_name.clone(),
             "parent_hash": commit.parent_hash.as_ref().map(|h| h.to_string()),
             "merge_parent_hash": commit.merge_parent_hash.as_ref().map(|h| h.to_string()),
             "manifest_hash": commit.manifest_hash.to_string(),
@@ -2850,6 +2871,186 @@ mod canonical_main_tests {
         assert!(
             captured.contains("linked 1 ancestor commit(s) of 'main'"),
             "expected backfill message, got {captured:?}"
+        );
+    }
+
+    /// Regression: backfilled merge-parent ancestors live on *other*
+    /// branches, and branch_name is part of the commit hash preimage.
+    /// Stamping the parent branch's name on them (the old behavior) made
+    /// every merged feature-branch tip fail verification with "commit
+    /// metadata does not reproduce its hash", aborting the whole fetch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_backfills_merge_parent_ancestor_under_its_own_branch_name() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        // Local history: the old main head both sides fork from.
+        let old_blob = repo.put_blob(b"old\n".to_vec()).unwrap();
+        let old_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: old_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let old_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                old_manifest,
+                "tester".to_string(),
+                Some("old main".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        // Server-only: a feature-branch tip whose hash was sealed under its
+        // own branch name, reachable from main's head via merge_parent.
+        let feature_blob = repo.put_blob(b"feature\n".to_vec()).unwrap();
+        let feature_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: feature_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let feature_tip = Commit::with_timestamp(
+            "feature-x".to_string(),
+            Some(old_head.clone()),
+            None,
+            feature_manifest,
+            "<remote>".to_string(),
+            None,
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_200, 0).unwrap(),
+        )
+        .unwrap();
+
+        // The squash-merge head on main carrying the merge_parent edge.
+        let head_blob = repo.put_blob(b"new\n".to_vec()).unwrap();
+        let (head_manifest, wire_trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: head_blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        let head_commit = Commit::with_timestamp(
+            "main".to_string(),
+            Some(old_head),
+            Some(feature_tip.hash.clone()),
+            head_manifest,
+            "<remote>".to_string(),
+            Some("merge feature-x".to_string()),
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+        )
+        .unwrap();
+        repo.store_commit(&head_commit).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &head_commit.hash).unwrap();
+        assert!(
+            repo.get_commit(&feature_tip.hash).unwrap().is_none(),
+            "test setup should leave the merge-parent edge dangling"
+        );
+
+        mount_main_head_with_commits(
+            &server,
+            &head_commit,
+            vec![&head_commit, &feature_tip],
+            wire_trees,
+        )
+        .await;
+
+        output::begin_capture();
+        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
+            .await
+            .expect("merged feature tip must verify under its own branch name");
+        let captured = output::end_capture();
+
+        assert_eq!(fetched, Some(head_commit.hash));
+        let stored = repo
+            .get_commit(&feature_tip.hash)
+            .unwrap()
+            .expect("fetch should backfill the merged feature-branch tip");
+        assert_eq!(
+            stored.branch_name, "feature-x",
+            "backfilled ancestor must keep the branch name its hash was sealed under"
+        );
+        assert_eq!(stored.hash, feature_tip.hash);
+        assert!(
+            captured.contains("linked 1 ancestor commit(s) of 'main'"),
+            "expected backfill message, got {captured:?}"
+        );
+    }
+
+    /// A server that omits `branch_name` can't prove which name the ancestor
+    /// hash was sealed under; the backfill must leave the gap (reported as
+    /// incomplete) rather than guess a name and hard-fail verification.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_leaves_gap_when_ancestor_branch_name_is_missing() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        let ancestor_manifest = repo.put_manifest(Vec::new()).unwrap();
+        let ancestor_commit =
+            main_commit_with_manifest(ancestor_manifest, None, "ancestor without branch_name");
+        let head_manifest = repo.put_manifest(Vec::new()).unwrap();
+        let head_commit =
+            main_commit_with_manifest(head_manifest, Some(ancestor_commit.hash.clone()), "head");
+        repo.store_commit(&head_commit).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &head_commit.hash).unwrap();
+
+        Mock::given(method("GET"))
+            .and(urlpath("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": head_commit.hash.to_string()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [
+                    commit_info_json(&head_commit),
+                    {
+                        "hash": ancestor_commit.hash.to_string(),
+                        "parent_hash": null,
+                        "merge_parent_hash": null,
+                        "manifest_hash": ancestor_commit.manifest_hash.to_string(),
+                        "author": ancestor_commit.author.clone(),
+                        "message": ancestor_commit.message.clone(),
+                        "timestamp": ancestor_commit.timestamp.to_rfc3339(),
+                        "files": []
+                    }
+                ],
+                "trees": []
+            })))
+            .mount(&server)
+            .await;
+
+        output::begin_capture();
+        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
+            .await
+            .expect("missing branch_name should leave the gap, not abort fetch");
+        let captured = output::end_capture();
+
+        assert_eq!(fetched, Some(head_commit.hash));
+        assert!(
+            repo.get_commit(&ancestor_commit.hash).unwrap().is_none(),
+            "ancestor without a provable branch name must not be stored"
+        );
+        assert!(
+            captured.contains("Parent ancestry for 'main' is still incomplete"),
+            "should report the remaining ancestry gap: {captured:?}"
         );
     }
 
