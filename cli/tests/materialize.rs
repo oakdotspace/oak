@@ -351,7 +351,7 @@ async fn merge_refuses_dirty_working_tree() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
     write_file(temp.path(), "file.txt", "uncommitted edit\n");
 
-    let err = oak_cli::commands::merge::run(temp.path(), false, false, None)
+    let err = oak_cli::commands::merge::run(temp.path(), false, false, None, None)
         .await
         .expect_err("merge over uncommitted changes must refuse");
     assert!(
@@ -437,7 +437,7 @@ async fn merge_pushes_branch_before_server_merge() {
         .mount(&server)
         .await;
 
-    oak_cli::commands::merge::run(temp.path(), false, false, None)
+    oak_cli::commands::merge::run(temp.path(), false, false, None, None)
         .await
         .unwrap();
 
@@ -526,7 +526,7 @@ async fn merge_explicit_main_child_without_switching_checkout() {
         .mount(&server)
         .await;
 
-    oak_cli::commands::merge::run(temp.path(), false, false, Some(DEFAULT_BRANCH))
+    oak_cli::commands::merge::run(temp.path(), false, false, Some(DEFAULT_BRANCH), None)
         .await
         .unwrap();
 
@@ -812,7 +812,7 @@ async fn merge_continue_scopes_commit_to_merge_and_resolutions() {
     write_file(temp.path(), "scratch.txt", "scratch\n");
     write_file(temp.path(), "conflict.txt", "resolved\n");
 
-    oak_cli::commands::merge::run(temp.path(), true, false, None)
+    oak_cli::commands::merge::run(temp.path(), true, false, None, None)
         .await
         .unwrap();
 
@@ -871,7 +871,7 @@ async fn merge_continue_rejects_stray_conflict_marker_delimiter() {
     let temp = setup_conflicted_merge().await;
     write_file(temp.path(), "conflict.txt", "resolved\n>>>>>>> main\n");
 
-    let err = oak_cli::commands::merge::run(temp.path(), true, false, None)
+    let err = oak_cli::commands::merge::run(temp.path(), true, false, None, None)
         .await
         .expect_err("stray theirs delimiter must block merge continue");
 
@@ -990,7 +990,7 @@ async fn setup_conflicted_merge() -> TempDir {
     repo.set_branch_head("dev", &dev_head).unwrap();
     drop(repo);
 
-    let err = oak_cli::commands::merge::run(temp.path(), false, false, None)
+    let err = oak_cli::commands::merge::run(temp.path(), false, false, None, None)
         .await
         .unwrap_err();
     assert!(matches!(err, oak_core::OakError::MergeConflict(1)));

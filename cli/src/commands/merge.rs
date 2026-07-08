@@ -33,12 +33,13 @@ pub async fn run(
     continue_merge: bool,
     abort_merge: bool,
     branch: Option<&str>,
+    wait: Option<std::time::Duration>,
 ) -> Result<()> {
-    match run_once(path, continue_merge, abort_merge, branch).await {
+    match run_once(path, continue_merge, abort_merge, branch, wait).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             let old = super::stored_remote_url(path)?.unwrap_or_default();
             super::follow_remote_move(path, &old, &origin)?;
-            run_once(path, continue_merge, abort_merge, branch).await
+            run_once(path, continue_merge, abort_merge, branch, wait).await
         }
         result => result,
     }
@@ -49,6 +50,7 @@ async fn run_once(
     continue_merge: bool,
     abort_merge: bool,
     branch: Option<&str>,
+    wait: Option<std::time::Duration>,
 ) -> Result<()> {
     if branch.is_some() && (continue_merge || abort_merge) {
         return Err(OakError::InvalidArgument(
@@ -118,7 +120,7 @@ async fn run_once(
         if matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
             push_branch_for_merge(&ctx, &branch_name).await?;
         }
-        return merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name).await;
+        return merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, wait).await;
     }
 
     if explicit_branch {
@@ -1604,6 +1606,7 @@ pub(crate) async fn merge_to_main_via_server(
     repo: &dyn Repository,
     root: &Path,
     branch_name: &str,
+    wait: Option<std::time::Duration>,
 ) -> Result<()> {
     let remote = repo.get_metadata(MetadataKey::RemoteUrl)?.ok_or_else(|| {
         OakError::Server(
@@ -1638,14 +1641,38 @@ pub(crate) async fn merge_to_main_via_server(
     );
 
     let client = crate::http::api_client();
-    let mut req = client.post(&url);
-    if let Some(t) = &token {
-        req = req.header("authorization", format!("Bearer {t}"));
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+    // Merges are CI-gated server-side: while CI for the branch head is
+    // running (or after it failed) the merge endpoint answers 412. Without
+    // `--wait` that's a self-describing error; with it we poll the CI runs
+    // API until the gate resolves and then retry the merge.
+    let deadline = wait.map(|timeout| std::time::Instant::now() + timeout);
+    let resp = loop {
+        let mut req = client.post(&url);
+        if let Some(t) = &token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| OakError::Http(e.to_string()))?;
+        if resp.status() != reqwest::StatusCode::PRECONDITION_FAILED {
+            break resp;
+        }
+        let gate_msg = crate::http::error_text(resp).await;
+        let Some(deadline) = deadline else {
+            return Err(OakError::Server(format!(
+                "Merge failed: {gate_msg}\nCI gates this merge — check it with `oak ci status`, or run `oak merge --wait` to merge automatically when CI concludes."
+            )));
+        };
+        let api = super::ci::CiClient {
+            remote: remote.clone(),
+            owner: owner.clone(),
+            repo: repo_name.clone(),
+            token: token.clone(),
+        };
+        wait_for_ci_gate(repo, &api, branch_name, deadline, &gate_msg).await?;
+        // CI concluded success — loop around and retry the merge.
+    };
 
     if resp.status() == reqwest::StatusCode::CONFLICT {
         let body = resp.text().await.unwrap_or_default();
@@ -1722,6 +1749,84 @@ pub(crate) async fn merge_to_main_via_server(
     // produced one, otherwise at the just-merged branch's tip (worktree left
     // as-is). See `switch_to_fresh_main_branch`.
     switch_to_fresh_main_branch(lock, repo, root, branch_name, new_main_head)
+}
+
+/// Poll the CI runs API until CI for `branch_name`'s head commit concludes.
+///
+/// Returns `Ok(())` only on a concluded-success run (the caller then retries
+/// the merge). A concluded failure errors immediately, naming
+/// `oak ci logs <id>` and `oak ci rerun <id>` as the next steps; passing
+/// `deadline` errors with a timeout. Poll failures (a network blip) are
+/// warned about and retried — the deadline still bounds the whole wait.
+async fn wait_for_ci_gate(
+    repo: &dyn Repository,
+    api: &super::ci::CiClient,
+    branch_name: &str,
+    deadline: std::time::Instant,
+    gate_msg: &str,
+) -> Result<()> {
+    use super::ci::CiGateState;
+
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+
+    // The pre-merge push guarantees the server's branch head equals the
+    // local one, so the local head is the commit the merge gate checks.
+    let head = repo
+        .get_branch_head(branch_name)?
+        .ok_or_else(|| OakError::Server(format!("Merge failed: {gate_msg}")))?;
+    let head = head.to_string();
+    let short = &head[..head.len().min(12)];
+
+    let started = std::time::Instant::now();
+    loop {
+        match api.latest_run_for_commit(&head).await {
+            Ok(Some(run)) => match run.gate_state() {
+                CiGateState::Success => {
+                    output::success(&format!(
+                        "CI passed for {branch_name}@{short} (run #{}) — merging.",
+                        run.id
+                    ));
+                    return Ok(());
+                }
+                CiGateState::Failure => {
+                    let detail = run
+                        .error
+                        .as_deref()
+                        .filter(|e| !e.trim().is_empty())
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default();
+                    return Err(OakError::Server(format!(
+                        "CI concluded failure for {branch_name}@{short} (run #{id}){detail}.\nInspect it with `oak ci logs {id}`; if it failed for infra reasons, `oak ci rerun {id}` and then `oak merge --wait` again.",
+                        id = run.id,
+                    )));
+                }
+                CiGateState::Running => {
+                    output::info(&format!(
+                        "CI run #{} is {} for {branch_name}@{short} — waiting ({}s elapsed)",
+                        run.id,
+                        run.status,
+                        started.elapsed().as_secs(),
+                    ));
+                }
+            },
+            Ok(None) => {
+                output::info(&format!(
+                    "No CI run visible yet for {branch_name}@{short} — waiting ({}s elapsed)",
+                    started.elapsed().as_secs(),
+                ));
+            }
+            Err(e) => {
+                output::warning(&format!("Couldn't poll CI runs ({e}) — retrying"));
+            }
+        }
+
+        if std::time::Instant::now() + POLL_INTERVAL > deadline {
+            return Err(OakError::Server(format!(
+                "Timed out waiting for CI on {branch_name}@{short} ({gate_msg}).\nCheck `oak ci status`, then retry `oak merge --wait`."
+            )));
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
 }
 
 /// Retire `branch_name` and move the user onto a fresh personal branch

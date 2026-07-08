@@ -1433,7 +1433,7 @@ async fn push_async_with_endpoint(
                         .interact()
                         .unwrap_or(false);
                     if confirm {
-                        super::merge::merge_to_main_via_server(&lock, repo, work_tree, name)
+                        super::merge::merge_to_main_via_server(&lock, repo, work_tree, name, None)
                             .await?;
                     }
                 } else if !is_interactive() {

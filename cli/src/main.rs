@@ -112,6 +112,20 @@ enum Commands {
         /// Emit machine-readable JSON for --dry-run
         #[arg(long)]
         json: bool,
+
+        /// Merges onto main are CI-gated; when CI for the branch head is
+        /// still running, wait for it to conclude and then merge (polling
+        /// every ~20s, with a progress line per poll). Takes an optional
+        /// timeout in minutes; a bare `--wait` waits up to 30 minutes. If
+        /// CI concludes failure the merge errors, naming the `oak ci
+        /// logs`/`oak ci rerun` follow-ups.
+        #[arg(
+            long,
+            value_name = "MINUTES",
+            num_args = 0..=1,
+            default_missing_value = "30"
+        )]
+        wait: Option<u64>,
     },
 
     /// Switch to a branch or detach HEAD at a commit. With no name, pick a
@@ -550,6 +564,18 @@ enum Commands {
         output: Option<PathBuf>,
     },
 
+    /// Inspect and control server-side CI runs for this repo.
+    ///
+    /// Merges onto main are CI-gated: the server refuses `oak merge` (HTTP
+    /// 412) while CI for the branch head is running or after it failed.
+    /// These subcommands are the visibility and recovery surface for that
+    /// gate: list runs, check the gate for the current branch head, read
+    /// step logs, and re-dispatch a run that failed for infra reasons.
+    Ci {
+        #[command(subcommand)]
+        action: CiCommands,
+    },
+
     /// Token-scoped fetch of a single commit's tree (used by native CI).
     ///
     /// Downloads the working tree at the given commit from a CI fetch endpoint
@@ -938,6 +964,52 @@ enum AgentCommands {
         /// Omit null/default fields and redundant aliases from JSON output.
         #[arg(long)]
         compact: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CiCommands {
+    /// List recent CI runs for this repo (newest first).
+    Runs {
+        /// Maximum number of runs to show.
+        #[arg(long, default_value_t = oak_cli::commands::ci::DEFAULT_RUNS_LIMIT)]
+        limit: usize,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// CI state for the current branch head — the commit the merge gate
+    /// checks. Exit codes: 0 CI concluded success; 1 concluded failure (or
+    /// no runs found); 3 still running (retry later) — distinct so scripts
+    /// can branch without parsing output.
+    Status {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show a run's step-by-step logs.
+    Logs {
+        /// Run id (from `oak ci runs` / `oak ci status`).
+        run_id: u64,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Re-dispatch a run's workflow at the same branch/commit (event
+    /// `manual`) — for runs that failed for infra reasons rather than code.
+    /// Prints the new run's id.
+    Rerun {
+        /// Run id to re-run (from `oak ci runs` / `oak ci status`).
+        run_id: u64,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1384,6 +1456,13 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Merge { dry_run, json, .. } => *dry_run && *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
         Commands::Feedback { json, .. } => *json,
+        Commands::Ci { action } => matches!(
+            action,
+            CiCommands::Runs { json: true, .. }
+                | CiCommands::Status { json: true }
+                | CiCommands::Logs { json: true, .. }
+                | CiCommands::Rerun { json: true, .. }
+        ),
         Commands::Agent {
             action: AgentCommands::State { json, .. },
         } => *json,
@@ -1430,6 +1509,13 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
             json: true,
             ..
         } => true,
+        Commands::Ci { action } => matches!(
+            action,
+            CiCommands::Runs { json: true, .. }
+                | CiCommands::Status { json: true }
+                | CiCommands::Logs { json: true, .. }
+                | CiCommands::Rerun { json: true, .. }
+        ),
         Commands::Agent {
             action: AgentCommands::State { json: true, .. },
         } => true,
@@ -1650,6 +1736,7 @@ fn main() {
             dry_run,
             branch,
             json,
+            wait,
         } => {
             if dry_run {
                 if !json {
@@ -1661,6 +1748,10 @@ fn main() {
                         "`oak merge --dry-run` cannot be combined with --continue or --abort"
                             .to_string(),
                     ))
+                } else if wait.is_some() {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak merge --wait` cannot be combined with --dry-run".to_string(),
+                    ))
                 } else {
                     commands::review::merge_preview_branch_json(&cwd, branch.as_deref())
                 }
@@ -1668,12 +1759,17 @@ fn main() {
                 Err(oak_core::OakError::InvalidArgument(
                     "`oak merge --json` requires --dry-run".to_string(),
                 ))
+            } else if wait.is_some() && (r#continue || abort) {
+                Err(oak_core::OakError::InvalidArgument(
+                    "`oak merge --wait` cannot be combined with --continue or --abort".to_string(),
+                ))
             } else {
                 rt.block_on(commands::merge::run(
                     &cwd,
                     r#continue,
                     abort,
                     branch.as_deref(),
+                    wait.map(|minutes| std::time::Duration::from_secs(minutes.max(1) * 60)),
                 ))
             }
         }
@@ -2545,6 +2641,24 @@ fn main() {
 
         Commands::Archive { output } => commands::archive::run(&cwd, output.as_deref()),
 
+        Commands::Ci { action } => match action {
+            CiCommands::Runs { limit, json } => rt.block_on(commands::ci::runs(&cwd, limit, json)),
+            CiCommands::Status { json } => match rt.block_on(commands::ci::status(&cwd, json)) {
+                // `oak ci status` communicates the gate state through its
+                // exit code (0 success / 1 failure / 3 running) so scripts
+                // can branch without parsing output.
+                Ok(0) => Ok(()),
+                Ok(code) => std::process::exit(code),
+                Err(e) => Err(e),
+            },
+            CiCommands::Logs { run_id, json } => {
+                rt.block_on(commands::ci::logs(&cwd, run_id, json))
+            }
+            CiCommands::Rerun { run_id, json } => {
+                rt.block_on(commands::ci::rerun(&cwd, run_id, json))
+            }
+        },
+
         Commands::CiFetch {
             remote,
             commit,
@@ -2989,8 +3103,8 @@ fn print_help() {
     );
     print_cmd(
         "merge",
-        "[--continue|--abort|--dry-run --json]",
-        "Merge current branch into its parent",
+        "[--wait[=MIN]] [--continue|--abort|--dry-run --json]",
+        "Merge current branch into its parent; --wait rides out the CI gate",
         YELLOW,
     );
     print_group("Sync with the server", BLUE);
@@ -3010,6 +3124,16 @@ fn print_help() {
         BLUE,
     );
     print_cmd("fetch", "[-r URL]", "Refresh the local copy of main", BLUE);
+    print_cmd(
+        "ci",
+        "runs|status|logs|rerun [--json]",
+        "Inspect and re-run server CI (the merge gate)",
+        BLUE,
+    );
+    print_sub("runs [--limit N]", "List recent CI runs");
+    print_sub("status", "CI state for the current branch head");
+    print_sub("logs RUN_ID", "Show a run's step logs");
+    print_sub("rerun RUN_ID", "Re-dispatch a run (infra flakes)");
 
     // Mount (built on macOS, Linux, and Windows). Always advertised — `oak
     // mount` is no longer behind the `mount` feature flag.

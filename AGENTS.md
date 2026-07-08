@@ -32,7 +32,14 @@ oak switch -c --clean              # create a clean generated branch, discarding
 oak desc "what this branch does"   # set the current branch's description
 oak switch                         # pick a branch interactively
 oak switch my-feature              # switch to an existing branch (fetched from the remote when not local)
-oak merge                          # merge the current branch into main
+oak merge                          # merge the current branch into main (CI-gated server-side)
+oak merge --wait                   # wait for CI on the branch head to conclude, then merge (up to 30 min; --wait N for N minutes)
+
+oak ci status                      # CI state for the current branch head — what the merge gate checks
+                                   # (exit 0 success, 1 failure/no runs, 3 still running)
+oak ci runs [--limit N]            # list recent CI runs (id, branch, commit, status, duration)
+oak ci logs <run-id>               # a run's step-by-step logs
+oak ci rerun <run-id>              # re-dispatch a run at the same commit (infra flakes); prints the new run id
 ```
 
 Branches are flat: every branch parents directly onto `main` (you can't stack
