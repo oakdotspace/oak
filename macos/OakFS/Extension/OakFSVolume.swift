@@ -139,11 +139,14 @@ extension OakFSVolume: FSVolume.Operations {
         do {
             let reply = try daemon.send(.readdir(ino: dir.ino))
             guard case let .entries(entries) = reply else { replyHandler(verifier, errno(from: reply)); return }
-            // `cookie` is the next index to emit; the daemon returns the full
-            // list (incl. "." and "..") in stable order.
+            // `cookie` is the next FSKit-visible index to emit. The daemon
+            // keeps FUSE-style "."/".." entries in its readdir contract, but
+            // FSKit directory packing expects only real children.
+            let visibleEntries = entries.filter { $0.name != "." && $0.name != ".." }
             var index = UInt64(cookie.rawValue)
-            while index < UInt64(entries.count) {
-                let e = entries[Int(index)]
+            while index < UInt64(visibleEntries.count) {
+                let attemptedIndex = index
+                let e = visibleEntries[Int(index)]
                 let kind = WireKind(rawValue: e.kind) ?? .file
                 index += 1
                 // When FSKit asks for an attributed enumeration (`attributes`
@@ -167,6 +170,10 @@ extension OakFSVolume: FSVolume.Operations {
                     nextCookie: FSDirectoryCookie(rawValue: index),
                     attributes: entryAttrs)
                 if !packed {
+                    if attemptedIndex == UInt64(cookie.rawValue) {
+                        log.error("FSKit refused to pack first visible directory entry '\(e.name, privacy: .public)' for ino \(dir.ino)")
+                        replyHandler(verifier, fs_errorForPOSIXError(EINVAL)); return
+                    }
                     // Buffer full → rewind so the next call re-emits this entry.
                     index -= 1
                     break
