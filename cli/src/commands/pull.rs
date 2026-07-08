@@ -1445,7 +1445,14 @@ async fn reparent_after_divergence(
     // backfills ancestry for the LCA finder, and repoints anything still
     // anchored on a synthetic main duplicate (Invariant 1). Best-effort —
     // the re-parent itself fetches what it needs.
-    if let Err(e) = super::sync::fetch_parent_from_server(repo, oak_core::DEFAULT_BRANCH).await {
+    if let Err(e) = super::sync::fetch_parent_from_server_with_remote_quiet(
+        repo,
+        oak_core::DEFAULT_BRANCH,
+        None,
+        true,
+    )
+    .await
+    {
         output::vlog(&format!("pull: main refresh before re-parent failed: {e}"));
     }
 

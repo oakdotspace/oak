@@ -1197,6 +1197,15 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
     parent_name: &str,
     remote_override: Option<&str>,
 ) -> Result<Option<Hash>> {
+    fetch_parent_from_server_with_remote_quiet(repo, parent_name, remote_override, false).await
+}
+
+pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
+    repo: &dyn Repository,
+    parent_name: &str,
+    remote_override: Option<&str>,
+    quiet: bool,
+) -> Result<Option<Hash>> {
     // We only know how to fetch `main` automatically — that's the parent
     // that doesn't get pushed under the normal personal-branch model.
     // For any other parent, surface a clear "ran out of options" error
@@ -1224,7 +1233,11 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
 
     let client = crate::http::api_client();
 
-    output::info(&format!("Updating '{parent_name}' from {remote}…"));
+    if quiet {
+        output::vlog(&format!("Updating '{parent_name}' from {remote}…"));
+    } else {
+        output::info(&format!("Updating '{parent_name}' from {remote}…"));
+    }
 
     // 1. Resolve parent's HEAD via the repo info endpoint. Non-success goes
     // through `server_error` rather than `error_for_status`: the latter

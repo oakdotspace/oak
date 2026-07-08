@@ -413,6 +413,21 @@ fn commit_message_flag_explains_branch_descriptions() {
     );
 }
 
+#[test]
+fn commit_message_like_positional_is_rejected_before_path_filter_noop() {
+    let temp = fixture_repo();
+
+    let out = oak(temp.path(), &["commit", "fix the thing"]);
+
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "", "usage errors should not print stdout");
+    let err = stderr(&out);
+    assert!(
+        err.contains("takes path filters, not a message") && err.contains("oak desc --file"),
+        "stderr: {err}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // switch -c (branch create)
 // ---------------------------------------------------------------------------
@@ -832,6 +847,29 @@ fn diff_path_scoping_filters_files_and_reports_empty_scopes() {
 
     let text = stdout(&oak(temp.path(), &["diff", "--print", "--", "no-such-dir"]));
     assert_eq!(text, "No differences in the given paths\n");
+}
+
+#[test]
+fn diff_renders_multimegabyte_text_instead_of_binary_notice() {
+    let temp = fixture_repo();
+    let big = format!("{}\nchanged\n", "line\n".repeat(300_000));
+    std::fs::write(temp.path().join("big.rs"), &big).unwrap();
+
+    let text = stdout(&oak(temp.path(), &["diff", "--print", "big.rs"]));
+
+    assert!(
+        text.contains("diff --oak a/big.rs b/big.rs"),
+        "missing path header: {}",
+        &text[..text.len().min(200)]
+    );
+    assert!(
+        text.contains("+changed"),
+        "large text hunk was not rendered"
+    );
+    assert!(
+        !text.contains("text diff omitted"),
+        "large source file should not be treated as binary: {text}"
+    );
 }
 
 /// A repo with two commits and a feature branch, for endpoint diffs.

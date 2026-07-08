@@ -31,8 +31,8 @@ pub use chunking::{chunk_content, reassemble_chunks, ChunkInfo};
 #[cfg(feature = "local-repo")]
 pub use chunking::{chunk_decode, chunk_encode};
 pub use diff::{
-    binary_or_large_notice, inline_diff_ranges, is_binary, DiffLine, FileDiff, FileStatus, Hunk,
-    DEFAULT_CONTEXT_LINES, MAX_TEXT_DIFF_BYTES,
+    binary_or_large_notice, binary_or_oversize_notice, inline_diff_ranges, is_binary, DiffLine,
+    FileDiff, FileStatus, Hunk, DEFAULT_CONTEXT_LINES, MAX_TEXT_DIFF_BYTES,
 };
 pub use engine::{detect_engine, GameEngine};
 pub use error::{CommitPhaseError, FinishPhaseError, FinishPreflightError, OakError, Result};

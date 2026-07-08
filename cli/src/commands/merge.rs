@@ -1767,7 +1767,9 @@ pub(crate) async fn merge_to_main_via_server(
     if !json {
         output::success(&format!("Merged '{branch_name}' onto main"));
         output::detail("commit", &merged.commit_hash);
-        output::detail("message", &merged.message);
+        if let Some(subject) = compact_merge_message_subject(&merged.message) {
+            output::detail("message", &subject);
+        }
     }
 
     // The server closed the branch as part of the merge — mirror that
@@ -1841,6 +1843,19 @@ pub(crate) async fn merge_to_main_via_server(
     }
 
     Ok(())
+}
+
+fn compact_merge_message_subject(message: &str) -> Option<String> {
+    let subject = message.lines().find(|line| !line.trim().is_empty())?.trim();
+    const MAX_SUBJECT: usize = 120;
+    if subject.len() <= MAX_SUBJECT {
+        return Some(subject.to_string());
+    }
+    let mut end = MAX_SUBJECT;
+    while !subject.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}...", &subject[..end]))
 }
 
 /// Poll the CI runs API until CI for `branch_name`'s head commit concludes.
@@ -2564,6 +2579,19 @@ mod tests {
             OakError::Server(msg) => assert_eq!(msg, "Merge failed: HTTP 409 Conflict"),
             other => panic!("expected Server, got: {other}"),
         }
+    }
+
+    #[test]
+    fn compact_merge_message_subject_uses_first_line_and_bounds_length() {
+        let long = format!("{}\n\nbody", "x".repeat(160));
+        let subject = compact_merge_message_subject(&long).unwrap();
+        assert!(subject.ends_with("..."));
+        assert!(subject.len() <= 123);
+        assert_eq!(
+            compact_merge_message_subject("\n  short subject  \nbody").as_deref(),
+            Some("short subject")
+        );
+        assert!(compact_merge_message_subject(" \n\t").is_none());
     }
 
     #[test]

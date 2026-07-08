@@ -295,6 +295,9 @@ pub struct DiffRequest {
     pub unified: Option<usize>,
     /// `--word-diff`: mark intra-line changes in printed hunks.
     pub word_diff: bool,
+    /// `-a/--text`: render oversized text blobs instead of emitting the
+    /// compact large-file notice. NUL-containing binary data still stays binary.
+    pub force_text: bool,
 }
 
 /// Single entry point for `oak diff` outside a mount: resolves revision
@@ -384,6 +387,7 @@ fn render_options(request: &DiffRequest) -> RenderOptions {
     RenderOptions {
         context: request.unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
         word_diff: request.word_diff,
+        force_text: request.force_text,
     }
 }
 
@@ -441,6 +445,7 @@ pub fn branch_diff_human(
 pub(crate) struct RenderOptions {
     pub context: usize,
     pub word_diff: bool,
+    pub force_text: bool,
 }
 
 impl Default for RenderOptions {
@@ -448,6 +453,7 @@ impl Default for RenderOptions {
         Self {
             context: oak_core::DEFAULT_CONTEXT_LINES,
             word_diff: false,
+            force_text: false,
         }
     }
 }
@@ -1117,7 +1123,14 @@ fn stat_counts_for_change(
     worktree_blobs: &HashMap<Hash, Vec<u8>>,
 ) -> Result<StatCounts> {
     let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change, worktree_blobs)?;
-    if oak_core::binary_or_large_notice(&change.path, &old_bytes, &new_bytes).is_some() {
+    if oak_core::binary_or_oversize_notice(
+        &change.path,
+        &old_bytes,
+        &new_bytes,
+        Some(oak_core::MAX_TEXT_DIFF_BYTES),
+    )
+    .is_some()
+    {
         return Ok(StatCounts {
             added: 0,
             removed: 0,
@@ -1235,15 +1248,13 @@ fn read_worktree_bytes(work_tree: &Path, rel: &str) -> Result<Vec<u8>> {
     }
 }
 
-/// [`render_change_lines_with_options`] with an explicit `-U` context width —
-/// the JSON `--hunks` path uses this so `-U 0` actually shrinks patches under
-/// a `--max-bytes` budget.
-pub(crate) fn render_change_lines_with_context(
+pub(crate) fn render_change_lines_with_context_and_text(
     repo: &dyn Repository,
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
     context: usize,
+    force_text: bool,
 ) -> Result<Vec<String>> {
     render_change_lines_with_options(
         repo,
@@ -1254,6 +1265,7 @@ pub(crate) fn render_change_lines_with_context(
         RenderOptions {
             context,
             word_diff: false,
+            force_text,
         },
     )
 }
@@ -1297,7 +1309,10 @@ fn render_change_lines_with_options(
     // Binary or very large content can't be shown usefully as an inline text
     // diff. Emit a notice so the path still appears — status and commit count
     // it, so diff must too.
-    if let Some(notice) = oak_core::binary_or_large_notice(path, &old_bytes, &new_bytes) {
+    let max_text_bytes = (!options.force_text).then_some(oak_core::MAX_TEXT_DIFF_BYTES);
+    if let Some(notice) =
+        oak_core::binary_or_oversize_notice(path, &old_bytes, &new_bytes, max_text_bytes)
+    {
         lines.push(format!("diff --oak a/{path} b/{path}"));
         if let Some(h) = &rename_header {
             lines.extend(h.lines().map(str::to_string));

@@ -19,7 +19,7 @@ use crate::output;
 use oak_core::SqliteRepository;
 
 const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
-const MAX_STAT_BYTES: usize = 1024 * 1024;
+const MAX_STAT_BYTES: usize = oak_core::MAX_TEXT_DIFF_BYTES;
 const IDENTICAL_SAMPLE_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -709,14 +709,26 @@ mod tests {
         let computed =
             compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::NetMerge).unwrap();
 
-        assert_eq!(computed.changed_file_count, 0);
-        assert_eq!(computed.lineage_comparison_source, "net_merge_unavailable");
+        assert_eq!(computed.changed_file_count, 1);
+        assert_eq!(computed.changed_files[0].path, "feature.txt");
+        assert_eq!(
+            computed.lineage_comparison_source,
+            "net_merge_unavailable_tree_fallback"
+        );
         assert!(
             computed
                 .extra_caveats
                 .iter()
                 .any(|caveat| caveat.contains("ancestry is incomplete locally")),
             "expected incomplete ancestry caveat, got {:?}",
+            computed.extra_caveats
+        );
+        assert!(
+            computed
+                .extra_caveats
+                .iter()
+                .any(|caveat| caveat.contains("branch tree diff")),
+            "expected tree fallback caveat, got {:?}",
             computed.extra_caveats
         );
     }
@@ -761,7 +773,10 @@ mod tests {
             compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::NetMerge).unwrap();
 
         assert_eq!(computed.changed_file_count, 0);
-        assert_eq!(computed.lineage_comparison_source, "net_merge_unavailable");
+        assert_eq!(
+            computed.lineage_comparison_source,
+            "net_merge_unavailable_tree_fallback"
+        );
         assert!(
             computed
                 .extra_caveats
@@ -823,7 +838,10 @@ mod tests {
             compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::NetMerge).unwrap();
 
         assert_eq!(computed.changed_file_count, 0);
-        assert_eq!(computed.lineage_comparison_source, "net_merge_unavailable");
+        assert_eq!(
+            computed.lineage_comparison_source,
+            "net_merge_unavailable_tree_fallback"
+        );
         assert!(
             computed
                 .extra_caveats
@@ -885,7 +903,10 @@ mod tests {
             compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::NetMerge).unwrap();
 
         assert_eq!(computed.changed_file_count, 0);
-        assert_eq!(computed.lineage_comparison_source, "net_merge_unavailable");
+        assert_eq!(
+            computed.lineage_comparison_source,
+            "net_merge_unavailable_tree_fallback"
+        );
         assert!(
             computed
                 .extra_caveats
@@ -976,8 +997,18 @@ mod tests {
         let computed =
             compute_branch_diff(&repo, &comparison, "feature", "main", DiffMode::NetMerge).unwrap();
 
-        assert_eq!(computed.changed_file_count, 0);
-        assert_eq!(computed.lineage_comparison_source, "net_merge_unavailable");
+        assert_eq!(computed.changed_file_count, 2);
+        let paths: Vec<&str> = computed
+            .changed_files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(paths.contains(&"feature.txt"), "got {paths:?}");
+        assert!(paths.contains(&"main.txt"), "got {paths:?}");
+        assert_eq!(
+            computed.lineage_comparison_source,
+            "net_merge_unavailable_tree_fallback"
+        );
         assert!(
             computed
                 .extra_caveats
@@ -1802,6 +1833,7 @@ pub fn branch_diff_json(
         hunks,
         max_bytes,
         context,
+        force_text,
     } = options;
     validate_changed_files_window(changed_files_limit)?;
     let ctx = crate::resolve::resolve(path)?;
@@ -1819,7 +1851,7 @@ pub fn branch_diff_json(
             limit,
             changed_files_offset.saturating_add(limit),
         );
-        append_hunk_flags(&mut command, hunks, max_bytes, context);
+        append_hunk_flags(&mut command, hunks, max_bytes, context, force_text);
         command
     });
     let (mut changed_files, changed_files_page) = window_changed_files(
@@ -1837,6 +1869,7 @@ pub fn branch_diff_json(
         hunks,
         max_bytes,
         context,
+        force_text,
         &mut changed_files,
     )?;
     let lineage = lineage_json_for_diff(&comparison, &computed);
@@ -1897,6 +1930,7 @@ pub async fn remote_branch_diff_json(
         hunks,
         max_bytes,
         context,
+        force_text,
     } = options;
     validate_changed_files_window(changed_files_limit)?;
     let workspace = prepare_remote_branch_review(path, branch, against).await?;
@@ -1914,7 +1948,7 @@ pub async fn remote_branch_diff_json(
             limit,
             changed_files_offset.saturating_add(limit),
         );
-        append_hunk_flags(&mut command, hunks, max_bytes, context);
+        append_hunk_flags(&mut command, hunks, max_bytes, context, force_text);
         command
     });
     let (mut changed_files, changed_files_page) = window_changed_files(
@@ -1931,6 +1965,7 @@ pub async fn remote_branch_diff_json(
         hunks,
         max_bytes,
         context,
+        force_text,
         &mut changed_files,
     )?;
     let lineage = lineage_json_for_diff(&comparison, &computed);
@@ -2221,6 +2256,9 @@ pub struct DiffJsonOptions {
     /// matters for budgets: `-U 0` is how a caller squeezes more files
     /// under `--max-bytes`.
     pub context: usize,
+    /// Force oversized text patches in `--hunks`; NUL-containing binary data
+    /// is still omitted as binary.
+    pub force_text: bool,
 }
 
 impl Default for DiffJsonOptions {
@@ -2231,6 +2269,7 @@ impl Default for DiffJsonOptions {
             hunks: false,
             max_bytes: None,
             context: oak_core::DEFAULT_CONTEXT_LINES,
+            force_text: false,
         }
     }
 }
@@ -2251,6 +2290,7 @@ pub(crate) fn endpoint_diff_json(
         hunks,
         max_bytes,
         context,
+        force_text,
     } = options;
     validate_changed_files_window(changed_files_limit)?;
     let ctx = crate::resolve::resolve(path)?;
@@ -2418,6 +2458,7 @@ pub(crate) fn endpoint_diff_json(
             &mut changed_files,
             max_bytes,
             context,
+            force_text,
         )?
     } else {
         false
@@ -2483,6 +2524,7 @@ fn attach_patches(
     summaries: &mut [FileSummaryJson],
     max_bytes: Option<usize>,
     context: usize,
+    force_text: bool,
 ) -> Result<bool> {
     let base_files: HashMap<&str, &ManifestEntry> = base_manifest
         .as_ref()
@@ -2509,12 +2551,13 @@ fn attach_patches(
             summary.patch_omitted = true;
             continue;
         }
-        let lines = crate::commands::diff::render_change_lines_with_context(
+        let lines = crate::commands::diff::render_change_lines_with_context_and_text(
             repo,
             work_tree,
             &base_files,
             change,
             context,
+            force_text,
         )?;
         let mut patch = lines.join("\n");
         patch.push('\n');
@@ -2539,6 +2582,7 @@ fn attach_branch_patches(
     hunks: bool,
     max_bytes: Option<usize>,
     context: usize,
+    force_text: bool,
     summaries: &mut [FileSummaryJson],
 ) -> Result<bool> {
     if !hunks {
@@ -2554,6 +2598,7 @@ fn attach_branch_patches(
         summaries,
         max_bytes,
         context,
+        force_text,
     )
 }
 
@@ -2566,6 +2611,7 @@ fn attach_branch_patches_from_store(
     hunks: bool,
     max_bytes: Option<usize>,
     context: usize,
+    force_text: bool,
     summaries: &mut [FileSummaryJson],
 ) -> Result<bool> {
     if !hunks {
@@ -2580,6 +2626,7 @@ fn attach_branch_patches_from_store(
         summaries,
         max_bytes,
         context,
+        force_text,
     )
 }
 
@@ -2590,6 +2637,7 @@ fn attach_patches_from_store(
     summaries: &mut [FileSummaryJson],
     max_bytes: Option<usize>,
     context: usize,
+    force_text: bool,
 ) -> Result<bool> {
     let base_files: HashMap<&str, &ManifestEntry> = base_manifest
         .as_ref()
@@ -2616,7 +2664,8 @@ fn attach_patches_from_store(
             summary.patch_omitted = true;
             continue;
         }
-        let Some(lines) = render_change_lines_from_store(repo, &base_files, change, context)?
+        let Some(lines) =
+            render_change_lines_from_store(repo, &base_files, change, context, force_text)?
         else {
             summary.patch_omitted = true;
             truncated = true;
@@ -2640,13 +2689,23 @@ fn render_change_lines_from_store(
     base_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
     context: usize,
+    force_text: bool,
 ) -> Result<Option<Vec<String>>> {
     let Some((old_bytes, new_bytes)) = change_bytes_from_store(repo, base_files, change)? else {
         return Ok(None);
     };
+    let path = change.old_path.as_deref().unwrap_or(&change.path);
+    let max_text_bytes = (!force_text).then_some(oak_core::MAX_TEXT_DIFF_BYTES);
+    if let Some(notice) =
+        oak_core::binary_or_oversize_notice(path, &old_bytes, &new_bytes, max_text_bytes)
+    {
+        return Ok(Some(vec![
+            format!("diff --oak a/{path} b/{}", change.path),
+            notice,
+        ]));
+    }
     let old_text = String::from_utf8_lossy(&old_bytes);
     let new_text = String::from_utf8_lossy(&new_bytes);
-    let path = change.old_path.as_deref().unwrap_or(&change.path);
     let diff = FileDiff::new(path, &old_text, &new_text);
     let mut lines = Vec::new();
     lines.push(format!("diff --oak a/{path} b/{}", change.path));
@@ -2703,7 +2762,13 @@ fn blob_bytes_from_store(
     }
 }
 
-fn append_hunk_flags(command: &mut String, hunks: bool, max_bytes: Option<usize>, context: usize) {
+fn append_hunk_flags(
+    command: &mut String,
+    hunks: bool,
+    max_bytes: Option<usize>,
+    context: usize,
+    force_text: bool,
+) {
     if !hunks {
         return;
     }
@@ -2713,6 +2778,9 @@ fn append_hunk_flags(command: &mut String, hunks: bool, max_bytes: Option<usize>
     }
     if context != oak_core::DEFAULT_CONTEXT_LINES {
         command.push_str(&format!(" -U {context}"));
+    }
+    if force_text {
+        command.push_str(" --text");
     }
 }
 
@@ -2811,6 +2879,7 @@ pub fn worktree_diff_json(
         hunks,
         max_bytes,
         context,
+        force_text,
     } = options;
     if changed_files_limit == Some(0) {
         return Err(OakError::InvalidArgument(
@@ -2850,6 +2919,7 @@ pub fn worktree_diff_json(
             &mut changed_files,
             max_bytes,
             context,
+            force_text,
         )?
     } else {
         false
@@ -3468,29 +3538,25 @@ fn compute_branch_diff(
             let mut extra_caveats = Vec::new();
             if !comparison.branch_snapshot_available || !comparison.comparison_snapshot_available {
                 extra_caveats.push("Branch or against snapshot is incomplete locally; net-merge prediction is unavailable.".to_string());
-                return Ok(BranchDiffComputed {
-                    changed_file_count: 0,
-                    changed_files: Vec::new(),
-                    identical: None,
-                    lineage_comparison_head: comparison.against_head.clone(),
-                    lineage_comparison_source: "net_merge_unavailable".to_string(),
+                return fallback_tree_diff_for_unavailable_net_merge(
+                    repo,
+                    comparison,
+                    branch,
+                    against,
                     extra_caveats,
-                    conflict_paths: Vec::new(),
-                });
+                );
             }
             let Some(against_head) = comparison.against_head.as_ref() else {
                 extra_caveats.push(format!(
                     "Against branch '{against}' has no local head; net-merge prediction is unavailable."
                 ));
-                return Ok(BranchDiffComputed {
-                    changed_file_count: 0,
-                    changed_files: Vec::new(),
-                    identical: None,
-                    lineage_comparison_head: None,
-                    lineage_comparison_source: "net_merge_unavailable".to_string(),
+                return fallback_tree_diff_for_unavailable_net_merge(
+                    repo,
+                    comparison,
+                    branch,
+                    against,
                     extra_caveats,
-                    conflict_paths: Vec::new(),
-                });
+                );
             };
             let prediction = predict_merge_against(
                 repo,
@@ -3501,15 +3567,13 @@ fn compute_branch_diff(
             )?;
             extra_caveats.extend(prediction.caveats);
             if !prediction.available {
-                return Ok(BranchDiffComputed {
-                    changed_file_count: 0,
-                    changed_files: Vec::new(),
-                    identical: None,
-                    lineage_comparison_head: comparison.against_head.clone(),
-                    lineage_comparison_source: "net_merge_unavailable".to_string(),
+                return fallback_tree_diff_for_unavailable_net_merge(
+                    repo,
+                    comparison,
+                    branch,
+                    against,
                     extra_caveats,
-                    conflict_paths: Vec::new(),
-                });
+                );
             }
             let against_manifest = prediction
                 .against_manifest
@@ -3545,6 +3609,30 @@ fn compute_branch_diff(
             })
         }
     }
+}
+
+fn fallback_tree_diff_for_unavailable_net_merge(
+    repo: &dyn Repository,
+    comparison: &BranchComparison,
+    branch: &str,
+    against: &str,
+    mut extra_caveats: Vec<String>,
+) -> Result<BranchDiffComputed> {
+    extra_caveats.push(
+        "Net-merge prediction is unavailable locally; changed_files reports the branch tree diff instead of a predicted merge result."
+            .to_string(),
+    );
+    let mut evidence = tree_diff_evidence(repo, comparison, branch, against)?;
+    extra_caveats.extend(evidence.extra_caveats);
+    Ok(BranchDiffComputed {
+        changed_file_count: evidence.changed_file_count,
+        changed_files: std::mem::take(&mut evidence.changed_files),
+        identical: Some(evidence.identical),
+        lineage_comparison_head: comparison.comparison_head.clone(),
+        lineage_comparison_source: "net_merge_unavailable_tree_fallback".to_string(),
+        extra_caveats,
+        conflict_paths: Vec::new(),
+    })
 }
 
 /// The manifest pair one branch-mode diff renders from, plus everything the

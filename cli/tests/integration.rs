@@ -435,7 +435,11 @@ fn test_diff_omits_large_text_hunks_but_keeps_path() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
 
-    fs::write(temp.path().join("large.txt"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    fs::write(
+        temp.path().join("large.txt"),
+        vec![b'x'; oak_core::MAX_TEXT_DIFF_BYTES + 1],
+    )
+    .unwrap();
 
     let repo = open_repo(temp.path());
     let (changes, rendered) = oak_cli::commands::diff::render(&repo, temp.path()).unwrap();

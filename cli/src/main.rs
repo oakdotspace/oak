@@ -325,6 +325,11 @@ enum Commands {
         /// Mark intra-line changes in printed hunks with [-old-] / {+new+}
         #[arg(long, requires = "print")]
         word_diff: bool,
+
+        /// Treat oversized text files as text instead of showing the
+        /// large-file notice. NUL-containing binary files still stay binary.
+        #[arg(short = 'a', long = "text")]
+        text: bool,
     },
 
     /// Show the status of the working directory
@@ -896,7 +901,13 @@ enum BranchCommands {
         #[arg(short = 'U', long = "unified", value_name = "N", requires = "hunks")]
         unified: Option<usize>,
 
-        /// Review the configured remote branch without switching to it
+        /// Treat oversized text files as text in --json --hunks output.
+        /// NUL-containing binary files still stay binary.
+        #[arg(short = 'a', long = "text", requires = "hunks")]
+        text: bool,
+
+        /// Review the configured remote branch without switching to it.
+        /// This refreshes local remote metadata and blobs for evidence.
         #[arg(long)]
         remote: bool,
 
@@ -925,7 +936,8 @@ enum BranchCommands {
         #[arg(long)]
         json: bool,
 
-        /// Review the configured remote branch without switching to it
+        /// Review the configured remote branch without switching to it.
+        /// This refreshes local remote metadata and blobs for evidence.
         #[arg(long)]
         remote: bool,
     },
@@ -1584,6 +1596,14 @@ fn positionals_after_double_dash() -> Option<usize> {
     seen.then_some(count)
 }
 
+fn commit_positional_looks_like_message(cwd: &std::path::Path, paths: &[PathBuf]) -> bool {
+    if positionals_after_double_dash().is_some() || paths.len() != 1 {
+        return false;
+    }
+    let arg = paths[0].as_os_str().to_string_lossy();
+    !cwd.join(&paths[0]).exists() && arg.chars().any(char::is_whitespace)
+}
+
 /// Stable Oak CLI exit-code contract:
 /// 0 success; 1 generic error; 2 usage error; 3 repository locked/retryable;
 /// 4 dirty working tree blocked the operation; 5 merge/sync conflicts or an
@@ -1720,6 +1740,11 @@ fn main() {
             if message.is_some() {
                 Err(oak_core::OakError::InvalidArgument(
                     "oak commit does not take a message. Oak commits are messageless; write the branch narrative with `oak desc --file <file>` before finishing."
+                        .to_string(),
+                ))
+            } else if commit_positional_looks_like_message(&cwd, &paths) {
+                Err(oak_core::OakError::InvalidArgument(
+                    "oak commit takes path filters, not a message. Oak commits are messageless; write the branch narrative with `oak desc --file <file>` before finishing. Use `oak commit -- <path>` for a deleted path that no longer exists."
                         .to_string(),
                 ))
             } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
@@ -1986,6 +2011,7 @@ fn main() {
                         hunks,
                         max_bytes,
                         unified,
+                        text,
                         remote,
                         paths,
                     }) => match commands::review::DiffMode::parse(&diff_mode) {
@@ -1997,6 +2023,7 @@ fn main() {
                                 hunks,
                                 max_bytes,
                                 context: unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
+                                force_text: text,
                             };
                             if remote {
                                 if json || diff_json {
@@ -2280,6 +2307,7 @@ fn main() {
             exit_code,
             unified,
             word_diff,
+            text,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 // Mount diffs have no revision-endpoint support yet; a
@@ -2307,9 +2335,10 @@ fn main() {
                     || hunks
                     || unified.is_some()
                     || word_diff
+                    || text
                 {
                     Err(oak_core::OakError::InvalidArgument(
-                        "oak diff --exit-code/--against/--mode/--hunks/--unified/--word-diff are not supported inside a mount yet".to_string(),
+                        "oak diff --exit-code/--against/--mode/--hunks/--unified/--word-diff/--text are not supported inside a mount yet".to_string(),
                     ))
                 } else if json {
                     commands::mount::diff_json(
@@ -2332,6 +2361,7 @@ fn main() {
                         hunks,
                         max_bytes,
                         context: unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
+                        force_text: text,
                     },
                     print,
                     stat,
@@ -2341,6 +2371,7 @@ fn main() {
                     mode,
                     unified,
                     word_diff,
+                    force_text: text,
                 };
                 // `--exit-code`: report "differences exist" as exit 1 without
                 // making callers parse any output, matching git's convention.

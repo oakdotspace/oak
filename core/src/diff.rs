@@ -7,7 +7,7 @@ pub const DEFAULT_CONTEXT_LINES: usize = 3;
 /// treated as non-text: the line differ's cost grows superlinearly and the
 /// result is unreadable, so callers emit a notice instead of diffing. Mirrors
 /// the spirit of git's `core.bigFileThreshold`.
-pub const MAX_TEXT_DIFF_BYTES: usize = 1024 * 1024;
+pub const MAX_TEXT_DIFF_BYTES: usize = 16 * 1024 * 1024;
 
 /// A file is treated as binary if it contains a NUL byte — the same heuristic
 /// git uses to decide whether to print a textual diff or "Binary files differ".
@@ -25,12 +25,23 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 /// useless and pathologically slow, which is what otherwise freezes `oak log`
 /// on large repos.
 pub fn binary_or_large_notice(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> Option<String> {
+    binary_or_oversize_notice(path, old_bytes, new_bytes, Some(MAX_TEXT_DIFF_BYTES))
+}
+
+/// Like [`binary_or_large_notice`], but callers may pass `None` to force a
+/// text diff for oversized blobs while preserving the NUL-byte binary guard.
+pub fn binary_or_oversize_notice(
+    path: &str,
+    old_bytes: &[u8],
+    new_bytes: &[u8],
+    max_text_bytes: Option<usize>,
+) -> Option<String> {
     if is_binary(old_bytes) || is_binary(new_bytes) {
         return Some(format!("Binary files a/{path} and b/{path} differ"));
     }
-    if old_bytes.len() > MAX_TEXT_DIFF_BYTES || new_bytes.len() > MAX_TEXT_DIFF_BYTES {
+    if max_text_bytes.is_some_and(|limit| old_bytes.len() > limit || new_bytes.len() > limit) {
         return Some(format!(
-            "Binary files a/{path} and b/{path} differ ({} -> {} bytes; text diff omitted)",
+            "Binary files a/{path} and b/{path} differ ({} -> {} bytes; text diff omitted, use --text to force)",
             old_bytes.len(),
             new_bytes.len()
         ));
@@ -558,6 +569,13 @@ mod tests {
         let notice = binary_or_large_notice("big.txt", b"small", &big);
         assert!(notice.is_some());
         assert!(notice.unwrap().contains("text diff omitted"));
+    }
+
+    #[test]
+    fn test_force_text_keeps_binary_guard_but_overrides_size_guard() {
+        let big = vec![b'a'; MAX_TEXT_DIFF_BYTES + 1];
+        assert!(binary_or_oversize_notice("big.txt", b"small", &big, None).is_none());
+        assert!(binary_or_oversize_notice("bin.dat", b"\0", &big, None).is_some());
     }
 
     #[test]
