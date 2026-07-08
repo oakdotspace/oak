@@ -4188,8 +4188,21 @@ fn branch_review_triage_branch_wins_target_delete_rebuilds() {
     assert_eq!(review["contribution"], "contributes");
     assert_eq!(review["mergeability"], "conflicts");
     assert_eq!(review["target_risk"], "reverts_target_exact");
+    assert_eq!(
+        review["recommended_next_commands"],
+        serde_json::json!(["oak branch review feature-reverts-target --merge-preview --json"])
+    );
     assert_ne!(review["recommended_action"], "validate_then_merge");
     assert_ne!(review["recommended_action"], "resolve");
+    assert!(
+        !review["recommended_next_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command.as_str().unwrap().contains("oak merge")),
+        "target-delete rebuild must not recommend merge commands: {:?}",
+        review["recommended_next_commands"]
+    );
 }
 
 #[test]

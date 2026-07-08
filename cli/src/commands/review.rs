@@ -3228,8 +3228,12 @@ fn review_recommendations(
     triage_command: &str,
 ) -> Vec<String> {
     let remote_flag = if remote { " --remote" } else { "" };
-    if triage_action == RecommendedAction::Close {
-        return vec![triage_command.to_string()];
+    match triage_action {
+        RecommendedAction::Close | RecommendedAction::Rebuild => {
+            return vec![triage_command.to_string()]
+        }
+        RecommendedAction::ValidateThenMerge | RecommendedAction::Resolve => {}
+        RecommendedAction::Review | RecommendedAction::Unknown => {}
     }
     let Some(preview) = preview else {
         return vec![format!(
