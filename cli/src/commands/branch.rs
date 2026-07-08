@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use oak_core::{
     Branch, BranchStatus, CloseReason, MetadataKey, OakError, Repository, Result, SqliteRepository,
@@ -223,9 +223,7 @@ pub fn list_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
 /// List branch metadata directly from the configured remote without switching
 /// or materializing any worktree files.
 pub async fn list_remote_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = ctx.open()?;
-    let remote = RemoteIdentity::from_repo(repo.as_ref())?;
+    let remote = RemoteWorkspace::open(path)?.remote;
     let mut branches = fetch_remote_branches(&remote).await?;
     if let Some(status) = status {
         branches.retain(|branch| branch.status == status);
@@ -272,12 +270,12 @@ async fn close_branch_inner(
         .get_branch(name)?
         .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
 
-    repo.close_branch(name, close_reason)?;
+    repo.close_branch(name, close_reason.clone())?;
 
     if json {
         output::print_json(&close_branch_json_payload(
             name,
-            close_reason,
+            close_reason.clone(),
             false,
             repo.get_current_branch_name()?,
         ))?;
@@ -307,23 +305,23 @@ pub async fn close_remote_branch_json(
     name: &str,
     close_reason: Option<CloseReason>,
 ) -> Result<()> {
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = SqliteRepository::open(&ctx.db_path()?)?;
-    let remote = RemoteIdentity::from_repo(&repo)?;
+    let workspace = RemoteWorkspace::open(path)?;
+    let repo = workspace.repo;
+    let remote = workspace.remote;
     let mut branches = fetch_remote_branches(&remote).await?;
     store_remote_branch_metadata(
         &repo,
         &mut branches,
         name,
         Some(BranchStatus::Closed),
-        close_reason,
+        close_reason.clone(),
     )?;
 
     push_branch_metadata(&repo, &remote, name, "couldn't close remote branch").await?;
 
     output::print_json(&close_branch_json_payload(
         name,
-        close_reason,
+        close_reason.clone(),
         true,
         repo.get_current_branch_name()?,
     ))
@@ -454,9 +452,7 @@ pub fn show_branch_json(path: &Path, name: &str) -> Result<()> {
 
 /// Show one branch from the configured remote without switching to it.
 pub async fn show_remote_branch_json(path: &Path, name: &str) -> Result<()> {
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = ctx.open()?;
-    let remote = RemoteIdentity::from_repo(repo.as_ref())?;
+    let remote = RemoteWorkspace::open(path)?.remote;
     let branches = fetch_remote_branches(&remote).await?;
     let branch = branches
         .into_iter()
@@ -488,7 +484,7 @@ fn branch_json_row(
         head,
         description: branch.description,
         status: branch.status.as_str().to_string(),
-        close_reason: branch.close_reason.map(|r| r.as_str().to_string()),
+        close_reason: branch.close_reason.as_ref().map(|r| r.as_str().to_string()),
         created_at: branch.created_at.to_rfc3339(),
     })
 }
@@ -508,7 +504,7 @@ fn close_branch_json_payload(
         "schema_version": crate::work_state::SCHEMA_VERSION,
         "branch": name,
         "status": "closed",
-        "close_reason": close_reason.map(|r| r.as_str()),
+        "close_reason": close_reason.as_ref().map(|r| r.as_str()),
         "remote": remote,
         "current_branch": current_branch,
         "recommended_next_commands": [list_cmd]
@@ -521,6 +517,41 @@ pub(crate) struct RemoteIdentity {
     pub owner: String,
     pub repo_name: String,
     pub token: Option<String>,
+}
+
+pub(crate) struct RemoteWorkspace {
+    pub repo: SqliteRepository,
+    pub remote: RemoteIdentity,
+    pub work_tree: PathBuf,
+}
+
+impl RemoteWorkspace {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            if let Some(dest) = super::mount::mount_dest_for(path)? {
+                let (cfg, state_dir) = super::mount::config_for_dest(&dest)?;
+                let repo = SqliteRepository::open_relaxed(&super::mount::state::cache_db_path(
+                    &state_dir,
+                ))?;
+                let remote = RemoteIdentity::from_mount(&cfg, &state_dir);
+                return Ok(Self {
+                    repo,
+                    remote,
+                    work_tree: dest,
+                });
+            }
+        }
+
+        let ctx = crate::resolve::resolve(path)?;
+        let repo = SqliteRepository::open(&ctx.db_path()?)?;
+        let remote = RemoteIdentity::from_repo(&repo)?;
+        Ok(Self {
+            repo,
+            remote,
+            work_tree: ctx.work_tree,
+        })
+    }
 }
 
 impl RemoteIdentity {
@@ -544,6 +575,26 @@ impl RemoteIdentity {
             repo_name,
             token,
         })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn from_mount(cfg: &super::mount::state::MountConfig, state_dir: &Path) -> Self {
+        let token = std::env::var("OAK_API_KEY")
+            .ok()
+            .filter(|token| !token.trim().is_empty())
+            .or_else(|| {
+                SqliteRepository::open_relaxed(&super::mount::state::cache_db_path(state_dir))
+                    .ok()
+                    .and_then(|cache| cache.get_metadata(MetadataKey::ApiKey).ok().flatten())
+                    .filter(|token| !token.trim().is_empty())
+            })
+            .or_else(|| super::credentials::get_token_for_server(&cfg.remote_url));
+        Self {
+            remote_url: cfg.remote_url.trim_end_matches('/').to_string(),
+            owner: cfg.owner.clone(),
+            repo_name: cfg.repo.clone(),
+            token,
+        }
     }
 }
 
@@ -669,7 +720,7 @@ pub(crate) fn store_remote_branch_metadata(
             branch.parent_branch.clone()
         };
         let close_reason = if branch.name == branch_name {
-            close_reason_override.or_else(|| {
+            close_reason_override.clone().or_else(|| {
                 branch
                     .close_reason
                     .as_deref()
@@ -687,7 +738,7 @@ pub(crate) fn store_remote_branch_metadata(
                 .ok()
                 .flatten()
         };
-        repo.store_branch(&Branch {
+        repo.upsert_branch_metadata(&Branch {
             name: branch.name.clone(),
             description: branch.description.clone(),
             parent_branch,
@@ -985,6 +1036,8 @@ async fn rename_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oak_core::{Branch, BranchStatus, CloseReason, Repository, SqliteRepository};
+    use tempfile::TempDir;
 
     #[test]
     fn validate_branch_name_accepts_safe_names() {
@@ -1044,5 +1097,71 @@ mod tests {
                 "{name:?} should be InvalidArgument, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn remote_metadata_refresh_replaces_stale_local_row_before_close() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        repo.store_branch(&Branch {
+            name: "remote-feature".to_string(),
+            description: Some("stale local description".to_string()),
+            parent_branch: Some("old-parent".to_string()),
+            status: BranchStatus::Open,
+            close_reason: Some(CloseReason::parse("stale reason").unwrap()),
+            created_at: chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        })
+        .unwrap();
+
+        let mut branches = vec![
+            RemoteBranchData {
+                name: "main".to_string(),
+                head: None,
+                description: Some("fresh main".to_string()),
+                parent_branch: None,
+                status: "open".to_string(),
+                created_at: Some("2026-01-01T00:00:00Z".to_string()),
+                close_reason: None,
+            },
+            RemoteBranchData {
+                name: "remote-feature".to_string(),
+                head: None,
+                description: Some("fresh remote description".to_string()),
+                parent_branch: Some("main".to_string()),
+                status: "open".to_string(),
+                created_at: Some("2026-01-02T00:00:00Z".to_string()),
+                close_reason: None,
+            },
+        ];
+
+        store_remote_branch_metadata(
+            &repo,
+            &mut branches,
+            "remote-feature",
+            Some(BranchStatus::Closed),
+            Some(CloseReason::parse("superseded remotely").unwrap()),
+        )
+        .unwrap();
+
+        let refreshed = repo
+            .get_branch("remote-feature")
+            .unwrap()
+            .expect("branch exists");
+        assert_eq!(
+            refreshed.description.as_deref(),
+            Some("fresh remote description")
+        );
+        assert_eq!(refreshed.parent_branch.as_deref(), Some("main"));
+        assert_eq!(refreshed.status, BranchStatus::Closed);
+        assert_eq!(
+            refreshed.close_reason.as_ref().map(|r| r.as_str()),
+            Some("superseded remotely")
+        );
+        assert_eq!(
+            refreshed.created_at.to_rfc3339(),
+            "2026-01-02T00:00:00+00:00"
+        );
     }
 }

@@ -2445,6 +2445,43 @@ async fn sync_description_to_server(cfg: &MountConfig, state_dir: &Path) -> Resu
     Ok(())
 }
 
+async fn recover_mount_push_if_remote_has_head(
+    cfg: &MountConfig,
+    state_dir: &Path,
+    cache: &SqliteRepository,
+) -> Result<bool> {
+    let Some(local_head) = cache.get_branch_head(&cfg.virtual_branch)? else {
+        return Ok(false);
+    };
+    let client = crate::http::api_client();
+    let endpoint = format!("{}/{}", cfg.owner, cfg.repo);
+    let token = token_for_mount(cfg, state_dir);
+    match super::push::fetch_remote_branch_head(
+        &client,
+        &cfg.remote_url,
+        &endpoint,
+        &cfg.virtual_branch,
+        token.as_deref(),
+    )
+    .await
+    {
+        Ok(Some(remote_head)) if remote_head == local_head => {
+            state::save_pushed_head(state_dir, local_head.as_str())?;
+            output::warning(
+                "push reported an error, but the remote branch already has the local head; continuing finish",
+            );
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(e) => {
+            output::warning(&format!(
+                "couldn't verify whether the failed push reached the remote: {e}"
+            ));
+            Ok(false)
+        }
+    }
+}
+
 /// `oak mount finish [path] --desc-file <file>`
 ///
 /// Safe mounted-agent completion: update the virtual branch description,
@@ -2566,20 +2603,22 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
 
     let unpushed = state::unpushed_commit_count(&state_dir);
     if unpushed > 0 {
-        push(&dest).await.map_err(|e| {
-            mount_finish_phase_failed(
-                "push",
-                &completed_phases,
-                &["push", "mount_end"],
-                format!(
-                    "mount finish could not push {unpushed} unpushed commit(s) on '{}': {e}. \
-                 Run `oak push` inside the mount, then `oak mount end`.",
-                    cfg.virtual_branch
-                ),
-                Some("oak push".to_string()),
-                &["oak mount finish <path> --desc-file <file> --json"],
-            )
-        })?;
+        if let Err(e) = push(&dest).await {
+            if !recover_mount_push_if_remote_has_head(&cfg, &state_dir, &cache).await? {
+                return Err(mount_finish_phase_failed(
+                    "push",
+                    &completed_phases,
+                    &["push", "mount_end"],
+                    format!(
+                        "mount finish could not push {unpushed} unpushed commit(s) on '{}': {e}. \
+                     Run `oak push` inside the mount, then `oak mount end`.",
+                        cfg.virtual_branch
+                    ),
+                    Some("oak push".to_string()),
+                    &["oak mount finish <path> --desc-file <file> --json"],
+                ));
+            }
+        }
         pushed = true;
         completed_phases.push("push".to_string());
 

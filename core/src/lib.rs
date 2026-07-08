@@ -818,32 +818,56 @@ fn validate_commit_field(field: &str, value: &str) -> Result<()> {
 }
 
 /// Explicit audit reason recorded when a branch is closed via `oak close`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseReason {
     Superseded,
     Stale,
     Duplicate,
+    Other(String),
 }
 
 impl CloseReason {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             CloseReason::Superseded => "superseded",
             CloseReason::Stale => "stale",
             CloseReason::Duplicate => "duplicate",
+            CloseReason::Other(reason) => reason.as_str(),
         }
     }
 
     pub fn parse(s: &str) -> Result<Self> {
+        if s.trim() != s || s.is_empty() || s.chars().any(char::is_control) {
+            return Err(OakError::InvalidArgument(
+                "close reason cannot be empty, have leading/trailing whitespace, or contain control characters"
+                    .to_string(),
+            ));
+        }
         match s {
             "superseded" => Ok(CloseReason::Superseded),
             "stale" => Ok(CloseReason::Stale),
             "duplicate" => Ok(CloseReason::Duplicate),
-            _ => Err(OakError::InvalidArgument(format!(
-                "invalid close reason '{s}'; expected superseded, stale, or duplicate"
-            ))),
+            _ => Ok(CloseReason::Other(s.to_string())),
         }
+    }
+}
+
+impl Serialize for CloseReason {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CloseReason {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        CloseReason::parse(&value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -945,6 +969,10 @@ pub enum MetadataKey {
     ApiKey,
     LastRenameId,
     MainLastCheckedAt,
+    /// Non-empty when the last attempted verified fetch of server-owned `main`
+    /// failed integrity checks. Checkout-free review/diff must not silently use
+    /// stale local `main` evidence while this is set.
+    MainLastFetchIntegrityError,
     /// Repo-level content-addressing format (see [`crate::hash_format`]).
     /// Absent means v1; nothing writes this key yet — v2 is prepared but
     /// cannot be enabled until an explicit migration ships.
@@ -967,6 +995,7 @@ impl MetadataKey {
             MetadataKey::ApiKey => "api_key",
             MetadataKey::LastRenameId => "last_rename_id",
             MetadataKey::MainLastCheckedAt => "main_last_checked_at",
+            MetadataKey::MainLastFetchIntegrityError => "main_last_fetch_integrity_error",
             MetadataKey::HashFormat => "hash_format",
             MetadataKey::SparsePaths => "sparse_paths",
         }
@@ -1335,6 +1364,10 @@ mod tests {
         assert_eq!(
             MetadataKey::MainLastCheckedAt.as_str(),
             "main_last_checked_at"
+        );
+        assert_eq!(
+            MetadataKey::MainLastFetchIntegrityError.as_str(),
+            "main_last_fetch_integrity_error"
         );
     }
 

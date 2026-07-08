@@ -126,8 +126,12 @@ pub async fn ensure_commits_local(
 ) -> Result<()> {
     let mut missing: Vec<String> = Vec::new();
     for hash in commit_hashes {
-        if repo.get_commit(hash)?.is_none() {
-            missing.push(hash.as_str().to_string());
+        match repo.get_commit(hash)? {
+            Some(commit) if repo.get_manifest(&commit.manifest_hash)?.is_some() => {}
+            Some(commit) if commit.manifest_hash == Manifest::empty().hash => {
+                repo.store_manifest(&Manifest::empty())?;
+            }
+            _ => missing.push(hash.as_str().to_string()),
         }
     }
     if missing.is_empty() {
@@ -480,7 +484,7 @@ pub async fn ensure_blobs_local(
 mod tests {
     use super::*;
     use oak_core::protocol::CommitData;
-    use oak_core::{Commit, Repository};
+    use oak_core::{Commit, FileMode, ManifestEntry, Repository};
     use tempfile::TempDir;
     use wiremock::matchers::{method, path as urlpath};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -547,6 +551,79 @@ mod tests {
         assert!(
             repo.get_commit(&commit.hash).unwrap().is_none(),
             "commit row must not be stored without its manifest"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ensure_commits_local_refetches_existing_commit_with_missing_manifest() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let server = MockServer::start().await;
+
+        let manifest = Manifest::new(vec![ManifestEntry {
+            path: "README.md".to_string(),
+            blob_hash: Hash("ab".repeat(32)),
+            mode: FileMode::Regular,
+        }]);
+        let commit = Commit::with_timestamp(
+            "dep".to_string(),
+            None,
+            None,
+            manifest.hash.clone(),
+            "tester".to_string(),
+            None,
+            Vec::new(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        repo.store_commit(&commit).unwrap();
+        assert!(
+            repo.get_manifest(&manifest.hash).unwrap().is_none(),
+            "fixture starts with a torn commit cache"
+        );
+        let wire = CommitData {
+            hash: commit.hash.to_string(),
+            branch_name: commit.branch_name.clone(),
+            parent_hash: None,
+            merge_parent_hash: None,
+            manifest_hash: manifest.hash.to_string(),
+            author: commit.author.clone(),
+            message: None,
+            timestamp: commit.timestamp.to_rfc3339(),
+            files: Vec::new(),
+        };
+        let built = oak_core::build_tree(&manifest.entries).unwrap();
+        let trees: Vec<_> = built
+            .trees
+            .iter()
+            .map(oak_core::protocol::tree_to_wire)
+            .collect();
+
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [wire],
+                "trees": trees
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        ensure_commits_local(
+            &repo,
+            &server.uri(),
+            "oak",
+            "oak",
+            None,
+            std::slice::from_ref(&commit.hash),
+        )
+        .await
+        .expect("existing commit with missing manifest should be repaired");
+
+        assert!(repo.get_commit(&commit.hash).unwrap().is_some());
+        assert!(
+            repo.get_manifest(&manifest.hash).unwrap().is_some(),
+            "manifest tree should be hydrated from the remote response"
         );
     }
 }

@@ -11,7 +11,9 @@ use serde::Serialize;
 use crate::agent_action::{
     AgentActionContext, AgentActionDetailInput, AgentActionState, RemoteFreshnessInput,
 };
-use crate::commands::branch::{fetch_remote_branches, RemoteBranchData, RemoteIdentity};
+use crate::commands::branch::{
+    fetch_remote_branches, RemoteBranchData, RemoteIdentity, RemoteWorkspace,
+};
 use crate::commands::review::{branch_triage_evidence, BranchComparison, MergePreviewJson};
 use crate::output;
 
@@ -687,9 +689,9 @@ pub async fn remote_branch_triage_json(
     limit: Option<usize>,
 ) -> Result<()> {
     let started = Instant::now();
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = SqliteRepository::open(&ctx.db_path()?)?;
-    let remote = RemoteIdentity::from_repo(&repo)?;
+    let workspace = RemoteWorkspace::open(path)?;
+    let repo = workspace.repo;
+    let remote = workspace.remote;
     let mut remote_branches = fetch_remote_branches(&remote).await?;
     let mut branches: Vec<(String, Option<String>)> = remote_branches
         .iter()

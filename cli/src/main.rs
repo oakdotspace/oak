@@ -109,9 +109,16 @@ enum Commands {
         /// Branch to merge (defaults to current branch)
         branch: Option<String>,
 
-        /// Emit machine-readable JSON for --dry-run
+        /// Emit machine-readable JSON. With --dry-run this emits the merge
+        /// prediction; otherwise it emits the actual server merge result.
         #[arg(long)]
         json: bool,
+
+        /// Bypass the server-side CI merge gate. Use only after inspecting
+        /// the failed or stuck CI run; this maps to the merge API's
+        /// `?force=1` override.
+        #[arg(long)]
+        force: bool,
 
         /// Merges onto main are CI-gated; when CI for the branch head is
         /// still running, wait for it to conclude and then merge (polling
@@ -877,9 +884,24 @@ enum BranchCommands {
         #[arg(long)]
         json: bool,
 
+        /// Include unified hunks per file in --json output
+        #[arg(long, requires = "json")]
+        hunks: bool,
+
+        /// Byte budget across all --hunks patches
+        #[arg(long, requires = "hunks")]
+        max_bytes: Option<usize>,
+
+        /// Number of context lines around hunks
+        #[arg(short = 'U', long = "unified", value_name = "N", requires = "hunks")]
+        unified: Option<usize>,
+
         /// Review the configured remote branch without switching to it
         #[arg(long)]
         remote: bool,
+
+        /// Limit the diff to these files or directories
+        paths: Vec<PathBuf>,
     },
 
     /// Show checkout-free branch review evidence
@@ -1453,7 +1475,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         } => *json || *compact || *porcelain || *short,
         Commands::Log { json, .. } | Commands::Info { json } | Commands::Diff { json, .. } => *json,
         Commands::Close { json, .. } => *json,
-        Commands::Merge { dry_run, json, .. } => *dry_run && *json,
+        Commands::Merge { json, .. } => *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
         Commands::Feedback { json, .. } => *json,
         Commands::Ci { action } => matches!(
@@ -1504,11 +1526,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Close { json: true, .. }
         | Commands::Commit { json: true, .. }
         | Commands::Finish { json: true, .. } => true,
-        Commands::Merge {
-            dry_run: true,
-            json: true,
-            ..
-        } => true,
+        Commands::Merge { json: true, .. } => true,
         Commands::Ci { action } => matches!(
             action,
             CiCommands::Runs { json: true, .. }
@@ -1736,6 +1754,7 @@ fn main() {
             dry_run,
             branch,
             json,
+            force,
             wait,
         } => {
             if dry_run {
@@ -1752,16 +1771,20 @@ fn main() {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak merge --wait` cannot be combined with --dry-run".to_string(),
                     ))
+                } else if force {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak merge --force` cannot be combined with --dry-run".to_string(),
+                    ))
                 } else {
                     commands::review::merge_preview_branch_json(&cwd, branch.as_deref())
                 }
-            } else if json {
-                Err(oak_core::OakError::InvalidArgument(
-                    "`oak merge --json` requires --dry-run".to_string(),
-                ))
             } else if wait.is_some() && (r#continue || abort) {
                 Err(oak_core::OakError::InvalidArgument(
                     "`oak merge --wait` cannot be combined with --continue or --abort".to_string(),
+                ))
+            } else if force && (r#continue || abort) {
+                Err(oak_core::OakError::InvalidArgument(
+                    "`oak merge --force` cannot be combined with --continue or --abort".to_string(),
                 ))
             } else {
                 rt.block_on(commands::merge::run(
@@ -1770,6 +1793,8 @@ fn main() {
                     abort,
                     branch.as_deref(),
                     wait.map(|minutes| std::time::Duration::from_secs(minutes.max(1) * 60)),
+                    force,
+                    json,
                 ))
             }
         }
@@ -1958,19 +1983,25 @@ fn main() {
                         changed_files_limit,
                         changed_files_offset,
                         json: diff_json,
+                        hunks,
+                        max_bytes,
+                        unified,
                         remote,
+                        paths,
                     }) => match commands::review::DiffMode::parse(&diff_mode) {
                         Err(err) => Err(err),
                         Ok(diff_mode) => {
+                            let options = commands::review::DiffJsonOptions {
+                                changed_files_limit,
+                                changed_files_offset,
+                                hunks,
+                                max_bytes,
+                                context: unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
+                            };
                             if remote {
                                 if json || diff_json {
                                     rt.block_on(commands::review::remote_branch_diff_json(
-                                        &cwd,
-                                        &name,
-                                        &against,
-                                        diff_mode,
-                                        changed_files_limit,
-                                        changed_files_offset,
+                                        &cwd, &name, &against, diff_mode, &paths, options,
                                     ))
                                 } else {
                                     Err(oak_core::OakError::InvalidArgument(
@@ -1980,19 +2011,16 @@ fn main() {
                                 }
                             } else if json || diff_json {
                                 commands::review::branch_diff_json(
-                                    &cwd,
-                                    &name,
-                                    &against,
-                                    diff_mode,
-                                    changed_files_limit,
-                                    changed_files_offset,
+                                    &cwd, &name, &against, diff_mode, &paths, options,
                                 )
                             } else {
                                 // Human-readable branch diff: same endpoint
                                 // presentation `oak diff <branch>` uses —
                                 // stat table on a pipe, browser on a TTY.
-                                commands::diff::branch_diff_human(&cwd, &name, &against, diff_mode)
-                                    .map(|_| ())
+                                commands::diff::branch_diff_human(
+                                    &cwd, &name, &against, diff_mode, &paths,
+                                )
+                                .map(|_| ())
                             }
                         }
                     },

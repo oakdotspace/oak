@@ -228,7 +228,7 @@ fn branch_to_meta(branch: &Branch) -> BranchMeta {
         description: branch.description.clone(),
         parent_branch: branch.parent_branch.clone(),
         status: branch.status.as_str().to_string(),
-        close_reason: branch.close_reason.map(|r| r.as_str().to_string()),
+        close_reason: branch.close_reason.as_ref().map(|r| r.as_str().to_string()),
         created_at: Some(branch.created_at.to_rfc3339()),
     }
 }

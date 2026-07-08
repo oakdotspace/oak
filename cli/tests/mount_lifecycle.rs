@@ -701,7 +701,7 @@ async fn mount_finish_push_failure_keeps_dirty_commit_state() {
             cfg.virtual_branch
         )))
         .respond_with(ResponseTemplate::new(404))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -733,6 +733,103 @@ async fn mount_finish_push_failure_keeps_dirty_commit_state() {
     assert!(state_dir.exists(), "state dir must be preserved");
     assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
     assert_eq!(mount::state::unpushed_commit_count(&state_dir), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mount_finish_retry_after_push_failure_succeeds_and_ends() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    dirty_readme(&state_dir);
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": cfg.base_commit.as_str(),
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/myrepo/branches/{}",
+            cfg.virtual_branch
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/push"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("offline"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mount::finish_json(dest, "finish but push fails")
+        .await
+        .expect_err("first finish should preserve retryable mount state");
+    let envelope = output::JsonErrorEnvelope::from_error(&err);
+    let json = serde_json::to_value(envelope).unwrap();
+    assert_eq!(json["error"]["finish"]["phase"], "push");
+    assert!(state_dir.exists());
+    assert_eq!(mount::state::unpushed_commit_count(&state_dir), 1);
+
+    let retry_server = MockServer::start().await;
+    let mut cfg = mount::state::load_config(&state_dir).unwrap();
+    cfg.remote_url = retry_server.uri();
+    mount::state::save_config(&state_dir, &cfg).unwrap();
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    cache
+        .set_metadata(MetadataKey::RemoteUrl, &cfg.remote_url)
+        .unwrap();
+    drop(cache);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": cfg.base_commit.as_str(),
+        })))
+        .expect(2)
+        .mount(&retry_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/myrepo/branches/{}",
+            cfg.virtual_branch
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&retry_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/push"))
+        .and(body_partial_json(json!({
+            "branch": { "name": cfg.virtual_branch.as_str() },
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok"
+        })))
+        .expect(1)
+        .mount(&retry_server)
+        .await;
+    let finished = mount::finish_json(dest, "retry finish succeeds")
+        .await
+        .expect("second finish should push preserved commit and end mount");
+    let finished = serde_json::to_value(finished).unwrap();
+    assert_eq!(
+        finished["committed"], false,
+        "retry must not duplicate the first commit"
+    );
+    assert_eq!(finished["pushed"], true);
+    assert_eq!(finished["ended"], true);
+    assert_eq!(finished["unpushed_before"], 1);
+    assert_eq!(finished["unpushed_after"], 0);
+    assert!(!state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1161,6 +1258,102 @@ fn cli_diff_json_routes_inside_mount() {
     assert_eq!(json["mount"]["repo"]["spec"], "oak/myrepo");
     assert_eq!(json["mount"]["dirty_overlay"]["modified_or_created"], 1);
     assert_eq!(json["recommended_next_commands"][0], "oak diff --print");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remote_branch_inspection_routes_inside_mount() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let main_head = cache
+        .get_branch_head("main")
+        .unwrap()
+        .expect("mount cache has main head");
+    let feature_branch = Branch::new(
+        "remote-feature".to_string(),
+        Some("remote branch".to_string()),
+        Some("main".to_string()),
+    );
+    cache.store_branch(&feature_branch).unwrap();
+    cache
+        .set_branch_head("remote-feature", &main_head)
+        .expect("feature branch has a cached head");
+    drop(cache);
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo/branches"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "branches": [
+                {
+                    "name": "main",
+                    "description": "main",
+                    "parent_branch": null,
+                    "status": "open",
+                    "close_reason": null,
+                    "head": main_head.as_str(),
+                    "created_at": "2026-07-08T00:00:00Z"
+                },
+                {
+                    "name": "remote-feature",
+                    "description": "remote branch",
+                    "parent_branch": "main",
+                    "status": "open",
+                    "close_reason": null,
+                    "head": main_head.as_str(),
+                    "created_at": "2026-07-08T00:00:00Z"
+                }
+            ]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let mounts_root = mount::state::mounts_root().unwrap();
+    let list = oak_with_mounts_root(
+        dest,
+        &["branch", "list", "--remote", "--status", "open", "--json"],
+        &mounts_root,
+    );
+    assert!(
+        list.status.success(),
+        "branch list --remote failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&list),
+        stderr(&list)
+    );
+    let branches: Value = serde_json::from_str(&stdout(&list)).expect("list stdout is JSON");
+    assert!(branches
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|branch| branch["name"] == "remote-feature" && branch["remote"] == true));
+
+    let show = oak_with_mounts_root(
+        dest,
+        &["branch", "show", "remote-feature", "--remote", "--json"],
+        &mounts_root,
+    );
+    assert!(
+        show.status.success(),
+        "branch show --remote failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&show),
+        stderr(&show)
+    );
+    let shown: Value = serde_json::from_str(&stdout(&show)).expect("show stdout is JSON");
+    assert_eq!(shown["name"], "remote-feature");
+    assert_eq!(shown["head"], main_head.as_str());
+    assert_eq!(shown["current"], false);
+
+    let cfg_after = mount::state::load_config(&state_dir).unwrap();
+    assert_eq!(
+        cfg_after.virtual_branch, cfg.virtual_branch,
+        "remote branch inspection from a mount must not rewrite mount state"
+    );
+    assert!(state_dir.exists());
+    assert!(stderr(&list).is_empty(), "stderr should be empty");
+    assert!(stderr(&show).is_empty(), "stderr should be empty");
 }
 
 /// Filtered `oak log` (paths, `-S`, `-G`) is not implemented inside mounts.

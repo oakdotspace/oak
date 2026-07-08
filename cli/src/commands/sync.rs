@@ -106,7 +106,13 @@ pub(crate) async fn sync_from_parent_for_pull(
     // and using a stale head silently produces a sync commit pointing at
     // the wrong LCA, which later merges then 409 on.
     let parent_head = if parent_name == "main" {
-        fetch_parent_from_server_with_remote(&repo, &parent_name, remote_override).await?
+        match fetch_parent_from_server_with_remote(&repo, &parent_name, remote_override).await {
+            Ok(head) => head,
+            Err(err) => {
+                record_parent_integrity_failure_if_any(&repo, &parent_name, &err);
+                return Err(err);
+            }
+        }
     } else {
         repo.get_branch_head(&parent_name)?
     };
@@ -1177,7 +1183,13 @@ pub(crate) async fn fetch_parent_from_server(
     repo: &dyn Repository,
     parent_name: &str,
 ) -> Result<Option<Hash>> {
-    fetch_parent_from_server_with_remote(repo, parent_name, None).await
+    match fetch_parent_from_server_with_remote(repo, parent_name, None).await {
+        Ok(head) => Ok(head),
+        Err(err) => {
+            record_parent_integrity_failure_if_any(repo, parent_name, &err);
+            Err(err)
+        }
+    }
 }
 
 pub(crate) async fn fetch_parent_from_server_with_remote(
@@ -1714,6 +1726,43 @@ fn record_parent_checked(repo: &dyn Repository, parent_name: &str) {
         .unwrap_or_default()
         .to_string();
     let _ = repo.set_metadata(MetadataKey::MainLastCheckedAt, &checked_at);
+    let _ = repo.set_metadata(MetadataKey::MainLastFetchIntegrityError, "");
+}
+
+pub(crate) fn record_parent_integrity_failure_if_any(
+    repo: &dyn Repository,
+    parent_name: &str,
+    err: &OakError,
+) {
+    if parent_name != oak_core::DEFAULT_BRANCH || !is_parent_fetch_integrity_failure(err) {
+        return;
+    }
+    let _ = repo.set_metadata(
+        MetadataKey::MainLastFetchIntegrityError,
+        &format!("{err}; local main may be stale or unsafe until a verified fetch succeeds"),
+    );
+}
+
+fn is_parent_fetch_integrity_failure(err: &OakError) -> bool {
+    if matches!(err, OakError::InvalidHash(_)) {
+        return true;
+    }
+    let message = err.to_string().to_ascii_lowercase();
+    message.contains("hash mismatch")
+        || message.contains("does not reproduce its hash")
+        || message.contains("canonical tree objects")
+}
+
+pub(crate) fn parent_fetch_integrity_error(
+    repo: &dyn Repository,
+    parent_name: &str,
+) -> Result<Option<String>> {
+    if parent_name != oak_core::DEFAULT_BRANCH {
+        return Ok(None);
+    }
+    Ok(repo
+        .get_metadata(MetadataKey::MainLastFetchIntegrityError)?
+        .filter(|message| !message.trim().is_empty()))
 }
 
 fn ensure_branch_row(repo: &dyn Repository, name: &str) -> Result<()> {
@@ -3434,6 +3483,14 @@ mod canonical_main_tests {
         assert!(
             err.to_string().contains("canonical tree objects"),
             "unexpected error: {err}"
+        );
+        let marker = repo
+            .get_metadata(MetadataKey::MainLastFetchIntegrityError)
+            .unwrap()
+            .unwrap();
+        assert!(
+            marker.contains("canonical tree objects"),
+            "integrity marker should preserve the fetch failure, got {marker:?}"
         );
         assert!(repo.get_commit(&Hash(head)).unwrap().is_none());
         assert!(repo.get_branch_head("main").unwrap().is_none());

@@ -447,6 +447,36 @@ impl SqliteRepository {
         Ok(())
     }
 
+    /// Replace cached branch metadata with an authoritative remote row.
+    ///
+    /// `store_branch` is insert-only because local callers often create a
+    /// placeholder branch row before later local edits. Remote refresh paths
+    /// have the opposite contract: the server row is authoritative metadata and
+    /// stale local rows must not survive into follow-up pushes.
+    pub fn upsert_branch_metadata(&self, branch: &Branch) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO branches (name, description, parent_branch, status, close_reason, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(name) DO UPDATE SET \
+               description = excluded.description, \
+               parent_branch = excluded.parent_branch, \
+               status = excluded.status, \
+               close_reason = excluded.close_reason, \
+               created_at = excluded.created_at",
+            params![
+                branch.name,
+                branch.description,
+                branch.parent_branch,
+                branch.status.as_str(),
+                branch.close_reason.as_ref().map(|r| r.as_str()),
+                branch.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     /// Begin a relaxed-durability transaction for a bulk ingest (clone / pull).
     ///
     /// Lowers `synchronous` to `NORMAL` and opens a transaction, so the many
@@ -1304,7 +1334,7 @@ impl Repository for SqliteRepository {
             "UPDATE branches SET status = ?1, close_reason = ?2 WHERE name = ?3",
             params![
                 BranchStatus::Closed.as_str(),
-                close_reason.map(|r| r.as_str()),
+                close_reason.as_ref().map(|r| r.as_str()),
                 name,
             ],
         )
@@ -1335,7 +1365,7 @@ impl Repository for SqliteRepository {
                 branch.description,
                 branch.parent_branch,
                 branch.status.as_str(),
-                branch.close_reason.map(|r| r.as_str()),
+                branch.close_reason.as_ref().map(|r| r.as_str()),
                 branch.created_at.to_rfc3339(),
             ],
         )
@@ -1611,7 +1641,7 @@ impl Repository for SqliteRepository {
                 new_branch.description,
                 new_branch.parent_branch,
                 new_branch.status.as_str(),
-                new_branch.close_reason.map(|r| r.as_str()),
+                new_branch.close_reason.as_ref().map(|r| r.as_str()),
                 new_branch.created_at.to_rfc3339(),
             ],
         )

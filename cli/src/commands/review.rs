@@ -5,7 +5,7 @@ use std::path::Path;
 use oak_core::{
     three_way_merge_manifests, ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash,
     Manifest, ManifestEntry, MergeConflict, OakError, RenameConfig, Repository, Result,
-    SqliteRepository, DEFAULT_BRANCH,
+    DEFAULT_BRANCH,
 };
 use serde::Serialize;
 
@@ -14,6 +14,9 @@ use crate::commands::triage::{
     Mergeability, RecommendedAction, TargetRisk, UniqueContributionJson,
 };
 use crate::output;
+
+#[cfg(test)]
+use oak_core::SqliteRepository;
 
 const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
 const MAX_STAT_BYTES: usize = 1024 * 1024;
@@ -1790,36 +1793,70 @@ pub fn branch_diff_json(
     branch: &str,
     against: &str,
     diff_mode: DiffMode,
-    changed_files_limit: Option<usize>,
-    changed_files_offset: usize,
+    paths: &[std::path::PathBuf],
+    options: DiffJsonOptions,
 ) -> Result<()> {
+    let DiffJsonOptions {
+        changed_files_limit,
+        changed_files_offset,
+        hunks,
+        max_bytes,
+        context,
+    } = options;
     validate_changed_files_window(changed_files_limit)?;
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
+    let filters = crate::commands::diff::resolve_filters(path, &ctx.work_tree, paths)?;
     let comparison = branch_comparison(repo.as_ref(), branch, against)?;
-    let computed = compute_branch_diff(repo.as_ref(), &comparison, branch, against, diff_mode)?;
+    let mut computed = compute_branch_diff(repo.as_ref(), &comparison, branch, against, diff_mode)?;
+    filter_branch_diff_computed(&mut computed, &filters);
     let next_command = changed_files_limit.map(|limit| {
-        diff_page_command(
+        let mut command = diff_page_command(
             branch,
             against,
             false,
             diff_mode,
             limit,
             changed_files_offset.saturating_add(limit),
-        )
+        );
+        append_hunk_flags(&mut command, hunks, max_bytes, context);
+        command
     });
-    let (changed_files, changed_files_page) = window_changed_files(
+    let (mut changed_files, changed_files_page) = window_changed_files(
         &computed.changed_files,
         changed_files_limit,
         changed_files_offset,
         next_command,
     );
+    let hunks_truncated = attach_branch_patches(
+        repo.as_ref(),
+        &ctx.work_tree,
+        branch,
+        against,
+        diff_mode,
+        hunks,
+        max_bytes,
+        context,
+        &mut changed_files,
+    )?;
     let lineage = lineage_json_for_diff(&comparison, &computed);
     let mut caveats = comparison.caveats.clone();
     caveats.extend(computed.extra_caveats);
     caveats.push(
         "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
     );
+
+    let mut recommended_next_commands =
+        branch_diff_recommendations(branch, against, false, diff_mode);
+    if hunks_truncated {
+        let stub = branch_diff_command_stub(branch, against, false, diff_mode);
+        for command in omitted_patch_commands(&stub, &changed_files)
+            .into_iter()
+            .rev()
+        {
+            recommended_next_commands.insert(0, command);
+        }
+    }
 
     output::print_json(&DiffJson {
         schema_version: SCHEMA_VERSION,
@@ -1832,13 +1869,17 @@ pub fn branch_diff_json(
         changed_file_count: computed.changed_file_count,
         changed_files,
         changed_files_page,
-        files_identical_to_against: computed.identical,
-        hunks_truncated: false,
+        files_identical_to_against: if filters.is_empty() {
+            computed.identical
+        } else {
+            None
+        },
+        hunks_truncated,
         conflict_file_count: computed.conflict_paths.len(),
         conflict_files: computed.conflict_paths,
         merge_lineage_evidence: Some(lineage),
         caveats,
-        recommended_next_commands: branch_diff_recommendations(branch, against, false, diff_mode),
+        recommended_next_commands,
     })
 }
 
@@ -1847,31 +1888,51 @@ pub async fn remote_branch_diff_json(
     branch: &str,
     against: &str,
     diff_mode: DiffMode,
-    changed_files_limit: Option<usize>,
-    changed_files_offset: usize,
+    paths: &[std::path::PathBuf],
+    options: DiffJsonOptions,
 ) -> Result<()> {
+    let DiffJsonOptions {
+        changed_files_limit,
+        changed_files_offset,
+        hunks,
+        max_bytes,
+        context,
+    } = options;
     validate_changed_files_window(changed_files_limit)?;
-    prepare_remote_branch_review(path, branch, against).await?;
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = ctx.open()?;
-    let comparison = branch_comparison(repo.as_ref(), branch, against)?;
-    let computed = compute_branch_diff(repo.as_ref(), &comparison, branch, against, diff_mode)?;
+    let workspace = prepare_remote_branch_review(path, branch, against).await?;
+    let repo = &workspace.repo;
+    let filters = crate::commands::diff::resolve_filters(path, &workspace.work_tree, paths)?;
+    let comparison = branch_comparison(repo, branch, against)?;
+    let mut computed = compute_branch_diff(repo, &comparison, branch, against, diff_mode)?;
+    filter_branch_diff_computed(&mut computed, &filters);
     let next_command = changed_files_limit.map(|limit| {
-        diff_page_command(
+        let mut command = diff_page_command(
             branch,
             against,
             true,
             diff_mode,
             limit,
             changed_files_offset.saturating_add(limit),
-        )
+        );
+        append_hunk_flags(&mut command, hunks, max_bytes, context);
+        command
     });
-    let (changed_files, changed_files_page) = window_changed_files(
+    let (mut changed_files, changed_files_page) = window_changed_files(
         &computed.changed_files,
         changed_files_limit,
         changed_files_offset,
         next_command,
     );
+    let hunks_truncated = attach_branch_patches_from_store(
+        repo,
+        branch,
+        against,
+        diff_mode,
+        hunks,
+        max_bytes,
+        context,
+        &mut changed_files,
+    )?;
     let lineage = lineage_json_for_diff(&comparison, &computed);
     let mut caveats = comparison.caveats.clone();
     caveats.extend(computed.extra_caveats);
@@ -1879,6 +1940,18 @@ pub async fn remote_branch_diff_json(
         "Remote branch metadata and manifests were refreshed without switching the checkout."
             .to_string(),
     );
+
+    let mut recommended_next_commands =
+        branch_diff_recommendations(branch, against, true, diff_mode);
+    if hunks_truncated {
+        let stub = branch_diff_command_stub(branch, against, true, diff_mode);
+        for command in omitted_patch_commands(&stub, &changed_files)
+            .into_iter()
+            .rev()
+        {
+            recommended_next_commands.insert(0, command);
+        }
+    }
 
     output::print_json(&DiffJson {
         schema_version: SCHEMA_VERSION,
@@ -1891,13 +1964,17 @@ pub async fn remote_branch_diff_json(
         changed_file_count: computed.changed_file_count,
         changed_files,
         changed_files_page,
-        files_identical_to_against: computed.identical,
-        hunks_truncated: false,
+        files_identical_to_against: if filters.is_empty() {
+            computed.identical
+        } else {
+            None
+        },
+        hunks_truncated,
         conflict_file_count: computed.conflict_paths.len(),
         conflict_files: computed.conflict_paths,
         merge_lineage_evidence: Some(lineage),
         caveats,
-        recommended_next_commands: branch_diff_recommendations(branch, against, true, diff_mode),
+        recommended_next_commands,
     })
 }
 
@@ -1998,15 +2075,14 @@ pub async fn remote_branch_review_json(
     changed_files_offset: usize,
 ) -> Result<()> {
     validate_changed_files_window(changed_files_limit)?;
-    prepare_remote_branch_review(path, branch, against).await?;
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = ctx.open()?;
-    let comparison = branch_comparison(repo.as_ref(), branch, against)?;
-    let tree_evidence = tree_diff_evidence(repo.as_ref(), &comparison, branch, against)?;
+    let workspace = prepare_remote_branch_review(path, branch, against).await?;
+    let repo = &workspace.repo;
+    let comparison = branch_comparison(repo, branch, against)?;
+    let tree_evidence = tree_diff_evidence(repo, &comparison, branch, against)?;
     let changed_file_count = tree_evidence.changed_file_count;
-    let merge_preview_data = merge_preview_for_branch(repo.as_ref(), branch)?;
+    let merge_preview_data = merge_preview_for_branch(repo, branch)?;
     let triage = branch_triage_json(
-        repo.as_ref(),
+        repo,
         branch,
         true,
         &comparison,
@@ -2079,11 +2155,15 @@ pub async fn remote_branch_review_json(
     ))
 }
 
-async fn prepare_remote_branch_review(path: &Path, branch: &str, against: &str) -> Result<()> {
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = SqliteRepository::open(&ctx.db_path()?)?;
-    let remote = crate::commands::branch::RemoteIdentity::from_repo(&repo)?;
-    let mut branches = crate::commands::branch::fetch_remote_branches(&remote).await?;
+async fn prepare_remote_branch_review(
+    path: &Path,
+    branch: &str,
+    against: &str,
+) -> Result<crate::commands::branch::RemoteWorkspace> {
+    let workspace = crate::commands::branch::RemoteWorkspace::open(path)?;
+    let repo = &workspace.repo;
+    let remote = &workspace.remote;
+    let mut branches = crate::commands::branch::fetch_remote_branches(remote).await?;
     let branch_head = branches
         .iter()
         .find(|candidate| candidate.name == branch)
@@ -2101,7 +2181,7 @@ async fn prepare_remote_branch_review(path: &Path, branch: &str, against: &str) 
         heads.push(Hash::from_hex(head)?);
     }
     crate::commands::blob_fetch::ensure_commits_local(
-        &repo,
+        repo,
         &remote.remote_url,
         &remote.owner,
         &remote.repo_name,
@@ -2109,23 +2189,17 @@ async fn prepare_remote_branch_review(path: &Path, branch: &str, against: &str) 
         &heads,
     )
     .await?;
-    crate::commands::branch::store_remote_branch_metadata(
-        &repo,
-        &mut branches,
-        branch,
-        None,
-        None,
-    )?;
+    crate::commands::branch::store_remote_branch_metadata(repo, &mut branches, branch, None, None)?;
     if against != branch && branches.iter().any(|candidate| candidate.name == against) {
         crate::commands::branch::store_remote_branch_metadata(
-            &repo,
+            repo,
             &mut branches,
             against,
             None,
             None,
         )?;
     }
-    Ok(())
+    Ok(workspace)
 }
 
 /// Machine-readable endpoint diff — the `--json` twin of `oak diff <rev>
@@ -2455,6 +2529,193 @@ fn attach_patches(
     Ok(truncated)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attach_branch_patches(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    branch: &str,
+    against: &str,
+    diff_mode: DiffMode,
+    hunks: bool,
+    max_bytes: Option<usize>,
+    context: usize,
+    summaries: &mut [FileSummaryJson],
+) -> Result<bool> {
+    if !hunks {
+        return Ok(false);
+    }
+    let manifests = branch_mode_manifests(repo, branch, against, diff_mode)?;
+    let changes = manifests.changes(repo)?;
+    attach_patches(
+        repo,
+        work_tree,
+        &Some(manifests.base),
+        &changes,
+        summaries,
+        max_bytes,
+        context,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_branch_patches_from_store(
+    repo: &dyn Repository,
+    branch: &str,
+    against: &str,
+    diff_mode: DiffMode,
+    hunks: bool,
+    max_bytes: Option<usize>,
+    context: usize,
+    summaries: &mut [FileSummaryJson],
+) -> Result<bool> {
+    if !hunks {
+        return Ok(false);
+    }
+    let manifests = branch_mode_manifests(repo, branch, against, diff_mode)?;
+    let changes = manifests.changes(repo)?;
+    attach_patches_from_store(
+        repo,
+        &Some(manifests.base),
+        &changes,
+        summaries,
+        max_bytes,
+        context,
+    )
+}
+
+fn attach_patches_from_store(
+    repo: &dyn Repository,
+    base_manifest: &Option<Manifest>,
+    changes: &[FileChange],
+    summaries: &mut [FileSummaryJson],
+    max_bytes: Option<usize>,
+    context: usize,
+) -> Result<bool> {
+    let base_files: HashMap<&str, &ManifestEntry> = base_manifest
+        .as_ref()
+        .map(|manifest| {
+            manifest
+                .entries
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry))
+                .collect()
+        })
+        .unwrap_or_default();
+    let by_path: HashMap<&str, &FileChange> = changes
+        .iter()
+        .map(|change| (change.path.as_str(), change))
+        .collect();
+
+    let mut used = 0usize;
+    let mut truncated = false;
+    for summary in summaries.iter_mut() {
+        let Some(change) = by_path.get(summary.path.as_str()) else {
+            continue;
+        };
+        if truncated {
+            summary.patch_omitted = true;
+            continue;
+        }
+        let Some(lines) = render_change_lines_from_store(repo, &base_files, change, context)?
+        else {
+            summary.patch_omitted = true;
+            truncated = true;
+            continue;
+        };
+        let mut patch = lines.join("\n");
+        patch.push('\n');
+        if max_bytes.is_some_and(|budget| used + patch.len() > budget) {
+            truncated = true;
+            summary.patch_omitted = true;
+            continue;
+        }
+        used += patch.len();
+        summary.patch = Some(patch);
+    }
+    Ok(truncated)
+}
+
+fn render_change_lines_from_store(
+    repo: &dyn Repository,
+    base_files: &HashMap<&str, &ManifestEntry>,
+    change: &FileChange,
+    context: usize,
+) -> Result<Option<Vec<String>>> {
+    let Some((old_bytes, new_bytes)) = change_bytes_from_store(repo, base_files, change)? else {
+        return Ok(None);
+    };
+    let old_text = String::from_utf8_lossy(&old_bytes);
+    let new_text = String::from_utf8_lossy(&new_bytes);
+    let path = change.old_path.as_deref().unwrap_or(&change.path);
+    let diff = FileDiff::new(path, &old_text, &new_text);
+    let mut lines = Vec::new();
+    lines.push(format!("diff --oak a/{path} b/{}", change.path));
+    lines.push(format!("--- a/{path}"));
+    lines.push(format!("+++ b/{}", change.path));
+    for hunk in diff.hunks(context) {
+        lines.push(format!(
+            "@@ -{},{} +{},{} @@",
+            hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+        ));
+        for line in hunk.lines {
+            match line {
+                DiffLine::Context(s) => lines.push(format!(" {s}")),
+                DiffLine::Added(s) => lines.push(format!("+{s}")),
+                DiffLine::Removed(s) => lines.push(format!("-{s}")),
+            }
+        }
+    }
+    Ok(Some(lines))
+}
+
+fn change_bytes_from_store(
+    repo: &dyn Repository,
+    base_files: &HashMap<&str, &ManifestEntry>,
+    change: &FileChange,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let old_path = change.old_path.as_deref().unwrap_or(&change.path);
+    let old_bytes = match change.change_type {
+        ChangeType::Added => Some(Vec::new()),
+        _ => blob_bytes_from_store(repo, old_path, &change.old_blob_hash, base_files)?,
+    };
+    let new_bytes = match change.change_type {
+        ChangeType::Deleted => Some(Vec::new()),
+        _ => match &change.new_blob_hash {
+            Some(hash) => repo.get_blob(hash)?.map(|blob| blob.content),
+            None => None,
+        },
+    };
+    Ok(old_bytes.zip(new_bytes))
+}
+
+fn blob_bytes_from_store(
+    repo: &dyn Repository,
+    path: &str,
+    recorded: &Option<Hash>,
+    base_files: &HashMap<&str, &ManifestEntry>,
+) -> Result<Option<Vec<u8>>> {
+    let hash = recorded
+        .as_ref()
+        .or_else(|| base_files.get(path).map(|entry| &entry.blob_hash));
+    match hash {
+        Some(hash) => Ok(repo.get_blob(hash)?.map(|blob| blob.content)),
+        None => Ok(Some(Vec::new())),
+    }
+}
+
+fn append_hunk_flags(command: &mut String, hunks: bool, max_bytes: Option<usize>, context: usize) {
+    if !hunks {
+        return;
+    }
+    command.push_str(" --hunks");
+    if let Some(max_bytes) = max_bytes {
+        command.push_str(&format!(" --max-bytes {max_bytes}"));
+    }
+    if context != oak_core::DEFAULT_CONTEXT_LINES {
+        command.push_str(&format!(" -U {context}"));
+    }
+}
+
 /// How many per-file patch-fetch commands a truncated `--hunks` payload
 /// names before switching to a single pattern note — bounded so a huge
 /// truncation stays token-frugal while every path is still fetchable.
@@ -2480,6 +2741,11 @@ fn shell_quote_path(path: &str) -> String {
 /// were omitted) — deterministic, so a caller can drain the budget
 /// mechanically instead of re-deriving flags per file.
 fn omitted_patch_commands(stub: &str, changed_files: &[FileSummaryJson]) -> Vec<String> {
+    let output_flags = if stub.contains(" --hunks") {
+        "--json"
+    } else {
+        "--json --hunks"
+    };
     let omitted: Vec<&str> = changed_files
         .iter()
         .filter(|file| file.patch_omitted)
@@ -2488,11 +2754,11 @@ fn omitted_patch_commands(stub: &str, changed_files: &[FileSummaryJson]) -> Vec<
     let mut commands: Vec<String> = omitted
         .iter()
         .take(OMITTED_PATCH_COMMAND_LIMIT)
-        .map(|path| format!("{stub} --json --hunks -- {}", shell_quote_path(path)))
+        .map(|path| format!("{stub} {output_flags} -- {}", shell_quote_path(path)))
         .collect();
     if omitted.len() > OMITTED_PATCH_COMMAND_LIMIT {
         commands.push(format!(
-            "# {} more patch_omitted files; fetch each with: {stub} --json --hunks -- <path>",
+            "# {} more patch_omitted files; fetch each with: {stub} {output_flags} -- <path>",
             omitted.len() - OMITTED_PATCH_COMMAND_LIMIT
         ));
     }
@@ -2888,6 +3154,21 @@ fn diff_page_command(
     )
 }
 
+fn branch_diff_command_stub(
+    branch: &str,
+    against: &str,
+    remote: bool,
+    diff_mode: DiffMode,
+) -> String {
+    let remote_flag = if remote { " --remote" } else { "" };
+    let diff_mode_flag = if diff_mode == DiffMode::Tree {
+        String::new()
+    } else {
+        format!(" --diff-mode {}", diff_mode.as_str())
+    };
+    format!("oak branch diff {branch}{remote_flag} --against {against}{diff_mode_flag}")
+}
+
 fn review_page_command(
     branch: &str,
     remote: bool,
@@ -3051,6 +3332,24 @@ struct BranchDiffComputed {
     /// Net-merge only: paths predicted to conflict (excluded from the
     /// clean-path diff, surfaced so they never silently disappear).
     conflict_paths: Vec<String>,
+}
+
+fn filter_branch_diff_computed(computed: &mut BranchDiffComputed, filters: &[String]) {
+    if filters.is_empty() {
+        return;
+    }
+
+    computed.changed_files.retain(|file| {
+        crate::commands::diff::path_matches(&file.path, filters)
+            || file
+                .old_path
+                .as_deref()
+                .is_some_and(|path| crate::commands::diff::path_matches(path, filters))
+    });
+    computed.changed_file_count = computed.changed_files.len();
+    computed
+        .conflict_paths
+        .retain(|path| crate::commands::diff::path_matches(path, filters));
 }
 
 struct PredictedMergeAgainst {
@@ -3584,6 +3883,18 @@ pub(crate) fn branch_comparison(
     branch: &str,
     against: &str,
 ) -> Result<BranchComparison> {
+    if branch == DEFAULT_BRANCH || against == DEFAULT_BRANCH {
+        if let Some(message) =
+            crate::commands::sync::parent_fetch_integrity_error(repo, DEFAULT_BRANCH)?
+        {
+            return Err(OakError::Server(format!(
+                "Last fetch of '{DEFAULT_BRANCH}' failed integrity verification: {message}. \
+                 Refusing checkout-free branch comparison against potentially stale data. \
+                 Repair the remote data, then run `oak fetch` or `oak pull --force` before reviewing."
+            )));
+        }
+    }
+
     let branch_row = match repo.get_branch(branch)? {
         Some(row) => Some(row),
         // A rowless-but-real branch (the server-owned default branch, or a

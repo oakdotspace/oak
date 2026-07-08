@@ -8,7 +8,7 @@ use oak_core::{
     Repository, SqliteRepository,
 };
 use serde_json::Value;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const AGENT_STATE_SCHEMA_VERSION: i64 = 2;
@@ -214,6 +214,46 @@ fn seed_remote_only_feature_commit(dir: &Path, parent: oak_core::Hash) -> oak_co
             change_type: ChangeType::Modified,
             old_blob_hash: Some(old_entry.blob_hash.clone()),
             new_blob_hash: Some(new_blob),
+            old_path: None,
+            old_mode: Some(FileMode::Regular),
+            new_mode: Some(FileMode::Regular),
+        }],
+    )
+    .unwrap();
+    repo.store_commit(&commit).unwrap();
+    commit.hash
+}
+
+fn seed_remote_feature_commit_with_missing_blob(
+    dir: &Path,
+    parent: oak_core::Hash,
+) -> oak_core::Hash {
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let parent_commit = repo.get_commit(&parent).unwrap().unwrap();
+    let parent_manifest = repo
+        .get_manifest(&parent_commit.manifest_hash)
+        .unwrap()
+        .unwrap();
+    let old_entry = parent_manifest.get("tracked.txt").unwrap();
+    let missing_blob = oak_core::Hash("f9".repeat(32));
+    let manifest = Manifest::new(vec![ManifestEntry {
+        path: "tracked.txt".to_string(),
+        blob_hash: missing_blob.clone(),
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&manifest).unwrap();
+    let commit = Commit::new(
+        "remote-feature".to_string(),
+        Some(parent),
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        Some("remote branch metadata without blob".to_string()),
+        vec![FileChange {
+            path: "tracked.txt".to_string(),
+            change_type: ChangeType::Modified,
+            old_blob_hash: Some(old_entry.blob_hash.clone()),
+            new_blob_hash: Some(missing_blob),
             old_path: None,
             old_mode: Some(FileMode::Regular),
             new_mode: Some(FileMode::Regular),
@@ -2718,6 +2758,55 @@ async fn remote_branch_list_show_diff_review_do_not_switch_checkout() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn remote_branch_diff_hunks_do_not_use_local_checkout_bytes_when_blob_missing() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let main_head = seed_local_main_from_current_head(dir);
+    let feature_head = seed_remote_feature_commit_with_missing_blob(dir, main_head.clone());
+    std::fs::write(dir.join("tracked.txt"), "misleading local checkout\n").unwrap();
+
+    let server = MockServer::start().await;
+    mount_remote_branch_list(&server, &main_head, &feature_head).await;
+    link_remote(dir, &server);
+
+    let diff = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "remote-feature",
+            "--remote",
+            "--against",
+            "main",
+            "--json",
+            "--hunks",
+        ],
+    ));
+
+    assert_eq!(diff["kind"], "remote_branch_diff");
+    assert_eq!(diff["hunks_truncated"], true);
+    assert_eq!(diff["changed_files"][0]["patch_omitted"], true);
+    assert!(diff["changed_files"][0].get("patch").is_none());
+    assert!(
+        !stdout(&oak(
+            dir,
+            &[
+                "branch",
+                "diff",
+                "remote-feature",
+                "--remote",
+                "--against",
+                "main",
+                "--json",
+                "--hunks",
+            ],
+        ))
+        .contains("misleading local checkout"),
+        "remote hunks must not fall back to unrelated local checkout bytes"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn close_remote_branch_json_does_not_switch_checkout() {
     let temp = fixture_repo();
     let dir = temp.path();
@@ -2870,28 +2959,34 @@ fn close_without_reason_still_works_and_omits_close_reason() {
 }
 
 #[test]
-fn close_invalid_reason_exits_usage_error() {
+fn close_free_form_reason_is_preserved() {
     let temp = fixture_repo();
     let dir = temp.path();
     let original_branch = current_branch(dir);
-    assert!(oak(dir, &["switch", "-c", "feature-bad-reason"])
+    assert!(oak(dir, &["switch", "-c", "feature-free-form-reason"])
         .status
         .success());
     assert!(oak(dir, &["switch", &original_branch, "--clean"])
         .status
         .success());
 
-    let out = oak(
+    let closed = json_stdout(&oak(
         dir,
         &[
             "close",
-            "feature-bad-reason",
+            "feature-free-form-reason",
             "--reason",
-            "merged",
+            "superseded by fb-46 cleanup",
             "--json",
         ],
-    );
-    assert_eq!(out.status.code(), Some(2));
+    ));
+    assert_eq!(closed["close_reason"], "superseded by fb-46 cleanup");
+
+    let show = json_stdout(&oak(
+        dir,
+        &["branch", "show", "feature-free-form-reason", "--json"],
+    ));
+    assert_eq!(show["close_reason"], "superseded by fb-46 cleanup");
 }
 
 #[test]
@@ -3041,6 +3136,47 @@ fn branch_diff_and_review_json_include_changed_files_and_lineage() {
     assert_eq!(diff["merge_lineage_evidence"]["branch_parent"], "main");
     assert!(diff["branch_head"].as_str().unwrap().len() >= 40);
 
+    let truncated = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-json",
+            "--against",
+            "main",
+            "--json",
+            "--hunks",
+            "--max-bytes",
+            "1",
+        ],
+    ));
+    assert_eq!(truncated["hunks_truncated"], true);
+    assert_eq!(truncated["changed_files"][0]["patch_omitted"], true);
+    assert_eq!(
+        truncated["recommended_next_commands"][0],
+        "oak branch diff feature-json --against main --json --hunks -- tracked.txt"
+    );
+
+    let filtered = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-json",
+            "--against",
+            "main",
+            "--json",
+            "--",
+            "tracked.txt",
+        ],
+    ));
+    assert_eq!(filtered["changed_file_count"], 1);
+    assert_eq!(filtered["changed_files"][0]["path"], "tracked.txt");
+    assert!(
+        filtered.get("files_identical_to_against").is_none(),
+        "path-filtered branch diffs must not emit a global identical-file summary"
+    );
+
     let review = json_stdout(&oak(dir, &["branch", "review", "feature-json", "--json"]));
     assert_eq!(review["schema_version"], 1);
     assert_eq!(review["changed_file_count"], 1);
@@ -3052,6 +3188,138 @@ fn branch_diff_and_review_json_include_changed_files_and_lineage() {
         review["recommended_next_commands"],
         serde_json::json!(["oak branch review feature-json --merge-preview --json"])
     );
+}
+
+#[test]
+fn branch_diff_human_honors_path_filters() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-human-filter"])
+        .status
+        .success());
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("docs/keep.md"), "docs\n").unwrap();
+    std::fs::write(dir.join("src/skip.rs"), "skip\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let out = oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-human-filter",
+            "--against",
+            "main",
+            "--",
+            "docs",
+        ],
+    );
+
+    assert!(
+        out.status.success(),
+        "branch diff failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let stdout = stdout(&out);
+    assert!(
+        stdout.contains("docs/keep.md"),
+        "filtered diff should include matching file:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("src/skip.rs"),
+        "filtered human diff must not show out-of-scope files:\n{stdout}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_integrity_fetch_blocks_checkout_free_main_diff() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-fetch-failed"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "feature\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let server = MockServer::start().await;
+    link_remote(dir, &server);
+    let fake_head = "ab".repeat(32);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": fake_head
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/commits/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "commits": [{
+                "hash": fake_head,
+                "branch_name": "main",
+                "parent_hash": null,
+                "merge_parent_hash": null,
+                "manifest_hash": oak_core::Tree::empty_hash().to_string(),
+                "author": "<remote>",
+                "message": "remote main",
+                "timestamp": "2026-07-08T00:00:00Z",
+                "files": []
+            }],
+            "trees": []
+        })))
+        .mount(&server)
+        .await;
+
+    let fetch = oak(dir, &["fetch"]);
+    assert!(
+        !fetch.status.success(),
+        "fetch should fail integrity checks"
+    );
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    assert!(repo
+        .get_metadata(MetadataKey::MainLastFetchIntegrityError)
+        .unwrap()
+        .unwrap()
+        .contains("does not reproduce its hash"));
+
+    let diff = oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-fetch-failed",
+            "--against",
+            "main",
+            "--json",
+        ],
+    );
+    assert!(!diff.status.success());
+    let json: Value = serde_json::from_str(&stdout(&diff)).expect("stdout should be JSON");
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("failed integrity verification"));
+
+    let endpoint_diff = oak(
+        dir,
+        &[
+            "diff",
+            "feature-fetch-failed",
+            "--against",
+            "main",
+            "--json",
+        ],
+    );
+    assert!(!endpoint_diff.status.success());
+    let json: Value = serde_json::from_str(&stdout(&endpoint_diff)).expect("stdout should be JSON");
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("failed integrity verification"));
 }
 
 #[test]
@@ -3112,6 +3380,31 @@ fn branch_diff_json_limit_reports_omitted_files_without_changing_total() {
     assert!(limited["changed_files"][0]["additions"].is_number());
     assert!(limited["changed_files"][0].get("deletions").is_none());
 
+    let limited_hunks = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "diff",
+            "feature-json-limit",
+            "--against",
+            "main",
+            "--changed-files-limit",
+            "1",
+            "--json",
+            "--hunks",
+            "--max-bytes",
+            "10",
+            "-U",
+            "0",
+        ],
+    ));
+    let next = limited_hunks["changed_files_page"]["next_page_command"]
+        .as_str()
+        .unwrap();
+    assert!(next.contains("--hunks"), "{next}");
+    assert!(next.contains("--max-bytes 10"), "{next}");
+    assert!(next.contains("-U 0"), "{next}");
+
     let review = json_stdout(&oak(
         dir,
         &["branch", "review", "feature-json-limit", "--json"],
@@ -3171,6 +3464,96 @@ fn branch_review_merge_preview_json_predicts_local_conflicts() {
         review["recommended_next_commands"],
         serde_json::json!(["oak switch feature-conflict", "oak pull", "oak merge"])
     );
+}
+
+#[test]
+fn actual_merge_json_errors_use_json_envelope() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+
+    let out = oak(dir, &["merge", "missing-branch", "--json"]);
+
+    assert!(!out.status.success());
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be JSON");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["error"]["code"], "error");
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("missing-branch"));
+}
+
+#[tokio::test]
+async fn merge_force_json_posts_force_query_and_prints_success() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let branch_name = current_branch(dir);
+    let branch_head = seed_local_main_from_current_head(dir);
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let manifest_hash = repo
+        .get_commit(&branch_head)
+        .unwrap()
+        .unwrap()
+        .manifest_hash;
+    drop(repo);
+
+    let server = MockServer::start().await;
+    link_remote(dir, &server);
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": branch_head.to_string()
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/oak/oak/branches/{branch_name}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": branch_head.to_string()
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let squash_hash = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    Mock::given(method("POST"))
+        .and(path(format!("/api/oak/oak/branches/{branch_name}/merge")))
+        .and(query_param("force", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "forced squash merge",
+            "commit_hash": squash_hash,
+            "manifest_hash": manifest_hash.to_string(),
+            "parent_hash": null,
+            "merge_parent_hash": branch_head.to_string()
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let worktree = dir.to_path_buf();
+    let out = tokio::task::spawn_blocking(move || oak(&worktree, &["merge", "--force", "--json"]))
+        .await
+        .unwrap();
+
+    assert_eq!(stderr(&out), "");
+    let stdout_text = stdout(&out);
+    assert_eq!(
+        stdout_text.lines().count(),
+        1,
+        "merge --force --json must print exactly one JSON document"
+    );
+    let json = json_stdout(&out);
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["branch"], branch_name);
+    assert_eq!(json["merged"], true);
+    assert_eq!(json["parent"], "main");
+    assert_eq!(json["message"], "forced squash merge");
+    assert_eq!(json["commit_hash"], squash_hash);
+    assert_eq!(json["manifest_hash"], manifest_hash.to_string());
+    assert_eq!(json["merge_parent_hash"], branch_head.to_string());
+    assert!(json["new_branch"].as_str().unwrap().starts_with("tester-"));
 }
 
 #[test]

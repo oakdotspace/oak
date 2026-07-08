@@ -397,10 +397,12 @@ pub fn branch_diff_human(
     branch: &str,
     against: &str,
     mode: super::review::DiffMode,
+    paths: &[std::path::PathBuf],
 ) -> Result<bool> {
     let ctx = crate::resolve::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
+    let filters = resolve_filters(path, &work_tree, paths)?;
 
     let data = super::review::branch_mode_manifests(repo.as_ref(), branch, against, mode)?;
     for caveat in &data.caveats {
@@ -424,7 +426,7 @@ pub fn branch_diff_human(
         repo.as_ref(),
         &work_tree,
         source,
-        &[],
+        &filters,
         false,
         false,
         false,

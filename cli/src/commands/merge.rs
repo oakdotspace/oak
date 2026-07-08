@@ -34,12 +34,14 @@ pub async fn run(
     abort_merge: bool,
     branch: Option<&str>,
     wait: Option<std::time::Duration>,
+    force: bool,
+    json: bool,
 ) -> Result<()> {
-    match run_once(path, continue_merge, abort_merge, branch, wait).await {
+    match run_once(path, continue_merge, abort_merge, branch, wait, force, json).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             let old = super::stored_remote_url(path)?.unwrap_or_default();
             super::follow_remote_move(path, &old, &origin)?;
-            run_once(path, continue_merge, abort_merge, branch, wait).await
+            run_once(path, continue_merge, abort_merge, branch, wait, force, json).await
         }
         result => result,
     }
@@ -51,6 +53,8 @@ async fn run_once(
     abort_merge: bool,
     branch: Option<&str>,
     wait: Option<std::time::Duration>,
+    force: bool,
+    json: bool,
 ) -> Result<()> {
     if branch.is_some() && (continue_merge || abort_merge) {
         return Err(OakError::InvalidArgument(
@@ -118,9 +122,25 @@ async fn run_once(
         // head); any push failure aborts the merge. The git backend can't
         // push (sqlite-only), so it keeps the old behavior.
         if matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
-            push_branch_for_merge(&ctx, &branch_name).await?;
+            push_branch_for_merge(&ctx, &branch_name, json).await?;
         }
-        return merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, wait).await;
+        return merge_to_main_via_server(
+            &lock,
+            repo.as_ref(),
+            root,
+            &branch_name,
+            wait,
+            force,
+            json,
+        )
+        .await;
+    }
+
+    if force || json {
+        return Err(OakError::InvalidArgument(
+            "`oak merge --force` and actual `oak merge --json` apply only to server-side merges onto main"
+                .to_string(),
+        ));
     }
 
     if explicit_branch {
@@ -378,7 +398,11 @@ pub(crate) fn resolve_conflicts_with_markers(
 /// branch head equals the local one on return: the push protocol CAS-checks
 /// the expected branch head and errors on divergence, and that error aborts
 /// the merge.
-async fn push_branch_for_merge(ctx: &crate::resolve::RepoContext, branch_name: &str) -> Result<()> {
+async fn push_branch_for_merge(
+    ctx: &crate::resolve::RepoContext,
+    branch_name: &str,
+    suppress_result: bool,
+) -> Result<()> {
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     let remote = repo.get_metadata(MetadataKey::RemoteUrl)?.ok_or_else(|| {
         OakError::Server(
@@ -401,6 +425,20 @@ async fn push_branch_for_merge(ctx: &crate::resolve::RepoContext, branch_name: &
         .ok()
         .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
         .or_else(|| super::credentials::get_token_for_server(&remote));
+
+    if suppress_result {
+        return super::push::push_async_suppressing_result(
+            &repo,
+            &ctx.work_tree,
+            &remote,
+            &owner,
+            &repo_name,
+            Some(branch_name),
+            false,
+            api_key.as_deref(),
+        )
+        .await;
+    }
 
     super::push::push_async(
         &repo,
@@ -1573,7 +1611,7 @@ pub(crate) fn content_has_conflict_marker_delimiter(content: &str) -> bool {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct MergeResponse {
     message: String,
     commit_hash: String,
@@ -1587,6 +1625,30 @@ struct MergeResponse {
     parent_hash: Option<String>,
     #[serde(default)]
     merge_parent_hash: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MergeSuccessJson<'a> {
+    schema_version: u32,
+    branch: &'a str,
+    merged: bool,
+    parent: &'static str,
+    #[serde(skip_serializing_if = "is_false")]
+    recovered_already_closed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_branch: Option<&'a str>,
+    message: &'a str,
+    commit_hash: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_hash: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_hash: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge_parent_hash: Option<&'a str>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Squash-merge a branch onto `main` by delegating to the server. The
@@ -1607,6 +1669,8 @@ pub(crate) async fn merge_to_main_via_server(
     root: &Path,
     branch_name: &str,
     wait: Option<std::time::Duration>,
+    force: bool,
+    json: bool,
 ) -> Result<()> {
     let remote = repo.get_metadata(MetadataKey::RemoteUrl)?.ok_or_else(|| {
         OakError::Server(
@@ -1635,8 +1699,9 @@ pub(crate) async fn merge_to_main_via_server(
     // see `build_api_routes` in oak-server/src/lib.rs. The trailing-slash trim
     // keeps a `https://oak.space/` remote from producing a `//api/...` URL.
     let url = format!(
-        "{remote}/api/{owner}/{repo_name}/branches/{}/merge",
+        "{remote}/api/{owner}/{repo_name}/branches/{}/merge{}",
         super::branch_api_segment(branch_name),
+        if force { "?force=1" } else { "" },
         remote = remote.trim_end_matches('/'),
     );
 
@@ -1689,7 +1754,7 @@ pub(crate) async fn merge_to_main_via_server(
         if status == reqwest::StatusCode::BAD_REQUEST
             && body.to_lowercase().contains("already closed")
         {
-            return recover_already_closed_branch(lock, repo, root, branch_name).await;
+            return recover_already_closed_branch(lock, repo, root, branch_name, json).await;
         }
         return Err(OakError::Server(format!("Merge failed: {body}")));
     }
@@ -1699,9 +1764,11 @@ pub(crate) async fn merge_to_main_via_server(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
-    output::success(&format!("Merged '{branch_name}' onto main"));
-    output::detail("commit", &merged.commit_hash);
-    output::detail("message", &merged.message);
+    if !json {
+        output::success(&format!("Merged '{branch_name}' onto main"));
+        output::detail("commit", &merged.commit_hash);
+        output::detail("message", &merged.message);
+    }
 
     // The server closed the branch as part of the merge — mirror that
     // locally so `oak switch` matches server state.
@@ -1748,7 +1815,32 @@ pub(crate) async fn merge_to_main_via_server(
     // fresh branch parented on main — seeded at main's new HEAD when auto-sync
     // produced one, otherwise at the just-merged branch's tip (worktree left
     // as-is). See `switch_to_fresh_main_branch`.
-    switch_to_fresh_main_branch(lock, repo, root, branch_name, new_main_head)
+    let new_branch_name = switch_to_fresh_main_branch_with_output(
+        lock,
+        repo,
+        root,
+        branch_name,
+        new_main_head,
+        !json,
+    )?;
+
+    if json {
+        output::print_json(&MergeSuccessJson {
+            schema_version: crate::work_state::SCHEMA_VERSION,
+            branch: branch_name,
+            merged: true,
+            parent: oak_core::DEFAULT_BRANCH,
+            recovered_already_closed: false,
+            new_branch: Some(&new_branch_name),
+            message: &merged.message,
+            commit_hash: &merged.commit_hash,
+            manifest_hash: merged.manifest_hash.as_deref(),
+            parent_hash: merged.parent_hash.as_deref(),
+            merge_parent_hash: merged.merge_parent_hash.as_deref(),
+        })?;
+    }
+
+    Ok(())
 }
 
 /// Poll the CI runs API until CI for `branch_name`'s head commit concludes.
@@ -1838,13 +1930,25 @@ async fn wait_for_ci_gate(
 /// it, the new branch seeds at the retired branch's own tip and the working
 /// tree is left untouched, so nothing is silently discarded on the fallback
 /// path.
+#[cfg(test)]
 fn switch_to_fresh_main_branch(
     lock: &WorkdirLock,
     repo: &dyn Repository,
     root: &Path,
     branch_name: &str,
     new_main_head: Option<Hash>,
-) -> Result<()> {
+) -> Result<String> {
+    switch_to_fresh_main_branch_with_output(lock, repo, root, branch_name, new_main_head, true)
+}
+
+fn switch_to_fresh_main_branch_with_output(
+    lock: &WorkdirLock,
+    repo: &dyn Repository,
+    root: &Path,
+    branch_name: &str,
+    new_main_head: Option<Hash>,
+    human_output: bool,
+) -> Result<String> {
     let new_branch_name = next_open_personal_branch_name(repo)?;
     let new_br = oak_core::Branch::new(new_branch_name.clone(), None, Some("main".to_string()));
     repo.store_branch(&new_br)?;
@@ -1885,15 +1989,17 @@ fn switch_to_fresh_main_branch(
     // the closed row from above.
     let removed = repo.delete_branch(branch_name).is_ok();
 
-    output::item(&format!(
-        "branch '{branch_name}' {}, switched to new branch '{}{}{}'  (parented onto main)",
-        if removed { "removed" } else { "closed" },
-        output::colors::BOLD,
-        new_branch_name,
-        output::colors::RESET,
-    ));
+    if human_output {
+        output::item(&format!(
+            "branch '{branch_name}' {}, switched to new branch '{}{}{}'  (parented onto main)",
+            if removed { "removed" } else { "closed" },
+            output::colors::BOLD,
+            new_branch_name,
+            output::colors::RESET,
+        ));
+    }
 
-    Ok(())
+    Ok(new_branch_name)
 }
 
 /// Recover from a server merge rejected because the branch is already closed.
@@ -1913,6 +2019,7 @@ async fn recover_already_closed_branch(
     repo: &dyn Repository,
     root: &Path,
     branch_name: &str,
+    json: bool,
 ) -> Result<()> {
     let current_branch = repo.get_current_branch_name()?;
     if current_branch.as_deref() != Some(branch_name) {
@@ -1920,9 +2027,25 @@ async fn recover_already_closed_branch(
         // so it stops cluttering `oak switch`. Don't move the user.
         let _ = repo.update_branch_status(branch_name, BranchStatus::Closed);
         let _ = repo.delete_branch(branch_name);
-        output::success(&format!(
-            "Branch '{branch_name}' is already merged onto main — nothing to do."
-        ));
+        if json {
+            output::print_json(&MergeSuccessJson {
+                schema_version: crate::work_state::SCHEMA_VERSION,
+                branch: branch_name,
+                merged: false,
+                parent: oak_core::DEFAULT_BRANCH,
+                recovered_already_closed: true,
+                new_branch: None,
+                message: "Branch is already merged onto main.",
+                commit_hash: "",
+                manifest_hash: None,
+                parent_hash: None,
+                merge_parent_hash: None,
+            })?;
+        } else {
+            output::success(&format!(
+                "Branch '{branch_name}' is already merged onto main — nothing to do."
+            ));
+        }
         return Ok(());
     }
 
@@ -1933,7 +2056,9 @@ async fn recover_already_closed_branch(
     // head. (Don't mark the branch closed yet: the reconcile plan treats a
     // closed current branch as a no-op.)
     if let Err(e) = super::sync::fetch_parent_from_server(repo, "main").await {
-        output::warning(&format!("Couldn't refresh main locally: {e}"));
+        if !json {
+            output::warning(&format!("Couldn't refresh main locally: {e}"));
+        }
     }
 
     // Preferred path: reconcile exactly like `oak pull`. It only resets the
@@ -1944,7 +2069,23 @@ async fn recover_already_closed_branch(
     if let Some(plan) = plan_remote_merge_reconcile(repo, RemoteMergeReconcileScope::CurrentBranch)?
     {
         if let Some(reconciled) = apply_remote_merge_reconcile(lock, repo, root, true, plan)? {
-            print_remote_merge_reconcile(&reconciled);
+            if json {
+                output::print_json(&MergeSuccessJson {
+                    schema_version: crate::work_state::SCHEMA_VERSION,
+                    branch: branch_name,
+                    merged: false,
+                    parent: oak_core::DEFAULT_BRANCH,
+                    recovered_already_closed: true,
+                    new_branch: Some(&reconciled.new_branch),
+                    message: "Branch was already merged onto main.",
+                    commit_hash: "",
+                    manifest_hash: None,
+                    parent_hash: None,
+                    merge_parent_hash: None,
+                })?;
+            } else {
+                print_remote_merge_reconcile(&reconciled);
+            }
             return Ok(());
         }
     }
@@ -1955,10 +2096,29 @@ async fn recover_already_closed_branch(
     // parented on main — but seed at the branch's own tip and leave the working
     // tree untouched so nothing is discarded.
     let _ = repo.update_branch_status(branch_name, BranchStatus::Closed);
-    output::info(&format!(
-        "Branch '{branch_name}' is already closed on the server; switching you to a fresh branch."
-    ));
-    switch_to_fresh_main_branch(lock, repo, root, branch_name, None)
+    if !json {
+        output::info(&format!(
+            "Branch '{branch_name}' is already closed on the server; switching you to a fresh branch."
+        ));
+    }
+    let new_branch_name =
+        switch_to_fresh_main_branch_with_output(lock, repo, root, branch_name, None, !json)?;
+    if json {
+        output::print_json(&MergeSuccessJson {
+            schema_version: crate::work_state::SCHEMA_VERSION,
+            branch: branch_name,
+            merged: false,
+            parent: oak_core::DEFAULT_BRANCH,
+            recovered_already_closed: true,
+            new_branch: Some(&new_branch_name),
+            message: "Branch is already closed on the server.",
+            commit_hash: "",
+            manifest_hash: None,
+            parent_hash: None,
+            merge_parent_hash: None,
+        })?;
+    }
+    Ok(())
 }
 
 /// Render a server-side squash-merge conflict (HTTP 409) the way the local
@@ -3607,6 +3767,61 @@ mod tests {
         // Worktree was reset to main: the feature-only file is gone.
         assert!(!root.join("feature.txt").exists());
         assert!(root.join("README.md").exists());
+    }
+
+    #[test]
+    fn switch_to_fresh_main_branch_can_suppress_human_output_for_json_merge() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        let (repo, main_head, _feature_head, feature_manifest) = seed_main_and_feature(temp.path());
+
+        let lock = crate::workdir_lock::WorkdirLock::acquire(temp.path()).unwrap();
+        crate::commands::reset::reset_to_manifest(&lock, &root, &repo, &feature_manifest).unwrap();
+
+        output::begin_capture();
+        let new_branch = switch_to_fresh_main_branch_with_output(
+            &lock,
+            &repo,
+            &root,
+            "feature",
+            Some(main_head),
+            false,
+        )
+        .unwrap();
+        let captured = output::end_capture();
+
+        assert_eq!(captured, "");
+        assert_eq!(
+            repo.get_current_branch_name().unwrap().as_deref(),
+            Some(new_branch.as_str())
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recover_already_closed_branch_json_is_single_json_document() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        let (repo, _main_head, _feature_head, feature_manifest) =
+            seed_main_and_feature(temp.path());
+
+        let lock = crate::workdir_lock::WorkdirLock::acquire(temp.path()).unwrap();
+        crate::commands::reset::reset_to_manifest(&lock, &root, &repo, &feature_manifest).unwrap();
+
+        output::begin_capture();
+        recover_already_closed_branch(&lock, &repo, &root, "feature", true)
+            .await
+            .unwrap();
+        let captured = output::end_capture();
+
+        let json: serde_json::Value =
+            serde_json::from_str(&captured).expect("captured output should be JSON only");
+        assert_eq!(json["schema_version"], crate::work_state::SCHEMA_VERSION);
+        assert_eq!(json["branch"], "feature");
+        assert_eq!(json["merged"], false);
+        assert_eq!(json["recovered_already_closed"], true);
+        assert!(json["new_branch"].as_str().is_some());
     }
 
     // The fallback path (already-closed recovery that can't prove the squash

@@ -64,7 +64,13 @@ async fn run_once(path: &Path, remote_url: Option<&str>) -> Result<()> {
     let before = repo.get_branch_head("main").ok().flatten();
     activity.set_message("Fetching main from remote...");
     let after =
-        super::sync::fetch_parent_from_server_with_remote(&repo, "main", remote_url).await?;
+        match super::sync::fetch_parent_from_server_with_remote(&repo, "main", remote_url).await {
+            Ok(after) => after,
+            Err(err) => {
+                super::sync::record_parent_integrity_failure_if_any(&repo, "main", &err);
+                return Err(err);
+            }
+        };
     activity.finish_and_clear();
 
     match (before.as_ref(), after.as_ref()) {

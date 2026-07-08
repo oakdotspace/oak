@@ -339,6 +339,34 @@ pub async fn push_async(
         api_key,
         None,
         Some(&repo_path),
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn push_async_suppressing_result(
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    branch_name: Option<&str>,
+    force: bool,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let repo_path = format!("{owner}/{repo_name}");
+    push_async_with_endpoint(
+        repo,
+        work_tree,
+        remote,
+        &repo_path,
+        branch_name,
+        force,
+        api_key,
+        None,
+        Some(&repo_path),
+        false,
     )
     .await
 }
@@ -378,7 +406,7 @@ pub async fn push_branch_metadata(
             parent_branch: branch.parent_branch,
             status: branch.status.to_string(),
             created_at: branch.created_at.to_rfc3339(),
-            close_reason: branch.close_reason.map(|r| r.as_str().to_string()),
+            close_reason: branch.close_reason.as_ref().map(|r| r.as_str().to_string()),
         }),
         commits: Vec::new(),
         blobs: Vec::new(),
@@ -442,6 +470,7 @@ async fn push_async_with_endpoint(
     api_key: Option<&str>,
     max_commits: Option<usize>,
     repo_path_for_web: Option<&str>,
+    emit_result: bool,
 ) -> Result<()> {
     let client = crate::http::api_client();
 
@@ -607,6 +636,7 @@ async fn push_async_with_endpoint(
                             api_key,
                             Some(BOOTSTRAP_BATCH_SIZE),
                             repo_path_for_web,
+                            emit_result,
                         ))
                         .await?;
 
@@ -715,7 +745,7 @@ async fn push_async_with_endpoint(
     }
 
     if commits.is_empty() {
-        if !bootstrapped_main {
+        if emit_result && !bootstrapped_main {
             if quiet_stdout() {
                 output::print_line("Already up to date");
             } else {
@@ -1334,7 +1364,7 @@ async fn push_async_with_endpoint(
             parent_branch: br.parent_branch,
             status: br.status.to_string(),
             created_at: br.created_at.to_rfc3339(),
-            close_reason: br.close_reason.map(|r| r.as_str().to_string()),
+            close_reason: br.close_reason.as_ref().map(|r| r.as_str().to_string()),
         })
     } else {
         None
@@ -1390,6 +1420,9 @@ async fn push_async_with_endpoint(
         .map_err(|e| OakError::Http(e.to_string()))?;
 
     if push_resp.success {
+        if !emit_result {
+            return Ok(());
+        }
         if quiet_stdout() {
             output::print_line(&format!("Pushed to {remote}"));
         } else if let (Some(repo_path), Some(branch)) = (repo_path_for_web, branch_name) {
@@ -1433,8 +1466,10 @@ async fn push_async_with_endpoint(
                         .interact()
                         .unwrap_or(false);
                     if confirm {
-                        super::merge::merge_to_main_via_server(&lock, repo, work_tree, name, None)
-                            .await?;
+                        super::merge::merge_to_main_via_server(
+                            &lock, repo, work_tree, name, None, false, false,
+                        )
+                        .await?;
                     }
                 } else if !is_interactive() {
                     output::info(

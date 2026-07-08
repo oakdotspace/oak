@@ -218,7 +218,7 @@ fn branch_to_pull(b: &Branch) -> BranchPullData {
         parent_branch: b.parent_branch.clone(),
         status: b.status.to_string(),
         created_at: b.created_at.to_rfc3339(),
-        close_reason: b.close_reason.map(|r| r.as_str().to_string()),
+        close_reason: b.close_reason.as_ref().map(|r| r.as_str().to_string()),
     }
 }
 
@@ -444,12 +444,12 @@ async fn push(
                     match (current.status, branch.status) {
                         (BranchStatus::Open, BranchStatus::Closed) => {
                             repo.update_branch_status(&bd.name, BranchStatus::Closed)?;
-                            if let Some(reason) = branch.close_reason {
+                            if let Some(reason) = branch.close_reason.clone() {
                                 repo.update_branch_close_reason(&bd.name, reason)?;
                             }
                         }
                         (BranchStatus::Closed, BranchStatus::Closed) => {
-                            if let Some(reason) = branch.close_reason {
+                            if let Some(reason) = branch.close_reason.clone() {
                                 repo.update_branch_close_reason(&bd.name, reason)?;
                             }
                         }
@@ -462,7 +462,7 @@ async fn push(
                         repo.update_branch_description(&bd.name, desc)?;
                     }
                     repo.update_branch_status(&bd.name, branch.status)?;
-                    if let Some(reason) = branch.close_reason {
+                    if let Some(reason) = branch.close_reason.clone() {
                         repo.update_branch_close_reason(&bd.name, reason)?;
                     }
                 }
@@ -472,7 +472,7 @@ async fn push(
                     repo.update_branch_description(&bd.name, desc)?;
                 }
                 repo.update_branch_status(&bd.name, BranchStatus::from_db_str(&bd.status))?;
-                if let Some(reason) = branch.close_reason {
+                if let Some(reason) = branch.close_reason.clone() {
                     repo.update_branch_close_reason(&bd.name, reason)?;
                 }
             }
