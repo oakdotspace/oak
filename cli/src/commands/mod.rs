@@ -299,6 +299,7 @@ pub mod restore;
 pub mod review;
 pub mod serve;
 pub mod site;
+pub mod skill;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod spaces;
 pub mod sparse;

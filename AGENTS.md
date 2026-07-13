@@ -188,6 +188,11 @@ This repository *is* the Oak CLI. When changing it:
   [cli/src/commands/spaces/](cli/src/commands/spaces/); its templates
   (`AGENTS.md.tmpl`, `settings.json.tmpl`) are `include_str!`'d into the
   binary, so editing a template changes what `oak space new` writes.
+- Likewise the `oak-vcs` agent skill (what `oak skill install` writes into
+  `.claude/skills/`) is canonical in
+  [cli/src/commands/skill/oak-vcs/](cli/src/commands/skill/oak-vcs/) and
+  `include_str!`'d into the binary — keep it in sync when CLI flags or
+  workflows change. Its eval suite lives next to it (`evals/`, not shipped).
 - Build with `cargo build -p oakvcs-cli`; the package is `oakvcs-cli`,
   not `oak-cli`.
 

@@ -831,6 +831,15 @@ enum Commands {
         #[command(subcommand)]
         action: SpaceCommands,
     },
+
+    /// Manage the bundled agent skill: Oak ships a `SKILL.md` (plus reference
+    /// files) in the open Agent Skills format that teaches coding agents like
+    /// Claude Code how to drive Oak. The files are baked into this binary, so
+    /// the installed skill always documents the CLI version that wrote it.
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommands,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1126,6 +1135,20 @@ enum SpaceCommands {
         /// Also tear down mounts with uncommitted changes, discarding them.
         #[arg(short, long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCommands {
+    /// Install the `oak-vcs` agent skill into the current repo's
+    /// `.claude/skills/` (project-level — commit it so every collaborator's
+    /// agent picks it up), or with `--global` into `~/.claude/skills/` for
+    /// every project on this machine. Re-running refreshes stale files after
+    /// an `oak upgrade`; up-to-date files are left untouched.
+    Install {
+        /// Install user-wide (~/.claude/skills) instead of into the current repo.
+        #[arg(long)]
+        global: bool,
     },
 }
 
@@ -2992,6 +3015,10 @@ fn main() {
                 commands::spaces::clean(dest.as_deref(), &cwd, force)
             }
         },
+
+        Commands::Skill { action } => match action {
+            SkillCommands::Install { global } => commands::skill::install(global, &cwd),
+        },
     };
 
     if let Err(e) = result {
@@ -3236,6 +3263,12 @@ fn print_help() {
         "feedback",
         "[-m TEXT|--file FILE]",
         "Send feedback or a feature request to the Oak team",
+        WHITE,
+    );
+    print_cmd(
+        "skill",
+        "install [--global]",
+        "Install the bundled agent skill (teaches coding agents Oak)",
         WHITE,
     );
     print_cmd(
