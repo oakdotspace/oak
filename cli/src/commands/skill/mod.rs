@@ -68,7 +68,10 @@ pub fn install(global: bool, cwd: &Path) -> Result<()> {
         let home = dirs::home_dir().ok_or_else(|| {
             OakError::InvalidArgument("could not determine your home directory".to_string())
         })?;
-        (home.join(".claude").join("skills"), "all projects (user-wide)".to_string())
+        (
+            home.join(".claude").join("skills"),
+            "all projects (user-wide)".to_string(),
+        )
     } else {
         let ctx = crate::resolve::resolve(cwd).map_err(|e| match e {
             OakError::RepoNotFound => OakError::InvalidArgument(
