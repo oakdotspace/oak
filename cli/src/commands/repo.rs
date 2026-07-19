@@ -512,6 +512,13 @@ async fn get_single_repo(
         .map_err(|e| OakError::Http(format!("Failed to parse server response: {e}")))?;
     drop(body_buf);
 
+    // Path permissions: remember which blobs the server withheld as
+    // restricted BEFORE materializing, so `write_working_directory` (and
+    // later status/commit) can skip those files with an access message
+    // instead of failing the clone as corrupt.
+    super::restricted::record_restricted_blobs(&repo, &pull_resp.restricted_blobs)
+        .inspect_err(|_| cleanup())?;
+
     // Fetch blob bytes (chunks → R2) and write `blobs` + `blob_chunks`
     // rows. Shared with `oak pull` via `pull::fetch_and_store_blobs`.
     // FK enforcement is off for the whole import (see `FkGuard` in
@@ -817,6 +824,15 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
     let mut skipped: Vec<String> = Vec::new();
 
+    // Files the server withheld under path-based permissions (recorded from
+    // the pull response's `restricted_blobs`) can never materialize — skip
+    // them with an access message instead of failing the clone as corrupt.
+    let restricted: std::collections::HashSet<String> =
+        super::restricted::restricted_paths_in_manifest(repo, &manifest)
+            .into_iter()
+            .collect();
+    let mut restricted_skipped: Vec<String> = Vec::new();
+
     for entry in &entries_to_write {
         let write_path = repo_dir.join(&entry.path);
 
@@ -831,9 +847,15 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
         // bugs on real clones. The pull endpoint either ships every blob
         // it needs or it shouldn't have advertised the commit at all, so
         // a missing blob here is a real corruption / wire-format
-        // mismatch that the user needs to see.
+        // mismatch that the user needs to see. (Permission-withheld blobs
+        // are the deliberate exception, split out above.)
         let blob = match repo.get_blob(&entry.blob_hash)? {
             Some(b) => b,
+            None if restricted.contains(&entry.path) => {
+                restricted_skipped.push(entry.path.clone());
+                write_pb.inc(1);
+                continue;
+            }
             None if allow_partial => {
                 skipped.push(entry.path.clone());
                 write_pb.inc(1);
@@ -855,6 +877,14 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
     }
     write_pb.finish_and_clear();
 
+    if !restricted_skipped.is_empty() {
+        output::warning(&super::restricted::withheld_summary(
+            restricted_skipped.len(),
+        ));
+        for p in &restricted_skipped {
+            output::warning(&format!("  - {p}"));
+        }
+    }
     if !skipped.is_empty() {
         output::warning(&format!(
             "OAK_ALLOW_PARTIAL_CLONE: skipped {} missing file(s):",

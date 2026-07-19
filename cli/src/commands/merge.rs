@@ -690,8 +690,16 @@ pub(crate) fn manifest_for_commit_or_unavailable(
 }
 
 fn missing_blobs_in_manifest(repo: &dyn Repository, manifest: &Manifest) -> Result<Vec<Hash>> {
+    // Blobs the server withheld under path-based permissions are absent by
+    // design, not a torn snapshot — don't fail HEAD/status/merge resolution
+    // over them. (A content merge that actually needs such a blob still fails
+    // at its own read, which is correct: you can't merge what you can't read.)
+    let restricted = super::restricted::load_restricted_blobs(repo);
     let mut missing_blobs = Vec::new();
     for entry in &manifest.entries {
+        if restricted.contains(entry.blob_hash.as_str()) {
+            continue;
+        }
         if repo.get_blob(&entry.blob_hash)?.is_none() {
             missing_blobs.push(entry.blob_hash.clone());
         }

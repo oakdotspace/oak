@@ -251,6 +251,14 @@ pub struct PullResponse {
     /// list when missing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renames: Vec<BranchRenameData>,
+    /// Blob hashes whose content was withheld from `blobs` because path-based
+    /// permissions deny this caller. Distinguishes "an admin restricted this
+    /// path" from "the server is missing data" so clients can skip the files
+    /// with an access message instead of failing the pull as corrupt.
+    /// Sparse-clone (out-of-cone) withholding is not listed — the client asked
+    /// for that itself. Older servers omit the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restricted_blobs: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +288,11 @@ pub struct BlobInfoResponse {
     /// silently omitted — callers should diff the returned set against
     /// the requested set to detect unknown hashes.
     pub blobs: Vec<BlobData>,
+    /// Requested hashes withheld because path-based permissions deny this
+    /// caller their content — as opposed to hashes the server doesn't know.
+    /// Older servers omit the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restricted: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -351,6 +364,11 @@ pub struct ChunkDownloadResponse {
     /// to per-chunk `download_url`/`content`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_url: Option<String>,
+    /// Requested chunk hashes withheld because they belong exclusively to
+    /// blobs that path-based permissions deny this caller. Older servers omit
+    /// the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restricted: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]

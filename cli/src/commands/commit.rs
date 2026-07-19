@@ -757,6 +757,23 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         unselected += total - changes.len();
     }
 
+    // Path permissions: restricted (server-withheld) files were likewise never
+    // materialized, so the diff reports each as a deletion. Drop those phantom
+    // deletions and count them as unselected, which forces the carry-forward
+    // path below — a commit must preserve the withheld entries verbatim, never
+    // erase them from the branch.
+    let restricted_paths =
+        super::restricted::restricted_paths_in_manifest(repo.as_ref(), &old_manifest);
+    if !restricted_paths.is_empty() {
+        let restricted: std::collections::HashSet<&str> =
+            restricted_paths.iter().map(String::as_str).collect();
+        let total = changes.len();
+        changes.retain(|ch| {
+            ch.change_type != ChangeType::Deleted || !restricted.contains(ch.path.as_str())
+        });
+        unselected += total - changes.len();
+    }
+
     if changes.is_empty() {
         let mut outcome = CommitOutcome {
             committed: false,
@@ -1520,6 +1537,20 @@ fn scan_changes_vs_manifest(
         changes.retain(|ch| cone.covers(&ch.path));
     }
 
+    // Path permissions: files the server withheld as restricted were never
+    // materialized, so the scan reports each as a deletion too. Hide those
+    // phantom deletions the same way (commit carries the entries forward);
+    // `oak status` lists the paths in its own restricted section instead. A
+    // file the user *created* at a restricted path still shows up normally.
+    let restricted = super::restricted::restricted_paths_in_manifest(repo, old_manifest);
+    if !restricted.is_empty() {
+        let restricted: std::collections::HashSet<&str> =
+            restricted.iter().map(String::as_str).collect();
+        changes.retain(|ch| {
+            ch.change_type != ChangeType::Deleted || !restricted.contains(ch.path.as_str())
+        });
+    }
+
     Ok((changes, scan.ephemeral_blobs))
 }
 
@@ -1543,6 +1574,83 @@ fn manifest_for_head_or_empty(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file whose blob the server withheld under path-based permissions
+    /// (hash recorded in `RestrictedBlobs`, content absent, file never
+    /// materialized) must not fail HEAD resolution and must not surface as a
+    /// deletion in the status/diff scan — a commit would otherwise erase it
+    /// from the branch.
+    #[test]
+    fn status_does_not_report_restricted_files_as_deleted() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+        let readme_content = b"open file\n".to_vec();
+        let readme_hash = oak_core::hash_bytes(&readme_content);
+        repo.store_blob(&oak_core::Blob {
+            hash: readme_hash.clone(),
+            size: readme_content.len() as u64,
+            content: readme_content.clone(),
+        })
+        .unwrap();
+        std::fs::write(temp.path().join("README.md"), &readme_content).unwrap();
+
+        let secret_hash = Hash("5e".repeat(32));
+        let manifest = oak_core::Manifest::new(vec![
+            oak_core::ManifestEntry {
+                path: "README.md".to_string(),
+                blob_hash: readme_hash,
+                mode: FileMode::Regular,
+            },
+            oak_core::ManifestEntry {
+                path: "scripts/secret.sh".to_string(),
+                blob_hash: secret_hash.clone(),
+                mode: FileMode::Regular,
+            },
+        ]);
+        repo.store_manifest(&manifest).unwrap();
+        let commit = oak_core::Commit::with_timestamp(
+            "feature".to_string(),
+            None,
+            None,
+            manifest.hash.clone(),
+            "tester".to_string(),
+            None,
+            Vec::new(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let head = commit.hash.clone();
+        repo.store_commit(&commit).unwrap();
+        repo.store_branch(&oak_core::Branch::new("feature".to_string(), None, None))
+            .unwrap();
+        repo.set_current_branch("feature").unwrap();
+        repo.set_branch_head("feature", &head).unwrap();
+        repo.set_head(&head).unwrap();
+
+        // Without the restricted marker, the absent blob reads as a torn
+        // snapshot and status refuses (the pre-existing corruption guard).
+        let err = compute_changes_for_status(&repo, temp.path())
+            .expect_err("absent blob without restricted marker is a torn snapshot");
+        assert!(
+            matches!(err, OakError::IncompleteBlobData { .. }),
+            "expected IncompleteBlobData, got {err:?}"
+        );
+
+        // With the marker, status succeeds and the never-materialized file is
+        // NOT a deletion (nor any other change).
+        super::super::restricted::record_restricted_blobs(
+            &repo,
+            &[secret_hash.as_str().to_string()],
+        )
+        .unwrap();
+        let (changes, _, _) = compute_changes_for_status(&repo, temp.path()).unwrap();
+        assert!(
+            changes.is_empty(),
+            "restricted file must not appear as a change: {changes:?}"
+        );
+    }
 
     fn repo_with_missing_head_manifest() -> (tempfile::TempDir, oak_core::SqliteRepository, Hash) {
         let temp = tempfile::TempDir::new().unwrap();

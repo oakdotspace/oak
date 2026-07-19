@@ -68,6 +68,10 @@ struct BlobData {
 #[derive(Deserialize)]
 struct BlobInfoResponse {
     blobs: Vec<BlobData>,
+    /// Requested hashes the server withheld under path-based permissions
+    /// (as opposed to hashes it doesn't know). Older servers omit this.
+    #[serde(default)]
+    restricted: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +89,9 @@ struct ChunkDownloadInfo {
 #[derive(Deserialize)]
 struct ChunkDownloadResponse {
     chunks: Vec<ChunkDownloadInfo>,
+    /// Requested chunk hashes withheld under path-based permissions.
+    #[serde(default)]
+    restricted: Vec<String>,
 }
 
 fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
@@ -296,6 +303,24 @@ pub async fn ensure_blobs_local(
             .await
             .map_err(|e| OakError::Http(e.to_string()))?;
 
+        // Path permissions: the server names requested blobs it withheld
+        // because the user isn't granted on their path. Record them (so
+        // status/clone can explain the gap) and fail with the actual cause
+        // instead of the generic missing-blob error below. Best-effort on the
+        // record — the error itself is what matters here.
+        if !info.restricted.is_empty() {
+            super::restricted::record_restricted_blobs(repo, &info.restricted).ok();
+            let mut restricted = info.restricted.clone();
+            restricted.sort();
+            return Err(OakError::RestrictedContent(format!(
+                "{} file(s) are under a restricted path — content withheld by the server; {}. \
+                 First withheld blob: {}",
+                restricted.len(),
+                super::restricted::ACCESS_HINT,
+                restricted[0],
+            )));
+        }
+
         // Detect blobs the server simply doesn't know about — this usually
         // means the referencing commit hasn't been pushed, so the dep is
         // unresolvable until the owner pushes the commit.
@@ -369,6 +394,18 @@ pub async fn ensure_blobs_local(
             .json()
             .await
             .map_err(|e| OakError::Http(e.to_string()))?;
+
+        // Defense-in-depth mirror of the blobs/info check: chunk refs can be
+        // cached locally (skipping blobs/info entirely), so the withheld
+        // marker may first appear here.
+        if !dl.restricted.is_empty() {
+            return Err(OakError::RestrictedContent(format!(
+                "{} chunk(s) belong to a file under a restricted path — content withheld by \
+                 the server; {}",
+                dl.restricted.len(),
+                super::restricted::ACCESS_HINT,
+            )));
+        }
 
         let concurrency = max_concurrent_downloads();
         let semaphore = Arc::new(Semaphore::new(concurrency));
@@ -488,6 +525,50 @@ mod tests {
     use tempfile::TempDir;
     use wiremock::matchers::{method, path as urlpath};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A blob the server marks `restricted` (path permissions) must fail with
+    /// the access-hint error — not the generic "remote is missing blob(s)"
+    /// corruption message — and land in the recorded restricted set.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ensure_blobs_local_surfaces_restricted_marker() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let server = MockServer::start().await;
+
+        let withheld = Hash("ab".repeat(32));
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/blobs/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "blobs": [],
+                "restricted": [withheld.as_str()],
+            })))
+            .mount(&server)
+            .await;
+
+        let err = ensure_blobs_local(
+            &repo,
+            &server.uri(),
+            "oak",
+            "oak",
+            None,
+            std::slice::from_ref(&withheld),
+        )
+        .await
+        .expect_err("permission-withheld blob must error");
+
+        assert!(
+            matches!(err, OakError::RestrictedContent(_)),
+            "expected RestrictedContent, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("ask an org admin"),
+            "error must carry the access hint: {err}"
+        );
+        assert!(
+            super::super::restricted::load_restricted_blobs(&repo).contains(withheld.as_str()),
+            "withheld hash must be recorded for status/clone messaging"
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn ensure_commits_local_refuses_commit_when_manifest_tree_is_missing() {

@@ -102,8 +102,11 @@ impl MountServer {
                                     .to_vec(),
                             ),
                             Err(e) => {
-                                tracing::warn!(?e, ino, "fskit read fetch failed");
-                                Reply::Errno(libc::EIO)
+                                // Restricted (permission-withheld) content
+                                // maps to EACCES; `e` carries the "ask an org
+                                // admin" guidance.
+                                tracing::warn!(%e, ino, "fskit read fetch failed");
+                                Reply::Errno(crate::commands::mount::core::hydrate_errno(&e))
                             }
                         }
                     }
@@ -129,8 +132,8 @@ impl MountServer {
                         match rt.block_on(ctx.hydrate(hash)) {
                             Ok(content) => Reply::Data(content),
                             Err(e) => {
-                                tracing::warn!(?e, ino, "fskit readlink fetch failed");
-                                Reply::Errno(libc::EIO)
+                                tracing::warn!(%e, ino, "fskit readlink fetch failed");
+                                Reply::Errno(crate::commands::mount::core::hydrate_errno(&e))
                             }
                         }
                     }

@@ -70,7 +70,9 @@ use oak_core::{FileMode, Manifest, ManifestEntry, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 use tokio::runtime::Handle;
 use windows::core::{GUID, HRESULT, PCWSTR};
-use windows::Win32::Foundation::{BOOLEAN, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, S_OK};
+use windows::Win32::Foundation::{
+    BOOLEAN, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, S_OK,
+};
 use windows::Win32::Storage::ProjectedFileSystem::{
     PrjAllocateAlignedBuffer, PrjFileNameCompare, PrjFileNameMatch, PrjFillDirEntryBuffer,
     PrjFreeAlignedBuffer, PrjMarkDirectoryAsPlaceholder, PrjStartVirtualizing, PrjStopVirtualizing,
@@ -699,6 +701,10 @@ extern "system" fn get_file_data_cb(
     })();
     let bytes = match fetch_result {
         Ok(b) => b,
+        // Content the server withheld under path-based permissions reads as
+        // access-denied (the fix is an org-admin grant); anything else keeps
+        // the historical not-found mapping.
+        Err(OakError::RestrictedContent(_)) => return hr_from_win32(ERROR_ACCESS_DENIED.0),
         Err(_) => return hr_from_win32(ERROR_FILE_NOT_FOUND.0),
     };
 

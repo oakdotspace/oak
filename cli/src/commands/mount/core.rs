@@ -1543,12 +1543,35 @@ fn mode_str(mode: FileMode) -> &'static str {
 }
 
 fn io_err(e: OakError) -> std::io::Error {
-    std::io::Error::other(e.to_string())
+    // Keep permission-withheld content distinguishable through the io::Error
+    // seam so it can surface as EACCES instead of a generic I/O fault.
+    if matches!(e, OakError::RestrictedContent(_)) {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+    } else {
+        std::io::Error::other(e.to_string())
+    }
 }
 
 /// Map an `io::Error` to a libc errno, defaulting to EIO.
 fn errno_of(e: std::io::Error) -> i32 {
-    e.raw_os_error().unwrap_or(libc::EIO)
+    if let Some(errno) = e.raw_os_error() {
+        return errno;
+    }
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => libc::EACCES,
+        _ => libc::EIO,
+    }
+}
+
+/// Errno for a failed blob hydration: content the server withheld under
+/// path-based permissions reads as "permission denied" (the file IS
+/// restricted — ask an org admin for access), everything else as an I/O
+/// fault. Backends log the full error alongside this.
+pub fn hydrate_errno(e: &OakError) -> i32 {
+    match e {
+        OakError::RestrictedContent(_) => libc::EACCES,
+        _ => libc::EIO,
+    }
 }
 
 #[cfg(test)]

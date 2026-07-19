@@ -982,6 +982,13 @@ pub enum MetadataKey {
     /// means a full (non-sparse) checkout. Written by `oak clone --path` and
     /// `oak sparse`.
     SparsePaths,
+    /// Blob hashes the server has withheld from this clone because path-based
+    /// permissions deny the user (newline-separated). Recorded from pull/clone
+    /// responses so status/commit can tell "restricted, never materialized"
+    /// apart from a real deletion. A hash that later becomes locally present
+    /// (access granted, then pulled) is simply ignored by consumers — they
+    /// check blob absence before treating a path as restricted.
+    RestrictedBlobs,
 }
 
 impl MetadataKey {
@@ -998,6 +1005,7 @@ impl MetadataKey {
             MetadataKey::MainLastFetchIntegrityError => "main_last_fetch_integrity_error",
             MetadataKey::HashFormat => "hash_format",
             MetadataKey::SparsePaths => "sparse_paths",
+            MetadataKey::RestrictedBlobs => "restricted_blobs",
         }
     }
 }
@@ -1369,6 +1377,7 @@ mod tests {
             MetadataKey::MainLastFetchIntegrityError.as_str(),
             "main_last_fetch_integrity_error"
         );
+        assert_eq!(MetadataKey::RestrictedBlobs.as_str(), "restricted_blobs");
     }
 
     #[test]

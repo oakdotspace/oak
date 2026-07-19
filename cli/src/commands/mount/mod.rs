@@ -1981,6 +1981,7 @@ pub fn status_compact_json(dest: &Path) -> Result<()> {
             .collect(),
         changes_omitted,
         changes_truncated,
+        restricted_count: 0,
         merge_in_progress: false,
         sync_in_progress: progress_state.in_progress,
         progress_state,

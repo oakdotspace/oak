@@ -723,6 +723,8 @@ async fn pull(
             blobs,
             trees,
             renames: Vec::new(),
+            // `oak serve` has no path permissions — nothing is ever withheld.
+            restricted_blobs: Vec::new(),
         }))
     })
     .await
@@ -823,6 +825,7 @@ async fn download_chunks(
         Ok(Json(ChunkDownloadResponse {
             chunks,
             batch_url: None,
+            restricted: Vec::new(),
         }))
     })
     .await

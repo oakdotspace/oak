@@ -602,6 +602,11 @@ pub struct StatusJson {
     pub branch_status: Option<String>,
     pub unmerged_commit_count: usize,
     pub changes: Vec<StatusChangeJson>,
+    /// Tracked paths whose content the server withheld under path-based
+    /// permissions — present in the branch but never materialized locally.
+    /// Not deletions; excluded from `changes`. Absent means none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restricted: Vec<String>,
     pub merge_in_progress: bool,
     pub sync_in_progress: bool,
     pub progress_state: ProgressStateJson,
@@ -626,6 +631,10 @@ pub struct StatusCompactJson {
     #[serde(skip_serializing_if = "usize_is_zero")]
     pub changes_omitted: usize,
     pub changes_truncated: bool,
+    /// Count of tracked paths withheld by server path permissions (see
+    /// `StatusJson::restricted`; run `oak status --json` for the paths).
+    #[serde(skip_serializing_if = "usize_is_zero")]
+    pub restricted_count: usize,
     #[serde(skip_serializing_if = "bool_is_false")]
     pub merge_in_progress: bool,
     #[serde(skip_serializing_if = "bool_is_false")]

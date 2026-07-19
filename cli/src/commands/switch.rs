@@ -211,11 +211,16 @@ fn ensure_manifest_blobs_available(
     }
 
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    // Blobs the server withheld under path-based permissions can't be
+    // hydrated — leave them out of the fetch (the working-dir update skips
+    // their files with an access note) instead of failing the whole switch.
+    let restricted = super::restricted::load_restricted_blobs(&repo);
     let mut missing = Vec::new();
     for entry in &manifest.entries {
-        if !repo.has_blob(&entry.blob_hash)? {
-            missing.push(entry.blob_hash.clone());
+        if repo.has_blob(&entry.blob_hash)? || restricted.contains(entry.blob_hash.as_str()) {
+            continue;
         }
+        missing.push(entry.blob_hash.clone());
     }
     if missing.is_empty() {
         return Ok(());
@@ -720,14 +725,46 @@ pub fn update_working_dir(
     repo: &dyn Repository,
     manifest: &oak_core::Manifest,
 ) -> Result<()> {
-    crate::materialize::apply_manifest(
+    // Files the server withheld under path-based permissions can't
+    // materialize — skip exactly those with an access note. Any other
+    // missing blob still fails loudly (`MissingBlobs::Error` is the
+    // default), and when we do run in skip mode, a non-restricted skip is
+    // re-raised as the error it would have been.
+    let restricted: std::collections::HashSet<String> =
+        super::restricted::restricted_paths_in_manifest(repo, manifest)
+            .into_iter()
+            .collect();
+    let report = crate::materialize::apply_manifest(
         lock,
         root,
         repo,
         manifest,
-        crate::materialize::ApplyOpts::default(),
-    )
-    .map(|_| ())
+        crate::materialize::ApplyOpts {
+            missing_blobs: if restricted.is_empty() {
+                crate::materialize::MissingBlobs::Error
+            } else {
+                crate::materialize::MissingBlobs::Skip
+            },
+            ..crate::materialize::ApplyOpts::default()
+        },
+    )?;
+
+    let (restricted_skips, other_skips): (Vec<&String>, Vec<&String>) = report
+        .skipped
+        .iter()
+        .partition(|p| restricted.contains(p.as_str()));
+    if let Some(first) = other_skips.first() {
+        return Err(OakError::BlobNotFound(format!(
+            "blob content for '{first}' is missing locally and could not be materialized"
+        )));
+    }
+    if !restricted_skips.is_empty() {
+        output::warning(&super::restricted::withheld_summary(restricted_skips.len()));
+        for p in &restricted_skips {
+            output::warning(&format!("  - {p}"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

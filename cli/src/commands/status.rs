@@ -124,6 +124,22 @@ pub async fn run_agent_state_json(path: &Path, refresh: bool, compact: bool) -> 
     }
 }
 
+/// Tracked paths in the head manifest whose content the server withheld under
+/// path-based permissions (never materialized locally). Tolerant lookups: any
+/// gap in head/commit/manifest resolution reads as "none".
+fn restricted_paths(repo: &dyn Repository, head: Option<&oak_core::Hash>) -> Vec<String> {
+    let Some(head) = head else {
+        return Vec::new();
+    };
+    let Ok(Some(commit)) = repo.get_commit(head) else {
+        return Vec::new();
+    };
+    let Ok(Some(manifest)) = repo.get_manifest(&commit.manifest_hash) else {
+        return Vec::new();
+    };
+    crate::commands::restricted::restricted_paths_in_manifest(repo, &manifest)
+}
+
 fn print_status_json(
     repo: &dyn Repository,
     ctx: &crate::resolve::RepoContext,
@@ -136,6 +152,7 @@ fn print_status_json(
         Some(name) => repo.get_branch(name)?,
         None => None,
     };
+    let restricted = restricted_paths(repo, head.as_ref());
     let unmerged_commit_count = match branch_name.as_deref() {
         Some(name) => crate::commands::commit::unmerged_commit_count(repo, name)?,
         None => 0,
@@ -176,6 +193,7 @@ fn print_status_json(
                 .collect(),
             changes_omitted,
             changes_truncated,
+            restricted_count: restricted.len(),
             merge_in_progress: progress.merge_in_progress,
             sync_in_progress: progress.sync_in_progress,
             progress_state: progress.json,
@@ -194,6 +212,7 @@ fn print_status_json(
         branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
         unmerged_commit_count,
         changes,
+        restricted,
         merge_in_progress: progress.merge_in_progress,
         sync_in_progress: progress.sync_in_progress,
         progress_state: progress.json,
@@ -456,6 +475,25 @@ fn print_status(
                     &change.path,
                 ));
             }
+        }
+    }
+
+    // Files the server withheld under path-based permissions: present in the
+    // branch but never materialized here. Not deletions — kept out of the
+    // change list above so a commit can't sweep them off the branch.
+    let restricted = restricted_paths(repo, head.as_ref());
+    if !restricted.is_empty() {
+        output::blank();
+        output::header(&format!("Restricted ({})", restricted.len()));
+        output::blank();
+        for path in &restricted {
+            output::item(&format!(
+                "{}{}{} (content withheld — {})",
+                output::colors::DIM,
+                path,
+                output::colors::RESET,
+                crate::commands::restricted::ACCESS_HINT,
+            ));
         }
     }
 

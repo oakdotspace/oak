@@ -296,6 +296,7 @@ pub mod release;
 pub mod repo;
 pub mod reset;
 pub mod restore;
+pub mod restricted;
 pub mod review;
 pub mod serve;
 pub mod site;

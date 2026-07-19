@@ -1296,6 +1296,13 @@ pub async fn pull_async(
         .json()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
+
+    // Path permissions: remember which blobs the server withheld as
+    // restricted BEFORE materializing, so the working-dir update (and later
+    // status/commit) can skip those files with an access message instead of
+    // failing the pull as incomplete.
+    super::restricted::record_restricted_blobs(repo, &pull_resp.restricted_blobs)?;
+
     let response_head = response_head_for_branch(&pull_resp, branch_name)?;
 
     if pull_resp.commits.is_empty() {
@@ -1586,6 +1593,15 @@ pub(crate) fn update_working_dir(
             .as_deref(),
     );
 
+    // Files the server withheld under path-based permissions can't
+    // materialize: skip them with an access message rather than failing the
+    // pull as incomplete. (Absence + the recorded restricted marker is what
+    // status/commit later use to avoid reporting them as deletions.)
+    let restricted: std::collections::HashSet<String> =
+        super::restricted::restricted_paths_in_manifest(repo, &manifest)
+            .into_iter()
+            .collect();
+
     // Same rationale as `clone_repo`'s `write_working_directory`: a silent
     // skip on a missing blob produces a partial working tree that
     // masquerades as "everything modified" in `oak status`. Surface the gap
@@ -1595,6 +1611,9 @@ pub(crate) fn update_working_dir(
     if !allow_partial {
         for entry in &manifest.entries {
             if cone.as_ref().is_some_and(|c| !c.covers(&entry.path)) {
+                continue;
+            }
+            if restricted.contains(&entry.path) {
                 continue;
             }
             if !repo.has_blob(&entry.blob_hash)? {
@@ -1616,7 +1635,7 @@ pub(crate) fn update_working_dir(
         &manifest,
         ApplyOpts {
             delete: DeleteScope::TrackedRemoved { old: &old_manifest },
-            missing_blobs: if allow_partial {
+            missing_blobs: if allow_partial || !restricted.is_empty() {
                 MissingBlobs::Skip
             } else {
                 MissingBlobs::Error
@@ -1625,12 +1644,25 @@ pub(crate) fn update_working_dir(
         },
     )?;
 
-    if !report.skipped.is_empty() {
+    // Split the skips: restricted paths get the access message; anything else
+    // only ever skips under OAK_ALLOW_PARTIAL_CLONE (the preflight above hard
+    // errors otherwise).
+    let (restricted_skips, partial_skips): (Vec<&String>, Vec<&String>) = report
+        .skipped
+        .iter()
+        .partition(|p| restricted.contains(p.as_str()));
+    if !restricted_skips.is_empty() {
+        output::warning(&super::restricted::withheld_summary(restricted_skips.len()));
+        for p in &restricted_skips {
+            output::warning(&format!("  - {p}"));
+        }
+    }
+    if !partial_skips.is_empty() {
         output::warning(&format!(
             "OAK_ALLOW_PARTIAL_CLONE: skipped {} missing file(s):",
-            report.skipped.len()
+            partial_skips.len()
         ));
-        for p in &report.skipped {
+        for p in &partial_skips {
             output::warning(&format!("  - {p}"));
         }
     }
@@ -1781,6 +1813,7 @@ mod pull_ingest_publish_tests {
                 blobs: Vec::<BlobData>::new(),
                 trees: Vec::new(),
                 renames: Vec::new(),
+                restricted_blobs: Vec::new(),
             },
             commit_hash,
         )
@@ -1818,6 +1851,7 @@ mod pull_ingest_publish_tests {
             blobs: Vec::<BlobData>::new(),
             trees: Vec::new(),
             renames: Vec::new(),
+            restricted_blobs: Vec::new(),
         };
         pull.branches[0].created_at = "not a timestamp".to_string();
 
@@ -1858,6 +1892,7 @@ mod pull_ingest_publish_tests {
             blobs: Vec::<BlobData>::new(),
             trees: Vec::new(),
             renames: Vec::new(),
+            restricted_blobs: Vec::new(),
         };
         let branch_heads_seen =
             std::collections::HashMap::from([("feature".to_string(), missing_hash.clone())]);
@@ -1963,6 +1998,7 @@ mod pull_ingest_publish_tests {
             blobs: Vec::<BlobData>::new(),
             trees: Vec::new(),
             renames: Vec::new(),
+            restricted_blobs: Vec::new(),
         };
 
         let heads = stage_pull_objects(&repo, &pull).unwrap();

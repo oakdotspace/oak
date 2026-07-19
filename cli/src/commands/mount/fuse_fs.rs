@@ -163,8 +163,11 @@ impl Filesystem for MountFs {
                     match ctx.hydrate(hash).await {
                         Ok(content) => reply.data(super::core::slice_range(&content, offset, size)),
                         Err(e) => {
-                            tracing::warn!(?e, ino, "mount read fetch failed");
-                            reply.error(libc::EIO);
+                            // Restricted (permission-withheld) content maps to
+                            // EACCES; the message in `e` carries the "ask an
+                            // org admin" guidance.
+                            tracing::warn!(%e, ino, "mount read fetch failed");
+                            reply.error(super::core::hydrate_errno(&e));
                         }
                     }
                 });

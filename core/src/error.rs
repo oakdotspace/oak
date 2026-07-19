@@ -223,6 +223,13 @@ pub enum OakError {
 
     #[error("{0}")]
     InvalidArgument(String),
+
+    /// The server withheld content because a path-based permission rule
+    /// denies this user (the `path-permissions` feature). Not a data gap —
+    /// the fix is an access grant, not a re-pull. The message names what was
+    /// withheld (paths when known, blob hashes otherwise).
+    #[error("{0}")]
+    RestrictedContent(String),
 }
 
 pub type Result<T> = std::result::Result<T, OakError>;
