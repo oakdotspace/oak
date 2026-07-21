@@ -71,7 +71,8 @@ pub fn plan_spawn(dest: &Path) -> Result<SpawnPlan> {
 }
 
 /// Spawn `oak mount __serve … <spec> <dest>` as a detached background daemon
-/// and block until it serves a live mountpoint at `dest`.
+/// and block until it serves a live mountpoint at `dest`. `branch` mounts an
+/// existing remote branch instead of a fresh trunk-based virtual branch.
 ///
 /// Idempotent: if a *live* mount is already at `dest`, this is a no-op. A
 /// stale registration (daemon died, machine rebooted) is respawned from its
@@ -80,7 +81,7 @@ pub fn plan_spawn(dest: &Path) -> Result<SpawnPlan> {
 /// half-created mount is cleaned up and the server's log is surfaced in the
 /// error; a failed respawn leaves the state dir intact, since it may hold
 /// committed-but-unpushed work.
-pub fn spawn_detached(remote: &str, spec: &str, dest: &Path) -> Result<()> {
+pub fn spawn_detached(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) -> Result<()> {
     match plan_spawn(dest)? {
         SpawnPlan::AlreadyLive => return Ok(()),
         SpawnPlan::Respawn => return respawn_detached(dest),
@@ -89,6 +90,9 @@ pub fn spawn_detached(remote: &str, spec: &str, dest: &Path) -> Result<()> {
 
     let mut child = launch(dest, |cmd| {
         cmd.arg("mount").arg("__serve").arg("--remote").arg(remote);
+        if let Some(branch) = branch {
+            cmd.arg("--branch").arg(branch);
+        }
         cmd.arg(spec).arg(dest);
     })?;
     wait_ready(&mut child, dest, &format!("mounting {spec}"), true)

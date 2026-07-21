@@ -76,6 +76,13 @@ pub struct MountConfig {
     /// Virtual branch name (`<task-slug>--<id8>`); only exists in the
     /// mount-local SQLite cache until pushed.
     pub virtual_branch: String,
+    /// Set when the mount serves an *existing* remote branch
+    /// (`oak mount --branch <name>`): the branch's name, which is then also
+    /// `virtual_branch`. `base_branch`/`base_commit` hold the branch's parent
+    /// (the trunk) and the branch head the mount started from. `None` for the
+    /// normal fresh-task mount whose virtual branch is brand new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted_branch: Option<String>,
 }
 
 /// Registry index mapping mount-point absolute path → mount id.
@@ -563,6 +570,7 @@ mod tests {
             base_branch: "main".to_string(),
             base_commit: "deadbeef".to_string(),
             virtual_branch: "main--mount-abc12345".to_string(),
+            mounted_branch: None,
         };
         save_config(dir.path(), &cfg).unwrap();
         let loaded = load_config(dir.path()).unwrap();
@@ -570,6 +578,17 @@ mod tests {
         assert_eq!(loaded.mount_point, cfg.mount_point);
         assert_eq!(loaded.remote_url, cfg.remote_url);
         assert_eq!(loaded.virtual_branch, cfg.virtual_branch);
+        assert_eq!(loaded.mounted_branch, None);
+
+        // Existing-branch mounts round-trip the branch name.
+        let cfg = MountConfig {
+            virtual_branch: "zach-b391f3".to_string(),
+            mounted_branch: Some("zach-b391f3".to_string()),
+            ..cfg
+        };
+        save_config(dir.path(), &cfg).unwrap();
+        let loaded = load_config(dir.path()).unwrap();
+        assert_eq!(loaded.mounted_branch.as_deref(), Some("zach-b391f3"));
     }
 
     #[test]
@@ -723,6 +742,7 @@ mod tests {
                 base_branch: "main".to_string(),
                 base_commit: "0".repeat(64),
                 virtual_branch: "feature--mount-abc12345".to_string(),
+                mounted_branch: None,
             },
         )
         .unwrap();

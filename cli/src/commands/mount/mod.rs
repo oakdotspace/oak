@@ -866,8 +866,16 @@ fn oaktree_root() -> Result<PathBuf> {
 }
 
 /// `oak mount <owner>/<repo> [<dest>]` — mount a single repo at `dest`
-/// (defaulting to `<cwd>/<repo>`) as a background daemon.
-pub async fn mount_one(remote: &str, spec: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
+/// (defaulting to `<cwd>/<repo>`) as a background daemon. With `branch`,
+/// mount that existing remote branch instead of starting a fresh virtual
+/// branch off the trunk.
+pub async fn mount_one(
+    remote: &str,
+    spec: &str,
+    dest: Option<PathBuf>,
+    cwd: &Path,
+    branch: Option<&str>,
+) -> Result<()> {
     let (_, repo_leaf) = super::parse_owner_repo(spec)?;
     let dest = dest.unwrap_or_else(|| cwd.join(&repo_leaf));
     // "Already mounted" only when something actually serves files there. A
@@ -882,10 +890,28 @@ pub async fn mount_one(remote: &str, spec: &str, dest: Option<PathBuf>, cwd: &Pa
     // returns an actionable "enable the extension, then retry" error.
     #[cfg(target_os = "macos")]
     fskit::ensure_mounter_ready().await?;
-    output::info(&format!("Mounting {spec} at {}...", dest.display()));
-    spawn::spawn_detached(remote, spec, &dest)?;
-    output::success(&format!("Mounted {spec} at {}", dest.display()));
+    let what = match branch {
+        Some(b) => format!("{spec}@{b}"),
+        None => spec.to_string(),
+    };
+    output::info(&format!("Mounting {what} at {}...", dest.display()));
+    spawn::spawn_detached(remote, spec, &dest, branch)?;
+    output::success(&format!("Mounted {what} at {}", dest.display()));
     Ok(())
+}
+
+/// The error `oak switch` reports from inside a mount. A mount serves exactly
+/// one branch for its whole life, so switching is never supported — but the
+/// caller can mount the other branch next to this one instead.
+pub fn switch_unsupported_message(dest: &Path) -> String {
+    let branch = config_for_dest(dest)
+        .map(|(cfg, _)| cfg.virtual_branch)
+        .unwrap_or_else(|_| "its virtual branch".to_string());
+    format!(
+        "`oak switch` isn't supported inside a mount — this mount is pinned to '{branch}'. \
+         Mount another branch alongside it with `oak mount <org>/<repo> --branch <name> <dest>`, \
+         or tear this mount down with `oak mount end`."
+    )
 }
 
 /// Build the `getattr` stat-size map (`blob_hash -> size`) a mount serves
@@ -984,25 +1010,47 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         "Resolving HEAD for '{}/{}' on {}...",
         owner, name, remote
     ));
-    // Flat branching model: a mount's writable virtual branch is always
-    // parented onto the trunk. Mounting another branch to stack new work on top
-    // of it is exactly the relationship we forbid, so reject an explicit
-    // `-b <branch>` that names anything but the trunk. (Omitting `-b` mounts the
-    // repo's default branch, which is the trunk.)
-    if let Some(requested) = branch {
-        if requested != oak_core::DEFAULT_BRANCH {
-            return Err(OakError::InvalidArgument(format!(
-                "mounts must be based on the trunk ('{trunk}'); mounting another \
-                 branch ('{requested}') to build on top of it isn't supported — \
-                 Oak uses a flat branch-per-task model where every branch merges \
-                 back into '{trunk}'. Mount '{trunk}' and start a fresh task instead.",
-                trunk = oak_core::DEFAULT_BRANCH,
-            )));
+    // Flat branching model: every branch parents directly onto the trunk, so a
+    // mount comes in exactly two shapes — a brand-new virtual branch forked
+    // off the trunk head (the default), or an *existing* remote branch whose
+    // history the mount continues (`--branch <name>`; the branch's parent is
+    // still the trunk, so flatness holds — this is continuing a branch, not
+    // stacking one on another).
+    let existing_branch = branch.filter(|b| *b != oak_core::DEFAULT_BRANCH);
+    let (base_branch, base_commit, mounted) = match existing_branch {
+        Some(requested) => {
+            let info =
+                remote::resolve_branch_info(remote, &owner, &name, requested, token.as_deref())
+                    .await?;
+            if info.status != "open" {
+                return Err(OakError::InvalidArgument(format!(
+                    "branch '{}' is {} on {}/{} — only an open branch can be mounted. \
+                     Mount the trunk and start a fresh task instead.",
+                    info.name, info.status, owner, name,
+                )));
+            }
+            let head = info.head.clone().ok_or_else(|| {
+                OakError::Server(format!(
+                    "branch '{}' has no commits — nothing to mount",
+                    info.name
+                ))
+            })?;
+            // A branch row that names itself as parent is legacy noise, not a
+            // real parent (mirrors `store_remote_branch_metadata`).
+            let parent = info
+                .parent_branch
+                .clone()
+                .filter(|p| p != &info.name)
+                .unwrap_or_else(|| oak_core::DEFAULT_BRANCH.to_string());
+            (parent, head, Some(info))
         }
-    }
-
-    let (base_branch, base_commit) =
-        remote::resolve_branch_head(remote, &owner, &name, branch, token.as_deref()).await?;
+        None => {
+            let (base_branch, base_commit) =
+                remote::resolve_branch_head(remote, &owner, &name, branch, token.as_deref())
+                    .await?;
+            (base_branch, base_commit, None)
+        }
+    };
 
     // Allocate a mount id + state dir.
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -1017,7 +1065,9 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
 
     // Persist the source branch first — `store_commit` enforces a FK on
     // `commits.branch_name → branches.name`, so the branch row must exist
-    // before we can fold the commit into the cache.
+    // before we can fold the commit into the cache. For an existing-branch
+    // mount the head commit lives on that branch (and later fetches pull in
+    // trunk commits too), so both rows go in up front.
     let base_branch_obj = Branch {
         name: base_branch.clone(),
         description: None,
@@ -1027,6 +1077,19 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         created_at: Utc::now(),
     };
     cache.store_branch(&base_branch_obj)?;
+    if let Some(info) = &mounted {
+        let branch_obj = Branch {
+            name: info.name.clone(),
+            // Carry the server's description so a later metadata push (e.g.
+            // `oak desc`, `oak finish`) doesn't clobber it with a default.
+            description: info.description.clone(),
+            parent_branch: Some(base_branch.clone()),
+            status: BranchStatus::Open,
+            close_reason: None,
+            created_at: Utc::now(),
+        };
+        cache.store_branch(&branch_obj)?;
+    }
 
     // Remount fast path: if the per-repo cache already holds this exact head
     // commit (manifest + blob metadata), seed the mount cache locally and skip
@@ -1059,24 +1122,34 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         .await?;
     }
 
-    cache.set_branch_head(&base_branch, &head_hash)?;
-
-    // Virtual branch — parented onto the trunk (never the mounted base, which
-    // is guaranteed to be the trunk above anyway), pointing at the base commit
-    // until the user makes their first commit in the mount. Name is
-    // `<task-slug>--<id8>` so the web UI shows something tied to the task
-    // instead of the opaque mount id — the task directory in the `<task>/<repo>`
-    // space layout, or the mount dir's leaf otherwise (see `task_slug`). The
-    // description defaults to the slug too — that becomes the squash-merge
-    // commit message if the user doesn't edit it post-push.
-    let slug = task_slug(dest, &name);
-    let virtual_branch = format!("{}--{}", slug, short_id(&id));
-    let v_branch = Branch::new(
-        virtual_branch.clone(),
-        Some(slug.clone()),
-        Some(oak_core::DEFAULT_BRANCH.to_string()),
-    );
-    cache.store_branch(&v_branch)?;
+    let virtual_branch = match &mounted {
+        // Existing-branch mount: the branch itself is the mount's writable
+        // branch — commits made here extend it and push back to it. The
+        // trunk's head is left unset (it's unknown here; `oak pull` resolves
+        // it fresh from the server when it needs it).
+        Some(info) => info.name.clone(),
+        None => {
+            // Virtual branch — parented onto the trunk (never the mounted base,
+            // which is guaranteed to be the trunk above anyway), pointing at the
+            // base commit until the user makes their first commit in the mount.
+            // Name is `<task-slug>--<id8>` so the web UI shows something tied to
+            // the task instead of the opaque mount id — the task directory in the
+            // `<task>/<repo>` space layout, or the mount dir's leaf otherwise
+            // (see `task_slug`). The description defaults to the slug too — that
+            // becomes the squash-merge commit message if the user doesn't edit it
+            // post-push.
+            cache.set_branch_head(&base_branch, &head_hash)?;
+            let slug = task_slug(dest, &name);
+            let virtual_branch = format!("{}--{}", slug, short_id(&id));
+            let v_branch = Branch::new(
+                virtual_branch.clone(),
+                Some(slug.clone()),
+                Some(oak_core::DEFAULT_BRANCH.to_string()),
+            );
+            cache.store_branch(&v_branch)?;
+            virtual_branch
+        }
+    };
     cache.set_branch_head(&virtual_branch, &head_hash)?;
     cache.set_current_branch(&virtual_branch)?;
     cache.set_head(&head_hash)?;
@@ -1091,9 +1164,17 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         base_branch: base_branch.clone(),
         base_commit: base_commit.clone(),
         virtual_branch: virtual_branch.clone(),
+        mounted_branch: mounted.as_ref().map(|info| info.name.clone()),
     };
     save_config(&state_dir, &cfg)?;
     register_mount(dest, &id)?;
+
+    // The mounted head of an existing branch is on the server by definition —
+    // record it as pushed so teardown safety doesn't count the branch's
+    // pre-existing commits as unpushed local work.
+    if mounted.is_some() {
+        state::save_pushed_head(&state_dir, &base_commit)?;
+    }
 
     // Friendly volume label for Finder. The macOS FSKit extension reads this
     // file from the (security-scoped) state dir and uses it as the volume name,
@@ -1147,11 +1228,16 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
 
     // Hand off to the FUSE layer (blocks until unmount).
     output::success(&format!(
-        "Mounting {}/{}@{} at {} (virtual branch {}). Press Ctrl-C to unmount.",
+        "Mounting {}/{}@{} at {} ({} branch {}). Press Ctrl-C to unmount.",
         owner,
         name,
         &base_commit[..12.min(base_commit.len())],
         dest.display(),
+        if mounted.is_some() {
+            "existing"
+        } else {
+            "virtual"
+        },
         virtual_branch,
     ));
     output::info(&format!("  state dir: {}", state_dir.display()));

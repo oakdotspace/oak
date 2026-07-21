@@ -19,6 +19,14 @@ pub struct BranchInfo {
     pub head: Option<String>,
     #[serde(default)]
     pub parent_branch: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default = "default_branch_status")]
+    pub status: String,
+}
+
+fn default_branch_status() -> String {
+    "open".to_string()
 }
 
 #[derive(Deserialize)]
@@ -93,6 +101,37 @@ fn auth(builder: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::Reque
     }
 }
 
+/// Resolve `branch` on the remote to its full branch record (head, parent,
+/// description, status). Errors when the branch doesn't exist.
+pub async fn resolve_branch_info(
+    remote_url: &str,
+    owner: &str,
+    repo: &str,
+    branch_name: &str,
+    token: Option<&str>,
+) -> Result<BranchInfo> {
+    let client = crate::http::api_client();
+    let url = format!(
+        "{remote_url}/api/{owner}/{repo}/branches/{}",
+        crate::commands::branch_api_segment(branch_name)
+    );
+    let resp = auth(client.get(&url), token)
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if resp.status().as_u16() == 404 {
+        return Err(OakError::Server(format!(
+            "branch '{branch_name}' not found on {owner}/{repo} — list remote branches with \
+             `oak branch list --remote`"
+        )));
+    }
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(OakError::Server(body));
+    }
+    resp.json().await.map_err(|e| OakError::Http(e.to_string()))
+}
+
 /// Resolve `branch` on the remote to its head commit hash. If `branch` is
 /// `None`, returns the repo's overall head and the branch it lives on
 /// (preferring `main`, then `master`).
@@ -106,27 +145,7 @@ pub async fn resolve_branch_head(
     let client = crate::http::api_client();
 
     if let Some(branch_name) = branch {
-        let url = format!(
-            "{remote_url}/api/{owner}/{repo}/branches/{}",
-            crate::commands::branch_api_segment(branch_name)
-        );
-        let resp = auth(client.get(&url), token)
-            .send()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
-        if resp.status().as_u16() == 404 {
-            return Err(OakError::Server(format!(
-                "branch '{branch_name}' not found on {owner}/{repo}"
-            )));
-        }
-        if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(OakError::Server(body));
-        }
-        let info: BranchInfo = resp
-            .json()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
+        let info = resolve_branch_info(remote_url, owner, repo, branch_name, token).await?;
         let head = info.head.ok_or_else(|| {
             OakError::Server(format!(
                 "branch '{branch_name}' has no commits — nothing to mount"

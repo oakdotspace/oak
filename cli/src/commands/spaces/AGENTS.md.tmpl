@@ -186,11 +186,19 @@ recognizable, then pick up where you left off and finalize again at the
 end with `oak finish --desc-file <file> --json` inside each repo mount as
 above.
 
-A remount always branches off the repo's trunk — Oak's flat model
-forbids mounting any other branch — so it starts from the latest trunk,
-**not** from the branch you just pushed. If the follow-up needs to build
-on that pushed work, merge it into the trunk first (or have the user
-merge it), then remount.
+A plain remount branches off the repo's trunk, so it starts from the
+latest trunk, **not** from the branch you just pushed. If the follow-up
+needs to continue that pushed branch (e.g. more work on it, or resolving
+its merge conflicts), mount the branch itself:
+
+```
+oak mount {{org}}/<repo> ./<slug>/<repo> --branch <branch-name>
+```
+
+The mount then serves the branch's own history and files, and
+`oak pull` / `oak commit` / `oak push` inside it continue that branch.
+Alternatively, merge the branch into the trunk first (or have the user
+merge it), then remount plain.
 
 To abandon a repo without pushing: `oak mount end --force ./<slug>/<repo>`
 — `--force` discards any uncommitted overlay.

@@ -16,6 +16,7 @@ installed and enabled — no kernel extension). Linux uses FUSE
 
 ```bash
 oak mount ORG/REPO [DEST]     # mount at DEST (default ./REPO); returns once live
+oak mount ORG/REPO [DEST] --branch NAME   # mount an existing remote branch
 oak mount list                # active mounts and their virtual branches
 oak mount end [DEST] [-f]     # unmount, drop state, remove dir (no DEST: all under ~/oaktree)
 oak mount forget [--force]    # drop a stale registry entry (crash/reboot leftovers)
@@ -25,6 +26,14 @@ Each mount runs as a detached background daemon. Inside the mount directory,
 normal commands (`oak status`, `oak diff`, `oak commit`, `oak push`, …)
 operate on the virtual branch automatically. The uncommitted overlay is the
 "active commit": `oak commit` checkpoints it; the next edit starts a new one.
+
+A plain mount starts a **fresh** virtual branch off the trunk. `--branch
+NAME` instead serves an existing remote branch — its history and files —
+and `oak pull` / `oak commit` / `oak push` inside the mount continue that
+branch. That's the cheap way to resolve a branch's merge conflicts locally
+(`oak pull`, edit the markers, `oak pull --continue`, `oak push`) without a
+full clone. `oak switch` never works inside a mount — a mount is pinned to
+its branch for life; mount the other branch at another path instead.
 
 ## Finishing a mounted task
 

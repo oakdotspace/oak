@@ -1722,6 +1722,7 @@ mod tests {
             base_branch: "main".into(),
             base_commit: head_of(&cache).as_str().to_string(),
             virtual_branch: "vb".into(),
+            mounted_branch: None,
         };
         let mut sizes = HashMap::new();
         if include_sizes {

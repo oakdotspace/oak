@@ -95,8 +95,9 @@ async fn fresh_pull(cfg: &MountConfig, state_dir: &Path) -> Result<()> {
         cfg.virtual_branch, cfg.remote_url
     ));
 
-    // Resolve the trunk's current head on the server and fetch its history into
-    // the cache (down to the mount's fork point) so the merge-base walk works.
+    // Resolve the trunk's current head on the server and fetch commit history
+    // into the cache until the branch's and the trunk's ancestries connect, so
+    // the merge-base walk works.
     let (_resolved_name, parent_head_str) = super::remote::resolve_branch_head(
         &cfg.remote_url,
         &cfg.owner,
@@ -106,14 +107,17 @@ async fn fresh_pull(cfg: &MountConfig, state_dir: &Path) -> Result<()> {
     )
     .await?;
     let parent_head = Hash(parent_head_str);
-    fetch_parent_history(&cache, cfg, token.as_deref(), &parent_head).await?;
-
     let branch_head = cache
         .get_branch_head(&cfg.virtual_branch)?
         .ok_or_else(|| OakError::Server("virtual branch has no head".into()))?;
+    fetch_histories_until_connected(&cache, cfg, token.as_deref(), &branch_head, &parent_head)
+        .await?;
+
     let branch_manifest = manifest_for(&cache, &branch_head)?;
     let parent_manifest = manifest_for(&cache, &parent_head)?;
-    let base_manifest = crate::commands::merge::find_lca_manifest_with_parent(
+    // Lazy-cache LCA: the mount holds blob metadata without content, and
+    // `plan_merge` below fetches exactly the blobs the merge needs.
+    let base_manifest = crate::commands::merge::find_lca_manifest_for_lazy_cache(
         &cache,
         &cfg.virtual_branch,
         &parent_name,
@@ -657,55 +661,96 @@ fn manifest_for(cache: &SqliteRepository, commit_hash: &Hash) -> Result<Manifest
 /// parent, and those tips aren't always retrievable via `/commits/info` (the
 /// branch may be closed/pruned), so chasing them would abort the whole fetch.
 /// The merge base always lies on the trunk's `parent_hash` mainline, which is
-/// all the LCA walk needs. If a mainline ancestor can't be fetched we stop
-/// gracefully: the merge base may then be missed (over-reporting conflicts) but
-/// the pull still runs instead of hard-failing.
-async fn fetch_parent_history(
+/// all the LCA walk needs. If an ancestor can't be fetched we stop gracefully:
+/// the merge base may then be missed (over-reporting conflicts) but the pull
+/// still runs instead of hard-failing.
+///
+/// Two synchronized walks — one from the virtual branch's head, one from the
+/// parent's — descend until they share a commit, which is exactly when the
+/// LCA search in `resolve_merge_base` becomes locally decidable. Commits
+/// already in the cache advance their walk for free; each layer fetches both
+/// walks' missing commits in a single `/commits/info` round trip. A fresh
+/// trunk-based mount costs the same walk as before (trunk head down to the
+/// mount's fork point, where the virtual branch's all-local chain has already
+/// been); an existing-branch mount (`oak mount --branch`) additionally pages
+/// in the branch's own commit metadata down to the fork point.
+async fn fetch_histories_until_connected(
     cache: &SqliteRepository,
     cfg: &MountConfig,
     token: Option<&str>,
-    head: &Hash,
+    branch_head: &Hash,
+    parent_head: &Hash,
 ) -> Result<()> {
-    let mut frontier = vec![head.clone()];
+    // Which walk(s) have reached a commit: bit 0 = branch, bit 1 = parent.
+    // Both bits set means the walks connected.
+    let mut seen: HashMap<String, u8> = HashMap::new();
+    seen.insert(branch_head.0.clone(), 1);
+    let joined = {
+        let entry = seen.entry(parent_head.0.clone()).or_insert(0);
+        *entry |= 2;
+        *entry == 3
+    };
+    if joined {
+        return Ok(());
+    }
+    let mut frontiers = [Some(branch_head.clone()), Some(parent_head.clone())];
+
     // Safety bound: a mount that has fallen thousands of commits behind the
     // trunk is pathological; stop rather than loop unbounded.
     for _ in 0..10_000 {
-        let mut missing: Vec<Hash> = Vec::new();
-        for h in &frontier {
-            if cache.get_commit(h)?.is_none() {
-                missing.push(h.clone());
-            }
-        }
-        if missing.is_empty() {
-            return Ok(());
-        }
-        if let Err(e) = crate::commands::blob_fetch::ensure_commits_local(
-            cache,
-            &cfg.remote_url,
-            &cfg.owner,
-            &cfg.repo,
-            token,
-            &missing,
-        )
-        .await
-        {
-            // Couldn't fetch this layer — stop walking and merge with whatever
-            // history we already have rather than failing the pull outright.
-            output::info(&format!("  (stopped fetching trunk history early: {e})"));
-            return Ok(());
-        }
-
-        let mut next: Vec<Hash> = Vec::new();
-        for h in &missing {
-            if let Some(commit) = cache.get_commit(h)? {
-                if let Some(p) = commit.parent_hash {
-                    next.push(p);
+        let missing: Vec<Hash> = {
+            let mut v = Vec::new();
+            for h in frontiers.iter().flatten() {
+                if cache.get_commit(h)?.is_none() {
+                    v.push(h.clone());
                 }
             }
+            v.dedup_by(|a, b| a.0 == b.0);
+            v
+        };
+        if !missing.is_empty() {
+            if let Err(e) = crate::commands::blob_fetch::ensure_commits_local(
+                cache,
+                &cfg.remote_url,
+                &cfg.owner,
+                &cfg.repo,
+                token,
+                &missing,
+            )
+            .await
+            {
+                // Couldn't fetch this layer — stop walking and merge with
+                // whatever history we already have rather than failing the
+                // pull outright.
+                output::info(&format!("  (stopped fetching history early: {e})"));
+                return Ok(());
+            }
         }
-        next.sort_by(|a, b| a.0.cmp(&b.0));
-        next.dedup_by(|a, b| a.0 == b.0);
-        frontier = next;
+
+        let mut advanced = false;
+        for (walk, slot) in frontiers.iter_mut().enumerate() {
+            let Some(h) = slot.clone() else { continue };
+            let Some(commit) = cache.get_commit(&h)? else {
+                // The fetch above couldn't materialize it — this walk is done.
+                *slot = None;
+                continue;
+            };
+            let Some(parent) = commit.parent_hash else {
+                // Chain root.
+                *slot = None;
+                continue;
+            };
+            let entry = seen.entry(parent.0.clone()).or_insert(0);
+            *entry |= 1 << walk;
+            if *entry == 3 {
+                return Ok(());
+            }
+            *slot = Some(parent);
+            advanced = true;
+        }
+        if !advanced {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -725,6 +770,7 @@ mod tests {
             base_branch: "main".into(),
             base_commit: "x".into(),
             virtual_branch: "feat--abcd1234".into(),
+            mounted_branch: None,
         }
     }
 
@@ -752,6 +798,119 @@ mod tests {
             blob_hash: hash,
             mode,
         }
+    }
+
+    #[tokio::test]
+    async fn history_walk_connects_local_chains_without_network() {
+        // Branch chain b1 → m1, parent chain m2 → m1, all local. The walk must
+        // connect at m1 without touching the (unreachable) remote, after which
+        // the lazy LCA resolves to m1's manifest.
+        let tmp = TempDir::new().unwrap();
+        let repo = open_cache(&tmp);
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feat--abcd1234".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+
+        let base_manifest = repo
+            .put_manifest(vec![entry("f.txt", store(&repo, "base\n"))])
+            .unwrap();
+        let m1 = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest.clone(),
+                "t".to_string(),
+                None,
+                Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        let m2_manifest = repo
+            .put_manifest(vec![entry("f.txt", store(&repo, "trunk\n"))])
+            .unwrap();
+        let m2 = repo
+            .put_commit(
+                "main".to_string(),
+                Some(m1.clone()),
+                None,
+                m2_manifest,
+                "t".to_string(),
+                None,
+                Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        let b1_manifest = repo
+            .put_manifest(vec![entry("f.txt", store(&repo, "branch\n"))])
+            .unwrap();
+        let b1 = repo
+            .put_commit(
+                "feat--abcd1234".to_string(),
+                Some(m1.clone()),
+                None,
+                b1_manifest,
+                "t".to_string(),
+                None,
+                Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("main", &m2).unwrap();
+        repo.set_branch_head("feat--abcd1234", &b1).unwrap();
+
+        fetch_histories_until_connected(&repo, &test_cfg(), None, &b1, &m2)
+            .await
+            .unwrap();
+
+        let base = crate::commands::merge::find_lca_manifest_for_lazy_cache(
+            &repo,
+            "feat--abcd1234",
+            "main",
+            Some(&m2),
+        )
+        .unwrap();
+        assert_eq!(base.hash, base_manifest);
+    }
+
+    #[tokio::test]
+    async fn history_walk_degrades_gracefully_when_fetch_fails() {
+        // A frontier commit that isn't local and can't be fetched (remote
+        // unreachable) must stop the walk without failing the pull.
+        let tmp = TempDir::new().unwrap();
+        let repo = open_cache(&tmp);
+        repo.store_branch(&oak_core::Branch::new(
+            "feat--abcd1234".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        let manifest = repo
+            .put_manifest(vec![entry("f.txt", store(&repo, "x\n"))])
+            .unwrap();
+        let head = repo
+            .put_commit(
+                "feat--abcd1234".to_string(),
+                Some(Hash("ab".repeat(32))),
+                None,
+                manifest,
+                "t".to_string(),
+                None,
+                Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("feat--abcd1234", &head).unwrap();
+
+        let far = Hash("cd".repeat(32));
+        fetch_histories_until_connected(&repo, &test_cfg(), None, &head, &far)
+            .await
+            .unwrap();
     }
 
     #[test]

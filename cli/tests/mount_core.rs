@@ -91,6 +91,7 @@ fn seed(files: &[(&str, &[u8])], extra: &[(&str, Hash)]) -> Seed {
         base_branch: "main".into(),
         base_commit: head.as_str().to_string(),
         virtual_branch: "vb".into(),
+        mounted_branch: None,
     };
 
     Seed {

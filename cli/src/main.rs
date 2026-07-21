@@ -795,6 +795,12 @@ enum Commands {
     ///   oak mount <org>/<repo>          mount that repo at ./<repo>
     ///   oak mount <org>/<repo> <dest>   mount that repo at <dest>
     ///
+    /// By default a mount starts a fresh virtual branch off the repo's trunk.
+    /// Pass `--branch <name>` to mount an *existing* remote branch instead —
+    /// its history and files become the mount's, and `oak pull` / `oak commit`
+    /// / `oak push` inside the mount continue that branch (e.g. to resolve its
+    /// merge conflicts locally without a full clone).
+    ///
     /// Inside a mount, the normal commands (`oak status`, `oak commit`,
     /// `oak push`, …) operate on the virtual branch. Use `oak mount list` to
     /// see active mounts and `oak mount end` to tear them down.
@@ -815,6 +821,12 @@ enum Commands {
         /// Destination directory for a single `<org>/<repo>` mount.
         /// Defaults to `./<repo>`.
         dest: Option<PathBuf>,
+
+        /// Mount an existing remote branch instead of starting a fresh
+        /// virtual branch off the trunk. The mount's history and files are
+        /// the branch's, and commits/pushes inside the mount continue it.
+        #[arg(short, long)]
+        branch: Option<String>,
 
         /// Remote server URL.
         #[arg(short, long)]
@@ -1854,7 +1866,16 @@ fn main() {
             discard,
             detach,
         } => {
-            if create {
+            // A mount is pinned to its virtual branch for its whole life —
+            // there is no working tree to re-materialize, so `oak switch`
+            // can't work here. Without this check the resolver walks past the
+            // mount to some unrelated repo and fails with a misleading error
+            // (e.g. "uncommitted changes" against a clean mount).
+            if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                Err(oak_core::OakError::InvalidArgument(
+                    commands::mount::switch_unsupported_message(&dest),
+                ))
+            } else if create {
                 if detach {
                     Err(oak_core::OakError::Io(std::io::Error::other(
                         "switch -c cannot be combined with --detach",
@@ -2870,6 +2891,7 @@ fn main() {
             action,
             spec,
             dest,
+            branch,
             remote,
         } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
@@ -2970,6 +2992,10 @@ fn main() {
                     //   <repo> [dest]         → one repo in your org, at <dest>
                     //   <owner>/<repo> [dest] → one repo at <dest> (or ./<repo>)
                     match spec {
+                        None if branch.is_some() => Err(oak_core::OakError::InvalidArgument(
+                            "--branch needs a repo to mount: oak mount <org>/<repo> --branch <name> [dest]"
+                                .into(),
+                        )),
                         None => {
                             // Bare `oak mount` prints the subcommand help: a
                             // mount target must be named explicitly.
@@ -2990,7 +3016,11 @@ fn main() {
                                     let abs_dest =
                                         dest.map(|d| if d.is_absolute() { d } else { cwd.join(d) });
                                     rt.block_on(commands::mount::mount_one(
-                                        &remote, &resolved, abs_dest, &cwd,
+                                        &remote,
+                                        &resolved,
+                                        abs_dest,
+                                        &cwd,
+                                        branch.as_deref(),
                                     ))
                                 }
                                 Err(e) => Err(e),

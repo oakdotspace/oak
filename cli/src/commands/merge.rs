@@ -512,6 +512,26 @@ pub(crate) fn find_lca_manifest_with_parent(
     }
 }
 
+/// Like [`find_lca_manifest_with_parent`], but doesn't require the LCA
+/// manifest's blob *content* to be local. Mount pulls run over a lazy cache
+/// that holds blob metadata (sizes, chunk refs) without content and hydrates
+/// blobs on demand — demanding every base blob up front would force-hydrate
+/// the whole repo (and made `oak pull` in a fresh mount fail outright). The
+/// mount merge planner fetches exactly the blobs the 3-way merge needs (see
+/// `mount::pull::plan_merge`), so manifest-level resolution is enough here.
+pub(crate) fn find_lca_manifest_for_lazy_cache(
+    repo: &dyn Repository,
+    branch_a: &str,
+    branch_b: &str,
+    branch_b_head: Option<&Hash>,
+) -> Result<Manifest> {
+    match resolve_merge_base_impl(repo, branch_a, branch_b, branch_b_head, false)? {
+        MergeBaseResolution::CommonAncestor(manifest)
+        | MergeBaseResolution::DeclaredRoot(manifest) => Ok(manifest),
+        MergeBaseResolution::Unavailable(reason) => Err(reason.to_error(branch_a, branch_b)),
+    }
+}
+
 pub(crate) enum MergeBaseResolution {
     CommonAncestor(Manifest),
     DeclaredRoot(Manifest),
@@ -561,6 +581,16 @@ pub(crate) fn resolve_merge_base(
     branch_b: &str,
     branch_b_head: Option<&Hash>,
 ) -> Result<MergeBaseResolution> {
+    resolve_merge_base_impl(repo, branch_a, branch_b, branch_b_head, true)
+}
+
+fn resolve_merge_base_impl(
+    repo: &dyn Repository,
+    branch_a: &str,
+    branch_b: &str,
+    branch_b_head: Option<&Hash>,
+    require_blobs: bool,
+) -> Result<MergeBaseResolution> {
     // Collect ancestor hashes for both branches
     let a_walk = collect_ancestors(repo, branch_a)?;
     let b_walk = if let Some(head) = branch_b_head {
@@ -597,13 +627,15 @@ pub(crate) fn resolve_merge_base(
                     },
                 ));
             };
-            let missing_blobs = missing_blobs_in_manifest(repo, &manifest)?;
-            if !missing_blobs.is_empty() {
-                return Ok(MergeBaseResolution::Unavailable(
-                    MergeBaseUnavailable::IncompleteBlobData {
-                        missing: missing_blobs,
-                    },
-                ));
+            if require_blobs {
+                let missing_blobs = missing_blobs_in_manifest(repo, &manifest)?;
+                if !missing_blobs.is_empty() {
+                    return Ok(MergeBaseResolution::Unavailable(
+                        MergeBaseUnavailable::IncompleteBlobData {
+                            missing: missing_blobs,
+                        },
+                    ));
+                }
             }
             return Ok(MergeBaseResolution::CommonAncestor(manifest));
         }
@@ -2670,6 +2702,76 @@ mod tests {
             },
             blob_hash,
         )
+    }
+
+    #[test]
+    fn lazy_cache_lca_tolerates_missing_blob_content() {
+        // A mount's cache holds the base manifest's structure (trees) but not
+        // its blob content — blobs hydrate on demand. The strict resolver must
+        // refuse (a working-tree merge would read those blobs), while the
+        // lazy-cache resolver returns the manifest for the mount merge
+        // planner, which fetches only the blobs it needs.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feat".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+
+        // Base manifest references a blob whose content was never stored.
+        let unhydrated = ManifestEntry {
+            path: "lazy.txt".to_string(),
+            blob_hash: Hash("ab".repeat(32)),
+            mode: oak_core::FileMode::Regular,
+        };
+        let base_manifest_hash = repo.put_manifest(vec![unhydrated.clone()]).unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash.clone(),
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("main", &base_head).unwrap();
+
+        let (feat_entry, _) = manifest_entry(&repo, "feat.txt", "feat\n");
+        let feat_manifest_hash = repo.put_manifest(vec![unhydrated, feat_entry]).unwrap();
+        let feat_head = repo
+            .put_commit(
+                "feat".to_string(),
+                Some(base_head.clone()),
+                None,
+                feat_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head("feat", &feat_head).unwrap();
+
+        let err =
+            find_lca_manifest_with_parent(&repo, "feat", "main", Some(&base_head)).unwrap_err();
+        assert!(
+            matches!(err, OakError::IncompleteBlobData { .. }),
+            "strict resolver should refuse missing blob content, got {err}"
+        );
+
+        let manifest =
+            find_lca_manifest_for_lazy_cache(&repo, "feat", "main", Some(&base_head)).unwrap();
+        assert_eq!(manifest.hash, base_manifest_hash);
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].path, "lazy.txt");
     }
 
     #[test]

@@ -74,6 +74,53 @@ async fn resolve_branch_head_encodes_explicit_branch_path_segment() {
 }
 
 #[tokio::test]
+async fn resolve_branch_info_returns_full_record() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo/branches/feature"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "feature",
+            "description": "fix the widget",
+            "parent_branch": "main",
+            "status": "closed",
+            "created_at": "2026-04-01T00:00:00Z",
+            "head": "abc123def456"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let info = remote::resolve_branch_info(&server.uri(), "oak", "myrepo", "feature", None)
+        .await
+        .expect("should resolve branch info");
+    assert_eq!(info.name, "feature");
+    assert_eq!(info.head.as_deref(), Some("abc123def456"));
+    assert_eq!(info.parent_branch.as_deref(), Some("main"));
+    assert_eq!(info.description.as_deref(), Some("fix the widget"));
+    assert_eq!(info.status, "closed");
+}
+
+#[tokio::test]
+async fn resolve_branch_info_defaults_status_open() {
+    // Older servers omit status/description — parse leniently.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo/branches/feature"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "feature",
+            "head": "abc123def456"
+        })))
+        .mount(&server)
+        .await;
+
+    let info = remote::resolve_branch_info(&server.uri(), "oak", "myrepo", "feature", None)
+        .await
+        .expect("should resolve branch info");
+    assert_eq!(info.status, "open");
+    assert_eq!(info.description, None);
+}
+
+#[tokio::test]
 async fn resolve_branch_head_default_picks_main() {
     let server = MockServer::start().await;
 
