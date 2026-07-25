@@ -3051,6 +3051,213 @@ mod canonical_main_tests {
         );
     }
 
+    /// Local history plus a squash-merge head whose `merge_parent_hash` edge
+    /// dangles at a server-only feature-branch tip — the exact shape every
+    /// remote squash-merge leaves an existing clone in. The tip's timestamp
+    /// is parameterized so tests can seal its hash on a nanosecond clock.
+    struct MergeParentFixture {
+        feature_tip: Commit,
+        head_commit: Commit,
+    }
+
+    fn seed_dangling_merge_parent(
+        repo: &SqliteRepository,
+        feature_tip_timestamp: chrono::DateTime<chrono::Utc>,
+    ) -> MergeParentFixture {
+        // Local history: the old main head both sides fork from.
+        let old_blob = repo.put_blob(b"old\n".to_vec()).unwrap();
+        let old_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: old_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let old_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                old_manifest,
+                "tester".to_string(),
+                Some("old main".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        // Server-only: a feature-branch tip whose hash was sealed under its
+        // own branch name, reachable from main's head via merge_parent.
+        let feature_blob = repo.put_blob(b"feature\n".to_vec()).unwrap();
+        let feature_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: feature_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let feature_tip = Commit::with_timestamp(
+            "feature-x".to_string(),
+            Some(old_head.clone()),
+            None,
+            feature_manifest,
+            "<remote>".to_string(),
+            None,
+            Vec::new(),
+            feature_tip_timestamp,
+        )
+        .unwrap();
+
+        // The squash-merge head on main carrying the merge_parent edge.
+        let head_blob = repo.put_blob(b"new\n".to_vec()).unwrap();
+        let head_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: head_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let head_commit = Commit::with_timestamp(
+            "main".to_string(),
+            Some(old_head),
+            Some(feature_tip.hash.clone()),
+            head_manifest,
+            "<remote>".to_string(),
+            Some("merge feature-x".to_string()),
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+        )
+        .unwrap();
+        repo.store_commit(&head_commit).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &head_commit.hash).unwrap();
+        assert!(
+            repo.get_commit(&feature_tip.hash).unwrap().is_none(),
+            "test setup should leave the merge-parent edge dangling"
+        );
+
+        MergeParentFixture {
+            feature_tip,
+            head_commit,
+        }
+    }
+
+    async fn mount_main_head_with_commit_entries(
+        server: &MockServer,
+        head_commit: &Commit,
+        commit_entries: Vec<serde_json::Value>,
+    ) {
+        Mock::given(method("GET"))
+            .and(urlpath("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": head_commit.hash.to_string()
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": commit_entries,
+                "trees": []
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Regression for the fb-84 / fb-103 family, second acceptance rule: a
+    /// merge-parent ancestor whose hash was sealed on a nanosecond clock but
+    /// whose served timestamp round-tripped through Postgres `TIMESTAMPTZ`
+    /// (microseconds) must verify via nanosecond-tail recovery — under its
+    /// own branch name — and the stored row must carry the *recovered*
+    /// nanosecond timestamp so it is exactly self-verifying when re-read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_backfills_ns_truncated_merge_parent_ancestor() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        // Sealed with a nanosecond tail (…228) that a microsecond store drops.
+        let nano_ts = chrono::DateTime::from_timestamp(1_700_000_200, 778_307_228).unwrap();
+        let fixture = seed_dangling_merge_parent(&repo, nano_ts);
+
+        // Serve the tip the way Postgres stores it: microsecond-truncated.
+        let truncated = oak_core::truncate_to_micros(nano_ts);
+        assert_ne!(truncated, nano_ts, "fixture must actually lose precision");
+        let mut tip_entry = commit_info_json(&fixture.feature_tip);
+        tip_entry["timestamp"] = serde_json::json!(truncated.to_rfc3339());
+        mount_main_head_with_commit_entries(
+            &server,
+            &fixture.head_commit,
+            vec![commit_info_json(&fixture.head_commit), tip_entry],
+        )
+        .await;
+
+        output::begin_capture();
+        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
+            .await
+            .expect("µs-truncated merged tip must verify via ns-tail recovery");
+        let captured = output::end_capture();
+
+        assert_eq!(fetched, Some(fixture.head_commit.hash));
+        let stored = repo
+            .get_commit(&fixture.feature_tip.hash)
+            .unwrap()
+            .expect("fetch should backfill the merged feature-branch tip");
+        assert_eq!(stored.hash, fixture.feature_tip.hash);
+        assert_eq!(stored.branch_name, "feature-x");
+        assert_eq!(
+            stored.timestamp, nano_ts,
+            "stored row must carry the recovered nanosecond timestamp, not the truncated one"
+        );
+        assert!(
+            captured.contains("linked 1 ancestor commit(s) of 'main'"),
+            "expected backfill message, got {captured:?}"
+        );
+    }
+
+    /// Truncation tolerance must not swallow genuine corruption: a served
+    /// ancestor whose non-timestamp fields were tampered with still hard-fails
+    /// the fetch with the "does not reproduce its hash" integrity error.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_rejects_tampered_merge_parent_ancestor() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        let nano_ts = chrono::DateTime::from_timestamp(1_700_000_200, 778_307_228).unwrap();
+        let fixture = seed_dangling_merge_parent(&repo, nano_ts);
+
+        let truncated = oak_core::truncate_to_micros(nano_ts);
+        let mut tip_entry = commit_info_json(&fixture.feature_tip);
+        tip_entry["timestamp"] = serde_json::json!(truncated.to_rfc3339());
+        tip_entry["author"] = serde_json::json!("someone-else");
+        mount_main_head_with_commit_entries(
+            &server,
+            &fixture.head_commit,
+            vec![commit_info_json(&fixture.head_commit), tip_entry],
+        )
+        .await;
+
+        output::begin_capture();
+        let err = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
+            .await
+            .expect_err("tampered ancestor fields must abort the fetch");
+        let _ = output::end_capture();
+
+        assert!(
+            err.to_string()
+                .contains("remote ancestor commit metadata does not reproduce its hash"),
+            "expected the ancestor integrity error, got: {err}"
+        );
+        assert!(
+            repo.get_commit(&fixture.feature_tip.hash)
+                .unwrap()
+                .is_none(),
+            "a tampered ancestor must never be stored"
+        );
+    }
+
     /// A server that omits `branch_name` can't prove which name the ancestor
     /// hash was sealed under; the backfill must leave the gap (reported as
     /// incomplete) rather than guess a name and hard-fail verification.
