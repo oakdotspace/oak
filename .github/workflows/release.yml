@@ -56,11 +56,40 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # MECHANICAL FREEZE — not a probe. The server's B1 deploy retires the
+  # legacy release-write endpoint PERMANENTLY (the follow-up staging deploy
+  # keeps returning 410 there), so this pipeline can never succeed again once
+  # B1 is live: a capability probe would just discover that after a
+  # 30-minute build, and publishing GitHub first (as this workflow does)
+  # would still split the channels before the sync failed. The honest state
+  # is a hard freeze at dispatch. Dry runs stay allowed — they build, sign,
+  # and upload a workflow artifact but publish nothing, which is harmless
+  # and keeps CI-side build verification alive during the migration.
+  # The Makefile's upload-release guard (fail-closed HTTP handling +
+  # release_writes_retired recognition) remains as defense-in-depth for
+  # manual `make upload-release` / `make release-all` paths.
+  freeze:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refuse legacy stable release dispatch
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            echo "Dry run — build/sign only, nothing published; allowed during the freeze."
+            exit 0
+          fi
+          echo "::error::The legacy release pipeline is retired (server release writes migrating to the staging protocol). Do not dispatch. The staging-capable workflow replaces this file when the migration completes."
+          exit 1
+
   cli:
+    needs: freeze
     uses: ./.github/workflows/_build-cli.yml
     secrets: inherit
 
   app:
+    needs: freeze
     uses: ./.github/workflows/_build-macos-app.yml
     with:
       artifact-name: oak-mounter-app

@@ -53,7 +53,7 @@ NOTARY_PROFILE ?= oak-notary
 VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/[" ]/,"");split($$0,a,"=");print a[2];exit}' Cargo.toml)
 
 .PHONY: build install test fmt lint check ci macos-app \
-        release-proof \
+        release-proof test-upload-guard \
         build-release-all build-release-macos build-release-linux \
         build-release-windows \
         sign-release notarize-mac \
@@ -123,6 +123,14 @@ ci:
 # dry-run-published after that same core version is visible on crates.io.
 release-proof:
 	@CARGO="$(CARGO)" MINISIGN="$(MINISIGN)" MINISIGN_SECKEY="$(MINISIGN_SECKEY)" MINISIGN_PASSWORD="$(MINISIGN_PASSWORD)" REQUIRE_RELEASE_SIGNING="$(REQUIRE_RELEASE_SIGNING)" scripts/release-proof.sh
+
+# Regression tests for the upload-release fail-closed guard: any HTTP error or
+# network failure aborts the loop on the FIRST failing platform (no later
+# uploads, no "Upload complete!"), the server body is surfaced, the B1
+# blackout error_code (release_writes_retired) gets its dedicated message, and
+# the admin secret never appears in output. Stub HTTP server; no network.
+test-upload-guard:
+	@bash scripts/tests/upload-guard-test.sh
 
 # ----------------------------------------------------------------------------
 # Release binaries
@@ -278,6 +286,11 @@ notarize-mac:
 # Usage: make upload-release VERSION=v0.94.0 OAK_URL=https://oak.space OAK_ADMIN_API_KEY=your-key
 # Set REQUIRE_MOUNTER=1 to fail (instead of warn) when target/releases/OakMount.zip
 # is absent — CI passes it when the macOS app job actually built the zip.
+# Fails closed: every upload checks the HTTP status, so any 4xx/5xx aborts the
+# target instead of printing an error body and continuing (a partial sync can
+# never look like success). A response carrying error_code
+# release_writes_retired (the server's release-write blackout while the
+# staging-capable deploy rolls out) gets its own message.
 upload-release:
 	@if [ -z "$(VERSION)" ]; then echo "VERSION is required. Usage: make upload-release VERSION=v0.94.0"; exit 1; fi
 	@if [ -z "$(OAK_ADMIN_API_KEY)" ]; then echo "OAK_ADMIN_API_KEY is required"; exit 1; fi
@@ -290,13 +303,21 @@ upload-release:
 			sig_arg=""; \
 			if [ -f "$$binary.minisig" ]; then sig_arg="-F minisig=@$$binary.minisig"; \
 			else echo "Error: $$binary.minisig not found — 'oak upgrade' will refuse unsigned release binaries."; exit 1; fi; \
-			curl -X POST "$$OAK_URL/api/releases" \
+			body=$$(mktemp); \
+			code=$$(curl -sS -o "$$body" -w '%{http_code}' -X POST "$$OAK_URL/api/releases" \
 				-H "Authorization: Bearer $(OAK_ADMIN_API_KEY)" \
 				-F "version=$(VERSION)" \
 				-F "platform=$$platform" \
 				$$sig_arg \
-				-F "binary=@$$binary"; \
-			echo ""; \
+				-F "binary=@$$binary"); \
+			case "$$code" in \
+				2??) cat "$$body"; echo ""; rm -f "$$body";; \
+				*) if grep -q '"error_code"[^}]*"release_writes_retired"' "$$body" 2>/dev/null; then \
+					echo "Error: release writes are retired on the server (HTTP $$code) — publishing requires the staging-capable deploy."; \
+				else \
+					echo "Error: upload of $$platform failed (HTTP $$code) — aborting so a partial sync can't pass for a release. Server said:"; cat "$$body"; echo ""; \
+				fi; rm -f "$$body"; exit 1;; \
+			esac; \
 		else \
 			echo "Error: $$binary not found"; \
 			exit 1; \
@@ -309,13 +330,21 @@ upload-release:
 		sig_arg=""; \
 		if [ -f "$$mounter.minisig" ]; then sig_arg="-F minisig=@$$mounter.minisig"; \
 		else echo "Error: $$mounter.minisig not found — first-run 'oak mount' installs will refuse unsigned app zips."; exit 1; fi; \
-		curl -X POST "$$OAK_URL/api/releases" \
+		body=$$(mktemp); \
+		code=$$(curl -sS -o "$$body" -w '%{http_code}' -X POST "$$OAK_URL/api/releases" \
 			-H "Authorization: Bearer $(OAK_ADMIN_API_KEY)" \
 			-F "version=$(VERSION)" \
 			-F "platform=darwin-mounter" \
 			$$sig_arg \
-			-F "binary=@$$mounter"; \
-		echo ""; \
+			-F "binary=@$$mounter"); \
+		case "$$code" in \
+			2??) cat "$$body"; echo ""; rm -f "$$body";; \
+			*) if grep -q '"error_code"[^}]*"release_writes_retired"' "$$body" 2>/dev/null; then \
+				echo "Error: release writes are retired on the server (HTTP $$code) — publishing requires the staging-capable deploy."; \
+			else \
+				echo "Error: upload of darwin-mounter failed (HTTP $$code) — aborting so a partial sync can't pass for a release. Server said:"; cat "$$body"; echo ""; \
+			fi; rm -f "$$body"; exit 1;; \
+		esac; \
 	elif [ -n "$(REQUIRE_MOUNTER)" ]; then \
 		echo "::error::target/releases/OakMount.zip is missing but the app build succeeded — refusing to publish a release without the darwin-mounter asset ('oak mount' first-run install and install.sh depend on it)"; \
 		exit 1; \
