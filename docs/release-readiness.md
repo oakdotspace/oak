@@ -28,8 +28,14 @@ MINISIGN_PASSWORD=... \
 make release-proof
 ```
 
+The signing smoke also proves KEY AGREEMENT: the smoke signature must verify
+against the `RELEASE_PUBKEY` baked into `cli/src/commands/upgrade.rs`
+(extracted from source as the single source of truth). A seckey that signs
+fine but is the wrong keypair fails the proof — artifacts it signed would be
+refused by `oak upgrade` and first-run `oak mount` installs.
+
 Without `REQUIRE_RELEASE_SIGNING=1`, the proof warns and skips the signing
-smoke when no key is available. Release CI still fails closed: `release.yml`
+smoke when no key is available. Release CI still fails closed: `release-staging.yml`
 requires `MINISIGN_SECKEY`, signs every client-installed artifact, and uploads
 the signed bundle as a workflow artifact on dry runs.
 

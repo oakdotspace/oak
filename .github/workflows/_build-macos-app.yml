@@ -33,6 +33,9 @@ on:
       built:
         description: "'true' when a signed app artifact was produced"
         value: ${{ jobs.app.outputs.built }}
+      notarized:
+        description: "'true' when the built app was notarized and stapled (stable releases require this; canary tolerates un-notarized builds)"
+        value: ${{ jobs.app.outputs.notarized }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,6 +45,7 @@ jobs:
     runs-on: macos-latest
     outputs:
       built: ${{ steps.gate.outputs.ready }}
+      notarized: ${{ steps.notarize.outputs.notarized }}
     env:
       MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
     steps:
@@ -174,6 +178,7 @@ jobs:
       # same way the cert gate degrades to CLI-only. So this needs every notary
       # secret set to actually notarize.
       - name: Notarize and staple
+        id: notarize
         if: ${{ steps.gate.outputs.ready == 'true' }}
         env:
           MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
@@ -188,7 +193,8 @@ jobs:
           [ -n "${MACOS_NOTARY_KEY_ID:-}" ]     || missing="$missing MACOS_NOTARY_KEY_ID"
           [ -n "${MACOS_NOTARY_ISSUER_ID:-}" ]  || missing="$missing MACOS_NOTARY_ISSUER_ID"
           if [ -n "$missing" ]; then
-            echo "::warning::Notary secrets not configured ($missing) — shipping the signed but UN-NOTARIZED app. Downloaders will hit Gatekeeper's 'Apple cannot check it' prompt. Add the App Store Connect API key secrets to notarize."
+            echo "::warning::Notary secrets not configured ($missing) — shipping the signed but UN-NOTARIZED app. Downloaders will hit Gatekeeper's 'Apple cannot check it' prompt. Add the App Store Connect API key secrets to notarize. Stable releases (release-staging.yml) fail closed on this; canary tolerates it."
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -223,6 +229,7 @@ jobs:
           xcrun stapler staple "$APP"
           xcrun stapler validate "$APP"
           rm -f "$KEY" "$SUBMIT_ZIP"
+          echo "notarized=true" >> "$GITHUB_OUTPUT"
           echo "Notarized and stapled."
 
       - name: Zip the app

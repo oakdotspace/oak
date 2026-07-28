@@ -7,11 +7,23 @@ name: Build CLI binaries
 # `build-release-linux` / `build-release-windows`. Uploads three artifacts the
 # caller collects: `oak-darwin`, `oak-linux`, and `oak-windows`.
 #
-# Called by release.yml (stable) and canary.yml (canary) with `secrets:
+# Called by release-staging.yml (stable) and canary.yml (canary) with `secrets:
 # inherit`. macOS binaries are Developer-ID-signed when the cert secret is
-# present; otherwise they're left ad-hoc signed (the Makefile tolerates this).
+# present. Without it: with `require-signing: true` (stable, non-dry-run
+# releases) the job FAILS — ad-hoc-signed darwin binaries must never reach a
+# stable release; with the default `require-signing: false` (canary, dry
+# runs) they're left ad-hoc signed with a warning (the Makefile tolerates
+# this). require-signing also asserts, post-build, that both darwin binaries
+# actually carry a Developer ID signature — catching a cert that imported
+# but failed to resolve.
 on:
   workflow_call:
+    inputs:
+      require-signing:
+        description: "Fail unless both darwin binaries end up Developer-ID-signed (stable releases). Default false keeps the ad-hoc warning path (canary, dry runs)."
+        required: false
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,6 +36,15 @@ jobs:
       MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
     steps:
       - uses: actions/checkout@v6
+
+      # Fail BEFORE the (long) build when signing is required but the cert
+      # secret is absent — a stable release must never ship ad-hoc-signed
+      # darwin binaries.
+      - name: Require Developer ID cert (stable release)
+        if: ${{ inputs.require-signing && env.MACOS_CERT_P12_BASE64 == '' }}
+        run: |
+          echo "::error::MACOS_CERT_P12_BASE64 is not configured but this build requires Developer-ID signing (stable, non-dry-run release). Configure the signing secrets, or use dry_run for an ad-hoc-signed smoke build."
+          exit 1
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -65,6 +86,23 @@ jobs:
           else
             make build-release-macos
           fi
+
+      # Belt-and-braces for require-signing: assert the binaries that will be
+      # uploaded actually carry a Developer ID signature. Catches the
+      # cert-present-but-identity-unresolved case, where the Makefile's
+      # codesign step can degrade to a warning.
+      - name: Verify Developer ID signatures (stable release)
+        if: ${{ inputs.require-signing }}
+        run: |
+          set -euo pipefail
+          for b in oak-darwin-arm64 oak-darwin-x86_64; do
+            if ! codesign --display --verbose=2 "target/releases/$b" 2>&1 | grep -q "Authority=Developer ID Application"; then
+              echo "::error::target/releases/$b is not Developer-ID signed (ad-hoc or unsigned) — stable releases must ship Developer-ID-signed darwin binaries."
+              codesign --display --verbose=2 "target/releases/$b" || true
+              exit 1
+            fi
+          done
+          echo "Both darwin binaries are Developer-ID signed."
 
       - uses: actions/upload-artifact@v7
         with:

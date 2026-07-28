@@ -53,11 +53,12 @@ NOTARY_PROFILE ?= oak-notary
 VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/[" ]/,"");split($$0,a,"=");print a[2];exit}' Cargo.toml)
 
 .PHONY: build install test fmt lint check ci macos-app \
-        release-proof test-upload-guard \
+        release-proof test-release-scripts \
         build-release-all build-release-macos build-release-linux \
         build-release-windows \
         sign-release notarize-mac \
-        upload-release release-all
+        upload-release promote-release release-preflight-artifacts \
+        release-publish release-all
 
 # ----------------------------------------------------------------------------
 # Local build / install
@@ -124,13 +125,14 @@ ci:
 release-proof:
 	@CARGO="$(CARGO)" MINISIGN="$(MINISIGN)" MINISIGN_SECKEY="$(MINISIGN_SECKEY)" MINISIGN_PASSWORD="$(MINISIGN_PASSWORD)" REQUIRE_RELEASE_SIGNING="$(REQUIRE_RELEASE_SIGNING)" scripts/release-proof.sh
 
-# Regression tests for the upload-release fail-closed guard: any HTTP error or
-# network failure aborts the loop on the FIRST failing platform (no later
-# uploads, no "Upload complete!"), the server body is surfaced, the B1
-# blackout error_code (release_writes_retired) gets its dedicated message, and
-# the admin secret never appears in output. Stub HTTP server; no network.
-test-upload-guard:
-	@bash scripts/tests/upload-guard-test.sh
+# Regression tests for the release pipeline's shell layer: the strict shared
+# promotion predicate (scripts/release-state.sh, incl. the promoted_at
+# type/format matrix), upload-release's staging-protocol rollback handling
+# (404/410 + release_writes_retired) against a stub server, promote-release's
+# CAS hash-map construction, and the post-promotion confirmation gate.
+# No network; nothing real is staged or promoted. Needs jq + python3.
+test-release-scripts:
+	@bash scripts/tests/release-state-test.sh
 
 # ----------------------------------------------------------------------------
 # Release binaries
@@ -154,8 +156,17 @@ test-upload-guard:
 # without libfuse is only supported on Linux" — so the darwin and linux halves
 # must each run on their own native host. build-release-macos must run on macOS;
 # build-release-linux must run on Linux. The GitHub Actions release workflow
-# (.github/workflows/release.yml) does exactly this, one job per OS.
-build-release-all: build-release-macos build-release-linux sign-release
+# (.github/workflows/release-staging.yml) does exactly this, one job per OS.
+# Ordering is encoded in the RECIPE BODY, not a prerequisite list: recipe
+# lines run sequentially even under `make -j` (prerequisite siblings do NOT —
+# parallel make is free to run them concurrently, which previously let
+# sign-release race the builds and could sign/ship a stale target/releases/).
+# The sub-makes inherit the jobserver, so each step still parallelizes
+# INTERNALLY; only the cross-step boundaries are serialized.
+build-release-all:
+	@$(MAKE) build-release-macos
+	@$(MAKE) build-release-linux
+	@$(MAKE) sign-release
 	@echo "Release binaries built in target/releases/"
 	@ls -la target/releases/
 
@@ -284,75 +295,210 @@ notarize-mac:
 
 # Upload signed release artifacts to the Oak server.
 # Usage: make upload-release VERSION=v0.94.0 OAK_URL=https://oak.space OAK_ADMIN_API_KEY=your-key
+# Fails closed: every curl uses --fail-with-body (curl >= 7.76), so an HTTP
+# 4xx/5xx from /api/releases aborts the target (after printing the error body)
+# instead of letting a partial sync look like success.
 # Set REQUIRE_MOUNTER=1 to fail (instead of warn) when target/releases/OakMount.zip
 # is absent — CI passes it when the macOS app job actually built the zip.
-# Fails closed: every upload checks the HTTP status, so any 4xx/5xx aborts the
-# target instead of printing an error body and continuing (a partial sync can
-# never look like success). A response carrying error_code
-# release_writes_retired (the server's release-write blackout while the
-# staging-capable deploy rolls out) gets its own message.
+# The canonical platform set of a stable release — the SINGLE definition the
+# upload and promote targets derive from. A promotion naming anything other
+# than exactly these six is refused before any request is made.
+RELEASE_PLATFORMS := darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64 windows-x86_64 darwin-mounter
+RELEASE_CLI_PLATFORMS := $(filter-out darwin-mounter,$(RELEASE_PLATFORMS))
+
+# Uploads only STAGE assets: nothing becomes selectable by install.sh or
+# `oak upgrade`'s `latest` resolution until a separate `make promote-release`.
+# Staging is content-addressed server-side and re-uploads are allowed, so a
+# failed or partial upload is always safe to re-run. Verify the staged assets
+# (the version-pinned GETs serve staged releases exactly for this purpose)
+# BEFORE promoting — release CI does this byte-level between the two targets.
+# Uses the STAGING endpoint POST /api/releases/stage (oakspace changeset B2):
+# any pre-B2 or rolled-back server 404s it, so an upload to a server that
+# would silently promote platform-by-platform fails STRUCTURALLY here — this
+# endpoint response, not the workflow's advisory pre-build probe, is the
+# actual guard.
 upload-release:
 	@if [ -z "$(VERSION)" ]; then echo "VERSION is required. Usage: make upload-release VERSION=v0.94.0"; exit 1; fi
 	@if [ -z "$(OAK_ADMIN_API_KEY)" ]; then echo "OAK_ADMIN_API_KEY is required"; exit 1; fi
+	@command -v jq >/dev/null || { echo "Error: jq is required for upload-release (already_promoted attestation adoption)."; exit 1; }
 	@OAK_URL=$${OAK_URL:-https://oak.space}; \
-	for platform in darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64 windows-x86_64; do \
+	stage_body=$$(mktemp); \
+	rm -f target/releases/stage-attestations.json; \
+	stage_one() { \
+		platform="$$1"; binary="$$2"; \
+		echo "Staging $$platform..."; \
+		if [ ! -f "$$binary.minisig" ]; then echo "Error: $$binary.minisig not found — clients refuse unsigned release artifacts."; exit 1; fi; \
+		code=$$(curl -sS -o "$$stage_body" -w '%{http_code}' -X POST "$$OAK_URL/api/releases/stage" \
+			-H "Authorization: Bearer $(OAK_ADMIN_API_KEY)" \
+			-F "version=$(VERSION)" \
+			-F "platform=$$platform" \
+			-F "minisig=@$$binary.minisig" \
+			-F "binary=@$$binary"); \
+		case "$$code" in \
+			2??) cat "$$stage_body"; echo ""; \
+				if jq -e '.already_promoted == true' "$$stage_body" >/dev/null 2>&1; then \
+					as=$$(jq -r '.sha256 // empty' "$$stage_body"); \
+					am=$$(jq -r '.minisig_sha256 // empty' "$$stage_body"); \
+					if [ -n "$$as" ] && [ -n "$$am" ]; then \
+						[ -f target/releases/stage-attestations.json ] || printf '{}' > target/releases/stage-attestations.json; \
+						jq --arg p "$$platform" --arg s "$$as" --arg m "$$am" \
+							'.[$$p] = {sha256: $$s, minisig_sha256: $$m}' \
+							target/releases/stage-attestations.json > target/releases/stage-attestations.json.tmp \
+							&& mv target/releases/stage-attestations.json.tmp target/releases/stage-attestations.json || exit 1; \
+						echo "note: $$platform is already promoted — adopted the server's STORED attestation for the promote payload (a re-signed local minisig hashes differently and would CAS-mismatch)."; \
+					fi; \
+				fi;; \
+			*) if grep -q '"error_code"[^}]*"release_writes_retired"' "$$stage_body" 2>/dev/null; then \
+				echo "Error: POST $$OAK_URL/api/releases/stage returned HTTP $$code with error_code release_writes_retired — server does not speak the staging protocol (rolled back?). B1 is unconditionally read-only for releases; deploy oakspace changeset B2 and re-run."; exit 1; \
+			elif [ "$$code" = "404" ] || [ "$$code" = "410" ]; then \
+				echo "Error: POST $$OAK_URL/api/releases/stage returned HTTP $$code — server does not speak the staging protocol (rolled back?). Refusing any legacy fallback; deploy oakspace changeset B2 (after B1) and re-run."; exit 1; \
+			else \
+				echo "Error: staging $$platform failed (HTTP $$code) — aborting so a partial sync can't pass for a release. Server said:"; cat "$$stage_body"; echo ""; exit 1; \
+			fi;; \
+		esac; \
+	}; \
+	for platform in $(RELEASE_CLI_PLATFORMS); do \
 		binary="target/releases/oak-$$platform"; \
 		case "$$platform" in windows-*) binary="$$binary.exe";; esac; \
 		if [ -f "$$binary" ]; then \
-			echo "Uploading $$platform..."; \
-			sig_arg=""; \
-			if [ -f "$$binary.minisig" ]; then sig_arg="-F minisig=@$$binary.minisig"; \
-			else echo "Error: $$binary.minisig not found — 'oak upgrade' will refuse unsigned release binaries."; exit 1; fi; \
-			body=$$(mktemp); \
-			code=$$(curl -sS -o "$$body" -w '%{http_code}' -X POST "$$OAK_URL/api/releases" \
-				-H "Authorization: Bearer $(OAK_ADMIN_API_KEY)" \
-				-F "version=$(VERSION)" \
-				-F "platform=$$platform" \
-				$$sig_arg \
-				-F "binary=@$$binary"); \
-			case "$$code" in \
-				2??) cat "$$body"; echo ""; rm -f "$$body";; \
-				*) if grep -q '"error_code"[^}]*"release_writes_retired"' "$$body" 2>/dev/null; then \
-					echo "Error: release writes are retired on the server (HTTP $$code) — publishing requires the staging-capable deploy."; \
-				else \
-					echo "Error: upload of $$platform failed (HTTP $$code) — aborting so a partial sync can't pass for a release. Server said:"; cat "$$body"; echo ""; \
-				fi; rm -f "$$body"; exit 1;; \
-			esac; \
+			stage_one "$$platform" "$$binary"; \
 		else \
 			echo "Error: $$binary not found"; \
 			exit 1; \
 		fi; \
-	done
-	@OAK_URL=$${OAK_URL:-https://oak.space}; \
+	done; \
 	mounter="target/releases/OakMount.zip"; \
 	if [ -f "$$mounter" ]; then \
-		echo "Uploading darwin-mounter (Oak Mount.app)..."; \
-		sig_arg=""; \
-		if [ -f "$$mounter.minisig" ]; then sig_arg="-F minisig=@$$mounter.minisig"; \
-		else echo "Error: $$mounter.minisig not found — first-run 'oak mount' installs will refuse unsigned app zips."; exit 1; fi; \
-		body=$$(mktemp); \
-		code=$$(curl -sS -o "$$body" -w '%{http_code}' -X POST "$$OAK_URL/api/releases" \
-			-H "Authorization: Bearer $(OAK_ADMIN_API_KEY)" \
-			-F "version=$(VERSION)" \
-			-F "platform=darwin-mounter" \
-			$$sig_arg \
-			-F "binary=@$$mounter"); \
-		case "$$code" in \
-			2??) cat "$$body"; echo ""; rm -f "$$body";; \
-			*) if grep -q '"error_code"[^}]*"release_writes_retired"' "$$body" 2>/dev/null; then \
-				echo "Error: release writes are retired on the server (HTTP $$code) — publishing requires the staging-capable deploy."; \
-			else \
-				echo "Error: upload of darwin-mounter failed (HTTP $$code) — aborting so a partial sync can't pass for a release. Server said:"; cat "$$body"; echo ""; \
-			fi; rm -f "$$body"; exit 1;; \
-		esac; \
+		stage_one "darwin-mounter" "$$mounter"; \
 	elif [ -n "$(REQUIRE_MOUNTER)" ]; then \
 		echo "::error::target/releases/OakMount.zip is missing but the app build succeeded — refusing to publish a release without the darwin-mounter asset ('oak mount' first-run install and install.sh depend on it)"; \
 		exit 1; \
 	else \
 		echo "::warning::no target/releases/OakMount.zip — skipping the darwin-mounter upload; 'oak mount' first-run install and install.sh won't find the Oak Mount app for $(VERSION)"; \
-	fi
-	@echo "Upload complete!"
+	fi; \
+	rm -f "$$stage_body"
+	@echo "Upload complete — $(VERSION) is STAGED, not yet selectable. Verify the staged assets, then run: make promote-release VERSION=$(VERSION) OAK_ADMIN_API_KEY=..."
 
-# Build and upload everything.
+# Promote a fully staged release: POST /api/releases/$(VERSION)/promote with a
+# HASH MAP body — {"platforms": {"<slug>": {"sha256": "...",
+# "minisig_sha256": "..."}}} — which the server CAS-compares against the
+# staged bytes inside its locked transaction and, only on an exact match for
+# the exact platform set, atomically marks the release promoted. Only
+# promoted releases are selectable by install.sh and `oak upgrade`'s `latest`
+# resolution. Promote is IDEMPOTENT: re-promoting an already-promoted version
+# with an identical map returns 200 (already_promoted); a mismatch is a 409
+# carrying the server's platform/expected/actual detail (surfaced verbatim).
+# PROMOTE_PAYLOAD=<file> posts that JSON verbatim — the release workflow
+# passes the payload its VERIFICATION step wrote, so the promoted hashes are
+# exactly the verified ones. Without it, the map is computed from
+# target/releases/ (the local `make release-all` path; requires jq). Run only
+# AFTER verifying the staged assets — promotion is the moment $(VERSION)
+# becomes publicly selectable. (Server side: oakspace changesets A/B1/B2 must
+# be deployed — the release workflow's preflight probes are advisory; the
+# staging/promote endpoints themselves are the guard.)
+promote-release:
+	@if [ -z "$(VERSION)" ]; then echo "VERSION is required. Usage: make promote-release VERSION=v0.94.0"; exit 1; fi
+	@if [ -z "$(OAK_ADMIN_API_KEY)" ]; then echo "OAK_ADMIN_API_KEY is required"; exit 1; fi
+	@OAK_URL=$${OAK_URL:-https://oak.space}; \
+	command -v jq >/dev/null || { echo "Error: jq is required for promote-release (payload validation and construction)."; exit 1; }; \
+	payload="$(PROMOTE_PAYLOAD)"; \
+	if [ -n "$$payload" ]; then \
+		[ -s "$$payload" ] || { echo "Error: PROMOTE_PAYLOAD '$$payload' is missing or empty."; exit 1; }; \
+	else \
+		payload="target/releases/promote-payload.json"; \
+		printf '{"platforms":{}}' > "$$payload"; \
+		for platform in $(RELEASE_PLATFORMS); do \
+			case "$$platform" in \
+				darwin-mounter) binary="target/releases/OakMount.zip";; \
+				windows-x86_64) binary="target/releases/oak-windows-x86_64.exe";; \
+				*) binary="target/releases/oak-$$platform";; \
+			esac; \
+			[ -f "$$binary" ] || { echo "Error: $$binary not found — a promotion covers exactly the canonical six platforms ($(RELEASE_PLATFORMS)); cannot compute the $$platform hash."; exit 1; }; \
+			[ -f "$$binary.minisig" ] || { echo "Error: $$binary.minisig not found — cannot compute its promote hash."; exit 1; }; \
+			bsha=$$(shasum -a 256 "$$binary" | awk '{print $$1}'); \
+			msha=$$(shasum -a 256 "$$binary.minisig" | awk '{print $$1}'); \
+			if [ -f target/releases/stage-attestations.json ]; then \
+				aas=$$(jq -r --arg p "$$platform" '.[$$p].sha256 // empty' target/releases/stage-attestations.json); \
+				aam=$$(jq -r --arg p "$$platform" '.[$$p].minisig_sha256 // empty' target/releases/stage-attestations.json); \
+				if [ -n "$$aas" ] && [ -n "$$aam" ]; then \
+					bsha=$$aas; msha=$$aam; \
+					echo "note: using the server's STORED attestation for $$platform (already promoted at stage time; the local re-signed minisig would CAS-mismatch)."; \
+				fi; \
+			fi; \
+			jq --arg p "$$platform" --arg s "$$bsha" --arg m "$$msha" \
+				'.platforms[$$p] = {sha256: $$s, minisig_sha256: $$m}' "$$payload" > "$$payload.tmp" \
+				&& mv "$$payload.tmp" "$$payload" || exit 1; \
+		done; \
+	fi; \
+	jq -e '.platforms | type == "object"' "$$payload" >/dev/null 2>&1 \
+		|| { echo "Error: refusing to POST promote — payload is not valid JSON with a platforms map:"; cat "$$payload"; echo ""; exit 1; }; \
+	canon=$$(printf '%s\n' $(RELEASE_PLATFORMS) | jq -R . | jq -sc 'sort'); \
+	keys=$$(jq -c '.platforms | keys | sort' "$$payload"); \
+	if [ "$$keys" != "$$canon" ]; then \
+		missing=$$(jq -rn --argjson c "$$canon" --argjson k "$$keys" '($$c - $$k) | join(" ")'); \
+		extra=$$(jq -rn --argjson c "$$canon" --argjson k "$$keys" '($$k - $$c) | join(" ")'); \
+		echo "Error: refusing to POST promote — payload platform keys are not exactly the canonical six."; \
+		if [ -n "$$missing" ]; then echo "  missing: $$missing"; fi; \
+		if [ -n "$$extra" ]; then echo "  extra: $$extra"; fi; \
+		exit 1; \
+	fi; \
+	echo "Promoting $(VERSION) with hash map (canonical six validated):"; cat "$$payload"; echo ""; \
+	body=$$(mktemp); \
+	code=$$(curl -sS -o "$$body" -w '%{http_code}' -X POST "$$OAK_URL/api/releases/$(VERSION)/promote" \
+		-H "Authorization: Bearer $(OAK_ADMIN_API_KEY)" \
+		-H "Content-Type: application/json" \
+		--data-binary @"$$payload"); \
+	case "$$code" in \
+		200) cat "$$body"; echo ""; rm -f "$$body";; \
+		409) echo "Error: promote of $(VERSION) rejected with 409 (CAS mismatch: staged bytes differ from the verified hashes, or the platform set is wrong). Server detail:"; cat "$$body"; echo ""; rm -f "$$body"; exit 1;; \
+		404|410) echo "Error: POST $$OAK_URL/api/releases/$(VERSION)/promote returned HTTP $$code — server does not speak the staging protocol (rolled back?). Deploy oakspace changeset B2 (after B1) and re-run."; rm -f "$$body"; exit 1;; \
+		*) echo "Error: promote of $(VERSION) failed (HTTP $$code) — the release stays staged and unselectable. Server said:"; cat "$$body"; echo ""; rm -f "$$body"; exit 1;; \
+	esac
+	@echo "Promote complete — $(VERSION) is now selectable."
+
+# Zero-request preflight: ALL SIX artifacts and their minisign signatures
+# must exist on disk BEFORE the first staging request is made — a missing
+# mounter must fail here, with zero requests sent, not after five CLI
+# platforms have already staged.
+release-preflight-artifacts:
+	@missing=""; \
+	for platform in $(RELEASE_PLATFORMS); do \
+		case "$$platform" in \
+			darwin-mounter) binary="target/releases/OakMount.zip";; \
+			windows-x86_64) binary="target/releases/oak-windows-x86_64.exe";; \
+			*) binary="target/releases/oak-$$platform";; \
+		esac; \
+		[ -f "$$binary" ] || missing="$$missing $$binary"; \
+		[ -f "$$binary.minisig" ] || missing="$$missing $$binary.minisig"; \
+	done; \
+	if [ -n "$$missing" ]; then \
+		echo "Error: release preflight failed — missing artifact(s) before any staging request was made:$$missing"; \
+		echo "A release covers exactly the canonical six platforms ($(RELEASE_PLATFORMS)); build/sign everything first."; \
+		exit 1; \
+	fi; \
+	echo "Release preflight OK: all six artifacts + signatures present."
+
+# The publish half of release-all — preflight, stage, promote — split out so
+# it can be exercised end-to-end against a stub server without building.
+# Sequenced in the recipe body (safe under `make -j`; see build-release-all).
+release-publish:
+	@$(MAKE) release-preflight-artifacts
+	@$(MAKE) upload-release REQUIRE_MOUNTER=1
+	@$(MAKE) promote-release
+
+# Build, stage, and promote everything. Requires the FULL canonical six:
+# release-preflight-artifacts fails with ZERO requests made when anything is
+# missing, the staging leg forces REQUIRE_MOUNTER, and promote-release
+# refuses any payload that is not exactly the six platforms. Sequenced in
+# the recipe body — under `make -j` a prerequisite list (the previous shape,
+# `release-all: build-release-all release-publish`) lets parallel make start
+# preflight/staging while builds and signing still run, staging whatever
+# stale bytes sit in target/releases/; recipe lines cannot be reordered.
+# NOTE: this local path promotes immediately after staging with no
+# independent verification pass between — the release workflow (release-staging.yml)
+# is the recommended route; it byte-verifies every staged asset against the
+# build before promoting.
 # Usage: make release-all VERSION=v0.94.0 OAK_ADMIN_API_KEY=your-key
-release-all: build-release-all upload-release
+release-all:
+	@$(MAKE) build-release-all
+	@$(MAKE) release-publish
