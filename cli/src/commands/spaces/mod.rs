@@ -156,7 +156,7 @@ pub async fn new(spec: &str, dest: Option<&Path>, cwd: &Path, remote_url: &str) 
         Ok(repos) if !repos.is_empty() => {
             output::info(&format!("{} repo(s) in {org}:", repos.len()));
             for repo in &repos {
-                println!("  {org}/{repo}");
+                output::print_line(&format!("  {org}/{repo}"));
             }
         }
         Ok(_) => output::info(&format!(
@@ -168,7 +168,7 @@ pub async fn new(spec: &str, dest: Option<&Path>, cwd: &Path, remote_url: &str) 
     }
 
     output::info("Next: open a coding agent here. It will list the org's repos with:");
-    println!("  oak space repos");
+    output::print_line("  oak space repos");
     output::info("and mount the one(s) a task needs — see AGENTS.md in the new space.");
     Ok(())
 }
@@ -198,10 +198,10 @@ pub async fn repos(org: Option<&str>, cwd: &Path, remote_url: &str) -> Result<()
 
     output::info(&format!("{} repo(s) in {org}:", repos.len()));
     for repo in &repos {
-        println!("  {org}/{repo}");
+        output::print_line(&format!("  {org}/{repo}"));
     }
     output::info("Mount one into a task with:");
-    println!("  oak mount {org}/<repo> ./<task-slug>/<repo>");
+    output::print_line(&format!("  oak mount {org}/<repo> ./<task-slug>/<repo>"));
     Ok(())
 }
 

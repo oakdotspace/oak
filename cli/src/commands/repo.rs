@@ -75,7 +75,7 @@ pub async fn list(remote: &str, sort: &str) -> Result<()> {
     }
 
     output::info("Repositories:");
-    println!();
+    output::print_line("");
 
     for repo in list.repos {
         let desc = repo.description.unwrap_or_default();
@@ -90,9 +90,9 @@ pub async fn list(remote: &str, sort: &str) -> Result<()> {
             .unwrap_or_default();
 
         if desc.is_empty() {
-            println!("  {}{}{}", repo.name, head, updated);
+            output::print_line(&format!("  {}{}{}", repo.name, head, updated));
         } else {
-            println!("  {}{} - {}{}", repo.name, head, desc, updated);
+            output::print_line(&format!("  {}{} - {}{}", repo.name, head, desc, updated));
         }
     }
 
@@ -916,7 +916,7 @@ pub async fn delete(remote: &str, spec: &str, force: bool) -> Result<()> {
         ));
         output::warning("This action CANNOT be undone!");
         output::warning("All commits, history, and data will be permanently destroyed.");
-        println!();
+        output::print_line("");
 
         // First confirmation
         let confirm1 = Confirm::new()
@@ -931,7 +931,7 @@ pub async fn delete(remote: &str, spec: &str, force: bool) -> Result<()> {
         }
 
         // Second confirmation - type the repo name
-        println!();
+        output::print_line("");
         output::warning("To confirm, please type the repository name exactly:");
 
         let input: String = dialoguer::Input::new()

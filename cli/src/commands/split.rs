@@ -482,13 +482,25 @@ pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bo
             s
         }
         Some(p) => std::fs::read_to_string(p).map_err(OakError::Io)?,
-        None => match tui::edit_plan(&branch, &history)? {
-            Some(text) => text,
-            None => {
-                output::info("Split cancelled — nothing changed.");
-                return Ok(());
+        None => {
+            // The interactive plan editor draws through crossterm straight to
+            // stdout, bypassing the broken-pipe-safe output funnel. This hard
+            // gate keeps that bypass provably unreachable when stdout is not
+            // a terminal (`oak split | head` must never enter raw mode or
+            // write escape sequences into a pipe).
+            if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                return Err(OakError::InvalidArgument(
+                    "oak split's interactive editor needs a terminal; use `oak split --plan <file|->` when stdout is not a TTY".to_string(),
+                ));
             }
-        },
+            match tui::edit_plan(&branch, &history)? {
+                Some(text) => text,
+                None => {
+                    output::info("Split cancelled — nothing changed.");
+                    return Ok(());
+                }
+            }
+        }
     };
 
     let plan = parse_plan(&plan_text, &history)?;

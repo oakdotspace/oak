@@ -1707,10 +1707,33 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() <= 1 || (args.len() == 2 && (args[1] == "--help" || args[1] == "-h")) {
         print_help();
-        return;
+        // Help exits without reaching the result epilogue below, so it must
+        // do its own stdout-health check: a genuine write failure means the
+        // help never arrived and cannot exit 0.
+        output::exit_process(0);
     }
 
-    let cli = Cli::parse();
+    // Intercept clap's own stdout rendering (subcommand `--help`/`help`,
+    // `--version`): `Cli::parse()` would print directly to stdout and exit,
+    // bypassing both the broken-pipe-safe output funnel and the stdout-health
+    // check — a vanished pipe reader would panic inside clap and a genuine
+    // write failure would be silently dropped. Render through the funnel and
+    // exit through the checked path instead; the ANSI-vs-plain choice comes
+    // from the repository's one color policy (see `output::clap_message_text`).
+    // Usage errors keep clap's stderr rendering and exit code 2.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => match err.kind() {
+            clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
+                output::print_raw(&output::clap_message_text(
+                    &err.render(),
+                    output::stdout_colors_enabled(),
+                ));
+                output::exit_process(0);
+            }
+            _ => err.exit(),
+        },
+    };
 
     // reqwest uses rustls with no built-in crypto provider (we keep aws-lc-sys
     // out of the build — see Cargo.toml). Install `ring` as the process-default
@@ -2420,7 +2443,8 @@ fn main() {
                 // `--exit-code`: report "differences exist" as exit 1 without
                 // making callers parse any output, matching git's convention.
                 match commands::diff::dispatch(&cwd, request) {
-                    Ok(true) if exit_code => std::process::exit(1),
+                    // Checked exit: report any recorded stdout loss first.
+                    Ok(true) if exit_code => output::exit_process(1),
                     Ok(_) => Ok(()),
                     Err(e) => Err(e),
                 }
@@ -2751,7 +2775,8 @@ fn main() {
                 // exit code (0 success / 1 failure / 3 running) so scripts
                 // can branch without parsing output.
                 Ok(0) => Ok(()),
-                Ok(code) => std::process::exit(code),
+                // Checked exit: report any recorded stdout loss first.
+                Ok(code) => output::exit_process(code),
                 Err(e) => Err(e),
             },
             CiCommands::Logs { run_id, json } => {
@@ -2876,7 +2901,12 @@ fn main() {
             use clap::CommandFactory;
             let mut cmd = Cli::command();
             let bin_name = cmd.get_name().to_string();
-            clap_complete::generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+            // Render to a buffer and emit through the broken-pipe-safe funnel:
+            // clap_complete writes stdout directly and panics if the reader
+            // has gone away (e.g. `oak completions zsh | head`).
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut cmd, bin_name, &mut script);
+            output::print_raw(&String::from_utf8_lossy(&script));
             Ok(())
         }
 
@@ -2998,13 +3028,23 @@ fn main() {
                         )),
                         None => {
                             // Bare `oak mount` prints the subcommand help: a
-                            // mount target must be named explicitly.
+                            // mount target must be named explicitly. Render it
+                            // rather than letting clap `print_help()` straight
+                            // to stdout — clap's own writer bypasses the output
+                            // funnel, so a broken pipe or a genuine write
+                            // failure would be swallowed by its discarded
+                            // `io::Result` instead of reaching the epilogue's
+                            // stdout-health check.
                             use clap::CommandFactory;
                             let mut app = Cli::command();
-                            let _ = match app.find_subcommand_mut("mount") {
-                                Some(sub) => sub.clone().print_help(),
-                                None => app.print_help(),
+                            let rendered = match app.find_subcommand_mut("mount") {
+                                Some(sub) => sub.render_help(),
+                                None => app.render_help(),
                             };
+                            output::print_raw(&output::clap_message_text(
+                                &rendered,
+                                output::stdout_colors_enabled(),
+                            ));
                             Ok(())
                         }
                         Some(spec) => {
@@ -3051,16 +3091,40 @@ fn main() {
         },
     };
 
+    // A non-BrokenPipe stdout write failure (EIO, disk full behind a
+    // redirect) means output was lost even if the operation succeeded;
+    // surface it through the normal error path. A vanished pipe reader is
+    // NOT an error — see `output::write_stdout`.
+    let result = result.and_then(|()| output::stdout_write_result());
+
     if let Err(e) = result {
+        let code = exit_code(&e);
         if json_error_envelope {
             let envelope = output::JsonErrorEnvelope::from_error_with_path(&e, Some(&cwd));
             if let Err(print_err) = output::print_json_error_envelope(&envelope) {
                 output::error(&print_err.to_string());
             }
-        } else {
-            output::error(&e.to_string());
+            // The envelope IS the error report, and it goes to *stdout*. If
+            // stdout was genuinely unwritable the caller received nothing at
+            // all, so leave through the checked exit: it reports the loss on
+            // stderr (where a JSON consumer can still see it) and keeps the
+            // error's own nonzero code. A vanished pipe reader records
+            // nothing and is unaffected.
+            output::exit_process(code);
         }
-        std::process::exit(exit_code(&e));
+        // The non-JSON error report itself is stderr-only, so it cannot be
+        // lost here. What makes skipping the stdout-health check safe is the
+        // exit code, not an absence of earlier stdout writes: `exit_code`
+        // never returns 0, so this path cannot claim success and an unreported
+        // stdout loss can never be mistaken for a clean run. (Plenty of
+        // commands do write stdout before failing into this branch — `oak
+        // reset` prints the whole discard list, then can fail materializing
+        // it. The report the user is entitled to is the error, and that is on
+        // stderr.) Re-reporting a recorded stdout error here would also print
+        // it twice whenever `e` *is* that error, arriving from the epilogue
+        // chain above.
+        output::error(&e.to_string());
+        std::process::exit(code);
     }
 
     // On the success path, opportunistically check (at most once a day) whether
@@ -3088,7 +3152,7 @@ fn remote_arg_or_env_or_default(remote: Option<&str>) -> oak_core::Result<String
 /// isn't a terminal (same gate as all command output — see `output`), so the
 /// line arrives here already plain or already colored.
 fn help_line(s: &str) {
-    println!("{s}");
+    output::print_line(s);
 }
 
 fn print_help() {

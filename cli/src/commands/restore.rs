@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io;
 use std::path::Path;
 
 use oak_core::{Hash, IgnorePatterns, OakError, Result};
@@ -172,34 +172,38 @@ pub fn run(
         return Ok(());
     }
 
-    if !force && !io::stdin().is_terminal() {
+    // Both streams, not just stdin: the confirmation below prints the question
+    // on stdout and reads the answer from stdin, so a TTY stdin with a
+    // redirected or dead stdout would show nothing and still accept a "y" —
+    // a blind confirmation of a destructive restore. `can_prompt` refuses that
+    // shape, same as it refuses a scripted stdin.
+    if !force && !output::can_prompt() {
         let count = files_to_restore.len() + files_to_delete.len();
         return Err(OakError::DirtyWorkingTree(format!(
             "refusing to discard {count} change(s) without --force when not running interactively"
         )));
     }
 
-    println!("The following changes will be discarded:\n");
+    output::print_line("The following changes will be discarded:\n");
 
     if !files_to_restore.is_empty() {
-        println!("Tracked files:");
+        output::print_line("Tracked files:");
         for file in &files_to_restore {
-            println!("{file}");
+            output::print_line(file);
         }
-        println!();
+        output::print_line("");
     }
 
     if !files_to_delete.is_empty() {
-        println!("Untracked files to delete:");
+        output::print_line("Untracked files to delete:");
         for file in &files_to_delete {
-            println!("  delete:  {file}");
+            output::print_line(&format!("  delete:  {file}"));
         }
-        println!();
+        output::print_line("");
     }
 
     if !force {
-        print!("Are you sure you want to discard these changes? [y/N] ");
-        io::stdout().flush()?;
+        output::print_raw("Are you sure you want to discard these changes? [y/N] ");
 
         let mut input = String::new();
         io::stdin().read_line(&mut input)?;

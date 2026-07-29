@@ -562,7 +562,7 @@ fn manifest_for_commit(repo: &dyn Repository, commit: &oak_core::Commit) -> Resu
 }
 
 fn is_interactive() -> bool {
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    output::can_prompt()
 }
 
 /// Branches the interactive picker should offer: everything except `main`.

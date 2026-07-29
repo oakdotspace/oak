@@ -325,7 +325,7 @@ pub async fn run(force: bool, canary: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!();
+    output::print_line("");
     output::info(&format!(
         "A new version is available: {current_version} -> {latest_version}"
     ));
@@ -338,7 +338,7 @@ pub async fn run(force: bool, canary: bool) -> Result<()> {
     let binary_data = download_and_verify(&client, &latest_version, platform).await?;
     install_in_place(&binary_data)?;
 
-    println!();
+    output::print_line("");
     output::success(&format!(
         "Successfully upgraded oak from {current_version} to {latest_version}!"
     ));
@@ -367,7 +367,7 @@ async fn run_canary(platform: &str, force: bool) -> Result<()> {
         }
     }
 
-    println!();
+    output::print_line("");
     output::info("A newer canary build is available.");
 
     if !confirm_upgrade(force)? {
@@ -376,7 +376,7 @@ async fn run_canary(platform: &str, force: bool) -> Result<()> {
 
     install_in_place(&binary_data)?;
 
-    println!();
+    output::print_line("");
     output::success("Successfully upgraded oak to the latest canary build!");
 
     Ok(())

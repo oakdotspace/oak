@@ -76,7 +76,7 @@ pub fn worktree_create(remote: &str, spec: &str) -> Result<()> {
     let input: WorktreeCreateInput = read_stdin_json()?;
     let dest = abs(&input.worktree_path);
     spawn_detached(remote, spec, &dest, None)?;
-    println!("{}", dest.display());
+    output::print_line(&format!("{}", dest.display()));
     Ok(())
 }
 

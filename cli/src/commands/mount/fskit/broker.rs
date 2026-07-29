@@ -282,11 +282,11 @@ pub fn ping(text: &str) -> Result<(), String> {
     unsafe { xpc_release(reply) };
     match echoed {
         Some(b) => {
-            println!(
+            crate::output::print_line(&format!(
                 "broker echoed {} bytes: {:?}",
                 b.len(),
                 String::from_utf8_lossy(&b)
-            );
+            ));
             let _ = xpc_retain; // keep linker happy if unused elsewhere
             Ok(())
         }

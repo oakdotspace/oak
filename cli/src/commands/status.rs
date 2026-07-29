@@ -524,7 +524,7 @@ fn not_a_repo(path: &Path) -> Result<()> {
     ));
     output::blank();
 
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let interactive = output::can_prompt();
     let create = interactive
         && Confirm::new()
             .with_prompt("Initialize an Oak repository here?")

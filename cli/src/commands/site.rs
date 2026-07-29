@@ -175,8 +175,8 @@ pub async fn enable(
         "Site enabled for organization '{}' — serving '{}' at {}",
         site.organization_slug, site.repo_name, site.url
     ));
-    println!("  branch:     {}", site.branch);
-    println!("  source dir: {}", site.source_dir);
+    output::print_line(&format!("  branch:     {}", site.branch));
+    output::print_line(&format!("  source dir: {}", site.source_dir));
     Ok(())
 }
 
@@ -230,12 +230,15 @@ pub async fn show(
         return Ok(());
     }
     let site: SiteResponse = parse_response(resp).await?;
-    println!("Site for organization {}:", site.organization_slug);
-    println!("  url:        {}", site.url);
-    println!("  repo:       {}", site.repo_name);
-    println!("  branch:     {}", site.branch);
-    println!("  source dir: {}", site.source_dir);
-    println!("  updated:    {}", site.updated_at);
+    output::print_line(&format!(
+        "Site for organization {}:",
+        site.organization_slug
+    ));
+    output::print_line(&format!("  url:        {}", site.url));
+    output::print_line(&format!("  repo:       {}", site.repo_name));
+    output::print_line(&format!("  branch:     {}", site.branch));
+    output::print_line(&format!("  source dir: {}", site.source_dir));
+    output::print_line(&format!("  updated:    {}", site.updated_at));
     Ok(())
 }
 
@@ -265,13 +268,13 @@ pub async fn list(work_path: &Path, remote_arg: Option<&str>) -> Result<()> {
         return Ok(());
     }
     output::info(&format!("Sites ({}):", list.sites.len()));
-    println!();
+    output::print_line("");
     for s in list.sites {
-        println!("  {}  →  {}", s.organization_slug, s.url);
-        println!(
+        output::print_line(&format!("  {}  →  {}", s.organization_slug, s.url));
+        output::print_line(&format!(
             "    repo: {}, branch: {}, source: {}",
             s.repo_name, s.branch, s.source_dir
-        );
+        ));
     }
     Ok(())
 }

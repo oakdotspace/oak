@@ -931,18 +931,20 @@ pub async fn run(dir: PathBuf, host: IpAddr, port: u16, token: Option<String>) -
         .await
         .map_err(|e| OakError::Server(format!("failed to bind {addr}: {e}")))?;
 
-    println!("oak serve — data dir: {}", root.display());
-    println!("listening on http://{addr}  (Ctrl-C to stop)");
-    println!(
+    crate::output::print_line(&format!("oak serve — data dir: {}", root.display()));
+    crate::output::print_line(&format!("listening on http://{addr}  (Ctrl-C to stop)"));
+    crate::output::print_line(&format!(
         "auth: {}",
         if has_token {
             "shared bearer token required"
         } else {
             "open on loopback only (use --token before widening --host)"
         }
-    );
-    println!("warning: owner paths are namespaces only; any accepted client can access every repo under this data dir");
-    println!("clone with:  oak clone http://<host>:{port}/<owner>/<name>");
+    ));
+    crate::output::print_line("warning: owner paths are namespaces only; any accepted client can access every repo under this data dir");
+    crate::output::print_line(&format!(
+        "clone with:  oak clone http://<host>:{port}/<owner>/<name>"
+    ));
 
     axum::serve(listener, app)
         .await

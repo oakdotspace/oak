@@ -63,6 +63,21 @@ fn oak_with_forced_color(dir: &Path, args: &[&str]) -> Output {
         .expect("oak binary should run")
 }
 
+/// `NO_COLOR=1` *with* `CLICOLOR_FORCE=1`: the no-color spec wins, so this
+/// also pins the precedence, not just the plain case.
+fn oak_with_no_color(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(args)
+        .current_dir(dir)
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_AUTHOR", "tester")
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR_FORCE", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("oak binary should run")
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -91,6 +106,74 @@ fn top_level_help_prefers_file_based_description_flow() {
     assert!(
         !help.contains("--desc TEXT [--json]"),
         "top-level help should steer agents away from shell-quoted descriptions:\n{help}"
+    );
+}
+
+/// Subcommand help and `--version` are rendered by clap but re-emitted
+/// through oak's output funnel (see `main`), so the ANSI-vs-plain choice is
+/// oak's to make — and it must use oak's one color policy rather than a bare
+/// TTY probe. Piped stdout with `CLICOLOR_FORCE=1` is exactly the case a TTY
+/// probe gets wrong.
+#[test]
+fn intercepted_help_honors_the_color_environment_not_just_the_tty() {
+    let temp = tempfile::TempDir::new().unwrap();
+
+    // Piped, nothing forced: plain, like every other piped output.
+    let plain = oak(temp.path(), &["diff", "--help"]);
+    assert!(plain.status.success(), "stderr: {}", stderr(&plain));
+    assert_no_ansi("diff --help", &stdout(&plain));
+
+    // CLICOLOR_FORCE=1 with a piped (non-TTY) stdout: styled anyway.
+    let forced = oak_with_forced_color(temp.path(), &["diff", "--help"]);
+    assert!(forced.status.success(), "stderr: {}", stderr(&forced));
+    assert!(
+        stdout(&forced).contains('\u{1b}'),
+        "CLICOLOR_FORCE=1 must style intercepted help even when piped, got: {:?}",
+        stdout(&forced)
+    );
+
+    // NO_COLOR=1 wins over CLICOLOR_FORCE=1.
+    let no_color = oak_with_no_color(temp.path(), &["diff", "--help"]);
+    assert!(no_color.status.success(), "stderr: {}", stderr(&no_color));
+    assert_no_ansi("NO_COLOR=1 diff --help", &stdout(&no_color));
+
+    // The renderings differ only in styling — the plain one is what a piped
+    // consumer sees, and the styled one is the same help with escapes woven
+    // through it (so its words survive, even where escapes split them).
+    assert_eq!(stdout(&plain), stdout(&no_color));
+    assert!(
+        stdout(&plain).contains("Usage: oak diff"),
+        "{:?}",
+        stdout(&plain)
+    );
+    assert!(
+        stdout(&forced).contains("--exit-code"),
+        "styled help must still be the same help: {:?}",
+        stdout(&forced)
+    );
+}
+
+/// Bare `oak mount` prints the mount subcommand's help through the same
+/// funnel, so it follows the same color policy.
+#[test]
+fn bare_mount_help_honors_the_color_environment() {
+    let temp = tempfile::TempDir::new().unwrap();
+
+    let plain = oak(temp.path(), &["mount"]);
+    assert!(plain.status.success(), "stderr: {}", stderr(&plain));
+    assert_no_ansi("mount", &stdout(&plain));
+    assert!(
+        stdout(&plain).contains("Usage: mount"),
+        "bare mount should print its help, got: {:?}",
+        stdout(&plain)
+    );
+
+    let forced = oak_with_forced_color(temp.path(), &["mount"]);
+    assert!(forced.status.success(), "stderr: {}", stderr(&forced));
+    assert!(
+        stdout(&forced).contains('\u{1b}'),
+        "CLICOLOR_FORCE=1 must style bare mount help too, got: {:?}",
+        stdout(&forced)
     );
 }
 
@@ -1636,5 +1719,535 @@ fn errors_go_to_stderr_not_stdout() {
         stderr(&out).contains("error:"),
         "expected error on stderr, got: {}",
         stderr(&out)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// broken pipe (fb-106)
+// ---------------------------------------------------------------------------
+//
+// The reader side of a pipeline is allowed to stop early — `oak diff --print
+// | head -1` — and that is not an error. The contract: when stdout's reader
+// goes away, oak silences further output, RUNS THE COMMAND TO COMPLETION,
+// and exits with the operation's own outcome (0 on success). It must never
+// surface Rust's default `println!` behavior (a "failed printing to stdout:
+// Broken pipe" panic on stderr with a nonzero exit), and it must never skip
+// the operation itself — mutating commands print before they mutate. Pinned
+// shapes: a pipe closed *before* the first write, one that closes while the
+// writer is blocked mid-stream on a full pipe (the original fb-106 repro),
+// and mutators that must still mutate after the reader hangs up.
+
+/// Spawn `oak` in `dir` with the given stdout, deterministic env (matching
+/// [`oak`]), and piped stderr; return the finished [`Output`].
+fn oak_with_stdout(
+    dir: &Path,
+    args: &[&str],
+    stdout: impl Into<std::process::Stdio>,
+) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(args)
+        .current_dir(dir)
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_AUTHOR", "tester")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("oak binary should spawn")
+}
+
+fn assert_broken_pipe_contract(label: &str, out: &Output) {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{label}: a vanished stdout reader must not change the outcome \
+         (no panic's 101, no SIGPIPE death)\nstderr:\n{}",
+        stderr(out)
+    );
+    assert!(
+        !stderr(out).contains("panic"),
+        "{label}: no panic text may reach stderr, got:\n{}",
+        stderr(out)
+    );
+    assert_eq!(
+        stderr(out),
+        "",
+        "{label}: a broken pipe is the reader's choice, not a diagnostic"
+    );
+}
+
+/// Pipe whose read end is already closed when oak starts: the very first
+/// stdout write sees EPIPE. Deterministic for any output size.
+fn run_against_closed_pipe(dir: &Path, args: &[&str]) -> Output {
+    let (rx, tx) = std::io::pipe().expect("pipe");
+    drop(rx);
+    let child = oak_with_stdout(dir, args, tx);
+    // The write end also lives in `child`'s Stdio only; wait_with_output
+    // collects stderr (stdout was never piped to us).
+    child.wait_with_output().expect("oak binary should run")
+}
+
+#[test]
+fn diff_print_into_closed_pipe_exits_zero_without_panic() {
+    let temp = fixture_repo();
+    let out = run_against_closed_pipe(temp.path(), &["diff", "--print"]);
+    assert_broken_pipe_contract("diff --print", &out);
+}
+
+#[test]
+fn log_into_closed_pipe_exits_zero_without_panic() {
+    let temp = fixture_repo();
+    let out = run_against_closed_pipe(temp.path(), &["log"]);
+    assert_broken_pipe_contract("log", &out);
+}
+
+#[test]
+fn help_into_closed_pipe_exits_zero_without_panic() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let out = run_against_closed_pipe(temp.path(), &["--help"]);
+    assert_broken_pipe_contract("--help", &out);
+}
+
+/// The original fb-106 shape: `oak diff --print | head -1`. The diff is made
+/// larger than any OS pipe buffer so oak is still blocked writing when the
+/// reader quits after one line — the EPIPE lands mid-stream, not up front.
+#[test]
+fn diff_print_mid_stream_reader_exit_is_clean() {
+    use std::io::BufRead as _;
+
+    let temp = fixture_repo();
+    let big = format!("{}\nchanged\n", "line\n".repeat(300_000));
+    std::fs::write(temp.path().join("big.rs"), &big).unwrap();
+
+    let mut child = oak_with_stdout(
+        temp.path(),
+        &["diff", "--print", "big.rs"],
+        std::process::Stdio::piped(),
+    );
+    let mut reader = std::io::BufReader::new(child.stdout.take().expect("stdout should be piped"));
+    let mut first_line = String::new();
+    reader
+        .read_line(&mut first_line)
+        .expect("oak should produce at least one line");
+    assert!(
+        first_line.contains("diff --oak a/big.rs b/big.rs"),
+        "got: {first_line}"
+    );
+    drop(reader); // hang up: oak's blocked write now fails with EPIPE
+
+    let out = child.wait_with_output().expect("oak binary should run");
+    assert_broken_pipe_contract("diff --print | head -1", &out);
+}
+
+/// The reason a vanished reader must not abort the process: state-changing
+/// commands print before they mutate. `oak reset --force x | head -0` must
+/// still reset `x` — the command runs to completion with output silenced.
+#[test]
+fn reset_with_closed_pipe_still_resets_the_file() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("tracked.txt"), "committed\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("tracked.txt"), "dirty\n").unwrap();
+
+    let out = run_against_closed_pipe(dir, &["reset", "--force", "tracked.txt"]);
+
+    assert_broken_pipe_contract("reset --force", &out);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "committed\n",
+        "the mutation must happen even though stdout's reader hung up"
+    );
+}
+
+#[test]
+fn restore_with_closed_pipe_still_restores_the_file() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("tracked.txt"), "committed\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("tracked.txt"), "dirty\n").unwrap();
+
+    let out = run_against_closed_pipe(dir, &["restore", "--force", "tracked.txt"]);
+
+    assert_broken_pipe_contract("restore --force", &out);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "committed\n",
+        "the mutation must happen even though stdout's reader hung up"
+    );
+}
+
+/// A stdout that is genuinely unwritable — as opposed to merely unread.
+///
+/// The write end of the pipe is made non-blocking and the pipe is filled to
+/// capacity before oak starts, with the read end kept open and unread: the
+/// child's first stdout flush fails with EAGAIN (`WouldBlock`), a real
+/// non-`BrokenPipe` I/O failure. (A read-only fd can't serve here: Rust's
+/// std deliberately masks EBADF on the standard streams.) Contract under
+/// test: genuine output loss is reported on stderr and a would-be success
+/// exits nonzero — unlike a vanished reader, which stays a silent success.
+#[cfg(unix)]
+fn run_against_unwritable_stdout(dir: &Path, args: &[&str]) -> Output {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+
+    let (rx, mut tx) = std::io::pipe().expect("pipe");
+    unsafe {
+        let fd = tx.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        assert_ne!(flags, -1, "F_GETFL failed");
+        assert_ne!(
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK),
+            -1,
+            "F_SETFL failed"
+        );
+    }
+    let chunk = [b'\n'; 4096];
+    loop {
+        match tx.write(&chunk) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("filling pipe: {e}"),
+        }
+    }
+
+    let child = oak_with_stdout(dir, args, tx);
+    let out = child.wait_with_output().expect("oak binary should run");
+    drop(rx); // keep the reader attached (but idle) for the child's lifetime
+    out
+}
+
+#[cfg(unix)]
+fn assert_output_loss_reported(label: &str, out: &Output) {
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "{label}: output was genuinely lost — that must not exit 0\nstderr:\n{}",
+        stderr(out)
+    );
+    assert!(
+        stderr(out).contains("failed writing to stdout"),
+        "{label}: the loss must be reported on stderr, got:\n{}",
+        stderr(out)
+    );
+    assert!(
+        !stderr(out).contains("panic"),
+        "{label}: reported as a structured error, not a panic:\n{}",
+        stderr(out)
+    );
+}
+
+/// Top-level help exits without reaching main's result epilogue; it must
+/// still notice that the help never arrived.
+#[cfg(unix)]
+#[test]
+fn help_with_unwritable_stdout_fails_loudly() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let out = run_against_unwritable_stdout(temp.path(), &["--help"]);
+    assert_output_loss_reported("--help", &out);
+}
+
+/// Subcommand help renders through the intercepted clap path (see main.rs);
+/// same contract as top-level help.
+#[cfg(unix)]
+#[test]
+fn subcommand_help_with_unwritable_stdout_fails_loudly() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let out = run_against_unwritable_stdout(temp.path(), &["diff", "--help"]);
+    assert_output_loss_reported("diff --help", &out);
+}
+
+/// `oak diff --exit-code` terminates through an explicit checked exit
+/// (`output::exit_process`), not main's epilogue: its data code survives,
+/// and the loss is still reported on stderr.
+#[cfg(unix)]
+#[test]
+fn exit_code_diff_with_unwritable_stdout_reports_loss() {
+    let temp = fixture_repo();
+    let out = run_against_unwritable_stdout(temp.path(), &["diff", "--exit-code"]);
+    assert_output_loss_reported("diff --exit-code", &out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the differences-exist data code must survive\nstderr:\n{}",
+        stderr(&out)
+    );
+}
+
+/// The `--json` error envelope is written to *stdout*, and it is the whole
+/// error report a machine consumer gets. When stdout is genuinely unwritable
+/// that envelope never arrives, so the failing exit must not be silent: the
+/// envelope path leaves through the checked exit, which reports the loss on
+/// stderr while keeping the error's own exit code.
+#[cfg(unix)]
+#[test]
+fn json_error_envelope_with_unwritable_stdout_reports_loss() {
+    // No repo here, so `oak log --json` fails and emits the envelope.
+    let temp = tempfile::TempDir::new().unwrap();
+    let out = run_against_unwritable_stdout(temp.path(), &["log", "--json"]);
+    assert_output_loss_reported("log --json", &out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the error's own exit code must survive\nstderr:\n{}",
+        stderr(&out)
+    );
+}
+
+/// A vanished reader is still not an error on the envelope path: the JSON
+/// consumer hung up, which is its right.
+#[test]
+fn json_error_envelope_into_closed_pipe_stays_quiet() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let out = run_against_closed_pipe(temp.path(), &["log", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the error's own exit code must survive\nstderr:\n{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        stderr(&out),
+        "",
+        "a vanished reader is not a diagnostic, got:\n{}",
+        stderr(&out)
+    );
+}
+
+/// Bare `oak mount` prints help through the funnel rather than clap's own
+/// stdout writer (whose discarded `io::Result` swallowed both halves of the
+/// contract): a vanished reader stays a silent success, and genuine loss is
+/// reported with a nonzero exit.
+#[test]
+fn bare_mount_help_into_closed_pipe_exits_zero_without_panic() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let out = run_against_closed_pipe(temp.path(), &["mount"]);
+    assert_broken_pipe_contract("mount", &out);
+}
+
+#[cfg(unix)]
+#[test]
+fn bare_mount_help_with_unwritable_stdout_fails_loudly() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let out = run_against_unwritable_stdout(temp.path(), &["mount"]);
+    assert_output_loss_reported("mount", &out);
+}
+
+/// `oak split` without `--plan` is an interactive crossterm TUI that writes
+/// stdout directly, bypassing the output funnel — it must refuse to start
+/// when stdout is not a terminal instead of writing escape sequences (or
+/// panicking) into a pipe.
+#[test]
+fn split_refuses_non_tty_stdout_before_any_crossterm_write() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let out = oak(dir, &["split"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "usage error expected\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(stdout(&out), "", "no TUI bytes may reach a piped stdout");
+    assert!(
+        stderr(&out).contains("--plan"),
+        "the refusal must name the non-interactive alternative:\n{}",
+        stderr(&out)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Destructive confirmations need BOTH streams, not just a TTY stdin
+// ---------------------------------------------------------------------------
+//
+// `oak reset` / `oak restore` print "Are you sure…? [y/N] " on *stdout* and
+// read the answer from *stdin*. Gating the prompt on stdin alone leaves a real
+// hazard: a TTY stdin with a redirected or dead stdout shows the user nothing
+// while still accepting their "y", so a destructive reset can be confirmed
+// blind. Before the output funnel, `print!` + `flush()?` at least aborted when
+// stdout was unwritable; the funnel deliberately swallows that failure to keep
+// commands running, so the gate has to be explicit (`output::can_prompt`).
+// Contract: no prompt without both streams — refuse with a structured error
+// naming `--force`, and never hang. `--force` itself is unchanged: it skips
+// the question entirely and still mutates under a dead stdout (above).
+
+/// A real pty pair. The slave end is a genuine terminal, so a child given it
+/// as stdin sees `stdin().is_terminal() == true` — the half of the hazard a
+/// plain pipe cannot reproduce.
+#[cfg(unix)]
+struct Pty {
+    master: std::os::fd::OwnedFd,
+    slave: std::os::fd::OwnedFd,
+}
+
+/// `ptsname` returns a pointer into a static buffer, so the open sequence is
+/// serialized across the (multi-threaded) test harness.
+#[cfg(unix)]
+static PTY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+fn open_pty() -> Pty {
+    use std::os::fd::FromRawFd as _;
+
+    let _guard = PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(master >= 0, "posix_openpt failed");
+        let master = std::os::fd::OwnedFd::from_raw_fd(master);
+        assert_eq!(
+            libc::grantpt(std::os::fd::AsRawFd::as_raw_fd(&master)),
+            0,
+            "grantpt failed"
+        );
+        assert_eq!(
+            libc::unlockpt(std::os::fd::AsRawFd::as_raw_fd(&master)),
+            0,
+            "unlockpt failed"
+        );
+        let name = libc::ptsname(std::os::fd::AsRawFd::as_raw_fd(&master));
+        assert!(!name.is_null(), "ptsname failed");
+        let path = std::ffi::CStr::from_ptr(name).to_owned();
+        let slave = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+        assert!(slave >= 0, "opening pty slave failed");
+        Pty {
+            master,
+            slave: std::os::fd::OwnedFd::from_raw_fd(slave),
+        }
+    }
+}
+
+/// Run `oak` with a **terminal stdin** (pty slave) and a **dead stdout** (pipe
+/// whose reader is already gone), with `answer` pre-queued on the terminal.
+///
+/// Pre-queueing the answer is what keeps this test honest: a build that still
+/// prompts finds a "y" waiting and proceeds, so the regression shows up as a
+/// destroyed file and a zero exit — a failed assertion — instead of a hang.
+#[cfg(unix)]
+fn run_with_tty_stdin_and_dead_stdout(dir: &Path, args: &[&str], answer: &str) -> Output {
+    use std::io::Write as _;
+
+    let pty = open_pty();
+    {
+        let mut master = std::fs::File::from(pty.master.try_clone().expect("dup pty master"));
+        master
+            .write_all(answer.as_bytes())
+            .expect("queueing the answer on the terminal");
+        master.flush().expect("flush pty master");
+    }
+
+    let (rx, tx) = std::io::pipe().expect("pipe");
+    drop(rx); // stdout's reader is gone before oak writes a byte
+
+    let child = Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(args)
+        .current_dir(dir)
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_AUTHOR", "tester")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .stdin(std::process::Stdio::from(pty.slave))
+        .stdout(std::process::Stdio::from(tx))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("oak binary should spawn");
+
+    let out = child.wait_with_output().expect("oak binary should run");
+    drop(pty.master);
+    out
+}
+
+#[cfg(unix)]
+fn dirty_repo_with_one_tracked_file() -> tempfile::TempDir {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    std::fs::write(dir.join("tracked.txt"), "committed\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("tracked.txt"), "dirty\n").unwrap();
+    temp
+}
+
+/// The blind-confirmation shape: the prompt is invisible, so oak must not ask.
+#[cfg(unix)]
+fn assert_refused_naming_force(label: &str, out: &Output, dir: &Path) {
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{label}: an unshowable confirmation must refuse with the dirty-tree \
+         exit code, not proceed\nstderr:\n{}",
+        stderr(out)
+    );
+    assert!(
+        stderr(out).contains("--force"),
+        "{label}: the refusal must name the non-interactive escape hatch:\n{}",
+        stderr(out)
+    );
+    assert!(
+        !stderr(out).contains("panic"),
+        "{label}: structured error, not a panic:\n{}",
+        stderr(out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "dirty\n",
+        "{label}: nothing may be discarded on a confirmation the user never saw"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_refuses_to_confirm_when_stdout_cannot_show_the_prompt() {
+    let temp = dirty_repo_with_one_tracked_file();
+    let out = run_with_tty_stdin_and_dead_stdout(temp.path(), &["reset", "tracked.txt"], "y\n");
+    assert_refused_naming_force("reset", &out, temp.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_refuses_to_confirm_when_stdout_cannot_show_the_prompt() {
+    let temp = dirty_repo_with_one_tracked_file();
+    let out = run_with_tty_stdin_and_dead_stdout(temp.path(), &["restore", "tracked.txt"], "y\n");
+    assert_refused_naming_force("restore", &out, temp.path());
+}
+
+/// The other half of the contract: `--force` asks nothing, so a dead stdout is
+/// just silenced output — the mutation still happens and the exit stays 0,
+/// even with a terminal stdin in the mix.
+#[cfg(unix)]
+#[test]
+fn forced_reset_still_mutates_with_tty_stdin_and_dead_stdout() {
+    let temp = dirty_repo_with_one_tracked_file();
+    let out =
+        run_with_tty_stdin_and_dead_stdout(temp.path(), &["reset", "--force", "tracked.txt"], "");
+    assert_broken_pipe_contract("reset --force (tty stdin)", &out);
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+        "committed\n",
+        "--force skips the prompt, so a dead stdout must not block the mutation"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn forced_restore_still_mutates_with_tty_stdin_and_dead_stdout() {
+    let temp = dirty_repo_with_one_tracked_file();
+    let out =
+        run_with_tty_stdin_and_dead_stdout(temp.path(), &["restore", "--force", "tracked.txt"], "");
+    assert_broken_pipe_contract("restore --force (tty stdin)", &out);
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+        "committed\n",
+        "--force skips the prompt, so a dead stdout must not block the mutation"
     );
 }

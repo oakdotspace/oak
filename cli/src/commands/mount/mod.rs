@@ -1974,7 +1974,7 @@ pub fn status(dest: &Path) -> Result<()> {
         &cfg.base_commit[..12.min(cfg.base_commit.len())],
         cfg.virtual_branch,
     ));
-    println!();
+    output::print_line("");
 
     if overlay.dirty.is_empty() && overlay.deletions.is_empty() && overlay.renames.is_empty() {
         output::info("Working tree clean.");
@@ -1986,7 +1986,7 @@ pub fn status(dest: &Path) -> Result<()> {
         let mut paths: Vec<&String> = overlay.dirty.keys().collect();
         paths.sort();
         for p in paths {
-            println!("  M {p}");
+            output::print_line(&format!("  M {p}"));
         }
     }
     if !overlay.deletions.is_empty() {
@@ -1994,7 +1994,7 @@ pub fn status(dest: &Path) -> Result<()> {
         let mut paths = overlay.deletions.clone();
         paths.sort();
         for p in &paths {
-            println!("  D {p}");
+            output::print_line(&format!("  D {p}"));
         }
     }
     if !overlay.renames.is_empty() {
@@ -2002,7 +2002,7 @@ pub fn status(dest: &Path) -> Result<()> {
         let mut renames: Vec<(&String, &String)> = overlay.renames.iter().collect();
         renames.sort();
         for (old, new) in renames {
-            println!("  R {old} -> {new}");
+            output::print_line(&format!("  R {old} -> {new}"));
         }
     }
     Ok(())

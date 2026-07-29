@@ -231,6 +231,136 @@ fn capture_active() -> bool {
     CAPTURE_BUFFER.with(|buf| buf.borrow().is_some())
 }
 
+/// Whether stdout writes have failed once; when set, [`write_stdout`] is a
+/// silent no-op for the rest of the process.
+static STDOUT_GONE: AtomicBool = AtomicBool::new(false);
+
+/// The first non-`BrokenPipe` stdout write failure, surfaced at command end
+/// via [`stdout_write_result`]. `BrokenPipe` is never recorded here — a
+/// vanished reader is not an error.
+static STDOUT_ERROR: OnceLock<std::io::Error> = OnceLock::new();
+
+/// Internal: write to stdout, treating a vanished reader as "done", not death.
+///
+/// `println!` panics when the read end of stdout goes away mid-stream —
+/// `oak diff --print | head -1` used to die with "failed printing to stdout:
+/// Broken pipe (os error 32)". For a CLI, a consumer that stops reading is
+/// not an error, and it is also not a reason to abandon the command: `oak
+/// reset --force x | head` must still reset `x`. So the first stdout write
+/// failure flips a sticky process-global flag and every later write becomes
+/// a silent no-op — the command runs to completion and exits with whatever
+/// its operation's outcome is (0 on success, so `set -o pipefail` scripts
+/// never see a spurious failure).
+///
+/// Why handle `ErrorKind::BrokenPipe` here instead of resetting `SIGPIPE` to
+/// `SIG_DFL` at startup (the git approach): Rust starts with `SIGPIPE`
+/// ignored, so *every* `EPIPE` in the process — including network sockets —
+/// surfaces as an ordinary io error that reqwest/hyper turn into a reported
+/// request failure. Resetting to `SIG_DFL` would forfeit that: on Linux,
+/// hyper's vectored socket writes go down std's `writev(2)` path, which
+/// (unlike its scalar `send(MSG_NOSIGNAL)` path) raises `SIGPIPE`, so a
+/// peer-reset connection could kill `oak push`/`oak pull` mid-transfer with
+/// no error report at all. Handling `EPIPE` at this one stdout choke point
+/// keeps network I/O fully protected, behaves identically on Windows (which
+/// has no `SIGPIPE`), and — unlike a 141 signal death — lets a mutating
+/// command finish its work. Every stdout print in this crate funnels through
+/// here — enforced by the `disallowed-macros` clippy config in
+/// `cli/clippy.toml`.
+///
+/// A non-`BrokenPipe` failure (EIO, disk full behind a redirect) also stops
+/// further writes, but is recorded and returned by [`stdout_write_result`]
+/// so `main` reports it through the normal `OakError` path instead of
+/// silently claiming success while output was lost.
+fn write_stdout(s: &str, newline: bool) {
+    use std::io::Write as _;
+
+    if STDOUT_GONE.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    // Stdout is a `LineWriter`: the trailing `\n` (or the explicit flush for
+    // newline-less prompt fragments) forces the buffer down the pipe, so a
+    // closed pipe surfaces here, on this write, not on some later one.
+    let result = if newline {
+        writeln!(out, "{s}")
+    } else {
+        write!(out, "{s}").and_then(|()| out.flush())
+    };
+    if let Err(e) = result {
+        note_stdout_error(e);
+    }
+}
+
+/// Internal: record a stdout write failure and silence all later writes.
+fn note_stdout_error(e: std::io::Error) {
+    STDOUT_GONE.store(true, Ordering::Relaxed);
+    if e.kind() != std::io::ErrorKind::BrokenPipe {
+        let _ = STDOUT_ERROR.set(e);
+    }
+}
+
+/// The command epilogue's view of stdout health: `Ok` when stdout stayed
+/// writable or merely lost its reader (`BrokenPipe`), `Err` when output was
+/// genuinely lost to an I/O failure. `main` chains this onto a successful
+/// command result so the loss is reported (exit code 1) instead of masked.
+pub fn stdout_write_result() -> oak_core::Result<()> {
+    match STDOUT_ERROR.get() {
+        None => Ok(()),
+        Some(e) => Err(oak_core::OakError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed writing to stdout: {e}"),
+        ))),
+    }
+}
+
+/// Terminate the process with `code` after the stdout-health check.
+///
+/// Every path that ends the process without returning through `main`'s
+/// normal `Result` epilogue must exit through here instead of calling
+/// `std::process::exit` directly: help/version rendering (`oak --help`,
+/// clap's subcommand help) and data-code exits (`oak diff --exit-code`,
+/// `oak ci status`). If a genuine (non-`BrokenPipe`) stdout write failure
+/// was recorded, the output the caller is entitled to never arrived, so the
+/// loss is reported on stderr and a would-be success becomes exit `1`
+/// (`OakError::Io`'s code in the CLI exit-code contract). Nonzero data codes
+/// keep their value — the code itself still answers the caller's question —
+/// but the loss is still reported. A vanished pipe reader records nothing
+/// (see [`write_stdout`]) and changes nothing here.
+pub fn exit_process(code: i32) -> ! {
+    if let Err(e) = stdout_write_result() {
+        error(&e.to_string());
+        if code == 0 {
+            std::process::exit(1);
+        }
+    }
+    std::process::exit(code);
+}
+
+/// Whether an interactive prompt can actually reach the user — the gate every
+/// confirmation must consult before asking a question.
+///
+/// A prompt is a *two-stream* operation: the question leaves on stdout, the
+/// answer arrives on stdin. Gating on stdin alone is therefore not enough. A
+/// TTY stdin paired with a redirected — or already dead — stdout means the
+/// question is invisible while the answer is still accepted, so a destructive
+/// command can be "confirmed" by someone who never saw what they confirmed.
+///
+/// Before the stdout funnel existed, a `print!` + `flush()?` prompt at least
+/// aborted on an unwritable stdout. The funnel deliberately swallows that
+/// failure so commands run to completion (see [`write_stdout`]), which is
+/// right for output but wrong for a question — hence this explicit gate.
+///
+/// "Usable" means both streams are terminals *and* no stdout write failure has
+/// been recorded: a stdout that already lost a write silently cannot be
+/// trusted to carry the question. Callers that can't prompt must refuse the
+/// operation with an error naming `--force`, never fall through and act.
+pub fn can_prompt() -> bool {
+    use std::io::IsTerminal as _;
+    std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && !STDOUT_GONE.load(Ordering::Relaxed)
+}
+
 /// Internal: write a complete line to the capture buffer or to stdout.
 ///
 /// Lines arrive here already colored or already plain — the `colors`
@@ -247,7 +377,7 @@ fn emit_line(s: &str) {
         }
     });
     if !captured {
-        println!("{s}");
+        write_stdout(s, true);
     }
 }
 
@@ -273,6 +403,14 @@ fn emit_stderr_line(s: &str) {
 /// Print a plain line (replaces direct `println!` calls in command modules).
 pub fn print_line(msg: &str) {
     emit_line(msg);
+}
+
+/// Print to stdout without a trailing newline and flush — for prompt
+/// fragments (`"… [y/N] "`) and pre-rendered multi-line blobs (shell
+/// completions). Same broken-pipe contract as [`print_line`]: a vanished
+/// reader silences output without aborting the command.
+pub fn print_raw(msg: &str) {
+    write_stdout(msg, false);
 }
 
 /// Print a single compact JSON document to stdout.
@@ -980,6 +1118,26 @@ pub fn stderr_colors_enabled() -> bool {
     })
 }
 
+/// Flatten one of clap's own stdout messages — subcommand `--help`, `oak help
+/// <cmd>`, `--version`, bare `oak mount`'s help — into text for the output
+/// funnel, styled or plain according to `colors`.
+///
+/// clap normally writes these itself, choosing styling from its own TTY probe.
+/// `main` intercepts them and re-renders through [`print_raw`] instead, so the
+/// broken-pipe contract and the stdout-health check apply — which means the
+/// styling decision moves here, and it must be the *same* decision the rest of
+/// the CLI makes. Callers pass [`stdout_colors_enabled`], the single stdout
+/// color policy (`NO_COLOR` beats `CLICOLOR_FORCE` beats TTY detection);
+/// deciding from `is_terminal` alone would make help the one output in the CLI
+/// that ignores `NO_COLOR`/`CLICOLOR_FORCE`.
+pub fn clap_message_text(rendered: &clap::builder::StyledStr, colors: bool) -> String {
+    if colors {
+        rendered.ansi().to_string()
+    } else {
+        rendered.to_string()
+    }
+}
+
 /// ANSI color codes, gated at render time.
 ///
 /// A [`Color`] used in a format string (the overwhelmingly common case —
@@ -1523,6 +1681,40 @@ mod tests {
         assert!(!should_color(None, Some(&os("")), false));
     }
 
+    /// A styled clap message of the shape `main` intercepts (subcommand
+    /// `--help`): headings carry clap's default styling, so the ANSI and
+    /// plain renderings genuinely differ.
+    fn styled_clap_message() -> clap::builder::StyledStr {
+        clap::Command::new("demo")
+            .about("A demo command")
+            .arg(clap::Arg::new("path").help("a path"))
+            .render_help()
+    }
+
+    /// Intercepted clap help/version output must obey the same stdout color
+    /// policy as every other line oak prints — not a bare TTY probe. Composed
+    /// with the real decision function so the wiring, not just the branch, is
+    /// pinned: `NO_COLOR=1` renders plain even on a terminal, and
+    /// `CLICOLOR_FORCE=1` renders ANSI even when stdout is a pipe.
+    #[test]
+    fn clap_messages_follow_the_stdout_color_policy() {
+        let rendered = styled_clap_message();
+
+        let no_color = clap_message_text(&rendered, should_color(Some(&os("1")), None, true));
+        assert!(
+            !no_color.contains('\u{1b}'),
+            "NO_COLOR=1 must render plain help, got: {no_color:?}"
+        );
+        assert!(no_color.contains("A demo command"), "got: {no_color:?}");
+
+        let forced = clap_message_text(&rendered, should_color(None, Some(&os("1")), false));
+        assert!(
+            forced.contains('\u{1b}'),
+            "CLICOLOR_FORCE=1 must keep clap's styling on a non-TTY stdout, got: {forced:?}"
+        );
+        assert!(forced.contains("A demo command"), "got: {forced:?}");
+    }
+
     #[test]
     fn color_renders_its_code_only_when_enabled() {
         assert_eq!(colors::GREEN.when(true), "\x1b[32m");
@@ -1881,5 +2073,34 @@ mod tests {
         success("done");
         header("Section");
         assert_eq!(end_capture(), "✓ done\nSection");
+    }
+
+    /// The stdout-failure state machine, exercised in one test because the
+    /// state is process-global and deliberately sticky: a `BrokenPipe` is
+    /// "reader hung up" (writes go quiet, the command result stays clean),
+    /// while any other write error is recorded and surfaced as an
+    /// `OakError::Io` by [`stdout_write_result`].
+    #[test]
+    fn stdout_failures_silence_writes_and_only_real_errors_surface() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(!STDOUT_GONE.load(Ordering::Relaxed));
+        assert!(stdout_write_result().is_ok());
+
+        // Reader hung up: writes stop, but this is not an error.
+        note_stdout_error(Error::new(ErrorKind::BrokenPipe, "epipe"));
+        assert!(STDOUT_GONE.load(Ordering::Relaxed));
+        assert!(stdout_write_result().is_ok());
+
+        // A genuine I/O failure is recorded and mapped to OakError::Io with
+        // the original kind preserved.
+        note_stdout_error(Error::new(ErrorKind::StorageFull, "disk full"));
+        match stdout_write_result() {
+            Err(oak_core::OakError::Io(e)) => {
+                assert_eq!(e.kind(), ErrorKind::StorageFull);
+                assert!(e.to_string().contains("disk full"), "got: {e}");
+            }
+            other => panic!("expected Io error, got {other:?}"),
+        }
     }
 }

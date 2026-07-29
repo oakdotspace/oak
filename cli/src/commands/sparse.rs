@@ -81,17 +81,17 @@ fn list(current: &Option<SparseCone>, json: bool) -> Result<()> {
         Some(cone) => {
             if json {
                 let arr = serde_json::to_string(cone.prefixes())?;
-                println!("{{\"sparse\":true,\"paths\":{arr}}}");
+                output::print_line(&format!("{{\"sparse\":true,\"paths\":{arr}}}"));
             } else {
                 output::info("Sparse checkout — scoped to:");
                 for p in cone.prefixes() {
-                    println!("  {p}");
+                    output::print_line(&format!("  {p}"));
                 }
             }
         }
         None => {
             if json {
-                println!("{{\"sparse\":false,\"paths\":[]}}");
+                output::print_line("{\"sparse\":false,\"paths\":[]}");
             } else {
                 output::info("Full checkout (no sparse cone set).");
             }

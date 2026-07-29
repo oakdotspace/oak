@@ -150,15 +150,19 @@ pub async fn run(work_path: &Path, opts: FeedbackOptions) -> Result<()> {
     };
 
     if opts.json {
-        println!(
+        output::print_line(&format!(
             "{}",
             serde_json::json!({ "id": parsed.id, "ref": parsed.r#ref, "status": parsed.status })
-        );
+        ));
     } else {
         match (&parsed.r#ref, &parsed.id) {
-            (Some(r), _) => println!("↟ feedback sent — filed as {r}. Thank you!"),
-            (None, Some(id)) => println!("↟ feedback sent — thank you! (id: {id})"),
-            (None, None) => println!("↟ feedback sent — thank you!"),
+            (Some(r), _) => {
+                output::print_line(&format!("↟ feedback sent — filed as {r}. Thank you!"))
+            }
+            (None, Some(id)) => {
+                output::print_line(&format!("↟ feedback sent — thank you! (id: {id})"))
+            }
+            (None, None) => output::print_line("↟ feedback sent — thank you!"),
         }
     }
     Ok(())

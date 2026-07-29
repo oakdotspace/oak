@@ -34,24 +34,27 @@ pub fn compact(path: &Path) -> Result<()> {
     let db_path = ctx.db_path()?;
     let size_before = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 
-    println!("Compacting {} …", db_path.display());
+    crate::output::print_line(&format!("Compacting {} …", db_path.display()));
     let repo = SqliteRepository::open(&db_path)?;
     let stats = repo.compact_storage()?;
     drop(repo);
 
     let size_after = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 
-    println!("  trees backfilled:   {}", stats.trees_backfilled);
-    println!(
+    crate::output::print_line(&format!("  trees backfilled:   {}", stats.trees_backfilled));
+    crate::output::print_line(&format!(
         "  tree_entries table: {}",
         if stats.tree_entries_dropped {
             "dropped"
         } else {
             "kept (some trees not yet converted)"
         }
-    );
-    println!("  blobs recompressed: {}", stats.blobs_recompressed);
-    println!(
+    ));
+    crate::output::print_line(&format!(
+        "  blobs recompressed: {}",
+        stats.blobs_recompressed
+    ));
+    crate::output::print_line(&format!(
         "  size: {} → {} ({})",
         human_bytes(size_before),
         human_bytes(size_after),
@@ -60,7 +63,7 @@ pub fn compact(path: &Path) -> Result<()> {
         } else {
             "no change".to_string()
         }
-    );
+    ));
     Ok(())
 }
 

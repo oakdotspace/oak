@@ -17,7 +17,7 @@
 //! supports). The CLI just trades a one-time loopback callback (or a
 //! manual paste) for an API token.
 
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::time::Duration;
 
 use oak_core::{OakError, Result};
@@ -116,10 +116,7 @@ fn run_manual_login(remote: &str) -> Result<(String, String)> {
         "Open this URL on any device, sign in, and click Authorize: {url}"
     ));
 
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    let _ = write!(out, "Paste the code shown in the browser: ");
-    let _ = out.flush();
+    output::print_raw("Paste the code shown in the browser: ");
 
     let stdin = std::io::stdin();
     let mut line = String::new();
