@@ -1,8 +1,16 @@
 # Native-CI checks for the oak CLI workspace (oakvcs-core + oakvcs-cli) —
 # the same suite as `make ci` and the GitHub Actions workflow
 # (.github/workflows/ci.yml): fmt -> clippy -> nextest -> doctests, on the
-# linux-x86_64 sandbox. There is no macOS leg here (Cloudflare containers are
-# Linux-only); Apple-Silicon coverage is `make ci` on a laptop.
+# linux-x86_64 sandbox. There is no macOS or Windows leg here (Cloudflare
+# containers are Linux-only), so this workflow — and therefore the merge gate,
+# which only reads native-CI runs — covers linux-x86_64 alone.
+#
+# The other four shipped targets are covered elsewhere: darwin-arm64 by
+# `make ci` on a laptop, and darwin-x86_64 + windows-x86_64 by the
+# `shipped-targets` matrix in .github/workflows/ci.yml (clippy-only, on GitHub's
+# macOS and Windows runners). Those are NOT part of the merge gate — a Windows
+# break can still land on main; it just gets caught on the PR instead of
+# mid-release. Move them here if native CI ever gains non-Linux runners.
 #
 # Sizing: the sandbox runs on a standard-4 instance (4 vCPU / 12 GiB / 20 GB
 # disk) with a 60-minute default cap. Two things keep runs warm: the sandbox

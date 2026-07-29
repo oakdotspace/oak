@@ -43,13 +43,26 @@ Oak is in **public beta** (v0.102.0). The quickest way in is the prebuilt
 curl -fsSL oak.space/install | sh
 ```
 
-The installer supports **macOS (Apple Silicon)** and **Linux (x86_64)**.
-After install, `oak upgrade` updates the binary in place.
+The `sh` installer supports **macOS (Apple Silicon and Intel)** and **Linux
+(x86_64)** — it picks the native binary for the machine it runs on. After
+install, `oak upgrade` updates the binary in place.
+
+Linux ARM64 binaries are published too, but the installer doesn't select them
+yet; grab `oak-linux-arm64` from the [latest GitHub
+release](https://github.com/oakdotspace/oak/releases/latest) for now.
 
 ### Windows (x86_64)
 
-The `curl … | sh` installer is Unix-only. On Windows, grab the prebuilt
-`oak-windows-x86_64.exe` from the [latest GitHub
+The `curl … | sh` installer is Unix-only; Windows has a PowerShell
+counterpart:
+
+```powershell
+irm https://oak.space/install.ps1 | iex
+```
+
+It installs `oak.exe` to `%USERPROFILE%\.local\bin` and adds that directory to
+your user `PATH`. You can also grab the prebuilt `oak-windows-x86_64.exe` from
+the [latest GitHub
 release](https://github.com/oakdotspace/oak/releases/latest) (rename it to
 `oak.exe` and put it on your `PATH`), or build from crates.io with
 `cargo install oakvcs-cli`. `oak upgrade` then updates it in place.
