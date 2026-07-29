@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::ffi::OsStr;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -19,6 +19,130 @@ pub const COMPACT_CHANGE_LIMIT: usize = 20;
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 static START: OnceLock<Instant> = OnceLock::new();
 static STRUCTURED_OUTPUT: AtomicBool = AtomicBool::new(false);
+static JSON_PAYLOAD_EMITTED: AtomicBool = AtomicBool::new(false);
+
+/// Record that a command already wrote its full JSON payload to stdout.
+///
+/// Commands that print a payload and *then* fail (today: `oak merge
+/// --dry-run --json`, which prints the merge-safety verdict before exiting
+/// non-zero on a blocking or uncertified verdict) use this so the top-level
+/// error handler does not append a second JSON document to stdout. It is
+/// deliberately NOT set by [`print_json`] itself: the suppression must be an
+/// explicit statement that the payload IS the JSON document for this run,
+/// never an accident of having printed something earlier.
+///
+/// **Precondition: the payload write actually succeeded.** Suppressing the
+/// error envelope is only sound when stdout really carries the payload; a
+/// payload that never reached the reader must NOT silence the envelope, or a
+/// failing `--json` run ends with neither a document on stdout nor a
+/// diagnosis anywhere. So this performs an explicit flush and leaves the
+/// marker clear when the flush fails: a buffered write that fails at flush
+/// time never reached the reader.
+///
+/// The check lives HERE, not at the call site, so no caller can bypass it.
+///
+/// On this branch the flush is the whole check, and that is both sound and
+/// complete: the stdout write funnel is `println!`, which PANICS on a write
+/// error, so the payload either lands or the process dies loudly. A
+/// "silently lost payload" state does not exist pre-merge.
+///
+/// # MERGE OBLIGATION — fb-106 (oak/oak @ mrmrs-e80c25, head
+/// `3f70ce6e8f121db7449e391453d4de64824d481954e9b9092483bcdf331c7362`)
+///
+/// The branch name is for readability only; it is mutable, so the binding
+/// identity is the full head above. This obligation was written and
+/// VERIFIED against exactly that head, where fb-106 declares `static
+/// STDOUT_GONE: AtomicBool = AtomicBool::new(false);` at
+/// `cli/src/output.rs:236` and `pub fn stdout_write_result() ->
+/// oak_core::Result<()>` at `cli/src/output.rs:306`. If fb-106 has advanced
+/// past that head by merge time, the merger must re-check that
+/// `STDOUT_GONE` still exists and still means the same thing — a sticky
+/// "stdout writes are being swallowed" flag — before applying the guard
+/// below; everything here is stated against that head, not against whatever
+/// the branch name currently points at.
+///
+/// fb-106 replaces the panicking funnel with one that turns stdout writes
+/// into silent no-ops after a failure and reports the loss at exit. That
+/// makes "the payload write was silently lost" reachable, and the flush
+/// alone stops detecting it: once the funnel has swallowed the write there
+/// is nothing left buffered, so the flush succeeds and the marker is set for
+/// a payload the reader never got — restoring the unconditional suppression
+/// this guard exists to prevent.
+///
+/// The merge must add EXACTLY ONE condition to this function: after the
+/// flush, return early WITHOUT setting the marker when fb-106's sticky
+/// lost-write flag `STDOUT_GONE` is set. The merged body in full:
+///
+/// ```text
+/// pub fn mark_json_payload_emitted() {
+///     if std::io::stdout().flush().is_err() {
+///         return;
+///     }
+///     if STDOUT_GONE.load(Ordering::Relaxed) {
+///         return;
+///     }
+///     JSON_PAYLOAD_EMITTED.store(true, Ordering::Relaxed);
+/// }
+/// ```
+///
+/// The three added lines are the `STDOUT_GONE` guard. Nothing else changes —
+/// in particular `merge_preview_branch_json` keeps its ordering (print
+/// payload, then mark, then return the verdict error), and the guard stays
+/// inside this function rather than moving to the call site.
+///
+/// Read `STDOUT_GONE`, NOT fb-106's `stdout_write_result()`. The question
+/// asked here is "did the payload reach the reader", and that accessor
+/// deliberately returns `Ok` for `BrokenPipe` — the one write failure
+/// fb-106 does not surface as an error, yet still a payload the reader never
+/// got. Consulting the accessor would suppress the error envelope on exactly
+/// the shape this guard is for.
+///
+/// Three test-merge obligations come with it, all MANDATORY MERGE GATES —
+/// the merge is not complete until every one of them holds, and the merger
+/// must not skip any of them:
+///
+/// 1. this branch's marker-reset helper (`tests::reset_stdout_markers`) must
+///    clear `STDOUT_GONE` as well as `JSON_PAYLOAD_EMITTED`, or one test
+///    that trips the flag leaves every later marker test seeing a lost
+///    stdout.
+/// 2. fb-106's `stdout_failures_silence_writes_and_only_real_errors_surface`
+///    must take this branch's `STDOUT_MARKER_LOCK` and call
+///    `reset_stdout_markers()` on entry: it asserts `!STDOUT_GONE` at entry,
+///    and after the merge these marker tests write that flag too.
+/// 3. a union-only test for the LOST-PAYLOAD CELL must land in the same
+///    change as the guard: it sets `STDOUT_GONE`, calls
+///    [`mark_json_payload_emitted`], and asserts the marker stays CLEAR, so
+///    that a payload the reader never got still lets the error envelope
+///    fire. This is the cell the guard exists for, and it is untested on
+///    either branch alone: there is no unit test here for the flush-failure
+///    branch, because forcing `stdout().flush()` to fail needs the process's
+///    stdout fd closed or exhausted, which is process-wide and not
+///    constructible under the test harness. Post-merge the equivalent guard
+///    IS directly testable by setting `STDOUT_GONE`, so the guard shipping
+///    without that test is an incomplete merge, not a deferred nicety.
+pub fn mark_json_payload_emitted() {
+    if std::io::stdout().flush().is_err() {
+        // The payload never landed, so it is not this run's JSON document.
+        // Leave the marker clear: the error envelope (and any end-of-run
+        // report of the lost output) must still happen.
+        return;
+    }
+    if STDOUT_GONE.load(Ordering::Relaxed) {
+        return;
+    }
+    JSON_PAYLOAD_EMITTED.store(true, Ordering::Relaxed);
+}
+
+/// True once [`mark_json_payload_emitted`] has been called this process
+/// *and* the payload it marked actually reached stdout.
+///
+/// Pre-payload failures (bad flags, not a repository, an unreadable branch)
+/// leave this false, so those still get the standard JSON error envelope —
+/// a `--json` command always emits exactly one JSON document. A payload
+/// whose write was lost leaves it false for the same reason.
+pub fn json_payload_emitted() -> bool {
+    JSON_PAYLOAD_EMITTED.load(Ordering::Relaxed)
+}
 
 /// Enable verbose timing output. Picks up the `OAK_VERBOSE=1` env var as well.
 pub fn enable_verbose() {
@@ -1653,9 +1777,71 @@ pub fn format_diff_line(line: &str) -> std::borrow::Cow<'_, str> {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+    use std::sync::Mutex;
 
     fn os(s: &str) -> OsString {
         OsString::from(s)
+    }
+
+    /// The JSON-payload marker is process-wide, so the tests that exercise
+    /// it run one at a time.
+    ///
+    /// MERGE OBLIGATION (fb-106): this lock and `reset_stdout_markers` must
+    /// also be taken by fb-106's
+    /// `stdout_failures_silence_writes_and_only_real_errors_surface`, which
+    /// asserts `!STDOUT_GONE` at entry — see the doc-comment on
+    /// [`mark_json_payload_emitted`].
+    static STDOUT_MARKER_LOCK: Mutex<()> = Mutex::new(());
+
+    /// MERGE OBLIGATION (fb-106): must also clear `STDOUT_GONE`.
+    fn reset_stdout_markers() {
+        STDOUT_GONE.store(false, Ordering::Relaxed);
+        JSON_PAYLOAD_EMITTED.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn json_payload_marker_is_set_when_the_payload_write_landed() {
+        let _guard = STDOUT_MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_stdout_markers();
+        assert!(!json_payload_emitted());
+        // stdout is writable here, so the flush inside the mark succeeds.
+        mark_json_payload_emitted();
+        assert!(
+            json_payload_emitted(),
+            "a payload that reached stdout IS this run's JSON document"
+        );
+        reset_stdout_markers();
+    }
+
+    #[test]
+    fn json_payload_marker_is_sticky_once_set() {
+        // The marker only ever means "this run already put its JSON document
+        // on stdout", so nothing later may clear it: a second payload-marking
+        // command in the same process must not hand the error envelope back
+        // a second document.
+        let _guard = STDOUT_MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_stdout_markers();
+        mark_json_payload_emitted();
+        assert!(json_payload_emitted());
+        mark_json_payload_emitted();
+        assert!(
+            json_payload_emitted(),
+            "the payload marker must stay set for the life of the process"
+        );
+        reset_stdout_markers();
+    }
+
+    #[test]
+    fn json_payload_marker_stays_clear_when_stdout_is_gone() {
+        let _guard = STDOUT_MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_stdout_markers();
+        STDOUT_GONE.store(true, Ordering::Relaxed);
+        mark_json_payload_emitted();
+        assert!(
+            !json_payload_emitted(),
+            "a swallowed payload write must not suppress the error envelope"
+        );
+        reset_stdout_markers();
     }
 
     #[test]
@@ -2084,6 +2270,8 @@ mod tests {
     fn stdout_failures_silence_writes_and_only_real_errors_surface() {
         use std::io::{Error, ErrorKind};
 
+        let _guard = STDOUT_MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_stdout_markers();
         assert!(!STDOUT_GONE.load(Ordering::Relaxed));
         assert!(stdout_write_result().is_ok());
 

@@ -30,6 +30,8 @@ Exit codes:
   4 dirty working tree blocked the operation
   5 merge/sync conflicts or in-progress conflict state
   6 network, server, or auth failure
+  7 merge prediction uncertified (not certified safe — no authoritative target
+    head, or no prediction ran at all; run `oak fetch`)
 
 Partial clones:
   oak clone <org>/<repo> --path <prefix>   sparse (partial) clone, Perforce-style
@@ -1573,6 +1575,14 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Close { json: true, .. }
         | Commands::Commit { json: true, .. }
         | Commands::Finish { json: true, .. } => true,
+        // Dry-run included: a dry-run that fails BEFORE printing anything
+        // (not a repository, an unresolvable branch, a rejected flag combo)
+        // must still emit an error envelope, or `--json` silently produces
+        // zero bytes on stdout. Suppression for the post-payload verdict
+        // errors is handled at the error site by
+        // `output::json_payload_emitted()`, which is only true once the
+        // dry-run has actually written its JSON document — a payload write
+        // that failed leaves it false, so the envelope still happens.
         Commands::Merge { json: true, .. } => true,
         Commands::Ci { action } => matches!(
             action,
@@ -1642,7 +1652,10 @@ fn commit_positional_looks_like_message(cwd: &std::path::Path, paths: &[PathBuf]
 /// Stable Oak CLI exit-code contract:
 /// 0 success; 1 generic error; 2 usage error; 3 repository locked/retryable;
 /// 4 dirty working tree blocked the operation; 5 merge/sync conflicts or an
-/// in-progress conflict state; 6 network/server/auth failure.
+/// in-progress conflict state; 6 network/server/auth failure; 7 merge
+/// prediction uncertified — NOT certified safe, whether because no
+/// authoritative target head backed the classification or because no
+/// prediction ran at all (fetch and retry). Only 0 means "certified safe".
 fn exit_code(err: &oak_core::OakError) -> i32 {
     use oak_core::OakError;
 
@@ -1659,7 +1672,9 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         | OakError::IncompleteBlobData { .. }
         | OakError::NoVerifiedCommonAncestor { .. }
         | OakError::MergeConflict(_)
+        | OakError::MergeInvariantViolation(_)
         | OakError::MergeInProgress => 5,
+        OakError::MergePredictionUncertified(_) => 7,
         OakError::Http(_)
         | OakError::Server(_)
         | OakError::R2(_)
@@ -3099,7 +3114,14 @@ fn main() {
 
     if let Err(e) = result {
         let code = exit_code(&e);
-        if json_error_envelope {
+        // A command that already wrote its full JSON payload (the merge
+        // dry-run's verdict document) must not follow it with a second JSON
+        // document; its error goes to stderr and the exit code carries the
+        // signal. Everything that failed BEFORE emitting a payload still
+        // gets an envelope, so a `--json` command never exits with an empty
+        // stdout. "Emitted" means the write landed: a payload whose write
+        // was lost leaves the marker clear and takes the envelope branch.
+        if json_error_envelope && !output::json_payload_emitted() {
             let envelope = output::JsonErrorEnvelope::from_error_with_path(&e, Some(&cwd));
             if let Err(print_err) = output::print_json_error_envelope(&envelope) {
                 output::error(&print_err.to_string());
@@ -3377,7 +3399,7 @@ fn print_help() {
         "\nRun {GREEN}oak <command> --help{RESET} for details on any command.\n"
     ));
     help_line(
-        "Exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree; 5 conflicts; 6 network/server/auth.",
+        "Exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree; 5 conflicts; 6 network/server/auth; 7 merge prediction uncertified.",
     );
     help_line("");
     help_line(&format!(
@@ -3454,6 +3476,30 @@ mod tests {
             } => (create, clean, discard),
             _ => panic!("expected the Switch subcommand"),
         }
+    }
+
+    #[test]
+    fn merge_invariant_violation_uses_conflict_exit_code() {
+        // fb-105: a dry-run that predicts destroyed target-side state must
+        // exit non-zero (merge-blocking family).
+        assert_eq!(
+            exit_code(&oak_core::OakError::MergeInvariantViolation(
+                "the predicted merge result destroys target-side state".to_string(),
+            )),
+            5
+        );
+    }
+
+    #[test]
+    fn merge_prediction_uncertified_uses_distinct_exit_code() {
+        // fb-105: automation must be able to tell "certified safe" (0) from
+        // "unable to certify" without parsing JSON; 7 is reserved for it.
+        assert_eq!(
+            exit_code(&oak_core::OakError::MergePredictionUncertified(
+                "no authoritative target head".to_string(),
+            )),
+            7
+        );
     }
 
     #[test]

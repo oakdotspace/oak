@@ -57,6 +57,18 @@ fn current_branch(dir: &Path) -> String {
     repo.get_current_branch_name().unwrap().unwrap()
 }
 
+/// Record that local `main` was verified against the remote just now, so
+/// merge-safety certification treats local target data as fresh (fb-105).
+fn mark_main_checked_now(dir: &Path) {
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    repo.set_metadata(MetadataKey::MainLastCheckedAt, &now.to_string())
+        .unwrap();
+}
+
 fn seed_local_main_from_current_head(dir: &Path) -> oak_core::Hash {
     let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
     let branch = repo.get_current_branch_name().unwrap().unwrap();
@@ -3426,6 +3438,9 @@ fn branch_review_merge_preview_json_predicts_local_conflicts() {
     std::fs::write(dir.join("branch-only.txt"), "branch-only\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, "main\n");
+    // Fresh local main so the dry-run below is certified (exit 0) and the
+    // test can focus on conflict reporting.
+    mark_main_checked_now(dir);
 
     let review = json_stdout(&oak(
         dir,
@@ -3860,6 +3875,8 @@ fn merge_dry_run_json_accepts_explicit_branch_without_switching_checkout() {
     advance_main_with_tracked_txt(dir, base, "main\n");
     assert!(oak(dir, &["switch", "-c", "observer"]).status.success());
     assert_eq!(current_branch(dir), "observer");
+    // Fresh local main so the explicit-branch dry-run is certified (exit 0).
+    mark_main_checked_now(dir);
 
     let dry_run = json_stdout(&oak(
         dir,
@@ -3872,6 +3889,258 @@ fn merge_dry_run_json_accepts_explicit_branch_without_switching_checkout() {
     assert_eq!(dry_run["clean"], false);
     assert_eq!(dry_run["conflict_file_count"], 1);
     assert_eq!(dry_run["conflict_files"][0]["path"], "tracked.txt");
+}
+
+#[test]
+fn merge_dry_run_json_carries_four_tree_merge_safety_verdict() {
+    // fb-105: the dry-run must classify the predicted result against the
+    // four trees (fork base, branch head, current target head, predicted
+    // result) and — because this local repo has never verified main against
+    // the remote — must say so and refuse to certify.
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-safety"])
+        .status
+        .success());
+    std::fs::write(dir.join("branch-only.txt"), "branch\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    advance_main_adding_file(dir, base, "new_on_main.txt", "main\n");
+
+    let out = oak(dir, &["merge", "--dry-run", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "an uncertified dry-run must exit 7 so automation can tell it from certified-safe (0)\nstderr:\n{}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("could not be certified") && stderr(&out).contains("oak fetch"),
+        "stderr must state certification was not possible and how to fix it: {}",
+        stderr(&out)
+    );
+    let dry_run: Value =
+        serde_json::from_str(&stdout(&out)).expect("dry-run still prints its JSON before exiting");
+    assert_eq!(dry_run["clean"], true);
+    assert_eq!(dry_run["invariant_violations"], serde_json::json!([]));
+    let safety = &dry_run["merge_safety"];
+    assert_eq!(safety["certified"], false);
+    assert_eq!(safety["verdict"], "uncertified");
+    assert_eq!(safety["uncertified_cause"], "stale_local_target");
+    assert_eq!(safety["target_head_source"], "stale_local");
+    assert_eq!(safety["assessed_target"], "main");
+    assert_eq!(safety["invariant_violation_count"], 0);
+    assert!(
+        safety["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.as_str().unwrap().contains("refusing to certify")),
+        "stale local target must be named explicitly: {safety}"
+    );
+    let branch_file = dry_run["changed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == "branch-only.txt")
+        .expect("branch contribution appears in changed_files");
+    assert_eq!(branch_file["merge_safety"], "branch_change");
+    assert!(
+        dry_run["changed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file["path"] != "new_on_main.txt"),
+        "the target-only file must survive the predicted merge: {}",
+        dry_run["changed_files"]
+    );
+    assert_eq!(
+        dry_run["recommended_next_commands"],
+        serde_json::json!(["oak fetch", "oak merge --dry-run --json"]),
+        "an uncertified prediction must steer through a fetch before merging"
+    );
+
+    // The review surface exposes the same verdict inside merge_preview and
+    // fails closed: no merge-safe claim, no merge recommendation.
+    let review = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "review",
+            "feature-safety",
+            "--merge-preview",
+            "--json",
+        ],
+    ));
+    let preview = &review["merge_preview"];
+    assert_eq!(preview["invariant_violations"], serde_json::json!([]));
+    assert_eq!(preview["merge_safety"]["verdict"], "uncertified");
+    assert_ne!(
+        review["recommended_action"], "validate_then_merge",
+        "an uncertified review must not recommend merging"
+    );
+    assert_eq!(review["vcs_merge_safe"], false);
+    assert!(
+        review["reason"]
+            .as_str()
+            .unwrap()
+            .contains("merge_safety_uncertified"),
+        "review reason must say certification was not possible: {}",
+        review["reason"]
+    );
+    assert!(
+        !review["recommended_next_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command.as_str().unwrap().contains("oak merge")),
+        "uncertified review must steer to fetch, not merge: {}",
+        review["recommended_next_commands"]
+    );
+
+    // Once local main is verified fresh, the same dry-run certifies and
+    // exits 0.
+    mark_main_checked_now(dir);
+    let out = oak(dir, &["merge", "--dry-run", "--json"]);
+    assert!(
+        out.status.success(),
+        "a certified, violation-free dry-run exits 0\nstderr:\n{}",
+        stderr(&out)
+    );
+    let dry_run = json_stdout(&out);
+    assert_eq!(dry_run["merge_safety"]["certified"], true);
+    assert_eq!(dry_run["merge_safety"]["verdict"], "safe");
+    assert_eq!(dry_run["merge_safety"]["target_head_source"], "fresh_local");
+    assert_eq!(
+        dry_run["recommended_next_commands"],
+        serde_json::json!(["oak merge"])
+    );
+}
+
+#[test]
+fn merge_dry_run_json_exits_uncertified_when_no_prediction_ran_at_all() {
+    // fb-105 fail-closed hole: "no prediction ran" is the WEAKEST evidence
+    // there is, and it used to exit 0 — the same signal as "certified
+    // safe". A fresh repo with no local main head is the ordinary
+    // partially-fetched shape: no parent head => no three-way prediction =>
+    // no four-tree classification. The exit code must say "unable to
+    // certify" (7), not "safe" (0), without anyone parsing JSON.
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let branch = current_branch(dir);
+
+    let out = oak(dir, &["merge", "--dry-run", "--json"]);
+
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "a dry-run that never produced a prediction must exit 7, not 0\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("prediction_unavailable")
+            && stderr(&out).contains("could not be certified")
+            && stderr(&out).contains("oak fetch"),
+        "stderr must name the cause and the fix: {}",
+        stderr(&out)
+    );
+
+    // stdout is still exactly one JSON document — the payload, printed
+    // before the non-zero exit, with no error envelope appended.
+    let dry_run: Value = serde_json::from_str(&stdout(&out))
+        .expect("dry-run prints its JSON payload before exiting non-zero");
+    assert_eq!(dry_run["prediction_available"], false);
+    assert_eq!(dry_run["clean"], Value::Null);
+    assert!(
+        dry_run.get("error").is_none(),
+        "the verdict payload must not be followed by an error envelope: {}",
+        stdout(&out)
+    );
+    assert!(
+        dry_run["merge_safety"].is_null(),
+        "no classification ran, so there is no merge_safety block: {dry_run}"
+    );
+    assert!(
+        dry_run["invariant_violations"].is_null(),
+        "absent violations mean 'not computed', never 'checked and clean': {dry_run}"
+    );
+
+    // The other end of the steering chain: review must not hand an agent a
+    // merge-executing command (nor claim merge safety) for this shape.
+    let review = json_stdout(&oak(
+        dir,
+        &["branch", "review", &branch, "--merge-preview", "--json"],
+    ));
+    assert_eq!(review["merge_preview"]["prediction_available"], false);
+    assert_ne!(review["recommended_action"], "validate_then_merge");
+    assert_ne!(review["vcs_merge_safe"], true);
+    let recommended = review["recommended_next_commands"]
+        .as_array()
+        .expect("review recommends next commands")
+        .iter()
+        .map(|command| command.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        recommended
+            .iter()
+            .all(|command| !is_merge_executing_command(command)),
+        "an unassessable branch must never be steered into a merge: {recommended:?}"
+    );
+}
+
+/// A command that actually performs a merge. `oak merge --dry-run --json`
+/// is explicitly NOT one: it is exactly where an uncertified verdict should
+/// steer an agent back to.
+fn is_merge_executing_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    (trimmed == "oak merge" || trimmed.starts_with("oak merge ")) && !trimmed.contains("--dry-run")
+}
+
+#[test]
+fn merge_dry_run_json_emits_error_envelope_when_it_fails_before_its_payload() {
+    // The JSON contract is "a --json command always emits a JSON document".
+    // Suppressing the error envelope for the whole dry-run (so the verdict
+    // payload stays the single document on stdout) also dropped it for
+    // failures that happen BEFORE any payload — those exited with zero
+    // bytes on stdout. Suppression must be scoped to "a payload was already
+    // printed".
+    let outside = tempfile::TempDir::new().unwrap();
+    let dir = outside.path();
+
+    let out = oak(dir, &["merge", "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{}", stderr(&out));
+    let envelope: Value = serde_json::from_str(&stdout(&out)).unwrap_or_else(|err| {
+        panic!(
+            "a pre-payload dry-run failure must still emit a JSON error envelope \
+             (got {} bytes on stdout: {:?}; {err})",
+            stdout(&out).len(),
+            stdout(&out)
+        )
+    });
+    assert_eq!(envelope["schema_version"], 1);
+    assert_eq!(envelope["error"]["code"], "repo_not_found");
+
+    // Same shape as the non-dry-run and non-merge JSON commands.
+    let plain_merge: Value = serde_json::from_str(&stdout(&oak(dir, &["merge", "--json"])))
+        .expect("oak merge --json emits an envelope outside a repo");
+    let status: Value = serde_json::from_str(&stdout(&oak(dir, &["status", "--json"])))
+        .expect("oak status --json emits an envelope outside a repo");
+    assert_eq!(envelope["error"]["code"], plain_merge["error"]["code"]);
+    assert_eq!(envelope["error"]["code"], status["error"]["code"]);
+
+    // A rejected flag combination is also pre-payload.
+    let repo = fixture_repo();
+    let out = oak(repo.path(), &["merge", "--dry-run", "--json", "--force"]);
+    assert_eq!(out.status.code(), Some(2), "stderr:\n{}", stderr(&out));
+    let envelope: Value = serde_json::from_str(&stdout(&out)).unwrap_or_else(|err| {
+        panic!(
+            "a rejected dry-run flag combination must still emit an envelope \
+             (stdout: {:?}; {err})",
+            stdout(&out)
+        )
+    });
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
 }
 
 #[test]
@@ -4008,6 +4277,7 @@ fn branch_review_triage_clean_contributor_recommends_validate_then_merge() {
         .success());
     std::fs::write(dir.join("tracked.txt"), "branch contribution\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
+    mark_main_checked_now(dir);
 
     let review = json_stdout(&oak(dir, &["branch", "review", "feature-clean", "--json"]));
 
@@ -4040,6 +4310,7 @@ fn branch_review_triage_marker_conflict_stays_review_when_target_risk_unknown() 
     std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, "main\n");
+    mark_main_checked_now(dir);
 
     let review = json_stdout(&oak(
         dir,
@@ -4066,6 +4337,7 @@ fn branch_triage_marker_conflict_stays_review_when_target_risk_unknown() {
     std::fs::write(dir.join("tracked.txt"), "branch\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, "main\n");
+    mark_main_checked_now(dir);
 
     let triage = json_stdout(&oak(
         dir,
@@ -4113,6 +4385,7 @@ fn branch_review_triage_add_add_marker_conflict_stays_review_when_target_risk_un
     std::fs::write(dir.join("shared.txt"), "branch addition\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_adding_file(dir, base, "shared.txt", "main addition\n");
+    mark_main_checked_now(dir);
 
     let review = json_stdout(&oak(
         dir,
@@ -4153,6 +4426,7 @@ fn branch_review_triage_marker_free_same_file_merge_keeps_target_risk_none() {
         base,
         "line1\nline2\nline3\nline4\nline5\nline6\nline7\nTARGET\n",
     );
+    mark_main_checked_now(dir);
 
     let review = json_stdout(&oak(
         dir,
@@ -4423,6 +4697,9 @@ fn seed_local_scale_triage_branches(dir: &Path, count: usize) -> String {
         repo.store_commit(&commit).unwrap();
         repo.set_branch_head(&branch, &commit.hash).unwrap();
     }
+    // Fresh local main so merge-safety certifies and the scale rows keep
+    // their validate-then-merge recommendations (fb-105 fail-closed).
+    mark_main_checked_now(dir);
 
     original_branch
 }

@@ -9,6 +9,7 @@ use oak_core::{
 };
 use serde::Serialize;
 
+use crate::commands::merge_safety;
 use crate::commands::triage::{
     derive_branch_triage, BranchTriageInput, BranchTriageJson, ChecksJson, ContributionState,
     Mergeability, RecommendedAction, TargetRisk, UniqueContributionJson,
@@ -88,6 +89,27 @@ mod tests {
             changed_file_count: None,
             changed_files: None,
             changed_files_page: None,
+            invariant_violations: Some(Vec::new()),
+            // A certified block: this helper models an ordinary healthy
+            // preview, and a claimed prediction without a block now fails
+            // closed as uncertified.
+            merge_safety: Some(crate::commands::merge_safety::MergeSafetyJson {
+                certified: true,
+                verdict: "safe",
+                uncertified_cause: None,
+                target_head_source: "live_remote_fetch",
+                assessed_target: "main".to_string(),
+                fetched_target: Some("main".to_string()),
+                fetched_target_head: Some("main-head".to_string()),
+                fork_base_commit: Some("fork".to_string()),
+                branch_head: Some("branch-head".to_string()),
+                target_head: Some("main-head".to_string()),
+                invariant_violation_count: 0,
+                invariant_violations_sample: Vec::new(),
+                overlap_count: 0,
+                overlap_paths_sample: Vec::new(),
+                reasons: Vec::new(),
+            }),
             merge_lineage_evidence: LineageJson {
                 branch_parent: Some("main".to_string()),
                 branch_own_head: Some("branch-head".to_string()),
@@ -656,6 +678,721 @@ mod tests {
             preview.changed_files
         );
         assert_eq!(preview.changed_file_count, Some(0));
+    }
+
+    fn mark_main_fresh(repo: &SqliteRepository) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        repo.set_metadata(oak_core::MetadataKey::MainLastCheckedAt, &now.to_string())
+            .unwrap();
+    }
+
+    /// main: base commit (kept.rs + removed.rs), then advances by adding
+    /// new_on_main.rs. feature forks at the base commit and intentionally
+    /// deletes removed.rs.
+    fn intentional_deletion_fixture(repo: &SqliteRepository) {
+        let (kept, _) = manifest_entry(repo, "kept.rs", "kept\n");
+        let (removed, _) = manifest_entry(repo, "removed.rs", "removed\n");
+        let base_manifest_hash = repo
+            .put_manifest(vec![kept.clone(), removed.clone()])
+            .unwrap();
+        let base_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                base_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let (new_on_main, _) = manifest_entry(repo, "new_on_main.rs", "added after fork\n");
+        let main_manifest_hash = repo
+            .put_manifest(vec![kept.clone(), removed, new_on_main])
+            .unwrap();
+        let main_head = repo
+            .put_commit(
+                "main".to_string(),
+                Some(base_head.clone()),
+                None,
+                main_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        let feature_manifest_hash = repo.put_manifest(vec![kept]).unwrap();
+        let feature_head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(base_head),
+                None,
+                feature_manifest_hash,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+    }
+
+    #[test]
+    fn merge_preview_certifies_intentional_deletion_against_fresh_target() {
+        // fb-105 category 2: the branch deleted a file the target has not
+        // touched since the fork — a valid contribution, no violation, and
+        // the target-only new file survives into the predicted result.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        intentional_deletion_fixture(&repo);
+        mark_main_fresh(&repo);
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert_eq!(preview.clean, Some(true));
+        assert_eq!(preview.invariant_violations, Some(Vec::new()));
+        let safety = preview.merge_safety.as_ref().unwrap();
+        assert!(safety.certified);
+        assert_eq!(safety.verdict, "safe");
+        assert_eq!(safety.target_head_source, "fresh_local");
+        assert_eq!(safety.assessed_target, "main");
+        assert_eq!(safety.invariant_violation_count, 0);
+        let deletion = preview
+            .changed_files
+            .iter()
+            .find(|file| file.path == "removed.rs")
+            .expect("intentional deletion appears in changed_files");
+        assert_eq!(deletion.status, "deleted");
+        assert_eq!(deletion.merge_safety, Some("branch_change"));
+        assert!(
+            preview
+                .changed_files
+                .iter()
+                .all(|file| file.path != "new_on_main.rs"),
+            "target-only file must survive the predicted merge: {:?}",
+            preview.changed_files
+        );
+        assert_eq!(preview.recommended_next_commands, vec!["oak merge"]);
+    }
+
+    #[test]
+    fn merge_preview_marks_both_sides_changed_as_overlap_warning() {
+        // fb-105 category 3: both sides changed the same file since the
+        // fork; the clean content merge is allowed but flagged as overlap.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let base = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
+        let branch = "BRANCH1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
+        let parent = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nPARENT8\n";
+        modify_modify_fixture(&repo, base, branch, parent);
+        mark_main_fresh(&repo);
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert_eq!(preview.clean, Some(true));
+        assert_eq!(preview.invariant_violations, Some(Vec::new()));
+        let safety = preview.merge_safety.as_ref().unwrap();
+        assert_eq!(safety.verdict, "safe");
+        assert_eq!(safety.overlap_count, 1);
+        assert_eq!(safety.overlap_paths_sample, vec!["core.rs".to_string()]);
+        let file = &preview.changed_files[0];
+        assert_eq!(file.path, "core.rs");
+        assert_eq!(file.merge_safety, Some("overlap"));
+        assert!(
+            safety
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("core.rs") && reason.contains("both sides")),
+            "overlap reason must name the file: {:?}",
+            safety.reasons
+        );
+    }
+
+    #[test]
+    fn merge_preview_refuses_to_certify_against_stale_local_target() {
+        // fb-105 stale-local-target fixture: without a verified-fresh local
+        // main the preview must say so and refuse to certify — never
+        // silently classify against a possibly stale target head.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        intentional_deletion_fixture(&repo);
+        // No MainLastCheckedAt metadata: local main is unverified.
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert_eq!(preview.clean, Some(true));
+        let safety = preview.merge_safety.as_ref().unwrap();
+        assert!(!safety.certified);
+        assert_eq!(safety.verdict, "uncertified");
+        assert_eq!(safety.uncertified_cause, Some("stale_local_target"));
+        assert_eq!(safety.target_head_source, "stale_local");
+        assert!(
+            safety
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("refusing to certify")),
+            "stale target must be named explicitly: {:?}",
+            safety.reasons
+        );
+        assert_eq!(
+            preview.recommended_next_commands,
+            vec!["oak fetch", "oak merge --dry-run --json"],
+            "an uncertified preview must steer through a fetch, not straight to merge"
+        );
+    }
+
+    /// True when a recommended command would actually perform a merge, as
+    /// opposed to previewing one. `oak merge --dry-run --json` is a
+    /// read-only prediction and is exactly what an uncertified verdict is
+    /// supposed to steer back to, so a plain `contains("oak merge")` check
+    /// cannot express the invariant.
+    fn is_merge_executing(command: &str) -> bool {
+        (command == "oak merge" || command.starts_with("oak merge "))
+            && !command.contains("--dry-run")
+    }
+
+    #[test]
+    fn uncertified_conflicted_preview_never_recommends_merge() {
+        // fb-105 fail-closed regression: the uncertified-AND-conflicted
+        // cell. A stale local target (no MainLastCheckedAt) plus predicted
+        // conflicts used to recommend `oak fetch` / `oak pull` / `oak
+        // merge` — an actual merge over a prediction that nothing
+        // authoritative certified. Refresh, reconcile, then dry-run again.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let base = "line1\nline2\nline3\n";
+        let branch = "line1\nBRANCH\nline3\n";
+        let parent = "line1\nPARENT\nline3\n";
+        modify_modify_fixture(&repo, base, branch, parent);
+        // No MainLastCheckedAt metadata: local main is unverified.
+
+        let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+        assert_eq!(preview.clean, Some(false), "the fixture must conflict");
+        let safety = preview.merge_safety.as_ref().unwrap();
+        assert!(!safety.certified);
+        assert_eq!(safety.verdict, "uncertified");
+        assert_eq!(safety.uncertified_cause, Some("stale_local_target"));
+        assert_eq!(
+            preview.recommended_next_commands,
+            vec!["oak fetch", "oak pull", "oak merge --dry-run --json"],
+            "uncertified + conflicted must re-run the dry run, never merge"
+        );
+        assert!(
+            !preview
+                .recommended_next_commands
+                .iter()
+                .any(|command| is_merge_executing(command)),
+            "an uncertified preview must not recommend any merge-executing command: {:?}",
+            preview.recommended_next_commands
+        );
+    }
+
+    #[test]
+    fn uncertified_preview_never_recommends_merge_for_any_clean_shape() {
+        // Generalization of the assertion above over the whole uncertified
+        // table: certified=false crossed with clean ∈ {true, false,
+        // unknown}, driven through the real preview builder. Every cell
+        // must steer back to a dry run; none may execute a merge.
+        for (base, branch, parent, expected_clean) in [
+            // Disjoint edits: clean content merge, still uncertified.
+            (
+                "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n",
+                "BRANCH1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n",
+                "line1\nline2\nline3\nline4\nline5\nline6\nline7\nPARENT8\n",
+                Some(true),
+            ),
+            // Overlapping edits: predicted conflict, uncertified.
+            (
+                "line1\nline2\nline3\n",
+                "line1\nBRANCH\nline3\n",
+                "line1\nPARENT\nline3\n",
+                Some(false),
+            ),
+        ] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+            modify_modify_fixture(&repo, base, branch, parent);
+            // No MainLastCheckedAt metadata: local main is unverified.
+
+            let preview = merge_preview_for_branch(&repo, "feature").unwrap();
+            assert_eq!(preview.clean, expected_clean);
+            assert!(!preview.merge_safety.as_ref().unwrap().certified);
+            assert!(
+                !preview
+                    .recommended_next_commands
+                    .iter()
+                    .any(|command| is_merge_executing(command)),
+                "uncertified (clean={expected_clean:?}) must not recommend a merge: {:?}",
+                preview.recommended_next_commands
+            );
+            assert_eq!(
+                preview.recommended_next_commands.last().map(String::as_str),
+                Some("oak merge --dry-run --json"),
+                "every uncertified shape must end on a dry run: {:?}",
+                preview.recommended_next_commands
+            );
+        }
+    }
+
+    #[test]
+    fn live_target_fetch_certifies_without_local_freshness_metadata() {
+        // The checkout-free --remote review path fetches the target head
+        // live; that authority certifies even without MainLastCheckedAt —
+        // but only when the fetch covered exactly the assessed target at
+        // exactly the assessed head.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        intentional_deletion_fixture(&repo);
+        let main_head = repo.get_branch_head("main").unwrap().unwrap();
+
+        let preview = merge_preview_for_branch_from(
+            &repo,
+            "feature",
+            &merge_safety::TargetDataOrigin::LiveFetched {
+                target: "main",
+                head: Some(&main_head),
+            },
+        )
+        .unwrap();
+        let safety = preview.merge_safety.as_ref().unwrap();
+        assert!(safety.certified);
+        assert_eq!(safety.verdict, "safe");
+        assert_eq!(safety.target_head_source, "live_remote_fetch");
+        assert_eq!(safety.fetched_target.as_deref(), Some("main"));
+        assert_eq!(safety.fetched_target_head, Some(main_head.to_string()));
+    }
+
+    #[test]
+    fn live_fetch_of_other_target_does_not_certify_recorded_parent() {
+        // fb-105 authority binding: the caller fetched --against some other
+        // branch, but the preview assesses the branch's RECORDED PARENT
+        // (main). The fetch's authority must not transfer — uncertified
+        // with an explicit mismatch, never a false live_remote_fetch.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        intentional_deletion_fixture(&repo);
+        let other_head = Hash("dd".repeat(32));
+
+        let preview = merge_preview_for_branch_from(
+            &repo,
+            "feature",
+            &merge_safety::TargetDataOrigin::LiveFetched {
+                target: "release-branch",
+                head: Some(&other_head),
+            },
+        )
+        .unwrap();
+        let safety = preview.merge_safety.as_ref().unwrap();
+        assert!(!safety.certified);
+        assert_eq!(safety.verdict, "uncertified");
+        assert_eq!(safety.uncertified_cause, Some("target_authority_mismatch"));
+        assert_eq!(safety.target_head_source, "live_fetch_mismatch");
+        assert_eq!(safety.assessed_target, "main");
+        assert_eq!(safety.fetched_target.as_deref(), Some("release-branch"));
+        assert!(
+            safety
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("target authority mismatch")
+                    && reason.contains("release-branch")),
+            "mismatch must be named: {:?}",
+            safety.reasons
+        );
+        assert!(
+            !preview
+                .recommended_next_commands
+                .iter()
+                .any(|command| command == "oak merge"),
+            "an uncertified preview must not recommend a bare merge: {:?}",
+            preview.recommended_next_commands
+        );
+    }
+
+    fn preview_with_violation(path: &str) -> MergePreviewJson {
+        MergePreviewJson {
+            schema_version: SCHEMA_VERSION,
+            branch: "feature".to_string(),
+            parent: Some("main".to_string()),
+            branch_head: Some("bb".repeat(32)),
+            parent_head: Some("cc".repeat(32)),
+            prediction_available: true,
+            prediction_method: "local_manifest_three_way",
+            clean: Some(true),
+            target_risk: TargetRisk::None,
+            conflict_file_count: 0,
+            conflict_files: Vec::new(),
+            changed_file_count: Some(1),
+            changed_files: Vec::new(),
+            invariant_violations: Some(vec![path.to_string()]),
+            merge_safety: Some(merge_safety::MergeSafetyJson {
+                certified: false,
+                verdict: "do_not_merge",
+                uncertified_cause: None,
+                target_head_source: "live_remote_fetch",
+                assessed_target: "main".to_string(),
+                fetched_target: Some("main".to_string()),
+                fetched_target_head: Some("cc".repeat(32)),
+                fork_base_commit: Some("aa".repeat(32)),
+                branch_head: Some("bb".repeat(32)),
+                target_head: Some("cc".repeat(32)),
+                invariant_violation_count: 1,
+                invariant_violations_sample: vec![path.to_string()],
+                overlap_count: 0,
+                overlap_paths_sample: Vec::new(),
+                reasons: vec![format!("merge invariant violation: '{path}' ...")],
+            }),
+            merge_lineage_evidence: LineageJson {
+                branch_parent: Some("main".to_string()),
+                branch_own_head: None,
+                branch_effective_head: None,
+                against_head: None,
+                comparison_head: None,
+                comparison_source: "test".to_string(),
+                fork_point: Some("aa".repeat(32)),
+                branch_commit_count: 1,
+                caveats: Vec::new(),
+            },
+            caveats: Vec::new(),
+            recommended_next_commands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn triage_turns_invariant_violation_into_do_not_merge() {
+        // A predicted invariant violation must produce an explicit blocking
+        // verdict: recommendation do_not_merge, reason naming the file and
+        // the tree evidence, and vcs_merge_safe forced to false even though
+        // the prediction itself reported "clean".
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let (entry, _) = manifest_entry(&repo, "kept.rs", "kept\n");
+        let branch_manifest = Manifest::new(vec![entry.clone()]);
+        let against_manifest = Manifest::new(vec![entry]);
+        let preview = preview_with_violation("src/new_module.rs");
+
+        let changes: Vec<FileChange> = Vec::new();
+        let triage = derive_branch_triage(
+            &repo,
+            BranchTriageInput {
+                branch: "feature",
+                remote: false,
+                branch_commit_count: 1,
+                changed_files: &changes,
+                branch_manifest: &branch_manifest,
+                against_manifest: &against_manifest,
+                missing_blob_paths: &[],
+                local_snapshot_missing: false,
+                against_head_missing: false,
+                merge_preview: &preview,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(triage.recommended_action, RecommendedAction::DoNotMerge);
+        assert!(
+            triage.reason.contains("merge_invariant_violation")
+                && triage.reason.contains("src/new_module.rs")
+                && triage.reason.contains("fork_base="),
+            "reason must name the file and tree evidence: {}",
+            triage.reason
+        );
+        assert_eq!(triage.vcs_merge_safe, Some(false));
+        assert!(!triage.merge_allowed);
+        assert_eq!(
+            review_recommendations(
+                "feature",
+                false,
+                None,
+                RecommendedAction::DoNotMerge,
+                "oak branch review feature --merge-preview --json",
+            ),
+            vec!["oak branch review feature --merge-preview --json"]
+        );
+    }
+
+    fn preview_uncertified_clean(cause: &'static str) -> MergePreviewJson {
+        let mut preview = preview_with_violation("unused.rs");
+        preview.invariant_violations = Some(Vec::new());
+        let safety = preview.merge_safety.as_mut().unwrap();
+        safety.certified = false;
+        safety.verdict = "uncertified";
+        safety.uncertified_cause = Some(cause);
+        safety.target_head_source = "stale_local";
+        safety.invariant_violation_count = 0;
+        safety.invariant_violations_sample = Vec::new();
+        safety.reasons = vec!["refusing to certify".to_string()];
+        preview
+    }
+
+    #[test]
+    fn triage_fails_closed_on_uncertified_prediction() {
+        // fb-105 fail-closed: a clean-but-uncertified prediction must never
+        // surface as merge-safe — vcs_merge_safe: false, no
+        // validate_then_merge, and recommendations steer through a fetch
+        // instead of `oak merge`.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let (kept, _) = manifest_entry(&repo, "kept.rs", "kept\n");
+        let (changed, _) = manifest_entry(&repo, "feat.rs", "branch\n");
+        let branch_manifest = Manifest::new(vec![kept.clone(), changed]);
+        let against_manifest = Manifest::new(vec![kept]);
+        let preview = preview_uncertified_clean("stale_local_target");
+
+        let changes = vec![FileChange {
+            path: "feat.rs".to_string(),
+            change_type: ChangeType::Added,
+            old_blob_hash: None,
+            new_blob_hash: Some(branch_manifest.get("feat.rs").unwrap().blob_hash.clone()),
+            old_path: None,
+            old_mode: None,
+            new_mode: Some(FileMode::Regular),
+        }];
+        let triage = derive_branch_triage(
+            &repo,
+            BranchTriageInput {
+                branch: "feature",
+                remote: false,
+                branch_commit_count: 1,
+                changed_files: &changes,
+                branch_manifest: &branch_manifest,
+                against_manifest: &against_manifest,
+                missing_blob_paths: &[],
+                local_snapshot_missing: false,
+                against_head_missing: false,
+                merge_preview: &preview,
+            },
+        )
+        .unwrap();
+
+        assert_ne!(
+            triage.recommended_action,
+            RecommendedAction::ValidateThenMerge,
+            "uncertified must never earn validate_then_merge"
+        );
+        assert_eq!(triage.recommended_action, RecommendedAction::Review);
+        assert_eq!(
+            triage.vcs_merge_safe,
+            Some(false),
+            "uncertified must fail closed, not report merge-safe"
+        );
+        assert!(
+            triage.reason.contains("merge_safety_uncertified")
+                && triage.reason.contains("stale_local_target"),
+            "reason must state certification was not possible and why: {}",
+            triage.reason
+        );
+
+        // Recommendations from the review surface steer to fetch, never to
+        // `oak merge`.
+        let review_preview = review_merge_preview_json(
+            preview_uncertified_clean("stale_local_target"),
+            &[],
+            None,
+            0,
+            None,
+        );
+        let commands = review_recommendations(
+            "feature",
+            false,
+            Some(&review_preview),
+            triage.recommended_action,
+            "oak branch review feature --merge-preview --json",
+        );
+        assert_eq!(
+            commands,
+            vec![
+                "oak fetch".to_string(),
+                "oak branch review feature --merge-preview --json".to_string(),
+            ]
+        );
+        assert!(
+            !commands.iter().any(|command| command.contains("oak merge")),
+            "uncertified recommendations must never include a merge: {commands:?}"
+        );
+    }
+
+    /// A preview that claims a prediction ran (`prediction_available:
+    /// true`, `clean: Some(true)`) but carries no merge_safety block at
+    /// all. Real previews always attach the block; only a fixture (or a
+    /// future regression) can produce this shape — which is exactly why it
+    /// must fail closed.
+    fn preview_claimed_without_safety_block() -> MergePreviewJson {
+        let mut preview = preview_with_violation("unused.rs");
+        preview.invariant_violations = None;
+        preview.merge_safety = None;
+        preview
+    }
+
+    #[test]
+    fn triage_fails_closed_when_claimed_prediction_has_no_safety_block() {
+        // fb-105 hardening: prediction_available: true with an ABSENT
+        // merge_safety block must never be inferred as certified safe —
+        // vcs_merge_safe: false, uncertified review verdict, and no merge
+        // recommendation anywhere.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let (kept, _) = manifest_entry(&repo, "kept.rs", "kept\n");
+        let (changed, _) = manifest_entry(&repo, "feat.rs", "branch\n");
+        let branch_manifest = Manifest::new(vec![kept.clone(), changed]);
+        let against_manifest = Manifest::new(vec![kept]);
+        let preview = preview_claimed_without_safety_block();
+        assert!(preview.prediction_available);
+        assert!(preview.merge_safety.is_none());
+
+        let changes = vec![FileChange {
+            path: "feat.rs".to_string(),
+            change_type: ChangeType::Added,
+            old_blob_hash: None,
+            new_blob_hash: Some(branch_manifest.get("feat.rs").unwrap().blob_hash.clone()),
+            old_path: None,
+            old_mode: None,
+            new_mode: Some(FileMode::Regular),
+        }];
+        let triage = derive_branch_triage(
+            &repo,
+            BranchTriageInput {
+                branch: "feature",
+                remote: false,
+                branch_commit_count: 1,
+                changed_files: &changes,
+                branch_manifest: &branch_manifest,
+                against_manifest: &against_manifest,
+                missing_blob_paths: &[],
+                local_snapshot_missing: false,
+                against_head_missing: false,
+                merge_preview: &preview,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            triage.vcs_merge_safe,
+            Some(false),
+            "absent merge_safety block with a claimed prediction must fail closed"
+        );
+        assert_ne!(
+            triage.recommended_action,
+            RecommendedAction::ValidateThenMerge
+        );
+        assert_eq!(triage.recommended_action, RecommendedAction::Review);
+        assert!(
+            triage.reason.contains("merge_safety_uncertified")
+                && triage.reason.contains("merge_safety_block_missing"),
+            "review-surface verdict must state the uncertified cause: {}",
+            triage.reason
+        );
+
+        // The recommendation surface also refuses to steer to a merge.
+        let review_preview =
+            review_merge_preview_json(preview_claimed_without_safety_block(), &[], None, 0, None);
+        let commands = review_recommendations(
+            "feature",
+            false,
+            Some(&review_preview),
+            triage.recommended_action,
+            "oak branch review feature --merge-preview --json",
+        );
+        assert_eq!(
+            commands,
+            vec![
+                "oak fetch".to_string(),
+                "oak branch review feature --merge-preview --json".to_string(),
+            ]
+        );
+        assert!(
+            !commands.iter().any(|command| command.contains("oak merge")),
+            "absent-block preview must never yield a merge recommendation: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn review_recommendations_never_merge_for_any_uncertified_shape() {
+        // fb-105 fail-closed, generalized across every NOT-POSITIVELY-
+        // CERTIFIED shape: an explicit uncertified verdict, a claimed
+        // prediction whose merge_safety block is absent, and a preview
+        // where no prediction ran at all (`prediction_available: false`,
+        // no block, no violation list — the ordinary partially-fetched
+        // repo). Crossed with clean in {true, false, unknown} x every
+        // triage action that reaches the preview-gated logic x
+        // local/--remote. No cell may recommend a command that merges.
+        //
+        // The no_prediction shape is the one the old "not uncertified"
+        // test let through: it is not an uncertified *verdict*, it is the
+        // absence of any verdict, which is weaker evidence, not stronger.
+        for clean in [Some(true), Some(false), None] {
+            let mut explicit = merge_preview(clean);
+            let safety = explicit.merge_safety.as_mut().unwrap();
+            safety.certified = false;
+            safety.verdict = "uncertified";
+            safety.uncertified_cause = Some("stale_local_target");
+            safety.target_head_source = "stale_local";
+
+            let mut absent_block = merge_preview(clean);
+            absent_block.merge_safety = None;
+
+            // Deliberately keeps the loop's `clean` value, including
+            // `Some(true)`: a preview that claims a clean merge while
+            // admitting no prediction ran must still never merge.
+            let mut no_prediction = merge_preview(clean);
+            no_prediction.prediction_available = false;
+            no_prediction.merge_safety = None;
+            no_prediction.invariant_violations = None;
+
+            for (shape_name, preview) in [
+                ("explicit", &explicit),
+                ("absent_block", &absent_block),
+                ("no_prediction", &no_prediction),
+            ] {
+                for action in [
+                    RecommendedAction::ValidateThenMerge,
+                    RecommendedAction::Resolve,
+                    RecommendedAction::Review,
+                    RecommendedAction::Unknown,
+                ] {
+                    for remote in [false, true] {
+                        let commands = review_recommendations(
+                            "remote-feature",
+                            remote,
+                            Some(preview),
+                            action,
+                            "oak branch review remote-feature --merge-preview --json",
+                        );
+                        assert!(
+                            !commands.iter().any(|command| is_merge_executing(command)),
+                            "uncertified ({shape_name}, clean={clean:?}, action={action:?}, \
+                             remote={remote}) must never recommend a merge: {commands:?}"
+                        );
+                        let remote_flag = if remote { " --remote" } else { "" };
+                        assert_eq!(
+                            commands,
+                            vec![
+                                "oak fetch".to_string(),
+                                format!(
+                                    "oak branch review remote-feature{remote_flag} \
+                                     --merge-preview --json"
+                                ),
+                            ],
+                            "uncertified ({shape_name}, clean={clean:?}, action={action:?}, \
+                             remote={remote}) must steer through a fetch and a re-review"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1556,6 +2293,7 @@ mod tests {
             category: None,
             patch: None,
             patch_omitted,
+            merge_safety: None,
         }
     }
 
@@ -1701,6 +2439,14 @@ pub(crate) struct MergePreviewJson {
     conflict_files: Vec<ConflictFileJson>,
     changed_file_count: Option<usize>,
     changed_files: Vec<FileSummaryJson>,
+    /// Four-tree merge-safety verdict (fb-105): paths whose target-side
+    /// state the predicted result would destroy. `Some(vec![])` means the
+    /// classification ran and found none; `None` means it could not run
+    /// (prediction unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) invariant_violations: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) merge_safety: Option<crate::commands::merge_safety::MergeSafetyJson>,
     merge_lineage_evidence: LineageJson,
     caveats: Vec<String>,
     recommended_next_commands: Vec<String>,
@@ -1724,6 +2470,11 @@ struct ReviewMergePreviewJson {
     changed_files: Option<Vec<FileSummaryJson>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     changed_files_page: Option<ChangedFilesPageJson>,
+    /// See [`MergePreviewJson::invariant_violations`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invariant_violations: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge_safety: Option<crate::commands::merge_safety::MergeSafetyJson>,
     merge_lineage_evidence: LineageJson,
     caveats: Vec<String>,
     recommended_next_commands: Vec<String>,
@@ -1757,6 +2508,11 @@ struct FileSummaryJson {
     /// filter.
     #[serde(skip_serializing_if = "is_false")]
     patch_omitted: bool,
+    /// Four-tree merge-safety class for this predicted change
+    /// ("invariant_violation" | "branch_change" | "overlap"). Only set on
+    /// merge-preview changed_files; absent elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge_safety: Option<&'static str>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1933,7 +2689,8 @@ pub async fn remote_branch_diff_json(
         force_text,
     } = options;
     validate_changed_files_window(changed_files_limit)?;
-    let workspace = prepare_remote_branch_review(path, branch, against).await?;
+    let preparation = prepare_remote_branch_review(path, branch, against).await?;
+    let workspace = &preparation.workspace;
     let repo = &workspace.repo;
     let filters = crate::commands::diff::resolve_filters(path, &workspace.work_tree, paths)?;
     let comparison = branch_comparison(repo, branch, against)?;
@@ -2110,12 +2867,25 @@ pub async fn remote_branch_review_json(
     changed_files_offset: usize,
 ) -> Result<()> {
     validate_changed_files_window(changed_files_limit)?;
-    let workspace = prepare_remote_branch_review(path, branch, against).await?;
+    let preparation = prepare_remote_branch_review(path, branch, against).await?;
+    let workspace = &preparation.workspace;
     let repo = &workspace.repo;
     let comparison = branch_comparison(repo, branch, against)?;
     let tree_evidence = tree_diff_evidence(repo, &comparison, branch, against)?;
     let changed_file_count = tree_evidence.changed_file_count;
-    let merge_preview_data = merge_preview_for_branch(repo, branch)?;
+    // The preparation fetched exactly (`against`, against_head) live from
+    // the remote; certification is bound to that pair. If the branch's
+    // recorded parent differs from `against` (or its local head differs
+    // from the fetched one), the assessment reports an authority mismatch
+    // and refuses to certify instead of borrowing the fetch's authority.
+    let merge_preview_data = merge_preview_for_branch_from(
+        repo,
+        branch,
+        &merge_safety::TargetDataOrigin::LiveFetched {
+            target: against,
+            head: preparation.against_head.as_ref(),
+        },
+    )?;
     let triage = branch_triage_json(
         repo,
         branch,
@@ -2190,11 +2960,19 @@ pub async fn remote_branch_review_json(
     ))
 }
 
+/// A remote-review workspace plus the exact `(against, head)` the live
+/// fetch covered, so merge-safety certification can be bound to it.
+struct RemoteReviewPreparation {
+    workspace: crate::commands::branch::RemoteWorkspace,
+    /// The fetched head of the `against` branch, when the remote had one.
+    against_head: Option<Hash>,
+}
+
 async fn prepare_remote_branch_review(
     path: &Path,
     branch: &str,
     against: &str,
-) -> Result<crate::commands::branch::RemoteWorkspace> {
+) -> Result<RemoteReviewPreparation> {
     let workspace = crate::commands::branch::RemoteWorkspace::open(path)?;
     let repo = &workspace.repo;
     let remote = &workspace.remote;
@@ -2234,7 +3012,11 @@ async fn prepare_remote_branch_review(
             None,
         )?;
     }
-    Ok(workspace)
+    let against_head = against_head.as_deref().map(Hash::from_hex).transpose()?;
+    Ok(RemoteReviewPreparation {
+        workspace,
+        against_head,
+    })
 }
 
 /// Machine-readable endpoint diff — the `--json` twin of `oak diff <rev>
@@ -2989,12 +3771,80 @@ pub fn merge_preview_branch_json(path: &Path, branch: Option<&str>) -> Result<()
             .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?,
     };
     let preview = merge_preview_for_branch(repo.as_ref(), &branch_name)?;
-    output::print_json(&preview)
+    let violations = preview.invariant_violations.clone().unwrap_or_default();
+    // Fail closed: a claimed prediction with no merge_safety block at all
+    // must not exit 0 as if it were certified safe (fb-105 hardening).
+    let uncertified_cause = if !preview.prediction_available {
+        // No prediction ran at all, so the four-tree classification never
+        // ran either: nothing assessed this merge. Exiting 0 here would
+        // hand automation the same signal as "certified safe" — the exact
+        // hole the exit-code contract exists to close. Fail closed
+        // (fb-105): reachable on any partially-fetched repo (no local
+        // parent head, incomplete ancestry, missing manifests/blobs).
+        Some("prediction_unavailable")
+    } else {
+        match preview.merge_safety.as_ref() {
+            Some(safety) if safety.verdict == "uncertified" => {
+                Some(safety.uncertified_cause.unwrap_or("uncertified"))
+            }
+            Some(_) => None,
+            None => Some("merge_safety_block_missing"),
+        }
+    };
+    output::print_json(&preview)?;
+    // From here on the payload IS this run's JSON document — *provided it
+    // actually reached stdout*: the verdict errors below must not be
+    // followed by an error envelope on stdout. Failures ABOVE this line (not
+    // a repository, unresolvable branch) never reach it, so they still get
+    // the envelope; and `mark_json_payload_emitted` itself no-ops when the
+    // write was lost, so a payload that never landed still gets one too.
+    output::mark_json_payload_emitted();
+    if !violations.is_empty() {
+        // Explicit blocking verdict: the JSON above carries the canonical
+        // path list (invariant_violations) and the tree evidence
+        // (merge_safety.reasons); the non-zero exit makes the dry-run itself
+        // fail loudly instead of reporting "clean".
+        return Err(OakError::MergeInvariantViolation(format!(
+            "the predicted merge result destroys target-side state the branch never touched \
+             ({}). Do not merge; rebuild the change on the current target instead \
+             (full path list in invariant_violations in the --json output).",
+            crate::commands::merge_safety::bounded_path_list(&violations)
+        )));
+    }
+    if let Some(cause) = uncertified_cause {
+        // Distinct non-zero exit (7) so automation can tell "certified
+        // safe" (0) from "unable to certify" without parsing JSON.
+        let detail = if cause == "prediction_unavailable" {
+            "no merge prediction could be produced from local data, so the four-tree \
+             merge-safety classification never ran (see caveats in the --json output)"
+        } else {
+            "details in merge_safety.reasons in the --json output"
+        };
+        return Err(OakError::MergePredictionUncertified(format!(
+            "the merge prediction could not be certified against an authoritative target head \
+             ({cause}). Run `oak fetch` (or `oak branch review --remote --merge-preview --json`) \
+             and retry; {detail}."
+        )));
+    }
+    Ok(())
 }
 
+/// Local-data merge preview. Target-head freshness is judged from
+/// `MainLastCheckedAt`; use [`merge_preview_for_branch_from`] with a
+/// [`merge_safety::TargetDataOrigin::LiveFetched`] origin when the caller
+/// has just fetched a target head from the remote (checkout-free `--remote`
+/// review), so certification is bound to exactly that fetched target.
 pub(crate) fn merge_preview_for_branch(
     repo: &dyn Repository,
     branch: &str,
+) -> Result<MergePreviewJson> {
+    merge_preview_for_branch_from(repo, branch, &merge_safety::TargetDataOrigin::LocalOnly)
+}
+
+pub(crate) fn merge_preview_for_branch_from(
+    repo: &dyn Repository,
+    branch: &str,
+    target_origin: &merge_safety::TargetDataOrigin<'_>,
 ) -> Result<MergePreviewJson> {
     let branch_row = repo
         .get_branch(branch)?
@@ -3126,11 +3976,81 @@ pub(crate) fn merge_preview_for_branch(
         )?,
         &conflict_paths,
     );
-    let changed_files =
+    let mut changed_files =
         summarize_manifest_changes_with_merged_blobs(repo, &changes, &prediction.merged_blobs)?;
     let conflicts = prediction.conflict_files;
     let clean = conflicts.is_empty();
-    let recommended = if clean {
+
+    // Four-tree merge-safety classification (fb-105): judge the predicted
+    // result against the branch's FORK BASE (the lineage fork point,
+    // resolved independently of the merge base above), the BRANCH HEAD, and
+    // the CURRENT TARGET HEAD.
+    let fork_base_manifest = match comparison.fork_point.as_ref() {
+        Some(fork) => match manifest_for_head(repo, Some(fork)) {
+            Ok(manifest) => Some(manifest),
+            Err(err) if is_local_merge_data_unavailable(&err) => {
+                caveats.push(
+                    "Fork-point manifest is incomplete locally; merge-safety classification is unavailable."
+                        .to_string(),
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        },
+        None => None,
+    };
+    // Bind the caller's target-data origin to the exact target this
+    // assessment classifies against (the branch's recorded parent at its
+    // local head): a live fetch of a *different* target or head must not
+    // transfer its authority.
+    let authority =
+        merge_safety::resolve_target_authority(repo, target_origin, parent_name, parent_head_hash)?;
+    let conflict_path_set: HashSet<String> = conflict_paths.iter().cloned().collect();
+    let assessment = merge_safety::assess(merge_safety::MergeSafetyInput {
+        fork_base: fork_base_manifest.as_ref(),
+        branch: &branch_manifest,
+        target: &parent_manifest,
+        predicted: &merged_manifest,
+        predicted_conflicts: &conflict_path_set,
+        assessed_target: parent_name,
+        authority,
+        fork_base_commit: comparison.fork_point.as_ref(),
+        branch_head: branch_head.as_ref(),
+        target_head: Some(parent_head_hash),
+    });
+    for file in &mut changed_files {
+        if let Some(class) = assessment.per_file.get(&file.path) {
+            file.merge_safety = Some(class.as_str());
+        }
+    }
+    if !assessment.invariant_violations.is_empty() {
+        // One bounded caveat; the canonical path list is in
+        // invariant_violations and the evidence in merge_safety.reasons.
+        caveats.push(format!(
+            "Merge invariant violation on {} path(s): {} — the predicted merge result destroys \
+             target-side state the branch never touched.",
+            assessment.invariant_violations.len(),
+            merge_safety::bounded_path_list(&assessment.invariant_violations)
+        ));
+    }
+
+    let recommended = if !assessment.invariant_violations.is_empty() {
+        // Blocking verdict: never recommend `oak merge` over a predicted
+        // result that destroys target-side state.
+        vec![format!("oak branch review {branch} --merge-preview --json")]
+    } else if !assessment.json.certified {
+        // Fail closed: an uncertified prediction never earns a merge
+        // recommendation, conflicted or not. No authoritative target head
+        // backed the classification, so the only honest next step is to
+        // refresh (and, when conflicts are predicted, reconcile) and then
+        // re-run the *dry run* until certification succeeds.
+        let mut commands = vec!["oak fetch".to_string()];
+        if !clean {
+            commands.push("oak pull".to_string());
+        }
+        commands.push("oak merge --dry-run --json".to_string());
+        commands
+    } else if clean {
         vec!["oak merge".to_string()]
     } else {
         vec!["oak pull".to_string(), "oak merge".to_string()]
@@ -3150,6 +4070,8 @@ pub(crate) fn merge_preview_for_branch(
         conflict_files: conflicts,
         changed_file_count: Some(changed_files.len()),
         changed_files,
+        invariant_violations: Some(assessment.invariant_violations),
+        merge_safety: Some(assessment.json),
         merge_lineage_evidence: lineage_json_with_count(&comparison, branch_commit_count),
         caveats,
         recommended_next_commands: recommended,
@@ -3190,6 +4112,8 @@ fn review_merge_preview_json(
         changed_file_count: (!duplicate_changed_files).then_some(preview.changed_file_count),
         changed_files,
         changed_files_page,
+        invariant_violations: preview.invariant_violations,
+        merge_safety: preview.merge_safety,
         merge_lineage_evidence: preview.merge_lineage_evidence,
         caveats: preview.caveats,
         recommended_next_commands: preview.recommended_next_commands,
@@ -3299,7 +4223,7 @@ fn review_recommendations(
 ) -> Vec<String> {
     let remote_flag = if remote { " --remote" } else { "" };
     match triage_action {
-        RecommendedAction::Close | RecommendedAction::Rebuild => {
+        RecommendedAction::Close | RecommendedAction::Rebuild | RecommendedAction::DoNotMerge => {
             return vec![triage_command.to_string()]
         }
         RecommendedAction::ValidateThenMerge | RecommendedAction::Resolve => {}
@@ -3310,6 +4234,39 @@ fn review_recommendations(
             "oak branch review {branch}{remote_flag} --merge-preview --json"
         )];
     };
+    if preview
+        .invariant_violations
+        .as_ref()
+        .is_some_and(|violations| !violations.is_empty())
+    {
+        // Never recommend a merge over a predicted invariant violation.
+        return vec![format!(
+            "oak branch review {branch}{remote_flag} --merge-preview --json"
+        )];
+    }
+    // Gate on POSITIVE certification, not on the absence of an explicit
+    // "uncertified" verdict (fb-105 fail-closed): a merge-executing
+    // recommendation requires a merge_safety block that says `certified`
+    // and a violation list that ran and came back empty. Every other shape
+    // — an explicit uncertified verdict, a claimed prediction whose
+    // merge_safety block is absent, and a preview where no prediction ran
+    // at all (`prediction_available: false`, which the old
+    // "not-uncertified" test let through) — steers back through a refresh.
+    let certified = preview.prediction_available
+        && preview
+            .merge_safety
+            .as_ref()
+            .is_some_and(|safety| safety.certified)
+        && preview
+            .invariant_violations
+            .as_ref()
+            .is_some_and(|violations| violations.is_empty());
+    if !certified {
+        return vec![
+            "oak fetch".to_string(),
+            format!("oak branch review {branch}{remote_flag} --merge-preview --json"),
+        ];
+    }
 
     let switch_command = format!("oak switch {branch}");
     if remote && preview.clean == Some(true) {
@@ -3351,6 +4308,10 @@ fn unavailable_merge_preview(
         conflict_files: Vec::new(),
         changed_file_count: None,
         changed_files: Vec::new(),
+        // No prediction ran, so the four-tree classification could not run
+        // either: absent means "not computed", never "checked and clean".
+        invariant_violations: None,
+        merge_safety: None,
         merge_lineage_evidence: lineage_json(comparison),
         caveats,
         recommended_next_commands: vec!["oak fetch".to_string(), "oak pull".to_string()],
@@ -4288,6 +5249,7 @@ fn file_summary(
             category: classify_change(&change.path, None, None, false),
             patch: None,
             patch_omitted: false,
+            merge_safety: None,
         };
     }
 
@@ -4304,6 +5266,7 @@ fn file_summary(
         category: classify_change(&change.path, old_bytes, new_bytes, binary_or_large),
         patch: None,
         patch_omitted: false,
+        merge_safety: None,
     }
 }
 

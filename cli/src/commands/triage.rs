@@ -24,6 +24,10 @@ pub enum RecommendedAction {
     ValidateThenMerge,
     Resolve,
     Rebuild,
+    /// Hard-fail: the four-tree merge-safety classification found a merge
+    /// invariant violation — the predicted result destroys target-side
+    /// state the branch never touched (fb-105).
+    DoNotMerge,
     Review,
     Unknown,
 }
@@ -161,12 +165,20 @@ pub fn derive_branch_triage(
             ContributionState::Empty | ContributionState::SupersededExact
         );
 
-    let vcs_merge_safe = if matches!(
+    let vcs_merge_safe = if preview_invariant_violations(input.merge_preview).is_some() {
+        // An invariant violation is merge-unsafe whatever the contribution
+        // state says (fb-105).
+        Some(false)
+    } else if matches!(
         contribution,
         ContributionState::Empty | ContributionState::SupersededExact
     ) {
+        // Close-recommended branches make no merge-safety claim at all.
         None
     } else {
+        // vcs_merge_safe_from_preview fails closed on uncertified
+        // predictions: it can return Some(false) or None, never Some(true),
+        // without an authoritative target head (fb-105).
         vcs_merge_safe_from_preview(input.merge_preview)
     };
 
@@ -271,6 +283,15 @@ fn recommended_action_detail(
             input.next_detail_command.to_string(),
             Some(input.reason.to_string()),
             vec!["branch_reverts_target".to_string()],
+        ),
+        RecommendedAction::DoNotMerge => (
+            Kind::ReviewBranch,
+            input.next_detail_command.to_string(),
+            Some(input.reason.to_string()),
+            vec![
+                "merge_invariant_violation".to_string(),
+                "merge_would_destroy_target_side_state".to_string(),
+            ],
         ),
         RecommendedAction::Review => (
             Kind::ReviewBranch,
@@ -437,7 +458,50 @@ fn vcs_merge_safe_from_preview(preview: &MergePreviewJson) -> Option<bool> {
     if !preview.prediction_available {
         return None;
     }
+    // A conflict-free prediction that would destroy target-side state is
+    // not merge-safe, whatever `clean` says (fb-105).
+    if preview_invariant_violations(preview).is_some() {
+        return Some(false);
+    }
+    // An uncertified prediction is never merge-safe: no authoritative
+    // target head backed the classification (fb-105, fail closed).
+    if preview_uncertified(preview) {
+        return Some(false);
+    }
     preview.clean
+}
+
+/// The preview's merge-invariant violations, when the four-tree
+/// classification ran and found any.
+fn preview_invariant_violations(preview: &MergePreviewJson) -> Option<&[String]> {
+    preview
+        .invariant_violations
+        .as_deref()
+        .filter(|violations| !violations.is_empty())
+}
+
+/// True when the four-tree classification ran but could not be certified
+/// against an authoritative target head.
+fn preview_uncertified(preview: &MergePreviewJson) -> bool {
+    if !preview.prediction_available {
+        // No prediction claimed: the missing-prediction paths handle it.
+        return false;
+    }
+    match preview.merge_safety.as_ref() {
+        Some(safety) => !safety.certified,
+        // A claimed prediction with no merge_safety block at all: nothing
+        // vouched for it, so nothing may infer "certified safe" from it.
+        // Fail closed (fb-105 hardening).
+        None => true,
+    }
+}
+
+/// Why [`preview_uncertified`] holds, for reason strings.
+fn preview_uncertified_cause(preview: &MergePreviewJson) -> &'static str {
+    match preview.merge_safety.as_ref() {
+        Some(safety) => safety.uncertified_cause.unwrap_or("uncertified"),
+        None => "merge_safety_block_missing",
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,6 +549,35 @@ fn recommend_action(
     vcs_merge_safe: Option<bool>,
     preview: &MergePreviewJson,
 ) -> (RecommendedAction, String, &'static str, &'static str) {
+    // A merge invariant violation trumps every other signal: merging would
+    // destroy target-side state the branch never touched (fb-105). Name
+    // each file and the tree evidence that produced the verdict.
+    if let Some(violations) = preview_invariant_violations(preview) {
+        let evidence = preview
+            .merge_safety
+            .as_ref()
+            .map(|safety| {
+                format!(
+                    "fork_base={}, branch_head={}, target_head={} ({})",
+                    safety.fork_base_commit.as_deref().unwrap_or("unavailable"),
+                    safety.branch_head.as_deref().unwrap_or("unavailable"),
+                    safety.target_head.as_deref().unwrap_or("unavailable"),
+                    safety.target_head_source,
+                )
+            })
+            .unwrap_or_else(|| "merge_safety evidence unavailable".to_string());
+        return (
+            RecommendedAction::DoNotMerge,
+            format!(
+                "merge_invariant_violation: predicted merge result destroys target-side \
+                 state the branch never touched: {} (evidence: {evidence})",
+                crate::commands::merge_safety::bounded_path_list(violations)
+            ),
+            "high",
+            "merge_safety_four_tree",
+        );
+    }
+
     if contribution == ContributionState::Empty && close_allowed {
         return (
             RecommendedAction::Close,
@@ -511,6 +604,25 @@ fn recommend_action(
             "reverts_target_exact".to_string(),
             "high",
             "merge_projection",
+        );
+    }
+
+    // Fail closed on an uncertified prediction: without an authoritative
+    // target head no evidence below can justify a merge recommendation.
+    // Covers both an explicit uncertified verdict and a claimed prediction
+    // whose merge_safety block is absent entirely (fb-105 hardening).
+    // Close/Rebuild above stay reachable — neither merges anything.
+    if preview_uncertified(preview) {
+        let cause = preview_uncertified_cause(preview);
+        return (
+            RecommendedAction::Review,
+            format!(
+                "merge_safety_uncertified: {cause} — the prediction could not be certified \
+                 against an authoritative target head; refresh (`oak fetch` or `oak branch \
+                 review --remote`) before merging"
+            ),
+            "low",
+            "merge_safety_four_tree",
         );
     }
 

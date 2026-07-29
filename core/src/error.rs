@@ -165,6 +165,12 @@ pub enum OakError {
     #[error("Merge conflict: {0} file(s) modified on both branches since fork")]
     MergeConflict(usize),
 
+    #[error("Merge invariant violation: {0}")]
+    MergeInvariantViolation(String),
+
+    #[error("Merge prediction uncertified: {0}")]
+    MergePredictionUncertified(String),
+
     #[error("A merge is already in progress. Use 'oak merge --continue' or 'oak merge --abort'.")]
     MergeInProgress,
 

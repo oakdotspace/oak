@@ -71,3 +71,31 @@ oak branch triage [--against main] [--only BUCKET] [--json]
 
 `--merge-preview` adds local conflict prediction; `oak merge --dry-run
 --json` gives the fullest local prediction for the current branch.
+
+Both carry a four-tree `merge_safety` verdict (see `docs/merge-safety.md`):
+`invariant_violations` lists paths whose target-side state the predicted
+merge would destroy — a violation makes the dry-run exit 5 and review
+recommend `do_not_merge`. From these CLI commands that list is complete for
+the local classification (no cap, no filtering), so `[]` really does mean
+"checked and clean"; absent means the classification could not run. Do not
+assume the same of a field with that name from a *server* API response —
+oakspace's checkout-free review API caps it (10,000 paths) and filters it by
+path policy, and reports the shortfall in `invariant_violations_truncated`
+alongside a `violations_digest` that covers the complete set. Gate on the
+verdict and those flags, never on the list looking short or empty. That
+digest is a keyed MAC under a server-side secret (it covers the complete sets
+including paths path policy hides from you, which is why you can neither
+recompute nor verify it): relay it verbatim, never recompute or synthesize
+one, and never read `violations_digest: null` as "no violations" — its nullity
+says nothing about the classified sets. `null` has two causes, told apart by
+`ack_key_id`: `""` means the server has no acknowledgement key configured, so
+overrides are unavailable and an attempt fails fast; a non-empty `ack_key_id`
+means the classification itself could not be completed
+(`uncertified_cause: "classification_incomplete"` — a transient blob-fetch
+failure, so retry). Never send a merge request with a missing or invented
+token.
+`verdict: "uncertified"` means no authoritative
+target head backed the check (stale local data, or a fetch that covered a
+different target); the dry-run then exits 7 and review fails closed
+(`vcs_merge_safe: false`, no merge recommendation) — run `oak fetch` (or
+review with `--remote`) and retry.
