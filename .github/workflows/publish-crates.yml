@@ -44,8 +44,9 @@ on:
         type: boolean
         default: true
 
-permissions:
-  contents: read
+# Least privilege: this workflow publishes to crates.io, never to GitHub, so
+# the GITHUB_TOKEN grant is nothing by default and `contents: read` per job.
+permissions: {}
 
 concurrency:
   group: publish-crates
@@ -55,10 +56,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # CREDENTIAL-BEARING (CARGO_REGISTRY_TOKEN), and it publishes to crates.io
+  # rather than to GitHub — so its GITHUB_TOKEN needs read access only, and
+  # the runner keeps no persisted git credential.
   publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       # Pin to the repo's toolchain (matches ci.yml).
       - uses: dtolnay/rust-toolchain@master

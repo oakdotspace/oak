@@ -30,28 +30,46 @@ concurrency:
   group: canary
   cancel-in-progress: true
 
-permissions:
-  contents: write
+# Least privilege: the workflow grants nothing by default and each job opts
+# in to exactly what it needs. Only `publish` writes anything, so only it gets
+# `contents: write`; the build/signing jobs inside the reusable workflows
+# declare `contents: read` for themselves.
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   cli:
+    # The permissions declared on a reusable-workflow call job are the CEILING
+    # the called workflow inherits; its jobs re-declare what they need.
+    permissions:
+      contents: read
     uses: ./.github/workflows/_build-cli.yml
     secrets: inherit
 
   app:
+    permissions:
+      contents: read
     uses: ./.github/workflows/_build-macos-app.yml
     with:
       artifact-name: oak-mounter-app
     secrets: inherit
 
+  # The only job that publishes, and the only one with a write token.
   publish:
     runs-on: ubuntu-latest
     needs: [cli, app]
+    permissions:
+      contents: write
     steps:
+      # persist-credentials: false — this job's git credential would be a
+      # second, ambient write path alongside the GH_TOKEN it uses
+      # deliberately. `gh release` authenticates explicitly; nothing here
+      # runs git.
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Collect built binaries
         uses: actions/download-artifact@v8

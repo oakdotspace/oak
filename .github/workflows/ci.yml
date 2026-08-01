@@ -9,14 +9,21 @@ on:
     branches: [oak]
   pull_request:
 
+# Least privilege: CI reads the repository and nothing else.
+permissions: {}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       # Pin to the repo's rust-toolchain.toml channel (1.94) with rustfmt+clippy.
       - uses: dtolnay/rust-toolchain@master
@@ -80,8 +87,12 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       # Same 1.94 pin as the `check` job and `_build-cli.yml`; clippy only,
       # since rustfmt is target-independent and already enforced above.

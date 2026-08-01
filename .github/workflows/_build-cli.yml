@@ -16,6 +16,23 @@ name: Build CLI binaries
 # this). require-signing also asserts, post-build, that both darwin binaries
 # actually carry a Developer ID signature — catching a cert that imported
 # but failed to resolve.
+#
+# THE SIGNING IDENTITY IS DERIVED FROM THE IMPORTED P12, never configured.
+# `scripts/derive-sign-identity.sh --keychain` requires exactly one VALID
+# "Developer ID Application" identity in the ephemeral signing keychain and
+# prints its SHA-1, which is what `make build-release-macos` then signs with.
+# So the identity cannot drift from the certificate, and it is validated
+# BEFORE the (long) build rather than after it. MACOS_SIGN_IDENTITY, when set,
+# is only an optional cross-check (`--expect`) that fails loudly on
+# disagreement instead of signing with something other than what the operator
+# believes.
+#
+# LEAST PRIVILEGE. Nothing here publishes, so the workflow default is
+# `permissions: {}` and every job re-declares `contents: read` explicitly
+# (explicit so it can be audited per job rather than inferred). Every checkout
+# runs with `persist-credentials: false`, so the runner that holds the
+# Developer ID private key holds no git credential able to write to this
+# repository.
 on:
   workflow_call:
     inputs:
@@ -25,17 +42,29 @@ on:
         type: boolean
         default: false
 
+# Least privilege, workflow-wide: nothing in this workflow publishes, so the
+# default grant is nothing at all and each job opts in to `contents: read`.
+permissions: {}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # CREDENTIAL-BEARING: imports the Developer ID P12 into an ephemeral
+  # keychain. Read-only token; no git credential left on the runner.
   macos:
     runs-on: macos-latest
+    permissions:
+      contents: read
     env:
       # Lifted to job scope so the import step's `if:` can test it.
       MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
     steps:
+      # persist-credentials: false — a runner that will hold the Developer ID
+      # private key must not also hold a git credential for this repository.
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       # Fail BEFORE the (long) build when signing is required but the cert
       # secret is absent — a stable release must never ship ad-hoc-signed
@@ -76,21 +105,48 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | sed 's/"//g')
           rm -f "$CERT"
 
-      - name: Build + sign macOS binaries
+      # Derive the signing identity FROM THE IMPORTED P12 — the fix for the
+      # rotation incident. Requires exactly one valid "Developer ID
+      # Application" identity in the ephemeral keychain (scoped to it, so a
+      # pre-existing identity elsewhere on the runner cannot satisfy this) and
+      # prints its SHA-1. Runs before the build, so a missing/expired/ambiguous
+      # certificate fails in seconds rather than after a full multi-target
+      # compile. MACOS_SIGN_IDENTITY, if configured, is passed as `--expect`:
+      # a purely optional cross-check that fails loudly when the configured
+      # value disagrees with the certificate that was actually imported.
+      - name: Derive signing identity from the imported certificate
+        id: sign-identity
+        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
         env:
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
           set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/oak-signing.keychain-db"
+          # No arrays: the runner's /bin/bash is 3.2, where expanding an empty
+          # array under `set -u` is itself an error.
           if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
-            make build-release-macos SIGN_IDENTITY="$MACOS_SIGN_IDENTITY"
+            identity="$(bash scripts/derive-sign-identity.sh --keychain "$KEYCHAIN" --expect "$MACOS_SIGN_IDENTITY")"
           else
-            make build-release-macos
+            identity="$(bash scripts/derive-sign-identity.sh --keychain "$KEYCHAIN")"
           fi
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+
+      - name: Build + sign macOS binaries
+        env:
+          SIGN_IDENTITY: ${{ steps.sign-identity.outputs.identity }}
+        run: |
+          set -euo pipefail
+          # Empty only when no cert secret is configured (canary / dry runs);
+          # the Makefile then leaves the binaries ad-hoc signed with a warning.
+          # Non-empty means it was derived from the imported P12, and the
+          # Makefile fails hard if it is not a valid keychain identity.
+          make build-release-macos SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 
       # Belt-and-braces for require-signing: assert the binaries that will be
-      # uploaded actually carry a Developer ID signature. Catches the
-      # cert-present-but-identity-unresolved case, where the Makefile's
-      # codesign step can degrade to a warning.
+      # uploaded actually carry a Developer ID signature. The derive step and
+      # the Makefile now both fail closed rather than warning, so this should
+      # be unreachable — it stays as an independent check on the bytes that
+      # are actually about to be uploaded.
       - name: Verify Developer ID signatures (stable release)
         if: ${{ inputs.require-signing }}
         run: |
@@ -112,10 +168,15 @@ jobs:
             target/releases/oak-darwin-arm64
             target/releases/oak-darwin-x86_64
 
+  # No credential of any kind: read-only token.
   linux:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -156,10 +217,16 @@ jobs:
   # no NASM/CMake/C toolchain is needed beyond the MSVC linker the runner ships.
   # The Makefile target runs through Git Bash (shell: bash) for parity with the
   # macOS/Linux halves.
+  #
+  # No credential of any kind either: read-only token.
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@master
         with:

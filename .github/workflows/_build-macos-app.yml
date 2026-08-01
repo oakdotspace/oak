@@ -21,6 +21,12 @@ name: Build OakFS app
 #   MACOS_NOTARY_KEY_BASE64         — base64 of the .p8 App Store Connect API key
 #   MACOS_NOTARY_KEY_ID             — the key's ID
 #   MACOS_NOTARY_ISSUER_ID          — the issuer UUID
+#
+# LEAST PRIVILEGE (same contract as _build-cli.yml): the workflow default is
+# `permissions: {}` — nothing here publishes — and the one job opts in to
+# `contents: read`. Every checkout runs `persist-credentials: false`, so the
+# runner holding the Developer ID private key, the provisioning profiles and
+# the notary key holds no git credential able to write to this repository.
 on:
   workflow_call:
     inputs:
@@ -37,19 +43,31 @@ on:
         description: "'true' when the built app was notarized and stapled (stable releases require this; canary tolerates un-notarized builds)"
         value: ${{ jobs.app.outputs.notarized }}
 
+# Least privilege, workflow-wide: nothing in this workflow publishes.
+permissions: {}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # CREDENTIAL-BEARING: imports the Developer ID P12, the two provisioning
+  # profiles and the App Store Connect notary key. Read-only token; no git
+  # credential left on the runner.
   app:
     runs-on: macos-latest
+    permissions:
+      contents: read
     outputs:
       built: ${{ steps.gate.outputs.ready }}
       notarized: ${{ steps.notarize.outputs.notarized }}
     env:
       MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
     steps:
+      # persist-credentials: false — a runner that will hold the Developer ID
+      # private key must not also hold a git credential for this repository.
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       # FSKit and the macOS 26.0 deployment target need the macOS 26 SDK; pick the
       # newest Xcode the runner has.

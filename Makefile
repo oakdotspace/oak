@@ -15,12 +15,28 @@ GLIBC_VER ?= 2.31
 
 # macOS code signing. SHA-1 hash of the "Developer ID Application" cert used to
 # sign the darwin binaries (a hash, not the name, because two valid Developer
-# ID certs share that name and signing-by-name is ambiguous). Signing is
-# skipped with a warning if this identity isn't in the keychain, so
-# `build-release-all` still works on machines without the cert (the binaries
-# keep their runnable ad-hoc linker signature). Override to sign with a
-# different identity, or set empty to force-skip.
-SIGN_IDENTITY ?= 981A6F2BB57517E4CA6A4F80CF3D1693F0F5191F
+# ID certs share that name and signing-by-name is ambiguous).
+#
+# NO DEFAULT — deliberately. A hardcoded default here went stale when the
+# certificate rotated: with the MACOS_SIGN_IDENTITY secret unset, the old hash
+# matched nothing in the keychain, the recipe's "identity in keychain? sign :
+# warn" shape silently took the ad-hoc path, and a full multi-platform release
+# run then failed LATE on the post-build signature assertion. The rules now
+# are:
+#   * empty (the default): Developer-ID signing is SKIPPED with a warning and
+#     the binaries keep their runnable ad-hoc linker signature — so plain
+#     `make build-release-macos` still works on machines without the cert.
+#   * non-empty: the identity MUST be a valid codesigning identity in the
+#     keychain, or the build FAILS. There is no silent ad-hoc fallback — that
+#     silence was the incident.
+# CI derives the value from the imported P12 rather than configuring it
+# (scripts/derive-sign-identity.sh over `security find-identity` output — see
+# .github/workflows/_build-cli.yml), so it can never drift from the actual
+# certificate. For a local signed build, pass it explicitly:
+#   make build-release-macos SIGN_IDENTITY=<sha1>
+# and find your <sha1> with:
+#   security find-identity -v -p codesigning
+SIGN_IDENTITY ?=
 
 # Release-artifact signing (minisign). MINISIGN_SECKEY is the path to the minisign
 # secret key that signs EVERY release binary (all platforms, not just macOS).
@@ -129,10 +145,15 @@ release-proof:
 # promotion predicate (scripts/release-state.sh, incl. the promoted_at
 # type/format matrix), upload-release's staging-protocol rollback handling
 # (404/410 + release_writes_retired) against a stub server, promote-release's
-# CAS hash-map construction, and the post-promotion confirmation gate.
-# No network; nothing real is staged or promoted. Needs jq + python3.
+# CAS hash-map construction, the post-promotion confirmation gate, and the
+# signing-identity derivation (scripts/derive-sign-identity.sh against fixture
+# `security find-identity` output — the 0/1/2/expired identity matrix and the
+# MACOS_SIGN_IDENTITY cross-check).
+# No network; nothing real is staged or promoted; no macOS or keychain needed.
+# Needs jq + python3.
 test-release-scripts:
 	@bash scripts/tests/release-state-test.sh
+	@bash scripts/tests/derive-sign-identity-test.sh
 
 # ----------------------------------------------------------------------------
 # Release binaries
@@ -189,16 +210,31 @@ build-release-macos:
 	cp target/x86_64-apple-darwin/release/oak target/releases/oak-darwin-x86_64
 	# --- Developer ID code signing ------------------------------------------
 	# Hardened runtime (--options runtime) + a trusted timestamp keep the
-	# binaries notarization-ready. Skips gracefully (ad-hoc signature retained)
-	# when the cert isn't on this machine, so non-release builds still work.
-	@if [ -n "$(SIGN_IDENTITY)" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q "$(SIGN_IDENTITY)"; then \
+	# binaries notarization-ready.
+	#
+	# Two paths only, and NO silent third one (see the SIGN_IDENTITY comment at
+	# the top of this file). SIGN_IDENTITY empty => skip with a warning, so a
+	# machine without the cert can still produce runnable ad-hoc-signed
+	# binaries. SIGN_IDENTITY set => it must be a VALID codesigning identity in
+	# the keychain or this fails hard. The old shape fell back to ad-hoc when a
+	# configured identity was not in the keychain, which is exactly how a
+	# rotated certificate shipped ad-hoc-signed binaries into a stable release
+	# run.
+	@if [ -z "$(SIGN_IDENTITY)" ]; then \
+		echo "Warning: SIGN_IDENTITY not set — darwin binaries left ad-hoc signed (they run, but are not Developer-ID signed). Pass SIGN_IDENTITY=<sha1> for a signed build (see 'security find-identity -v -p codesigning')."; \
+	else \
+		if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "$(SIGN_IDENTITY)"; then \
+			echo "Error: signing identity '$(SIGN_IDENTITY)' is not a VALID codesigning identity in the keychain (rotated/expired cert, or wrong keychain?)."; \
+			echo "Valid identities are:"; \
+			security find-identity -v -p codesigning 2>/dev/null || true; \
+			echo "Derive the current one with scripts/derive-sign-identity.sh. Refusing to fall back to ad-hoc signing."; \
+			exit 1; \
+		fi; \
 		for b in oak-darwin-arm64 oak-darwin-x86_64; do \
 			echo "Signing $$b (Developer ID)..."; \
 			codesign --force --timestamp --options runtime --sign "$(SIGN_IDENTITY)" "target/releases/$$b" || exit 1; \
 			codesign --verify --strict --verbose=1 "target/releases/$$b" || exit 1; \
 		done; \
-	else \
-		echo "Warning: signing identity '$(SIGN_IDENTITY)' not in keychain — darwin binaries left ad-hoc signed (they run, but are not Developer-ID signed)."; \
 	fi
 
 # Linux half of the release: cargo-zigbuild both linux arches (no Docker),

@@ -29,6 +29,10 @@ on:
       - ".github/workflows/_build-macos-app.yml"
   workflow_dispatch:
 
+# Least privilege: nothing here publishes, so the workflow grants nothing and
+# each job opts in to `contents: read`.
+permissions: {}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -36,8 +40,12 @@ jobs:
   # Compile-only verification: no signing, no secrets, no provisioning profiles.
   verify:
     runs-on: macos-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       # FSKit and the macOS 26.0 deployment target need the macOS 26 SDK; pick the
       # newest Xcode the runner has.
@@ -64,7 +72,12 @@ jobs:
             CODE_SIGN_ENTITLEMENTS="" PROVISIONING_PROFILE_SPECIFIER=""
 
   # Full signed build — manual-only, self-skips unless the cert secret is set.
+  #
+  # The permissions declared here are the CEILING the called workflow
+  # inherits; its own jobs re-declare `contents: read` for themselves.
   signed:
     if: ${{ github.event_name == 'workflow_dispatch' }}
+    permissions:
+      contents: read
     uses: ./.github/workflows/_build-macos-app.yml
     secrets: inherit

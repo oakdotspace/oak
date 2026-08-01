@@ -62,7 +62,10 @@ name: Release (staging)
 #   MINISIGN_SECKEY, MINISIGN_PASSWORD            — release signing
 #   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD,
 #   MACOS_KEYCHAIN_PASSWORD                        — Developer ID codesigning
-#   MACOS_SIGN_IDENTITY (optional)                 — override cert SHA-1
+#   MACOS_SIGN_IDENTITY (optional)                 — cross-check only: the
+#       signing identity is DERIVED from the imported P12, and this secret, if
+#       set, must agree with it or the build fails loudly (it can no longer
+#       select or override the identity — see _build-cli.yml)
 #   MACOS_HOST_PROFILE_BASE64, MACOS_EXT_PROFILE_BASE64  — OakFS app provisioning
 #   MACOS_NOTARY_KEY_BASE64, MACOS_NOTARY_KEY_ID,
 #   MACOS_NOTARY_ISSUER_ID (optional)              — OakFS app notarization
@@ -84,8 +87,13 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: write
+# Least privilege: the workflow grants nothing by default and each job opts in
+# to exactly what it needs. Only the `release` job publishes, so only it gets
+# `contents: write`; the reusable build workflows declare `contents: read` for
+# every job they own and check out with `persist-credentials: false`, so no
+# credential-bearing runner ever holds a token that can write to this
+# repository.
+permissions: {}
 
 concurrency:
   group: release
@@ -102,8 +110,13 @@ jobs:
   # publish nothing, so they may run with any subset of secrets configured).
   # MINISIGN_PASSWORD is deliberately not required: an unencrypted signing key
   # legitimately has none.
+  #
+  # CREDENTIAL-BEARING: it reads every release secret to presence-check it.
+  # Read-only token, no persisted git credential.
   preflight:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       # Release mode, decided BEFORE any build (see the mode step):
       #   fresh                 — full build → sign → draft → stage → verify →
@@ -136,7 +149,11 @@ jobs:
       MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
     steps:
       # Needed for version derivation (Cargo.toml) in the mode step.
+      # persist-credentials: false — this job holds every release secret and
+      # has no business also holding a git credential.
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Require all release secrets (stable runs)
         run: |
@@ -352,6 +369,10 @@ jobs:
   cli:
     needs: preflight
     if: ${{ needs.preflight.outputs.mode == 'fresh' }}
+    # The permissions declared on a reusable-workflow call job are the CEILING
+    # the called workflow inherits; its jobs re-declare what they need.
+    permissions:
+      contents: read
     uses: ./.github/workflows/_build-cli.yml
     with:
       # Stable releases must ship Developer-ID-signed darwin binaries; only
@@ -362,13 +383,18 @@ jobs:
   app:
     needs: preflight
     if: ${{ needs.preflight.outputs.mode == 'fresh' }}
+    permissions:
+      contents: read
     uses: ./.github/workflows/_build-macos-app.yml
     with:
       artifact-name: oak-mounter-app
     secrets: inherit
 
+  # The one job that publishes, and the only one with a write token.
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # cli/app are skipped outside fresh mode, so gate on results explicitly:
     # run when preflight succeeded AND (mode != fresh, or both builds passed).
     needs: [preflight, cli, app]
@@ -383,7 +409,13 @@ jobs:
       # resume-post-promotion / already-published) — gates every step below.
       MODE: ${{ needs.preflight.outputs.mode }}
     steps:
+      # persist-credentials: false — this job holds the minisign release key
+      # and the oak.space admin key; it must not additionally carry an ambient
+      # git credential. Every write it makes is explicit (`gh` with GH_TOKEN,
+      # curl with OAK_ADMIN_API_KEY); nothing here runs git.
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       # Build-artifact handling runs ONLY in fresh mode: in the resume/
       # published modes the artifacts of record already live on the GitHub
