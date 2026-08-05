@@ -85,6 +85,51 @@ toolchain is required):
 cargo install oakvcs-cli   # builds and installs the `oak` binary
 ```
 
+Shell completion is generated on demand — `bash`, `zsh`, `fish`, `elvish`, and
+`powershell` are supported. For the current session:
+
+```bash
+source <(oak completions bash)
+```
+
+Or write the script wherever your shell loads completions from, e.g.
+`oak completions bash > ~/.local/share/bash-completion/completions/oak`.
+
+## Teaching your agent to drive Oak
+
+Oak bundles an agent skill in the open [Agent
+Skills](https://code.claude.com/docs/en/skills) format — a `SKILL.md` plus
+reference files that tell a coding agent how Oak differs from git (flat
+branches, messageless commits, branch descriptions, mounts, the CI gate) so it
+stops reaching for `git status`:
+
+```bash
+oak skill install            # into this repo's .claude/skills/ — commit it
+oak skill install --global   # into ~/.claude/skills/ for every project
+```
+
+The files are baked into the binary, so the installed skill always documents
+the CLI version that wrote it; re-run after `oak upgrade` to refresh it. The
+source of truth is
+[`cli/src/commands/skill/oak-vcs/`](cli/src/commands/skill/oak-vcs/).
+
+## CI and the merge gate
+
+An Oak server runs CI natively from workflow files at `.oak/workflows/*.yml`,
+and merges onto `main` are gated on it: the server refuses a squash-merge
+(HTTP 412) while the branch head's CI is red or still in flight. The CLI is the
+visibility and recovery surface for that gate:
+
+```bash
+oak ci status              # CI for the current branch head — exit 0 pass, 1 fail, 3 running
+oak ci runs [--limit N]    # recent runs: id, workflow, branch, commit, status, duration
+oak ci logs <run-id>       # step-by-step logs
+oak ci rerun <run-id>      # re-dispatch at the same commit, for infra flakes
+
+oak merge --wait           # ride the gate out instead of polling
+oak merge --force          # override it, after reading the failure
+```
+
 ## Working with large monorepos
 
 Two ways to avoid pulling a whole monorepo:
@@ -104,10 +149,11 @@ Two ways to avoid pulling a whole monorepo:
   Only files under the cone are downloaded and written; the rest of the tree
   is listed but its content is withheld, and commits carry the out-of-cone
   paths forward untouched (narrowing never deletes them). The same
-  withhold-content mechanism powers server-side **path permissions**
-  (directory-level read access set by repo admins). `OAK_ALLOW_PARTIAL_CLONE=1`
-  is a separate recovery flag that skips, rather than errors on, blobs a broken
-  server failed to ship.
+  withhold-content mechanism powers server-side **path permissions** —
+  directory-level read access, declared in the repo as a CODEOWNERS-shaped
+  `.oak/PERMISSIONS` file rather than configured in the platform.
+  `OAK_ALLOW_PARTIAL_CLONE=1` is a separate recovery flag that skips, rather
+  than errors on, blobs a broken server failed to ship.
 
 ## Building from source
 
@@ -122,6 +168,18 @@ The CLI depends on `oak-core` via an in-workspace path, so a plain
 `cargo build` works against the local `core/` checkout with no extra setup.
 See [`docs/release-readiness.md`](docs/release-readiness.md) for the release
 proof and crates.io publish-order checks.
+
+## Feedback
+
+`oak feedback` files a feature request or bug report against Oak from the
+terminal and prints back a tracking reference (`fb-N`). It takes `-m`, a file,
+or stdin, opens `$EDITOR` with a template when given nothing on a TTY, and
+exits rather than blocking when there's no terminal — so an agent can file one
+mid-task without stalling:
+
+```bash
+oak feedback -m "oak diff --print panics on a closed pipe" --json
+```
 
 ## License
 
