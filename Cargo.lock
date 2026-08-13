@@ -2925,7 +2925,7 @@ dependencies = [
 
 [[package]]
 name = "oakvcs-cli"
-version = "0.102.0"
+version = "0.102.1"
 dependencies = [
  "axum",
  "block2",
@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "oakvcs-core"
-version = "0.102.0"
+version = "0.102.1"
 dependencies = [
  "blake3",
  "chrono",
