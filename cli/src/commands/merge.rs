@@ -727,6 +727,12 @@ fn missing_blobs_in_manifest(repo: &dyn Repository, manifest: &Manifest) -> Resu
     // over them. (A content merge that actually needs such a blob still fails
     // at its own read, which is correct: you can't merge what you can't read.)
     let restricted = super::restricted::load_restricted_blobs(repo);
+    // The empty blob is reconstructible from its hash, so a snapshot missing
+    // only that is not torn — it's a repo whose server never shipped the
+    // zero-byte object. Materialize it instead of blocking status/commit/merge
+    // with `IncompleteBlobData`, which is what left users unable to commit
+    // even after recreating the empty file by hand.
+    oak_core::ensure_empty_blobs_in_manifest(repo, manifest)?;
     let mut missing_blobs = Vec::new();
     for entry in &manifest.entries {
         if restricted.contains(entry.blob_hash.as_str()) {

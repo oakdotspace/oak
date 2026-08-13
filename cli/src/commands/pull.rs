@@ -250,6 +250,13 @@ pub async fn fetch_and_store_blobs(
 
     for blob_data in blobs {
         if blob_data.chunks.is_empty() {
+            // The empty blob legitimately has no chunks — push never sends it
+            // through the chunk pipeline (`chunk_content(&[])` is empty), so
+            // "no chunk refs" is its normal shape, not unreachable bytes. Its
+            // content is implied by its hash, so store it and move on.
+            if oak_core::ensure_empty_blob(repo, &Hash(blob_data.hash.clone()))? {
+                continue;
+            }
             return Err(OakError::Server(format!(
                 "Server returned blob {} with no chunk refs — its bytes are unreachable. \
                  The server may need to run migrate-blobs-to-r2.",
@@ -1601,6 +1608,12 @@ pub(crate) fn update_working_dir(
         super::restricted::restricted_paths_in_manifest(repo, &manifest)
             .into_iter()
             .collect();
+
+    // The empty blob is derivable from its hash alone, so reconstruct it up
+    // front rather than reporting it as a blob the server failed to ship.
+    // (`apply_manifest` does the same for the callers that reach it directly;
+    // this pull path has its own preflight below.)
+    oak_core::ensure_empty_blobs_in_manifest(repo, &manifest)?;
 
     // Same rationale as `clone_repo`'s `write_working_directory`: a silent
     // skip on a missing blob produces a partial working tree that

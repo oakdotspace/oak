@@ -808,6 +808,13 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
         .filter(|e| cone.as_ref().is_none_or(|c| c.covers(&e.path)))
         .collect();
 
+    // Reconstruct the empty blob before the missing-blob check below. Its
+    // bytes follow from its hash, so a pull response that omits it (servers
+    // whose blob migration filtered on `octet_length(content) > 0` have a
+    // metadata-only row and no chunks) is recoverable client-side instead of
+    // being a clone-blocking corruption report.
+    oak_core::ensure_empty_blobs_in_manifest(repo, &manifest)?;
+
     let write_pb = indicatif::ProgressBar::new(entries_to_write.len() as u64);
     write_pb.set_style(
         indicatif::ProgressStyle::default_bar()

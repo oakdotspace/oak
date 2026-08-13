@@ -99,6 +99,79 @@ impl Blob {
     pub fn from_str(s: &str) -> Self {
         Self::from_string(s)
     }
+
+    /// The zero-byte blob — every empty file in every repo shares this one
+    /// object.
+    pub fn empty() -> Self {
+        Self::new(Vec::new())
+    }
+
+    /// Hash of zero-byte content (`af1349b9…`, BLAKE3 of the empty input).
+    ///
+    /// Under the v1 content-addressing format this value is *also*
+    /// [`Tree::empty_hash`] and the hash of an empty chunk, because v1 hashes
+    /// every object kind's raw bytes with no domain prefix — see
+    /// [`hash_format`] for why that is a weakness v2 fixes. The three values
+    /// coincide today but the *meanings* never did, so blob-side code must
+    /// use this constant and tree-side code `Tree::empty_hash`: under a
+    /// domain-separated format they diverge and both call sites stay correct.
+    pub fn empty_hash() -> Hash {
+        hash_format::hash_blob(HashFormat::V1, b"")
+    }
+
+    /// Is `hash` the hash of zero-byte content?
+    ///
+    /// This is the one blob hash whose content is fully determined by the
+    /// hash itself, which is what makes [`ensure_empty_blob`] sound.
+    pub fn is_empty_hash(hash: &Hash) -> bool {
+        hash == &Self::empty_hash()
+    }
+}
+
+/// Store the zero-byte blob locally if `hash` names it; report whether it did.
+///
+/// A blob missing from local storage normally means data loss — the bytes
+/// exist only where they were pushed, and writing a file without them would
+/// produce a working tree that silently disagrees with its manifest. The
+/// empty blob is the single exception: its content is *implied* by its hash
+/// (there is exactly one byte string that hashes to [`Blob::empty_hash`], and
+/// it is the empty one), so the client can always reconstruct it without the
+/// server having shipped anything.
+///
+/// That exception is load-bearing in practice. Servers whose blob storage was
+/// migrated with a `octet_length(content) > 0` filter have a metadata-only
+/// row for the empty blob: `blobs/check` reports it present while pull omits
+/// it, so the user can neither clone nor repair by re-pushing. Synthesizing
+/// it client-side unblocks those repos without weakening the missing-blob
+/// protection for any hash whose bytes are *not* derivable.
+///
+/// Returns `false` — without touching storage — for any other hash, so
+/// callers can keep their existing hard error in the `false` arm.
+#[cfg(feature = "local-repo")]
+pub fn ensure_empty_blob(repo: &dyn Repository, hash: &Hash) -> Result<bool> {
+    if !Blob::is_empty_hash(hash) {
+        return Ok(false);
+    }
+    repo.store_blob(&Blob::empty())?;
+    Ok(true)
+}
+
+/// Run [`ensure_empty_blob`] for every entry of `manifest`, so a subsequent
+/// "is every blob present?" sweep sees the empty blob as available.
+///
+/// Cheap when there is nothing to do: manifests that reference no empty file
+/// never touch storage, and one that references several (two empty files in
+/// different directories are the *same* blob) writes once.
+#[cfg(feature = "local-repo")]
+pub fn ensure_empty_blobs_in_manifest(repo: &dyn Repository, manifest: &Manifest) -> Result<()> {
+    if manifest
+        .entries
+        .iter()
+        .any(|e| Blob::is_empty_hash(&e.blob_hash))
+    {
+        repo.store_blob(&Blob::empty())?;
+    }
+    Ok(())
 }
 
 /// File mode/permissions
@@ -1054,6 +1127,62 @@ mod tests {
         let blob1 = Blob::from_str("test content");
         let blob2 = Blob::from_str("test content");
         assert_eq!(blob1.hash, blob2.hash);
+    }
+
+    /// `ensure_empty_blob` reconstructs exactly one blob and never guesses at
+    /// any other: a hash whose bytes aren't implied by the hash must be left
+    /// missing so the caller's hard error still fires.
+    #[cfg(feature = "local-repo")]
+    #[test]
+    fn ensure_empty_blob_only_synthesizes_the_empty_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository::open(&dir.path().join("t.db")).unwrap();
+
+        let absent = Blob::from_str("bytes only the pusher ever had").hash;
+        assert!(!ensure_empty_blob(&repo, &absent).unwrap());
+        assert!(!repo.has_blob(&absent).unwrap());
+
+        assert!(ensure_empty_blob(&repo, &Blob::empty_hash()).unwrap());
+        let stored = repo.get_blob(&Blob::empty_hash()).unwrap().unwrap();
+        assert_eq!(stored.size, 0);
+        assert!(stored.content.is_empty());
+        // Idempotent — a second call is a harmless re-insert, not an error.
+        assert!(ensure_empty_blob(&repo, &Blob::empty_hash()).unwrap());
+    }
+
+    /// Two empty files in different directories share one blob, so a manifest
+    /// sweep writes it once and leaves ordinary entries alone.
+    #[cfg(feature = "local-repo")]
+    #[test]
+    fn ensure_empty_blobs_in_manifest_covers_deduped_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository::open(&dir.path().join("t.db")).unwrap();
+
+        let other = Blob::from_str("real content").hash;
+        let manifest = Manifest::new(vec![
+            ManifestEntry {
+                path: "docs/EMPTY".to_string(),
+                blob_hash: Blob::empty_hash(),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "src/EMPTY".to_string(),
+                blob_hash: Blob::empty_hash(),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "README.md".to_string(),
+                blob_hash: other.clone(),
+                mode: FileMode::Regular,
+            },
+        ]);
+
+        ensure_empty_blobs_in_manifest(&repo, &manifest).unwrap();
+        assert!(repo.has_blob(&Blob::empty_hash()).unwrap());
+        assert!(
+            !repo.has_blob(&other).unwrap(),
+            "only the empty blob is derivable; everything else must stay missing"
+        );
     }
 
     #[test]

@@ -941,7 +941,14 @@ async fn push_async_with_endpoint(
                     .map_err(|e| OakError::Http(e.to_string()))?;
                 let missing: std::collections::HashSet<String> = body.missing.into_iter().collect();
                 let before = blobs.len();
-                blobs.retain(|b| missing.contains(&b.hash));
+                // Always re-send the empty blob, even when the server claims
+                // to have it. A server can hold a metadata-only row for it —
+                // present to `blobs/check`, absent from every pull — and then
+                // this dedup is precisely what stops a user from repairing
+                // their repo by pushing again. It costs zero content bytes to
+                // include, so trusting the check here buys nothing.
+                let empty_hash = oak_core::Blob::empty_hash();
+                blobs.retain(|b| missing.contains(&b.hash) || b.hash == empty_hash.as_str());
                 output::vlog(&format!(
                     "push: blobs/check kept {}/{} blob(s) in {:.3}s",
                     blobs.len(),
@@ -980,8 +987,19 @@ async fn push_async_with_endpoint(
     let total_inline: u64 = blobs.iter().map(|b| b.content.len() as u64).sum();
     if total_inline > MAX_INLINE_BYTES {
         for blob in &mut blobs {
+            if !blob.chunks.is_empty() {
+                continue; // already chunked above (content moved out then)
+            }
             if blob.content.is_empty() {
-                continue; // already chunked
+                // The empty blob. It is *not* already chunked — it is inline
+                // with zero bytes — so testing `content.is_empty()` alone
+                // would assert a false invariant here. It contributes nothing
+                // to the inline payload this loop exists to shrink, and
+                // rewriting it into a zero-length chunk ref would upload an
+                // empty chunk whose v1 hash collides with the empty-tree
+                // sentinel. Leave it inline; the receiver reconstructs it from
+                // its hash regardless (see `oak_core::ensure_empty_blob`).
+                continue;
             }
             let data = std::mem::take(&mut blob.content);
             let chunk_ref = ChunkRef {

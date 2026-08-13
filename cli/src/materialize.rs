@@ -112,6 +112,13 @@ pub fn apply_manifest(
 
     let mut report = ApplyReport::default();
 
+    // Zero-byte files first: the empty blob is the one object whose bytes are
+    // implied by its hash, so we can always reconstruct it locally rather than
+    // treating its absence as a torn snapshot. A server that shipped the
+    // manifest but not the empty blob (a known migration gap) would otherwise
+    // fail every materialization of a repo containing an empty file.
+    oak_core::ensure_empty_blobs_in_manifest(repo, target)?;
+
     // Fail before touching the working tree. Otherwise a missing blob late in
     // the manifest can leave an abort/reset/switch half-applied.
     if matches!(opts.missing_blobs, MissingBlobs::Error) {

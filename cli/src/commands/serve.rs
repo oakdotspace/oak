@@ -902,6 +902,29 @@ fn build_router(state: ServeState) -> Router {
         .with_state(state)
 }
 
+/// Bind the reference server on an ephemeral loopback port, drive it on a
+/// background task, and return its base URL (`http://127.0.0.1:<port>`).
+///
+/// [`run`] prints its bound address rather than returning it, which makes it
+/// unusable from a test that needs to point a client at the server it just
+/// started. This is the same router and the same handlers — only the plumbing
+/// differs — so end-to-end tests exercise the real push/pull wire path.
+pub async fn spawn_loopback(dir: PathBuf) -> Result<String> {
+    std::fs::create_dir_all(&dir)?;
+    let root = dir.canonicalize().unwrap_or(dir);
+    let app = build_router(ServeState { root, token: None });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| OakError::Server(format!("failed to bind loopback: {e}")))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| OakError::Server(e.to_string()))?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(format!("http://{addr}"))
+}
+
 /// Entry point for `oak serve` (run on the CLI's shared tokio runtime).
 pub async fn run(dir: PathBuf, host: IpAddr, port: u16, token: Option<String>) -> Result<()> {
     let token = match token {

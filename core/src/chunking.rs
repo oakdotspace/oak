@@ -61,6 +61,14 @@ pub struct ChunkInfo {
 /// Chunk file content using FastCDC with Gear hash rolling function.
 ///
 /// Returns an ordered list of (ChunkInfo, chunk_data) pairs.
+///
+/// **Zero-byte content yields zero chunks**, not one empty chunk. Callers
+/// relied on that implicitly long before it was written down: push only
+/// chunks blobs at or above `LARGE_FILE_THRESHOLD`, so the empty blob never
+/// reaches the chunk pipeline and is advertised with an empty `chunks` list.
+/// Fetch paths must therefore treat "no chunk refs" as an error *except* for
+/// the empty blob, whose bytes are implied by its hash (see
+/// `crate::ensure_empty_blob`).
 pub fn chunk_content(content: &[u8]) -> Vec<(ChunkInfo, Vec<u8>)> {
     let chunker = FastCDC::new(content, MIN_CHUNK_SIZE, AVG_CHUNK_SIZE, MAX_CHUNK_SIZE);
     chunker
@@ -92,6 +100,17 @@ pub fn reassemble_chunks(chunk_data: &[&[u8]]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Zero-byte content chunks to *nothing* — not to one empty chunk. Every
+    /// blob-fetch path branches on this: an empty `chunks` list is normally
+    /// an unreachable-bytes error, and only the empty blob is allowed to have
+    /// one. If FastCDC ever started emitting a degenerate zero-length chunk,
+    /// those branches would silently change meaning.
+    #[test]
+    fn empty_content_produces_no_chunks() {
+        assert!(chunk_content(&[]).is_empty());
+        assert!(reassemble_chunks(&[]).is_empty());
+    }
 
     #[test]
     fn test_chunk_small_content() {

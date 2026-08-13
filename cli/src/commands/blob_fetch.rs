@@ -233,10 +233,14 @@ pub async fn ensure_blobs_local(
     api_key: Option<&str>,
     blob_hashes: &[Hash],
 ) -> Result<()> {
-    // Filter to blobs that aren't already present locally.
+    // Filter to blobs that aren't already present locally. The empty blob
+    // never needs the network: its bytes are implied by its hash, so
+    // reconstruct it here rather than asking a server that may not have it
+    // (a metadata-only row with no chunks and no object storage backing is a
+    // known post-migration state) and then failing the whole fetch.
     let mut missing: Vec<String> = Vec::new();
     for hash in blob_hashes {
-        if !repo.has_blob(hash)? {
+        if !repo.has_blob(hash)? && !oak_core::ensure_empty_blob(repo, hash)? {
             missing.push(hash.as_str().to_string());
         }
     }
@@ -468,10 +472,15 @@ pub async fn ensure_blobs_local(
     // Step 4: reassemble each blob from its chunks. The server always ships
     // chunk refs (small/inline blobs land as a single self-chunk on push).
     // An empty `chunks` list means the server couldn't resolve the blob's
-    // bytes — refuse rather than storing an empty blob.
+    // bytes — refuse rather than storing an empty blob. The sole exception is
+    // the empty blob itself, which is *correctly* chunkless and whose content
+    // its hash already pins down.
     let mut repaired = 0usize;
     for blob_data in &info_blobs {
         if blob_data.chunks.is_empty() {
+            if oak_core::ensure_empty_blob(repo, &Hash(blob_data.hash.clone()))? {
+                continue;
+            }
             return Err(OakError::Server(format!(
                 "Server returned blob {} with no chunk refs — its bytes are unreachable. \
                  The server may need to run migrate-blobs-to-r2.",
