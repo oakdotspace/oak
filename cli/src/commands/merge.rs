@@ -421,10 +421,10 @@ async fn push_branch_for_merge(
                 .to_string(),
         )
     })?;
-    let api_key = std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-        .or_else(|| super::credentials::get_token_for_server(&remote));
+    let api_key = super::credentials::effective_token(
+        &remote,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    );
 
     if suppress_result {
         return super::push::push_async_suppressing_result(
@@ -1736,10 +1736,10 @@ pub(crate) async fn merge_to_main_via_server(
         )
     })?;
 
-    let token = std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-        .or_else(|| super::credentials::get_token_for_server(&remote));
+    let token = super::credentials::effective_token(
+        &remote,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    );
 
     // Server mounts repo routes directly under `/api` (no `repos/` prefix):
     // see `build_api_routes` in oak-server/src/lib.rs. The trailing-slash trim

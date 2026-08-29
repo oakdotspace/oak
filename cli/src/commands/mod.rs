@@ -282,6 +282,7 @@ pub mod git_clone;
 pub mod hash;
 pub mod hooks;
 pub mod init;
+pub mod integrity;
 pub mod log;
 pub mod login;
 pub mod logout;

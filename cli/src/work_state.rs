@@ -175,10 +175,10 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
             branch_name.as_deref(),
         ) {
             let remote = remote.trim_end_matches('/').to_string();
-            let token = std::env::var("OAK_API_KEY")
-                .ok()
-                .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-                .or_else(|| commands::credentials::get_token_for_server(&remote));
+            let token = commands::credentials::effective_token(
+                &remote,
+                repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+            );
             let fetched = commands::push::fetch_remote_branch_head(
                 &crate::http::api_client(),
                 &remote,
@@ -695,13 +695,11 @@ fn blocking_reason(
 }
 
 fn finish_auth_configured(repo: &dyn oak_core::Repository, remote: &str) -> bool {
-    std::env::var("OAK_API_KEY").is_ok()
-        || repo
-            .get_metadata(MetadataKey::ApiKey)
-            .ok()
-            .flatten()
-            .is_some()
-        || commands::credentials::get_token_for_server(remote).is_some()
+    commands::credentials::effective_token(
+        remote,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    )
+    .is_some()
 }
 
 #[derive(Deserialize)]

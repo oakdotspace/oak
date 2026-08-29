@@ -1226,10 +1226,10 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     };
     let remote = remote.trim_end_matches('/').to_string();
     let (owner, repo_name) = super::read_repo_identity(repo)?;
-    let api_key = std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-        .or_else(|| super::credentials::get_token_for_server(&remote));
+    let api_key = super::credentials::effective_token(
+        &remote,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    );
 
     let client = crate::http::api_client();
 

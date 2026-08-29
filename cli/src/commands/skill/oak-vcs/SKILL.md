@@ -45,6 +45,16 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    presents a repo as a lazy virtual filesystem on its own virtual branch —
    near-instant to create even for huge repos. Details:
    [references/mounts-and-spaces.md](references/mounts-and-spaces.md).
+8. **Clone proof is bounded and structural.** Clone negotiates a metadata-only
+   preflight even when credentials are present, then hash-verifies transferred
+   objects during pull. Budget-only exhaustion requires the explicit
+   `--allow-unverified-integrity` escape hatch; confirmed corruption never does.
+   Scoped legacy fallback uses `--allow-legacy-scope` and waives only the
+   pre-download proof. See [references/commands.md](references/commands.md).
+   `oak doctor --verify metadata` is the cheap default diagnostic; physical
+   `existence`/`bytes` proofs require authentication and explicit bounded
+   budgets. Platform admins can inspect one target with `oak blob info HASH`;
+   `--depth N [--branch NAME]` selects a bounded history scope.
 
 ## Core loop
 

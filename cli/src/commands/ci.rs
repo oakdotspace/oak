@@ -314,10 +314,10 @@ impl CiClient {
             )
         })?;
         let (owner, name) = super::read_repo_identity(repo)?;
-        let token = std::env::var("OAK_API_KEY")
-            .ok()
-            .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-            .or_else(|| super::credentials::get_token_for_server(&remote));
+        let token = super::credentials::effective_token(
+            &remote,
+            repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+        );
         Ok(Self {
             remote,
             owner,

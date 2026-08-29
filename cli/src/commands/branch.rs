@@ -565,10 +565,10 @@ impl RemoteIdentity {
         let repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
             OakError::Server("Repository metadata is missing remote repo name.".to_string())
         })?;
-        let token = std::env::var("OAK_API_KEY")
-            .ok()
-            .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-            .or_else(|| super::credentials::get_token_for_server(&remote_url));
+        let token = super::credentials::effective_token(
+            &remote_url,
+            repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+        );
         Ok(Self {
             remote_url: remote_url.trim_end_matches('/').to_string(),
             owner,
@@ -579,16 +579,12 @@ impl RemoteIdentity {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn from_mount(cfg: &super::mount::state::MountConfig, state_dir: &Path) -> Self {
-        let token = std::env::var("OAK_API_KEY")
-            .ok()
-            .filter(|token| !token.trim().is_empty())
-            .or_else(|| {
-                SqliteRepository::open_relaxed(&super::mount::state::cache_db_path(state_dir))
-                    .ok()
-                    .and_then(|cache| cache.get_metadata(MetadataKey::ApiKey).ok().flatten())
-                    .filter(|token| !token.trim().is_empty())
-            })
-            .or_else(|| super::credentials::get_token_for_server(&cfg.remote_url));
+        let repository_token =
+            SqliteRepository::open_relaxed(&super::mount::state::cache_db_path(state_dir))
+                .ok()
+                .and_then(|cache| cache.get_metadata(MetadataKey::ApiKey).ok().flatten())
+                .filter(|token| !token.trim().is_empty());
+        let token = super::credentials::effective_token(&cfg.remote_url, repository_token);
         Self {
             remote_url: cfg.remote_url.trim_end_matches('/').to_string(),
             owner: cfg.owner.clone(),
@@ -854,10 +850,10 @@ async fn sync_branch_metadata_to_server(
     let Ok(Some(repo_name)) = repo.get_metadata(MetadataKey::RepoName) else {
         return;
     };
-    let token = std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-        .or_else(|| super::credentials::get_token_for_server(&remote));
+    let token = super::credentials::effective_token(
+        &remote,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    );
 
     match super::push::push_branch_metadata(
         repo,
@@ -917,10 +913,10 @@ pub fn rename_branch(path: &Path, old_name: &str, new_name: &str) -> Result<()> 
     let mut remote_branch_missing = false;
     let server_event_id = if let Some(ref remote) = remote_url {
         let (owner, repo_name) = super::read_repo_identity(repo.as_ref())?;
-        let api_key = std::env::var("OAK_API_KEY")
-            .ok()
-            .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-            .or_else(|| super::credentials::get_token_for_server(remote));
+        let api_key = super::credentials::effective_token(
+            remote,
+            repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+        );
 
         let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
         match rt.block_on(rename_remote(

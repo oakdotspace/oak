@@ -21,14 +21,40 @@ Initialize a repository in the current (or given) directory.
 Clone from the server. Bare `repo` defaults to your personal org. Omitting
 the repo opens an interactive picker — always pass it when unattended.
 - `--branch NAME` — switch to that remote branch after cloning
-- `--shallow` — only the most recent commit on the default branch (working
-  tree identical; pure download/disk optimization)
+- `--shallow` — only the newest commit on the selected branch (the default
+  branch when `--branch` is omitted). Its working tree remains complete, but
+  local history plus integrity-proof and recovery scope are narrower.
 - `--path PREFIX` — sparse clone: check out only files under these prefixes
   (repeatable or comma-separated); manage later with `oak sparse`
+- Clone first negotiates a bounded metadata proof. Authentication grants repo
+  access but never silently upgrades this to physical object probing; pull
+  independently verifies every transferred hash.
+- `--allow-unverified-integrity` — proceed only when that bounded proof stops
+  on its typed history/tree/path budget. It never overrides corruption.
+- `--allow-legacy-scope` — when an accessible legacy server lacks proof
+  capabilities, waive only the pre-download proof for `--shallow`, `--branch`,
+  or `--path`; the pull request still carries the scope and verifies hashes.
 - `-r, --remote URL` — server URL
 
 ### oak login / logout / whoami [-r URL]
 Authenticate against an Oak server; `whoami` prints the logged-in username.
+
+### oak doctor --repo ORG/REPO [-r URL] --verify metadata [--json]
+Inspect remote commit/tree/blob/mapping integrity. `--verify metadata` is the
+cheap structural mode. Physical `existence`/`bytes` modes require login;
+`--verify bytes` additionally requires `--depth` and an explicit
+`--max-chunks` or `--max-bytes`. JSON may include non-fatal operator
+`advisories` for safely readable legacy trees above current write policy.
+
+### oak blob info HASH --repo ORG/REPO [-r URL] [--depth N [--branch NAME]] [--json]
+Platform-admin, target-only byte evidence. It is deliberately bounded at
+100,000 chunks / 256 MiB and reports truncation instead of adding an unbounded
+bypass; unrelated reachable blobs do not consume the target byte budget.
+Target history is bounded by the server's advertised profile (modern servers
+cover up to 100,000 reachable commits). If an older server's smaller history
+window is the only truncation, the command succeeds and prints the proven
+scope; pass `--depth N` (and optionally `--branch NAME`) to choose an explicit
+bounded primary-chain scope.
 
 ## Snapshot changes
 

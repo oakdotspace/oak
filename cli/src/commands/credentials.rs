@@ -4,7 +4,54 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use oak_core::{OakError, Result};
+use oak_core::{MetadataKey, OakError, Repository, Result};
+
+/// Resolve one normalized credential for a remote. Blank/whitespace process
+/// values are unset, and every network command shares this precedence rule so
+/// clone proof, pull, push, mount, and agent workflows cannot act as different
+/// principals accidentally.
+pub fn effective_token(remote: &str, repository_token: Option<String>) -> Option<String> {
+    resolve_token(
+        std::env::var("OAK_API_KEY").ok(),
+        repository_token,
+        get_token_for_server(remote),
+    )
+}
+
+/// Resolve the credential for a command operating on an already-open local
+/// repository. This is the canonical repository-aware seam: process override,
+/// then repository metadata, then the account credential for the remote.
+pub fn effective_token_for_repository(remote: &str, repo: &dyn Repository) -> Option<String> {
+    effective_token(
+        remote,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    )
+}
+
+/// Resolve a repository-aware credential when a command starts from a working
+/// path. Non-repository/account-wide commands deliberately keep using
+/// [`effective_token`] with no repository token.
+pub fn effective_token_for_worktree(remote: &str, work_path: &Path) -> Option<String> {
+    let repository = crate::resolve::resolve(work_path)
+        .ok()
+        .and_then(|context| context.open().ok());
+    match repository {
+        Some(repository) => effective_token_for_repository(remote, repository.as_ref()),
+        None => effective_token(remote, None),
+    }
+}
+
+fn resolve_token(
+    environment: Option<String>,
+    repository: Option<String>,
+    stored: Option<String>,
+) -> Option<String> {
+    [environment, repository, stored]
+        .into_iter()
+        .flatten()
+        .map(|token| token.trim().to_string())
+        .find(|token| !token.is_empty())
+}
 use serde::{Deserialize, Serialize};
 
 use crate::atomic_file;
@@ -342,7 +389,8 @@ mod tests {
 
     use super::{
         choose_author_name, credential_lock_path, load_credentials_from_path, migrated_credential,
-        remove_credential_from_path, save_credential_to_path, Credential, SAVE_CREDENTIAL_PAUSE_MS,
+        remove_credential_from_path, resolve_token, save_credential_to_path, Credential,
+        SAVE_CREDENTIAL_PAUSE_MS,
     };
 
     fn cred(server: &str, token: &str) -> Credential {
@@ -548,6 +596,30 @@ mod tests {
                 "fallback"
             ),
             "caviar"
+        );
+    }
+
+    #[test]
+    fn token_resolver_trims_and_treats_blank_sources_as_unset() {
+        assert_eq!(
+            resolve_token(
+                Some("   ".into()),
+                Some(" repo-token \n".into()),
+                Some("stored-token".into()),
+            ),
+            Some("repo-token".into())
+        );
+        assert_eq!(
+            resolve_token(
+                Some("\t".into()),
+                Some("".into()),
+                Some(" stored-token ".into()),
+            ),
+            Some("stored-token".into())
+        );
+        assert_eq!(
+            resolve_token(Some(" env-token ".into()), Some("repo".into()), None),
+            Some("env-token".into())
         );
     }
 }

@@ -123,6 +123,24 @@ fn note_clone_remote_move(old_remote: &str, origin: &str) -> Result<()> {
 
 /// Interactive clone picker used by `oak clone` with no repo argument.
 pub async fn clone_interactive(remote: &str, cwd: &Path, shallow: bool) -> Result<()> {
+    clone_interactive_with_policy(
+        remote,
+        cwd,
+        shallow,
+        super::integrity::CloneIntegrityPolicy::default(),
+    )
+    .await
+}
+
+/// Interactive clone picker with the same explicit integrity policy accepted
+/// by named Oak clones. The picker chooses an Oak repository before this
+/// policy reaches preflight, so overrides do not need a positional repo name.
+pub async fn clone_interactive_with_policy(
+    remote: &str,
+    cwd: &Path,
+    shallow: bool,
+    integrity_policy: super::integrity::CloneIntegrityPolicy,
+) -> Result<()> {
     // Follow a trusted host move before the picker, so both the repo list
     // and the clone below run against the new origin.
     let (remote, choices) = match fetch_clone_choices(remote).await {
@@ -186,12 +204,21 @@ pub async fn clone_interactive(remote: &str, cwd: &Path, shallow: bool) -> Resul
     };
 
     let spec = format!("{}/{}", choice.owner, choice.repo);
-    clone_repo(remote, &spec, &dest, shallow).await
+    clone_repo_sparse_on_branch_with_policy(
+        remote,
+        &spec,
+        &dest,
+        shallow,
+        None,
+        None,
+        integrity_policy,
+    )
+    .await
 }
 
 async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
     let client = crate::http::api_client();
-    let token = super::credentials::get_token_for_server(remote);
+    let token = super::credentials::effective_token(remote, None);
 
     let mut req = client
         .get(format!("{remote}/api/repos"))
@@ -247,7 +274,7 @@ pub async fn create(remote: &str, spec: &str, description: Option<&str>) -> Resu
     let (owner, name) = super::parse_owner_repo(spec)?;
     let client = crate::http::api_client();
 
-    let token = super::credentials::get_token_for_server(remote);
+    let token = super::credentials::effective_token(remote, None);
 
     let mut req = client
         .post(format!("{remote}/api/repos"))
@@ -296,19 +323,120 @@ pub async fn clone_repo_sparse(
     shallow: bool,
     sparse: Option<SparseCone>,
 ) -> Result<()> {
+    clone_repo_sparse_on_branch(remote, spec, dest, shallow, sparse, None).await
+}
+
+/// Clone with an optional post-clone branch selection. The selected branch is
+/// included in integrity preflight; for shallow clones it also selects the
+/// single history root fetched from the server.
+pub async fn clone_repo_sparse_on_branch(
+    remote: &str,
+    spec: &str,
+    dest: &Path,
+    shallow: bool,
+    sparse: Option<SparseCone>,
+    branch: Option<&str>,
+) -> Result<()> {
+    clone_repo_sparse_on_branch_with_policy(
+        remote,
+        spec,
+        dest,
+        shallow,
+        sparse,
+        branch,
+        super::integrity::CloneIntegrityPolicy::default(),
+    )
+    .await
+}
+
+pub async fn clone_repo_sparse_on_branch_with_policy(
+    remote: &str,
+    spec: &str,
+    dest: &Path,
+    shallow: bool,
+    sparse: Option<SparseCone>,
+    branch: Option<&str>,
+    integrity_policy: super::integrity::CloneIntegrityPolicy,
+) -> Result<()> {
     let username = super::credentials::get_username_for_server(remote);
     let (owner, name) = resolve_clone_spec(remote, spec, username.as_deref())?;
 
     // A redirect to a trusted Oak host means the remote has moved; retry
     // once against the new origin. Safe to re-run from scratch: the failed
     // attempt's cleanup already removed the `.oak` dir it created.
-    match get_single_repo(remote, &owner, &name, dest, shallow, sparse.clone()).await {
+    let options = CloneOptions {
+        shallow,
+        sparse,
+        branch,
+        integrity_policy,
+        auth_token: super::integrity::effective_token(remote),
+    };
+    match get_single_repo(remote, &owner, &name, dest, options.clone()).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             note_clone_remote_move(remote, &origin)?;
-            get_single_repo(&origin, &owner, &name, dest, shallow, sparse).await
+            let mut redirected_options = options;
+            redirected_options.auth_token = super::integrity::effective_token(&origin);
+            get_single_repo(&origin, &owner, &name, dest, redirected_options).await
         }
         result => result,
     }
+}
+
+#[derive(Clone)]
+struct CloneOptions<'a> {
+    shallow: bool,
+    sparse: Option<SparseCone>,
+    branch: Option<&'a str>,
+    integrity_policy: super::integrity::CloneIntegrityPolicy,
+    /// One normalized credential is bound to capability, proof, pull, and
+    /// persisted metadata for the entire clone attempt.
+    auth_token: Option<String>,
+}
+
+struct ClonePullRequest<'a> {
+    remote: &'a str,
+    owner: &'a str,
+    name: &'a str,
+    shallow: bool,
+    branch: Option<&'a str>,
+    sparse: Option<&'a SparseCone>,
+    auth_token: Option<&'a str>,
+    snapshot_token: Option<&'a str>,
+}
+
+async fn request_clone_pull(
+    client: &reqwest::Client,
+    request: ClonePullRequest<'_>,
+) -> Result<reqwest::Response> {
+    let pull_url = if request.shallow {
+        format!(
+            "{}/api/{}/{}/pull?depth=1",
+            request.remote, request.owner, request.name
+        )
+    } else {
+        format!(
+            "{}/api/{}/{}/pull",
+            request.remote, request.owner, request.name
+        )
+    };
+    let mut req = client.get(pull_url);
+    if request.shallow {
+        if let Some(branch) = request.branch {
+            req = req.query(&[("branch_name", branch)]);
+        }
+    }
+    if let Some(token) = request.auth_token {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(cone) = request.sparse {
+        req = req.query(&[("paths", cone.prefixes().join(","))]);
+    }
+    if let Some(snapshot) = request.snapshot_token {
+        req = req.query(&[("integrity_snapshot", snapshot)]);
+    }
+    req.send()
+        .await
+        .map_err(|error| OakError::Http(error.to_string()))
 }
 
 fn resolve_clone_spec(
@@ -353,19 +481,39 @@ pub fn resolve_repo_spec(remote: &str, spec: &str) -> Result<String> {
 /// Clone a single repo from the server.
 ///
 /// `shallow` selects between a full clone (the default — the entire history)
-/// and a shallow clone that fetches only the most recent commit on the default
-/// branch, like `git clone --depth=1`. Shallow is the fast path: the head
-/// commit's manifest is a complete snapshot, so the working tree is identical
-/// either way — only the locally-stored history differs.
+/// and a shallow clone that fetches only the newest commit on the selected
+/// branch (the default branch when none is selected), like `git clone
+/// --depth=1`. The selected commit's manifest is complete, but local history
+/// plus preflight and recovery scope are intentionally narrower.
 async fn get_single_repo(
     remote: &str,
     owner: &str,
     name: &str,
     dest: &Path,
-    shallow: bool,
-    sparse: Option<SparseCone>,
+    options: CloneOptions<'_>,
 ) -> Result<()> {
+    let CloneOptions {
+        shallow,
+        sparse,
+        branch,
+        integrity_policy,
+        auth_token,
+    } = options;
     let client = crate::http::api_client();
+
+    // Prove the requested history is servable before creating any destination
+    // state or beginning the bulk pull download. Older servers return 404 for
+    // this append-only endpoint and retain the legacy pull behavior.
+    let mut preflight = super::integrity::preflight_clone_with_policy_and_token(
+        remote,
+        &format!("{owner}/{name}"),
+        shallow,
+        branch,
+        sparse.as_ref().map(SparseCone::prefixes),
+        integrity_policy,
+        auth_token.as_deref(),
+    )
+    .await?;
 
     // Create destination directory
     let repo_dir = dest.to_path_buf();
@@ -407,39 +555,23 @@ async fn get_single_repo(
 
     output::info(&format!("Cloning '{owner}/{name}' from {remote}..."));
 
-    // Pull all data. Auth lookup matches push/pull: OAK_API_KEY env var
-    // first, then the per-server credentials file written by `oak login`.
-    let token = std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| super::credentials::get_token_for_server(remote));
-    if let Some(ref t) = token {
-        // Persist the token so subsequent push/pull from the cloned repo
-        // can authenticate without rediscovering it.
-        repo.set_metadata(MetadataKey::ApiKey, t)?;
-    }
     // Full clone by default: omit `depth` so the server returns the entire
-    // history. `--shallow` asks for just the most recent commit on the
-    // default branch.
-    let pull_url = if shallow {
-        format!("{remote}/api/{owner}/{name}/pull?depth=1")
-    } else {
-        format!("{remote}/api/{owner}/{name}/pull")
-    };
-    let mut req = client.get(pull_url);
-    if let Some(ref t) = token {
-        req = req.header("authorization", format!("Bearer {t}"));
-    }
-    // Sparse clone: tell the server to ship only the blobs reachable from the
-    // cone's paths. The tree structure still comes back in full (the client
-    // verifies the manifest hash), so out-of-cone files are listed but their
-    // content is withheld and never materialized.
-    if let Some(ref cone) = sparse {
-        req = req.query(&[("paths", cone.prefixes().join(","))]);
-    }
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+    // history. `--shallow` asks for just the newest commit on the selected
+    // branch (or the default branch when none was selected).
+    let mut resp = request_clone_pull(
+        &client,
+        ClonePullRequest {
+            remote,
+            owner,
+            name,
+            shallow,
+            branch,
+            sparse: sparse.as_ref(),
+            auth_token: auth_token.as_deref(),
+            snapshot_token: preflight.snapshot_token.as_deref(),
+        },
+    )
+    .await?;
 
     let cleanup = || {
         if we_created_dest {
@@ -455,9 +587,58 @@ async fn get_single_repo(
         return Err(OakError::RemoteRepoNotFound(format!("{owner}/{name}")));
     }
 
+    // A branch moved between proof and pull. Re-prove once with the exact
+    // bound credential and requested scope; never reuse or weaken the stale
+    // snapshot. A second race is surfaced so clone work remains finite.
+    if resp.status().as_u16() == 412 {
+        preflight = super::integrity::preflight_clone_with_policy_and_token(
+            remote,
+            &format!("{owner}/{name}"),
+            shallow,
+            branch,
+            sparse.as_ref().map(SparseCone::prefixes),
+            integrity_policy,
+            auth_token.as_deref(),
+        )
+        .await
+        .inspect_err(|_| cleanup())?;
+        resp = request_clone_pull(
+            &client,
+            ClonePullRequest {
+                remote,
+                owner,
+                name,
+                shallow,
+                branch,
+                sparse: sparse.as_ref(),
+                auth_token: auth_token.as_deref(),
+                snapshot_token: preflight.snapshot_token.as_deref(),
+            },
+        )
+        .await
+        .inspect_err(|_| cleanup())?;
+        if resp.status().as_u16() == 412 {
+            cleanup();
+            return Err(OakError::Server(
+                "repository branches changed again during clone; retry to prove a stable snapshot"
+                    .to_string(),
+            ));
+        }
+    }
+
     if !resp.status().is_success() {
         cleanup();
         return Err(crate::http::server_error(resp).await);
+    }
+
+    if preflight.credential_accepted {
+        if let Some(ref token) = auth_token {
+            repo.set_metadata(MetadataKey::ApiKey, token)?;
+        }
+    } else if auth_token.is_some() {
+        output::warning(
+            "The presented credential was not accepted; clone proceeded anonymously and the rejected credential was not persisted",
+        );
     }
 
     // Stream the response body with a progress bar. The server may or may not
@@ -534,7 +715,7 @@ async fn get_single_repo(
         remote,
         owner,
         name,
-        token.as_deref(),
+        auth_token.as_deref(),
     )
     .await
     .inspect_err(|_| cleanup())?;
@@ -953,7 +1134,7 @@ pub async fn delete(remote: &str, spec: &str, force: bool) -> Result<()> {
     }
 
     let client = crate::http::api_client();
-    let token = super::credentials::get_token_for_server(remote);
+    let token = super::credentials::effective_token(remote, None);
 
     let mut req = client.delete(format!("{remote}/api/{owner}/{name}"));
     if let Some(ref t) = token {
@@ -995,7 +1176,7 @@ struct TransferResponse {
 /// per DB triggers), the organization wins.
 pub async fn transfer(remote: &str, spec: &str, target: &str) -> Result<()> {
     let (owner, name) = super::parse_owner_repo(spec)?;
-    let token = super::credentials::get_token_for_server(remote);
+    let token = super::credentials::effective_token(remote, None);
 
     let client = crate::http::api_client();
 

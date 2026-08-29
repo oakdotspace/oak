@@ -244,10 +244,10 @@ fn ensure_manifest_blobs_available(
     };
 
     let (owner, repo_name) = super::read_repo_identity(&repo)?;
-    let api_key = std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-        .or_else(|| super::credentials::get_token_for_server(&remote));
+    let api_key = super::credentials::effective_token(
+        &remote,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    );
 
     output::info(&format!(
         "Fetching {count} missing blob(s) for '{target}' from {remote}…"
@@ -300,10 +300,10 @@ fn fetch_remote_branch(
         return Ok(false);
     };
     let (owner, repo_name) = super::read_repo_identity(&repo)?;
-    let api_key = std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-        .or_else(|| super::credentials::get_token_for_server(&remote));
+    let api_key = super::credentials::effective_token(
+        &remote,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    );
 
     output::info(&format!("Fetching branch '{name}' from {remote}…"));
 

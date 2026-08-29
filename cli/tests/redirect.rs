@@ -468,6 +468,35 @@ async fn fetch_follows_move_to_trusted_origin() {
 #[tokio::test(flavor = "current_thread")]
 async fn clone_follows_move_to_trusted_origin() {
     let new_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/integrity/capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "schema_version": 1,
+            "clone_preflight_profile": "bounded_v1",
+            "credential_presented": true,
+            "credential_accepted": true
+        })))
+        .expect(1)
+        .mount(&new_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/integrity"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "schema_version": 1,
+            "repo": "oak/oak",
+            "status": "healthy",
+            "healthy": true,
+            "complete": true,
+            "truncated": false,
+            "verification": "metadata",
+            "proof_profile": "bounded_v1",
+            "snapshot_token": "test-snapshot",
+            "scope": {"commit_count": 0, "manifest_count": 0, "blob_count": 0, "chunk_count": 0},
+            "findings": []
+        })))
+        .expect(1)
+        .mount(&new_server)
+        .await;
     // An empty repo is the smallest valid clone: no commits, no blobs.
     Mock::given(method("GET"))
         .and(path("/api/oak/oak/pull"))
@@ -485,15 +514,14 @@ async fn clone_follows_move_to_trusted_origin() {
 
     let old_server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/oak/oak/pull"))
+        .and(path("/api/oak/oak/integrity/capabilities"))
         .respond_with(ResponseTemplate::new(302).insert_header(
             "Location",
-            format!("{}/api/oak/oak/pull", new_server.uri()).as_str(),
+            format!("{}/api/oak/oak/integrity/capabilities", new_server.uri()).as_str(),
         ))
         .expect(1)
         .mount(&old_server)
         .await;
-
     let _env = set_trusted_remotes(&[new_server.uri()]).await;
 
     let temp = TempDir::new().unwrap();

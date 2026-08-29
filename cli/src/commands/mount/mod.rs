@@ -49,46 +49,21 @@ use state::{
 
 /// Token / API-key resolution that mirrors the rest of the CLI.
 pub(super) fn token_for(remote: &str) -> Option<String> {
-    std::env::var("OAK_API_KEY")
-        .ok()
-        .filter(|token| !token.trim().is_empty())
-        .or_else(|| super::credentials::get_token_for_server(remote))
+    super::credentials::effective_token(remote, None)
 }
 
 fn token_for_mount(cfg: &MountConfig, state_dir: &Path) -> Option<String> {
-    std::env::var("OAK_API_KEY")
-        .ok()
-        .filter(|token| !token.trim().is_empty())
-        .or_else(|| {
-            SqliteRepository::open_relaxed(&cache_db_path(state_dir))
-                .ok()
-                .and_then(|cache| {
-                    cache
-                        .get_metadata(oak_core::MetadataKey::ApiKey)
-                        .ok()
-                        .flatten()
-                })
-                .filter(|token| !token.trim().is_empty())
-        })
-        .or_else(|| super::credentials::get_token_for_server(&cfg.remote_url))
+    match SqliteRepository::open_relaxed(&cache_db_path(state_dir)) {
+        Ok(cache) => super::credentials::effective_token_for_repository(&cfg.remote_url, &cache),
+        Err(_) => super::credentials::effective_token(&cfg.remote_url, None),
+    }
 }
 
 fn token_for_mount_remote(remote: &str, state_dir: &Path) -> Option<String> {
-    std::env::var("OAK_API_KEY")
-        .ok()
-        .filter(|token| !token.trim().is_empty())
-        .or_else(|| {
-            SqliteRepository::open_relaxed(&cache_db_path(state_dir))
-                .ok()
-                .and_then(|cache| {
-                    cache
-                        .get_metadata(oak_core::MetadataKey::ApiKey)
-                        .ok()
-                        .flatten()
-                })
-                .filter(|token| !token.trim().is_empty())
-        })
-        .or_else(|| super::credentials::get_token_for_server(remote))
+    match SqliteRepository::open_relaxed(&cache_db_path(state_dir)) {
+        Ok(cache) => super::credentials::effective_token_for_repository(remote, &cache),
+        Err(_) => super::credentials::effective_token(remote, None),
+    }
 }
 
 /// Generate the short id used in the virtual branch name.
@@ -2517,7 +2492,7 @@ fn update_description_local(cfg: &MountConfig, state_dir: &Path, description: &s
 
 async fn sync_description_to_server(cfg: &MountConfig, state_dir: &Path) -> Result<()> {
     let cache = SqliteRepository::open_relaxed(&cache_db_path(state_dir))?;
-    let token = token_for(&cfg.remote_url);
+    let token = token_for_mount(cfg, state_dir);
     output::info("Syncing description to server...");
     super::push::push_branch_metadata(
         &cache,

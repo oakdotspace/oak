@@ -2272,6 +2272,21 @@ async fn test_clone_branch_clones_then_switches_to_remote_branch() {
     });
 
     let server = MockServer::start().await;
+    // Model an accessible pre-integrity server explicitly. Capability 404 is
+    // ambiguous by itself; the longstanding repo-info endpoint proves that
+    // this is legacy support rather than a hidden repo or rejected credential.
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/integrity/capabilities"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "oak"})))
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("GET"))
         .and(path("/api/oak/oak/pull"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -2335,6 +2350,10 @@ async fn test_clone_branch_clones_then_switches_to_remote_branch() {
             &remote,
             "--branch",
             "remote-feature",
+            // This fixture intentionally models a pre-integrity server. A
+            // branch-only clone must opt into accepting that legacy server's
+            // unproved scope before the pull response remains authoritative.
+            "--allow-legacy-scope",
             "oak/oak",
             "cloned",
         ],

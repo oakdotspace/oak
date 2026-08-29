@@ -31,7 +31,7 @@ use super::state::{
     cache_db_path, clear_sync_state, load_overlay_meta, load_sync_state, overlay_dir,
     save_overlay_meta, save_sync_state, MountConfig, MountSyncState, OverlayMeta,
 };
-use super::{build_committed_manifest, config_for_dest, split_overlay, token_for};
+use super::{build_committed_manifest, config_for_dest, split_overlay, token_for_mount};
 use crate::output;
 
 /// Does `s` still contain unresolved conflict markers?
@@ -82,7 +82,7 @@ async fn fresh_pull(cfg: &MountConfig, state_dir: &Path) -> Result<()> {
     }
 
     let cache = SqliteRepository::open_relaxed(&cache_db_path(state_dir))?;
-    let token = token_for(&cfg.remote_url);
+    let token = token_for_mount(cfg, state_dir);
 
     // The parent is recorded on the virtual branch row (always the trunk).
     let parent_name = cache

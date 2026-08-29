@@ -1056,9 +1056,9 @@ fn preflight_push_after_commit(work_tree: &Path, repo: &dyn Repository) -> Resul
         )));
     }
 
-    let has_token = std::env::var("OAK_API_KEY").ok().is_some()
-        || repo.get_metadata(MetadataKey::ApiKey)?.is_some()
-        || super::credentials::get_token_for_server(&remote).is_some();
+    let has_token =
+        super::credentials::effective_token(&remote, repo.get_metadata(MetadataKey::ApiKey)?)
+            .is_some();
     if !has_token {
         return Err(OakError::Config(format!(
             "No Oak credentials found for {remote}. Run `oak login -r {remote}` before using `oak commit --push`."

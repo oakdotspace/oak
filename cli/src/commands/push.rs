@@ -281,10 +281,10 @@ async fn run_once(
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
     // Get API key from env var, per-repo metadata, or global credentials
-    let api_key = std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-        .or_else(|| super::credentials::get_token_for_server(remote_url));
+    let api_key = super::credentials::effective_token(
+        remote_url,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    );
 
     let owner_meta = repo.get_metadata(MetadataKey::RepoOwner)?;
     let (owner, repo_name) = if let Some(owner) = owner_meta {
@@ -1706,9 +1706,7 @@ async fn setup_remote_identity(
         ));
     }
 
-    let token = api_key
-        .map(String::from)
-        .or_else(|| super::credentials::get_token_for_server(remote));
+    let token = super::credentials::effective_token(remote, api_key.map(String::from));
     let token = match token {
         Some(t) => t,
         None => {
@@ -1725,7 +1723,7 @@ async fn setup_remote_identity(
                 )));
             }
             super::login::login_and_save(remote).await?;
-            super::credentials::get_token_for_server(remote).ok_or_else(|| {
+            super::credentials::effective_token(remote, None).ok_or_else(|| {
                 OakError::Server(
                     "Login completed but no credential was saved. Try `oak login` again."
                         .to_string(),

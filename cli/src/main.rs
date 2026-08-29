@@ -527,13 +527,25 @@ enum Commands {
         #[arg(long, value_name = "NAME")]
         branch: Option<String>,
 
-        /// Clone only the most recent commit on the default branch (like
-        /// `git clone --depth=1`) instead of the entire history. The working
-        /// tree is identical either way — only the locally-stored history
-        /// differs — so this is purely a download-speed/disk optimization. By
-        /// default `oak clone` downloads the full commit history.
+        /// Clone only the newest commit on the selected branch (the default
+        /// branch when --branch is omitted), like `git clone --depth=1`.
+        /// This narrows local history plus preflight/recovery scope; the
+        /// selected commit's working tree remains complete. By default `oak
+        /// clone` downloads the full reachable history.
         #[arg(long)]
         shallow: bool,
+
+        /// Proceed when the server's bounded metadata preflight exhausts only
+        /// its history/tree/path budget. Pull still hash-verifies downloaded
+        /// objects; corruption findings are never overridden.
+        #[arg(long)]
+        allow_unverified_integrity: bool,
+
+        /// Permit a scoped clone when an accessible legacy server lacks the
+        /// bounded proof capability. Pull may honor the requested scope and
+        /// still verifies hashes; this waives only proof before download.
+        #[arg(long)]
+        allow_legacy_scope: bool,
 
         /// Sparse (partial) clone: check out only the files under these path
         /// prefixes, Perforce-style. Repeatable (`--path src --path docs/api`)
@@ -548,6 +560,45 @@ enum Commands {
         /// existing `oak clone --full` invocations keep working.
         #[arg(long, hide = true, conflicts_with = "shallow")]
         full: bool,
+    },
+
+    /// Diagnose remote repository content from reachable commits to bytes
+    Doctor {
+        /// Repository in ORG/REPO form
+        #[arg(long, value_name = "ORG/REPO")]
+        repo: String,
+
+        /// Remote server URL
+        #[arg(short, long)]
+        remote: Option<String>,
+
+        /// Verification strength. Metadata checks graph/mapping structure;
+        /// physical existence/bytes require authentication, and byte proof
+        /// also requires explicit depth plus a chunk or byte budget.
+        #[arg(long, value_enum, default_value = "metadata")]
+        verify: commands::integrity::Verification,
+
+        /// Limit verification to the newest N commits.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        depth: Option<u32>,
+
+        /// Maximum chunk objects to verify in this request.
+        #[arg(long, value_name = "N")]
+        max_chunks: Option<usize>,
+
+        /// Maximum object bytes to download in this request.
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u64>,
+
+        /// Emit the structured content-integrity report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect privileged blob integrity evidence
+    Blob {
+        #[command(subcommand)]
+        action: BlobCommands,
     },
 
     /// Static-site (Pages-style) management
@@ -853,6 +904,35 @@ enum Commands {
     Skill {
         #[command(subcommand)]
         action: SkillCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlobCommands {
+    /// Prove one blob's metadata, mapping, chunks, objects, and affected paths
+    Info {
+        /// Blob content hash
+        hash: String,
+
+        /// Repository in ORG/REPO form
+        #[arg(long, value_name = "ORG/REPO")]
+        repo: String,
+
+        /// Remote server URL
+        #[arg(short, long)]
+        remote: Option<String>,
+
+        /// Inspect at most this many newest commits on the selected branch
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        depth: Option<u32>,
+
+        /// Select a branch for a bounded --depth inspection
+        #[arg(long, requires = "depth")]
+        branch: Option<String>,
+
+        /// Emit the structured content-integrity report
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1527,6 +1607,10 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Merge { json, .. } => *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
         Commands::Feedback { json, .. } => *json,
+        Commands::Doctor { json, .. }
+        | Commands::Blob {
+            action: BlobCommands::Info { json, .. },
+        } => *json,
         Commands::Ci { action } => matches!(
             action,
             CiCommands::Runs { json: true, .. }
@@ -1574,7 +1658,11 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Diff { json: true, .. }
         | Commands::Close { json: true, .. }
         | Commands::Commit { json: true, .. }
-        | Commands::Finish { json: true, .. } => true,
+        | Commands::Finish { json: true, .. }
+        | Commands::Doctor { json: true, .. }
+        | Commands::Blob {
+            action: BlobCommands::Info { json: true, .. },
+        } => true,
         // Dry-run included: a dry-run that fails BEFORE printing anything
         // (not a repository, an unresolvable branch, a rejected flag combo)
         // must still emit an error envelope, or `--json` silently produces
@@ -2642,6 +2730,8 @@ fn main() {
             dest,
             branch,
             shallow,
+            allow_unverified_integrity,
+            allow_legacy_scope,
             paths,
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
@@ -2660,8 +2750,13 @@ fn main() {
                 return Err(oak_core::OakError::InvalidArgument(
                     "clone --path requires an ORG/REPO Oak spec (not the interactive picker or a git URL)"
                         .to_string(),
-                ));
+                    ));
             }
+            validate_clone_integrity_override_target(
+                name.as_deref(),
+                allow_unverified_integrity,
+                allow_legacy_scope,
+            )?;
             match name {
                 None => {
                     if branch.is_some() {
@@ -2674,7 +2769,15 @@ fn main() {
                                 "Destination is ignored when using the interactive clone picker",
                             );
                         }
-                        rt.block_on(commands::repo::clone_interactive(&remote, &cwd, shallow))
+                        rt.block_on(commands::repo::clone_interactive_with_policy(
+                            &remote,
+                            &cwd,
+                            shallow,
+                            commands::integrity::CloneIntegrityPolicy {
+                                allow_legacy_scope,
+                                allow_unverified_budget: allow_unverified_integrity,
+                            },
+                        ))
                     }
                 }
                 Some(name) => {
@@ -2702,12 +2805,17 @@ fn main() {
                         } else {
                             cwd.join(dest)
                         };
-                        match rt.block_on(commands::repo::clone_repo_sparse(
+                        match rt.block_on(commands::repo::clone_repo_sparse_on_branch_with_policy(
                             &remote,
                             &name,
                             &full_dest,
                             shallow,
                             sparse.clone(),
+                            branch.as_deref(),
+                            commands::integrity::CloneIntegrityPolicy {
+                                allow_legacy_scope,
+                                allow_unverified_budget: allow_unverified_integrity,
+                            },
                         )) {
                             Ok(()) => {
                                 if let Some(branch) = branch {
@@ -2722,6 +2830,42 @@ fn main() {
                 }
             }
         })(),
+
+        Commands::Doctor {
+            repo,
+            remote,
+            verify,
+            depth,
+            max_chunks,
+            max_bytes,
+            json,
+        } => (|| {
+            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            rt.block_on(commands::integrity::doctor(
+                &remote, &repo, verify, depth, max_chunks, max_bytes, json,
+            ))
+        })(),
+
+        Commands::Blob { action } => match action {
+            BlobCommands::Info {
+                hash,
+                repo,
+                remote,
+                depth,
+                branch,
+                json,
+            } => (|| {
+                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+                rt.block_on(commands::integrity::blob_info_scoped(
+                    &remote,
+                    &repo,
+                    &hash,
+                    depth,
+                    branch.as_deref(),
+                    json,
+                ))
+            })(),
+        },
 
         Commands::Site { action } => match action {
             SiteCommands::Enable {
@@ -3170,6 +3314,21 @@ fn remote_arg_or_env_or_default(remote: Option<&str>) -> oak_core::Result<String
     Ok(remote_arg_or_env(remote)?.unwrap_or_else(|| commands::push::DEFAULT_REMOTE.to_string()))
 }
 
+fn validate_clone_integrity_override_target(
+    name: Option<&str>,
+    allow_unverified_integrity: bool,
+    allow_legacy_scope: bool,
+) -> oak_core::Result<()> {
+    if (allow_unverified_integrity || allow_legacy_scope)
+        && name.is_some_and(commands::git_clone::looks_like_git_url)
+    {
+        return Err(oak_core::OakError::InvalidArgument(
+            "clone integrity overrides require an ORG/REPO Oak spec".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Print one help line. The `colors` constants render as nothing when stdout
 /// isn't a terminal (same gate as all command output — see `output`), so the
 /// line arrives here already plain or already colored.
@@ -3220,7 +3379,12 @@ fn print_help() {
     // `println!()`s between groups.
     print_group("Start a repo", GREEN);
     print_cmd("init", "[PATH]", "Initialize a repository", GREEN);
-    print_cmd("clone", "[ORG/REPO]", "Clone a repo, or pick one", GREEN);
+    print_cmd(
+        "clone",
+        "[ORG/REPO] [--shallow] [--allow-unverified-integrity] [--allow-legacy-scope]",
+        "Clone a repo, or pick one",
+        GREEN,
+    );
 
     print_group("Snapshot changes", GREEN);
     print_cmd(
@@ -3326,6 +3490,18 @@ fn print_help() {
         BLUE,
     );
     print_cmd("fetch", "[-r URL]", "Refresh the local copy of main", BLUE);
+    print_cmd(
+        "doctor",
+        "--repo ORG/REPO [--verify metadata|existence|bytes]",
+        "Inspect bounded remote content integrity",
+        BLUE,
+    );
+    print_cmd(
+        "blob info",
+        "HASH --repo ORG/REPO [--depth N [--branch NAME]]",
+        "Inspect bounded target-blob byte evidence (admin)",
+        BLUE,
+    );
     print_cmd(
         "ci",
         "runs|status|logs|rerun [--json]",
@@ -3463,6 +3639,20 @@ mod tests {
         }
     }
 
+    fn parse_clone_integrity_overrides(args: &[&str]) -> (bool, bool) {
+        match Cli::try_parse_from(args)
+            .expect("args should parse")
+            .command
+        {
+            Commands::Clone {
+                allow_unverified_integrity,
+                allow_legacy_scope,
+                ..
+            } => (allow_unverified_integrity, allow_legacy_scope),
+            _ => panic!("expected the Clone subcommand"),
+        }
+    }
+
     fn parse_switch_policy(args: &[&str]) -> (bool, bool, bool) {
         match Cli::try_parse_from(args)
             .expect("args should parse")
@@ -3565,6 +3755,113 @@ mod tests {
         // `--full` is retained as a hidden no-op (full is now the default), so
         // old invocations still parse and stay non-shallow.
         assert!(!parse_clone_shallow(&["oak", "clone", "oak/oak", "--full"]));
+    }
+
+    #[test]
+    fn clone_integrity_overrides_are_explicit_and_independent() {
+        assert_eq!(
+            parse_clone_integrity_overrides(&["oak", "clone", "oak/oak"]),
+            (false, false)
+        );
+        assert_eq!(
+            parse_clone_integrity_overrides(&[
+                "oak",
+                "clone",
+                "oak/oak",
+                "--allow-unverified-integrity",
+                "--allow-legacy-scope",
+            ]),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn interactive_clone_accepts_integrity_overrides_for_the_selected_oak_repo() {
+        validate_clone_integrity_override_target(None, true, true)
+            .expect("the picker selects an Oak repo before clone preflight");
+    }
+
+    #[test]
+    fn doctor_remote_json_syntax_is_stable() {
+        match Cli::try_parse_from([
+            "oak",
+            "doctor",
+            "--repo",
+            "oak/oakspace",
+            "--remote",
+            "https://oak.space",
+            "--json",
+        ])
+        .expect("doctor syntax should parse")
+        .command
+        {
+            Commands::Doctor {
+                repo, remote, json, ..
+            } => {
+                assert_eq!(repo, "oak/oakspace");
+                assert_eq!(remote.as_deref(), Some("https://oak.space"));
+                assert!(json);
+            }
+            _ => panic!("expected Doctor"),
+        }
+    }
+
+    #[test]
+    fn doctor_rejects_zero_depth_during_argument_parsing() {
+        let result =
+            Cli::try_parse_from(["oak", "doctor", "--repo", "oak/oakspace", "--depth", "0"]);
+        let error = match result {
+            Ok(_) => panic!("zero depth must not reach the network layer"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("depth"));
+    }
+
+    #[test]
+    fn blob_info_rejects_depth_beyond_server_bound() {
+        let result = Cli::try_parse_from([
+            "oak",
+            "blob",
+            "info",
+            "abc123",
+            "--repo",
+            "oak/oakspace",
+            "--depth",
+            "10001",
+        ]);
+        let error = match result {
+            Ok(_) => panic!("oversized depth must not reach the network layer"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("10000"));
+    }
+
+    #[test]
+    fn privileged_blob_info_syntax_is_stable() {
+        match Cli::try_parse_from([
+            "oak",
+            "blob",
+            "info",
+            "abc123",
+            "--repo",
+            "oak/oakspace",
+            "--json",
+        ])
+        .expect("blob info syntax should parse")
+        .command
+        {
+            Commands::Blob {
+                action:
+                    BlobCommands::Info {
+                        hash, repo, json, ..
+                    },
+            } => {
+                assert_eq!(hash, "abc123");
+                assert_eq!(repo, "oak/oakspace");
+                assert!(json);
+            }
+            _ => panic!("expected Blob::Info"),
+        }
     }
 
     #[test]

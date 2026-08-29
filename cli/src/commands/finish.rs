@@ -439,10 +439,10 @@ async fn sync_description_to_server(
 }
 
 fn finish_auth_token(repo: &dyn Repository, remote: &str) -> Option<String> {
-    std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-        .or_else(|| crate::commands::credentials::get_token_for_server(remote))
+    crate::commands::credentials::effective_token(
+        remote,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    )
 }
 
 fn finish_preflight_error(

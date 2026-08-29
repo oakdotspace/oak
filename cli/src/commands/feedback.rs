@@ -21,7 +21,7 @@ use std::process::Command;
 use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
 
-use super::credentials::{get_token_for_server, preferred_author_name};
+use super::credentials::{effective_token, preferred_author_name};
 use crate::output;
 
 const DEFAULT_REMOTE: &str = "https://oak.space";
@@ -111,7 +111,7 @@ pub async fn run(work_path: &Path, opts: FeedbackOptions) -> Result<()> {
         .json(&body);
     // Best-effort attribution: send the login token when we have one for
     // this server. The endpoint works anonymously too.
-    if let Some(token) = get_token_for_server(&remote) {
+    if let Some(token) = effective_token(&remote, None) {
         req = req.header("authorization", format!("Bearer {token}"));
     }
 

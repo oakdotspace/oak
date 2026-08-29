@@ -942,10 +942,10 @@ pub async fn fetch_current_branch(
     };
 
     // Get API key from env var, per-repo metadata, or global credentials
-    let api_key = std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| repo.get_metadata(MetadataKey::ApiKey).ok().flatten())
-        .or_else(|| super::credentials::get_token_for_server(remote_url));
+    let api_key = super::credentials::effective_token(
+        remote_url,
+        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    );
 
     let (owner, repo_name) = super::read_repo_identity(&repo)?;
 

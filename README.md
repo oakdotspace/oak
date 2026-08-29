@@ -155,6 +155,17 @@ Two ways to avoid pulling a whole monorepo:
   `OAK_ALLOW_PARTIAL_CLONE=1` is a separate recovery flag that skips, rather
   than errors on, blobs a broken server failed to ship.
 
+Every clone first negotiates a bounded metadata integrity profile; merely
+being logged in does not trigger object-store probes. If only the proof's
+history/tree/path budget is exhausted, Oak prints an exact retry using
+`--allow-unverified-integrity` while the pull still verifies transferred
+hashes. `--allow-legacy-scope` is the separate, explicit compatibility waiver
+for an accessible older server that cannot prove branch/depth/sparse scope.
+Use `oak doctor --repo ORG/REPO --verify metadata --json` for a cheap bounded
+diagnostic and the platform-admin `oak blob info HASH --repo ORG/REPO --json`
+for bounded target byte evidence (`--depth N --branch NAME` selects a wider
+explicit history scope).
+
 ## Building from source
 
 ```bash

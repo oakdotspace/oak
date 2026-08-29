@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use crate::output;
 
-use super::credentials::get_token_for_server;
+use super::credentials::{effective_token, effective_token_for_worktree};
 use super::{parse_owner_repo, read_repo_identity};
 
 const DEFAULT_REMOTE: &str = "https://oak.space";
@@ -148,7 +148,7 @@ pub async fn enable(
 ) -> Result<()> {
     let (owner, name) = resolve_repo(work_path, repo_arg)?;
     let remote = resolve_remote(work_path, remote_arg)?;
-    let token = get_token_for_server(&remote);
+    let token = effective_token_for_worktree(&remote, work_path);
 
     let mut body = serde_json::json!({ "repo": name });
     if let Some(b) = branch {
@@ -188,7 +188,7 @@ pub async fn disable(
 ) -> Result<()> {
     let slug = resolve_organization(work_path, organization_arg)?;
     let remote = resolve_remote(work_path, remote_arg)?;
-    let token = get_token_for_server(&remote);
+    let token = effective_token_for_worktree(&remote, work_path);
 
     let client = crate::http::api_client();
     let mut req = client.delete(format!("{remote}/api/orgs/{slug}/site"));
@@ -245,7 +245,9 @@ pub async fn show(
 /// `oak site list` — list all organization sites the caller can see.
 pub async fn list(work_path: &Path, remote_arg: Option<&str>) -> Result<()> {
     let remote = resolve_remote(work_path, remote_arg)?;
-    let token = get_token_for_server(&remote);
+    // Listing spans every account-visible organization, so it intentionally
+    // uses the account credential rather than a current repository identity.
+    let token = effective_token(&remote, None);
     if token.is_none() {
         return Err(OakError::Server(
             "Not logged in. Run `oak login` first.".to_string(),

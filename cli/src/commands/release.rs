@@ -116,10 +116,8 @@ fn repo_remote(cwd: &Path) -> Result<(String, String, String)> {
     Ok((owner, name, remote))
 }
 
-fn auth_token(remote: &str, _cwd: &Path) -> Option<String> {
-    std::env::var("OAK_API_KEY")
-        .ok()
-        .or_else(|| super::credentials::get_token_for_server(remote))
+fn auth_token(remote: &str, cwd: &Path) -> Option<String> {
+    super::credentials::effective_token_for_worktree(remote, cwd)
 }
 
 fn with_auth(builder: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
