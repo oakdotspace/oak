@@ -1472,14 +1472,16 @@ fn mode_octal(mode: FileMode) -> &'static str {
 
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand,
 };
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
+
+use crate::commands::keys::{self, Nav, SpaceKey};
 
 /// One changed file, ready for the browser: its path, how to label it (renames
 /// show `old -> new`), the kind of change, and the raw diff block lines.
@@ -1680,7 +1682,7 @@ fn node_at_mut<'a>(nodes: &'a mut [Node], idx_path: &[usize]) -> Option<&'a mut 
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Focus {
     Tree,
     Diff,
@@ -1696,6 +1698,12 @@ struct App {
     diff_scroll: usize,
     title: String,
     quit: bool,
+    /// Visible rows in each pane, recorded at draw time so paging follows the
+    /// window like `less` instead of a hard-coded 20 lines.
+    tree_rows: usize,
+    diff_rows: usize,
+    /// Whether the `?` key-binding overlay is up.
+    show_help: bool,
 }
 
 impl App {
@@ -1714,6 +1722,11 @@ impl App {
             diff_scroll: 0,
             title,
             quit: false,
+            // Sensible pre-first-draw defaults; `draw` overwrites both with
+            // the real pane heights before any key can be pressed.
+            tree_rows: 20,
+            diff_rows: 20,
+            show_help: false,
         };
         app.rebuild_rows();
         // Start on the first actual file, not a parent directory.
@@ -1873,16 +1886,51 @@ pub(crate) fn run_tui_entries(entries: Vec<FileEntry>, title: &str) -> Result<()
 
 fn handle_key(app: &mut App, ev: KeyEvent) {
     let key = ev.code;
-    let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+
+    // The `?` overlay swallows everything: any key dismisses it.
+    if app.show_help {
+        app.show_help = false;
+        return;
+    }
+    if keys::is_help(&ev) {
+        app.show_help = true;
+        return;
+    }
+
+    // Motions first, in every dialect (arrows / vi+less / emacs). In the tree
+    // `Space` stays the expand/collapse toggle it has always been; in the diff
+    // pane it advances a page, the way `less` does.
+    let space = match app.focus {
+        Focus::Tree => SpaceKey::Reserved,
+        Focus::Diff => SpaceKey::Pages,
+    };
+    if let Some(motion) = keys::nav(&ev, space) {
+        match app.focus {
+            Focus::Tree => match motion {
+                Nav::Top => app.select_row(0),
+                Nav::Bottom => app.select_row(usize::MAX),
+                other => {
+                    if let Some(d) = keys::delta(other, app.tree_rows) {
+                        app.move_sel(d);
+                    }
+                }
+            },
+            Focus::Diff => match motion {
+                Nav::Top => app.diff_scroll = 0,
+                Nav::Bottom => app.diff_scroll = usize::MAX,
+                other => {
+                    if let Some(d) = keys::delta(other, app.diff_rows) {
+                        app.scroll_diff(d);
+                    }
+                }
+            },
+        }
+        return;
+    }
+
     match app.focus {
         Focus::Tree => match key {
             KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
-            KeyCode::Up | KeyCode::Char('k') => app.move_sel(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.move_sel(1),
-            KeyCode::Char('b') if ctrl => app.move_sel(-10),
-            KeyCode::Char('f') if ctrl => app.move_sel(10),
-            KeyCode::Home | KeyCode::Char('g') => app.select_row(0),
-            KeyCode::End | KeyCode::Char('G') => app.select_row(usize::MAX),
             KeyCode::Enter => app.activate(),
             KeyCode::Char(' ') => app.toggle_dir(),
             KeyCode::Right | KeyCode::Char('l') => app.expand_or_focus(),
@@ -1892,8 +1940,6 @@ fn handle_key(app: &mut App, ev: KeyEvent) {
                     app.focus = Focus::Diff;
                 }
             }
-            KeyCode::PageUp => app.scroll_diff(-20),
-            KeyCode::PageDown => app.scroll_diff(20),
             _ => {}
         },
         Focus::Diff => match key {
@@ -1902,16 +1948,6 @@ fn handle_key(app: &mut App, ev: KeyEvent) {
             | KeyCode::Left
             | KeyCode::Char('h')
             | KeyCode::Tab => app.focus = Focus::Tree,
-            KeyCode::Up | KeyCode::Char('k') => app.scroll_diff(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.scroll_diff(1),
-            KeyCode::PageUp => app.scroll_diff(-20),
-            KeyCode::PageDown => app.scroll_diff(20),
-            KeyCode::Char('b') if ctrl => app.scroll_diff(-20),
-            KeyCode::Char('f') if ctrl => app.scroll_diff(20),
-            KeyCode::Char('u') if ctrl => app.scroll_diff(-10),
-            KeyCode::Char('d') if ctrl => app.scroll_diff(10),
-            KeyCode::Home | KeyCode::Char('g') => app.diff_scroll = 0,
-            KeyCode::End | KeyCode::Char('G') => app.diff_scroll = usize::MAX,
             _ => {}
         },
     }
@@ -1986,9 +2022,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     draw_diff(f, app, panes[1]);
 
     let help = if app.focus == Focus::Tree {
-        " ↑↓/jk move · ←/→ collapse/expand · Enter/Tab view diff · g/G top/bottom · q quit"
+        " ↑↓/jk/^P^N move · PgDn/^V page · ←/→ collapse/expand · Space fold · Enter/Tab view diff · ? keys · q quit"
     } else {
-        " ↑↓/jk scroll · PgUp/PgDn/^F/^B page · ^U/^D half · g/G top/bottom · ←/Esc/Tab back to tree"
+        " ↑↓/jk/^P^N scroll · Space/PgDn/^V page · ^U^D half · g/G top/bottom · ←/Esc/Tab back to tree · ? keys"
     };
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -1997,10 +2033,62 @@ fn draw(f: &mut Frame, app: &mut App) {
         ))),
         outer[1],
     );
+
+    if app.show_help {
+        draw_help_overlay(f, f.area());
+    }
+}
+
+/// The `?` overlay: every binding the viewer answers to, in one centered box.
+/// Built from [`keys::HELP_ROWS`] so it can't drift from the matcher. The file
+/// tree keeps `Space` as its fold toggle, which the extra row spells out.
+fn draw_help_overlay(f: &mut Frame, area: Rect) {
+    let mut lines: Vec<Line<'static>> = keys::HELP_ROWS
+        .iter()
+        .map(|(k, what)| {
+            Line::from(vec![
+                Span::styled(format!("{k:<42}"), Style::default().fg(Color::Cyan)),
+                Span::styled((*what).to_string(), Style::default().fg(Color::Gray)),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{:<42}", "Space (file tree)"),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::styled(
+            "fold / unfold a directory".to_string(),
+            Style::default().fg(Color::Gray),
+        ),
+    ]));
+
+    let width = 62.min(area.width.saturating_sub(2));
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let box_area = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    f.render_widget(Clear, box_area);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" keys — any key to close "),
+        ),
+        box_area,
+    );
 }
 
 fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
     let tree_focused = app.focus == Focus::Tree;
+    // Remember the visible row count so a page key advances one screenful,
+    // the way `less` does, instead of a fixed 20 rows.
+    app.tree_rows = area.height.saturating_sub(2) as usize;
     let items: Vec<ListItem> = app
         .rows
         .iter()
@@ -2074,6 +2162,7 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     let diff_focused = app.focus == Focus::Diff;
+    app.diff_rows = area.height.saturating_sub(2) as usize;
     let border_style = if diff_focused {
         Style::default().fg(Color::Cyan)
     } else {
@@ -2219,5 +2308,138 @@ mod tests {
             lines.iter().any(|line| line == "+line two"),
             "diff should reuse the scan's worktree bytes instead of rereading a missing file: {lines:?}"
         );
+    }
+}
+
+/// Key-binding wiring for the diff browser. The shared table in
+/// [`crate::commands::keys`] is unit-tested there; these cover what only this
+/// viewer can get wrong — chiefly that `Space` keeps its fold meaning in the
+/// file tree while paging in the diff pane.
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    fn entry(path: &str, lines: usize) -> FileEntry {
+        FileEntry {
+            path: path.to_string(),
+            display_path: path.to_string(),
+            change_type: ChangeType::Modified,
+            lines: (0..lines).map(|i| format!("+line {i}")).collect(),
+            emphasis: Vec::new(),
+            category: None,
+            conflict: false,
+        }
+    }
+
+    fn app() -> App {
+        App::new(
+            vec![
+                entry("src/a.rs", 400),
+                entry("src/b.rs", 400),
+                entry("docs/c.md", 400),
+            ],
+            "test".to_string(),
+        )
+    }
+
+    fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+        handle_key(app, KeyEvent::new(code, mods));
+    }
+
+    fn plain(app: &mut App, c: char) {
+        press(app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+
+    /// The one binding the two panes disagree about: in the tree `Space` folds
+    /// a directory (as it always has), and in the diff pane it advances a page
+    /// like `less`.
+    #[test]
+    fn space_folds_in_the_tree_and_pages_in_the_diff() {
+        let mut app = app();
+        // Park on a directory row and fold it — the row count must drop.
+        app.select_row(0);
+        assert!(app.rows[app.selected].is_dir, "first row is a directory");
+        let before = app.rows.len();
+        plain(&mut app, ' ');
+        assert!(app.rows.len() < before, "Space folded the directory");
+
+        // In the diff pane the same key pages instead.
+        app.focus = Focus::Diff;
+        app.diff_rows = 30;
+        plain(&mut app, ' ');
+        assert_eq!(app.diff_scroll, 28);
+    }
+
+    /// Emacs and less motions reach the diff pane, and paging follows the pane
+    /// height rather than a fixed 20 rows.
+    #[test]
+    fn emacs_and_less_motions_scroll_the_diff_pane() {
+        let mut app = app();
+        app.focus = Focus::Diff;
+        app.diff_rows = 50;
+
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert_eq!(app.diff_scroll, 1);
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(app.diff_scroll, 0);
+
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(app.diff_scroll, 48, "C-v pages by the pane height");
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::ALT);
+        assert_eq!(app.diff_scroll, 0, "M-v pages back");
+
+        plain(&mut app, 'd');
+        assert_eq!(app.diff_scroll, 25, "d is a half page");
+        plain(&mut app, 'u');
+        assert_eq!(app.diff_scroll, 0);
+    }
+
+    /// The tree's own keys survive the shared motion layer sitting in front of
+    /// them: `l`/`h` still expand and collapse, `Tab` still crosses panes.
+    #[test]
+    fn tree_navigation_keys_still_work_alongside_the_motion_layer() {
+        let mut app = app();
+        app.select_row(0);
+        plain(&mut app, 'h');
+        assert!(!app.rows[0].expanded, "h collapses the directory");
+        plain(&mut app, 'l');
+        assert!(app.rows[0].expanded, "l expands it again");
+
+        plain(&mut app, 'j');
+        assert_eq!(app.selected, 1, "j still moves a single row");
+
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Diff);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Tree);
+    }
+
+    /// `?` raises the binding overlay and any key dismisses it without also
+    /// acting.
+    #[test]
+    fn help_overlay_opens_and_swallows_the_next_key() {
+        let mut app = app();
+        plain(&mut app, '?');
+        assert!(app.show_help);
+        let selected = app.selected;
+        plain(&mut app, 'j');
+        assert!(!app.show_help);
+        assert_eq!(app.selected, selected);
+    }
+
+    /// The overlay is a centered box sized against the terminal, so a window
+    /// smaller than the box must clamp rather than draw out of bounds — a
+    /// panic here would take down a viewer someone opened in a split pane.
+    #[test]
+    fn help_overlay_renders_at_any_terminal_size() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        for (w, h) in [(120u16, 40u16), (60, 20), (20, 6), (8, 3), (1, 1)] {
+            let mut app = app();
+            app.show_help = true;
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+        }
     }
 }

@@ -27,7 +27,12 @@
 # first cargo call. No system deps are needed: the Linux mount backend
 # (fuser, default-features = false) never links libfuse, and the mount tests
 # exercise MountCore without FUSE — nothing here touches /dev/fuse.
-on: [push, merge, manual]
+# `branch.created` is listed alongside `push` on purpose: the server fires
+# `branch.created` — not `push` — for a branch's FIRST push, and trigger
+# matching is exact string equality, so `on: [push]` alone silently skips the
+# opening push of every new branch (no run, no warning). Merges onto main fire
+# `merge`; `manual` is the Run-workflow button / POST .../ci/runs.
+on: [push, branch.created, merge, manual]
 env:
   CARGO_TERM_COLOR: always
 jobs:

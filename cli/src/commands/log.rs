@@ -640,19 +640,21 @@ use std::collections::HashMap;
 
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand,
 };
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
+
+use crate::commands::keys::{self, Nav, SpaceKey};
 
 /// Which pane currently owns the keyboard: the commit list on the left, or the
 /// scrollable detail/diff pane on the right. Mirrors the `Focus` model in the
 /// `oak diff` file-tree browser so the two TUIs feel the same.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Focus {
     List,
     Detail,
@@ -682,6 +684,12 @@ struct App {
     search_query: String,
     quit: bool,
     action: TuiAction,
+    /// Visible rows in each pane, recorded at draw time so paging follows the
+    /// window like `less` instead of a hard-coded 20 lines.
+    list_rows: usize,
+    detail_rows: usize,
+    /// Whether the `?` key-binding overlay is up.
+    show_help: bool,
 }
 
 impl App {
@@ -700,6 +708,11 @@ impl App {
             search_query: String::new(),
             quit: false,
             action: TuiAction::None,
+            // Sensible pre-first-draw defaults; `draw` overwrites both with
+            // the real pane heights before any key can be pressed.
+            list_rows: 20,
+            detail_rows: 20,
+            show_help: false,
         }
     }
 
@@ -1084,20 +1097,71 @@ fn run_tui(
 
 fn handle_key(app: &mut App, event: KeyEvent) {
     let key = event.code;
-    let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+
+    // The `?` overlay swallows everything: any key dismisses it.
+    if app.show_help {
+        app.show_help = false;
+        return;
+    }
 
     if app.search_active {
+        // `C-g` (and `Esc`) back out of the search; `Enter` keeps the filter
+        // and returns to the list. Chorded keys must never land in the query
+        // as bare letters, which is what `keys::text_input` guards.
+        if keys::is_cancel(&event) {
+            app.search_active = false;
+            app.search_query.clear();
+            app.update_filter();
+            return;
+        }
         match key {
-            KeyCode::Esc | KeyCode::Enter => app.search_active = false,
+            KeyCode::Enter => app.search_active = false,
             KeyCode::Backspace => {
                 app.search_query.pop();
                 app.update_filter();
             }
-            KeyCode::Char(c) => {
-                app.search_query.push(c);
-                app.update_filter();
+            _ => {
+                if let Some(c) = keys::text_input(&event) {
+                    app.search_query.push(c);
+                    app.update_filter();
+                }
             }
-            _ => {}
+        }
+        return;
+    }
+
+    if keys::is_help(&event) {
+        app.show_help = true;
+        return;
+    }
+    if keys::is_search(&event) {
+        app.search_active = true;
+        return;
+    }
+
+    // Motions first, in every dialect (arrows / vi+less / emacs); pane-specific
+    // keys below. `Space` pages in both panes here — neither has a competing
+    // meaning for it.
+    if let Some(motion) = keys::nav(&event, SpaceKey::Pages) {
+        match app.focus {
+            Focus::List => match motion {
+                Nav::Top => app.select_first(),
+                Nav::Bottom => app.select_last(),
+                other => {
+                    if let Some(d) = keys::delta(other, app.list_rows) {
+                        app.move_selection(d);
+                    }
+                }
+            },
+            Focus::Detail => match motion {
+                Nav::Top => app.detail_scroll = 0,
+                Nav::Bottom => app.detail_scroll = usize::MAX,
+                other => {
+                    if let Some(d) = keys::delta(other, app.detail_rows) {
+                        app.scroll_detail(d);
+                    }
+                }
+            },
         }
         return;
     }
@@ -1105,17 +1169,6 @@ fn handle_key(app: &mut App, event: KeyEvent) {
     match app.focus {
         Focus::List => match key {
             KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
-            KeyCode::Char('/') => app.search_active = true,
-            KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
-            KeyCode::PageUp => app.move_selection(-20),
-            KeyCode::PageDown => app.move_selection(20),
-            KeyCode::Char('b') if ctrl => app.move_selection(-20),
-            KeyCode::Char('f') if ctrl => app.move_selection(20),
-            KeyCode::Char('u') if ctrl => app.move_selection(-10),
-            KeyCode::Char('d') if ctrl => app.move_selection(10),
-            KeyCode::Home | KeyCode::Char('g') => app.select_first(),
-            KeyCode::End | KeyCode::Char('G') => app.select_last(),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 if app.selected_commit_index().is_some() {
                     app.focus = Focus::Detail;
@@ -1138,16 +1191,6 @@ fn handle_key(app: &mut App, event: KeyEvent) {
             KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Tab => {
                 app.focus = Focus::List;
             }
-            KeyCode::Up | KeyCode::Char('k') => app.scroll_detail(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.scroll_detail(1),
-            KeyCode::PageUp => app.scroll_detail(-20),
-            KeyCode::PageDown => app.scroll_detail(20),
-            KeyCode::Char('b') if ctrl => app.scroll_detail(-20),
-            KeyCode::Char('f') if ctrl => app.scroll_detail(20),
-            KeyCode::Char('u') if ctrl => app.scroll_detail(-10),
-            KeyCode::Char('d') if ctrl => app.scroll_detail(10),
-            KeyCode::Home | KeyCode::Char('g') => app.detail_scroll = 0,
-            KeyCode::End | KeyCode::Char('G') => app.detail_scroll = usize::MAX,
             KeyCode::Char('c') => {
                 if let Some(idx) = app.selected_commit_index() {
                     app.action = TuiAction::Checkout(app.commits[idx].hash.to_string());
@@ -1178,9 +1221,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     draw_detail(f, app, panes[1]);
 
     let help = if app.focus == Focus::List {
-        " ↑↓/jk move · Enter/→/Tab details · c switch · r HEAD · / search · q quit"
+        " ↑↓/jk/^P^N move · Space/PgDn page · Enter/→/Tab details · c switch · r HEAD · / search · ? keys · q quit"
     } else {
-        " ↑↓/jk scroll · PgUp/PgDn/^F/^B page · ^U/^D half · g/G top/bottom · ←/Esc/Tab back · q quit"
+        " ↑↓/jk/^P^N scroll · Space/PgDn/^V page · ^U^D half · g/G top/bottom · ←/Esc/Tab back · ? keys · q quit"
     };
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -1188,6 +1231,44 @@ fn draw(f: &mut Frame, app: &mut App) {
             Style::default().fg(Color::DarkGray),
         ))),
         outer[1],
+    );
+
+    if app.show_help {
+        draw_help_overlay(f, f.area());
+    }
+}
+
+/// The `?` overlay: every binding the viewer answers to, in one centered box.
+/// Built from [`keys::HELP_ROWS`] so it can't drift from the matcher.
+fn draw_help_overlay(f: &mut Frame, area: Rect) {
+    let lines: Vec<Line<'static>> = keys::HELP_ROWS
+        .iter()
+        .map(|(k, what)| {
+            Line::from(vec![
+                Span::styled(format!("{k:<42}"), Style::default().fg(Color::Cyan)),
+                Span::styled((*what).to_string(), Style::default().fg(Color::Gray)),
+            ])
+        })
+        .collect();
+
+    let width = 62.min(area.width.saturating_sub(2));
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let box_area = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    f.render_widget(Clear, box_area);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" keys — any key to close "),
+        ),
+        box_area,
     );
 }
 
@@ -1205,6 +1286,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         (area, None)
     };
+
+    // Remember the visible row count so a page key advances one screenful, the
+    // way `less` does, instead of a fixed 20 rows. Measured after the search
+    // box is carved off, so paging shrinks with the list.
+    app.list_rows = list_area.height.saturating_sub(2) as usize;
 
     if let Some(search_area) = search_area {
         let style = if app.search_active {
@@ -1277,6 +1363,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
     let detail_focused = app.focus == Focus::Detail;
+    app.detail_rows = area.height.saturating_sub(2) as usize;
     let border_style = if detail_focused {
         Style::default().fg(Color::Cyan)
     } else {
@@ -1662,5 +1749,140 @@ mod pickaxe_tests {
         assert_eq!(walk.commits.len(), 2);
         assert_eq!(evaluated, 4, "walk stops at the second match, not before");
         assert_eq!(walk.stop, HistoryWalkStop::CapReached);
+    }
+}
+
+/// Key-binding wiring for the log viewer: the shared table in
+/// [`crate::commands::keys`] is unit-tested there, so these cover what only
+/// this viewer can get wrong — which pane a motion lands in, that paging
+/// follows the pane height, and that search mode doesn't swallow chords.
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::resolve::Backend;
+    use crossterm::event::KeyModifiers;
+    use std::path::PathBuf;
+
+    fn app_with(n: usize) -> App {
+        let commits: Vec<Commit> = (0..n)
+            .map(|i| {
+                Commit::with_timestamp(
+                    "main".to_string(),
+                    None,
+                    None,
+                    oak_core::hash_bytes(format!("m{i}").as_bytes()),
+                    format!("author-{i}"),
+                    Some(format!("commit {i}")),
+                    Vec::new(),
+                    chrono::DateTime::from_timestamp(1_700_000_000 + i as i64, 0).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let ctx = RepoContext {
+            oak_dir: PathBuf::from("/nonexistent/.oak"),
+            work_tree: PathBuf::from("/nonexistent"),
+            backend: Backend::Sqlite,
+        };
+        App::new(commits, Some("main".to_string()), ctx)
+    }
+
+    fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+        handle_key(app, KeyEvent::new(code, mods));
+    }
+
+    fn plain(app: &mut App, c: char) {
+        press(app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+
+    fn ctrl(app: &mut App, c: char) {
+        press(app, KeyCode::Char(c), KeyModifiers::CONTROL);
+    }
+
+    /// Space advances by a screenful of the *current* pane height, so the
+    /// viewer behaves like `less` on a tall terminal and a short one alike.
+    #[test]
+    fn space_advances_one_screenful_of_the_current_pane() {
+        let mut app = app_with(200);
+        app.list_rows = 30;
+        plain(&mut app, ' ');
+        assert_eq!(app.selected, 28, "one page = pane height minus the overlap");
+        plain(&mut app, 'b');
+        assert_eq!(app.selected, 0, "b pages back the same distance");
+
+        app.list_rows = 10;
+        plain(&mut app, ' ');
+        assert_eq!(app.selected, 8, "paging shrinks with the pane");
+    }
+
+    /// The emacs dialect drives the same motions as vi and the arrow keys.
+    #[test]
+    fn emacs_motions_move_the_focused_pane() {
+        let mut app = app_with(100);
+        ctrl(&mut app, 'n');
+        assert_eq!(app.selected, 1);
+        ctrl(&mut app, 'p');
+        assert_eq!(app.selected, 0);
+        press(&mut app, KeyCode::Char('>'), KeyModifiers::ALT);
+        assert_eq!(app.selected, 99, "M-> jumps to the last commit");
+        press(&mut app, KeyCode::Char('<'), KeyModifiers::ALT);
+        assert_eq!(app.selected, 0, "M-< jumps back to the first");
+
+        // Move to the detail pane; the same keys now scroll it.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Detail);
+        app.detail_rows = 40;
+        ctrl(&mut app, 'v');
+        assert_eq!(app.detail_scroll, 38);
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::ALT);
+        assert_eq!(app.detail_scroll, 0, "M-v pages back");
+    }
+
+    /// `C-s` opens the search, typing filters, and `C-g` backs out — without
+    /// the chord itself being typed into the query (the bug bare
+    /// `KeyCode::Char(c)` matching used to have).
+    #[test]
+    fn search_opens_on_ctrl_s_and_ctrl_g_cancels_without_typing_a_g() {
+        let mut app = app_with(20);
+        ctrl(&mut app, 's');
+        assert!(app.search_active);
+
+        plain(&mut app, 'a');
+        plain(&mut app, 'u');
+        assert_eq!(app.search_query, "au");
+        assert!(!app.filtered_indices.is_empty(), "matches author-N");
+
+        ctrl(&mut app, 'g');
+        assert!(!app.search_active);
+        assert_eq!(app.search_query, "", "C-g clears rather than typing 'g'");
+        assert_eq!(app.filtered_indices.len(), 20, "and restores the full list");
+    }
+
+    /// `?` raises the binding overlay and any key dismisses it — including one
+    /// that would otherwise move the cursor.
+    #[test]
+    fn help_overlay_opens_on_question_mark_and_swallows_the_next_key() {
+        let mut app = app_with(20);
+        plain(&mut app, '?');
+        assert!(app.show_help);
+        plain(&mut app, 'j');
+        assert!(!app.show_help);
+        assert_eq!(app.selected, 0, "the dismissing key doesn't also move");
+    }
+
+    /// The overlay is a centered box sized against the terminal, so a window
+    /// smaller than the box must clamp rather than draw out of bounds — a
+    /// panic here would take down a viewer someone opened in a split pane.
+    /// Drawing also records the pane heights paging depends on.
+    #[test]
+    fn help_overlay_renders_at_any_terminal_size() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        for (w, h) in [(120u16, 40u16), (60, 20), (20, 6), (8, 3), (1, 1)] {
+            let mut app = app_with(20);
+            app.show_help = true;
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+        }
     }
 }

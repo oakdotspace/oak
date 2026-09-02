@@ -250,7 +250,10 @@ enum Commands {
         force: bool,
     },
 
-    /// Browse changes between the working directory, branches, or commits
+    /// Browse changes between the working directory, branches, or commits.
+    /// On a terminal this opens the full-screen browser: arrow keys, vi/less
+    /// keys (j/k, Space, f/b, d/u, g/G) and emacs keys (^N/^P, ^V/M-v, M-</M->)
+    /// all navigate; `?` lists every binding
     Diff {
         /// Revisions and/or path filters. Up to two leading arguments that
         /// name a branch or commit (unique hash prefix, ≥ 4 hex chars)
@@ -383,7 +386,10 @@ enum Commands {
         action: MaintenanceCommands,
     },
 
-    /// Show commit history
+    /// Show commit history. On a terminal this opens the full-screen viewer:
+    /// arrow keys, vi/less keys (j/k, Space, f/b, d/u, g/G) and emacs keys
+    /// (^N/^P, ^V/M-v, M-</M->, ^S search, ^G cancel) all navigate; `?` lists
+    /// every binding
     Log {
         /// Maximum number of commits to show
         #[arg(short = 'n', long)]
