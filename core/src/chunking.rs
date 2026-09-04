@@ -1,6 +1,7 @@
 use crate::{hash_bytes, Hash};
 use fastcdc::v2020::FastCDC;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 
 /// zstd frame magic (`0xFD2FB528`, little-endian). A stored chunk starting with
 /// this *might* be zstd-compressed; the hash check in [`chunk_decode`] confirms.
@@ -87,6 +88,26 @@ pub fn chunk_content(content: &[u8]) -> Vec<(ChunkInfo, Vec<u8>)> {
         .collect()
 }
 
+/// Content-defined chunking over a bounded-memory reader. Its boundaries are
+/// byte-for-byte identical to [`chunk_content`], while retaining at most the
+/// FastCDC maximum chunk window and one emitted chunk in memory.
+pub fn stream_chunk_content<R: Read>(
+    reader: R,
+) -> impl Iterator<Item = std::io::Result<(ChunkInfo, Vec<u8>)>> {
+    fastcdc::v2020::StreamCDC::new(reader, MIN_CHUNK_SIZE, AVG_CHUNK_SIZE, MAX_CHUNK_SIZE).map(
+        |result| {
+            let chunk = result.map_err(std::io::Error::other)?;
+            let length = u32::try_from(chunk.data.len()).map_err(std::io::Error::other)?;
+            let info = ChunkInfo {
+                hash: hash_bytes(&chunk.data),
+                offset: chunk.offset,
+                length,
+            };
+            Ok((info, chunk.data))
+        },
+    )
+}
+
 /// Reassemble original content from ordered chunk data.
 pub fn reassemble_chunks(chunk_data: &[&[u8]]) -> Vec<u8> {
     let total: usize = chunk_data.iter().map(|c| c.len()).sum();
@@ -148,6 +169,27 @@ mod tests {
             assert_eq!(a.0.hash, b.0.hash);
             assert_eq!(a.0.offset, b.0.offset);
             assert_eq!(a.0.length, b.0.length);
+        }
+    }
+
+    #[test]
+    fn streamed_chunking_matches_the_in_memory_mapping() {
+        let content: Vec<u8> = (0..7 * 1024 * 1024)
+            .map(|i| ((i * 11 + 29) % 251) as u8)
+            .collect();
+        let expected = chunk_content(&content);
+        let actual: Vec<_> = stream_chunk_content(std::io::Cursor::new(&content))
+            .collect::<std::io::Result<_>>()
+            .unwrap();
+
+        assert_eq!(actual.len(), expected.len());
+        for ((actual_info, actual_bytes), (expected_info, expected_bytes)) in
+            actual.iter().zip(&expected)
+        {
+            assert_eq!(actual_info.hash, expected_info.hash);
+            assert_eq!(actual_info.offset, expected_info.offset);
+            assert_eq!(actual_info.length, expected_info.length);
+            assert_eq!(actual_bytes, expected_bytes);
         }
     }
 

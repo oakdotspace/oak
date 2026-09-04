@@ -41,6 +41,7 @@ clap_complete = { workspace = true }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+blake3 = "1.5"
 tokio.workspace = true
 reqwest.workspace = true
 # reqwest is on `rustls-no-provider`, so the CLI installs `ring` as the

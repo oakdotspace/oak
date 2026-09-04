@@ -32,7 +32,7 @@ diffy = "0.4"
 # Local client-side storage (the merged-in oak-storage layer), gated behind
 # the default `local-repo` feature so server-side consumers can take just the
 # data model with `default-features = false`.
-rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+rusqlite = { version = "0.32", features = ["bundled", "blob"], optional = true }
 toml = { version = "1.1", optional = true }
 gix = { version = "0.81", default-features = false, features = ["sha1", "max-performance-safe"], optional = true }
 # At-rest compression for the local SQLite store (tree content + blob content).

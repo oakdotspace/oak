@@ -727,6 +727,7 @@ fn missing_blobs_in_manifest(repo: &dyn Repository, manifest: &Manifest) -> Resu
     // over them. (A content merge that actually needs such a blob still fails
     // at its own read, which is correct: you can't merge what you can't read.)
     let restricted = super::restricted::load_restricted_blobs(repo);
+    let known_lost = super::known_loss::load_known_lost_blobs(repo);
     // The empty blob is reconstructible from its hash, so a snapshot missing
     // only that is not torn — it's a repo whose server never shipped the
     // zero-byte object. Materialize it instead of blocking status/commit/merge
@@ -735,7 +736,9 @@ fn missing_blobs_in_manifest(repo: &dyn Repository, manifest: &Manifest) -> Resu
     oak_core::ensure_empty_blobs_in_manifest(repo, manifest)?;
     let mut missing_blobs = Vec::new();
     for entry in &manifest.entries {
-        if restricted.contains(entry.blob_hash.as_str()) {
+        if restricted.contains(entry.blob_hash.as_str())
+            || known_lost.contains(entry.blob_hash.as_str())
+        {
             continue;
         }
         if repo.get_blob(&entry.blob_hash)?.is_none() {
@@ -1782,7 +1785,8 @@ pub(crate) async fn merge_to_main_via_server(
             token: token.clone(),
         };
         wait_for_ci_gate(repo, &api, branch_name, deadline, &gate_msg).await?;
-        // CI concluded success — loop around and retry the merge.
+        // Recheck the authoritative merge gate after CI success or a paced
+        // NoRuns poll; a no-workflow delivery may have drained meanwhile.
     };
 
     if resp.status() == reqwest::StatusCode::CONFLICT {
@@ -1906,8 +1910,8 @@ fn compact_merge_message_subject(message: &str) -> Option<String> {
 
 /// Poll the CI runs API until CI for `branch_name`'s head commit concludes.
 ///
-/// Returns `Ok(())` only on a concluded-success run (the caller then retries
-/// the merge). A concluded failure errors immediately, naming
+/// Returns `Ok(())` on a concluded-success run or after a paced no-run poll so
+/// the authoritative merge endpoint can be retried. A concluded failure errors immediately, naming
 /// `oak ci logs <id>` and `oak ci rerun <id>` as the next steps; passing
 /// `deadline` errors with a timeout. Poll failures (a network blip) are
 /// warned about and retried — the deadline still bounds the whole wait.
@@ -1918,9 +1922,23 @@ async fn wait_for_ci_gate(
     deadline: std::time::Instant,
     gate_msg: &str,
 ) -> Result<()> {
-    use super::ci::CiGateState;
-
+    #[cfg(not(test))]
     const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+    #[cfg(test)]
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+
+    wait_for_ci_gate_with_interval(repo, api, branch_name, deadline, gate_msg, POLL_INTERVAL).await
+}
+
+async fn wait_for_ci_gate_with_interval(
+    repo: &dyn Repository,
+    api: &super::ci::CiClient,
+    branch_name: &str,
+    deadline: std::time::Instant,
+    gate_msg: &str,
+    poll_interval: std::time::Duration,
+) -> Result<()> {
+    use super::ci::CiGateState;
 
     // The pre-merge push guarantees the server's branch head equals the
     // local one, so the local head is the commit the merge gate checks.
@@ -1932,6 +1950,7 @@ async fn wait_for_ci_gate(
 
     let started = std::time::Instant::now();
     loop {
+        let mut retry_merge_after_poll = false;
         match api.latest_run_for_commit(&head).await {
             Ok(Some(run)) => match run.gate_state() {
                 CiGateState::Success => {
@@ -1964,21 +1983,25 @@ async fn wait_for_ci_gate(
             },
             Ok(None) => {
                 output::info(&format!(
-                    "No CI run visible yet for {branch_name}@{short} — waiting ({}s elapsed)",
+                    "No CI run visible for {branch_name}@{short} — retrying the merge gate after a paced poll ({}s elapsed)",
                     started.elapsed().as_secs(),
                 ));
+                retry_merge_after_poll = true;
             }
             Err(e) => {
                 output::warning(&format!("Couldn't poll CI runs ({e}) — retrying"));
             }
         }
 
-        if std::time::Instant::now() + POLL_INTERVAL > deadline {
+        if std::time::Instant::now() + poll_interval > deadline {
             return Err(OakError::Server(format!(
                 "Timed out waiting for CI on {branch_name}@{short} ({gate_msg}).\nCheck `oak ci status`, then retry `oak merge --wait`."
             )));
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::time::sleep(poll_interval).await;
+        if retry_merge_after_poll {
+            return Ok(());
+        }
     }
 }
 
@@ -2582,6 +2605,159 @@ pub(crate) fn next_open_personal_branch_name(repo: &dyn Repository) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_visible_ci_run_yields_to_the_authoritative_merge_retry() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        let commit = oak_core::Commit::new(
+            "feature".to_string(),
+            None,
+            None,
+            oak_core::Tree::empty_hash(),
+            "tester".to_string(),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        repo.store_commit(&commit).unwrap();
+        repo.set_branch_head("feature", &commit.hash).unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/ci/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = super::super::ci::CiClient {
+            remote: server.uri(),
+            owner: "oak".to_string(),
+            repo: "oak".to_string(),
+            token: None,
+        };
+
+        wait_for_ci_gate_with_interval(
+            &repo,
+            &api,
+            "feature",
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            "delivery pending",
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .expect("NoRuns must return control so the merge endpoint is retried");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn merge_wait_retries_after_no_workflow_delivery_drains() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        std::fs::create_dir_all(&oak_dir).unwrap();
+        let repo = oak_core::SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+
+        let manifest = repo.put_manifest(Vec::new()).unwrap();
+        let main = oak_core::Commit::new(
+            "main".to_string(),
+            None,
+            None,
+            manifest.clone(),
+            "tester".to_string(),
+            Some("main".to_string()),
+            Vec::new(),
+        )
+        .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.store_commit(&main).unwrap();
+        repo.set_branch_head("main", &main.hash).unwrap();
+        let feature = oak_core::Commit::new(
+            "feature".to_string(),
+            Some(main.hash.clone()),
+            None,
+            manifest.clone(),
+            "tester".to_string(),
+            Some("feature".to_string()),
+            Vec::new(),
+        )
+        .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.store_commit(&feature).unwrap();
+        repo.set_branch_head("feature", &feature.hash).unwrap();
+        repo.set_current_branch("feature").unwrap();
+
+        let server = MockServer::start().await;
+        repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+            .unwrap();
+        repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+        repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/ci/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let merge_calls = Arc::new(AtomicUsize::new(0));
+        let responder_calls = merge_calls.clone();
+        let merged_head = "cd".repeat(32);
+        let response_head = merged_head.clone();
+        let response_manifest = manifest.to_string();
+        let response_parent = main.hash.to_string();
+        let response_feature = feature.hash.to_string();
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/branches/feature/merge"))
+            .respond_with(move |_request: &wiremock::Request| {
+                if responder_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(412).set_body_string("CI delivery is still in flight")
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "message": "feature",
+                        "commit_hash": response_head,
+                        "manifest_hash": response_manifest,
+                        "parent_hash": response_parent,
+                        "merge_parent_hash": response_feature
+                    }))
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir).unwrap();
+        merge_to_main_via_server(
+            &lock,
+            &repo,
+            temp.path(),
+            "feature",
+            Some(std::time::Duration::from_secs(1)),
+            false,
+            false,
+        )
+        .await
+        .expect("NoRuns must yield to a second authoritative merge POST");
+
+        assert_eq!(merge_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            repo.get_branch_head("main").unwrap(),
+            Some(Hash(merged_head))
+        );
+    }
 
     #[test]
     fn server_conflict_paths_parsed_from_message() {

@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use futures_util::StreamExt;
 use oak_core::protocol::{CommitData, TreeData};
 use oak_core::{reassemble_chunks, Blob, ChunkInfo, Hash, Manifest, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
@@ -57,12 +58,114 @@ struct ChunkRef {
 #[derive(Deserialize)]
 struct BlobData {
     hash: String,
+    #[serde(default)]
+    content: Vec<u8>,
     /// Wire field; the stored size is recomputed from the verified content
     /// (`verify_blob_content`), so nothing reads it anymore.
     #[allow(dead_code)]
     size: u64,
     #[serde(default)]
     chunks: Vec<ChunkRef>,
+}
+
+#[derive(Deserialize)]
+struct LegacyPullBranch {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct LegacyPullBlobInfo {
+    branch: Option<LegacyPullBranch>,
+    #[serde(default)]
+    blobs: Vec<BlobData>,
+}
+
+const LEGACY_PULL_PROOF_MAX_BYTES: usize = 64 * 1024 * 1024;
+const LEGACY_PULL_PROOF_MAX_BLOBS: usize = oak_core::protocol::STAGED_MAX_BLOBS;
+
+fn legacy_pull_envelope_error(reason: impl std::fmt::Display) -> OakError {
+    OakError::Server(format!(
+        "legacy blob hydration {reason}; upgrade the server to one with /blobs/info and retry"
+    ))
+}
+
+async fn legacy_pull_blob_info(
+    client: &reqwest::Client,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    branch_name: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<BlobData>> {
+    let mut url = reqwest::Url::parse(&format!("{remote_url}/api/{owner}/{repo_name}/pull"))
+        .map_err(|error| OakError::InvalidArgument(error.to_string()))?;
+    url.query_pairs_mut()
+        .append_pair("branch_name", branch_name);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let response = crate::http::send_idempotent_with_retry_until(
+        with_auth(client.get(url), api_key),
+        "legacy blob hydration pull",
+        deadline,
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Err(OakError::Server(format!(
+            "legacy blob hydration pull failed: {}",
+            crate::http::error_text(response).await
+        )));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > LEGACY_PULL_PROOF_MAX_BYTES as u64)
+    {
+        return Err(legacy_pull_envelope_error(format!(
+            "pull exceeds the {} MiB compatibility envelope",
+            LEGACY_PULL_PROOF_MAX_BYTES / (1024 * 1024)
+        )));
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(legacy_pull_envelope_error(
+                "pull exceeded its 60 second compatibility deadline",
+            ));
+        }
+        let frame = tokio::time::timeout(remaining, stream.next())
+            .await
+            .map_err(|_| {
+                legacy_pull_envelope_error("pull exceeded its 60 second compatibility deadline")
+            })?;
+        let Some(frame) = frame else { break };
+        let frame = frame.map_err(|error| OakError::Http(error.to_string()))?;
+        if body.len().saturating_add(frame.len()) > LEGACY_PULL_PROOF_MAX_BYTES {
+            return Err(legacy_pull_envelope_error(format!(
+                "pull exceeds the {} MiB compatibility envelope",
+                LEGACY_PULL_PROOF_MAX_BYTES / (1024 * 1024)
+            )));
+        }
+        body.extend_from_slice(&frame);
+    }
+    let pull: LegacyPullBlobInfo =
+        serde_json::from_slice(&body).map_err(|error| OakError::Http(error.to_string()))?;
+    if pull.branch.is_none() {
+        return Err(legacy_pull_envelope_error(format!(
+            "pull returned branch:null for unpublished branch {branch_name}; deploy the fixed server first because v0.102.1 cannot expose repo-wide blob mappings through a branch that does not exist"
+        )));
+    }
+    if pull.branch.as_ref().map(|branch| branch.name.as_str()) != Some(branch_name) {
+        return Err(legacy_pull_envelope_error(format!(
+            "pull returned a different branch than {branch_name}"
+        )));
+    }
+    if pull.blobs.len() > LEGACY_PULL_PROOF_MAX_BLOBS {
+        return Err(legacy_pull_envelope_error(format!(
+            "pull returned {} blobs (safe limit {LEGACY_PULL_PROOF_MAX_BLOBS})",
+            pull.blobs.len()
+        )));
+    }
+    Ok(pull.blobs)
 }
 
 #[derive(Deserialize)]
@@ -77,6 +180,7 @@ struct BlobInfoResponse {
 #[derive(Serialize)]
 struct ChunkDownloadRequest<'a> {
     hashes: &'a [String],
+    chunk_batch_protocol: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +220,45 @@ struct CommitInfoResponse {
     commits: Vec<CommitData>,
     #[serde(default)]
     trees: Vec<TreeData>,
+}
+
+fn validate_exact_hash_response<'a>(
+    requested: &[String],
+    returned: impl IntoIterator<Item = &'a str>,
+    context: &str,
+) -> Result<()> {
+    validate_hash_response_allowing(requested, returned, &[], context)
+}
+
+fn validate_hash_response_allowing<'a>(
+    requested: &[String],
+    returned: impl IntoIterator<Item = &'a str>,
+    allowed_unrequested: &[&str],
+    context: &str,
+) -> Result<()> {
+    let expected: std::collections::HashSet<&str> = requested.iter().map(String::as_str).collect();
+    let allowed: std::collections::HashSet<&str> = allowed_unrequested.iter().copied().collect();
+    let mut received = std::collections::HashSet::new();
+    for hash in returned {
+        if !expected.contains(hash) && !allowed.contains(hash) {
+            return Err(OakError::Server(format!(
+                "{context} returned unrequested hash {hash}"
+            )));
+        }
+        if !received.insert(hash) {
+            return Err(OakError::Server(format!(
+                "{context} returned duplicate hash {hash}"
+            )));
+        }
+    }
+    let mut missing: Vec<_> = expected.difference(&received).copied().collect();
+    missing.sort_unstable();
+    if let Some(hash) = missing.first() {
+        return Err(OakError::Server(format!(
+            "{context} omitted requested hash {hash}"
+        )));
+    }
+    Ok(())
 }
 
 /// Ensure each commit in `commit_hashes` is present locally, fetching missing
@@ -171,49 +314,104 @@ pub async fn ensure_commits_local(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
-    if info.commits.len() < missing.len() {
-        let got: std::collections::HashSet<&str> =
-            info.commits.iter().map(|c| c.hash.as_str()).collect();
-        let missing_on_server: Vec<&str> = missing
-            .iter()
-            .filter(|h| !got.contains(h.as_str()))
-            .map(|s| s.as_str())
-            .collect();
-        return Err(OakError::Server(format!(
-            "remote is missing {} commit(s) referenced by a pinned dependency; ensure the dep commit has been pushed. First missing: {}",
-            missing_on_server.len(),
-            missing_on_server.first().unwrap_or(&"")
-        )));
+    validate_exact_hash_response(
+        &missing,
+        info.commits.iter().map(|commit| commit.hash.as_str()),
+        "commit info response",
+    )?;
+
+    // Decode and validate the entire response before touching the local
+    // repository. A valid commit DTO is not sufficient: its root tree and
+    // every transitive subtree must be present exactly once, and the response
+    // must not smuggle in trees unrelated to the requested commits.
+    let mut commits = Vec::with_capacity(info.commits.len());
+    for commit_data in &info.commits {
+        commits.push(
+            oak_core::protocol::commit_data_to_core(commit_data)
+                .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?,
+        );
     }
 
-    // Store tree objects first — commits reference the root tree by hash.
+    let mut trees = Vec::with_capacity(info.trees.len());
+    let mut tree_by_hash = std::collections::HashMap::with_capacity(info.trees.len());
     for tree_data in &info.trees {
         let tree = oak_core::protocol::tree_data_to_core(tree_data)
             .map_err(|e| OakError::Server(format!("invalid tree object from server: {e}")))?;
-        repo.store_tree(&tree)?;
-    }
-
-    let mut commits = Vec::new();
-    for commit_data in &info.commits {
-        let commit = oak_core::protocol::commit_data_to_core(commit_data)
-            .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?;
-        if repo.get_manifest(&commit.manifest_hash)?.is_none() {
-            if commit.manifest_hash == Manifest::empty().hash {
-                repo.store_manifest(&Manifest::empty())?;
-            } else {
-                return Err(OakError::IncompleteManifestData {
-                    left: "remote commit fetch".to_string(),
-                    right: "server response".to_string(),
-                    missing: commit.manifest_hash.short().to_string(),
-                });
-            }
+        if tree_by_hash
+            .insert(tree.hash.clone(), tree.clone())
+            .is_some()
+        {
+            return Err(OakError::Server(format!(
+                "commit info response returned duplicate tree {}",
+                tree.hash
+            )));
         }
-        commits.push(commit);
+        trees.push(tree);
     }
 
+    let empty_tree_hash = oak_core::Tree::empty_hash();
+    let mut reachable = std::collections::HashSet::with_capacity(trees.len());
+    let mut pending: Vec<Hash> = commits
+        .iter()
+        .filter(|commit| commit.manifest_hash != empty_tree_hash)
+        .map(|commit| commit.manifest_hash.clone())
+        .collect();
+    while let Some(hash) = pending.pop() {
+        if !reachable.insert(hash.clone()) {
+            continue;
+        }
+        let tree = tree_by_hash
+            .get(&hash)
+            .ok_or_else(|| OakError::IncompleteManifestData {
+                left: "remote commit fetch".to_string(),
+                right: "server response".to_string(),
+                missing: hash.short().to_string(),
+            })?;
+        pending.extend(
+            tree.entries
+                .iter()
+                .filter(|entry| {
+                    entry.kind == oak_core::TreeEntryKind::Tree && entry.hash != empty_tree_hash
+                })
+                .map(|entry| entry.hash.clone()),
+        );
+    }
+    if let Some(extra) = tree_by_hash
+        .keys()
+        .filter(|hash| !reachable.contains(*hash))
+        .min_by(|left, right| left.as_str().cmp(right.as_str()))
+    {
+        return Err(OakError::Server(format!(
+            "commit info response returned unreachable tree {extra}"
+        )));
+    }
+
+    // One transaction covers all tree/commit writes. Although every object
+    // above is already valid, a storage failure halfway through must not leave
+    // a torn local cache that makes a later fetch incorrectly look complete.
+    let bulk = super::BulkTxn::begin(repo)?;
+    for tree in &trees {
+        repo.store_tree(tree)?;
+    }
+    if commits
+        .iter()
+        .any(|commit| commit.manifest_hash == empty_tree_hash)
+    {
+        repo.store_manifest(&Manifest::empty())?;
+    }
     for commit in &commits {
+        if repo.get_manifest(&commit.manifest_hash)?.is_none()
+            && commit.manifest_hash != empty_tree_hash
+        {
+            return Err(OakError::IncompleteManifestData {
+                left: "remote commit fetch".to_string(),
+                right: "server response".to_string(),
+                missing: commit.manifest_hash.short().to_string(),
+            });
+        }
         repo.store_commit(commit)?;
     }
+    bulk.commit()?;
 
     Ok(())
 }
@@ -232,6 +430,52 @@ pub async fn ensure_blobs_local(
     repo_name: &str,
     api_key: Option<&str>,
     blob_hashes: &[Hash],
+) -> Result<()> {
+    ensure_blobs_local_with_legacy_branch(
+        repo,
+        remote_url,
+        owner,
+        repo_name,
+        api_key,
+        blob_hashes,
+        None,
+    )
+    .await
+}
+
+/// Push-only bridge for released servers that predate `/blobs/info`.
+/// The fallback reads one exact branch through the old pull protocol under a
+/// strict resource envelope, then uses the same chunk and plaintext hash
+/// verification as the normal hydration path before the push may mutate.
+pub async fn ensure_blobs_local_for_legacy_push(
+    repo: &SqliteRepository,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    branch_name: &str,
+    api_key: Option<&str>,
+    blob_hashes: &[Hash],
+) -> Result<()> {
+    ensure_blobs_local_with_legacy_branch(
+        repo,
+        remote_url,
+        owner,
+        repo_name,
+        api_key,
+        blob_hashes,
+        Some(branch_name),
+    )
+    .await
+}
+
+async fn ensure_blobs_local_with_legacy_branch(
+    repo: &SqliteRepository,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    api_key: Option<&str>,
+    blob_hashes: &[Hash],
+    legacy_branch_name: Option<&str>,
 ) -> Result<()> {
     // Filter to blobs that aren't already present locally. The empty blob
     // never needs the network: its bytes are implied by its hash, so
@@ -264,7 +508,11 @@ pub async fn ensure_blobs_local(
     for hash in &missing {
         match repo.get_blob_chunks(&Hash(hash.clone()))? {
             Some(chunks) if !chunks.is_empty() => {
-                let size = chunks.iter().map(|c| c.length as u64).sum();
+                let size = chunks.iter().try_fold(0u64, |size, chunk| {
+                    size.checked_add(u64::from(chunk.length)).ok_or_else(|| {
+                        OakError::Server(format!("cached blob {hash} chunk sizes overflow"))
+                    })
+                })?;
                 let chunk_refs = chunks
                     .into_iter()
                     .map(|c| ChunkRef {
@@ -275,6 +523,7 @@ pub async fn ensure_blobs_local(
                     .collect();
                 info_blobs.push(BlobData {
                     hash: hash.clone(),
+                    content: Vec::new(),
                     size,
                     chunks: chunk_refs,
                 });
@@ -295,17 +544,32 @@ pub async fn ensure_blobs_local(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
-        if !info_resp.status().is_success() {
+        let legacy_full_branch = matches!(info_resp.status().as_u16(), 404 | 405);
+        let mut info = if legacy_full_branch {
+            let branch = legacy_branch_name.ok_or_else(|| {
+                OakError::Server(format!(
+                    "blob info request failed: HTTP {}; this legacy server requires a branch-scoped pull for safe hydration",
+                    info_resp.status()
+                ))
+            })?;
+            BlobInfoResponse {
+                blobs: legacy_pull_blob_info(
+                    &client, remote_url, owner, repo_name, branch, api_key,
+                )
+                .await?,
+                restricted: Vec::new(),
+            }
+        } else if !info_resp.status().is_success() {
             return Err(OakError::Server(format!(
                 "blob info request failed: {}",
                 crate::http::error_text(info_resp).await
             )));
-        }
-
-        let info: BlobInfoResponse = info_resp
-            .json()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
+        } else {
+            info_resp
+                .json()
+                .await
+                .map_err(|e| OakError::Http(e.to_string()))?
+        };
 
         // Path permissions: the server names requested blobs it withheld
         // because the user isn't granted on their path. Record them (so
@@ -325,49 +589,64 @@ pub async fn ensure_blobs_local(
             )));
         }
 
-        // Detect blobs the server simply doesn't know about — this usually
-        // means the referencing commit hasn't been pushed, so the dep is
-        // unresolvable until the owner pushes the commit.
-        if info.blobs.len() < need_info.len() {
-            let got: std::collections::HashSet<&str> =
-                info.blobs.iter().map(|b| b.hash.as_str()).collect();
-            let missing_on_server: Vec<&str> = need_info
-                .iter()
-                .filter(|h| !got.contains(h.as_str()))
-                .map(|s| s.as_str())
-                .collect();
-            return Err(OakError::Server(format!(
-                "remote is missing {} blob(s) referenced by a pinned dependency; ensure the dep commit has been pushed. First missing: {}",
-                missing_on_server.len(),
-                missing_on_server.first().unwrap_or(&"")
-            )));
+        if legacy_full_branch {
+            // Released servers return the whole branch snapshot. Narrow that
+            // response to this request before validating or persisting it: a
+            // same-cardinality set of unrelated branch blobs is not proof that
+            // the requested bytes exist.
+            let requested: std::collections::HashSet<&str> =
+                need_info.iter().map(String::as_str).collect();
+            info.blobs
+                .retain(|blob| requested.contains(blob.hash.as_str()));
         }
+        let empty_hash = Blob::empty_hash();
+        validate_hash_response_allowing(
+            &need_info,
+            info.blobs.iter().map(|blob| blob.hash.as_str()),
+            &[empty_hash.as_str()],
+            "blob info response",
+        )?;
 
-        // Persist the freshly-learned chunk refs so future cold reads of these
-        // blobs skip the info request above.
-        for blob in &info.blobs {
-            if !blob.chunks.is_empty() {
-                let infos: Vec<ChunkInfo> = blob
-                    .chunks
-                    .iter()
-                    .map(|c| ChunkInfo {
-                        hash: Hash(c.hash.clone()),
-                        offset: c.offset,
-                        length: c.size,
-                    })
-                    .collect();
-                repo.store_blob_chunks(&Hash(blob.hash.clone()), &infos)?;
-            }
-        }
         info_blobs.extend(info.blobs);
     }
 
+    let validated_mappings: Vec<(Hash, Vec<ChunkInfo>)> = info_blobs
+        .iter()
+        .map(|blob| {
+            if blob.chunks.is_empty() && !blob.content.is_empty() {
+                let hash = Hash::from_hex(&blob.hash).map_err(|error| {
+                    OakError::Server(format!("invalid inline blob hash: {error}"))
+                })?;
+                if blob.size != blob.content.len() as u64 {
+                    return Err(OakError::Server(format!(
+                        "inline blob {hash} has fetched size {}, expected {}",
+                        blob.content.len(),
+                        blob.size
+                    )));
+                }
+                return Ok((hash, Vec::new()));
+            }
+            super::pull::validate_blob_mapping_descriptor(
+                &blob.hash,
+                blob.size,
+                blob.chunks
+                    .iter()
+                    .map(|chunk| (chunk.hash.as_str(), chunk.offset, u64::from(chunk.size))),
+            )
+        })
+        .collect::<Result<_>>()?;
+
+    // All descriptor validation precedes the transaction. Every subsequent
+    // cache deletion, chunk write, blob write, and mapping replacement rolls
+    // back together if download or reassembly fails.
+    let bulk = super::BulkTxn::begin(repo)?;
+
     // Step 2: collect chunk hashes across all chunked blobs we still need.
     let mut needed_chunk_hashes: Vec<String> = Vec::new();
-    for blob in &info_blobs {
-        for chunk in &blob.chunks {
-            if !super::pull::chunk_is_present_and_valid(repo, &Hash(chunk.hash.clone()))? {
-                needed_chunk_hashes.push(chunk.hash.clone());
+    for (_blob, (_blob_hash, mapping)) in info_blobs.iter().zip(&validated_mappings) {
+        for chunk in mapping {
+            if !super::pull::chunk_is_present_and_valid(repo, &chunk.hash)? {
+                needed_chunk_hashes.push(chunk.hash.to_string());
             }
         }
     }
@@ -377,27 +656,48 @@ pub async fn ensure_blobs_local(
     // Step 3: fetch any missing chunks concurrently.
     if !needed_chunk_hashes.is_empty() {
         let dl_url = format!("{remote_url}/api/{owner}/{repo_name}/chunks/download");
-        let dl_resp = with_auth(
-            client.post(&dl_url).json(&ChunkDownloadRequest {
-                hashes: &needed_chunk_hashes,
-            }),
-            api_key,
-        )
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+        let mut dl = ChunkDownloadResponse {
+            chunks: Vec::new(),
+            restricted: Vec::new(),
+        };
+        for hashes in needed_chunk_hashes.chunks(oak_core::protocol::CHUNK_BATCH_MAX_HASHES) {
+            let requested_page = hashes.to_vec();
+            let dl_request = with_auth(
+                client.post(&dl_url).json(&ChunkDownloadRequest {
+                    hashes,
+                    chunk_batch_protocol: oak_core::protocol::CHUNK_BATCH_PROTOCOL,
+                }),
+                api_key,
+            );
+            let dl_resp = crate::http::send_idempotent_with_retry_until(
+                dl_request,
+                "chunk download metadata",
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .await?;
 
-        if !dl_resp.status().is_success() {
-            return Err(OakError::Server(format!(
-                "chunk download request failed: {}",
-                crate::http::error_text(dl_resp).await
-            )));
+            if !dl_resp.status().is_success() {
+                return Err(OakError::Server(format!(
+                    "chunk download request failed: {}",
+                    crate::http::error_text(dl_resp).await
+                )));
+            }
+
+            let page: ChunkDownloadResponse = dl_resp
+                .json()
+                .await
+                .map_err(|e| OakError::Http(e.to_string()))?;
+            validate_exact_hash_response(
+                &requested_page,
+                page.chunks
+                    .iter()
+                    .map(|chunk| chunk.hash.as_str())
+                    .chain(page.restricted.iter().map(String::as_str)),
+                "chunk download response",
+            )?;
+            dl.chunks.extend(page.chunks);
+            dl.restricted.extend(page.restricted);
         }
-
-        let dl: ChunkDownloadResponse = dl_resp
-            .json()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
 
         // Defense-in-depth mirror of the blobs/info check: chunk refs can be
         // cached locally (skipping blobs/info entirely), so the withheld
@@ -476,9 +776,19 @@ pub async fn ensure_blobs_local(
     // the empty blob itself, which is *correctly* chunkless and whose content
     // its hash already pins down.
     let mut repaired = 0usize;
-    for blob_data in &info_blobs {
-        if blob_data.chunks.is_empty() {
-            if oak_core::ensure_empty_blob(repo, &Hash(blob_data.hash.clone()))? {
+    for (blob_data, (blob_hash, mapping)) in info_blobs.iter().zip(&validated_mappings) {
+        if mapping.is_empty() {
+            if oak_core::ensure_empty_blob(repo, blob_hash)? {
+                continue;
+            }
+            if !blob_data.content.is_empty() {
+                let verified =
+                    super::pull::verify_blob_content(blob_data.content.clone(), blob_hash)?;
+                repo.store_blob(&Blob {
+                    hash: blob_hash.clone(),
+                    size: verified.content.len() as u64,
+                    content: verified.content,
+                })?;
                 continue;
             }
             return Err(OakError::Server(format!(
@@ -487,29 +797,22 @@ pub async fn ensure_blobs_local(
                 blob_data.hash
             )));
         }
-        let mut chunk_infos: Vec<ChunkInfo> = Vec::with_capacity(blob_data.chunks.len());
-        let mut chunk_data: Vec<Vec<u8>> = Vec::with_capacity(blob_data.chunks.len());
-        for chunk in &blob_data.chunks {
-            let ch_hash = Hash(chunk.hash.clone());
-            let data = repo.get_chunk(&ch_hash)?.ok_or_else(|| {
+        let mut chunk_data: Vec<Vec<u8>> = Vec::with_capacity(mapping.len());
+        for chunk in mapping {
+            let data = repo.get_chunk(&chunk.hash)?.ok_or_else(|| {
                 OakError::Server(format!(
                     "chunk {} missing after download (blob {})",
-                    chunk.hash, blob_data.hash
+                    chunk.hash, blob_hash
                 ))
             })?;
-            chunk_infos.push(ChunkInfo {
-                hash: ch_hash,
-                offset: chunk.offset,
-                length: chunk.size,
-            });
+            super::pull::validate_fetched_chunk(blob_hash, chunk, &data)?;
             chunk_data.push(data);
         }
         let refs: Vec<&[u8]> = chunk_data.iter().map(|d| d.as_slice()).collect();
         let content = reassemble_chunks(&refs);
-        let blob_hash = Hash(blob_data.hash.clone());
         // Gate on hash(content) == hash before storing; repairs the
         // chunks-of-compressed-bytes server skew. See `verify_blob_content`.
-        let verified = super::pull::verify_blob_content(content, &blob_hash)?;
+        let verified = super::pull::verify_blob_content(content, blob_hash)?;
         if verified.repaired {
             repaired += 1;
         }
@@ -519,9 +822,19 @@ pub async fn ensure_blobs_local(
             content: verified.content,
             size,
         })?;
-        super::pull::store_verified_blob_chunks(repo, &blob_hash, chunk_infos, verified.repaired)?;
+        super::pull::store_verified_blob_chunks(
+            repo,
+            blob_hash,
+            mapping.clone(),
+            verified.repaired,
+        )?;
     }
     super::pull::warn_repaired_blobs(repaired);
+    bulk.commit()?;
+    super::known_loss::clear_recovered_known_lost_blobs(
+        repo,
+        info_blobs.iter().map(|blob| blob.hash.clone()),
+    )?;
 
     Ok(())
 }

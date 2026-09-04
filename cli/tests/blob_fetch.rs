@@ -33,6 +33,8 @@ async fn test_ensure_blobs_local_fetches_inline_blob() {
     let content = b"hello pinned dep".to_vec();
     let blob_hash = hash_bytes(&content);
     assert!(!repo.has_blob(&blob_hash).unwrap(), "precondition");
+    repo.set_metadata(oak_core::MetadataKey::KnownLostBlobs, blob_hash.as_str())
+        .unwrap();
 
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -56,12 +58,26 @@ async fn test_ensure_blobs_local_fetches_inline_blob() {
     Mock::given(method("POST"))
         .and(path("/api/testowner/demo/chunks/download"))
         .and(body_partial_json(json!({ "hashes": [blob_hash.as_str()] })))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "0")
+                .set_body_string("admission busy"),
+        )
+        .with_priority(1)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/chunks/download"))
+        .and(body_partial_json(json!({ "hashes": [blob_hash.as_str()] })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "chunks": [{
                 "hash": blob_hash.as_str(),
                 "content": content,
             }]
         })))
+        .with_priority(2)
         .expect(1)
         .mount(&server)
         .await;
@@ -80,6 +96,10 @@ async fn test_ensure_blobs_local_fetches_inline_blob() {
     let stored = repo.get_blob(&blob_hash).unwrap().expect("blob stored");
     assert_eq!(stored.content, content);
     assert_eq!(stored.size, content.len() as u64);
+    assert!(
+        oak_cli::commands::known_loss::load_known_lost_blobs(&repo).is_empty(),
+        "a byte-verified, durably stored blob must no longer remain marked lost"
+    );
 }
 
 #[tokio::test]
@@ -311,6 +331,334 @@ async fn test_ensure_blobs_local_errors_when_remote_missing_blob() {
 }
 
 #[tokio::test]
+async fn test_ensure_blobs_local_rejects_wrong_blob_set_before_local_writes() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let requested = hash_bytes(b"requested blob");
+    let unrequested_content = b"unrequested blob".to_vec();
+    let unrequested = hash_bytes(&unrequested_content);
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/blobs/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "blobs": [{
+                "hash": unrequested.as_str(),
+                "size": unrequested_content.len(),
+                "chunks": [{
+                    "hash": unrequested.as_str(),
+                    "offset": 0,
+                    "size": unrequested_content.len(),
+                }],
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/chunks/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunks": [{
+                "hash": unrequested.as_str(),
+                "content": unrequested_content,
+            }]
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let error = oak_cli::commands::blob_fetch::ensure_blobs_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&requested),
+    )
+    .await
+    .expect_err("same-cardinality wrong blob response must fail");
+
+    assert!(error.to_string().contains("unrequested"), "got: {error}");
+    assert!(!repo.has_blob(&requested).unwrap());
+    assert!(!repo.has_blob(&unrequested).unwrap());
+    assert!(repo.get_blob_chunks(&unrequested).unwrap().is_none());
+    assert!(repo.get_chunk(&unrequested).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_ensure_blobs_local_rejects_duplicate_blob_before_local_writes() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let content = b"requested blob".to_vec();
+    let requested = hash_bytes(&content);
+    let duplicate = json!({
+        "hash": requested.as_str(),
+        "size": content.len(),
+        "chunks": [{
+            "hash": requested.as_str(),
+            "offset": 0,
+            "size": content.len(),
+        }],
+    });
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/blobs/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "blobs": [duplicate.clone(), duplicate]
+        })))
+        .mount(&server)
+        .await;
+
+    let error = oak_cli::commands::blob_fetch::ensure_blobs_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&requested),
+    )
+    .await
+    .expect_err("duplicate blob response must fail");
+
+    assert!(error.to_string().contains("duplicate"), "got: {error}");
+    assert!(!repo.has_blob(&requested).unwrap());
+    assert!(repo.get_blob_chunks(&requested).unwrap().is_none());
+    assert!(repo.get_chunk(&requested).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_legacy_full_branch_superset_cannot_mask_missing_requested_blob() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let requested = hash_bytes(b"requested legacy blob");
+    let unrelated_content = b"unrelated branch blob".to_vec();
+    let unrelated = hash_bytes(&unrelated_content);
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/blobs/info"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/testowner/demo/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "branch": { "name": "main" },
+            "blobs": [{
+                "hash": unrelated.as_str(),
+                "content": unrelated_content,
+                "size": 21,
+                "chunks": [],
+            }],
+        })))
+        .mount(&server)
+        .await;
+
+    let error = oak_cli::commands::blob_fetch::ensure_blobs_local_for_legacy_push(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        "main",
+        None,
+        std::slice::from_ref(&requested),
+    )
+    .await
+    .expect_err("an unrelated full-branch superset must not prove the requested blob");
+
+    assert!(
+        error.to_string().contains("omitted requested"),
+        "got: {error}"
+    );
+    assert!(!repo.has_blob(&requested).unwrap());
+    assert!(!repo.has_blob(&unrelated).unwrap());
+    assert!(repo.get_blob_chunks(&unrelated).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_chunk_download_rejects_wrong_hash_before_local_writes() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let requested_content = b"requested chunk".to_vec();
+    let requested_chunk = hash_bytes(&requested_content);
+    let requested_blob = requested_chunk.clone();
+    let unrequested_content = b"unrequested chunk".to_vec();
+    let unrequested_chunk = hash_bytes(&unrequested_content);
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/blobs/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "blobs": [{
+                "hash": requested_blob.as_str(),
+                "size": requested_content.len(),
+                "chunks": [{
+                    "hash": requested_chunk.as_str(),
+                    "offset": 0,
+                    "size": requested_content.len(),
+                }],
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/chunks/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunks": [{
+                "hash": unrequested_chunk.as_str(),
+                "content": unrequested_content,
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let error = oak_cli::commands::blob_fetch::ensure_blobs_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&requested_blob),
+    )
+    .await
+    .expect_err("same-cardinality wrong chunk response must fail");
+
+    assert!(error.to_string().contains("unrequested"), "got: {error}");
+    assert!(repo.get_chunk(&requested_chunk).unwrap().is_none());
+    assert!(
+        repo.get_chunk(&unrequested_chunk).unwrap().is_none(),
+        "response validation must precede chunk persistence"
+    );
+    assert!(
+        repo.get_blob_chunks(&requested_blob).unwrap().is_none(),
+        "a failed chunk response must not leave an unverified mapping"
+    );
+    assert!(!repo.has_blob(&requested_blob).unwrap());
+}
+
+#[tokio::test]
+async fn test_blob_mapping_rejects_wrong_initial_offset_before_download_or_writes() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let first = b"first".to_vec();
+    let second = b"second".to_vec();
+    let first_hash = hash_bytes(&first);
+    let second_hash = hash_bytes(&second);
+    let mut content = first.clone();
+    content.extend_from_slice(&second);
+    let blob_hash = hash_bytes(&content);
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/blobs/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "blobs": [{
+                "hash": blob_hash.as_str(),
+                "size": content.len(),
+                "chunks": [
+                    { "hash": first_hash.as_str(), "offset": 1, "size": first.len() },
+                    { "hash": second_hash.as_str(), "offset": 1 + first.len(), "size": second.len() },
+                ],
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/chunks/download"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let error = oak_cli::commands::blob_fetch::ensure_blobs_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&blob_hash),
+    )
+    .await
+    .expect_err("a mapping that does not begin at zero must fail before download");
+
+    assert!(error.to_string().contains("offset"), "got: {error}");
+    assert!(!repo.has_blob(&blob_hash).unwrap());
+    assert!(repo.get_blob_chunks(&blob_hash).unwrap().is_none());
+    assert!(repo.get_chunk(&first_hash).unwrap().is_none());
+    assert!(repo.get_chunk(&second_hash).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_blob_mapping_size_failure_rolls_back_prior_blob_and_chunks() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let first = b"first valid blob".to_vec();
+    let second = b"second blob".to_vec();
+    let first_hash = hash_bytes(&first);
+    let second_hash = hash_bytes(&second);
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/blobs/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "blobs": [
+                {
+                    "hash": first_hash.as_str(),
+                    "size": first.len(),
+                    "chunks": [{
+                        "hash": first_hash.as_str(), "offset": 0, "size": first.len()
+                    }],
+                },
+                {
+                    "hash": second_hash.as_str(),
+                    "size": second.len() + 1,
+                    "chunks": [{
+                        "hash": second_hash.as_str(), "offset": 0, "size": second.len() + 1
+                    }],
+                },
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/chunks/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunks": [
+                { "hash": first_hash.as_str(), "content": first },
+                { "hash": second_hash.as_str(), "content": second },
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let error = oak_cli::commands::blob_fetch::ensure_blobs_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        &[first_hash.clone(), second_hash.clone()],
+    )
+    .await
+    .expect_err("declared chunk length must equal fetched plaintext length");
+
+    assert!(error.to_string().contains("size"), "got: {error}");
+    for hash in [&first_hash, &second_hash] {
+        assert!(
+            !repo.has_blob(hash).unwrap(),
+            "no blob may survive rollback"
+        );
+        assert!(repo.get_blob_chunks(hash).unwrap().is_none());
+        assert!(repo.get_chunk(hash).unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn test_ensure_commits_local_fetches_missing_commit() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
@@ -378,6 +726,323 @@ async fn test_ensure_commits_local_fetches_missing_commit() {
 
     let manifest = repo.get_manifest(&manifest_hash).unwrap().expect("stored");
     assert_eq!(manifest.entries.len(), 0);
+}
+
+#[tokio::test]
+async fn test_ensure_commits_local_accepts_omitted_canonical_empty_child_tree() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let root = oak_core::Tree::new(vec![oak_core::TreeEntry {
+        name: "empty-directory".to_string(),
+        kind: oak_core::TreeEntryKind::Tree,
+        hash: oak_core::Tree::empty_hash(),
+        mode: oak_core::FileMode::Regular,
+    }])
+    .unwrap();
+    let timestamp = chrono::DateTime::parse_from_rfc3339("2026-04-23T10:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let commit = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        root.hash.clone(),
+        "tester".to_string(),
+        Some("empty child".to_string()),
+        Vec::new(),
+        timestamp,
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/commits/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "commits": [{
+                "hash": commit.hash.as_str(),
+                "branch_name": commit.branch_name,
+                "parent_hash": null,
+                "merge_parent_hash": null,
+                "manifest_hash": commit.manifest_hash.as_str(),
+                "author": commit.author,
+                "message": commit.message,
+                "timestamp": commit.timestamp.to_rfc3339(),
+                "files": [],
+            }],
+            // The canonical empty tree is a protocol sentinel, not a stored
+            // tree object, so a complete response contains only the root.
+            "trees": [oak_core::protocol::tree_to_wire(&root)],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    oak_cli::commands::blob_fetch::ensure_commits_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&commit.hash),
+    )
+    .await
+    .expect("an omitted canonical empty child is still a complete tree closure");
+
+    assert!(repo.get_commit(&commit.hash).unwrap().is_some());
+    assert!(repo.get_tree(&root.hash).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn test_ensure_commits_local_rejects_same_cardinality_wrong_commit_without_writes() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let manifest_hash = oak_core::Manifest::empty().hash;
+    let requested = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        manifest_hash.clone(),
+        "tester".to_string(),
+        Some("requested".to_string()),
+        Vec::new(),
+        chrono::DateTime::parse_from_rfc3339("2026-04-23T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .unwrap();
+    let unrequested_manifest = oak_core::Manifest::new(vec![oak_core::ManifestEntry {
+        path: "unrequested.txt".to_string(),
+        blob_hash: hash_bytes(b"unrequested content"),
+        mode: oak_core::FileMode::Regular,
+    }]);
+    let unrequested_trees = oak_core::build_tree(&unrequested_manifest.entries).unwrap();
+    let unrequested = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        unrequested_manifest.hash.clone(),
+        "tester".to_string(),
+        Some("unrequested".to_string()),
+        Vec::new(),
+        chrono::DateTime::parse_from_rfc3339("2026-04-23T10:00:01Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/commits/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "commits": [{
+                "hash": unrequested.hash.as_str(),
+                "branch_name": unrequested.branch_name,
+                "parent_hash": null,
+                "merge_parent_hash": null,
+                "manifest_hash": manifest_hash.as_str(),
+                "author": unrequested.author,
+                "message": unrequested.message,
+                "timestamp": unrequested.timestamp.to_rfc3339(),
+                "files": [],
+            }],
+            "trees": unrequested_trees
+                .trees
+                .iter()
+                .map(oak_core::protocol::tree_to_wire)
+                .collect::<Vec<_>>(),
+        })))
+        .mount(&server)
+        .await;
+
+    let error = oak_cli::commands::blob_fetch::ensure_commits_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&requested.hash),
+    )
+    .await
+    .expect_err("a same-cardinality wrong response must fail");
+
+    assert!(error.to_string().contains("unrequested"), "got: {error}");
+    assert!(repo.get_commit(&requested.hash).unwrap().is_none());
+    assert!(
+        repo.get_commit(&unrequested.hash).unwrap().is_none(),
+        "response validation must happen before storing any remote object"
+    );
+    for tree in &unrequested_trees.trees {
+        assert!(
+            repo.get_tree(&tree.hash).unwrap().is_none(),
+            "response validation must happen before storing remote trees"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_ensure_commits_local_rejects_unreachable_extra_tree_without_writes() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let requested_manifest = oak_core::Manifest::new(vec![oak_core::ManifestEntry {
+        path: "requested.txt".to_string(),
+        blob_hash: hash_bytes(b"requested content"),
+        mode: oak_core::FileMode::Regular,
+    }]);
+    let requested_trees = oak_core::build_tree(&requested_manifest.entries).unwrap();
+    let extra_manifest = oak_core::Manifest::new(vec![oak_core::ManifestEntry {
+        path: "extra.txt".to_string(),
+        blob_hash: hash_bytes(b"extra content"),
+        mode: oak_core::FileMode::Regular,
+    }]);
+    let extra_trees = oak_core::build_tree(&extra_manifest.entries).unwrap();
+    let requested = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        requested_manifest.hash.clone(),
+        "tester".to_string(),
+        Some("requested".to_string()),
+        Vec::new(),
+        chrono::DateTime::parse_from_rfc3339("2026-04-23T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .unwrap();
+    let mut trees: Vec<_> = requested_trees
+        .trees
+        .iter()
+        .map(oak_core::protocol::tree_to_wire)
+        .collect();
+    trees.extend(
+        extra_trees
+            .trees
+            .iter()
+            .map(oak_core::protocol::tree_to_wire),
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/commits/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "commits": [{
+                "hash": requested.hash.as_str(),
+                "branch_name": requested.branch_name,
+                "parent_hash": null,
+                "merge_parent_hash": null,
+                "manifest_hash": requested.manifest_hash.as_str(),
+                "author": requested.author,
+                "message": requested.message,
+                "timestamp": requested.timestamp.to_rfc3339(),
+                "files": [],
+            }],
+            "trees": trees,
+        })))
+        .mount(&server)
+        .await;
+
+    let error = oak_cli::commands::blob_fetch::ensure_commits_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&requested.hash),
+    )
+    .await
+    .expect_err("an unreachable extra tree must fail before persistence");
+
+    assert!(
+        error.to_string().contains("unreachable tree"),
+        "got: {error}"
+    );
+    assert!(repo.get_commit(&requested.hash).unwrap().is_none());
+    for tree in requested_trees.trees.iter().chain(&extra_trees.trees) {
+        assert!(
+            repo.get_tree(&tree.hash).unwrap().is_none(),
+            "closure validation must happen before storing any tree"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_ensure_commits_local_rejects_incomplete_tree_closure_without_writes() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let manifest = oak_core::Manifest::new(vec![oak_core::ManifestEntry {
+        path: "nested/file.txt".to_string(),
+        blob_hash: hash_bytes(b"nested content"),
+        mode: oak_core::FileMode::Regular,
+    }]);
+    let built = oak_core::build_tree(&manifest.entries).unwrap();
+    let root = built
+        .trees
+        .iter()
+        .find(|tree| tree.hash == manifest.hash)
+        .unwrap();
+    let omitted = built
+        .trees
+        .iter()
+        .find(|tree| tree.hash != manifest.hash)
+        .unwrap();
+    let requested = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        Some("requested nested tree".to_string()),
+        Vec::new(),
+        chrono::DateTime::parse_from_rfc3339("2026-04-23T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/testowner/demo/commits/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "commits": [{
+                "hash": requested.hash.as_str(),
+                "branch_name": requested.branch_name,
+                "parent_hash": null,
+                "merge_parent_hash": null,
+                "manifest_hash": requested.manifest_hash.as_str(),
+                "author": requested.author,
+                "message": requested.message,
+                "timestamp": requested.timestamp.to_rfc3339(),
+                "files": [],
+            }],
+            "trees": [oak_core::protocol::tree_to_wire(root)],
+        })))
+        .mount(&server)
+        .await;
+
+    let error = oak_cli::commands::blob_fetch::ensure_commits_local(
+        &repo,
+        &server.uri(),
+        "testowner",
+        "demo",
+        None,
+        std::slice::from_ref(&requested.hash),
+    )
+    .await
+    .expect_err("an incomplete tree closure must fail before persistence");
+
+    assert!(
+        error.to_string().contains(omitted.hash.short()),
+        "got: {error}"
+    );
+    assert!(repo.get_commit(&requested.hash).unwrap().is_none());
+    assert!(
+        repo.get_tree(&root.hash).unwrap().is_none(),
+        "even a valid root must roll back when its child is absent"
+    );
+    assert!(repo.get_tree(&omitted.hash).unwrap().is_none());
 }
 
 /// The blob-store/chunk skew: the server's chunk refs were cut from the
@@ -462,6 +1127,8 @@ async fn test_ensure_blobs_local_rejects_corrupt_blob() {
     let claimed = hash_bytes(b"what the manifest expects");
     let garbage = b"entirely different bytes".to_vec();
     let garbage_hash = hash_bytes(&garbage);
+    repo.set_metadata(oak_core::MetadataKey::KnownLostBlobs, claimed.as_str())
+        .unwrap();
 
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -507,6 +1174,10 @@ async fn test_ensure_blobs_local_rejects_corrupt_blob() {
     assert!(
         !repo.has_blob(&claimed).unwrap(),
         "corrupt content must not be stored under the claimed hash"
+    );
+    assert!(
+        oak_cli::commands::known_loss::load_known_lost_blobs(&repo).contains(claimed.as_str()),
+        "failed recovery must retain the exact known-loss marker"
     );
 }
 

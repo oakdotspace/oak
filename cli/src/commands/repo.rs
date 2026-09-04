@@ -402,6 +402,41 @@ struct ClonePullRequest<'a> {
     sparse: Option<&'a SparseCone>,
     auth_token: Option<&'a str>,
     snapshot_token: Option<&'a str>,
+    known_loss_protocol: bool,
+}
+
+fn validate_pull_missing_content(
+    preflight: &std::collections::HashSet<String>,
+    declared: &[oak_core::protocol::MissingContentData],
+) -> Result<Vec<String>> {
+    let hashes = parse_pull_missing_content(declared)?;
+    if &hashes != preflight {
+        return Err(OakError::Server(
+            "pull missing_content did not exactly match the snapshot-bound integrity preflight; retry clone"
+                .to_string(),
+        ));
+    }
+    let mut ordered: Vec<String> = hashes.into_iter().collect();
+    ordered.sort();
+    Ok(ordered)
+}
+
+pub(super) fn parse_pull_missing_content(
+    declared: &[oak_core::protocol::MissingContentData],
+) -> Result<std::collections::HashSet<String>> {
+    let mut hashes = std::collections::HashSet::with_capacity(declared.len());
+    for item in declared {
+        if item.kind != "blob"
+            || item.reason_code != super::known_loss::OPERATOR_LOSS_REASON
+            || oak_core::Hash::from_hex(&item.hash).is_err()
+            || !hashes.insert(item.hash.clone())
+        {
+            return Err(OakError::Server(
+                "pull returned an invalid or duplicate report_v1 missing_content item".to_string(),
+            ));
+        }
+    }
+    Ok(hashes)
 }
 
 async fn request_clone_pull(
@@ -433,6 +468,12 @@ async fn request_clone_pull(
     }
     if let Some(snapshot) = request.snapshot_token {
         req = req.query(&[("integrity_snapshot", snapshot)]);
+    }
+    if request.known_loss_protocol {
+        req = req.query(&[(
+            "known_loss_protocol",
+            super::known_loss::KNOWN_LOSS_PROTOCOL,
+        )]);
     }
     req.send()
         .await
@@ -504,11 +545,15 @@ async fn get_single_repo(
     // Prove the requested history is servable before creating any destination
     // state or beginning the bulk pull download. Older servers return 404 for
     // this append-only endpoint and retain the legacy pull behavior.
+    // Full clone downloads the all-history snapshot and applies `--branch`
+    // locally afterward. Only a shallow clone narrows the server-side history
+    // root to the selected branch, so its proof must use the same scope.
+    let preflight_branch = shallow.then_some(branch).flatten();
     let mut preflight = super::integrity::preflight_clone_with_policy_and_token(
         remote,
         &format!("{owner}/{name}"),
         shallow,
-        branch,
+        preflight_branch,
         sparse.as_ref().map(SparseCone::prefixes),
         integrity_policy,
         auth_token.as_deref(),
@@ -569,6 +614,7 @@ async fn get_single_repo(
             sparse: sparse.as_ref(),
             auth_token: auth_token.as_deref(),
             snapshot_token: preflight.snapshot_token.as_deref(),
+            known_loss_protocol: preflight.snapshot_token.is_some(),
         },
     )
     .await?;
@@ -595,7 +641,7 @@ async fn get_single_repo(
             remote,
             &format!("{owner}/{name}"),
             shallow,
-            branch,
+            preflight_branch,
             sparse.as_ref().map(SparseCone::prefixes),
             integrity_policy,
             auth_token.as_deref(),
@@ -613,6 +659,7 @@ async fn get_single_repo(
                 sparse: sparse.as_ref(),
                 auth_token: auth_token.as_deref(),
                 snapshot_token: preflight.snapshot_token.as_deref(),
+                known_loss_protocol: preflight.snapshot_token.is_some(),
             },
         )
         .await
@@ -692,6 +739,29 @@ async fn get_single_repo(
     let pull_resp: PullResponse = serde_json::from_slice(&body_buf)
         .map_err(|e| OakError::Http(format!("Failed to parse server response: {e}")))?;
     drop(body_buf);
+
+    let known_lost = validate_pull_missing_content(
+        &preflight.known_lost_blob_hashes,
+        &pull_resp.missing_content,
+    )
+    .inspect_err(|_| cleanup())?;
+    let selected_head = pull_resp
+        .head
+        .as_deref()
+        .map(oak_core::Hash::from_hex)
+        .transpose()
+        .map_err(|error| OakError::Server(format!("invalid pull response head: {error}")))?;
+    super::pull::validate_known_loss_absent_from_selected_head(
+        &repo,
+        &pull_resp,
+        selected_head.as_ref(),
+        &preflight.known_lost_blob_hashes,
+    )
+    .inspect_err(|_| cleanup())?;
+    super::known_loss::record_known_lost_blobs(&repo, &known_lost).inspect_err(|_| cleanup())?;
+    if !known_lost.is_empty() {
+        output::warning(&super::known_loss::warning(known_lost.len()));
+    }
 
     // Path permissions: remember which blobs the server withheld as
     // restricted BEFORE materializing, so `write_working_directory` (and
@@ -1020,6 +1090,11 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
             .into_iter()
             .collect();
     let mut restricted_skipped: Vec<String> = Vec::new();
+    let known_lost: std::collections::HashSet<String> =
+        super::known_loss::known_lost_paths_in_manifest(repo, &manifest)
+            .into_iter()
+            .collect();
+    let mut known_lost_skipped: Vec<String> = Vec::new();
 
     for entry in &entries_to_write {
         let write_path = repo_dir.join(&entry.path);
@@ -1041,6 +1116,11 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
             Some(b) => b,
             None if restricted.contains(&entry.path) => {
                 restricted_skipped.push(entry.path.clone());
+                write_pb.inc(1);
+                continue;
+            }
+            None if known_lost.contains(&entry.path) => {
+                known_lost_skipped.push(entry.path.clone());
                 write_pb.inc(1);
                 continue;
             }
@@ -1071,6 +1151,12 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
         ));
         for p in &restricted_skipped {
             output::warning(&format!("  - {p}"));
+        }
+    }
+    if !known_lost_skipped.is_empty() {
+        output::warning(&super::known_loss::warning(known_lost_skipped.len()));
+        for path in &known_lost_skipped {
+            output::warning(&format!("  - {path}"));
         }
     }
     if !skipped.is_empty() {
@@ -1230,7 +1316,8 @@ pub async fn transfer(remote: &str, spec: &str, target: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_clone_spec;
+    use super::{resolve_clone_spec, validate_pull_missing_content};
+    use oak_core::protocol::MissingContentData;
 
     #[test]
     fn resolve_clone_spec_accepts_owner_repo() {
@@ -1276,5 +1363,28 @@ mod tests {
                 "expected {spec:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn pull_known_loss_must_exactly_match_preflight_disposition() {
+        let hash = "ab".repeat(32);
+        let expected = std::collections::HashSet::from([hash.clone()]);
+        let declared = vec![MissingContentData {
+            kind: "blob".to_string(),
+            hash: hash.clone(),
+            reason_code: "operator_adjudicated_loss".to_string(),
+        }];
+        assert_eq!(
+            validate_pull_missing_content(&expected, &declared).unwrap(),
+            vec![hash]
+        );
+
+        let unknown = vec![MissingContentData {
+            kind: "blob".to_string(),
+            hash: "cd".repeat(32),
+            reason_code: "operator_adjudicated_loss".to_string(),
+        }];
+        assert!(validate_pull_missing_content(&expected, &unknown).is_err());
+        assert!(validate_pull_missing_content(&expected, &[]).is_err());
     }
 }

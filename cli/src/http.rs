@@ -72,6 +72,88 @@ pub fn api_client() -> reqwest::Client {
         .clone()
 }
 
+const IDEMPOTENT_MAX_ATTEMPTS: usize = 5;
+const IDEMPOTENT_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub fn retryable_idempotent_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::REQUEST_TIMEOUT
+            | reqwest::StatusCode::TOO_MANY_REQUESTS
+            | reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn retry_after(response: &reqwest::Response) -> std::time::Duration {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+        .unwrap_or_default()
+}
+
+/// Replay an idempotent API request across transient admission/upstream
+/// failures. The caller owns the overall deadline so a retry can never make a
+/// clone, pull, or push wait forever. Mutating publication requests must not
+/// use this helper.
+pub async fn send_idempotent_with_retry_until(
+    request: reqwest::RequestBuilder,
+    context: &str,
+    deadline: tokio::time::Instant,
+) -> oak_core::Result<reqwest::Response> {
+    let template = request.try_clone().ok_or_else(|| {
+        OakError::InvalidArgument(format!("{context} request body cannot be replayed safely"))
+    })?;
+    let mut backoff = std::time::Duration::from_millis(100);
+    let mut last_error = String::new();
+    for attempt_index in 0..IDEMPOTENT_MAX_ATTEMPTS {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let attempt = template.try_clone().ok_or_else(|| {
+            OakError::InvalidArgument(format!("{context} request body cannot be replayed safely"))
+        })?;
+        match attempt.timeout(remaining).send().await {
+            Ok(response) if retryable_idempotent_status(response.status()) => {
+                last_error = format!("HTTP {}", response.status());
+                if attempt_index + 1 == IDEMPOTENT_MAX_ATTEMPTS {
+                    break;
+                }
+                let wait = retry_after(&response)
+                    .max(backoff)
+                    .min(IDEMPOTENT_MAX_BACKOFF);
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if wait >= remaining {
+                    break;
+                }
+                tokio::time::sleep(wait).await;
+                backoff = (backoff * 2).min(IDEMPOTENT_MAX_BACKOFF);
+            }
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                last_error = error.to_string();
+                if attempt_index + 1 == IDEMPOTENT_MAX_ATTEMPTS {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if backoff >= remaining {
+                    break;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(IDEMPOTENT_MAX_BACKOFF);
+            }
+        }
+    }
+    Err(OakError::Server(format!(
+        "{context} exhausted its bounded idempotent retry budget: {last_error}"
+    )))
+}
+
 /// Built-in origins the CLI may retarget a repo's remote to automatically
 /// when the old host redirects there. Anything else requires an explicit
 /// `oak push -r <origin>` from the user.
@@ -217,5 +299,70 @@ mod tests {
         assert_eq!(super::json_error_message("<html>502</html>"), None);
         assert_eq!(super::json_error_message(r#"{"error":""}"#), None);
         assert_eq!(super::json_error_message(r#"{"detail":"x"}"#), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idempotent_request_replays_exact_body_after_rate_limit() {
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = serde_json::json!({"hashes": ["a".repeat(64)]});
+        Mock::given(method("POST"))
+            .and(path("/chunks/download"))
+            .and(body_json(body.clone()))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string("busy"),
+            )
+            .with_priority(1)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chunks/download"))
+            .and(body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "chunks": []
+            })))
+            .with_priority(2)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let response = super::send_idempotent_with_retry_until(
+            super::api_client()
+                .post(format!("{}/chunks/download", server.uri()))
+                .json(&body),
+            "chunk download",
+            tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idempotent_request_never_retries_auth_failure() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/private"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let response = super::send_idempotent_with_retry_until(
+            super::api_client().post(format!("{}/private", server.uri())),
+            "private read",
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
     }
 }

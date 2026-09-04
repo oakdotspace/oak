@@ -3033,6 +3033,90 @@ fn test_switch_commit_hash() {
 }
 
 #[test]
+fn switch_to_known_lost_version_removes_stale_tracked_bytes() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+
+    let lost_hash = hash_bytes(b"lost historical bytes");
+    let historical_manifest = Manifest::new(vec![oak_core::ManifestEntry {
+        path: "Cargo.lock".to_string(),
+        blob_hash: lost_hash.clone(),
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&historical_manifest).unwrap();
+    let historical = Commit::new(
+        "historical".to_string(),
+        None,
+        None,
+        historical_manifest.hash,
+        "tester".to_string(),
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "historical".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.store_commit(&historical).unwrap();
+    repo.set_branch_head("historical", &historical.hash)
+        .unwrap();
+
+    let current_blob = repo.put_blob(b"current bytes".to_vec()).unwrap();
+    let current_manifest = Manifest::new(vec![oak_core::ManifestEntry {
+        path: "Cargo.lock".to_string(),
+        blob_hash: current_blob,
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&current_manifest).unwrap();
+    let current = Commit::new(
+        DEFAULT_BRANCH.to_string(),
+        None,
+        None,
+        current_manifest.hash,
+        "tester".to_string(),
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    repo.store_commit(&current).unwrap();
+    repo.set_branch_head(DEFAULT_BRANCH, &current.hash).unwrap();
+    repo.set_head(&current.hash).unwrap();
+    repo.set_metadata(MetadataKey::KnownLostBlobs, lost_hash.as_str())
+        .unwrap();
+    write_file(temp.path(), "Cargo.lock", "current bytes");
+
+    oak_cli::commands::switch::run(temp.path(), Some("historical"), false).unwrap();
+
+    assert!(
+        !temp.path().join("Cargo.lock").exists(),
+        "known-lost target must be absent, never stale bytes from the prior branch"
+    );
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert!(
+        changes.is_empty(),
+        "declared known loss must carry forward cleanly"
+    );
+
+    write_file(temp.path(), "Cargo.lock", "unrelated replacement bytes");
+    let (changes, _, _) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].change_type, ChangeType::Modified);
+    let error = oak_cli::commands::commit::run(temp.path())
+        .expect_err("unrelated bytes must not silently replace operator-declared loss");
+    assert!(error.to_string().contains("known-loss recovery"), "{error}");
+    assert_eq!(
+        open_repo(temp.path())
+            .get_branch_head("historical")
+            .unwrap(),
+        Some(historical.hash)
+    );
+}
+
+#[test]
 fn test_switch_detach_flag() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());

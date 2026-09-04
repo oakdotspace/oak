@@ -215,9 +215,13 @@ fn ensure_manifest_blobs_available(
     // hydrated — leave them out of the fetch (the working-dir update skips
     // their files with an access note) instead of failing the whole switch.
     let restricted = super::restricted::load_restricted_blobs(&repo);
+    let known_lost = super::known_loss::load_known_lost_blobs(&repo);
     let mut missing = Vec::new();
     for entry in &manifest.entries {
-        if repo.has_blob(&entry.blob_hash)? || restricted.contains(entry.blob_hash.as_str()) {
+        if repo.has_blob(&entry.blob_hash)?
+            || restricted.contains(entry.blob_hash.as_str())
+            || known_lost.contains(entry.blob_hash.as_str())
+        {
             continue;
         }
         missing.push(entry.blob_hash.clone());
@@ -734,25 +738,33 @@ pub fn update_working_dir(
         super::restricted::restricted_paths_in_manifest(repo, manifest)
             .into_iter()
             .collect();
+    let known_lost: std::collections::HashSet<String> =
+        super::known_loss::known_lost_paths_in_manifest(repo, manifest)
+            .into_iter()
+            .collect();
     let report = crate::materialize::apply_manifest(
         lock,
         root,
         repo,
         manifest,
         crate::materialize::ApplyOpts {
-            missing_blobs: if restricted.is_empty() {
+            missing_blobs: if restricted.is_empty() && known_lost.is_empty() {
                 crate::materialize::MissingBlobs::Error
             } else {
                 crate::materialize::MissingBlobs::Skip
             },
+            remove_missing_paths: Some(&known_lost),
             ..crate::materialize::ApplyOpts::default()
         },
     )?;
 
-    let (restricted_skips, other_skips): (Vec<&String>, Vec<&String>) = report
+    let (restricted_skips, remaining_skips): (Vec<&String>, Vec<&String>) = report
         .skipped
         .iter()
         .partition(|p| restricted.contains(p.as_str()));
+    let (known_lost_skips, other_skips): (Vec<&String>, Vec<&String>) = remaining_skips
+        .into_iter()
+        .partition(|p| known_lost.contains(p.as_str()));
     if let Some(first) = other_skips.first() {
         return Err(OakError::BlobNotFound(format!(
             "blob content for '{first}' is missing locally and could not be materialized"
@@ -762,6 +774,12 @@ pub fn update_working_dir(
         output::warning(&super::restricted::withheld_summary(restricted_skips.len()));
         for p in &restricted_skips {
             output::warning(&format!("  - {p}"));
+        }
+    }
+    if !known_lost_skips.is_empty() {
+        output::warning(&super::known_loss::warning(known_lost_skips.len()));
+        for path in &known_lost_skips {
+            output::warning(&format!("  - {path}"));
         }
     }
     Ok(())

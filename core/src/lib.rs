@@ -27,7 +27,7 @@ pub mod sqlite;
 pub mod traits;
 
 pub use capabilities::Capabilities;
-pub use chunking::{chunk_content, reassemble_chunks, ChunkInfo};
+pub use chunking::{chunk_content, reassemble_chunks, stream_chunk_content, ChunkInfo};
 #[cfg(feature = "local-repo")]
 pub use chunking::{chunk_decode, chunk_encode};
 pub use diff::{
@@ -57,7 +57,7 @@ pub use tree::{
 #[cfg(feature = "local-repo")]
 pub use git::GitRepository;
 #[cfg(feature = "local-repo")]
-pub use sqlite::{BulkImporter, CompactStats, SqliteRepository};
+pub use sqlite::{BulkImporter, CompactStats, ServeMappingProofRecord, SqliteRepository};
 #[cfg(feature = "local-repo")]
 pub use traits::{BlobSource, Repository, StatCacheEntry};
 
@@ -445,6 +445,177 @@ pub struct FileChange {
     /// producer didn't carry mode through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_mode: Option<FileMode>,
+}
+
+/// Validate that a commit's file-change records describe exactly the
+/// transition from `parent` to `current`.
+///
+/// The representation is semantic: a rename may change content and mode, and
+/// independent records may form an overwrite or rename cycle. Validation is
+/// therefore order-independent: every record claims an immutable old-side
+/// parent path and/or new-side current path, and those claims must exactly
+/// cover the paths whose entries changed.
+pub fn validate_manifest_transition(
+    parent: &Manifest,
+    current: &Manifest,
+    changes: &[FileChange],
+) -> std::result::Result<(), String> {
+    let parent_entries: std::collections::BTreeMap<String, (Hash, FileMode)> = parent
+        .entries
+        .iter()
+        .map(|entry| (entry.path.clone(), (entry.blob_hash.clone(), entry.mode)))
+        .collect();
+    let current_entries: std::collections::BTreeMap<String, (Hash, FileMode)> = current
+        .entries
+        .iter()
+        .map(|entry| (entry.path.clone(), (entry.blob_hash.clone(), entry.mode)))
+        .collect();
+    if parent_entries.len() != parent.entries.len()
+        || current_entries.len() != current.entries.len()
+    {
+        return Err("manifest contains duplicate paths".to_string());
+    }
+
+    let expected_old: std::collections::BTreeSet<String> = parent_entries
+        .iter()
+        .filter(|(path, entry)| current_entries.get(*path) != Some(*entry))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let expected_new: std::collections::BTreeSet<String> = current_entries
+        .iter()
+        .filter(|(path, entry)| parent_entries.get(*path) != Some(*entry))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let mut claimed_old = std::collections::BTreeSet::new();
+    let mut claimed_new = std::collections::BTreeSet::new();
+
+    let claim_old = |path: &str,
+                     hash: Option<&Hash>,
+                     mode: Option<FileMode>,
+                     claimed: &mut std::collections::BTreeSet<String>|
+     -> std::result::Result<(), String> {
+        let hash = hash.ok_or_else(|| format!("old-side path {path:?} has no blob"))?;
+        let entry = parent_entries
+            .get(path)
+            .ok_or_else(|| format!("old-side path {path:?} is absent from parent"))?;
+        if entry.0 != *hash || mode.is_some_and(|claimed_mode| claimed_mode != entry.1) {
+            return Err(format!(
+                "old-side path {path:?} claims blob {hash} but does not match parent blob {}",
+                entry.0
+            ));
+        }
+        if !claimed.insert(path.to_string()) {
+            return Err(format!("old-side path {path:?} is claimed more than once"));
+        }
+        Ok(())
+    };
+    let claim_new = |path: &str,
+                     hash: Option<&Hash>,
+                     mode: Option<FileMode>,
+                     claimed: &mut std::collections::BTreeSet<String>|
+     -> std::result::Result<(), String> {
+        let hash = hash.ok_or_else(|| format!("new-side path {path:?} has no blob"))?;
+        let entry = current_entries
+            .get(path)
+            .ok_or_else(|| format!("new-side path {path:?} is absent from current"))?;
+        if entry.0 != *hash || mode.is_some_and(|claimed_mode| claimed_mode != entry.1) {
+            return Err(format!(
+                "new-side path {path:?} claims blob {hash} but does not match current blob {}",
+                entry.0
+            ));
+        }
+        if !claimed.insert(path.to_string()) {
+            return Err(format!("new-side path {path:?} is claimed more than once"));
+        }
+        Ok(())
+    };
+
+    for change in changes {
+        match change.change_type {
+            ChangeType::Added => {
+                if change.old_blob_hash.is_some()
+                    || change.old_path.is_some()
+                    || change.old_mode.is_some()
+                {
+                    return Err(format!(
+                        "addition {:?} has invalid old-side state",
+                        change.path
+                    ));
+                }
+                claim_new(
+                    &change.path,
+                    change.new_blob_hash.as_ref(),
+                    change.new_mode,
+                    &mut claimed_new,
+                )?;
+            }
+            ChangeType::Deleted => {
+                if change.new_blob_hash.is_some()
+                    || change.old_path.is_some()
+                    || change.new_mode.is_some()
+                {
+                    return Err(format!(
+                        "deletion {:?} has invalid new-side state",
+                        change.path
+                    ));
+                }
+                claim_old(
+                    &change.path,
+                    change.old_blob_hash.as_ref(),
+                    change.old_mode,
+                    &mut claimed_old,
+                )?;
+            }
+            ChangeType::Renamed => {
+                let old_path = change
+                    .old_path
+                    .as_ref()
+                    .ok_or_else(|| format!("rename {:?} has no old_path", change.path))?;
+                if old_path == &change.path {
+                    return Err(format!(
+                        "rename source and destination are both {old_path:?}"
+                    ));
+                }
+                claim_old(
+                    old_path,
+                    change.old_blob_hash.as_ref(),
+                    change.old_mode,
+                    &mut claimed_old,
+                )?;
+                claim_new(
+                    &change.path,
+                    change.new_blob_hash.as_ref(),
+                    change.new_mode,
+                    &mut claimed_new,
+                )?;
+            }
+            ChangeType::Modified => {
+                if change.old_path.is_some() {
+                    return Err(format!(
+                        "modification {:?} must not carry old_path",
+                        change.path
+                    ));
+                }
+                claim_old(
+                    &change.path,
+                    change.old_blob_hash.as_ref(),
+                    change.old_mode,
+                    &mut claimed_old,
+                )?;
+                claim_new(
+                    &change.path,
+                    change.new_blob_hash.as_ref(),
+                    change.new_mode,
+                    &mut claimed_new,
+                )?;
+            }
+        }
+    }
+
+    if claimed_old != expected_old || claimed_new != expected_new {
+        return Err("file changes do not describe the complete manifest transition".to_string());
+    }
+    Ok(())
 }
 
 /// Configuration for rename detection heuristics
@@ -1062,6 +1233,19 @@ pub enum MetadataKey {
     /// (access granted, then pulled) is simply ignored by consumers — they
     /// check blob absence before treating a path as restricted.
     RestrictedBlobs,
+    /// Blob hashes whose bytes an operator explicitly adjudicated as
+    /// permanently unavailable legacy content. Kept separate from access
+    /// restrictions so the repository remains visibly degraded.
+    KnownLostBlobs,
+    /// Internal `oak serve` receipt set for commits published through the
+    /// headless staged-v1 bootstrap protocol. Never exposed as branch state.
+    StagedPushV1Sessions,
+    /// Durable paged async-v1 mapping proof jobs used by `oak serve`.
+    ServeMappingProofJobs,
+    /// Monotonic cache of immutable objects that have been made reachable by
+    /// an `oak serve` branch head. A superset is safe because hashes are
+    /// immutable; it avoids rescanning all published history on every stage.
+    ServePublishedClosure,
 }
 
 impl MetadataKey {
@@ -1079,6 +1263,10 @@ impl MetadataKey {
             MetadataKey::HashFormat => "hash_format",
             MetadataKey::SparsePaths => "sparse_paths",
             MetadataKey::RestrictedBlobs => "restricted_blobs",
+            MetadataKey::KnownLostBlobs => "known_lost_blobs",
+            MetadataKey::StagedPushV1Sessions => "staged_push_v1_sessions",
+            MetadataKey::ServeMappingProofJobs => "serve_mapping_proof_jobs",
+            MetadataKey::ServePublishedClosure => "serve_published_closure",
         }
     }
 }
@@ -1507,6 +1695,7 @@ mod tests {
             "main_last_fetch_integrity_error"
         );
         assert_eq!(MetadataKey::RestrictedBlobs.as_str(), "restricted_blobs");
+        assert_eq!(MetadataKey::KnownLostBlobs.as_str(), "known_lost_blobs");
     }
 
     #[test]
@@ -1986,6 +2175,236 @@ mod tests {
         assert_eq!(changes[0].old_path.as_deref(), Some("src/old_name.rs"));
         assert!(changes[0].old_blob_hash.is_some());
         assert!(changes[0].new_blob_hash.is_some());
+    }
+
+    #[test]
+    fn semantic_manifest_transition_accepts_rename_with_edit() {
+        let old_hash = hash_bytes(b"before\n");
+        let new_hash = hash_bytes(b"after\n");
+        let parent = Manifest::new(vec![ManifestEntry {
+            path: "old.txt".to_string(),
+            blob_hash: old_hash.clone(),
+            mode: FileMode::Regular,
+        }]);
+        let current = Manifest::new(vec![ManifestEntry {
+            path: "new.txt".to_string(),
+            blob_hash: new_hash.clone(),
+            mode: FileMode::Executable,
+        }]);
+        let changes = vec![FileChange {
+            path: "new.txt".to_string(),
+            change_type: ChangeType::Renamed,
+            old_blob_hash: Some(old_hash),
+            new_blob_hash: Some(new_hash),
+            old_path: Some("old.txt".to_string()),
+            old_mode: Some(FileMode::Regular),
+            new_mode: Some(FileMode::Executable),
+        }];
+
+        validate_manifest_transition(&parent, &current, &changes)
+            .expect("rename+edit is one valid representation of the exact transition");
+    }
+
+    #[test]
+    fn semantic_manifest_transition_accepts_equivalent_delete_and_add() {
+        let old_hash = hash_bytes(b"before\n");
+        let new_hash = hash_bytes(b"after\n");
+        let parent = Manifest::new(vec![ManifestEntry {
+            path: "old.txt".to_string(),
+            blob_hash: old_hash.clone(),
+            mode: FileMode::Regular,
+        }]);
+        let current = Manifest::new(vec![ManifestEntry {
+            path: "new.txt".to_string(),
+            blob_hash: new_hash.clone(),
+            mode: FileMode::Regular,
+        }]);
+        let changes = vec![
+            FileChange {
+                path: "old.txt".to_string(),
+                change_type: ChangeType::Deleted,
+                old_blob_hash: Some(old_hash),
+                new_blob_hash: None,
+                old_path: None,
+                old_mode: Some(FileMode::Regular),
+                new_mode: None,
+            },
+            FileChange {
+                path: "new.txt".to_string(),
+                change_type: ChangeType::Added,
+                old_blob_hash: None,
+                new_blob_hash: Some(new_hash),
+                old_path: None,
+                old_mode: None,
+                new_mode: Some(FileMode::Regular),
+            },
+        ];
+
+        validate_manifest_transition(&parent, &current, &changes)
+            .expect("delete+add is an equivalent valid representation");
+    }
+
+    #[test]
+    fn semantic_manifest_transition_accepts_content_and_mode_modification() {
+        let old_hash = hash_bytes(b"before\n");
+        let new_hash = hash_bytes(b"after\n");
+        let parent = Manifest::new(vec![ManifestEntry {
+            path: "script".to_string(),
+            blob_hash: old_hash.clone(),
+            mode: FileMode::Regular,
+        }]);
+        let current = Manifest::new(vec![ManifestEntry {
+            path: "script".to_string(),
+            blob_hash: new_hash.clone(),
+            mode: FileMode::Executable,
+        }]);
+        let changes = vec![FileChange {
+            path: "script".to_string(),
+            change_type: ChangeType::Modified,
+            old_blob_hash: Some(old_hash),
+            new_blob_hash: Some(new_hash),
+            old_path: None,
+            old_mode: Some(FileMode::Regular),
+            new_mode: Some(FileMode::Executable),
+        }];
+
+        validate_manifest_transition(&parent, &current, &changes)
+            .expect("content+mode modification describes the exact transition");
+    }
+
+    #[test]
+    fn semantic_manifest_transition_rejects_forged_duplicate_and_incomplete_records() {
+        let old_hash = hash_bytes(b"before\n");
+        let new_hash = hash_bytes(b"after\n");
+        let parent = Manifest::new(vec![ManifestEntry {
+            path: "file".to_string(),
+            blob_hash: old_hash.clone(),
+            mode: FileMode::Regular,
+        }]);
+        let current = Manifest::new(vec![ManifestEntry {
+            path: "file".to_string(),
+            blob_hash: new_hash.clone(),
+            mode: FileMode::Executable,
+        }]);
+        let valid = FileChange {
+            path: "file".to_string(),
+            change_type: ChangeType::Modified,
+            old_blob_hash: Some(old_hash.clone()),
+            new_blob_hash: Some(new_hash),
+            old_path: None,
+            old_mode: Some(FileMode::Regular),
+            new_mode: Some(FileMode::Executable),
+        };
+
+        let mut forged = valid.clone();
+        forged.old_blob_hash = Some(hash_bytes(b"forged"));
+        assert!(validate_manifest_transition(&parent, &current, &[forged]).is_err());
+
+        let mut wrong_mode = valid.clone();
+        wrong_mode.new_mode = Some(FileMode::Symlink);
+        assert!(validate_manifest_transition(&parent, &current, &[wrong_mode]).is_err());
+
+        assert!(validate_manifest_transition(&parent, &current, &[valid.clone(), valid]).is_err());
+        assert!(validate_manifest_transition(&parent, &current, &[]).is_err());
+    }
+
+    #[test]
+    fn semantic_manifest_transition_is_independent_of_overwrite_record_order() {
+        let a_hash = hash_bytes(b"a\n");
+        let b_hash = hash_bytes(b"b\n");
+        let parent = Manifest::new(vec![
+            ManifestEntry {
+                path: "a".to_string(),
+                blob_hash: a_hash.clone(),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "b".to_string(),
+                blob_hash: b_hash.clone(),
+                mode: FileMode::Regular,
+            },
+        ]);
+        let current = Manifest::new(vec![ManifestEntry {
+            path: "b".to_string(),
+            blob_hash: a_hash.clone(),
+            mode: FileMode::Regular,
+        }]);
+        let rename = FileChange {
+            path: "b".to_string(),
+            change_type: ChangeType::Renamed,
+            old_blob_hash: Some(a_hash),
+            new_blob_hash: Some(current.entries[0].blob_hash.clone()),
+            old_path: Some("a".to_string()),
+            old_mode: Some(FileMode::Regular),
+            new_mode: Some(FileMode::Regular),
+        };
+        let delete = FileChange {
+            path: "b".to_string(),
+            change_type: ChangeType::Deleted,
+            old_blob_hash: Some(b_hash),
+            new_blob_hash: None,
+            old_path: None,
+            old_mode: Some(FileMode::Regular),
+            new_mode: None,
+        };
+
+        validate_manifest_transition(&parent, &current, &[rename.clone(), delete.clone()])
+            .expect("rename before destination deletion is semantically valid");
+        validate_manifest_transition(&parent, &current, &[delete, rename])
+            .expect("reversing the same records must remain valid");
+    }
+
+    #[test]
+    fn semantic_manifest_transition_accepts_rename_cycle() {
+        let a_hash = hash_bytes(b"a\n");
+        let b_hash = hash_bytes(b"b\n");
+        let parent = Manifest::new(vec![
+            ManifestEntry {
+                path: "a".to_string(),
+                blob_hash: a_hash.clone(),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "b".to_string(),
+                blob_hash: b_hash.clone(),
+                mode: FileMode::Executable,
+            },
+        ]);
+        let current = Manifest::new(vec![
+            ManifestEntry {
+                path: "a".to_string(),
+                blob_hash: b_hash.clone(),
+                mode: FileMode::Executable,
+            },
+            ManifestEntry {
+                path: "b".to_string(),
+                blob_hash: a_hash.clone(),
+                mode: FileMode::Regular,
+            },
+        ]);
+        let changes = vec![
+            FileChange {
+                path: "b".to_string(),
+                change_type: ChangeType::Renamed,
+                old_blob_hash: Some(a_hash.clone()),
+                new_blob_hash: Some(a_hash),
+                old_path: Some("a".to_string()),
+                old_mode: Some(FileMode::Regular),
+                new_mode: Some(FileMode::Regular),
+            },
+            FileChange {
+                path: "a".to_string(),
+                change_type: ChangeType::Renamed,
+                old_blob_hash: Some(b_hash.clone()),
+                new_blob_hash: Some(b_hash),
+                old_path: Some("b".to_string()),
+                old_mode: Some(FileMode::Executable),
+                new_mode: Some(FileMode::Executable),
+            },
+        ];
+
+        validate_manifest_transition(&parent, &current, &changes)
+            .expect("a two-path rename cycle is an order-independent transition");
     }
 
     #[test]

@@ -50,6 +50,11 @@ pub struct ApplyOpts<'a> {
     /// (`oak reset PATH` / `oak restore PATHS...`). `None` = whole tree.
     pub filter: Option<&'a dyn Fn(&str) -> bool>,
     pub missing_blobs: MissingBlobs,
+    /// Missing target entries whose stale on-disk path must be removed rather
+    /// than preserved. Used for operator-declared historical loss: retaining a
+    /// prior branch's bytes at the same tracked path would misrepresent the
+    /// selected snapshot.
+    pub remove_missing_paths: Option<&'a HashSet<String>>,
     /// Prune directories emptied by the deletions above. Full
     /// materializations sweep all empty dirs (Oak doesn't track empty dirs);
     /// fast-forwards prune only the parents of files they deleted.
@@ -63,6 +68,7 @@ impl Default for ApplyOpts<'static> {
             delete: DeleteScope::Untracked,
             filter: None,
             missing_blobs: MissingBlobs::Error,
+            remove_missing_paths: None,
             clean_empty_dirs: true,
         }
     }
@@ -155,6 +161,23 @@ pub fn apply_manifest(
             None => match opts.missing_blobs {
                 MissingBlobs::Skip => {
                     report.skipped.push(entry.path.clone());
+                    if opts
+                        .remove_missing_paths
+                        .is_some_and(|paths| paths.contains(&entry.path))
+                    {
+                        match fs::symlink_metadata(&file_path) {
+                            Ok(metadata) if metadata.is_dir() => {
+                                return Err(OakError::DirtyWorkingTree(format!(
+                                    "refusing to replace directory '{}' with an unavailable tracked file",
+                                    file_path.display()
+                                )));
+                            }
+                            Ok(_) => fs::remove_file(&file_path)?,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                        report.deleted.push(entry.path.clone());
+                    }
                     continue;
                 }
                 MissingBlobs::Error => {

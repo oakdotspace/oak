@@ -9,6 +9,55 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test(flavor = "current_thread")]
+async fn pull_blob_ingest_validates_mapping_before_any_local_write() {
+    let temp = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let first = b"first".to_vec();
+    let second = b"second".to_vec();
+    let first_hash = oak_core::hash_bytes(&first);
+    let second_hash = oak_core::hash_bytes(&second);
+    let mut blob_content = first;
+    blob_content.extend_from_slice(&second);
+    let blob_hash = oak_core::hash_bytes(&blob_content);
+    let blobs = vec![oak_core::protocol::BlobData {
+        hash: blob_hash.to_string(),
+        content: Vec::new(),
+        size: blob_content.len() as u64,
+        chunks: vec![
+            oak_core::protocol::ChunkRefData {
+                hash: first_hash.to_string(),
+                offset: 1,
+                size: 5,
+            },
+            oak_core::protocol::ChunkRefData {
+                hash: second_hash.to_string(),
+                offset: 6,
+                size: 6,
+            },
+        ],
+        mapping_proof_token: None,
+    }];
+
+    let error = oak_cli::commands::pull::fetch_and_store_blobs(
+        &repo,
+        &blobs,
+        &oak_cli::http::api_client(),
+        "http://127.0.0.1:1",
+        "oak",
+        "oak",
+        None,
+    )
+    .await
+    .expect_err("pull must reject the descriptor before attempting the network");
+
+    assert!(error.to_string().contains("offset"), "got: {error}");
+    assert!(!repo.has_blob(&blob_hash).unwrap());
+    assert!(repo.get_blob_chunks(&blob_hash).unwrap().is_none());
+    assert!(repo.get_chunk(&first_hash).unwrap().is_none());
+    assert!(repo.get_chunk(&second_hash).unwrap().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn pull_409_returns_one_actionable_conflict_error_without_preprinting() {
     let temp = TempDir::new().unwrap();
     let oak_dir = temp.path().join(".oak");

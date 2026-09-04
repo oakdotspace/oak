@@ -1,5 +1,8 @@
 use oak_cli::commands::repo;
-use oak_core::{MetadataKey, Repository, SqliteRepository};
+use oak_core::{
+    hash_bytes, Commit, FileMode, MetadataKey, Repository, SqliteRepository, Tree, TreeEntry,
+    TreeEntryKind,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use wiremock::matchers::{header, method, path, query_param};
@@ -114,6 +117,238 @@ async fn selected_branch_and_cone_are_proved_before_shallow_pull() {
     assert!(error.to_string().contains("content_incomplete"));
     assert!(!destination.exists());
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn full_clone_proves_all_history_then_switches_branch_locally() {
+    let server = MockServer::start().await;
+    mount_capability(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity"))
+        .and(query_param("verify", "metadata"))
+        .and(query_param("paths", "docs,src"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "schema_version": 1,
+            "repo": "oak/repo",
+            "status": "healthy",
+            "healthy": true,
+            "complete": true,
+            "truncated": false,
+            "verification": "metadata",
+            "proof_profile": "bounded_v1",
+            "snapshot_token": "full-snapshot",
+            "scope": {"commit_count": 2, "manifest_count": 2, "blob_count": 0, "chunk_count": 0},
+            "findings": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/pull"))
+        .and(query_param("paths", "docs,src"))
+        .and(query_param("integrity_snapshot", "full-snapshot"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("pull sentinel"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("repo");
+    let cone = oak_core::SparseCone::new(["src", "docs"]);
+    let error = repo::clone_repo_sparse_on_branch(
+        &server.uri(),
+        "oak/repo",
+        &destination,
+        false,
+        cone,
+        Some("feature"),
+    )
+    .await
+    .expect_err("sentinel pull intentionally fails after preflight");
+    assert!(error.to_string().contains("pull sentinel"), "{error}");
+
+    let requests = server.received_requests().await.unwrap();
+    let preflight = requests
+        .iter()
+        .find(|request| request.url.path() == "/api/oak/repo/integrity")
+        .unwrap();
+    let preflight_query: std::collections::HashMap<_, _> =
+        preflight.url.query_pairs().into_owned().collect();
+    assert!(!preflight_query.contains_key("branch"));
+    assert!(!preflight_query.contains_key("depth"));
+    assert_eq!(
+        preflight_query.get("paths").map(String::as_str),
+        Some("docs,src")
+    );
+
+    let pull = requests
+        .iter()
+        .find(|request| request.url.path() == "/api/oak/repo/pull")
+        .unwrap();
+    let pull_query: std::collections::HashMap<_, _> = pull.url.query_pairs().into_owned().collect();
+    assert!(!pull_query.contains_key("branch_name"));
+    assert!(!pull_query.contains_key("depth"));
+    assert_eq!(
+        pull_query.get("paths").map(String::as_str),
+        Some("docs,src")
+    );
+}
+
+#[tokio::test]
+async fn full_clone_preserves_adjudicated_historical_loss_with_healthy_head() {
+    let server = MockServer::start().await;
+    mount_capability(&server).await;
+    let lost_hash = hash_bytes(b"unavailable historical bytes");
+    let healthy_bytes = b"healthy current bytes".to_vec();
+    let healthy_hash = hash_bytes(&healthy_bytes);
+    let historical_tree = Tree::new(vec![TreeEntry {
+        name: "Cargo.lock".to_string(),
+        kind: TreeEntryKind::Blob,
+        hash: lost_hash.clone(),
+        mode: FileMode::Regular,
+    }])
+    .unwrap();
+    let current_tree = Tree::new(vec![TreeEntry {
+        name: "Cargo.lock".to_string(),
+        kind: TreeEntryKind::Blob,
+        hash: healthy_hash.clone(),
+        mode: FileMode::Regular,
+    }])
+    .unwrap();
+    let historical = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        historical_tree.hash.clone(),
+        "tester".to_string(),
+        None,
+        Vec::new(),
+        chrono::Utc::now() - chrono::Duration::seconds(1),
+    )
+    .unwrap();
+    let current = Commit::with_timestamp(
+        "main".to_string(),
+        Some(historical.hash.clone()),
+        None,
+        current_tree.hash.clone(),
+        "tester".to_string(),
+        None,
+        Vec::new(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let commit_wire = |commit: &Commit| {
+        serde_json::json!({
+            "hash": commit.hash,
+            "branch_name": commit.branch_name,
+            "parent_hash": commit.parent_hash,
+            "merge_parent_hash": commit.merge_parent_hash,
+            "manifest_hash": commit.manifest_hash,
+            "author": commit.author,
+            "message": commit.message,
+            "timestamp": commit.timestamp.to_rfc3339(),
+            "files": []
+        })
+    };
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity"))
+        .and(query_param("verify", "metadata"))
+        .and(query_param("known_loss_protocol", "report_v1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "schema_version": 1,
+            "repo": "oak/repo",
+            "status": "content_incomplete",
+            "healthy": false,
+            "complete": true,
+            "truncated": false,
+            "verification": "metadata",
+            "proof_profile": "bounded_v1",
+            "known_loss_protocol": "report_v1",
+            "snapshot_token": "loss-snapshot",
+            "scope": {"commit_count": 2, "manifest_count": 2, "blob_count": 2, "chunk_count": 1},
+            "findings": [{
+                "code": "known_lost_blob",
+                "blob_hash": lost_hash,
+                "recoverability": "operator_adjudicated_loss",
+                "detail": "legacy bytes unavailable"
+            }],
+            "head_affected": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/pull"))
+        .and(query_param("integrity_snapshot", "loss-snapshot"))
+        .and(query_param("known_loss_protocol", "report_v1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": current.hash,
+            "branch": null,
+            "branches": [{
+                "name": "main",
+                "description": null,
+                "parent_branch": null,
+                "status": "open",
+                "created_at": "2026-01-01T00:00:00Z"
+            }],
+            "commits": [commit_wire(&historical), commit_wire(&current)],
+            "blobs": [{
+                "hash": healthy_hash,
+                "content": [],
+                "size": healthy_bytes.len(),
+                "chunks": [{
+                    "hash": healthy_hash,
+                    "offset": 0,
+                    "size": healthy_bytes.len()
+                }]
+            }],
+            "trees": [
+                oak_core::protocol::tree_to_wire(&historical_tree),
+                oak_core::protocol::tree_to_wire(&current_tree)
+            ],
+            "missing_content": [{
+                "kind": "blob",
+                "hash": lost_hash,
+                "reason_code": "operator_adjudicated_loss"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/repo/chunks/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chunks": [{
+                "hash": healthy_hash,
+                "download_url": null,
+                "content": healthy_bytes
+            }],
+            "batch_url": null,
+            "restricted": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("repo");
+    repo::clone_repo(&server.uri(), "oak/repo", &destination, false)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read(destination.join("Cargo.lock")).unwrap(),
+        healthy_bytes
+    );
+    let cloned = SqliteRepository::open(&destination.join(".oak/oak.db")).unwrap();
+    assert!(cloned.get_commit(&historical.hash).unwrap().is_some());
+    assert!(cloned.get_tree(&historical_tree.hash).unwrap().is_some());
+    assert!(cloned.get_blob(&lost_hash).unwrap().is_none());
+    assert!(cloned
+        .get_metadata(MetadataKey::KnownLostBlobs)
+        .unwrap()
+        .is_some_and(|value| value.lines().any(|hash| hash == lost_hash.as_str())));
 }
 
 #[tokio::test]

@@ -2928,6 +2928,7 @@ name = "oakvcs-cli"
 version = "0.102.1"
 dependencies = [
  "axum",
+ "blake3",
  "block2",
  "chrono",
  "clap",

@@ -82,6 +82,9 @@ pub trait Repository: Send + Sync {
     fn store_blob(&self, blob: &Blob) -> Result<()>;
     fn get_blob(&self, hash: &Hash) -> Result<Option<Blob>>;
     fn has_blob(&self, hash: &Hash) -> Result<bool>;
+    fn get_blob_size(&self, hash: &Hash) -> Result<Option<u64>> {
+        Ok(self.get_blob(hash)?.map(|blob| blob.size))
+    }
 
     // Manifest operations
     fn store_manifest(&self, manifest: &Manifest) -> Result<()>;
@@ -285,6 +288,17 @@ pub trait Repository: Send + Sync {
     // Chunk operations
     fn store_chunk(&self, hash: &Hash, content: &[u8]) -> Result<()>;
     fn get_chunk(&self, hash: &Hash) -> Result<Option<Vec<u8>>>;
+    fn copy_chunk_to_writer(
+        &self,
+        hash: &Hash,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<Option<u64>> {
+        let Some(bytes) = self.get_chunk(hash)? else {
+            return Ok(None);
+        };
+        writer.write_all(&bytes)?;
+        Ok(Some(bytes.len() as u64))
+    }
     fn has_chunk(&self, hash: &Hash) -> Result<bool>;
     fn store_blob_chunks(&self, blob_hash: &Hash, chunks: &[ChunkInfo]) -> Result<()>;
     fn get_blob_chunks(&self, blob_hash: &Hash) -> Result<Option<Vec<ChunkInfo>>>;

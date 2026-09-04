@@ -705,6 +705,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         "commit: diffed manifest ({} changes)",
         changes.len()
     ));
+    reject_mismatched_known_loss_replacements(repo.as_ref(), &old_manifest, &changes)?;
 
     // Check if there are any changes
     if changes.is_empty() {
@@ -770,6 +771,17 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         let total = changes.len();
         changes.retain(|ch| {
             ch.change_type != ChangeType::Deleted || !restricted.contains(ch.path.as_str())
+        });
+        unselected += total - changes.len();
+    }
+    let known_lost_paths =
+        super::known_loss::known_lost_paths_in_manifest(repo.as_ref(), &old_manifest);
+    if !known_lost_paths.is_empty() {
+        let known_lost: std::collections::HashSet<&str> =
+            known_lost_paths.iter().map(String::as_str).collect();
+        let total = changes.len();
+        changes.retain(|change| {
+            change.change_type != ChangeType::Deleted || !known_lost.contains(change.path.as_str())
         });
         unselected += total - changes.len();
     }
@@ -1550,8 +1562,52 @@ fn scan_changes_vs_manifest(
             ch.change_type != ChangeType::Deleted || !restricted.contains(ch.path.as_str())
         });
     }
+    let known_lost = super::known_loss::known_lost_paths_in_manifest(repo, old_manifest);
+    if !known_lost.is_empty() {
+        let known_lost: std::collections::HashSet<&str> =
+            known_lost.iter().map(String::as_str).collect();
+        changes.retain(|change| {
+            change.change_type != ChangeType::Deleted || !known_lost.contains(change.path.as_str())
+        });
+    }
 
     Ok((changes, scan.ephemeral_blobs))
+}
+
+fn reject_mismatched_known_loss_replacements(
+    repo: &dyn Repository,
+    old_manifest: &Manifest,
+    changes: &[FileChange],
+) -> Result<()> {
+    let declared = super::known_loss::load_known_lost_blobs(repo);
+    if declared.is_empty() {
+        return Ok(());
+    }
+    for change in changes {
+        if change.change_type == ChangeType::Deleted {
+            continue;
+        }
+        let Some(entry) = old_manifest
+            .entries
+            .iter()
+            .find(|entry| entry.path == change.path && declared.contains(entry.blob_hash.as_str()))
+        else {
+            continue;
+        };
+        if change.new_blob_hash.as_ref() == Some(&entry.blob_hash) {
+            continue;
+        }
+        let actual = change
+            .new_blob_hash
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "no content".to_string());
+        return Err(OakError::InvalidArgument(format!(
+            "known-loss recovery for '{}' produced {actual}, but this historical snapshot declares {}; recover the exact authoritative bytes, or switch to a healthy revision and commit an intentional replacement there",
+            entry.path, entry.blob_hash
+        )));
+    }
+    Ok(())
 }
 
 fn manifest_for_head_or_empty(

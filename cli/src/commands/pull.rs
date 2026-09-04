@@ -148,6 +148,125 @@ async fn fetch_chunk_via_url(client: &reqwest::Client, url: &str) -> Result<Vec<
 /// reintroduce a per-object fsync.
 const BULK_FLUSH_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Validate one untrusted blob-to-chunk descriptor before any of its objects
+/// are persisted. Wire order is canonical order: offsets must begin at zero
+/// and advance exactly by each preceding chunk's declared length.
+pub(crate) fn validate_blob_mapping_descriptor<'a>(
+    blob_hash: &str,
+    blob_size: u64,
+    chunks: impl IntoIterator<Item = (&'a str, u64, u64)>,
+) -> Result<(Hash, Vec<ChunkInfo>)> {
+    let blob_hash = Hash::from_hex(blob_hash)
+        .map_err(|error| OakError::Server(format!("invalid blob hash in mapping: {error}")))?;
+    if blob_hash.kind() != oak_core::HashKind::Blake3 {
+        return Err(OakError::Server(format!(
+            "blob mapping uses non-canonical content hash {blob_hash}"
+        )));
+    }
+    let supplied: Vec<_> = chunks.into_iter().collect();
+    if blob_hash == Blob::empty_hash() && blob_size == 0 {
+        if supplied.is_empty() {
+            return Ok((blob_hash, Vec::new()));
+        }
+        if supplied.len() == 1 {
+            let (hash, offset, size) = supplied[0];
+            let hash = Hash::from_hex(hash).map_err(|error| {
+                OakError::Server(format!(
+                    "empty blob has invalid sentinel chunk hash: {error}"
+                ))
+            })?;
+            if hash == blob_hash && offset == 0 && size == 0 {
+                return Ok((blob_hash, Vec::new()));
+            }
+        }
+        return Err(OakError::Server(
+            "empty blob has a non-canonical chunk mapping".to_string(),
+        ));
+    }
+    let mut raw = Vec::new();
+    let mut expected_offset = 0u64;
+    let mut summed_size = 0u64;
+    for (chunk_hash, offset, size) in supplied {
+        let chunk_hash = Hash::from_hex(chunk_hash).map_err(|error| {
+            OakError::Server(format!(
+                "blob {blob_hash} has invalid chunk hash in mapping: {error}"
+            ))
+        })?;
+        if chunk_hash.kind() != oak_core::HashKind::Blake3 {
+            return Err(OakError::Server(format!(
+                "blob {blob_hash} mapping uses non-canonical chunk hash {chunk_hash}"
+            )));
+        }
+        if size == 0 {
+            return Err(OakError::Server(format!(
+                "blob {blob_hash} has a zero-length chunk in its mapping"
+            )));
+        }
+        if offset != expected_offset {
+            return Err(OakError::Server(format!(
+                "blob {blob_hash} has non-contiguous chunk offset {offset}; expected {expected_offset}"
+            )));
+        }
+        expected_offset = expected_offset
+            .checked_add(size)
+            .ok_or_else(|| OakError::Server(format!("blob {blob_hash} chunk offsets overflow")))?;
+        summed_size = summed_size
+            .checked_add(size)
+            .ok_or_else(|| OakError::Server(format!("blob {blob_hash} chunk sizes overflow")))?;
+        raw.push((chunk_hash, offset, size));
+    }
+
+    if raw.is_empty() {
+        return Err(OakError::Server(format!(
+            "blob {blob_hash} has no chunk refs"
+        )));
+    }
+    if expected_offset != blob_size || summed_size != blob_size {
+        return Err(OakError::Server(format!(
+            "blob {blob_hash} chunk mapping covers {expected_offset} bytes (sum {summed_size}), expected {blob_size}"
+        )));
+    }
+
+    let chunks = raw
+        .into_iter()
+        .map(|(hash, offset, size)| {
+            Ok(ChunkInfo {
+                hash,
+                offset,
+                length: u32::try_from(size).map_err(|_| {
+                    OakError::Server(format!(
+                        "blob {blob_hash} chunk length {size} exceeds the wire range"
+                    ))
+                })?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((blob_hash, chunks))
+}
+
+pub(crate) fn validate_fetched_chunk(
+    blob_hash: &Hash,
+    chunk: &ChunkInfo,
+    content: &[u8],
+) -> Result<()> {
+    if content.len() as u64 != chunk.length as u64 {
+        return Err(OakError::Server(format!(
+            "blob {blob_hash} chunk {} has fetched size {}, expected {}",
+            chunk.hash,
+            content.len(),
+            chunk.length
+        )));
+    }
+    let actual = oak_core::hash_bytes(content);
+    if actual != chunk.hash {
+        return Err(OakError::Server(format!(
+            "blob {blob_hash} chunk {} fetched bytes hash to {actual}",
+            chunk.hash
+        )));
+    }
+    Ok(())
+}
+
 // Wire protocol types come from `oak_core::protocol` (the single source of
 // truth shared with the hosted server and `oak serve`), aliased to the names
 // this module has always used. `BlobData` is re-exported because `repo.rs`'s
@@ -214,6 +333,73 @@ pub(crate) fn response_head_for_branch(
     Ok(branch_name.map(|name| (name, head)))
 }
 
+/// Defense-in-depth for the historical-only known-loss contract. The hosted
+/// server proves that no published branch head contains a declared lost blob;
+/// the client independently proves the selected response head before it
+/// records the disposition or publishes any local refs.
+pub(crate) fn validate_known_loss_absent_from_selected_head(
+    repo: &SqliteRepository,
+    pull_resp: &PullResponse,
+    selected_head: Option<&Hash>,
+    known_lost: &std::collections::HashSet<String>,
+) -> Result<()> {
+    if known_lost.is_empty() {
+        return Ok(());
+    }
+    let head = selected_head.ok_or_else(|| {
+        OakError::Server(
+            "report_v1 returned missing content without a selected response head".to_string(),
+        )
+    })?;
+    let commit = if let Some(wire) = pull_resp
+        .commits
+        .iter()
+        .find(|commit| commit.hash == head.0)
+    {
+        commit_from_pull_data(wire)?
+    } else {
+        repo.get_commit(head)?.ok_or_else(|| {
+            OakError::Server(format!(
+                "report_v1 could not prove selected head {head} before publishing refs"
+            ))
+        })?
+    };
+
+    let mut response_trees = std::collections::HashMap::with_capacity(pull_resp.trees.len());
+    for wire in &pull_resp.trees {
+        let tree = wire_to_core_tree(wire)?;
+        response_trees.insert(tree.hash.clone(), tree);
+    }
+    let mut pending = vec![commit.manifest_hash];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(hash) = pending.pop() {
+        if !visited.insert(hash.clone()) {
+            continue;
+        }
+        let tree = match response_trees.get(&hash) {
+            Some(tree) => tree.clone(),
+            None => repo.get_tree(&hash)?.ok_or_else(|| {
+                OakError::Server(format!(
+                    "report_v1 selected head references missing tree {hash}"
+                ))
+            })?,
+        };
+        for entry in tree.entries {
+            match entry.kind {
+                oak_core::TreeEntryKind::Blob if known_lost.contains(entry.hash.as_str()) => {
+                    return Err(OakError::Server(format!(
+                        "report_v1 rejected missing blob {} because it is reachable from selected head {head}",
+                        entry.hash
+                    )));
+                }
+                oak_core::TreeEntryKind::Tree => pending.push(entry.hash),
+                oak_core::TreeEntryKind::Blob => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Helper to add auth header to a request builder
 fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
     if let Some(key) = api_key {
@@ -243,18 +429,36 @@ pub async fn fetch_and_store_blobs(
     name: &str,
     api_key: Option<&str>,
 ) -> Result<()> {
+    let validated_mappings: Vec<(Hash, Vec<ChunkInfo>)> = blobs
+        .iter()
+        .map(|blob| {
+            validate_blob_mapping_descriptor(
+                &blob.hash,
+                blob.size,
+                blob.chunks
+                    .iter()
+                    .map(|chunk| (chunk.hash.as_str(), chunk.offset, u64::from(chunk.size))),
+            )
+        })
+        .collect::<Result<_>>()?;
+
+    // Open the rollback guard only after every descriptor has passed. From
+    // this point, corrupt-cache removal, empty-blob synthesis, downloaded
+    // chunks, blobs, and replacement mappings are one ingest transaction.
+    let bulk = super::BulkTxn::begin(repo)?;
+
     // First, collect all missing chunk hashes across all blobs.
     let mut all_missing_hashes: Vec<String> = Vec::new();
     let mut all_missing_sizes: std::collections::HashMap<String, u32> =
         std::collections::HashMap::new();
 
-    for blob_data in blobs {
-        if blob_data.chunks.is_empty() {
+    for (blob_data, (blob_hash, chunks)) in blobs.iter().zip(&validated_mappings) {
+        if chunks.is_empty() {
             // The empty blob legitimately has no chunks — push never sends it
             // through the chunk pipeline (`chunk_content(&[])` is empty), so
             // "no chunk refs" is its normal shape, not unreachable bytes. Its
             // content is implied by its hash, so store it and move on.
-            if oak_core::ensure_empty_blob(repo, &Hash(blob_data.hash.clone()))? {
+            if oak_core::ensure_empty_blob(repo, blob_hash)? {
                 continue;
             }
             return Err(OakError::Server(format!(
@@ -263,13 +467,12 @@ pub async fn fetch_and_store_blobs(
                 blob_data.hash
             )));
         }
-        for chunk_ref in &blob_data.chunks {
-            let chunk_hash = Hash(chunk_ref.hash.clone());
-            if !chunk_is_present_and_valid(repo, &chunk_hash)?
-                && !all_missing_sizes.contains_key(&chunk_ref.hash)
+        for chunk in chunks {
+            if !chunk_is_present_and_valid(repo, &chunk.hash)?
+                && !all_missing_sizes.contains_key(chunk.hash.as_str())
             {
-                all_missing_hashes.push(chunk_ref.hash.clone());
-                all_missing_sizes.insert(chunk_ref.hash.clone(), chunk_ref.size);
+                all_missing_hashes.push(chunk.hash.to_string());
+                all_missing_sizes.insert(chunk.hash.to_string(), chunk.length);
             }
         }
     }
@@ -281,31 +484,48 @@ pub async fn fetch_and_store_blobs(
     // guard rolls the batch back if any step below errors out. For the R2
     // path the transaction is open (but idle) across the network downloads —
     // safe here because clone/pull is the sole writer on this connection.
-    let bulk = super::BulkTxn::begin(repo)?;
     let mut bytes_since_flush: u64 = 0;
 
     if !all_missing_hashes.is_empty() {
-        let dl_resp = with_auth(
-            client
-                .post(format!("{remote}/api/{owner}/{name}/chunks/download"))
-                .json(&serde_json::json!({ "hashes": all_missing_hashes })),
-            api_key,
-        )
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+        let mut dl_result = ChunkDownloadResponse {
+            chunks: Vec::new(),
+            batch_url: None,
+            restricted: Vec::new(),
+        };
+        for page in all_missing_hashes.chunks(10_000) {
+            let dl_request = with_auth(
+                client
+                    .post(format!("{remote}/api/{owner}/{name}/chunks/download"))
+                    .json(&serde_json::json!({
+                        "hashes": page,
+                        "chunk_batch_protocol": oak_core::protocol::CHUNK_BATCH_PROTOCOL,
+                    })),
+                api_key,
+            );
+            let dl_resp = crate::http::send_idempotent_with_retry_until(
+                dl_request,
+                "chunk download metadata",
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .await?;
 
-        if !dl_resp.status().is_success() {
-            return Err(OakError::Server(format!(
-                "Failed to get chunk download info: {}",
-                crate::http::error_text(dl_resp).await
-            )));
+            if !dl_resp.status().is_success() {
+                return Err(OakError::Server(format!(
+                    "Failed to get chunk download info: {}",
+                    crate::http::error_text(dl_resp).await
+                )));
+            }
+
+            let page: ChunkDownloadResponse = dl_resp
+                .json()
+                .await
+                .map_err(|e| OakError::Http(e.to_string()))?;
+            if dl_result.batch_url.is_none() {
+                dl_result.batch_url = page.batch_url;
+            }
+            dl_result.chunks.extend(page.chunks);
+            dl_result.restricted.extend(page.restricted);
         }
-
-        let dl_result: ChunkDownloadResponse = dl_resp
-            .json()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
 
         let total_bytes: u64 = dl_result
             .chunks
@@ -641,27 +861,23 @@ pub async fn fetch_and_store_blobs(
     // Reassemble every blob from its (now-local) chunks and write the
     // `blobs` row + `blob_chunks` mapping.
     let mut repaired = 0usize;
-    for blob_data in blobs {
+    for (_blob_data, (expected, mapping)) in blobs.iter().zip(&validated_mappings) {
+        if mapping.is_empty() {
+            continue;
+        }
         let mut chunk_data_vec: Vec<Vec<u8>> = Vec::new();
-        let mut chunk_infos: Vec<ChunkInfo> = Vec::new();
-        for chunk_ref in &blob_data.chunks {
-            let chunk_hash = Hash(chunk_ref.hash.clone());
-            let data = repo.get_chunk(&chunk_hash)?.ok_or_else(|| {
-                OakError::Server(format!("Missing chunk after download: {}", chunk_ref.hash))
+        for chunk in mapping {
+            let data = repo.get_chunk(&chunk.hash)?.ok_or_else(|| {
+                OakError::Server(format!("Missing chunk after download: {}", chunk.hash))
             })?;
-            chunk_infos.push(ChunkInfo {
-                hash: chunk_hash,
-                offset: chunk_ref.offset,
-                length: chunk_ref.size,
-            });
+            validate_fetched_chunk(expected, chunk, &data)?;
             chunk_data_vec.push(data);
         }
 
         let data_refs: Vec<&[u8]> = chunk_data_vec.iter().map(|d| d.as_slice()).collect();
         let content = reassemble_chunks(&data_refs);
 
-        let expected = Hash(blob_data.hash.clone());
-        let verified = verify_blob_content(content, &expected)?;
+        let verified = verify_blob_content(content, expected)?;
         if verified.repaired {
             repaired += 1;
         }
@@ -671,7 +887,7 @@ pub async fn fetch_and_store_blobs(
             content: verified.content,
             size,
         })?;
-        store_verified_blob_chunks(repo, &expected, chunk_infos, verified.repaired)?;
+        store_verified_blob_chunks(repo, expected, mapping.clone(), verified.repaired)?;
 
         bytes_since_flush += size;
         if bytes_since_flush >= BULK_FLUSH_BYTES {
@@ -682,6 +898,10 @@ pub async fn fetch_and_store_blobs(
     warn_repaired_blobs(repaired);
 
     bulk.commit()?;
+    super::known_loss::clear_recovered_known_lost_blobs(
+        repo,
+        blobs.iter().map(|blob| blob.hash.clone()),
+    )?;
     Ok(())
 }
 
@@ -757,7 +977,7 @@ pub(crate) fn store_verified_blob_chunks(
     repaired: bool,
 ) -> Result<()> {
     if !repaired {
-        return repo.store_blob_chunks(blob_hash, &advertised);
+        return repo.replace_blob_chunks(blob_hash, &advertised);
     }
     let blob = repo
         .get_blob(blob_hash)?
@@ -1118,6 +1338,7 @@ fn publish_pull_refs(
     branch_heads_seen: &std::collections::HashMap<String, Hash>,
     response_head: Option<&(String, Hash)>,
     new_head: Option<&Hash>,
+    known_lost_hashes: &[String],
     last_rename_id: i64,
 ) -> Result<PullRefPublication> {
     repo.set_foreign_keys(false)?;
@@ -1199,6 +1420,7 @@ fn publish_pull_refs(
     if highest_rename_id > last_rename_id {
         repo.set_metadata(MetadataKey::LastRenameId, &highest_rename_id.to_string())?;
     }
+    super::known_loss::record_known_lost_blobs(repo, known_lost_hashes)?;
 
     txn.commit()?;
     Ok(PullRefPublication {
@@ -1236,6 +1458,10 @@ pub async fn pull_async(
     if let Some(name) = branch_name {
         params.push(format!("branch_name={name}"));
     }
+    params.push(format!(
+        "known_loss_protocol={}",
+        super::known_loss::KNOWN_LOSS_PROTOCOL
+    ));
 
     // Tell the server which rename events we've already applied so it
     // only returns ones we still need to replay.
@@ -1304,13 +1530,22 @@ pub async fn pull_async(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
+    let known_lost = super::repo::parse_pull_missing_content(&pull_resp.missing_content)?;
+    let response_head = response_head_for_branch(&pull_resp, branch_name)?;
+    validate_known_loss_absent_from_selected_head(
+        repo,
+        &pull_resp,
+        response_head.as_ref().map(|(_, head)| head),
+        &known_lost,
+    )?;
+    let mut known_lost_hashes: Vec<String> = known_lost.iter().cloned().collect();
+    known_lost_hashes.sort();
+
     // Path permissions: remember which blobs the server withheld as
     // restricted BEFORE materializing, so the working-dir update (and later
     // status/commit) can skip those files with an access message instead of
     // failing the pull as incomplete.
     super::restricted::record_restricted_blobs(repo, &pull_resp.restricted_blobs)?;
-
-    let response_head = response_head_for_branch(&pull_resp, branch_name)?;
 
     if pull_resp.commits.is_empty() {
         let response_head =
@@ -1328,6 +1563,7 @@ pub async fn pull_async(
             &std::collections::HashMap::new(),
             response_head.as_ref(),
             new_head.as_ref(),
+            &known_lost_hashes,
             last_rename_id,
         )?;
         if published.renames_applied > 0 {
@@ -1335,6 +1571,9 @@ pub async fn pull_async(
                 "Applied {} branch rename(s)",
                 published.renames_applied
             ));
+        }
+        if !known_lost_hashes.is_empty() {
+            output::warning(&super::known_loss::warning(known_lost_hashes.len()));
         }
         output::info("Already up to date");
         return Ok(());
@@ -1399,7 +1638,7 @@ pub async fn pull_async(
     // until this succeeds, so a crash before publication can be retried
     // without exposing a head that the worktree did not reach.
     if let Some(ref head) = new_head {
-        update_working_dir(lock, work_tree, repo, local_head, head)?;
+        update_working_dir(lock, work_tree, repo, local_head, head, &known_lost)?;
     }
 
     let published = publish_pull_refs(
@@ -1411,6 +1650,7 @@ pub async fn pull_async(
         &branch_heads_seen,
         response_head.as_ref(),
         new_head.as_ref(),
+        &known_lost_hashes,
         last_rename_id,
     )?;
     if published.renames_applied > 0 {
@@ -1418,6 +1658,9 @@ pub async fn pull_async(
             "Applied {} branch rename(s)",
             published.renames_applied
         ));
+    }
+    if !known_lost_hashes.is_empty() {
+        output::warning(&super::known_loss::warning(known_lost_hashes.len()));
     }
     if let Some(orphan) = published.orphaned_branch {
         output::info(&format!(
@@ -1566,6 +1809,7 @@ pub(crate) fn update_working_dir(
     repo: &SqliteRepository,
     old_head: Option<&Hash>,
     head: &Hash,
+    declared_known_lost: &std::collections::HashSet<String>,
 ) -> Result<()> {
     let commit = repo
         .get_commit(head)?
@@ -1608,6 +1852,17 @@ pub(crate) fn update_working_dir(
         super::restricted::restricted_paths_in_manifest(repo, &manifest)
             .into_iter()
             .collect();
+    let mut known_lost: std::collections::HashSet<String> =
+        super::known_loss::known_lost_paths_in_manifest(repo, &manifest)
+            .into_iter()
+            .collect();
+    known_lost.extend(
+        manifest
+            .entries
+            .iter()
+            .filter(|entry| declared_known_lost.contains(entry.blob_hash.as_str()))
+            .map(|entry| entry.path.clone()),
+    );
 
     // The empty blob is derivable from its hash alone, so reconstruct it up
     // front rather than reporting it as a blob the server failed to ship.
@@ -1629,6 +1884,9 @@ pub(crate) fn update_working_dir(
             if restricted.contains(&entry.path) {
                 continue;
             }
+            if known_lost.contains(&entry.path) {
+                continue;
+            }
             if !repo.has_blob(&entry.blob_hash)? {
                 return Err(OakError::Server(format!(
                     "pull is missing blob {} for '{}'. The server didn't ship \
@@ -1648,7 +1906,7 @@ pub(crate) fn update_working_dir(
         &manifest,
         ApplyOpts {
             delete: DeleteScope::TrackedRemoved { old: &old_manifest },
-            missing_blobs: if allow_partial || !restricted.is_empty() {
+            missing_blobs: if allow_partial || !restricted.is_empty() || !known_lost.is_empty() {
                 MissingBlobs::Skip
             } else {
                 MissingBlobs::Error
@@ -1660,14 +1918,23 @@ pub(crate) fn update_working_dir(
     // Split the skips: restricted paths get the access message; anything else
     // only ever skips under OAK_ALLOW_PARTIAL_CLONE (the preflight above hard
     // errors otherwise).
-    let (restricted_skips, partial_skips): (Vec<&String>, Vec<&String>) = report
+    let (restricted_skips, remaining_skips): (Vec<&String>, Vec<&String>) = report
         .skipped
         .iter()
         .partition(|p| restricted.contains(p.as_str()));
+    let (known_lost_skips, partial_skips): (Vec<&String>, Vec<&String>) = remaining_skips
+        .into_iter()
+        .partition(|p| known_lost.contains(p.as_str()));
     if !restricted_skips.is_empty() {
         output::warning(&super::restricted::withheld_summary(restricted_skips.len()));
         for p in &restricted_skips {
             output::warning(&format!("  - {p}"));
+        }
+    }
+    if !known_lost_skips.is_empty() {
+        output::warning(&super::known_loss::warning(known_lost_skips.len()));
+        for path in &known_lost_skips {
+            output::warning(&format!("  - {path}"));
         }
     }
     if !partial_skips.is_empty() {
@@ -1685,8 +1952,10 @@ pub(crate) fn update_working_dir(
 
 #[cfg(test)]
 mod verify_blob_content_tests {
-    use super::verify_blob_content;
-    use oak_core::{hash_bytes, Hash};
+    use super::{
+        store_verified_blob_chunks, validate_blob_mapping_descriptor, verify_blob_content,
+    };
+    use oak_core::{hash_bytes, Blob, ChunkInfo, Hash, Repository, SqliteRepository};
 
     #[test]
     fn matching_content_passes_through() {
@@ -1723,18 +1992,83 @@ mod verify_blob_content_tests {
         garbage.extend_from_slice(b"not a real frame");
         assert!(verify_blob_content(garbage, &Hash(expected.0.clone())).is_err());
     }
+
+    #[test]
+    fn mapping_extent_checked_add_rejects_overflow() {
+        let blob = "aa".repeat(32);
+        let first = "bb".repeat(32);
+        let second = "cc".repeat(32);
+        let error = validate_blob_mapping_descriptor(
+            &blob,
+            u64::MAX,
+            [
+                (first.as_str(), 0, u64::MAX),
+                (second.as_str(), u64::MAX, 1),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("offsets overflow"));
+    }
+
+    #[test]
+    fn mapping_rejects_non_blake3_chunk_hash_shape() {
+        let blob = "aa".repeat(32);
+        let sha1_shaped = "bb".repeat(20);
+        let error =
+            validate_blob_mapping_descriptor(&blob, 1, [(sha1_shaped.as_str(), 0, 1)]).unwrap_err();
+        assert!(error.to_string().contains("non-canonical chunk hash"));
+    }
+
+    #[test]
+    fn verified_mapping_replaces_stale_rows_instead_of_appending() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let content = b"replacement mapping".to_vec();
+        let blob = Blob::new(content.clone());
+        repo.store_blob(&blob).unwrap();
+        let stale = hash_bytes(b"stale chunk");
+        repo.store_chunk(&stale, b"stale chunk").unwrap();
+        repo.store_blob_chunks(
+            &blob.hash,
+            &[ChunkInfo {
+                hash: stale,
+                offset: 0,
+                length: 11,
+            }],
+        )
+        .unwrap();
+        repo.store_chunk(&blob.hash, &content).unwrap();
+
+        store_verified_blob_chunks(
+            &repo,
+            &blob.hash,
+            vec![ChunkInfo {
+                hash: blob.hash.clone(),
+                offset: 0,
+                length: content.len() as u32,
+            }],
+            false,
+        )
+        .unwrap();
+
+        let mapping = repo.get_blob_chunks(&blob.hash).unwrap().unwrap();
+        assert_eq!(mapping.len(), 1);
+        assert_eq!(mapping[0].hash, blob.hash);
+        assert_eq!(mapping[0].length, content.len() as u32);
+    }
 }
 
 #[cfg(test)]
 mod pull_ingest_publish_tests {
     use super::{
-        publish_pull_refs, resolve_response_head, stage_pull_objects, BranchData, BranchRenameData,
-        CommitData, PullResponse,
+        publish_pull_refs, resolve_response_head, stage_pull_objects,
+        validate_known_loss_absent_from_selected_head, BranchData, BranchRenameData, CommitData,
+        PullResponse,
     };
-    use oak_core::protocol::{BlobData, FileChangeData};
+    use oak_core::protocol::{tree_to_wire, BlobData, FileChangeData};
     use oak_core::{
-        Branch, ChangeType, Commit, FileChange, Hash, MetadataKey, Repository, SqliteRepository,
-        Tree,
+        Branch, ChangeType, Commit, FileChange, FileMode, Hash, MetadataKey, Repository,
+        SqliteRepository, Tree, TreeEntry, TreeEntryKind,
     };
     use tempfile::TempDir;
 
@@ -1779,6 +2113,12 @@ mod pull_ingest_publish_tests {
                     old_blob_hash: f.old_blob_hash.as_ref().map(|h| h.to_string()),
                     new_blob_hash: f.new_blob_hash.as_ref().map(|h| h.to_string()),
                     old_path: f.old_path.clone(),
+                    old_mode: f
+                        .old_mode
+                        .map(|mode| oak_core::protocol::file_mode_to_wire(mode).to_string()),
+                    new_mode: f
+                        .new_mode
+                        .map(|mode| oak_core::protocol::file_mode_to_wire(mode).to_string()),
                 })
                 .collect(),
         }
@@ -1827,9 +2167,62 @@ mod pull_ingest_publish_tests {
                 trees: Vec::new(),
                 renames: Vec::new(),
                 restricted_blobs: Vec::new(),
+                missing_content: Vec::new(),
             },
             commit_hash,
         )
+    }
+
+    #[test]
+    fn report_v1_loss_must_be_absent_from_selected_head_manifest() {
+        let (_temp, repo) = repo();
+        let current_blob = Hash::from_hex(&"a1".repeat(32)).unwrap();
+        let historical_blob = Hash::from_hex(&"b2".repeat(32)).unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            name: "current.txt".to_string(),
+            kind: TreeEntryKind::Blob,
+            hash: current_blob.clone(),
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
+        let commit = Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            None,
+            tree.hash.clone(),
+            "test".to_string(),
+            Some("head".to_string()),
+            Vec::new(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let response = PullResponse {
+            head: Some(commit.hash.to_string()),
+            branch: None,
+            branches: vec![branch("main")],
+            commits: vec![commit_to_wire(&commit)],
+            blobs: Vec::new(),
+            trees: vec![tree_to_wire(&tree)],
+            renames: Vec::new(),
+            restricted_blobs: Vec::new(),
+            missing_content: Vec::new(),
+        };
+
+        validate_known_loss_absent_from_selected_head(
+            &repo,
+            &response,
+            Some(&commit.hash),
+            &std::collections::HashSet::from([historical_blob.to_string()]),
+        )
+        .expect("historical-only loss is safe for the selected checkout");
+        let error = validate_known_loss_absent_from_selected_head(
+            &repo,
+            &response,
+            Some(&commit.hash),
+            &std::collections::HashSet::from([current_blob.to_string()]),
+        )
+        .expect_err("a missing current file must remain fail closed");
+        assert!(error.to_string().contains("selected head"), "{error}");
     }
 
     #[test]
@@ -1865,8 +2258,10 @@ mod pull_ingest_publish_tests {
             trees: Vec::new(),
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
+            missing_content: Vec::new(),
         };
         pull.branches[0].created_at = "not a timestamp".to_string();
+        let known_lost = vec!["ab".repeat(32)];
 
         let err = publish_pull_refs(
             &repo,
@@ -1877,6 +2272,7 @@ mod pull_ingest_publish_tests {
             &std::collections::HashMap::new(),
             None,
             None,
+            &known_lost,
             0,
         )
         .unwrap_err();
@@ -1891,6 +2287,10 @@ mod pull_ingest_publish_tests {
         assert!(repo.get_branch("feature").unwrap().is_none());
         assert!(repo.get_branch("broken").unwrap().is_none());
         assert!(repo.get_current_branch_name().unwrap().is_none());
+        assert!(
+            super::super::known_loss::load_known_lost_blobs(&repo).is_empty(),
+            "known-loss marker must roll back with rejected ref publication"
+        );
     }
 
     #[test]
@@ -1906,6 +2306,7 @@ mod pull_ingest_publish_tests {
             trees: Vec::new(),
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
+            missing_content: Vec::new(),
         };
         let branch_heads_seen =
             std::collections::HashMap::from([("feature".to_string(), missing_hash.clone())]);
@@ -1920,6 +2321,7 @@ mod pull_ingest_publish_tests {
             &branch_heads_seen,
             Some(&response_head),
             Some(&missing_hash),
+            &[],
             0,
         )
         .unwrap_err();
@@ -1959,6 +2361,7 @@ mod pull_ingest_publish_tests {
             &heads,
             Some(&response_head),
             Some(&commit_hash),
+            &[],
             0,
         )
         .unwrap();
@@ -2012,6 +2415,7 @@ mod pull_ingest_publish_tests {
             trees: Vec::new(),
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
+            missing_content: Vec::new(),
         };
 
         let heads = stage_pull_objects(&repo, &pull).unwrap();
@@ -2027,6 +2431,7 @@ mod pull_ingest_publish_tests {
             &heads,
             Some(&response_head),
             Some(&tip_hash),
+            &[],
             0,
         )
         .unwrap();

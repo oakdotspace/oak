@@ -4,7 +4,7 @@
 //! Adapter for its append-only JSON Interface, keeping doctor, blob inspection,
 //! and clone from drifting into subtly different definitions of "complete".
 
-use oak_core::{OakError, Result};
+use oak_core::{Hash, OakError, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::output;
@@ -111,6 +111,10 @@ pub struct IntegrityReport {
     /// Older diagnostic responses omit it.
     #[serde(default)]
     pub proof_profile: Option<String>,
+    /// Echo of the explicitly requested operator-adjudicated known-loss wire
+    /// protocol. A client must not degrade without this exact acknowledgement.
+    #[serde(default)]
+    pub known_loss_protocol: Option<String>,
     #[serde(default)]
     pub snapshot_token: Option<String>,
     pub scope: IntegrityScope,
@@ -140,6 +144,52 @@ fn proves_complete_health(report: &IntegrityReport) -> bool {
         && report.findings.is_empty()
 }
 
+fn adjudicated_known_loss_hashes(
+    report: &IntegrityReport,
+) -> Result<Option<std::collections::HashSet<String>>> {
+    if report.known_loss_protocol.as_deref() != Some(oak_core::protocol::KNOWN_LOSS_PROTOCOL) {
+        return Ok(None);
+    }
+    let disposition_shape = !report.healthy
+        && report.status == "content_incomplete"
+        && report.complete
+        && !report.truncated
+        && !report.head_affected
+        && report.verification == Verification::Metadata
+        && !report.findings.is_empty();
+    if !disposition_shape {
+        return Err(OakError::Server(
+            "invalid known-loss proof: report_v1 requires a complete, non-truncated historical-only metadata report whose current heads are unaffected"
+                .to_string(),
+        ));
+    }
+    let mut hashes = std::collections::HashSet::with_capacity(report.findings.len());
+    for finding in &report.findings {
+        if finding.code != "known_lost_blob"
+            || finding.recoverability != "operator_adjudicated_loss"
+            || finding.commit_hash.is_some()
+            || finding.tree_hash.is_some()
+            || finding.manifest_hash.is_some()
+            || finding.chunk_hash.is_some()
+        {
+            return Err(OakError::Server(format!(
+                "content_incomplete: clone stopped before download because report_v1 included non-adjudicated finding {}",
+                finding.code
+            )));
+        }
+        let hash = finding.blob_hash.as_deref().ok_or_else(|| {
+            OakError::Server(
+                "invalid known-loss proof: known_lost_blob omitted blob_hash".to_string(),
+            )
+        })?;
+        Hash::from_hex(hash).map_err(|error| {
+            OakError::Server(format!("invalid known-loss blob hash {hash:?}: {error}"))
+        })?;
+        hashes.insert(hash.to_string());
+    }
+    Ok(Some(hashes))
+}
+
 enum FetchResult {
     Report(Box<IntegrityReport>),
     UnsupportedOrHidden,
@@ -154,6 +204,7 @@ struct FetchRequest<'a> {
     max_chunks: Option<usize>,
     max_bytes: Option<u64>,
     proof_profile: Option<&'a str>,
+    known_loss_protocol: Option<&'a str>,
 }
 
 pub(crate) fn effective_token(remote: &str) -> Option<String> {
@@ -190,6 +241,9 @@ async fn fetch_report(
     }
     if let Some(profile) = options.proof_profile {
         query.push(("proof_profile", profile.to_string()));
+    }
+    if let Some(protocol) = options.known_loss_protocol {
+        query.push(("known_loss_protocol", protocol.to_string()));
     }
     let mut request = client.get(url).query(&query);
     if let Some(token) = auth_token {
@@ -305,6 +359,7 @@ pub async fn doctor(
             max_chunks,
             max_bytes,
             proof_profile: None,
+            known_loss_protocol: None,
         },
         auth_token.as_deref(),
     )
@@ -348,6 +403,7 @@ pub async fn blob_info_scoped(
             max_chunks: Some(100_000),
             max_bytes: Some(256 * 1024 * 1024),
             proof_profile: None,
+            known_loss_protocol: None,
         },
         auth_token.as_deref(),
     )
@@ -463,6 +519,7 @@ pub(crate) async fn preflight_clone_with_policy_and_token(
                 return Ok(ClonePreflightEvidence {
                     credential_accepted: false,
                     snapshot_token: None,
+                    known_lost_blob_hashes: std::collections::HashSet::new(),
                 });
             }
             return Err(OakError::Server(
@@ -472,7 +529,7 @@ pub(crate) async fn preflight_clone_with_policy_and_token(
         }
     };
     let verification = clone_preflight_verification();
-    let snapshot_token = preflight_clone_with_policy_and_verification(
+    let (snapshot_token, known_lost_blob_hashes) = preflight_clone_with_policy_and_verification(
         remote,
         repo,
         shallow,
@@ -485,12 +542,14 @@ pub(crate) async fn preflight_clone_with_policy_and_token(
     Ok(ClonePreflightEvidence {
         credential_accepted,
         snapshot_token: Some(snapshot_token),
+        known_lost_blob_hashes,
     })
 }
 
 pub(crate) struct ClonePreflightEvidence {
     pub credential_accepted: bool,
     pub snapshot_token: Option<String>,
+    pub known_lost_blob_hashes: std::collections::HashSet<String>,
 }
 
 fn clone_preflight_verification() -> Verification {
@@ -575,7 +634,7 @@ async fn preflight_clone_with_policy_and_verification(
     paths: Option<&[String]>,
     policy: CloneIntegrityPolicy,
     proof: (Verification, Option<&str>),
-) -> Result<String> {
+) -> Result<(String, std::collections::HashSet<String>)> {
     let (verification, auth_token) = proof;
     let depth = shallow.then_some(1);
     let result = fetch_report(
@@ -590,6 +649,7 @@ async fn preflight_clone_with_policy_and_verification(
             max_chunks: None,
             max_bytes: None,
             proof_profile: Some("bounded_v1"),
+            known_loss_protocol: Some(oak_core::protocol::KNOWN_LOSS_PROTOCOL),
         },
         auth_token,
     )
@@ -620,7 +680,14 @@ async fn preflight_clone_with_policy_and_verification(
         )
     })?;
     if proves_complete_health(&report) {
-        return Ok(snapshot_token);
+        return Ok((snapshot_token, std::collections::HashSet::new()));
+    }
+    if let Some(hashes) = adjudicated_known_loss_hashes(&report)? {
+        output::warning(&format!(
+            "Server reports {} operator-adjudicated historical blob(s) as permanently unavailable; clone will preserve the history metadata and report omitted content",
+            hashes.len()
+        ));
+        return Ok((snapshot_token, hashes));
     }
     let budget_only = !report.healthy
         && report.status == "content_incomplete"
@@ -640,7 +707,7 @@ async fn preflight_clone_with_policy_and_verification(
         output::warning(
             "Clone integrity proof exhausted its bounded metadata budget; proceeding because --allow-unverified-integrity was explicitly supplied",
         );
-        return Ok(snapshot_token);
+        return Ok((snapshot_token, std::collections::HashSet::new()));
     }
     let first = report
         .findings
@@ -678,6 +745,56 @@ async fn preflight_clone_with_policy_and_verification(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_accepts_only_complete_operator_adjudicated_known_loss() {
+        let report: IntegrityReport = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "repo": "oak/oakspace",
+            "status": "content_incomplete",
+            "healthy": false,
+            "complete": true,
+            "truncated": false,
+            "verification": "metadata",
+            "proof_profile": "bounded_v1",
+            "known_loss_protocol": "report_v1",
+            "snapshot_token": "snapshot",
+            "scope": {"commit_count":1,"manifest_count":1,"blob_count":1,"chunk_count":0},
+            "findings": [{
+                "code": "known_lost_blob",
+                "blob_hash": "ab".repeat(32),
+                "recoverability": "operator_adjudicated_loss",
+                "detail": "legacy bytes unavailable"
+            }]
+        }))
+        .unwrap();
+
+        let hashes = adjudicated_known_loss_hashes(&report)
+            .expect("valid report")
+            .expect("known loss disposition");
+        assert_eq!(hashes, std::collections::HashSet::from(["ab".repeat(32)]));
+
+        let mut current_loss = report.clone();
+        current_loss.head_affected = true;
+        assert!(
+            adjudicated_known_loss_hashes(&current_loss).is_err(),
+            "report_v1 must never authorize an incomplete current checkout"
+        );
+
+        let mut mixed = report;
+        mixed.findings.push(IntegrityFinding {
+            code: "missing_chunk_object".to_string(),
+            commit_hash: None,
+            tree_hash: None,
+            manifest_hash: None,
+            blob_hash: None,
+            chunk_hash: Some("cd".repeat(32)),
+            affected: Vec::new(),
+            recoverability: "reupload".to_string(),
+            detail: "unexpected loss".to_string(),
+        });
+        assert!(adjudicated_known_loss_hashes(&mixed).is_err());
+    }
 
     async fn mount_bounded_clone_capability(server: &wiremock::MockServer) {
         use wiremock::matchers::{method, path};
