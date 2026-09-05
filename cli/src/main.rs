@@ -747,6 +747,10 @@ enum Commands {
     /// interactive prompt (cached in ~/.oak/feedback.json).
     #[command(alias = "feature-request")]
     Feedback {
+        /// Admin-only link/unlink; omit to submit feedback as before.
+        #[command(subcommand)]
+        action: Option<FeedbackCommands>,
+
         /// Feedback text to send
         #[arg(
             short = 'm',
@@ -1176,6 +1180,86 @@ enum CiCommands {
         run_id: u64,
 
         /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FeedbackCommands {
+    /// Link a feedback item to the branch (or commit) that addresses it.
+    ///
+    /// Admin-only: the server answers everyone else with a quiet 404, which
+    /// this reports as "not authorized (or unknown item)".
+    Link {
+        /// The feedback item: fb-165, 165, or its raw id.
+        #[arg(value_name = "ITEM")]
+        item: String,
+
+        /// Branch that addresses the item (default: the current branch).
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+
+        /// Repository as <org>/<repo> (default: the current checkout's repo)
+        #[arg(long, value_name = "ORG/REPO")]
+        repo: Option<String>,
+
+        /// Commit hash to record. On its own (no --branch) this files a
+        /// commit link instead of a branch link.
+        #[arg(long, value_name = "HASH")]
+        commit: Option<String>,
+
+        /// Server base URL (default: OAK_REMOTE, then the current repo's
+        /// remote, then https://oak.space)
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+
+        /// Emit a machine-readable JSON result
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove the link between a feedback item and a branch or commit.
+    ///
+    /// Name the link one of three ways: --link-id (exact, as printed by
+    /// `link --json`), --commit (matches commit-only *and* branch+commit
+    /// links), or --branch (default: the current branch). An ambiguous
+    /// match is never guessed at — it is reported with each candidate's link
+    /// id and the exact --link-id command that resolves it.
+    Unlink {
+        /// The feedback item: fb-165, 165, or its raw id.
+        #[arg(value_name = "ITEM")]
+        item: String,
+
+        /// The link's own id, as printed by `link --json` and by an
+        /// ambiguous unlink. Identifies the link outright.
+        #[arg(
+            long = "link-id",
+            value_name = "ID",
+            conflicts_with_all = ["branch", "commit"]
+        )]
+        link_id: Option<String>,
+
+        /// Commit hash to unlink. Matches commit-only links and
+        /// branch-plus-commit links alike.
+        #[arg(long, value_name = "HASH", conflicts_with = "branch")]
+        commit: Option<String>,
+
+        /// Branch to unlink (default: the current branch).
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+
+        /// Repository as <org>/<repo> (default: the current checkout's
+        /// repo). Narrows --branch/--commit matching; ignored by --link-id.
+        #[arg(long, value_name = "ORG/REPO")]
+        repo: Option<String>,
+
+        /// Server base URL (default: OAK_REMOTE, then the current repo's
+        /// remote, then https://oak.space)
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+
+        /// Emit a machine-readable JSON result
         #[arg(long)]
         json: bool,
     },
@@ -1638,7 +1722,16 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Merge { json, .. } => *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
         Commands::Push { json, .. } => *json,
-        Commands::Feedback { json, .. } => *json,
+        Commands::Feedback { json, action, .. } => {
+            *json
+                || matches!(
+                    action,
+                    Some(
+                        FeedbackCommands::Link { json: true, .. }
+                            | FeedbackCommands::Unlink { json: true, .. }
+                    )
+                )
+        }
         Commands::Doctor { json, .. }
         | Commands::Blob {
             action: BlobCommands::Info { json, .. },
@@ -3103,7 +3196,63 @@ fn main() {
 
         Commands::Open => commands::open::run(&cwd),
 
+        // `--remote`/`--json` are combined from both positions, so
+        // `oak feedback --json --remote X link fb-1` and
+        // `oak feedback link fb-1 --json --remote X` are identical.
         Commands::Feedback {
+            action:
+                Some(FeedbackCommands::Link {
+                    item,
+                    branch,
+                    repo,
+                    commit,
+                    remote,
+                    json,
+                }),
+            remote: parent_remote,
+            json: parent_json,
+            ..
+        } => rt.block_on(commands::feedback::link(
+            &cwd,
+            commands::feedback::FeedbackLinkOptions {
+                item,
+                branch,
+                repo,
+                commit,
+                remote: remote.or(parent_remote),
+                json: json || parent_json,
+            },
+        )),
+
+        Commands::Feedback {
+            action:
+                Some(FeedbackCommands::Unlink {
+                    item,
+                    link_id,
+                    commit,
+                    branch,
+                    repo,
+                    remote,
+                    json,
+                }),
+            remote: parent_remote,
+            json: parent_json,
+            ..
+        } => rt.block_on(commands::feedback::unlink(
+            &cwd,
+            commands::feedback::FeedbackUnlinkOptions {
+                item,
+                link_id,
+                commit,
+                branch,
+                repo,
+                remote: remote.or(parent_remote),
+                json: json || parent_json,
+            },
+        )),
+
+        Commands::Feedback {
+            action: None,
             message,
             file,
             email,

@@ -205,7 +205,57 @@ Zip archive of the tree.
 Open the project on the server in a browser.
 
 ### oak feedback [-m TEXT|--file FILE]
-Send feedback to the Oak team.
+Send feedback to the Oak team. Non-interactive callers must pass `-m` or
+`--file` (`-` for stdin); otherwise the command exits 2. The
+`feature-request` alias, optional attribution flags, and submit JSON
+`{"id", "ref", "status"}` remain unchanged.
+
+### oak feedback link ITEM / oak feedback unlink ITEM
+
+Admin-only manual links between a feedback item and a branch or commit.
+`ITEM` is `fb-165`, `165`, or its raw id.
+
+```bash
+oak feedback link fb-165                         # current repo and branch
+oak feedback link fb-165 --commit HASH            # commit-only link
+oak feedback link fb-165 --branch NAME --commit HASH
+oak feedback unlink fb-165 --link-id ID           # unambiguous row
+oak feedback unlink fb-165 --commit HASH
+oak feedback unlink fb-165 --branch NAME
+```
+
+- `--repo ORG/REPO` defaults to the current checkout's repository.
+- `link --commit` without `--branch` does not infer the current branch.
+- `unlink` accepts only one of `--link-id`, `--commit`, or `--branch`.
+  With no selector it uses the current branch. `--link-id` needs no repo;
+  commit matching includes branch-plus-commit links. Ambiguity deletes
+  nothing and lists exact link IDs to choose from.
+- `--remote URL` and `--json` work before or after `link`/`unlink`.
+  Child `--remote` takes precedence if both positions are supplied.
+- JSON schema v1 includes `status`, `feedback_id`, optional `feedback_ref`,
+  `link` (or `removed` and `removed_link_id`), and
+  `recommended_next_commands`. Unknown link fields and optional `source`
+  are preserved. A link's undo recommendation names its exact link ID.
+  Undo/relink recommendations and ambiguity commands retain the effective
+  remote, so an override cannot silently revert to the checkout origin.
+  Every argument is POSIX-shell quoted when needed; response-derived names
+  are data, never executable shell syntax. Parse-failure diagnostics do not
+  include response values (including serde type-error excerpts).
+
+Credentials are explicit `OAK_API_KEY`, then the login saved for the effective
+remote, never a checkout repository key or another server's login. Missing
+credentials fail before network access. URL userinfo, query, and fragment
+are stripped before lookup or network use; URL basic-auth is not supported.
+
+Number lookup requires the updated server's `GET /api/feedback?status=all`
+so spam-marked items remain addressable. Older servers rejecting that query
+fail clearly before any write; there is no incomplete default-list fallback.
+A raw item ID bypasses number lookup, but link/unlink still requires the
+deployed admin feedback-links API. This command does not activate rollout
+flags or prove that production has deployed that API.
+
+Exit codes follow feedback's narrow contract: 0 success, 1 server/network or
+ambiguity, 2 usage. Server failures remain on stderr (no success JSON).
 
 ### oak completions SHELL / oak upgrade [-f] [--canary]
 Shell completions; self-upgrade.
