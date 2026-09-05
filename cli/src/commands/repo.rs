@@ -358,6 +358,18 @@ pub async fn clone_repo_sparse_on_branch_with_policy(
     branch: Option<&str>,
     integrity_policy: super::integrity::CloneIntegrityPolicy,
 ) -> Result<()> {
+    // `--branch` means "switch to this working branch after clone". Main is
+    // intentionally server-only, so reject it before credentials, network,
+    // destination creation, or personal-branch initialization can happen.
+    // A read-only main snapshot can be added later as an explicit detached
+    // mode without changing this mutation-free preflight contract.
+    if branch == Some("main") {
+        return Err(OakError::InvalidArgument(
+            "`main` only exists on the server — omit `--branch main` to clone its current tree onto a fresh personal branch"
+                .to_string(),
+        ));
+    }
+
     let username = super::credentials::get_username_for_server(remote);
     let (owner, name) = resolve_clone_spec(remote, spec, username.as_deref())?;
 

@@ -64,6 +64,10 @@ bounded primary-chain scope.
   `git status --short`)
 - `--reconcile` — apply pending remote-merge branch reconciliation first
 
+Full JSON retains `changes` for compatibility and also separates
+`working_changes` (uncommitted, relative to current HEAD) from
+`branch_changes` (committed contribution, exact fork base to branch head).
+
 ### oak info [--json]
 Repo/branch metadata (org/repo link, remote, current branch).
 
@@ -166,6 +170,8 @@ Squash-merge into the parent, server-side, CI-gated. See
 
 ### oak push
 - `-f` — force: overwrite diverged remote history
+- `--json` — publish and emit the exact branch, pushed head, remote, review
+  URL, and next commands as one append-only result (regular checkouts)
 - `--repo ORG/REPO` (env `OAK_REPO`) — link a fresh repo on first push
   without the interactive org picker (repo is created if missing)
 - `-r URL` remote override (env `OAK_REMOTE`)

@@ -33,6 +33,8 @@ changes main.
 
 ```bash
 oak ci status             # CI state for the current branch head (what the gate checks)
+oak ci wait RUN_ID...     # wait read-only for those exact runs to finish
+oak ci wait RUN_ID --commit HASH --json  # also fail closed on head mismatch
 oak ci runs [--limit N]   # recent runs: id, branch, commit, status, duration
 oak ci logs RUN_ID        # step-by-step logs for a run
 oak ci rerun RUN_ID       # re-dispatch at the same branch/commit; prints new run id
@@ -44,6 +46,14 @@ All take `--json`.
 - `0` — CI concluded success (merge gate open)
 - `1` — concluded failure, or no runs found
 - `3` — still running (retry later)
+
+`oak ci wait` uses `0` for passed, `1` for a completed failure, and `3` for a
+timeout. It never dispatches or re-runs work. An absent requested run, a
+different returned run id, or a head mismatch fails closed as a server error
+(`6`). Its JSON names the requested run ids plus every observed run id and
+commit. Use `--timeout SECONDS` to bound all polling and response I/O; retry
+commands retain the supplied `--commit` fence. `--timeout 0` is a one-shot
+probe whose single request has a one-second I/O ceiling.
 
 `oak ci rerun` is for **infra flakes** — a run that failed for reasons
 unrelated to the code. If the code is wrong, fix it and push; a new head gets

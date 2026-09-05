@@ -65,6 +65,7 @@ oak diff --branch                 # the whole branch vs its fork point on main
 oak commit                        # local checkpoint (no message, never pushes)
 oak desc "add rate limiting"      # set the branch narrative
 oak push                          # publish the branch to the server
+oak push --json                   # publish with exact branch/head receipt
 oak merge --wait                  # squash-merge into main once CI passes
 ```
 
@@ -134,7 +135,7 @@ land it.** Pushing makes work reviewable; merging changes main.
 
 ## Rules for agents
 
-- Prefer `--json` on `status`, `diff`, `log`, `commit`, `merge`, `ci`,
+- Prefer `--json` on `status`, `diff`, `log`, `commit`, `push`, `merge`, `ci`,
   `finish`, `agent state`. Payloads include `recommended_next_commands` with
   exact invocations for the natural next step — run one of those instead of
   guessing flags. Full contract: [references/json-and-automation.md](references/json-and-automation.md).
@@ -156,8 +157,9 @@ land it.** Pushing makes work reviewable; merging changes main.
 
 `0` success · `1` generic failure · `2` usage · `3` repo locked ·
 `4` dirty working tree blocked the operation · `5` conflicts ·
-`6` network/server/auth. (`oak ci status`: `0` CI passed, `1` failed or no
-runs, `3` still running.)
+`6` network/server/auth. (`oak ci status`: `0` passed, `1` failed or no runs,
+`3` still running. `oak ci wait`: `0` passed, `1` failed, `3` timed out;
+an absent requested run or a head mismatch fails closed with `6`.)
 
 ## Reference files — read when the task needs them
 

@@ -8,7 +8,7 @@ use oak_core::{
     Repository, SqliteRepository,
 };
 use serde_json::Value;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const AGENT_STATE_SCHEMA_VERSION: i64 = 2;
@@ -325,6 +325,25 @@ fn link_remote(dir: &Path, server: &MockServer) {
         .unwrap();
 }
 
+fn credential_bearing_remote(server: &MockServer) -> String {
+    let with_userinfo =
+        server
+            .uri()
+            .replacen("http://", "http://QA_LEGACY_USER:QA_LEGACY_PASSWORD@", 1);
+    format!("{with_userinfo}/?access_token=QA_LEGACY_QUERY#QA_LEGACY_FRAGMENT")
+}
+
+fn assert_legacy_remote_secrets_absent(value: &str) {
+    for secret in [
+        "QA_LEGACY_USER",
+        "QA_LEGACY_PASSWORD",
+        "QA_LEGACY_QUERY",
+        "QA_LEGACY_FRAGMENT",
+    ] {
+        assert!(!value.contains(secret), "output leaked {secret}: {value}");
+    }
+}
+
 fn stored_remote(dir: &Path) -> Option<String> {
     SqliteRepository::open(&dir.join(".oak/oak.db"))
         .unwrap()
@@ -397,6 +416,79 @@ fn status_json_contains_expected_fields_and_full_description() {
     assert!(changes
         .iter()
         .any(|c| c["path"] == "new.txt" && c["status"] == "added"));
+
+    // The append-only `changes` alias remains, while the authoritative sets
+    // distinguish uncommitted work from the committed branch contribution.
+    assert_eq!(json["working_changes"]["base"], json["head"]);
+    assert_eq!(json["working_changes"]["changes"], json["changes"]);
+    let branch_changes = json["branch_changes"]["changes"].as_array().unwrap();
+    assert!(branch_changes
+        .iter()
+        .any(|change| change["path"] == "tracked.txt" && change["status"] == "added"));
+    assert!(!branch_changes
+        .iter()
+        .any(|change| change["path"] == "new.txt"));
+    assert_eq!(json["branch_changes"]["head"], json["head"]);
+}
+
+#[test]
+fn status_json_labels_committed_changes_with_the_exact_fork_and_head() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    std::fs::write(dir.join("tracked.txt"), "committed branch work\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let json = json_stdout(&oak(dir, &["status", "--json"]));
+
+    assert_eq!(json["branch_changes"]["base"], base.as_str());
+    assert_eq!(json["branch_changes"]["head"], json["head"]);
+    assert!(json["working_changes"]["changes"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(json["branch_changes"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|change| change["path"] == "tracked.txt" && change["status"] == "modified"));
+}
+
+#[test]
+fn status_json_keeps_working_status_when_branch_base_is_not_hydrated() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let base = seed_local_main_from_current_head(dir);
+    std::fs::write(dir.join("tracked.txt"), "committed branch work\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("new.txt"), "uncommitted work\n").unwrap();
+
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let base_commit = repo.get_commit(&base).unwrap().unwrap();
+    drop(repo);
+    rusqlite::Connection::open(dir.join(".oak/oak.db"))
+        .unwrap()
+        .execute(
+            "UPDATE trees SET content = X'00' WHERE hash = ?1",
+            rusqlite::params![base_commit.manifest_hash.as_str()],
+        )
+        .unwrap();
+
+    let json = json_stdout(&oak(dir, &["status", "--json"]));
+
+    assert!(json["working_changes"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|change| change["path"] == "new.txt"));
+    assert!(json["branch_changes"]["changes"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(json["branch_changes"]["caveats"][0]
+        .as_str()
+        .unwrap()
+        .contains("unavailable"));
 }
 
 #[test]
@@ -1066,11 +1158,14 @@ async fn agent_state_refresh_uses_remote_branch_head_for_push_state() {
     repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
     repo.set_metadata(MetadataKey::RepoName, "agent-json")
         .unwrap();
-    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+    repo.set_metadata(MetadataKey::RemoteUrl, &credential_bearing_remote(&server))
+        .unwrap();
+    repo.set_metadata(MetadataKey::ApiKey, "refresh-bearer-token")
         .unwrap();
 
     Mock::given(method("GET"))
         .and(path("/api/oak/agent-json"))
+        .and(header("authorization", "Bearer refresh-bearer-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "head": head,
             "name": "agent-json",
@@ -1081,13 +1176,15 @@ async fn agent_state_refresh_uses_remote_branch_head_for_push_state() {
         .await;
     Mock::given(method("GET"))
         .and(path(format!("/api/oak/agent-json/branches/{branch}")))
+        .and(header("authorization", "Bearer refresh-bearer-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "head": head
         })))
         .mount(&server)
         .await;
 
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json", "--refresh"]));
+    let output = oak(dir, &["agent", "state", "--json", "--refresh"]);
+    let json = json_stdout(&output);
 
     assert_eq!(json["schema_version"], AGENT_STATE_SCHEMA_VERSION);
     assert_eq!(json["current_branch_pushed_head"], head);
@@ -1097,6 +1194,20 @@ async fn agent_state_refresh_uses_remote_branch_head_for_push_state() {
     assert_eq!(json["refresh_errors"].as_array().unwrap().len(), 0);
     assert_eq!(json["needs_push"], false);
     assert_eq!(json["unpushed_commit_count"], 0);
+    assert_eq!(json["remote_url"], server.uri());
+    assert_legacy_remote_secrets_absent(&stdout(&output));
+    assert_legacy_remote_secrets_absent(&stderr(&output));
+    let receipt = std::fs::read_to_string(dir.join(".oak/LAST_PUSHED_HEAD.json")).unwrap();
+    assert_legacy_remote_secrets_absent(&receipt);
+    assert_eq!(
+        serde_json::from_str::<Value>(&receipt).unwrap()["remote"],
+        server.uri()
+    );
+    assert_eq!(stored_remote(dir).as_deref(), Some(server.uri().as_str()));
+    for request in server.received_requests().await.unwrap() {
+        assert_eq!(request.url.query(), None);
+        assert_legacy_remote_secrets_absent(request.url.as_str());
+    }
     assert!(!json["recommended_next_commands"]
         .as_array()
         .unwrap()
@@ -1116,21 +1227,26 @@ async fn agent_state_refresh_degrades_when_remote_errors() {
     repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
     repo.set_metadata(MetadataKey::RepoName, "agent-json")
         .unwrap();
-    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+    repo.set_metadata(MetadataKey::RemoteUrl, &credential_bearing_remote(&server))
+        .unwrap();
+    repo.set_metadata(MetadataKey::ApiKey, "refresh-bearer-token")
         .unwrap();
 
     Mock::given(method("GET"))
         .and(path("/api/oak/agent-json"))
+        .and(header("authorization", "Bearer refresh-bearer-token"))
         .respond_with(ResponseTemplate::new(503).set_body_string("down"))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path(format!("/api/oak/agent-json/branches/{branch}")))
+        .and(header("authorization", "Bearer refresh-bearer-token"))
         .respond_with(ResponseTemplate::new(503).set_body_string("down"))
         .mount(&server)
         .await;
 
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json", "--refresh"]));
+    let output = oak(dir, &["agent", "state", "--json", "--refresh"]);
+    let json = json_stdout(&output);
 
     assert_eq!(json["schema_version"], AGENT_STATE_SCHEMA_VERSION);
     assert_eq!(json["context"], "checkout");
@@ -1145,6 +1261,82 @@ async fn agent_state_refresh_degrades_when_remote_errors() {
     assert!(errors
         .iter()
         .any(|e| e.as_str().unwrap().contains("current_branch_pushed_head")));
+    assert_eq!(json["remote_url"], server.uri());
+    assert_legacy_remote_secrets_absent(&stdout(&output));
+    assert_legacy_remote_secrets_absent(&stderr(&output));
+    assert!(!dir.join(".oak/LAST_PUSHED_HEAD.json").exists());
+    assert_eq!(stored_remote(dir).as_deref(), Some(server.uri().as_str()));
+    for request in server.received_requests().await.unwrap() {
+        assert_eq!(request.url.query(), None);
+        assert_legacy_remote_secrets_absent(request.url.as_str());
+    }
+}
+
+#[tokio::test]
+async fn agent_state_refresh_persists_sanitized_deleted_branch_tombstone() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let branch = current_branch(dir);
+    let head = seed_local_main_from_current_head(dir).to_string();
+    let server = MockServer::start().await;
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "agent-json")
+        .unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, &credential_bearing_remote(&server))
+        .unwrap();
+    repo.set_metadata(MetadataKey::ApiKey, "refresh-bearer-token")
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/agent-json"))
+        .and(header("authorization", "Bearer refresh-bearer-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": head,
+            "name": "agent-json",
+            "is_public": true,
+            "owner": "oak"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/oak/agent-json/branches/{branch}")))
+        .and(header("authorization", "Bearer refresh-bearer-token"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let refreshed = oak(dir, &["agent", "state", "--json", "--refresh"]);
+    let refreshed_json = json_stdout(&refreshed);
+    assert_eq!(refreshed_json["needs_push"], true);
+    assert_eq!(refreshed_json["remote_url"], server.uri());
+    assert_legacy_remote_secrets_absent(&stdout(&refreshed));
+    assert_legacy_remote_secrets_absent(&stderr(&refreshed));
+
+    let receipt = std::fs::read_to_string(dir.join(".oak/LAST_PUSHED_HEAD.json")).unwrap();
+    assert_legacy_remote_secrets_absent(&receipt);
+    let receipt_json: Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(receipt_json["remote"], server.uri());
+    assert_eq!(receipt_json["head"], Value::Null);
+    assert_eq!(receipt_json["source"], "remote_refresh_cache");
+    assert_eq!(stored_remote(dir).as_deref(), Some(server.uri().as_str()));
+    for request in server.received_requests().await.unwrap() {
+        assert_eq!(request.url.query(), None);
+        assert_legacy_remote_secrets_absent(request.url.as_str());
+    }
+
+    let offline = oak(dir, &["agent", "state", "--json"]);
+    let offline_json = json_stdout(&offline);
+    assert_eq!(offline_json["needs_push"], true);
+    assert_eq!(
+        offline_json["current_branch_push_source"],
+        "remote_refresh_cache"
+    );
+    assert_eq!(offline_json["remote_url"], server.uri());
+    assert_legacy_remote_secrets_absent(&stdout(&offline));
+    assert_legacy_remote_secrets_absent(&stderr(&offline));
 }
 
 #[test]

@@ -4,6 +4,7 @@ use std::path::Path;
 
 use oak_core::{BranchStatus, MetadataKey, Result, SqliteRepository};
 use serde::Deserialize;
+use serde::Serialize;
 
 use crate::agent_action::{self, AgentActionContext, AgentActionState, RemoteFreshnessInput};
 use crate::commands;
@@ -15,6 +16,96 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const AGENT_STATE_SCHEMA_VERSION: u32 = 2;
 /// Compact agent-state JSON remains v1 because it never emitted `can_finish`.
 pub const AGENT_STATE_COMPACT_SCHEMA_VERSION: u32 = 1;
+const CHECKOUT_PUSH_RECEIPT_FILE: &str = "LAST_PUSHED_HEAD.json";
+
+#[derive(Serialize, Deserialize)]
+struct CheckoutPushReceipt {
+    schema_version: u32,
+    remote: String,
+    owner: String,
+    repo: String,
+    branch: String,
+    head: Option<String>,
+    source: String,
+}
+
+struct CheckoutPushObservation {
+    head: Option<String>,
+    source: String,
+}
+
+/// Remember the exact branch/head accepted by a successful push. This is a
+/// local receipt, not a claim that the remote can never move afterward;
+/// `agent state --refresh` remains the authoritative remote check.
+pub(crate) fn record_checkout_push_success(
+    oak_dir: &Path,
+    remote: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    head: &str,
+) -> Result<()> {
+    record_checkout_remote_observation(
+        oak_dir,
+        remote,
+        owner,
+        repo,
+        branch,
+        Some(head),
+        "local_push_receipt",
+    )
+}
+
+fn record_checkout_remote_observation(
+    oak_dir: &Path,
+    remote: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    head: Option<&str>,
+    source: &str,
+) -> Result<()> {
+    let remote = commands::push::normalize_remote_url(remote).ok_or_else(|| {
+        oak_core::OakError::InvalidArgument(
+            "cannot persist pushed-head receipt for an invalid remote URL".to_string(),
+        )
+    })?;
+    let bytes = serde_json::to_vec(&CheckoutPushReceipt {
+        schema_version: 2,
+        remote,
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        branch: branch.to_string(),
+        head: head.map(ToString::to_string),
+        source: source.to_string(),
+    })
+    .map_err(|error| oak_core::OakError::Database(error.to_string()))?;
+    crate::atomic_file::write_atomic(&oak_dir.join(CHECKOUT_PUSH_RECEIPT_FILE), bytes)
+}
+
+fn load_checkout_push_receipt(
+    oak_dir: &Path,
+    remote: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Option<CheckoutPushObservation> {
+    let bytes = std::fs::read(oak_dir.join(CHECKOUT_PUSH_RECEIPT_FILE)).ok()?;
+    let receipt: CheckoutPushReceipt = serde_json::from_slice(&bytes).ok()?;
+    let source = match receipt.source.as_str() {
+        "local_push_receipt" | "remote_refresh_cache" => receipt.source,
+        _ => return None,
+    };
+    (receipt.schema_version == 2
+        && receipt.remote == remote
+        && receipt.owner == owner
+        && receipt.repo == repo
+        && receipt.branch == branch)
+        .then_some(CheckoutPushObservation {
+            head: receipt.head,
+            source,
+        })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkContext {
@@ -46,6 +137,7 @@ pub struct AgentWorkState {
     pub remote_parent_fetched_at: Option<String>,
     pub current_branch_pushed_head: Option<String>,
     pub current_branch_push_checked: bool,
+    pub current_branch_push_source: Option<String>,
     pub refresh_requested: bool,
     pub refresh_supported: bool,
     pub refresh_errors: Vec<String>,
@@ -80,6 +172,7 @@ impl From<AgentWorkState> for output::AgentStateJson {
             remote_parent_fetched_at: state.remote_parent_fetched_at,
             current_branch_pushed_head: state.current_branch_pushed_head,
             current_branch_push_checked: state.current_branch_push_checked,
+            current_branch_push_source: state.current_branch_push_source,
             refresh_requested: state.refresh_requested,
             refresh_supported: state.refresh_supported,
             refresh_errors: state.refresh_errors,
@@ -148,8 +241,32 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         .transpose()?
         .flatten();
     let mut remote_parent_head = None;
-    let mut current_branch_pushed_head = None;
+    let repo_owner = repo.get_metadata(MetadataKey::RepoOwner)?;
+    let repo_name = repo.get_metadata(MetadataKey::RepoName)?;
+    let stored_remote = repo.get_metadata(MetadataKey::RemoteUrl)?;
+    let receipt_remote = stored_remote
+        .as_deref()
+        .and_then(commands::push::normalize_remote_url);
+    if refresh {
+        if let (Some(stored), Some(normalized)) =
+            (stored_remote.as_deref(), receipt_remote.as_deref())
+        {
+            if stored != normalized {
+                repo.set_metadata(MetadataKey::RemoteUrl, normalized)?;
+            }
+        }
+    }
+    let receipt = branch_name
+        .as_deref()
+        .zip(receipt_remote.as_deref())
+        .zip(repo_owner.as_deref())
+        .zip(repo_name.as_deref())
+        .and_then(|(((branch, remote), owner), repo_name)| {
+            load_checkout_push_receipt(&ctx.oak_dir, remote, owner, repo_name, branch)
+        });
+    let mut current_branch_pushed_head = receipt.as_ref().and_then(|receipt| receipt.head.clone());
     let mut current_branch_push_checked = false;
+    let mut current_branch_push_source = receipt.map(|receipt| receipt.source);
     let mut refresh_errors = Vec::new();
     if refresh {
         if branch
@@ -158,9 +275,12 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
             .is_some_and(|parent| parent == oak_core::DEFAULT_BRANCH)
         {
             output::begin_capture();
-            let fetched =
-                commands::sync::fetch_parent_from_server(repo.as_ref(), oak_core::DEFAULT_BRANCH)
-                    .await;
+            let fetched = commands::sync::fetch_parent_from_server_with_remote(
+                repo.as_ref(),
+                oak_core::DEFAULT_BRANCH,
+                receipt_remote.as_deref(),
+            )
+            .await;
             let _captured = output::end_capture();
             match fetched {
                 Ok(head) => remote_parent_head = head.map(|h| h.to_string()),
@@ -169,19 +289,18 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         }
 
         if let (Some(remote), Some(owner), Some(repo_name), Some(branch_name)) = (
-            repo.get_metadata(MetadataKey::RemoteUrl)?,
-            repo.get_metadata(MetadataKey::RepoOwner)?,
-            repo.get_metadata(MetadataKey::RepoName)?,
+            receipt_remote.as_deref(),
+            repo_owner.as_deref(),
+            repo_name.as_deref(),
             branch_name.as_deref(),
         ) {
-            let remote = remote.trim_end_matches('/').to_string();
             let token = commands::credentials::effective_token(
-                &remote,
+                remote,
                 repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
             );
             let fetched = commands::push::fetch_remote_branch_head(
                 &crate::http::api_client(),
-                &remote,
+                remote,
                 &format!("{owner}/{repo_name}"),
                 branch_name,
                 token.as_deref(),
@@ -191,6 +310,22 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
                 Ok(head) => {
                     current_branch_push_checked = true;
                     current_branch_pushed_head = head.map(|h| h.to_string());
+                    current_branch_push_source = Some("remote_refresh".to_string());
+                    if let Err(error) = record_checkout_remote_observation(
+                        &ctx.oak_dir,
+                        remote,
+                        owner,
+                        repo_name,
+                        branch_name,
+                        current_branch_pushed_head.as_deref(),
+                        "remote_refresh_cache",
+                    ) {
+                        // A stale positive receipt must never survive an
+                        // authoritative contradiction merely because its
+                        // replacement could not be persisted.
+                        let _ = std::fs::remove_file(ctx.oak_dir.join(CHECKOUT_PUSH_RECEIPT_FILE));
+                        refresh_errors.push(format!("current_branch_pushed_head_cache: {error}"));
+                    }
                 }
                 Err(err) => {
                     current_branch_push_checked = false;
@@ -199,9 +334,7 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
             }
         }
     }
-    let repo_owner = repo.get_metadata(MetadataKey::RepoOwner)?;
-    let repo_name = repo.get_metadata(MetadataKey::RepoName)?;
-    let remote_url = repo.get_metadata(MetadataKey::RemoteUrl)?;
+    let remote_url = receipt_remote;
     let remote_configured = repo_owner.is_some() && repo_name.is_some() && remote_url.is_some();
     let remote_auth_configured = remote_url
         .as_deref()
@@ -214,9 +347,9 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         local_work_commit_count,
         local_head.as_deref(),
         current_branch_pushed_head.as_deref(),
-        current_branch_push_checked,
+        current_branch_push_checked || current_branch_push_source.is_some(),
     )?;
-    let needs_push = if current_branch_push_checked {
+    let needs_push = if current_branch_push_checked || current_branch_push_source.is_some() {
         match (local_head.as_deref(), current_branch_pushed_head.as_deref()) {
             (Some(local), Some(pushed)) => local != pushed,
             (Some(_), None) => local_work_commit_count > 0,
@@ -299,6 +432,7 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         remote_parent_fetched_at,
         current_branch_pushed_head,
         current_branch_push_checked,
+        current_branch_push_source,
         refresh_requested: refresh,
         refresh_supported: true,
         refresh_errors,
@@ -392,6 +526,7 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
         remote_parent_fetched_at: None,
         current_branch_pushed_head: None,
         current_branch_push_checked: false,
+        current_branch_push_source: None,
         refresh_requested: refresh,
         refresh_supported: false,
         refresh_errors,

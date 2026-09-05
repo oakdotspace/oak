@@ -420,7 +420,26 @@ impl CiClient {
             .text()
             .await
             .map_err(|e| OakError::Http(e.to_string()))?;
-        parse_json_lenient(&body)
+        let value: serde_json::Value = parse_json_lenient(&body)?;
+        let mut run: CiRun = serde_json::from_value(value.clone()).map_err(|error| {
+            OakError::Server(format!(
+                "could not parse the CI dispatch response as JSON: {error}"
+            ))
+        })?;
+        // oak.space returns the ids created by a manual trigger as
+        // `{ "run_ids": [...] }`, while older/self-hosted servers returned
+        // `{ "id": ... }` (or a complete run). Preserve both wire shapes.
+        // A workflow-filtered rerun creates one run, so its first id is the
+        // authoritative handle the caller can immediately follow.
+        if run.id == 0 {
+            run.id = value
+                .get("run_ids")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|ids| ids.first())
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+        }
+        Ok(run)
     }
 
     /// The most recent run for `commit`, if any. The list endpoint has no
@@ -467,6 +486,27 @@ struct RerunJson<'a> {
     schema_version: u32,
     rerun_of: u64,
     run: &'a CiRun,
+    recommended_next_commands: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct WaitObservation<'a> {
+    requested_run_id: u64,
+    observed_run_id: u64,
+    observed_commit: &'a str,
+    state: &'a str,
+    run: &'a CiRun,
+}
+
+#[derive(Serialize)]
+struct WaitJson<'a> {
+    schema_version: u32,
+    requested_run_ids: &'a [u64],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_commit: Option<&'a str>,
+    /// "success" | "failure" | "timeout"
+    state: &'a str,
+    observations: Vec<WaitObservation<'a>>,
     recommended_next_commands: Vec<String>,
 }
 
@@ -668,6 +708,166 @@ pub async fn rerun(path: &Path, run_id: u64, json: bool) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Wait for one or more exact run ids to reach a terminal state. A supplied
+/// commit is an additional fence: observing any run at a different commit
+/// fails closed before the command reports a gate result.
+pub async fn wait(
+    path: &Path,
+    requested_run_ids: &[u64],
+    expected_commit: Option<&str>,
+    timeout: std::time::Duration,
+    json: bool,
+) -> Result<i32> {
+    if requested_run_ids.is_empty() {
+        return Err(OakError::InvalidArgument(
+            "oak ci wait requires at least one run id".to_string(),
+        ));
+    }
+    if requested_run_ids.contains(&0) {
+        return Err(OakError::InvalidArgument(
+            "oak ci wait requires non-zero run ids".to_string(),
+        ));
+    }
+
+    let api = CiClient::from_repo(path)?;
+    let started = tokio::time::Instant::now();
+    let poll_once = timeout.is_zero();
+    // A zero timeout is the documented one-shot probe. Give that single
+    // request a small, finite I/O budget so an immediately available result
+    // can still be observed without allowing a stalled peer to hang forever.
+    let deadline = started
+        + if poll_once {
+            std::time::Duration::from_secs(1)
+        } else {
+            timeout
+        };
+    let mut observed = std::collections::BTreeMap::<u64, CiRun>::new();
+
+    loop {
+        let mut request_timed_out = false;
+        for requested in requested_run_ids {
+            if observed
+                .get(requested)
+                .is_some_and(|run| run.gate_state() != CiGateState::Running)
+            {
+                continue;
+            }
+            let run = match tokio::time::timeout_at(deadline, api.get_run(*requested)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    request_timed_out = true;
+                    break;
+                }
+            };
+            if run.id != *requested {
+                return Err(OakError::Server(format!(
+                    "CI wait requested run #{requested}, but the server returned run #{}; refusing to follow a different run",
+                    run.id
+                )));
+            }
+            if let Some(expected) = expected_commit {
+                if run.commit_hash != expected {
+                    return Err(OakError::Server(format!(
+                        "CI wait requested commit {expected} for run #{requested}, but the server reported commit {}; refusing a stale or unrelated result",
+                        run.commit_hash
+                    )));
+                }
+            }
+            observed.insert(*requested, run);
+        }
+
+        let any_failure = observed
+            .values()
+            .any(|run| run.gate_state() == CiGateState::Failure);
+        let all_terminal = requested_run_ids.iter().all(|id| {
+            observed
+                .get(id)
+                .is_some_and(|run| run.gate_state() != CiGateState::Running)
+        });
+        let timed_out = !all_terminal
+            && (request_timed_out || poll_once || tokio::time::Instant::now() >= deadline);
+        if all_terminal || timed_out {
+            let state = if timed_out {
+                "timeout"
+            } else if any_failure {
+                "failure"
+            } else {
+                "success"
+            };
+            let exit = if timed_out {
+                CiGateState::Running.exit_code()
+            } else if any_failure {
+                CiGateState::Failure.exit_code()
+            } else {
+                CiGateState::Success.exit_code()
+            };
+            let observations = requested_run_ids
+                .iter()
+                .filter_map(|requested| {
+                    observed.get(requested).map(|run| WaitObservation {
+                        requested_run_id: *requested,
+                        observed_run_id: run.id,
+                        observed_commit: &run.commit_hash,
+                        state: run.gate_state().as_str(),
+                        run,
+                    })
+                })
+                .collect();
+            let recommended_next_commands = match state {
+                "success" => vec!["oak merge".to_string()],
+                "failure" => observed
+                    .values()
+                    .filter(|run| run.gate_state() == CiGateState::Failure)
+                    .map(|run| format!("oak ci logs {}", run.id))
+                    .collect(),
+                _ => {
+                    let mut command = format!(
+                        "oak ci wait {}",
+                        requested_run_ids
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
+                    if let Some(commit) = expected_commit {
+                        command.push_str(&format!(" --commit {commit}"));
+                    }
+                    if json {
+                        command.push_str(" --json");
+                    }
+                    vec![command]
+                }
+            };
+
+            if json {
+                output::print_json(&WaitJson {
+                    schema_version: SCHEMA_VERSION,
+                    requested_run_ids,
+                    expected_commit,
+                    state,
+                    observations,
+                    recommended_next_commands,
+                })?;
+            } else {
+                for run in observed.values() {
+                    output::print_line(&run.summary_line());
+                }
+                match state {
+                    "success" => output::success("All requested CI runs passed."),
+                    "failure" => output::error("One or more requested CI runs failed."),
+                    _ => output::warning("Timed out while requested CI runs were still running."),
+                }
+            }
+            return Ok(exit);
+        }
+
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1)),
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]

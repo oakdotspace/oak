@@ -470,6 +470,10 @@ enum Commands {
         /// agent pushes (no TTY) link a fresh repo on first push.
         #[arg(long = "repo", value_name = "ORG/REPO", env = "OAK_REPO")]
         repo: Option<String>,
+
+        /// Emit one machine-readable result after publication succeeds.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Bring the local clone fully up to date: fetch new commits on the
@@ -1133,6 +1137,27 @@ enum CiCommands {
         json: bool,
     },
 
+    /// Wait for exact CI run ids to reach terminal states without mutating
+    /// repository or CI state.
+    Wait {
+        /// Run ids to wait for (from `oak ci runs`, `status`, or `rerun`).
+        #[arg(required = true, num_args = 1..)]
+        run_ids: Vec<u64>,
+
+        /// Require every observed run to belong to this exact commit hash.
+        #[arg(long, value_name = "HASH")]
+        commit: Option<String>,
+
+        /// Maximum number of seconds to wait; zero performs one poll with a
+        /// one-second network-I/O ceiling.
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Show a run's step-by-step logs.
     Logs {
         /// Run id (from `oak ci runs` / `oak ci status`).
@@ -1612,6 +1637,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Close { json, .. } => *json,
         Commands::Merge { json, .. } => *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
+        Commands::Push { json, .. } => *json,
         Commands::Feedback { json, .. } => *json,
         Commands::Doctor { json, .. }
         | Commands::Blob {
@@ -1621,6 +1647,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
             action,
             CiCommands::Runs { json: true, .. }
                 | CiCommands::Status { json: true }
+                | CiCommands::Wait { json: true, .. }
                 | CiCommands::Logs { json: true, .. }
                 | CiCommands::Rerun { json: true, .. }
         ),
@@ -1665,6 +1692,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Close { json: true, .. }
         | Commands::Commit { json: true, .. }
         | Commands::Finish { json: true, .. }
+        | Commands::Push { json: true, .. }
         | Commands::Doctor { json: true, .. }
         | Commands::Blob {
             action: BlobCommands::Info { json: true, .. },
@@ -1682,6 +1710,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
             action,
             CiCommands::Runs { json: true, .. }
                 | CiCommands::Status { json: true }
+                | CiCommands::Wait { json: true, .. }
                 | CiCommands::Logs { json: true, .. }
                 | CiCommands::Rerun { json: true, .. }
         ),
@@ -2688,19 +2717,36 @@ fn main() {
             remote,
             force,
             repo,
+            json,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 // Inside a mount, route to mount push. The mount config
                 // already knows the owner/repo/remote, so `remote`, `force`,
                 // and `repo` flags from the top-level are ignored here.
-                rt.block_on(commands::mount::push(&dest))
+                if json {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak push --json` is not supported inside mounts yet; use `oak finish --json` for a structured mount publication result"
+                            .to_string(),
+                    ))
+                } else {
+                    rt.block_on(commands::mount::push(&dest))
+                }
             } else {
-                rt.block_on(commands::push::run(
-                    &cwd,
-                    remote.as_deref(),
-                    force,
-                    repo.as_deref(),
-                ))
+                if json {
+                    rt.block_on(commands::push::run_json(
+                        &cwd,
+                        remote.as_deref(),
+                        force,
+                        repo.as_deref(),
+                    ))
+                } else {
+                    rt.block_on(commands::push::run(
+                        &cwd,
+                        remote.as_deref(),
+                        force,
+                        repo.as_deref(),
+                    ))
+                }
             }
         }
 
@@ -2941,6 +2987,22 @@ fn main() {
                 // can branch without parsing output.
                 Ok(0) => Ok(()),
                 // Checked exit: report any recorded stdout loss first.
+                Ok(code) => output::exit_process(code),
+                Err(e) => Err(e),
+            },
+            CiCommands::Wait {
+                run_ids,
+                commit,
+                timeout,
+                json,
+            } => match rt.block_on(commands::ci::wait(
+                &cwd,
+                &run_ids,
+                commit.as_deref(),
+                std::time::Duration::from_secs(timeout),
+                json,
+            )) {
+                Ok(0) => Ok(()),
                 Ok(code) => output::exit_process(code),
                 Err(e) => Err(e),
             },
@@ -3485,7 +3547,7 @@ fn print_help() {
     print_cmd("whoami", "[-r URL]", "Show the logged-in username", BLUE);
     print_cmd(
         "push",
-        "[-r URL] [-f] [--repo ORG/REPO]",
+        "[-r URL] [-f] [--repo ORG/REPO] [--json]",
         "Push commits to the remote",
         BLUE,
     );
@@ -3510,12 +3572,13 @@ fn print_help() {
     );
     print_cmd(
         "ci",
-        "runs|status|logs|rerun [--json]",
+        "runs|status|wait|logs|rerun [--json]",
         "Inspect and re-run server CI (the merge gate)",
         BLUE,
     );
     print_sub("runs [--limit N]", "List recent CI runs");
     print_sub("status", "CI state for the current branch head");
+    print_sub("wait RUN_ID...", "Wait for exact runs to finish");
     print_sub("logs RUN_ID", "Show a run's step logs");
     print_sub("rerun RUN_ID", "Re-dispatch a run (infra flakes)");
 

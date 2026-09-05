@@ -5059,6 +5059,18 @@ pub(crate) fn branch_fork_base_manifest(
     branch: &str,
     against: &str,
 ) -> Result<(Manifest, Vec<String>)> {
+    let (_, manifest, caveats) = branch_fork_base_snapshot(repo, branch, against)?;
+    Ok((manifest, caveats))
+}
+
+/// Exact fork-point identity plus its manifest. Status JSON uses this to
+/// label committed branch changes with the same base as contribution diff,
+/// rather than inventing a second fork-point algorithm.
+pub(crate) fn branch_fork_base_snapshot(
+    repo: &dyn Repository,
+    branch: &str,
+    against: &str,
+) -> Result<(Option<Hash>, Manifest, Vec<String>)> {
     let comparison = branch_comparison(repo, branch, against)?;
     match comparison.fork_point.as_ref() {
         Some(fork) => {
@@ -5077,14 +5089,18 @@ pub(crate) fn branch_fork_base_manifest(
             } else {
                 Vec::new()
             };
-            Ok((manifest_for_head(repo, Some(fork))?, caveats))
+            Ok((
+                Some(fork.clone()),
+                manifest_for_head(repo, Some(fork))?,
+                caveats,
+            ))
         }
         None => {
             let mut caveats = comparison.caveats.clone();
             caveats.push(format!(
                 "Fork point between branch '{branch}' and '{against}' was unavailable; compared against the empty tree."
             ));
-            Ok((Manifest::empty(), caveats))
+            Ok((None, Manifest::empty(), caveats))
         }
     }
 }

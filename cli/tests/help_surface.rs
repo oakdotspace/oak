@@ -41,3 +41,26 @@ fn clone_help_describes_selected_branch_and_narrowed_scope() {
         "{help}"
     );
 }
+
+#[test]
+fn agent_review_contract_flags_are_discoverable() {
+    let ci = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["ci", "wait", "--help"])
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .expect("run ci wait help");
+    assert!(ci.status.success());
+    let ci = String::from_utf8(ci.stdout).unwrap();
+    assert!(ci.contains("--commit <HASH>"), "{ci}");
+    assert!(ci.contains("--timeout <TIMEOUT>"), "{ci}");
+    assert!(ci.contains("--json"), "{ci}");
+
+    let push = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["push", "--help"])
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .expect("run push help");
+    assert!(push.status.success());
+    let push = String::from_utf8(push.stdout).unwrap();
+    assert!(push.contains("--json"), "{push}");
+}

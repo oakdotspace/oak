@@ -41,7 +41,22 @@ pub(crate) struct ResolvedPushRemote {
 
 pub fn normalize_remote_url(remote: &str) -> Option<String> {
     let remote = remote.trim().trim_end_matches('/');
-    (!remote.is_empty()).then(|| remote.to_string())
+    if remote.is_empty() {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(remote).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    // Remote identity and every public rendering are origin-like, never a
+    // credential container. Bearer credentials have their own store; URL
+    // userinfo, query strings and fragments must not reach receipts, JSON or
+    // logs (and are not meaningful parts of an Oak API base URL).
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.as_str().trim_end_matches('/').to_string())
 }
 
 pub fn env_remote_override() -> Option<String> {
@@ -3248,6 +3263,41 @@ fn push_success(msg: &str) {
     }
 }
 
+#[derive(Debug, serde::Serialize)]
+struct PushJson {
+    schema_version: u32,
+    pushed: bool,
+    published: bool,
+    remote_contacted: bool,
+    remote: String,
+    repo: String,
+    branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pushed_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_branch_pushed_head: Option<String>,
+    current_branch_push_checked: bool,
+    review_url: String,
+    recommended_next_commands: Vec<String>,
+}
+
+#[derive(Debug)]
+struct PushCommandOutcome {
+    remote: String,
+    repo: String,
+    owner: String,
+    repo_name: String,
+    branch: String,
+    published: bool,
+    current_branch_pushed_head: Option<String>,
+}
+
+#[derive(Debug)]
+struct EndpointPushOutcome {
+    published: bool,
+    current_branch_pushed_head: Option<Hash>,
+}
+
 /// Push commits to remote server. When the remote answers with a redirect
 /// to a trusted Oak host (the old origin has moved), the repo's stored
 /// remote is updated and the push retried once against the new origin —
@@ -3260,7 +3310,56 @@ pub async fn run(
     repo_spec: Option<&str>,
 ) -> Result<()> {
     let remote = resolve_push_remote(path, remote_url)?;
-    run_resolved(path, &remote.url, remote.persist, force, repo_spec).await
+    run_resolved_with_outcome(path, &remote.url, remote.persist, force, repo_spec).await?;
+    Ok(())
+}
+
+/// Structured wrapper over the ordinary push protocol. The protocol and
+/// old-server compatibility remain exactly those of [`run`]; this suppresses
+/// narration and emits one append-only outcome only after publication
+/// succeeds. `pushed_head` is the immutable local head included in that
+/// successful publication request, so callers do not need a second status
+/// parse to identify what was pushed.
+pub async fn run_json(
+    path: &Path,
+    remote_url: Option<&str>,
+    force: bool,
+    repo_spec: Option<&str>,
+) -> Result<()> {
+    let remote = resolve_push_remote(path, remote_url)?;
+    // Resolve every local preflight before capture begins. If resolution
+    // fails, main can still emit the single JSON error envelope; starting a
+    // capture first would swallow that envelope when `?` returns early.
+    output::begin_capture();
+    let result =
+        run_resolved_with_outcome(path, &remote.url, remote.persist, force, repo_spec).await;
+    let _narration = output::end_capture();
+    let outcome = result?;
+    let review_url = super::branch_web_url(&outcome.remote, &outcome.repo, &outcome.branch);
+
+    output::print_json(&PushJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        pushed: outcome.published,
+        published: outcome.published,
+        remote_contacted: true,
+        remote: outcome.remote,
+        repo: outcome.repo,
+        branch: outcome.branch.clone(),
+        pushed_head: outcome
+            .published
+            .then(|| outcome.current_branch_pushed_head.clone())
+            .flatten(),
+        current_branch_pushed_head: outcome.current_branch_pushed_head,
+        current_branch_push_checked: true,
+        review_url,
+        recommended_next_commands: vec![
+            "oak ci status --json".to_string(),
+            format!(
+                "oak branch review {} --remote --merge-preview --json",
+                outcome.branch
+            ),
+        ],
+    })
 }
 
 pub(crate) async fn run_resolved(
@@ -3270,7 +3369,19 @@ pub(crate) async fn run_resolved(
     force: bool,
     repo_spec: Option<&str>,
 ) -> Result<()> {
-    match run_once(path, remote_url, persist_remote, force, repo_spec).await {
+    run_resolved_with_outcome(path, remote_url, persist_remote, force, repo_spec)
+        .await
+        .map(|_| ())
+}
+
+async fn run_resolved_with_outcome(
+    path: &Path,
+    remote_url: &str,
+    persist_remote: bool,
+    force: bool,
+    repo_spec: Option<&str>,
+) -> Result<PushCommandOutcome> {
+    let outcome = match run_once(path, remote_url, persist_remote, force, repo_spec).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             if persist_remote {
                 super::follow_remote_move(path, remote_url, &origin)?;
@@ -3282,7 +3393,32 @@ pub(crate) async fn run_resolved(
             run_once(path, &origin, persist_remote, force, repo_spec).await
         }
         result => result,
+    }?;
+
+    // Publication succeeded. Cache only the exact branch/head that the push
+    // implementation returned, never a later database reread. A local commit,
+    // branch switch, remote-configuration change, or `--refresh` invalidates
+    // or supersedes this receipt naturally.
+    if persist_remote {
+        if let (Ok(ctx), Some(head)) = (
+            crate::resolve::resolve(path),
+            outcome.current_branch_pushed_head.as_deref(),
+        ) {
+            if let Err(error) = crate::work_state::record_checkout_push_success(
+                &ctx.oak_dir,
+                &outcome.remote,
+                &outcome.owner,
+                &outcome.repo_name,
+                &outcome.branch,
+                head,
+            ) {
+                output::vlog(&format!(
+                    "push: could not persist local pushed-head receipt: {error}"
+                ));
+            }
+        }
     }
+    Ok(outcome)
 }
 
 pub(crate) fn resolve_push_remote(
@@ -3337,7 +3473,7 @@ async fn run_once(
     persist_remote: bool,
     force: bool,
     repo_spec: Option<&str>,
-) -> Result<()> {
+) -> Result<PushCommandOutcome> {
     let ctx = crate::resolve::resolve(path)?;
     let db_path = ctx.db_path()?;
     let work_tree = ctx.work_tree.clone();
@@ -3373,7 +3509,7 @@ async fn run_once(
     } else {
         setup_remote_identity(&repo, remote_url, api_key.as_deref()).await?
     };
-    push_async(
+    let publication = push_async_with_outcome(
         &repo,
         &work_tree,
         remote_url,
@@ -3383,7 +3519,20 @@ async fn run_once(
         force,
         api_key.as_deref(),
     )
-    .await
+    .await?;
+    let branch =
+        branch_name.ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
+    Ok(PushCommandOutcome {
+        remote: remote_url.to_string(),
+        repo: format!("{owner}/{repo_name}"),
+        owner,
+        repo_name,
+        branch,
+        published: publication.published,
+        current_branch_pushed_head: publication
+            .current_branch_pushed_head
+            .map(|hash| hash.to_string()),
+    })
 }
 
 /// Async push implementation
@@ -3398,8 +3547,33 @@ pub async fn push_async(
     force: bool,
     api_key: Option<&str>,
 ) -> Result<()> {
+    push_async_with_outcome(
+        repo,
+        work_tree,
+        remote,
+        owner,
+        repo_name,
+        branch_name,
+        force,
+        api_key,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn push_async_with_outcome(
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    branch_name: Option<&str>,
+    force: bool,
+    api_key: Option<&str>,
+) -> Result<EndpointPushOutcome> {
     let repo_path = format!("{owner}/{repo_name}");
-    push_async_with_endpoint(
+    push_async_with_endpoint_outcome(
         repo,
         work_tree,
         remote,
@@ -3570,10 +3744,39 @@ async fn push_async_with_endpoint(
     branch_name: Option<&str>,
     force: bool,
     api_key: Option<&str>,
-    mut preplanned_batch: Option<PreplannedBatch>,
+    preplanned_batch: Option<PreplannedBatch>,
     repo_path_for_web: Option<&str>,
     emit_result: bool,
 ) -> Result<()> {
+    push_async_with_endpoint_outcome(
+        repo,
+        work_tree,
+        remote,
+        endpoint_path,
+        branch_name,
+        force,
+        api_key,
+        preplanned_batch,
+        repo_path_for_web,
+        emit_result,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn push_async_with_endpoint_outcome(
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    remote: &str,
+    endpoint_path: &str,
+    branch_name: Option<&str>,
+    force: bool,
+    api_key: Option<&str>,
+    mut preplanned_batch: Option<PreplannedBatch>,
+    repo_path_for_web: Option<&str>,
+    emit_result: bool,
+) -> Result<EndpointPushOutcome> {
     let client = crate::http::api_client();
 
     // Get remote head — and, for a branch-scoped push, the branch head in
@@ -4061,6 +4264,7 @@ async fn push_async_with_endpoint(
                 return Err(staged_required_unavailable_error());
             }
             if transport == PushTransport::PhaseOneOrdinaryBootstrap {
+                let target = commits.last().map(|commit| commit.hash.clone());
                 publish_phase_one_ordinary_bootstrap(
                     repo,
                     work_tree,
@@ -4087,7 +4291,10 @@ async fn push_async_with_endpoint(
                         output::success("Push complete");
                     }
                 }
-                return Ok(());
+                return Ok(EndpointPushOutcome {
+                    published: true,
+                    current_branch_pushed_head: target,
+                });
             }
             if transport == PushTransport::StagedReady {
                 let target = repo.get_branch_head(name)?.ok_or_else(|| {
@@ -4105,7 +4312,7 @@ async fn push_async_with_endpoint(
                     api_key,
                     repo_needs_creation,
                     remote_head.clone(),
-                    target,
+                    target.clone(),
                     commits,
                     objects,
                     None,
@@ -4123,7 +4330,10 @@ async fn push_async_with_endpoint(
                         output::success("Push complete");
                     }
                 }
-                return Ok(());
+                return Ok(EndpointPushOutcome {
+                    published: true,
+                    current_branch_pushed_head: Some(target),
+                });
             }
         }
     }
@@ -4147,7 +4357,10 @@ async fn push_async_with_endpoint(
                 output::info("Already up to date, nothing to push");
             }
         }
-        return Ok(());
+        return Ok(EndpointPushOutcome {
+            published: false,
+            current_branch_pushed_head: remote_head,
+        });
     }
 
     push_info(&format!("Pushing {} commit(s)...", commits.len()));
@@ -4270,6 +4483,13 @@ async fn push_async_with_endpoint(
     let staged = preplanned_control
         .as_ref()
         .is_some_and(|(_, staged, _, _, _)| *staged);
+    let intended_published_head = if staged {
+        preplanned_control
+            .as_ref()
+            .and_then(|(_, _, finalize, _, target)| finalize.then(|| target.clone()).flatten())
+    } else {
+        commit_data.last().map(|commit| Hash(commit.hash.clone()))
+    };
 
     if !missing_local_blobs.is_empty() && repo_needs_creation {
         let mut hashes: Vec<String> = missing_local_blobs
@@ -5175,7 +5395,10 @@ async fn push_async_with_endpoint(
 
     if push_resp.success {
         if !emit_result {
-            return Ok(());
+            return Ok(EndpointPushOutcome {
+                published: intended_published_head.is_some(),
+                current_branch_pushed_head: intended_published_head,
+            });
         }
         if quiet_stdout() {
             output::print_line(&format!("Pushed to {remote}"));
@@ -5234,7 +5457,10 @@ async fn push_async_with_endpoint(
         }
     }
 
-    Ok(())
+    Ok(EndpointPushOutcome {
+        published: intended_published_head.is_some(),
+        current_branch_pushed_head: intended_published_head,
+    })
 }
 
 /// Whether stdin is a TTY — used to skip interactive prompts in scripted

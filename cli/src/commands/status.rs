@@ -157,15 +157,16 @@ fn print_status_json(
         Some(name) => crate::commands::commit::unmerged_commit_count(repo, name)?,
         None => 0,
     };
-    let changes: Vec<output::StatusChangeJson> = changes
-        .into_iter()
-        .map(|change| output::StatusChangeJson {
-            path: change.path,
-            status: output::change_type_name(change.change_type).to_string(),
-            old_path: change.old_path,
-        })
-        .collect();
+    let changes: Vec<output::StatusChangeJson> =
+        changes.into_iter().map(status_change_json).collect();
 
+    let working_changes = output::StatusChangeSetJson {
+        base: head.as_ref().map(ToString::to_string),
+        // The working tree has no immutable object id until committed.
+        head: None,
+        changes: changes.clone(),
+        caveats: Vec::new(),
+    };
     let progress = crate::work_state::checkout_progress_state(ctx);
 
     if compact {
@@ -203,6 +204,13 @@ fn print_status_json(
         return Ok(());
     }
 
+    // Full status adds committed contribution evidence. Keep this secondary
+    // inspection best-effort: a shallow or partially hydrated checkout must
+    // still be able to report its ordinary working status, with an explicit
+    // caveat instead of turning an additive field into a new hard failure.
+    let branch_changes =
+        branch_change_set(repo, branch_name.as_deref(), branch.as_ref(), head.as_ref());
+
     output::print_json(&output::StatusJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         branch: branch_name,
@@ -212,11 +220,60 @@ fn print_status_json(
         branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
         unmerged_commit_count,
         changes,
+        working_changes,
+        branch_changes,
         restricted,
         merge_in_progress: progress.merge_in_progress,
         sync_in_progress: progress.sync_in_progress,
         progress_state: progress.json,
     })
+}
+
+fn branch_change_set(
+    repo: &dyn Repository,
+    branch_name: Option<&str>,
+    branch: Option<&oak_core::Branch>,
+    head: Option<&oak_core::Hash>,
+) -> Option<output::StatusChangeSetJson> {
+    let (branch_name, branch, head) = (branch_name?, branch?, head?);
+    let against = branch
+        .parent_branch
+        .as_deref()
+        .unwrap_or(oak_core::DEFAULT_BRANCH);
+    let inspected = (|| -> Result<_> {
+        let (base, base_manifest, caveats) =
+            crate::commands::review::branch_fork_base_snapshot(repo, branch_name, against)?;
+        let head_manifest = crate::commands::review::manifest_for_head(repo, Some(head))?;
+        let committed = crate::commands::review::diff_manifests_with_content_renames(
+            repo,
+            &base_manifest,
+            &head_manifest,
+        )?;
+        Ok(output::StatusChangeSetJson {
+            base: base.map(|hash| hash.to_string()),
+            head: Some(head.to_string()),
+            changes: committed.into_iter().map(status_change_json).collect(),
+            caveats,
+        })
+    })();
+    Some(
+        inspected.unwrap_or_else(|error| output::StatusChangeSetJson {
+            base: None,
+            head: Some(head.to_string()),
+            changes: Vec::new(),
+            caveats: vec![format!(
+                "Committed branch changes are unavailable from this checkout: {error}"
+            )],
+        }),
+    )
+}
+
+fn status_change_json(change: oak_core::FileChange) -> output::StatusChangeJson {
+    output::StatusChangeJson {
+        path: change.path,
+        status: output::change_type_name(change.change_type).to_string(),
+        old_path: change.old_path,
+    }
 }
 
 fn has_linked_remote(repo: &dyn Repository) -> Result<bool> {

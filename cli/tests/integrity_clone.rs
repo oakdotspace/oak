@@ -68,6 +68,30 @@ async fn incomplete_history_stops_before_destination_creation_or_pull() {
 }
 
 #[tokio::test]
+async fn clone_rejects_main_branch_before_local_or_remote_side_effects() {
+    let server = MockServer::start().await;
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("repo");
+
+    let error = repo::clone_repo_sparse_on_branch(
+        &server.uri(),
+        "oak/repo",
+        &destination,
+        true,
+        None,
+        Some("main"),
+    )
+    .await
+    .expect_err("main is server-only and must fail preflight");
+
+    assert!(error
+        .to_string()
+        .contains("`main` only exists on the server"));
+    assert!(!destination.exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn selected_branch_and_cone_are_proved_before_shallow_pull() {
     let server = MockServer::start().await;
     mount_capability(&server).await;

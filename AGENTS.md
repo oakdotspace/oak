@@ -24,6 +24,7 @@ oak commit --push   # checkpoint, then publish the branch
 oak commit <paths>  # checkpoint only the changes under the given files/directories
 oak log             # show commit history
 oak push            # publish the current branch to the remote
+oak push --json     # publish and return the exact branch/head receipt
 oak pull            # bring the current branch up to date
 
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files)
@@ -36,6 +37,7 @@ oak merge                          # merge the current branch into main (CI-gate
 oak merge --wait                   # wait for CI on the branch head to conclude, then merge (up to 30 min; --wait N for N minutes)
 
 oak ci status                      # CI state for the current branch head — what the merge gate checks
+oak ci wait RUN_ID [RUN_ID...]     # wait read-only for exact runs; add --commit HASH to fence the head
                                    # (exit 0 success, 1 failure/no runs, 3 still running)
 oak ci runs [--limit N]            # list recent CI runs (id, branch, commit, status, duration)
 oak ci logs <run-id>               # a run's step-by-step logs

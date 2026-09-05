@@ -863,7 +863,13 @@ pub struct StatusJson {
     pub head: Option<String>,
     pub branch_status: Option<String>,
     pub unmerged_commit_count: usize,
+    /// Backward-compatible alias for `working_changes.changes`.
     pub changes: Vec<StatusChangeJson>,
+    /// Uncommitted working-tree changes relative to the current commit.
+    pub working_changes: StatusChangeSetJson,
+    /// Committed contribution relative to the branch's exact fork point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_changes: Option<StatusChangeSetJson>,
     /// Tracked paths whose content the server withheld under path-based
     /// permissions — present in the branch but never materialized locally.
     /// Not deletions; excluded from `changes`. Absent means none.
@@ -872,6 +878,17 @@ pub struct StatusJson {
     pub merge_in_progress: bool,
     pub sync_in_progress: bool,
     pub progress_state: ProgressStateJson,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusChangeSetJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    pub changes: Vec<StatusChangeJson>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub caveats: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -960,6 +977,8 @@ pub struct AgentStateJson {
     pub remote_parent_fetched_at: Option<String>,
     pub current_branch_pushed_head: Option<String>,
     pub current_branch_push_checked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_branch_push_source: Option<String>,
     pub refresh_requested: bool,
     pub refresh_supported: bool,
     pub refresh_errors: Vec<String>,
@@ -1006,6 +1025,8 @@ pub struct AgentStateCompactJson {
     pub current_branch_pushed_head: Option<String>,
     #[serde(skip_serializing_if = "bool_is_false")]
     pub current_branch_push_checked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_branch_push_source: Option<String>,
     #[serde(skip_serializing_if = "bool_is_false")]
     pub refresh_requested: bool,
     #[serde(skip_serializing_if = "bool_is_true")]
@@ -1092,6 +1113,7 @@ impl From<AgentStateJson> for AgentStateCompactJson {
             remote_parent_fetched_at: state.remote_parent_fetched_at,
             current_branch_pushed_head: state.current_branch_pushed_head,
             current_branch_push_checked: state.current_branch_push_checked,
+            current_branch_push_source: state.current_branch_push_source,
             refresh_requested: state.refresh_requested,
             refresh_supported: state.refresh_supported,
             refresh_errors: state.refresh_errors,
@@ -1157,7 +1179,7 @@ fn progress_state_is_idle(value: &ProgressStateJson) -> bool {
         && value.next_commands.is_empty()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusChangeJson {
     pub path: String,
     pub status: String,
