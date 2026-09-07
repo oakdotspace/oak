@@ -41,6 +41,22 @@ fn head_paths(dir: &Path) -> Vec<String> {
     paths
 }
 
+fn head_blob_hash(dir: &Path, path: &str) -> String {
+    let repo = open_repo(dir);
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+    let head = repo.get_branch_head(&branch).unwrap().unwrap();
+    let commit = repo.get_commit(&head).unwrap().unwrap();
+    let manifest = repo.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+    manifest.get(path).unwrap().blob_hash.to_string()
+}
+
+fn current_branch_and_head(dir: &Path) -> (String, String) {
+    let repo = open_repo(dir);
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+    let head = repo.get_branch_head(&branch).unwrap().unwrap();
+    (branch, head.to_string())
+}
+
 #[test]
 fn sparse_set_scopes_tree_and_commit_carries_forward() {
     let temp = TempDir::new().unwrap();
@@ -102,6 +118,87 @@ fn sparse_set_scopes_tree_and_commit_carries_forward() {
         ],
         "out-of-cone entries carried forward into the sparse commit"
     );
+}
+
+#[test]
+fn sparse_status_and_commit_accept_missing_out_of_cone_bytes_and_preserve_identity() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    init_repo(root);
+
+    write_file(root, "src/app.rs", "fn main() {}\n");
+    write_file(root, "docs/guide.md", "# Guide\n");
+    oak_cli::commands::commit::run(root).unwrap();
+    let excluded_hash = head_blob_hash(root, "docs/guide.md");
+
+    oak_cli::commands::sparse::run(
+        root,
+        SparseAction::Set {
+            paths: vec!["src".to_string()],
+        },
+    )
+    .unwrap();
+
+    let connection = rusqlite::Connection::open(root.join(".oak/oak.db")).unwrap();
+    connection
+        .execute("DELETE FROM blobs WHERE hash = ?1", [&excluded_hash])
+        .unwrap();
+    drop(connection);
+
+    let repo = open_repo(root);
+    assert!(
+        oak_cli::commands::commit::worktree_is_clean_without_storing_blobs(&repo, root).unwrap(),
+        "deliberately absent out-of-cone bytes must not make status incomplete"
+    );
+    drop(repo);
+
+    write_file(root, "src/app.rs", "fn main() { /* sparse edit */ }\n");
+    oak_cli::commands::commit::run(root).unwrap();
+
+    assert_eq!(
+        head_blob_hash(root, "docs/guide.md"),
+        excluded_hash,
+        "sparse commit must carry the excluded path's exact blob identity"
+    );
+}
+
+#[test]
+fn sparse_switch_does_not_hydrate_or_materialize_out_of_cone_bytes() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    init_repo(root);
+
+    write_file(root, "src/app.rs", "base\n");
+    write_file(root, "docs/guide.md", "excluded\n");
+    oak_cli::commands::commit::run(root).unwrap();
+    let excluded_hash = head_blob_hash(root, "docs/guide.md");
+    let (base_branch, base_head) = current_branch_and_head(root);
+
+    oak_cli::commands::branch::new_branch(root, "feature", None, Some(&base_head), None).unwrap();
+    write_file(root, "src/app.rs", "feature\n");
+    oak_cli::commands::commit::run(root).unwrap();
+    oak_cli::commands::switch::run(root, Some(&base_branch), false).unwrap();
+
+    oak_cli::commands::sparse::run(
+        root,
+        SparseAction::Set {
+            paths: vec!["src".to_string()],
+        },
+    )
+    .unwrap();
+    let connection = rusqlite::Connection::open(root.join(".oak/oak.db")).unwrap();
+    connection
+        .execute("DELETE FROM blobs WHERE hash = ?1", [&excluded_hash])
+        .unwrap();
+    drop(connection);
+
+    oak_cli::commands::switch::run(root, Some("feature"), false).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("src/app.rs")).unwrap(),
+        "feature\n"
+    );
+    assert!(!root.join("docs/guide.md").exists());
+    assert_eq!(head_blob_hash(root, "docs/guide.md"), excluded_hash);
 }
 
 #[test]

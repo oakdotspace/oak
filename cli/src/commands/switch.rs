@@ -216,9 +216,13 @@ fn ensure_manifest_blobs_available(
     // their files with an access note) instead of failing the whole switch.
     let restricted = super::restricted::load_restricted_blobs(&repo);
     let known_lost = super::known_loss::load_known_lost_blobs(&repo);
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    );
     let mut missing = Vec::new();
     for entry in &manifest.entries {
-        if repo.has_blob(&entry.blob_hash)?
+        if cone.as_ref().is_some_and(|cone| !cone.covers(&entry.path))
+            || repo.has_blob(&entry.blob_hash)?
             || restricted.contains(entry.blob_hash.as_str())
             || known_lost.contains(entry.blob_hash.as_str())
         {

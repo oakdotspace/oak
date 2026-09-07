@@ -948,17 +948,25 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // diagnostics now that publishing is explicit.
     let is_first_commit = parent_hash.is_none();
 
-    // Get old manifest for comparison
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    );
+
+    // Get old manifest for comparison. A sparse working tree deliberately has
+    // no bytes outside its cone, but the full manifest identity is retained so
+    // the commit can carry those entries forward unchanged.
     let old_manifest =
         manifest_for_head_or_empty(repo.as_ref(), parent_hash.as_ref(), &branch_name)?;
 
     let new_manifest = Manifest::new(entries);
+    let comparison_old = manifest_in_cone(&old_manifest, cone.as_ref());
+    let comparison_new = manifest_in_cone(&new_manifest, cone.as_ref());
 
     // Compute file changes. The manifest-level diff catches exact-hash
     // renames (pure moves with no edit); content-similarity promotes any
     // rename-with-edit pairs in the same pass.
-    let mut changes = old_manifest.diff_with_content_renames(
-        &new_manifest,
+    let mut changes = comparison_old.diff_with_content_renames(
+        &comparison_new,
         |h| Ok(repo.get_blob(h)?.map(|b| b.content)),
         &RenameConfig::default(),
     )?;
@@ -1010,9 +1018,6 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // deletion. Drop those phantom changes and force the carry-forward path
     // (`scoped_manifest_entries` below), so a sparse commit preserves the
     // out-of-cone tree verbatim instead of erasing it.
-    let cone = oak_core::SparseCone::from_metadata(
-        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
-    );
     if let Some(c) = &cone {
         let total = changes.len();
         changes.retain(|ch| c.covers(&ch.path));
@@ -1788,8 +1793,19 @@ fn scan_changes_vs_manifest(
     // Compute file changes. Same two-pass logic as commit: exact-hash
     // renames, then content-similarity to catch rename-with-edit.
     let activity = output::activity("Comparing snapshots...");
-    let mut changes = old_manifest.diff_entries_with_content_renames(
-        &scan.entries,
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    );
+    let comparison_old = manifest_in_cone(old_manifest, cone.as_ref());
+    let comparison_scan = Manifest::new(
+        scan.entries
+            .iter()
+            .filter(|entry| cone.as_ref().is_none_or(|cone| cone.covers(&entry.path)))
+            .cloned()
+            .collect(),
+    );
+    let mut changes = comparison_old.diff_entries_with_content_renames(
+        &comparison_scan.entries,
         |h| {
             // The loader only runs during the content-similarity pass, so this
             // flips the spinner message exactly when rename scanning starts.
@@ -1806,9 +1822,7 @@ fn scan_changes_vs_manifest(
     // Sparse checkout: out-of-cone files aren't on disk, so the scan reports
     // each as a deletion. Hide those phantom changes so `oak status`/`oak diff`
     // reflect only the checked-out cone (commit carries the rest forward).
-    if let Some(cone) =
-        oak_core::SparseCone::from_metadata(repo.get_metadata(MetadataKey::SparsePaths)?.as_deref())
-    {
+    if let Some(cone) = cone {
         changes.retain(|ch| cone.covers(&ch.path));
     }
 
@@ -1887,7 +1901,27 @@ fn manifest_for_head_or_empty(
             missing: head_hash.short().to_string(),
         });
     };
-    super::merge::manifest_for_commit_or_unavailable(repo, &head_commit, branch_name, "HEAD")
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    );
+    super::merge::manifest_for_commit_or_unavailable_in_cone(
+        repo,
+        &head_commit,
+        branch_name,
+        "HEAD",
+        cone.as_ref(),
+    )
+}
+
+fn manifest_in_cone(manifest: &Manifest, cone: Option<&oak_core::SparseCone>) -> Manifest {
+    Manifest::new(
+        manifest
+            .entries
+            .iter()
+            .filter(|entry| cone.is_none_or(|cone| cone.covers(&entry.path)))
+            .cloned()
+            .collect(),
+    )
 }
 
 #[cfg(test)]

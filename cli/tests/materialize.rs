@@ -18,7 +18,7 @@ use oak_core::{Commit, FileMode, Hash, ManifestEntry, MetadataKey};
 use oak_core::{Repository, SqliteRepository};
 use serde_json::json;
 use tempfile::TempDir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const DEFAULT_BRANCH: &str = "tester";
@@ -171,6 +171,154 @@ async fn pull_fast_forward_applies_upstream_deletion() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn sparse_pull_requests_cone_protocol_and_preserves_out_of_cone_identity() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    write_file(temp.path(), "src/app.rs", "local\n");
+    write_file(temp.path(), "docs/guide.md", "old docs\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    oak_cli::commands::sparse::run(
+        temp.path(),
+        oak_cli::commands::sparse::SparseAction::Set {
+            paths: vec!["src".to_string()],
+        },
+    )
+    .unwrap();
+
+    let repo = open_repo(temp.path());
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    let old_head = repo.get_branch_head(DEFAULT_BRANCH).unwrap().unwrap();
+    let old_manifest = head_manifest(&repo, DEFAULT_BRANCH);
+    let src_entry = old_manifest
+        .entries
+        .iter()
+        .find(|entry| entry.path == "src/app.rs")
+        .unwrap()
+        .clone();
+    let old_docs_hash = old_manifest
+        .entries
+        .iter()
+        .find(|entry| entry.path == "docs/guide.md")
+        .unwrap()
+        .blob_hash
+        .clone();
+    let upstream_docs_hash = oak_core::hash_bytes(b"upstream docs\n");
+    let upstream_manifest_hash = repo
+        .put_manifest(vec![
+            src_entry,
+            ManifestEntry {
+                path: "docs/guide.md".to_string(),
+                blob_hash: upstream_docs_hash.clone(),
+                mode: FileMode::Regular,
+            },
+        ])
+        .unwrap();
+    let timestamp = chrono::DateTime::from_timestamp(1_700_000_450, 0).unwrap();
+    let upstream = Commit::with_timestamp(
+        DEFAULT_BRANCH.to_string(),
+        Some(old_head.clone()),
+        None,
+        upstream_manifest_hash.clone(),
+        "peer".to_string(),
+        None,
+        Vec::new(),
+        timestamp,
+    )
+    .unwrap();
+
+    let connection = rusqlite::Connection::open(temp.path().join(".oak/oak.db")).unwrap();
+    connection
+        .execute(
+            "DELETE FROM blobs WHERE hash = ?1",
+            [old_docs_hash.as_str()],
+        )
+        .unwrap();
+    drop(connection);
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .and(query_param("paths", "src"))
+        .and(query_param("sparse_materialization_protocol", "cone_v1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": upstream.hash.as_str(),
+            "branch": null,
+            "branches": [{
+                "name": DEFAULT_BRANCH,
+                "description": null,
+                "parent_branch": "main",
+                "status": "open",
+                "created_at": chrono::Utc::now().to_rfc3339(),
+            }],
+            "commits": [{
+                "hash": upstream.hash.as_str(),
+                "branch_name": DEFAULT_BRANCH,
+                "parent_hash": old_head.to_string(),
+                "manifest_hash": upstream_manifest_hash.to_string(),
+                "author": "peer",
+                "timestamp": timestamp.to_rfc3339(),
+                "files": [],
+            }],
+            "blobs": [],
+            "trees": [],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+    oak_cli::commands::pull::pull_async(
+        &lock,
+        &repo,
+        &server.uri(),
+        "oak/oak/pull",
+        Some(DEFAULT_BRANCH),
+        Some(&old_head),
+        false,
+        temp.path(),
+        None,
+    )
+    .await
+    .unwrap();
+    drop(lock);
+
+    let pulled_manifest = head_manifest(&repo, DEFAULT_BRANCH);
+    assert_eq!(
+        pulled_manifest
+            .entries
+            .iter()
+            .find(|entry| entry.path == "docs/guide.md")
+            .unwrap()
+            .blob_hash,
+        upstream_docs_hash,
+        "pull must retain the server's exact out-of-cone identity"
+    );
+    assert!(!repo.has_blob(&upstream_docs_hash).unwrap());
+    assert!(!temp.path().join("docs/guide.md").exists());
+    assert!(
+        oak_cli::commands::commit::worktree_is_clean_without_storing_blobs(&repo, temp.path())
+            .unwrap()
+    );
+    drop(repo);
+
+    write_file(temp.path(), "src/app.rs", "local edit\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = open_repo(temp.path());
+    assert_eq!(
+        head_manifest(&repo, DEFAULT_BRANCH)
+            .entries
+            .iter()
+            .find(|entry| entry.path == "docs/guide.md")
+            .unwrap()
+            .blob_hash,
+        upstream_docs_hash,
+        "the next sparse commit must carry the pulled identity unchanged"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Bug 2: the pull/sync path keeps executable-bit changes from the parent
 // ---------------------------------------------------------------------------
@@ -271,6 +419,240 @@ async fn sync_from_parent_carries_executable_bit_flip() {
         Some(FileMode::Executable),
         "the synced working tree must carry the executable bit"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sparse_sync_carries_one_sided_out_of_cone_identity_without_its_bytes() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    repo.store_branch(&oak_core::Branch::new("dev".to_string(), None, None))
+        .unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "feature".to_string(),
+        None,
+        Some("dev".to_string()),
+    ))
+    .unwrap();
+    repo.set_current_branch("feature").unwrap();
+    repo.set_metadata(MetadataKey::SparsePaths, "src").unwrap();
+
+    let src = repo.put_blob(b"fn main() {}\n".to_vec()).unwrap();
+    let base_docs = repo.put_blob(b"base docs\n".to_vec()).unwrap();
+    let entry = |path: &str, hash: &Hash| ManifestEntry {
+        path: path.to_string(),
+        blob_hash: hash.clone(),
+        mode: FileMode::Regular,
+    };
+    let base_manifest = repo
+        .put_manifest(vec![
+            entry("src/app.rs", &src),
+            entry("docs/guide.md", &base_docs),
+        ])
+        .unwrap();
+    let base = repo
+        .put_commit(
+            "dev".to_string(),
+            None,
+            None,
+            base_manifest.clone(),
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    let feature = repo
+        .put_commit(
+            "feature".to_string(),
+            Some(base.clone()),
+            None,
+            base_manifest,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("feature", &feature).unwrap();
+    repo.set_head(&feature).unwrap();
+
+    let upstream_docs = oak_core::hash_bytes(b"upstream docs\n");
+    let parent_manifest = repo
+        .put_manifest(vec![
+            entry("src/app.rs", &src),
+            entry("docs/guide.md", &upstream_docs),
+        ])
+        .unwrap();
+    let parent = repo
+        .put_commit(
+            "dev".to_string(),
+            Some(base),
+            None,
+            parent_manifest,
+            "peer".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("dev", &parent).unwrap();
+
+    {
+        let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+        let manifest = head_manifest(&repo, "feature");
+        oak_cli::commands::switch::update_working_dir(&lock, temp.path(), &repo, &manifest)
+            .unwrap();
+    }
+    let connection = rusqlite::Connection::open(temp.path().join(".oak/oak.db")).unwrap();
+    connection
+        .execute("DELETE FROM blobs WHERE hash = ?1", [base_docs.as_str()])
+        .unwrap();
+    drop(connection);
+    drop(repo);
+
+    oak_cli::commands::sync::sync_from_parent(temp.path())
+        .await
+        .unwrap();
+
+    let repo = open_repo(temp.path());
+    let merged = head_manifest(&repo, "feature");
+    assert_eq!(
+        merged
+            .entries
+            .iter()
+            .find(|entry| entry.path == "docs/guide.md")
+            .unwrap()
+            .blob_hash,
+        upstream_docs,
+        "a one-sided upstream edit is merged by immutable identity"
+    );
+    assert!(!repo.has_blob(&upstream_docs).unwrap());
+    assert!(!temp.path().join("docs/guide.md").exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sparse_sync_fails_explicitly_when_out_of_cone_conflict_needs_missing_bytes() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    repo.store_branch(&oak_core::Branch::new("dev".to_string(), None, None))
+        .unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "feature".to_string(),
+        None,
+        Some("dev".to_string()),
+    ))
+    .unwrap();
+    repo.set_current_branch("feature").unwrap();
+    repo.set_metadata(MetadataKey::SparsePaths, "src").unwrap();
+
+    let src = repo.put_blob(b"fn main() {}\n".to_vec()).unwrap();
+    let base_docs = repo.put_blob(b"base docs\n".to_vec()).unwrap();
+    let feature_docs = repo.put_blob(b"feature docs\n".to_vec()).unwrap();
+    let parent_docs = repo.put_blob(b"parent docs\n".to_vec()).unwrap();
+    let entry = |path: &str, hash: &Hash| ManifestEntry {
+        path: path.to_string(),
+        blob_hash: hash.clone(),
+        mode: FileMode::Regular,
+    };
+    let base_manifest = repo
+        .put_manifest(vec![
+            entry("src/app.rs", &src),
+            entry("docs/guide.md", &base_docs),
+        ])
+        .unwrap();
+    let base = repo
+        .put_commit(
+            "dev".to_string(),
+            None,
+            None,
+            base_manifest,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    let feature_manifest = repo
+        .put_manifest(vec![
+            entry("src/app.rs", &src),
+            entry("docs/guide.md", &feature_docs),
+        ])
+        .unwrap();
+    let feature = repo
+        .put_commit(
+            "feature".to_string(),
+            Some(base.clone()),
+            None,
+            feature_manifest,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("feature", &feature).unwrap();
+    repo.set_head(&feature).unwrap();
+    let parent_manifest = repo
+        .put_manifest(vec![
+            entry("src/app.rs", &src),
+            entry("docs/guide.md", &parent_docs),
+        ])
+        .unwrap();
+    let parent = repo
+        .put_commit(
+            "dev".to_string(),
+            Some(base),
+            None,
+            parent_manifest,
+            "peer".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("dev", &parent).unwrap();
+    let connection = rusqlite::Connection::open(temp.path().join(".oak/oak.db")).unwrap();
+    connection
+        .execute("DELETE FROM blobs WHERE hash = ?1", [base_docs.as_str()])
+        .unwrap();
+    drop(connection);
+    drop(repo);
+
+    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+        .await
+        .expect_err("content-dependent conflict with missing bytes must fail");
+    assert!(
+        matches!(err, oak_core::OakError::IncompleteBlobData { .. }),
+        "expected explicit incomplete content, got: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("conflict resolution for 'docs/guide.md'"),
+        "failure must identify the content-dependent conflict, got: {err}"
+    );
+    let repo = open_repo(temp.path());
+    assert_eq!(repo.get_branch_head("feature").unwrap().unwrap(), feature);
+    assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+    assert!(!temp.path().join(".oak/SYNC_STATE").exists());
+    let restored_base = repo.put_blob(b"base docs\n".to_vec()).unwrap();
+    assert_eq!(restored_base, base_docs);
+    drop(repo);
+
+    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+        .await
+        .expect_err("an actual conflict outside the cone must not create hidden state");
+    assert!(
+        matches!(err, oak_core::OakError::MergeFailed(_)),
+        "expected an explicit sparse conflict refusal, got: {err}"
+    );
+    assert!(
+        err.to_string().contains("outside the active sparse cone"),
+        "error must explain how to expose the conflict, got: {err}"
+    );
+    assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+    assert!(!temp.path().join(".oak/SYNC_STATE").exists());
 }
 
 // ---------------------------------------------------------------------------

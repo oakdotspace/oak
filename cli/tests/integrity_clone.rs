@@ -22,6 +22,21 @@ async fn mount_capability(server: &MockServer) {
         .await;
 }
 
+async fn mount_sparse_materialization_capability(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity/capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "schema_version": 1,
+            "clone_preflight_profile": "bounded_v1",
+            "sparse_materialization_protocol": "cone_v1",
+            "credential_presented": true,
+            "credential_accepted": true
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
 #[tokio::test]
 async fn incomplete_history_stops_before_destination_creation_or_pull() {
     let server = MockServer::start().await;
@@ -146,11 +161,12 @@ async fn selected_branch_and_cone_are_proved_before_shallow_pull() {
 #[tokio::test]
 async fn full_clone_proves_all_history_then_switches_branch_locally() {
     let server = MockServer::start().await;
-    mount_capability(&server).await;
+    mount_sparse_materialization_capability(&server).await;
     Mock::given(method("GET"))
         .and(path("/api/oak/repo/integrity"))
         .and(query_param("verify", "metadata"))
         .and(query_param("paths", "docs,src"))
+        .and(query_param("sparse_materialization_protocol", "cone_v1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "schema_version": 1,
             "repo": "oak/repo",
@@ -160,6 +176,7 @@ async fn full_clone_proves_all_history_then_switches_branch_locally() {
             "truncated": false,
             "verification": "metadata",
             "proof_profile": "bounded_v1",
+            "sparse_materialization_protocol": "cone_v1",
             "snapshot_token": "full-snapshot",
             "scope": {"commit_count": 2, "manifest_count": 2, "blob_count": 0, "chunk_count": 0},
             "findings": []
@@ -170,6 +187,7 @@ async fn full_clone_proves_all_history_then_switches_branch_locally() {
     Mock::given(method("GET"))
         .and(path("/api/oak/repo/pull"))
         .and(query_param("paths", "docs,src"))
+        .and(query_param("sparse_materialization_protocol", "cone_v1"))
         .and(query_param("integrity_snapshot", "full-snapshot"))
         .respond_with(ResponseTemplate::new(503).set_body_string("pull sentinel"))
         .expect(1)
@@ -204,6 +222,12 @@ async fn full_clone_proves_all_history_then_switches_branch_locally() {
         preflight_query.get("paths").map(String::as_str),
         Some("docs,src")
     );
+    assert_eq!(
+        preflight_query
+            .get("sparse_materialization_protocol")
+            .map(String::as_str),
+        Some("cone_v1")
+    );
 
     let pull = requests
         .iter()
@@ -215,6 +239,12 @@ async fn full_clone_proves_all_history_then_switches_branch_locally() {
     assert_eq!(
         pull_query.get("paths").map(String::as_str),
         Some("docs,src")
+    );
+    assert_eq!(
+        pull_query
+            .get("sparse_materialization_protocol")
+            .map(String::as_str),
+        Some("cone_v1")
     );
 }
 

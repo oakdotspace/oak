@@ -1502,6 +1502,14 @@ pub async fn pull_async(
             "paths={}",
             urlencoding::encode(&cone.prefixes().join(","))
         ));
+        // This exact opt-in tells corrected servers that the client preserves
+        // full manifest identities while intentionally storing bytes for only
+        // the active cone. Older servers ignore the additive query parameter
+        // and may safely overfetch, preserving compatibility.
+        params.push(format!(
+            "sparse_materialization_protocol={}",
+            super::integrity::SPARSE_MATERIALIZATION_PROTOCOL
+        ));
     }
 
     if !params.is_empty() {

@@ -333,13 +333,18 @@ pub(crate) fn resolve_conflicts_with_markers(
                 // content — there's no base to diff against, so feed an
                 // empty string and let diffy treat the whole file as the
                 // conflict.
-                let base_text = base_manifest
-                    .entries
-                    .iter()
-                    .find(|e| e.path == path)
-                    .and_then(|e| repo.get_blob(&e.blob_hash).ok().flatten())
-                    .and_then(|b| String::from_utf8(b.content).ok())
-                    .unwrap_or_default();
+                let base_text = match base_manifest.entries.iter().find(|e| e.path == path) {
+                    Some(entry) => {
+                        let blob = repo.get_blob(&entry.blob_hash)?.ok_or_else(|| {
+                            incomplete_blob_error(
+                                &format!("conflict resolution for '{path}'"),
+                                std::slice::from_ref(&entry.blob_hash),
+                            )
+                        })?;
+                        String::from_utf8(blob.content).unwrap_or_default()
+                    }
+                    None => String::new(),
+                };
 
                 let branch_text = String::from_utf8(bb.content.clone());
                 let parent_text = String::from_utf8(pb.content.clone());
@@ -667,7 +672,7 @@ fn resolve_merge_base_impl_from_heads(
         ));
     };
     if require_blobs {
-        let missing = missing_blobs_in_manifest(repo, &manifest)?;
+        let missing = missing_blobs_in_manifest(repo, &manifest, None)?;
         if !missing.is_empty() {
             return Ok(MergeBaseResolution::Unavailable(
                 MergeBaseUnavailable::IncompleteBlobData { missing },
@@ -826,10 +831,23 @@ pub(crate) fn manifest_for_commit_or_unavailable(
     left: &str,
     right: &str,
 ) -> Result<Manifest> {
+    manifest_for_commit_or_unavailable_in_cone(repo, commit, left, right, None)
+}
+
+/// Resolve a commit manifest for a sparse working-tree operation. The manifest
+/// itself remains complete; only blob-byte completeness is scoped to the
+/// materialized cone. Three-way merge callers use the strict wrapper above.
+pub(crate) fn manifest_for_commit_or_unavailable_in_cone(
+    repo: &dyn Repository,
+    commit: &Commit,
+    left: &str,
+    right: &str,
+    cone: Option<&oak_core::SparseCone>,
+) -> Result<Manifest> {
     let manifest = repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
         incomplete_manifest_error(left, right, std::slice::from_ref(&commit.manifest_hash))
     })?;
-    let missing_blobs = missing_blobs_in_manifest(repo, &manifest)?;
+    let missing_blobs = missing_blobs_in_manifest(repo, &manifest, cone)?;
     if !missing_blobs.is_empty() {
         return Err(incomplete_blob_error(
             &format!("snapshot for '{left}' while merging with '{right}'"),
@@ -839,7 +857,11 @@ pub(crate) fn manifest_for_commit_or_unavailable(
     Ok(manifest)
 }
 
-fn missing_blobs_in_manifest(repo: &dyn Repository, manifest: &Manifest) -> Result<Vec<Hash>> {
+fn missing_blobs_in_manifest(
+    repo: &dyn Repository,
+    manifest: &Manifest,
+    cone: Option<&oak_core::SparseCone>,
+) -> Result<Vec<Hash>> {
     // Blobs the server withheld under path-based permissions are absent by
     // design, not a torn snapshot — don't fail HEAD/status/merge resolution
     // over them. (A content merge that actually needs such a blob still fails
@@ -854,7 +876,8 @@ fn missing_blobs_in_manifest(repo: &dyn Repository, manifest: &Manifest) -> Resu
     oak_core::ensure_empty_blobs_in_manifest(repo, manifest)?;
     let mut missing_blobs = Vec::new();
     for entry in &manifest.entries {
-        if restricted.contains(entry.blob_hash.as_str())
+        if cone.is_some_and(|cone| !cone.covers(&entry.path))
+            || restricted.contains(entry.blob_hash.as_str())
             || known_lost.contains(entry.blob_hash.as_str())
         {
             continue;

@@ -111,6 +111,9 @@ pub struct IntegrityReport {
     /// Older diagnostic responses omit it.
     #[serde(default)]
     pub proof_profile: Option<String>,
+    /// Echo of the sparse worktree contract explicitly selected for clone.
+    #[serde(default)]
+    pub sparse_materialization_protocol: Option<String>,
     /// Echo of the explicitly requested operator-adjudicated known-loss wire
     /// protocol. A client must not degrade without this exact acknowledgement.
     #[serde(default)]
@@ -204,8 +207,11 @@ struct FetchRequest<'a> {
     max_chunks: Option<usize>,
     max_bytes: Option<u64>,
     proof_profile: Option<&'a str>,
+    sparse_materialization_protocol: Option<&'a str>,
     known_loss_protocol: Option<&'a str>,
 }
+
+pub(crate) const SPARSE_MATERIALIZATION_PROTOCOL: &str = "cone_v1";
 
 pub(crate) fn effective_token(remote: &str) -> Option<String> {
     super::credentials::effective_token(remote, None)
@@ -241,6 +247,9 @@ async fn fetch_report(
     }
     if let Some(profile) = options.proof_profile {
         query.push(("proof_profile", profile.to_string()));
+    }
+    if let Some(protocol) = options.sparse_materialization_protocol {
+        query.push(("sparse_materialization_protocol", protocol.to_string()));
     }
     if let Some(protocol) = options.known_loss_protocol {
         query.push(("known_loss_protocol", protocol.to_string()));
@@ -359,6 +368,7 @@ pub async fn doctor(
             max_chunks,
             max_bytes,
             proof_profile: None,
+            sparse_materialization_protocol: None,
             known_loss_protocol: None,
         },
         auth_token.as_deref(),
@@ -403,6 +413,7 @@ pub async fn blob_info_scoped(
             max_chunks: Some(100_000),
             max_bytes: Some(256 * 1024 * 1024),
             proof_profile: None,
+            sparse_materialization_protocol: None,
             known_loss_protocol: None,
         },
         auth_token.as_deref(),
@@ -503,12 +514,15 @@ pub(crate) async fn preflight_clone_with_policy_and_token(
     policy: CloneIntegrityPolicy,
     auth_token: Option<&str>,
 ) -> Result<ClonePreflightEvidence> {
-    let credential_accepted = match probe_clone_preflight_capability(remote, repo, auth_token)
-        .await?
+    let (credential_accepted, sparse_materialization_v1) = match probe_clone_preflight_capability(
+        remote, repo, auth_token,
+    )
+    .await?
     {
         ClonePreflightCapability::BoundedV1 {
             credential_accepted,
-        } => credential_accepted,
+            sparse_materialization_v1,
+        } => (credential_accepted, sparse_materialization_v1),
         ClonePreflightCapability::LegacyAccessible => {
             let scoped =
                 shallow || branch.is_some() || paths.is_some_and(|paths| !paths.is_empty());
@@ -520,6 +534,7 @@ pub(crate) async fn preflight_clone_with_policy_and_token(
                     credential_accepted: false,
                     snapshot_token: None,
                     known_lost_blob_hashes: std::collections::HashSet::new(),
+                    sparse_materialization_v1: false,
                 });
             }
             return Err(OakError::Server(
@@ -536,13 +551,19 @@ pub(crate) async fn preflight_clone_with_policy_and_token(
         branch,
         paths,
         policy,
-        (verification, auth_token),
+        (
+            verification,
+            auth_token,
+            sparse_materialization_v1 && paths.is_some_and(|paths| !paths.is_empty()),
+        ),
     )
     .await?;
     Ok(ClonePreflightEvidence {
         credential_accepted,
         snapshot_token: Some(snapshot_token),
         known_lost_blob_hashes,
+        sparse_materialization_v1: sparse_materialization_v1
+            && paths.is_some_and(|paths| !paths.is_empty()),
     })
 }
 
@@ -550,6 +571,7 @@ pub(crate) struct ClonePreflightEvidence {
     pub credential_accepted: bool,
     pub snapshot_token: Option<String>,
     pub known_lost_blob_hashes: std::collections::HashSet<String>,
+    pub sparse_materialization_v1: bool,
 }
 
 fn clone_preflight_verification() -> Verification {
@@ -560,7 +582,10 @@ fn clone_preflight_verification() -> Verification {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClonePreflightCapability {
-    BoundedV1 { credential_accepted: bool },
+    BoundedV1 {
+        credential_accepted: bool,
+        sparse_materialization_v1: bool,
+    },
     LegacyAccessible,
 }
 
@@ -598,6 +623,10 @@ async fn probe_clone_preflight_capability(
                     .get("credential_accepted")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false),
+                sparse_materialization_v1: value
+                    .get("sparse_materialization_protocol")
+                    .and_then(|value| value.as_str())
+                    == Some(SPARSE_MATERIALIZATION_PROTOCOL),
             });
         }
         return Err(OakError::Server(
@@ -633,9 +662,9 @@ async fn preflight_clone_with_policy_and_verification(
     branch: Option<&str>,
     paths: Option<&[String]>,
     policy: CloneIntegrityPolicy,
-    proof: (Verification, Option<&str>),
+    proof: (Verification, Option<&str>, bool),
 ) -> Result<(String, std::collections::HashSet<String>)> {
-    let (verification, auth_token) = proof;
+    let (verification, auth_token, sparse_materialization_v1) = proof;
     let depth = shallow.then_some(1);
     let result = fetch_report(
         remote,
@@ -649,6 +678,8 @@ async fn preflight_clone_with_policy_and_verification(
             max_chunks: None,
             max_bytes: None,
             proof_profile: Some("bounded_v1"),
+            sparse_materialization_protocol: sparse_materialization_v1
+                .then_some(SPARSE_MATERIALIZATION_PROTOCOL),
             known_loss_protocol: Some(oak_core::protocol::KNOWN_LOSS_PROTOCOL),
         },
         auth_token,
@@ -671,6 +702,15 @@ async fn preflight_clone_with_policy_and_verification(
     if report.proof_profile.as_deref() != Some("bounded_v1") {
         return Err(OakError::Server(
             "invalid integrity response: server did not echo the requested bounded clone preflight profile"
+                .to_string(),
+        ));
+    }
+    if sparse_materialization_v1
+        && report.sparse_materialization_protocol.as_deref()
+            != Some(SPARSE_MATERIALIZATION_PROTOCOL)
+    {
+        return Err(OakError::Server(
+            "invalid integrity response: server did not acknowledge the requested sparse materialization protocol"
                 .to_string(),
         ));
     }
@@ -1191,7 +1231,7 @@ mod tests {
                 allow_legacy_scope: false,
                 allow_unverified_budget: true,
             },
-            (Verification::Metadata, None),
+            (Verification::Metadata, None, false),
         )
         .await
         .expect_err("real corruption cannot be bypassed");
@@ -1237,7 +1277,7 @@ mod tests {
                 allow_legacy_scope: false,
                 allow_unverified_budget: true,
             },
-            (Verification::Metadata, None),
+            (Verification::Metadata, None, false),
         )
         .await
         .unwrap();
@@ -1282,7 +1322,7 @@ mod tests {
             None,
             None,
             CloneIntegrityPolicy::default(),
-            (Verification::Metadata, None),
+            (Verification::Metadata, None, false),
         )
         .await
         .expect_err("budget exhaustion remains fail closed by default");

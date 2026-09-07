@@ -415,6 +415,7 @@ struct ClonePullRequest<'a> {
     auth_token: Option<&'a str>,
     snapshot_token: Option<&'a str>,
     known_loss_protocol: bool,
+    sparse_materialization_v1: bool,
 }
 
 fn validate_pull_missing_content(
@@ -485,6 +486,12 @@ async fn request_clone_pull(
         req = req.query(&[(
             "known_loss_protocol",
             super::known_loss::KNOWN_LOSS_PROTOCOL,
+        )]);
+    }
+    if request.sparse_materialization_v1 {
+        req = req.query(&[(
+            "sparse_materialization_protocol",
+            super::integrity::SPARSE_MATERIALIZATION_PROTOCOL,
         )]);
     }
     req.send()
@@ -627,6 +634,7 @@ async fn get_single_repo(
             auth_token: auth_token.as_deref(),
             snapshot_token: preflight.snapshot_token.as_deref(),
             known_loss_protocol: preflight.snapshot_token.is_some(),
+            sparse_materialization_v1: preflight.sparse_materialization_v1,
         },
     )
     .await?;
@@ -672,6 +680,7 @@ async fn get_single_repo(
                 auth_token: auth_token.as_deref(),
                 snapshot_token: preflight.snapshot_token.as_deref(),
                 known_loss_protocol: preflight.snapshot_token.is_some(),
+                sparse_materialization_v1: preflight.sparse_materialization_v1,
             },
         )
         .await

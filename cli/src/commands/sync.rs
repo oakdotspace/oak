@@ -88,6 +88,14 @@ pub(crate) async fn sync_from_parent_for_pull(
         .get_branch(&branch_name)?
         .ok_or_else(|| OakError::BranchNotFound(branch_name.clone()))?;
 
+    // Sparse repositories retain complete manifest identities while storing
+    // content only for the active cone. Merge planning may therefore compare
+    // out-of-cone hashes, but must load bytes only when resolving a real
+    // content conflict.
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    );
+
     let parent_name = branch.parent_branch.ok_or_else(|| {
         OakError::BranchNotFound(format!("branch '{branch_name}' has no parent to sync from"))
     })?;
@@ -140,9 +148,13 @@ pub(crate) async fn sync_from_parent_for_pull(
     };
 
     let parent_manifest = match &parent_commit {
-        Some(c) => {
-            super::merge::manifest_for_commit_or_unavailable(&repo, c, &branch_name, &parent_name)?
-        }
+        Some(c) => super::merge::manifest_for_commit_or_unavailable_in_cone(
+            &repo,
+            c,
+            &branch_name,
+            &parent_name,
+            cone.as_ref(),
+        )?,
         None => Manifest::empty(),
     };
 
@@ -161,11 +173,12 @@ pub(crate) async fn sync_from_parent_for_pull(
                     missing: branch_head.short().to_string(),
                 });
             }
-            Some(super::merge::manifest_for_commit_or_unavailable(
+            Some(super::merge::manifest_for_commit_or_unavailable_in_cone(
                 &repo,
                 &branch_commit,
                 &branch_name,
                 &parent_name,
+                cone.as_ref(),
             )?)
         } else {
             None
@@ -210,22 +223,35 @@ pub(crate) async fn sync_from_parent_for_pull(
         .get_commit(&branch_head)?
         .ok_or_else(|| missing_branch_head_error(&branch_name, &parent_name, &branch_head))?;
 
-    let branch_manifest = super::merge::manifest_for_commit_or_unavailable(
+    let branch_manifest = super::merge::manifest_for_commit_or_unavailable_in_cone(
         &repo,
         &branch_commit,
         &branch_name,
         &parent_name,
+        cone.as_ref(),
     )?;
 
     // Find the LCA manifest, passing the parent head that was just fetched from server.
     // This ensures that even when the parent is "main" (which has no local branch row),
     // the LCA finder can walk the parent's history correctly.
-    let base_manifest = super::merge::find_lca_manifest_with_parent(
-        &repo,
-        &branch_name,
-        &parent_name,
-        parent_head.as_ref(),
-    )?;
+    let base_manifest = if cone.is_some() {
+        // The manifest-only resolver proves the same ancestry and tree
+        // identity without requiring every excluded blob up front. Conflict
+        // resolution below still requires every byte it actually reads.
+        super::merge::find_lca_manifest_for_lazy_cache(
+            &repo,
+            &branch_name,
+            &parent_name,
+            parent_head.as_ref(),
+        )?
+    } else {
+        super::merge::find_lca_manifest_with_parent(
+            &repo,
+            &branch_name,
+            &parent_name,
+            parent_head.as_ref(),
+        )?
+    };
 
     // Path-by-path 3-way merge — the same `three_way_merge_manifests` that
     // `oak merge` and the server use, so a file's merge identity is
@@ -248,6 +274,22 @@ pub(crate) async fn sync_from_parent_for_pull(
     let binary_conflict_paths = resolution.binary_conflict_paths;
 
     let total_conflicts = conflict_paths.len() + binary_conflict_paths.len();
+
+    if let Some(cone) = cone.as_ref() {
+        let mut hidden_conflicts: Vec<&str> = conflict_paths
+            .iter()
+            .chain(binary_conflict_paths.iter())
+            .map(String::as_str)
+            .filter(|path| !cone.covers(path))
+            .collect();
+        hidden_conflicts.sort_unstable();
+        if !hidden_conflicts.is_empty() {
+            return Err(OakError::MergeFailed(format!(
+                "merge conflict outside the active sparse cone: {}. Widen the cone with `oak sparse add <path>` and retry so the conflict can be materialized and resolved",
+                hidden_conflicts.join(", ")
+            )));
+        }
+    }
 
     if total_conflicts > 0 {
         let merged_manifest = Manifest::new(merged_entries);
@@ -399,7 +441,16 @@ fn complete_sync(
                 context: format!("branch head for '{branch_name}'"),
                 missing: bh.short().to_string(),
             })?;
-        super::merge::manifest_for_commit_or_unavailable(repo, &bc, branch_name, parent_name)?
+        let cone = oak_core::SparseCone::from_metadata(
+            repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+        );
+        super::merge::manifest_for_commit_or_unavailable_in_cone(
+            repo,
+            &bc,
+            branch_name,
+            parent_name,
+            cone.as_ref(),
+        )?
     } else {
         Manifest::empty()
     };
