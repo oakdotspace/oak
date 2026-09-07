@@ -13,6 +13,8 @@
 //!   per-step logs)
 //! - `oak ci rerun <id>`  → `POST /api/:owner/:repo/ci/runs` with
 //!   `{"workflow", "branch", "commit", "event": "manual"}`
+//! - `oak ci cancel <id>` → exact-run preflight, then
+//!   `POST /api/:owner/:repo/ci/runs/:id/cancel` for ordinary CI only
 //!
 //! ## Defensive JSON parsing (fb-30)
 //!
@@ -45,6 +47,14 @@ const CI_MUTATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 const CI_RECEIPT_MAX_BYTES: usize = 1024 * 1024;
 
 async fn bounded_ci_body(mut response: reqwest::Response) -> Result<String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > CI_RECEIPT_MAX_BYTES as u64)
+    {
+        return Err(OakError::Server(
+            "CI response exceeds the 1 MiB receipt budget".into(),
+        ));
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -79,6 +89,16 @@ pub struct TriggerReceipt {
 pub struct CiDispatchReceipt {
     pub run: CiRun,
     pub run_ids: Vec<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CancelReceipt {
+    pub run_id: u64,
+    pub commit_hash: String,
+    pub event: String,
+    pub outcome: &'static str,
+    pub control_plane_cancellation_recorded: bool,
+    pub execution_stop: &'static str,
 }
 
 // ---------------------------------------------------------------------------
@@ -376,7 +396,7 @@ impl CiClient {
         let status = response.status();
         let body = bounded_ci_body(response).await?;
         if !status.is_success() {
-            return Err(OakError::Server(format!("ordinary_trigger_v1 is unavailable (HTTP {status}); no CI request was dispatched. Check server support and repository write access. {}",body.chars().take(500).collect::<String>())));
+            return Err(OakError::Server(format!("ordinary_trigger_v1 is unavailable (HTTP {status}); no CI request was dispatched. Check server support and repository write access. The response body was omitted because remote diagnostics may contain secrets")));
         }
         let capabilities: serde_json::Value = serde_json::from_str(&body).map_err(|_| {
             OakError::Server("Invalid CI capability response; no CI request was dispatched".into())
@@ -397,10 +417,14 @@ impl CiClient {
         let status = response.status();
         let body = bounded_ci_body(response).await.map_err(ambiguity)?;
         if !status.is_success() {
-            return Err(OakError::Server(format!("CI trigger rejected (HTTP {status}): {}. A 412 requires reviewing the moved head; a 409 means the key belongs to a different request. For transient/uncertain outcomes retry the identical request with the same idempotency key",body.chars().take(500).collect::<String>())));
+            return Err(OakError::Server(format!("CI trigger rejected (HTTP {status}). A 412 requires reviewing the moved head; a 409 means the key belongs to a different request. For transient/uncertain outcomes retry the identical request with the same idempotency key. The response body was omitted because remote diagnostics may contain secrets")));
         }
-        let receipt: TriggerReceipt = serde_json::from_str(&body)
-            .map_err(|e| ambiguity(OakError::Server(format!("invalid receipt: {e}"))))?;
+        let receipt: TriggerReceipt = serde_json::from_str(&body).map_err(|_| {
+            ambiguity(OakError::Server(
+                "invalid receipt; parser diagnostics omitted because they may contain remote secrets"
+                    .into(),
+            ))
+        })?;
         if receipt.protocol != "ordinary_trigger_v1"
             || receipt.branch != branch
             || receipt.commit_hash != expected_commit
@@ -526,6 +550,155 @@ impl CiClient {
             .await
             .map_err(|e| OakError::Http(e.to_string()))?;
         parse_json_lenient(&body)
+    }
+
+    async fn cancel_run_metadata(&self, id: u64) -> Result<CiRun> {
+        let client = crate::http::api_client();
+        let response = self
+            .authed(client.get(format!("{}/{id}", self.runs_url())))
+            .timeout(CI_MUTATION_TIMEOUT)
+            .send()
+            .await
+            .map_err(|_| {
+                OakError::Http(
+                    "CI cancellation preflight had a network failure before any cancellation request; no cancellation request was sent"
+                        .into(),
+                )
+            })?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(OakError::Server(format!(
+                "CI cancellation is unavailable: exact run {id} could not be read (HTTP 404). The server may not support CI or the run may not belong to this repository; no cancellation request was sent"
+            )));
+        }
+        if status.is_redirection() {
+            return Err(OakError::Server(format!(
+                "CI cancellation preflight was redirected (HTTP {status}); no cancellation request was sent and the redirect target was not followed"
+            )));
+        }
+        if !status.is_success() {
+            return Err(OakError::Server(format!(
+                "CI cancellation preflight failed (HTTP {status}); no cancellation request was sent. The response body was omitted because remote diagnostics may contain secrets"
+            )));
+        }
+        let body = bounded_ci_body(response).await.map_err(|error| {
+            let reason = if error.to_string().contains("1 MiB") {
+                "the response exceeds the 1 MiB metadata budget"
+            } else if error.to_string().contains("UTF-8") {
+                "the response is not UTF-8"
+            } else {
+                "the bounded response stream failed"
+            };
+            OakError::Server(format!(
+                "CI cancellation preflight could not safely read exact run {id}: {reason}; no cancellation request was sent. Inspect metadata read-only with `oak ci logs {id} --summary --json`"
+            ))
+        })?;
+        parse_json_lenient(&body).map_err(|_| {
+            OakError::Server(
+                "CI cancellation preflight returned malformed run metadata; no cancellation request was sent. Parser diagnostics were omitted because they may contain remote secrets"
+                    .into(),
+            )
+        })
+    }
+
+    /// Cancel one exact ordinary push/merge run through the legacy endpoint.
+    /// Client preflight checks the immutable run id/commit/event record;
+    /// repository authorization remains server-side. This is not an atomic
+    /// branch-head comparison and does not advertise a new server capability.
+    pub async fn cancel_exact(&self, run_id: u64, expected_commit: &str) -> Result<CancelReceipt> {
+        if run_id == 0
+            || run_id > i64::MAX as u64
+            || expected_commit.len() != 64
+            || !expected_commit
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(OakError::InvalidArgument(
+                "CI cancellation requires a positive run id and full lowercase 64-character commit hash"
+                    .into(),
+            ));
+        }
+
+        let run = self.cancel_run_metadata(run_id).await?;
+        if run.id != run_id || run.commit_hash != expected_commit {
+            return Err(OakError::Server(
+                "CI run identity or commit moved or does not match the requested cancellation; no cancellation request was sent"
+                    .into(),
+            ));
+        }
+        if !matches!(run.event.as_str(), "push" | "merge") {
+            return Err(OakError::Server(format!(
+                "CI run {run_id} is not an ordinary push/merge run; manual, protected, release, and unknown events cannot be cancelled by this command. No cancellation request was sent"
+            )));
+        }
+        if run.status == "completed" {
+            return Err(OakError::Server(format!(
+                "CI run {run_id} is already terminal; no cancellation request was sent"
+            )));
+        }
+        if !matches!(run.status.as_str(), "queued" | "running")
+            || run.conclusion.is_some()
+            || run.error.is_some()
+            || run.finished_at.is_some()
+        {
+            return Err(OakError::Server(format!(
+                "CI run {run_id} has unknown or inconsistent lifecycle metadata; no cancellation request was sent"
+            )));
+        }
+
+        let client = crate::http::api_client();
+        let response = self
+            .authed(client.post(format!("{}/{run_id}/cancel", self.runs_url())))
+            .timeout(CI_MUTATION_TIMEOUT)
+            .send()
+            .await
+            .map_err(|_| {
+                OakError::Server(format!(
+                    "CI cancellation outcome is unconfirmed after a network failure. Do not retry blindly; inspect run {run_id} read-only"
+                ))
+            })?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(CancelReceipt {
+                run_id,
+                commit_hash: expected_commit.to_owned(),
+                event: run.event,
+                outcome: "control_plane_cancellation_recorded",
+                control_plane_cancellation_recorded: true,
+                execution_stop: "unconfirmed_best_effort",
+            });
+        }
+        if status == reqwest::StatusCode::CONFLICT {
+            // A bare 409 is not a terminal-state certificate across server
+            // versions. Confirm a race only through one fresh, bounded read.
+            return match self.cancel_run_metadata(run_id).await {
+                Ok(observed)
+                    if observed.id == run_id
+                        && observed.commit_hash == expected_commit
+                        && observed.event == run.event
+                        && observed.status == "completed" =>
+                {
+                    Err(OakError::Server(format!(
+                        "CI cancellation was not accepted because run {run_id} became terminal; terminal no-op confirmed by a read-only exact-run re-fetch"
+                    )))
+                }
+                _ => Err(OakError::Server(format!(
+                    "CI cancellation_not_confirmed: run {run_id} returned HTTP 409, and a bounded read-only re-fetch did not confirm a matching terminal run. No retry was attempted"
+                ))),
+            };
+        }
+        if status == reqwest::StatusCode::REQUEST_TIMEOUT
+            || status.is_server_error()
+            || status.is_redirection()
+            || status.is_success()
+        {
+            return Err(OakError::Server(format!(
+                "CI cancellation outcome is unconfirmed after HTTP {status}. Do not retry blindly; inspect run {run_id} read-only. The response body and redirect target were omitted"
+            )));
+        }
+        Err(OakError::Server(format!(
+            "CI cancellation was rejected (HTTP {status}); no cancellation was recorded by this request. The response body was omitted because remote diagnostics may contain secrets"
+        )))
     }
 
     /// `POST /ci/runs` — dispatch a manual run of `workflow` at
@@ -678,6 +851,18 @@ struct WaitJson<'a> {
     recommended_next_commands: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct CancelJson<'a> {
+    schema_version: u32,
+    run_id: u64,
+    commit_hash: &'a str,
+    event: &'a str,
+    outcome: &'a str,
+    control_plane_cancellation_recorded: bool,
+    execution_stop: &'a str,
+    recommended_next_commands: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
@@ -726,6 +911,37 @@ pub async fn trigger(
             receipt.branch,
             receipt.commit_hash
         ));
+        output::info(&follow);
+        Ok(())
+    }
+}
+
+/// `oak ci cancel RUN_ID --commit HASH [--json]` — cancel only an exact,
+/// ordinary push/merge run. The server records control-plane cancellation;
+/// stopping already-running backend execution remains best effort.
+pub async fn cancel(path: &Path, run_id: u64, expected_commit: &str, json: bool) -> Result<()> {
+    let api = CiClient::from_repo(path)?;
+    let receipt = api.cancel_exact(run_id, expected_commit).await?;
+    let follow = format!("oak ci status --run {run_id} --commit {expected_commit} --json");
+    if json {
+        output::print_json(&CancelJson {
+            schema_version: SCHEMA_VERSION,
+            run_id: receipt.run_id,
+            commit_hash: &receipt.commit_hash,
+            event: &receipt.event,
+            outcome: receipt.outcome,
+            control_plane_cancellation_recorded: receipt.control_plane_cancellation_recorded,
+            execution_stop: receipt.execution_stop,
+            recommended_next_commands: vec![follow],
+        })
+    } else {
+        output::success(&format!(
+            "Recorded control-plane cancellation for ordinary {} CI run #{run_id} at {expected_commit}.",
+            receipt.event
+        ));
+        output::warning(
+            "Backend execution stop is best effort and is not confirmed by this response.",
+        );
         output::info(&follow);
         Ok(())
     }

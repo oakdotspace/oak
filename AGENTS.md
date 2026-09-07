@@ -45,6 +45,8 @@ oak ci logs <run-id>               # a run's step-by-step logs
 oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --json
                                    # exact-head ordinary CI; requires ordinary_trigger_v1; reuse key and full request on retry
 oak ci rerun <run-id>              # legacy rerun; reports all IDs, but older servers may use current branch head
+oak ci cancel RUN_ID --commit HASH --json
+                                   # exact ordinary push/merge run only; never branch-latest, manual, protected, or release
 
 oak feedback show fb-165 --json    # admin-only redacted detail; revision is optional on older servers
 oak feedback transition fb-165 --expected-revision TOKEN --status in_progress --json

@@ -1262,6 +1262,21 @@ enum CiCommands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Cancel an exact ordinary push/merge run. Manual, protected, release,
+    /// terminal, moved, and unknown runs are rejected before mutation.
+    Cancel {
+        /// Exact run id to cancel (never inferred from a branch or latest run).
+        run_id: u64,
+
+        /// Full lowercase commit hash that the run must match.
+        #[arg(long, value_name = "HASH")]
+        commit: String,
+
+        /// Emit a minimal machine-readable receipt.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1894,6 +1909,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
                 | CiCommands::Wait { json: true, .. }
                 | CiCommands::Logs { json: true, .. }
                 | CiCommands::Rerun { json: true, .. }
+                | CiCommands::Cancel { json: true, .. }
         ),
         Commands::Agent {
             action: AgentCommands::State { json, .. },
@@ -1967,6 +1983,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
                 | CiCommands::Wait { json: true, .. }
                 | CiCommands::Logs { json: true, .. }
                 | CiCommands::Rerun { json: true, .. }
+                | CiCommands::Cancel { json: true, .. }
         ),
         Commands::Agent {
             action: AgentCommands::State { json: true, .. },
@@ -3316,6 +3333,11 @@ fn main() {
             CiCommands::Rerun { run_id, json } => {
                 rt.block_on(commands::ci::rerun(&cwd, run_id, json))
             }
+            CiCommands::Cancel {
+                run_id,
+                commit,
+                json,
+            } => rt.block_on(commands::ci::cancel(&cwd, run_id, &commit, json)),
         },
 
         Commands::CiFetch {

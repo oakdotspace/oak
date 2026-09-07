@@ -125,10 +125,16 @@ oak ci status              # CI for the current branch head — exit 0 pass, 1 f
 oak ci runs [--limit N]    # recent runs: id, workflow, branch, commit, status, duration
 oak ci logs <run-id>       # step-by-step logs
 oak ci rerun <run-id>      # re-dispatch at the same commit, for infra flakes
+oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
 
 oak merge --wait           # ride the gate out instead of polling
 oak merge --force          # override it, after reading the failure
 ```
+
+Cancellation requires an explicit run ID and full lowercase commit hash. It
+rejects manual, protected, release, terminal, moved, and unknown runs before
+mutation. A successful receipt confirms the control-plane cancellation record;
+stopping already-running execution remains best effort and is not confirmed.
 
 ## Working with large monorepos
 

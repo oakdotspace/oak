@@ -42,6 +42,7 @@ oak ci logs RUN_ID --summary --json # metadata only, no logs or script bodies
 oak ci logs RUN_ID --failed --max-bytes 65536 --json # failed steps with bounded log text
 oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --json
 oak ci rerun RUN_ID       # legacy request; returns IDs, not an exact-commit guarantee
+oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
 ```
 
 All take `--json`.
@@ -100,6 +101,27 @@ returned run whose server-provided branch/commit match the request. Missing or
 invalid IDs fail with an uncertain-outcome error—never a fabricated run 0.
 Inspect `oak ci runs` before retrying a legacy request with an uncertain outcome.
 If the code is wrong, fix it and push; a new head gets a new run.
+
+`oak ci cancel` is deliberately narrower than the server endpoint. It requires
+one explicit positive run ID and its full lowercase commit hash, reads that
+exact immutable run record, and only sends the existing cancellation POST when
+the ID and commit match, the event is exactly `push` or `merge`, and the run is
+known to be queued or running. It never guesses the latest branch run, performs
+bulk cancellation, or cancels `manual` runs (including protected/release work).
+
+The preflight response is limited to 1 MiB and 60 seconds. An older server may
+embed logs in run detail; if that makes the response exceed the limit, the
+command fails before mutation and recommends `oak ci logs RUN_ID --summary
+--json` for read-only inspection. It does not fall back to an unbounded read.
+The HTTP client never follows redirects or replays the POST.
+
+HTTP 204 means only that the control-plane cancellation was recorded; backend
+execution stop is best effort and remains explicitly unconfirmed. On HTTP 409,
+one bounded read-only re-fetch may confirm that the exact run became terminal;
+otherwise the outcome is `cancellation_not_confirmed` and must be inspected,
+not blindly retried. Network errors, HTTP 408, 5xx, redirects, and malformed success
+responses are likewise unconfirmed. Diagnostics never echo response bodies or
+redirect targets because those can contain credentials or private logs.
 
 ## Typical landing sequence (when asked to land)
 
