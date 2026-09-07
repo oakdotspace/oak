@@ -591,6 +591,50 @@ fn resolve_merge_base_impl(
     branch_b_head: Option<&Hash>,
     require_blobs: bool,
 ) -> Result<MergeBaseResolution> {
+    let hash = match resolve_merge_base_identity(repo, branch_a, branch_b, branch_b_head)? {
+        MergeBaseIdentity::Commit(hash) => hash,
+        MergeBaseIdentity::DeclaredRoot => {
+            return Ok(MergeBaseResolution::DeclaredRoot(Manifest::empty()))
+        }
+        MergeBaseIdentity::Unavailable(reason) => {
+            return Ok(MergeBaseResolution::Unavailable(reason))
+        }
+    };
+    let commit = repo.get_commit(&hash)?.ok_or_else(|| {
+        incomplete_ancestry_error(branch_a, branch_b, std::slice::from_ref(&hash))
+    })?;
+    let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? else {
+        return Ok(MergeBaseResolution::Unavailable(
+            MergeBaseUnavailable::IncompleteManifestData {
+                missing: vec![commit.manifest_hash],
+            },
+        ));
+    };
+    if require_blobs {
+        let missing = missing_blobs_in_manifest(repo, &manifest)?;
+        if !missing.is_empty() {
+            return Ok(MergeBaseResolution::Unavailable(
+                MergeBaseUnavailable::IncompleteBlobData { missing },
+            ));
+        }
+    }
+    Ok(MergeBaseResolution::CommonAncestor(manifest))
+}
+
+pub(crate) enum MergeBaseIdentity {
+    Commit(Hash),
+    DeclaredRoot,
+    Unavailable(MergeBaseUnavailable),
+}
+
+/// Select the same proven base as merge without requiring its object closure.
+/// Preparation may hydrate this identity, never invent one from missing ancestry.
+pub(crate) fn resolve_merge_base_identity(
+    repo: &dyn Repository,
+    branch_a: &str,
+    branch_b: &str,
+    branch_b_head: Option<&Hash>,
+) -> Result<MergeBaseIdentity> {
     // Collect ancestor hashes for both branches
     let a_walk = collect_ancestors(repo, branch_a)?;
     let b_walk = if let Some(head) = branch_b_head {
@@ -607,37 +651,20 @@ fn resolve_merge_base_impl(
             let b_depth = b_walk.depth(hash).unwrap_or(usize::MAX);
             let missing_edges = missing_edges_that_can_hide_lca(&a_walk, a_depth, &b_walk, b_depth);
             if !missing_edges.is_empty() {
-                return Ok(MergeBaseResolution::Unavailable(
+                return Ok(MergeBaseIdentity::Unavailable(
                     MergeBaseUnavailable::IncompleteAncestry {
                         missing: missing_edges,
                     },
                 ));
             }
-            let Some(commit) = repo.get_commit(hash)? else {
-                return Ok(MergeBaseResolution::Unavailable(
+            if repo.get_commit(hash)?.is_none() {
+                return Ok(MergeBaseIdentity::Unavailable(
                     MergeBaseUnavailable::IncompleteAncestry {
                         missing: vec![hash.clone()],
                     },
                 ));
-            };
-            let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? else {
-                return Ok(MergeBaseResolution::Unavailable(
-                    MergeBaseUnavailable::IncompleteManifestData {
-                        missing: vec![commit.manifest_hash.clone()],
-                    },
-                ));
-            };
-            if require_blobs {
-                let missing_blobs = missing_blobs_in_manifest(repo, &manifest)?;
-                if !missing_blobs.is_empty() {
-                    return Ok(MergeBaseResolution::Unavailable(
-                        MergeBaseUnavailable::IncompleteBlobData {
-                            missing: missing_blobs,
-                        },
-                    ));
-                }
             }
-            return Ok(MergeBaseResolution::CommonAncestor(manifest));
+            return Ok(MergeBaseIdentity::Commit(hash.clone()));
         }
     }
 
@@ -648,19 +675,19 @@ fn resolve_merge_base_impl(
     // repository tree is the declared fork point. Keep this explicit and
     // metadata-gated so unrelated disjoint histories still fail clearly.
     if declared_root_base(repo, branch_a, branch_b, &a_walk.ancestors)? {
-        return Ok(MergeBaseResolution::DeclaredRoot(Manifest::empty()));
+        return Ok(MergeBaseIdentity::DeclaredRoot);
     }
 
     let missing_edges = all_missing_edges(&a_walk, &b_walk);
     if !missing_edges.is_empty() {
-        return Ok(MergeBaseResolution::Unavailable(
+        return Ok(MergeBaseIdentity::Unavailable(
             MergeBaseUnavailable::IncompleteAncestry {
                 missing: missing_edges,
             },
         ));
     }
 
-    Ok(MergeBaseResolution::Unavailable(
+    Ok(MergeBaseIdentity::Unavailable(
         MergeBaseUnavailable::NoVerifiedCommonAncestor,
     ))
 }

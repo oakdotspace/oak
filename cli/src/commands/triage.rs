@@ -1150,14 +1150,16 @@ async fn prepare_remote_branches_for_triage(
     heads.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     heads.dedup_by(|a, b| a.as_str() == b.as_str());
 
+    let mut preparation_budget = crate::commands::blob_fetch::ReviewPreparationBudget::new();
     if !heads.is_empty() {
-        if let Err(error) = crate::commands::blob_fetch::ensure_commits_local(
+        if let Err(error) = crate::commands::blob_fetch::ensure_review_commits_with_budget(
             repo,
             &remote.remote_url,
             &remote.owner,
             &remote.repo_name,
             remote.token.as_deref(),
             &heads,
+            &mut preparation_budget,
         )
         .await
         {
@@ -1205,6 +1207,29 @@ async fn prepare_remote_branches_for_triage(
         }
     }
 
+    let candidates: Vec<_> = branches
+        .iter()
+        .filter(|branch| !errors.contains_key(*branch))
+        .cloned()
+        .collect();
+    let against_head = branch_heads
+        .get(against)
+        .and_then(|head| head.as_deref())
+        .and_then(|head| oak_core::Hash::from_hex(head).ok());
+    if let Err(error) = crate::commands::review::prepare_remote_review_bases(
+        repo,
+        remote,
+        &candidates,
+        against,
+        against_head.as_ref(),
+        &mut preparation_budget,
+    )
+    .await
+    {
+        for branch in &candidates {
+            errors.insert(branch.clone(), error.to_string());
+        }
+    }
     errors
 }
 

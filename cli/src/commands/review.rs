@@ -3001,13 +3001,15 @@ async fn prepare_remote_branch_review(
     if let Some(head) = against_head.as_deref() {
         heads.push(Hash::from_hex(head)?);
     }
-    crate::commands::blob_fetch::ensure_commits_local(
+    let mut preparation_budget = crate::commands::blob_fetch::ReviewPreparationBudget::new();
+    crate::commands::blob_fetch::ensure_review_commits_with_budget(
         repo,
         &remote.remote_url,
         &remote.owner,
         &remote.repo_name,
         remote.token.as_deref(),
         &heads,
+        &mut preparation_budget,
     )
     .await?;
     crate::commands::branch::store_remote_branch_metadata(
@@ -3029,10 +3031,54 @@ async fn prepare_remote_branch_review(
         )?;
     }
     let against_head = against_head.as_deref().map(Hash::from_hex).transpose()?;
+    prepare_remote_review_bases(
+        repo,
+        remote,
+        &[branch.to_string()],
+        against,
+        against_head.as_ref(),
+        &mut preparation_budget,
+    )
+    .await?;
     Ok(RemoteReviewPreparation {
         workspace,
         against_head,
     })
+}
+
+pub(crate) async fn prepare_remote_review_bases(
+    repo: &oak_core::SqliteRepository,
+    remote: &crate::commands::branch::RemoteIdentity,
+    branches: &[String],
+    against: &str,
+    against_head: Option<&Hash>,
+    budget: &mut crate::commands::blob_fetch::ReviewPreparationBudget,
+) -> Result<()> {
+    let mut bases = std::collections::BTreeSet::new();
+    for branch in branches {
+        budget.check_deadline()?;
+        if let crate::commands::merge::MergeBaseIdentity::Commit(base) =
+            crate::commands::merge::resolve_merge_base_identity(
+                repo,
+                branch,
+                against,
+                against_head,
+            )?
+        {
+            bases.insert(base.to_string());
+        }
+    }
+    crate::commands::blob_fetch::ensure_review_commits_with_budget(
+        repo,
+        &remote.remote_url,
+        &remote.owner,
+        &remote.repo_name,
+        remote.token.as_deref(),
+        &bases.into_iter().map(Hash).collect::<Vec<_>>(),
+        budget,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Machine-readable endpoint diff — the `--json` twin of `oak diff <rev>

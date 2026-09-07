@@ -129,6 +129,25 @@ Print the current HEAD commit hash.
   `--only BUCKET`, `--limit`, `--analysis-depth`)
 - `rename OLD NEW`
 
+Remote review and triage prepare source/target trees and the exact verified
+merge-base tree closure through the existing commit-info endpoint. Shared bases
+are deduplicated within a triage request. Each fetch accepts at most 256 commit
+identities. Source/target and base preparation share 128 MiB of response bytes
+and a 30-second cooperative deadline. A memoized structural check runs on cached
+and fetched trees before any manifest expansion: distinct prepared roots share
+a budget of one million expanded entries and 64 MiB expanded file-path bytes,
+with maximum tree depth 256 and 100,000 unique trees. Missing trees are fetched;
+budget exhaustion is incomplete evidence, not corruption. Cached complete
+manifests need no network fetch. Deadline checks surround parsing and occur in
+validation/storage loops; the async timer does not preempt synchronous work or
+promise a hard wall-clock limit for the entire review command. These are review
+bounds, not new push/pull caps.
+Preparation may cache verified objects and refresh remote metadata, but does not
+switch branches, move the checkout, or scan/store dirty file bytes. It does not
+fetch arbitrary ancestry or all base blob contents: missing ancestry, denied or
+missing objects, budget exhaustion, and missing merge-content bytes remain
+explicit failures/unavailable evidence, never a clean merge certification.
+
 ### oak switch [NAME]
 - `NAME` — switch to a branch (fetched from remote when not local), or with
   `-d/--detach`, detach HEAD at a commit hash

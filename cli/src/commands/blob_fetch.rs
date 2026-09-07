@@ -42,6 +42,8 @@ fn shared_client() -> reqwest::Client {
 }
 
 use super::pull::{download_client, max_concurrent_downloads};
+mod review_budget;
+pub(crate) use review_budget::ReviewPreparationBudget;
 
 #[derive(Serialize)]
 struct BlobInfoRequest<'a> {
@@ -274,8 +276,117 @@ pub async fn ensure_commits_local(
     api_key: Option<&str>,
     commit_hashes: &[Hash],
 ) -> Result<()> {
+    ensure_commits_local_impl(
+        repo,
+        remote_url,
+        owner,
+        repo_name,
+        api_key,
+        commit_hashes,
+        None,
+    )
+    .await
+}
+
+/// Review-specific transport bounds; legacy hydration callers keep their envelope.
+#[cfg(test)]
+pub(crate) async fn ensure_review_commits_local(
+    repo: &SqliteRepository,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    api_key: Option<&str>,
+    commit_hashes: &[Hash],
+) -> Result<()> {
+    ensure_commits_local_bounded(
+        repo,
+        remote_url,
+        owner,
+        repo_name,
+        api_key,
+        commit_hashes,
+        (128 * 1024 * 1024, std::time::Duration::from_secs(30)),
+    )
+    .await
+}
+
+pub(crate) async fn ensure_review_commits_with_budget(
+    repo: &SqliteRepository,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    api_key: Option<&str>,
+    commit_hashes: &[Hash],
+    budget: &mut ReviewPreparationBudget,
+) -> Result<()> {
+    budget.check_deadline()?;
+    if commit_hashes.len() > 256 {
+        return Err(OakError::Server("review preparation incomplete: at most 256 exact commits per request; narrow the branch selection".into()));
+    }
+    tokio::time::timeout(
+        budget.remaining(),
+        ensure_commits_local_impl(
+            repo,
+            remote_url,
+            owner,
+            repo_name,
+            api_key,
+            commit_hashes,
+            Some(budget),
+        ),
+    )
+    .await
+    .map_err(|_| OakError::Server("review preparation incomplete: time budget exceeded".into()))?
+}
+
+#[cfg(test)]
+async fn ensure_commits_local_bounded(
+    repo: &SqliteRepository,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    api_key: Option<&str>,
+    commit_hashes: &[Hash],
+    budget: (usize, std::time::Duration),
+) -> Result<()> {
+    let mut limits = ReviewPreparationBudget::with_limits(budget.0, budget.1);
+    ensure_review_commits_with_budget(
+        repo,
+        remote_url,
+        owner,
+        repo_name,
+        api_key,
+        commit_hashes,
+        &mut limits,
+    )
+    .await
+}
+
+async fn ensure_commits_local_impl(
+    repo: &SqliteRepository,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    api_key: Option<&str>,
+    commit_hashes: &[Hash],
+    mut review_budget: Option<&mut ReviewPreparationBudget>,
+) -> Result<()> {
     let mut missing: Vec<String> = Vec::new();
     for hash in commit_hashes {
+        if let Some(budget) = review_budget.as_deref_mut() {
+            if let Some(commit) = repo.get_commit(hash)? {
+                match budget.inspect(&commit.manifest_hash, |hash| repo.get_tree(hash)) {
+                    Ok(()) => continue,
+                    Err(OakError::ManifestNotFound(_)) => {
+                        missing.push(hash.to_string());
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            missing.push(hash.to_string());
+            continue;
+        }
         match repo.get_commit(hash)? {
             Some(commit) if repo.get_manifest(&commit.manifest_hash)?.is_some() => {}
             Some(commit) if commit.manifest_hash == Manifest::empty().hash => {
@@ -303,16 +414,44 @@ pub async fn ensure_commits_local(
     .map_err(|e| OakError::Http(e.to_string()))?;
 
     if !resp.status().is_success() {
+        if let Some(budget) = review_budget.as_deref() {
+            budget.check_deadline()?;
+            // Error bodies are untrusted too. Review needs the failure status,
+            // not an unbounded diagnostic body outside its response-byte budget.
+            return Err(OakError::Server(format!(
+                "review preparation incomplete: commit info request failed: HTTP {} (response body omitted)",
+                resp.status()
+            )));
+        }
         return Err(OakError::Server(format!(
             "commit info request failed: {}",
             crate::http::error_text(resp).await
         )));
     }
 
-    let info: CommitInfoResponse = resp
-        .json()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+    let info: CommitInfoResponse = if let Some(budget) = review_budget.as_deref_mut() {
+        let mut bytes = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(frame) = stream.next().await {
+            budget.check_deadline()?;
+            let frame = frame.map_err(|e| OakError::Http(e.to_string()))?;
+            if frame.len() > budget.bytes_left {
+                return Err(OakError::Server(
+                    "review preparation incomplete: commit response byte budget exceeded".into(),
+                ));
+            }
+            budget.bytes_left -= frame.len();
+            bytes.extend_from_slice(&frame);
+        }
+        budget.check_deadline()?;
+        let parsed = serde_json::from_slice(&bytes).map_err(|e| OakError::Http(e.to_string()))?;
+        budget.check_deadline()?;
+        parsed
+    } else {
+        resp.json()
+            .await
+            .map_err(|e| OakError::Http(e.to_string()))?
+    };
 
     validate_exact_hash_response(
         &missing,
@@ -326,6 +465,9 @@ pub async fn ensure_commits_local(
     // must not smuggle in trees unrelated to the requested commits.
     let mut commits = Vec::with_capacity(info.commits.len());
     for commit_data in &info.commits {
+        if let Some(budget) = review_budget.as_deref() {
+            budget.check_deadline()?;
+        }
         commits.push(
             oak_core::protocol::commit_data_to_core(commit_data)
                 .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?,
@@ -335,6 +477,9 @@ pub async fn ensure_commits_local(
     let mut trees = Vec::with_capacity(info.trees.len());
     let mut tree_by_hash = std::collections::HashMap::with_capacity(info.trees.len());
     for tree_data in &info.trees {
+        if let Some(budget) = review_budget.as_deref() {
+            budget.check_deadline()?;
+        }
         let tree = oak_core::protocol::tree_data_to_core(tree_data)
             .map_err(|e| OakError::Server(format!("invalid tree object from server: {e}")))?;
         if tree_by_hash
@@ -357,6 +502,9 @@ pub async fn ensure_commits_local(
         .map(|commit| commit.manifest_hash.clone())
         .collect();
     while let Some(hash) = pending.pop() {
+        if let Some(budget) = review_budget.as_deref() {
+            budget.check_deadline()?;
+        }
         if !reachable.insert(hash.clone()) {
             continue;
         }
@@ -386,11 +534,23 @@ pub async fn ensure_commits_local(
         )));
     }
 
+    if let Some(budget) = review_budget.as_deref_mut() {
+        for commit in &commits {
+            budget.inspect(&commit.manifest_hash, |hash| {
+                Ok(tree_by_hash.get(hash).cloned())
+            })?;
+        }
+        budget.check_deadline()?;
+    }
+
     // One transaction covers all tree/commit writes. Although every object
     // above is already valid, a storage failure halfway through must not leave
     // a torn local cache that makes a later fetch incorrectly look complete.
     let bulk = super::BulkTxn::begin(repo)?;
     for tree in &trees {
+        if let Some(budget) = review_budget.as_deref() {
+            budget.check_deadline()?;
+        }
         repo.store_tree(tree)?;
     }
     if commits
@@ -400,7 +560,8 @@ pub async fn ensure_commits_local(
         repo.store_manifest(&Manifest::empty())?;
     }
     for commit in &commits {
-        if repo.get_manifest(&commit.manifest_hash)?.is_none()
+        if review_budget.is_none()
+            && repo.get_manifest(&commit.manifest_hash)?.is_none()
             && commit.manifest_hash != empty_tree_hash
         {
             return Err(OakError::IncompleteManifestData {
@@ -409,7 +570,13 @@ pub async fn ensure_commits_local(
                 missing: commit.manifest_hash.short().to_string(),
             });
         }
+        if let Some(budget) = review_budget.as_deref() {
+            budget.check_deadline()?;
+        }
         repo.store_commit(commit)?;
+    }
+    if let Some(budget) = review_budget.as_deref() {
+        budget.check_deadline()?;
     }
     bulk.commit()?;
 
@@ -846,6 +1013,179 @@ mod tests {
     use oak_core::{Commit, FileMode, ManifestEntry, Repository};
     use tempfile::TempDir;
     use wiremock::matchers::{method, path as urlpath};
+
+    fn shared_tree_graph(depth: usize) -> (Commit, Vec<oak_core::Tree>) {
+        let mut trees = vec![oak_core::Tree::new(vec![oak_core::TreeEntry {
+            name: "file".into(),
+            kind: oak_core::TreeEntryKind::Blob,
+            hash: oak_core::hash_bytes(b"x"),
+            mode: FileMode::Regular,
+        }])
+        .unwrap()];
+        for _ in 0..depth {
+            let child = trees.last().unwrap().hash.clone();
+            trees.push(
+                oak_core::Tree::new(
+                    ["a", "b"]
+                        .into_iter()
+                        .map(|name| oak_core::TreeEntry {
+                            name: name.into(),
+                            kind: oak_core::TreeEntryKind::Tree,
+                            hash: child.clone(),
+                            mode: FileMode::Regular,
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            );
+        }
+        let commit = Commit::with_timestamp(
+            "main".into(),
+            None,
+            None,
+            trees.last().unwrap().hash.clone(),
+            "qa".into(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        (commit, trees)
+    }
+
+    #[tokio::test]
+    async fn cached_review_rejects_tiny_dag_with_exponential_expansion() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let (commit, trees) = shared_tree_graph(20);
+        assert!(
+            trees
+                .iter()
+                .map(|t| t.canonical_bytes().len())
+                .sum::<usize>()
+                < 10_000
+        );
+        for tree in &trees {
+            repo.store_tree(tree).unwrap();
+        }
+        repo.store_commit(&commit).unwrap();
+        let error = ensure_review_commits_local(
+            &repo,
+            "http://127.0.0.1:1",
+            "oak",
+            "oak",
+            None,
+            &[commit.hash],
+        )
+        .await
+        .expect_err("review must reject expanded work before flattening a tiny shared DAG");
+        assert!(error.to_string().contains("work budget"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn fresh_review_rejects_expansion_before_publishing_any_tree() {
+        review_shared_response(20, false).await;
+    }
+
+    #[tokio::test]
+    async fn review_accepts_small_valid_shared_tree_graph() {
+        review_shared_response(4, true).await;
+    }
+
+    async fn review_shared_response(depth: usize, accepted: bool) {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let server = MockServer::start().await;
+        let (commit, trees) = shared_tree_graph(depth);
+        let wire = CommitData {
+            hash: commit.hash.to_string(),
+            branch_name: commit.branch_name.clone(),
+            parent_hash: None,
+            merge_parent_hash: None,
+            manifest_hash: commit.manifest_hash.to_string(),
+            author: commit.author.clone(),
+            message: None,
+            timestamp: commit.timestamp.to_rfc3339(),
+            files: vec![],
+        };
+        let body = serde_json::json!({"commits":[wire],"trees":trees.iter().map(oak_core::protocol::tree_to_wire).collect::<Vec<_>>()});
+        assert!(serde_json::to_vec(&body).unwrap().len() < 20_000);
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = ensure_review_commits_local(
+            &repo,
+            &server.uri(),
+            "oak",
+            "oak",
+            None,
+            std::slice::from_ref(&commit.hash),
+        )
+        .await;
+        if accepted {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("work budget"));
+        }
+        assert_eq!(repo.get_commit(&commit.hash).unwrap().is_some(), accepted);
+        for tree in &trees {
+            assert_eq!(repo.get_tree(&tree.hash).unwrap().is_some(), accepted);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_work_budget_is_shared_across_head_and_base_fetches() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let (commit, trees) = shared_tree_graph(18);
+        for tree in &trees {
+            repo.store_tree(tree).unwrap();
+        }
+        repo.store_commit(&commit).unwrap();
+        let mut second_entries = trees.last().unwrap().entries.clone();
+        second_entries[0].name = "c".into();
+        let second_tree = oak_core::Tree::new(second_entries).unwrap();
+        repo.store_tree(&second_tree).unwrap();
+        let second = Commit::with_timestamp(
+            "main".into(),
+            None,
+            None,
+            second_tree.hash,
+            "qa".into(),
+            None,
+            vec![],
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        repo.store_commit(&second).unwrap();
+        let mut budget = ReviewPreparationBudget::new();
+        ensure_review_commits_with_budget(
+            &repo,
+            "http://127.0.0.1:1",
+            "oak",
+            "oak",
+            None,
+            &[commit.hash],
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        let error = ensure_review_commits_with_budget(
+            &repo,
+            "http://127.0.0.1:1",
+            "oak",
+            "oak",
+            None,
+            &[second.hash],
+            &mut budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("work budget"), "{error}");
+    }
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// A blob the server marks `restricted` (path permissions) must fail with
@@ -955,6 +1295,120 @@ mod tests {
             repo.get_commit(&commit.hash).unwrap().is_none(),
             "commit row must not be stored without its manifest"
         );
+    }
+
+    #[tokio::test]
+    async fn review_commit_error_does_not_wait_for_unbounded_response_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for framing in ["Content-Length: 1073741824", "Transfer-Encoding: chunked"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (headers_sent, headers_received) = tokio::sync::oneshot::channel();
+            let (release_body, wait_for_release) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 503 Service Unavailable\r\n{framing}\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                headers_sent.send(()).unwrap();
+                // A body-consuming client cannot finish until this is released.
+                let _ = wait_for_release.await;
+            });
+            let temp = tempfile::TempDir::new().unwrap();
+            let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+            let hash = oak_core::hash_bytes(b"missing commit");
+            let fetch = ensure_review_commits_local(
+                &repo,
+                &url,
+                "oak",
+                "oak",
+                None,
+                std::slice::from_ref(&hash),
+            );
+            let observe = async {
+                headers_received.await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            };
+            tokio::pin!(fetch);
+            let result = tokio::select! {
+                result = &mut fetch => Some(result),
+                () = observe => None,
+            };
+            let _ = release_body.send(());
+            server.await.unwrap();
+            let error = result
+                .expect("review must not consume an error body")
+                .unwrap_err();
+            assert!(error.to_string().contains("503"), "{error}");
+            assert!(repo.get_commit(&hash).unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn review_commit_budget_rejects_large_body_before_cache_publication() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(" ".repeat(129)))
+            .mount(&server)
+            .await;
+        let hash = Hash("ab".repeat(32));
+        let error = ensure_commits_local_bounded(
+            &repo,
+            &server.uri(),
+            "oak",
+            "oak",
+            None,
+            std::slice::from_ref(&hash),
+            (128, std::time::Duration::from_secs(30)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("response byte budget"),
+            "{error}"
+        );
+        assert!(repo.get_commit(&hash).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn review_commit_deadline_leaves_cache_unpublished() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(1)))
+            .mount(&server)
+            .await;
+        let hash = Hash("ab".repeat(32));
+        let error = ensure_commits_local_bounded(
+            &repo,
+            &server.uri(),
+            "oak",
+            "oak",
+            None,
+            std::slice::from_ref(&hash),
+            (128, std::time::Duration::from_millis(10)),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("time budget"), "{error}");
+        assert!(repo.get_commit(&hash).unwrap().is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
