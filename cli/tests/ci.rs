@@ -12,6 +12,122 @@ use oak_core::{Branch, MetadataKey, Repository, SqliteRepository};
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+fn assert_native_ci_build_budget(workflow: &str) {
+    let cache = workflow
+        .split("    cache:\n")
+        .nth(1)
+        .unwrap()
+        .split("    steps:\n")
+        .next()
+        .unwrap();
+    // Restore extracts the complete archive, not the current paths list.
+    // An explicit new key must isolate this from the old default `check`
+    // cache, including its main-branch fallback.
+    assert!(cache.contains("key: cargo-sources-v2"));
+    let paths: Vec<_> = cache
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- "))
+        .collect();
+    assert_eq!(paths, ["~/.cargo/registry", "~/.cargo/git"]);
+    for setting in [
+        "CARGO_INCREMENTAL: '0'",
+        "CARGO_PROFILE_DEV_DEBUG: '0'",
+        "CARGO_PROFILE_TEST_DEBUG: '0'",
+    ] {
+        assert!(
+            workflow.contains(setting),
+            "missing native-CI-only setting: {setting}"
+        );
+    }
+    for command in [
+        "cargo fmt --all -- --check",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        "cargo nextest run --workspace",
+        "cargo test --workspace --doc",
+    ] {
+        assert!(
+            workflow
+                .lines()
+                .any(|line| line.trim() == format!("run: . \"$HOME/.cargo/env\" && {command}")),
+            "coverage command changed: {command}"
+        );
+    }
+}
+
+const NATIVE_CI_BUDGET_FIXTURE: &str = r#"on: [push, manual]
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+jobs:
+  check:
+    cache:
+      key: cargo-sources-v2
+      paths:
+        - ~/.cargo/registry
+        - ~/.cargo/git
+    steps:
+      - name: fmt
+        run: . "$HOME/.cargo/env" && cargo fmt --all -- --check
+      - name: clippy
+        run: . "$HOME/.cargo/env" && cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: . "$HOME/.cargo/env" && cargo nextest run --workspace
+      - name: doctests
+        run: . "$HOME/.cargo/env" && cargo test --workspace --doc
+"#;
+
+#[test]
+fn native_ci_budget_contract_fixture_accepts_sources_and_rejects_regressions() {
+    assert_native_ci_build_budget(NATIVE_CI_BUDGET_FIXTURE);
+    for (before, after) in [
+        ("key: cargo-sources-v2", "key: check"),
+        (
+            "        - ~/.cargo/git",
+            "        - ~/.cargo/git\n        - target",
+        ),
+        ("CARGO_INCREMENTAL: '0'", "CARGO_INCREMENTAL: '1'"),
+        (
+            "CARGO_PROFILE_DEV_DEBUG: '0'",
+            "CARGO_PROFILE_DEV_DEBUG: '2'",
+        ),
+        (
+            "CARGO_PROFILE_TEST_DEBUG: '0'",
+            "CARGO_PROFILE_TEST_DEBUG: '2'",
+        ),
+        (
+            "cargo nextest run --workspace",
+            "cargo nextest run -p oakvcs-core",
+        ),
+        (
+            "cargo test --workspace --doc",
+            "cargo test --doc -p oakvcs-core",
+        ),
+    ] {
+        let changed = NATIVE_CI_BUDGET_FIXTURE.replace(before, after);
+        assert!(
+            std::panic::catch_unwind(|| assert_native_ci_build_budget(&changed)).is_err(),
+            "contract accepted regression: {after}"
+        );
+    }
+}
+
+#[test]
+fn native_ci_build_budget_preserves_coverage_without_restoring_target() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.oak/workflows/ci.yml");
+    match std::fs::read_to_string(&path) {
+        Ok(workflow) => assert_native_ci_build_budget(&workflow),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Hosted Git snapshots and Cargo packages omit .oak metadata.
+            // The fixture contract above always runs; the actual workflow is
+            // additionally checked in a native Oak checkout, never embedded
+            // into a test binary built from a source distribution.
+            eprintln!("workflow source check unavailable: source distribution omits {}; fixture contract still runs", path.display());
+        }
+        Err(error) => panic!("could not read {}: {error}", path.display()),
+    }
+}
+
 /// A minimal on-disk repo that `resolve::resolve` can find (`.oak/oak.db`),
 /// on a current branch with one commit, linked to `remote`.
 fn fixture_repo(dir: &Path, remote: &str) -> (SqliteRepository, String) {

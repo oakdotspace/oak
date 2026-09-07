@@ -16,10 +16,15 @@
 # disk) with a 60-minute default cap. Two things keep runs warm: the sandbox
 # image bakes in rustup 1.94 + nextest (the install steps below are
 # `command -v ||` guards that no-op on the baked image and still work on a
-# stale one), and the `cache:` block persists the cargo registry + target dir
+# stale one), and the `cache:` block persists cargo registry + git sources
 # between runs as a zstd tarball in R2 (restored before the first step, saved
 # after the last on success; branch-scoped, falling back to main's cache).
-# If disk becomes the constraint, drop `target` from the cache first.
+# Target artifacts are deliberately cold: stale target snapshots plus full
+# debug/incremental output exhausted the disk during nextest compilation.
+# The new cache identity also prevents fallback to main's old target archive:
+# restore extracts the whole tarball, regardless of today's declared paths.
+# CI-only debug=0/incremental=0 trades symbolic debug detail and warm compilation
+# for predictable disk use. Test coverage and release profiles are unchanged.
 #
 # Each step is a separate process in /workspace, so cargo steps re-source the
 # rustup env themselves. The toolchain channel + components (1.94, rustfmt,
@@ -35,14 +40,19 @@
 on: [push, branch.created, merge, manual]
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
 jobs:
   check:
     cache:
+      key: cargo-sources-v2
       paths:
         - ~/.cargo/registry
         - ~/.cargo/git
-        - target
     steps:
+      - name: disk before build
+        run: df -h . && du -sh . "$HOME/.cargo/registry" "$HOME/.cargo/git" 2>/dev/null || true
       - name: install rust
         run: '[ -x "$HOME/.cargo/bin/cargo" ] || command -v cargo >/dev/null 2>&1 || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none'
       - name: fmt
@@ -62,3 +72,5 @@ jobs:
       # stay gated (none exist today; this keeps future ones honest).
       - name: doctests
         run: . "$HOME/.cargo/env" && cargo test --workspace --doc
+      - name: disk after build
+        run: df -h . && du -sh target "$HOME/.cargo/registry" "$HOME/.cargo/git" 2>/dev/null || true
