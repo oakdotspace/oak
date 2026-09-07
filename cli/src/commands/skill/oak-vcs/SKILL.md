@@ -148,6 +148,11 @@ land it.** Pushing makes work reviewable; merging changes main.
   discarding.
 - Lost? `oak agent state --json --compact` prints one document with the
   repo's current state and the next useful actions.
+- Feedback administrators should read `oak feedback show ITEM --json` before
+  `oak feedback transition ITEM --expected-revision TOKEN ...`. The latter
+  requires server capability activation, never falls back to unconditional
+  writes, and never retries conflicts or UNCONFIRMED outcomes automatically.
+  Refresh and reconcile first; details are in the command reference.
 - A conflicted or half-finished operation (merge, pull) is never a dead end:
   `oak conflict status` tells you where you are, and every in-progress
   operation has `--continue` / `--abort`. See

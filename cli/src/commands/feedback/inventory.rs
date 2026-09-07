@@ -5,7 +5,7 @@ use oak_core::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-const STATUSES: &[&str] = &[
+pub(super) const STATUSES: &[&str] = &[
     "nonterminal",
     "all",
     "new",
@@ -24,12 +24,14 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 // Unknown fields are intentionally ignored on input and cannot be serialized
 // back out. Authored report text may itself contain private information.
 #[derive(Deserialize, Serialize)]
-struct Item {
-    id: String,
-    number: i64,
+pub(super) struct Item {
+    pub(super) id: String,
+    pub(super) number: i64,
     title: Option<String>,
     body: String,
-    status: String,
+    pub(super) status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) revision: Option<String>,
     source: String,
     surface: Option<String>,
     cli_version: Option<String>,
@@ -81,19 +83,26 @@ fn invalid_response() -> super::FeedbackLinkError {
     failed("invalid feedback inventory response; no response data was displayed")
 }
 
-fn valid_item(item: &Item) -> bool {
+pub(super) fn valid_revision(revision: &str) -> bool {
+    !revision.is_empty() && revision.len() <= 128 && !revision.chars().any(char::is_control)
+}
+
+pub(super) fn valid_item(item: &Item) -> bool {
     item.number > 0
         && !item.id.is_empty()
         && item.id.len() <= 256
         && !item.id.chars().any(char::is_control)
         && STATUSES[2..].contains(&item.status.as_str())
+        && item.revision.as_deref().is_none_or(valid_revision)
 }
 
 async fn read<T: serde::de::DeserializeOwned>(
     api: &LinksApi,
     request: reqwest::RequestBuilder,
 ) -> LinkResult<T> {
-    let mut response = api.send(request).await?;
+    let mut response = api
+        .send(request.timeout(std::time::Duration::from_secs(30)))
+        .await?;
     let status = response.status();
     if status.as_u16() == 404 {
         return Err(failed("feedback inventory is unsupported or unauthorized (or the item is missing); verify the server version and platform-admin login. The legacy export is not used as a fallback."));
@@ -225,14 +234,45 @@ pub async fn show(work: &Path, item: String, remote: Option<String>, json: bool)
 }
 
 async fn try_show(work: &Path, item: String, remote: Option<String>, json: bool) -> LinkResult<()> {
-    let reference = parse_item_ref(&item)?;
+    parse_item_ref(&item)?;
+    let api = LinksApi::new(resolve_remote(work, remote.as_deref()).map_err(usage)?)?;
+    let detail = read_detail(&api, &item).await?;
+    if json {
+        output::print_json(&detail).map_err(failed)?;
+    } else {
+        output::print_line(&format!(
+            "fb-{}  [{}]",
+            detail.item.number, detail.item.status
+        ));
+        if let Some(revision) = &detail.item.revision {
+            output::print_line(&format!("Revision: {revision}"));
+        }
+        for text in [
+            detail.item.title.as_deref().unwrap_or_default(),
+            &detail.item.body,
+        ] {
+            let safe: String = text
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                .collect();
+            output::print_line(&safe);
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn resolve_item(api: &LinksApi, item: &str) -> LinkResult<Item> {
+    Ok(read_detail(api, item).await?.item)
+}
+
+async fn read_detail(api: &LinksApi, item: &str) -> LinkResult<Detail> {
+    let reference = parse_item_ref(item)?;
     let path = match &reference {
         ItemRef::Number(n) if *n > 0 && *n <= i64::MAX as u64 => format!("fb-{n}"),
         ItemRef::Id(id) if id.len() <= 256 => id.clone(),
         _ => return Err(usage("invalid feedback reference")),
     };
-    let api = LinksApi::new(resolve_remote(work, remote.as_deref()).map_err(usage)?)?;
-    let detail: Detail = read(&api, api.get(format!("{}/api/feedback/{path}", api.remote))).await?;
+    let detail: Detail = read(api, api.get(format!("{}/api/feedback/{path}", api.remote))).await?;
     let matches = match reference {
         ItemRef::Number(n) => detail.item.number > 0 && detail.item.number as u64 == n,
         ItemRef::Id(id) => detail.item.id == id,
@@ -248,23 +288,5 @@ async fn try_show(work: &Path, item: String, remote: Option<String>, json: bool)
     {
         return Err(invalid_response());
     }
-    if json {
-        output::print_json(&detail).map_err(failed)?;
-    } else {
-        output::print_line(&format!(
-            "fb-{}  [{}]",
-            detail.item.number, detail.item.status
-        ));
-        for text in [
-            detail.item.title.as_deref().unwrap_or_default(),
-            &detail.item.body,
-        ] {
-            let safe: String = text
-                .chars()
-                .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-                .collect();
-            output::print_line(&safe);
-        }
-    }
-    Ok(())
+    Ok(detail)
 }

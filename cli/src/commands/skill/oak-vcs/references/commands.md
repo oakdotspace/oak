@@ -302,6 +302,48 @@ An old-server or unauthorized 404 is explicit and never falls back to the
 unbounded export. This requires the server inventory API to be deployed;
 releasing the CLI alone does not activate it.
 
+Newer inventory responses include an opaque per-ticket `revision`; older
+responses may omit it. `show` also prints it in human output when available.
+
+### oak feedback transition ITEM
+
+Platform-admin conditional edit, never a legacy PATCH fallback:
+
+```bash
+oak feedback show fb-165 --json
+oak feedback transition fb-165 --expected-revision TOKEN --status in_progress --json
+oak feedback transition fb-165 --expected-revision TOKEN --notes "Investigating" --json
+oak feedback transition fb-165 --expected-revision TOKEN --clear-notes --json
+```
+
+At least one edit is required. Status and notes may be edited together;
+omitted fields are preserved. `--notes` conflicts with `--clear-notes`;
+empty notes also clear them. Notes allow 20,000 Unicode characters without
+NUL; revision tokens allow 128 bytes without control characters. The ten
+lifecycle statuses are unchanged (`nonterminal`/`all` are list filters only).
+`--remote` and `--json` work before or after the subcommand, child values win.
+
+The command requires schema1 and numeric `feedback_transition_v1: 1` from
+the server capability endpoint. Unsupported/disabled/unauthorized/malformed
+capabilities cause no mutation. Resolution uses bounded redacted detail,
+never the legacy private export. Credentials remain scoped to that remote;
+redirects are not followed. Reads and mutation responses have 30-second
+request deadlines; capability/receipt bodies are capped at1MiB, detail at4MiB.
+
+The exact caller-supplied token is sent even if the detail lookup observes
+a newer revision. Success JSON contains `confirmed`, `changed`, feedback ID/ref,
+status, previous/new revision, schema and protocol—not notes or reporter fields.
+A no-op confirms unchanged state without inventing a new revision. Receipts
+must match the requested ticket, token and edits before success is printed.
+
+412 `revision_conflict` requires refresh and reconciliation. A transport error,
+5xx, interrupted/oversized/malformed success or inconsistent receipt is
+`UNCONFIRMED`: it may have committed. Neither case is automatically retried;
+never blindly substitute a refreshed token. The command prints the exact
+read-only refresh invocation. Exit codes are0 confirmed,1 remote/unconfirmed
+failure,2 invalid arguments or missing credentials. CLI release does not
+activate the globally gated server feature. No batch or incremental feed is implied.
+
 ### oak feedback link ITEM / oak feedback unlink ITEM
 
 Admin-only manual links between a feedback item and a branch or commit.

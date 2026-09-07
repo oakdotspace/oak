@@ -44,7 +44,16 @@ oak ci logs <run-id>               # a run's step-by-step logs
 oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --json
                                    # exact-head ordinary CI; requires ordinary_trigger_v1; reuse key and full request on retry
 oak ci rerun <run-id>              # legacy rerun; reports all IDs, but older servers may use current branch head
+
+oak feedback show fb-165 --json    # admin-only redacted detail; revision is optional on older servers
+oak feedback transition fb-165 --expected-revision TOKEN --status in_progress --json
+                                   # requires globally enabled feedback_transition_v1; never substitutes a newer token
 ```
+
+For feedback transitions, pass `--notes TEXT` or `--clear-notes` only when that
+edit is intended. A 412 means refresh and reconcile; an UNCONFIRMED outcome may
+have committed. Never automatically retry or overwrite using a refreshed token.
+The CLI neither activates the server feature nor falls back to legacy PATCH.
 
 Branches are flat: every branch parents directly onto `main` (you can't stack
 one branch on another). Commits carry no message — the **branch description**

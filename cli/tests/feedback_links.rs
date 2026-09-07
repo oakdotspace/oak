@@ -46,6 +46,406 @@ fn inventory_page() -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn transition_preserves_supplied_revision_and_prints_only_confirmed_receipt() {
+    let server = MockServer::start().await;
+    let (work, home) = scene(&server);
+    Mock::given(method("GET"))
+        .and(path_matcher("/api/feedback/capabilities"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"schema_version":1,"feedback_transition_v1":1})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut item = inventory_item();
+    item["revision"] = serde_json::json!("newer-observation");
+    Mock::given(method("GET")).and(path_matcher("/api/feedback/fb-165"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"schema_version":1,"scope":{"kind":"platform_admin"},"consistency":"live_keyset","redaction":"reporter_metadata_omitted","item":item}))).expect(1).mount(&server).await;
+    item["revision"] = serde_json::json!("result-token");
+    item["status"] = serde_json::json!("in_progress");
+    Mock::given(method("POST")).and(path_matcher(format!("/api/feedback/{ITEM_ID}/transition")))
+        .and(body_json(serde_json::json!({"protocol":"feedback_transition_v1","expected_revision":"user-token","status":"in_progress","admin_notes":"PRIVATE-NOTE"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"schema_version":1,"protocol":"feedback_transition_v1","changed":true,"previous_revision":"user-token","revision":"result-token","item":item,"admin_notes":"PRIVATE-NOTE","reporter":"PRIVATE-REPORTER"}))).expect(1).mount(&server).await;
+    let out = oak(
+        work.path(),
+        home.path(),
+        &[
+            "feedback",
+            "transition",
+            "fb-165",
+            "--expected-revision",
+            "user-token",
+            "--status",
+            "in_progress",
+            "--notes",
+            "PRIVATE-NOTE",
+            "--json",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(!text.contains("PRIVATE"));
+    assert!(!stderr(&out).contains("PRIVATE"));
+    let receipt: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(receipt["confirmed"], true);
+    assert_eq!(receipt["changed"], true);
+    assert_eq!(receipt["feedback_id"], ITEM_ID);
+    assert_eq!(receipt["previous_revision"], "user-token");
+    assert_eq!(receipt["revision"], "result-token");
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.url.query().is_none()));
+}
+
+async fn transition_reads(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path_matcher("/api/feedback/capabilities"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"schema_version":1,"feedback_transition_v1":1})),
+        )
+        .mount(server)
+        .await;
+    let mut item = inventory_item();
+    item["revision"] = serde_json::json!("observed-token");
+    Mock::given(method("GET")).and(path_matcher("/api/feedback/fb-165"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"schema_version":1,"scope":{"kind":"platform_admin"},"consistency":"live_keyset","redaction":"reporter_metadata_omitted","item":item}))).mount(server).await;
+}
+
+fn transition_receipt(changed: bool) -> serde_json::Value {
+    let revision = if changed {
+        "result-token"
+    } else {
+        "user-token"
+    };
+    let mut item = inventory_item();
+    item["revision"] = serde_json::json!(revision);
+    serde_json::json!({"schema_version":1,"protocol":"feedback_transition_v1","changed":changed,"previous_revision":"user-token","revision":revision,"item":item,"admin_notes":null})
+}
+
+#[tokio::test]
+async fn transition_unsupported_capability_never_resolves_or_posts() {
+    for (status, body) in [
+        (404, serde_json::json!({"error":"PRIVATE"})),
+        (403, serde_json::json!({"error":"PRIVATE"})),
+        (200, serde_json::json!({"schema_version":1})),
+        (
+            200,
+            serde_json::json!({"schema_version":1,"feedback_transition_v1":0}),
+        ),
+        (
+            200,
+            serde_json::json!({"schema_version":1,"feedback_transition_v1":"1"}),
+        ),
+        (
+            200,
+            serde_json::json!({"schema_version":2,"feedback_transition_v1":1}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let (work, home) = scene(&server);
+        Mock::given(method("GET"))
+            .and(path_matcher("/api/feedback/capabilities"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let out = oak(
+            work.path(),
+            home.path(),
+            &[
+                "feedback",
+                "transition",
+                "fb-165",
+                "--expected-revision",
+                "user-token",
+                "--status",
+                "planned",
+                "--json",
+            ],
+        );
+        assert_eq!(code(&out), 1, "{}", stderr(&out));
+        assert!(!stdout(&out).contains("PRIVATE"));
+        assert!(!stderr(&out).contains("PRIVATE"));
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "unsupported must not fall back or resolve"
+        );
+    }
+}
+
+#[tokio::test]
+async fn transition_noop_and_clear_notes_keep_distinct_payloads_and_parent_flags() {
+    for clear in [false, true] {
+        let server = MockServer::start().await;
+        let (work, home) = scene(&server);
+        transition_reads(&server).await;
+        let mut expected = serde_json::json!({"protocol":"feedback_transition_v1","expected_revision":"user-token"});
+        if clear {
+            expected["admin_notes"] = serde_json::Value::Null;
+        } else {
+            expected["status"] = serde_json::json!("planned");
+        }
+        Mock::given(method("POST"))
+            .and(path_matcher(format!("/api/feedback/{ITEM_ID}/transition")))
+            .and(body_json(expected))
+            .respond_with(ResponseTemplate::new(200).set_body_json(transition_receipt(false)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let remote = server.uri();
+        let mut args = vec![
+            "feedback",
+            "--json",
+            "--remote",
+            &remote,
+            "transition",
+            "fb-165",
+            "--expected-revision",
+            "user-token",
+        ];
+        if clear {
+            args.push("--clear-notes");
+        } else {
+            args.extend(["--status", "planned"]);
+        }
+        let out = oak(work.path(), home.path(), &args);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        let receipt: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(receipt["changed"], false);
+        assert_eq!(receipt["revision"], "user-token");
+        assert!(!stdout(&out).contains("PRIVATE"));
+    }
+}
+
+#[tokio::test]
+async fn transition_mismatched_or_ambiguous_receipts_are_unconfirmed_without_retry() {
+    for fault in [
+        "identity",
+        "number",
+        "previous",
+        "revision",
+        "changed",
+        "status",
+        "protocol",
+        "schema",
+        "notes",
+        "malformed",
+        "oversized",
+        "server_error",
+    ] {
+        let server = MockServer::start().await;
+        let (work, home) = scene(&server);
+        transition_reads(&server).await;
+        let mut receipt = transition_receipt(true);
+        match fault {
+            "identity" => receipt["item"]["id"] = serde_json::json!("wrong-id"),
+            "number" => receipt["item"]["number"] = serde_json::json!(166),
+            "previous" => receipt["previous_revision"] = serde_json::json!("newer-observation"),
+            "revision" => receipt["item"]["revision"] = serde_json::json!("different"),
+            "changed" => receipt["changed"] = serde_json::json!(false),
+            "status" => receipt["item"]["status"] = serde_json::json!("done"),
+            "protocol" => receipt["protocol"] = serde_json::json!("other"),
+            "schema" => receipt["schema_version"] = serde_json::json!(2),
+            "notes" => receipt["admin_notes"] = serde_json::json!("PRIVATE-NOT-CLEARED"),
+            _ => {}
+        }
+        let response = match fault {
+            "malformed" => ResponseTemplate::new(200).set_body_string("PRIVATE-MALFORMED"),
+            "oversized" => ResponseTemplate::new(200).set_body_string("x".repeat(1024 * 1024 + 1)),
+            "server_error" => ResponseTemplate::new(503).set_body_string("PRIVATE-SERVER"),
+            _ => ResponseTemplate::new(200).set_body_json(receipt),
+        };
+        Mock::given(method("POST"))
+            .and(path_matcher(format!("/api/feedback/{ITEM_ID}/transition")))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let out = oak(
+            work.path(),
+            home.path(),
+            &[
+                "feedback",
+                "transition",
+                "fb-165",
+                "--expected-revision",
+                "user-token",
+                "--status",
+                "planned",
+                "--clear-notes",
+                "--json",
+            ],
+        );
+        assert_eq!(code(&out), 1, "fault={fault}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("UNCONFIRMED"),
+            "fault={fault}: {}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).contains("PRIVATE"));
+        assert!(!stdout(&out).contains("PRIVATE"));
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method.as_str() == "POST")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn competing_transitions_keep_the_original_token_and_do_not_retry_conflict() {
+    let server = MockServer::start().await;
+    let (work, home) = scene(&server);
+    transition_reads(&server).await;
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = calls.clone();
+    Mock::given(method("POST")).and(path_matcher(format!("/api/feedback/{ITEM_ID}/transition")))
+        .and(body_json(serde_json::json!({"protocol":"feedback_transition_v1","expected_revision":"user-token","status":"planned"})))
+        .respond_with(move |_: &wiremock::Request| {
+            if observed.fetch_add(1,std::sync::atomic::Ordering::SeqCst)==0 {
+                ResponseTemplate::new(200).set_body_json(transition_receipt(true))
+            } else {ResponseTemplate::new(412).set_body_json(serde_json::json!({"error":"revision_conflict","revision":"result-token","admin_notes":"PRIVATE-CONFLICT"}))}
+        }).expect(2).mount(&server).await;
+    let outputs = std::thread::scope(|scope| {
+        let run = || {
+            oak(
+                work.path(),
+                home.path(),
+                &[
+                    "feedback",
+                    "transition",
+                    "fb-165",
+                    "--expected-revision",
+                    "user-token",
+                    "--status",
+                    "planned",
+                    "--json",
+                ],
+            )
+        };
+        let a = scope.spawn(run);
+        let b = scope.spawn(run);
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    let mut codes = outputs.iter().map(code).collect::<Vec<_>>();
+    codes.sort();
+    assert_eq!(codes, vec![0, 1]);
+    let failed = outputs.iter().find(|output| code(output) == 1).unwrap();
+    assert!(stderr(failed).contains("revision_conflict"));
+    assert!(stderr(failed).contains("reconcile"));
+    assert!(!stderr(failed).contains("PRIVATE"));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn transition_invalid_arguments_are_rejected_before_any_request() {
+    let server = MockServer::start().await;
+    let (work, home) = scene(&server);
+    let long_notes = "x".repeat(20_001);
+    let long_revision = "r".repeat(129);
+    for args in [
+        vec![
+            "feedback",
+            "transition",
+            "fb-165",
+            "--expected-revision",
+            "user-token",
+        ],
+        vec![
+            "feedback",
+            "transition",
+            "fb-165",
+            "--expected-revision",
+            "user-token",
+            "--status",
+            "all",
+        ],
+        vec![
+            "feedback",
+            "transition",
+            "fb-165",
+            "--expected-revision",
+            &long_revision,
+            "--clear-notes",
+        ],
+        vec![
+            "feedback",
+            "transition",
+            "fb-165",
+            "--expected-revision",
+            "user-token",
+            "--notes",
+            &long_notes,
+        ],
+        vec![
+            "feedback",
+            "transition",
+            "fb-165",
+            "--expected-revision",
+            "user-token",
+            "--notes",
+            "PRIVATE",
+            "--clear-notes",
+        ],
+    ] {
+        let out = oak(work.path(), home.path(), &args);
+        assert_eq!(code(&out), 2, "{}", stderr(&out));
+        assert!(!stderr(&out).contains("PRIVATE"));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn inventory_revision_is_optional_but_validated_for_show_and_list() {
+    for revision in [
+        None,
+        Some(serde_json::json!("opaque-token")),
+        Some(serde_json::json!("bad\nrevision")),
+        Some(serde_json::json!(12)),
+    ] {
+        let server = MockServer::start().await;
+        let (work, home) = scene(&server);
+        let mut item = inventory_item();
+        if let Some(revision) = &revision {
+            item["revision"] = revision.clone();
+        }
+        let mut page = inventory_page();
+        page["items"] = serde_json::json!([item]);
+        page["next_cursor"] = serde_json::Value::Null;
+        Mock::given(method("GET"))
+            .and(path_matcher("/api/feedback/inventory"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path_matcher("/api/feedback/fb-165"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"schema_version":1,"scope":{"kind":"platform_admin"},"consistency":"live_keyset","redaction":"reporter_metadata_omitted","item":item}))).mount(&server).await;
+        for args in [
+            vec!["feedback", "list", "--json"],
+            vec!["feedback", "show", "fb-165", "--json"],
+        ] {
+            let out = oak(work.path(), home.path(), &args);
+            let valid = revision.is_none() || revision == Some(serde_json::json!("opaque-token"));
+            assert_eq!(code(&out), if valid { 0 } else { 1 }, "{}", stderr(&out));
+            if valid {
+                assert_eq!(stdout(&out).contains("opaque-token"), revision.is_some());
+            }
+            assert!(!stdout(&out).contains("PRIVATE"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn inventory_list_preserves_flag_placement_and_omits_unknown_fields() {
     let server = MockServer::start().await;
     let (work, home) = scene(&server);

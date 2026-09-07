@@ -753,7 +753,7 @@ enum Commands {
     /// interactive prompt (cached in ~/.oak/feedback.json).
     #[command(alias = "feature-request")]
     Feedback {
-        /// Admin-only link/unlink; omit to submit feedback as before.
+        /// Admin-only inventory, conditional transition, or link/unlink; omit to submit feedback.
         #[command(subcommand)]
         action: Option<FeedbackCommands>,
 
@@ -1248,6 +1248,32 @@ enum CiCommands {
 
 #[derive(Subcommand)]
 enum FeedbackCommands {
+    /// Conditionally edit one ticket using an explicitly observed revision (admin-only).
+    ///
+    /// Requires feedback_transition_v1 on the server. Conflicts and UNCONFIRMED
+    /// outcomes require refresh and reconciliation; no automatic retry or fallback.
+    Transition {
+        /// Ticket reference: fb-N, N, or storage ID.
+        item: String,
+        /// Exact opaque token from feedback show/list; never replaced by a later read.
+        #[arg(long, value_name = "TOKEN")]
+        expected_revision: String,
+        /// New status: new, triaged, reviewed, planned, in_progress, blocked, done, wontfix, duplicate, spam.
+        #[arg(long)]
+        status: Option<String>,
+        /// Replace notes (20,000 characters max); omit to preserve. Empty text clears.
+        #[arg(long, conflicts_with = "clear_notes")]
+        notes: Option<String>,
+        /// Explicitly clear notes without changing omitted fields.
+        #[arg(long)]
+        clear_notes: bool,
+        /// Server URL; credentials are scoped to this remote and redirects are refused.
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        /// Emit the validated minimal receipt, excluding private note content.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read a bounded platform-admin work queue (reporter metadata omitted).
     List {
         #[arg(long, default_value = "nonterminal")]
@@ -1831,6 +1857,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
                             | FeedbackCommands::Unlink { json: true, .. }
                             | FeedbackCommands::List { json: true, .. }
                             | FeedbackCommands::Show { json: true, .. }
+                            | FeedbackCommands::Transition { json: true, .. }
                     )
                 )
         }
@@ -3371,6 +3398,33 @@ fn main() {
             cursor,
             remote.or(parent_remote),
             json || parent_json,
+        )),
+
+        Commands::Feedback {
+            action:
+                Some(FeedbackCommands::Transition {
+                    item,
+                    expected_revision,
+                    status,
+                    notes,
+                    clear_notes,
+                    remote,
+                    json,
+                }),
+            remote: parent_remote,
+            json: parent_json,
+            ..
+        } => rt.block_on(commands::feedback::transition::run(
+            &cwd,
+            commands::feedback::transition::Options {
+                item,
+                expected_revision,
+                status,
+                notes,
+                clear_notes,
+                remote: remote.or(parent_remote),
+                json: json || parent_json,
+            },
         )),
 
         Commands::Feedback {
