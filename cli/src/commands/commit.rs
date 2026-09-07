@@ -39,7 +39,16 @@ pub fn scan_working_dir(
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
 ) -> Result<Vec<ManifestEntry>> {
-    Ok(scan_working_dir_inner(root, work_tree, repo, ignore, true, true)?.entries)
+    Ok(scan_working_dir_inner(
+        root,
+        work_tree,
+        repo,
+        ignore,
+        ScanPolicy::commit(),
+        None,
+        None,
+    )?
+    .entries)
 }
 
 /// Scan WITHOUT trusting the stat cache: every file is re-read and re-hashed,
@@ -57,7 +66,107 @@ pub fn scan_working_dir_no_cache(
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
 ) -> Result<Vec<ManifestEntry>> {
-    Ok(scan_working_dir_inner(root, work_tree, repo, ignore, false, true)?.entries)
+    Ok(scan_working_dir_inner(
+        root,
+        work_tree,
+        repo,
+        ignore,
+        ScanPolicy::no_cache_commit(),
+        None,
+        None,
+    )?
+    .entries)
+}
+
+/// Capture selected logical working-tree bytes durably without consulting or
+/// modifying the stat cache. Selection happens from the metadata-only
+/// inventory before any file body is read. Stability checks reject a selected
+/// file or inventory that changes while it is read; external writers are not
+/// excluded, so success is intentionally evidence of a checked, non-atomic
+/// capture rather than a claim that the filesystem had one point-in-time
+/// state. File bodies are currently read whole, so this is not a strict
+/// bounded-memory interface.
+pub(crate) fn scan_working_dir_for_capture(
+    root: &Path,
+    repo: &dyn Repository,
+    ignore: &IgnorePatterns,
+    selected: &dyn Fn(&str) -> bool,
+) -> Result<Vec<ManifestEntry>> {
+    Ok(scan_working_dir_inner(
+        root,
+        root,
+        repo,
+        ignore,
+        ScanPolicy::capture(),
+        None,
+        Some(selected),
+    )?
+    .entries)
+}
+
+#[cfg(test)]
+fn scan_working_dir_for_capture_after_inventory(
+    root: &Path,
+    repo: &dyn Repository,
+    ignore: &IgnorePatterns,
+    after_inventory: &dyn Fn(),
+) -> Result<Vec<ManifestEntry>> {
+    Ok(scan_working_dir_inner(
+        root,
+        root,
+        repo,
+        ignore,
+        ScanPolicy::capture(),
+        Some(after_inventory),
+        Some(&|_| true),
+    )?
+    .entries)
+}
+
+#[derive(Clone, Copy)]
+struct ScanPolicy {
+    use_cache: bool,
+    store_misses: bool,
+    update_cache: bool,
+    verify_stable: bool,
+}
+
+impl ScanPolicy {
+    const fn commit() -> Self {
+        Self {
+            use_cache: true,
+            store_misses: true,
+            update_cache: true,
+            verify_stable: false,
+        }
+    }
+
+    const fn no_cache_commit() -> Self {
+        Self {
+            use_cache: false,
+            store_misses: true,
+            update_cache: true,
+            verify_stable: false,
+        }
+    }
+
+    const fn status() -> Self {
+        Self {
+            use_cache: true,
+            store_misses: false,
+            update_cache: true,
+            verify_stable: false,
+        }
+    }
+
+    const fn capture() -> Self {
+        Self {
+            use_cache: false,
+            store_misses: true,
+            update_cache: false,
+            verify_stable: true,
+        }
+    }
 }
 
 struct WorkingDirScan {
@@ -73,20 +182,28 @@ fn scan_working_dir_for_changes(
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
 ) -> Result<WorkingDirScan> {
-    scan_working_dir_inner(root, work_tree, repo, ignore, true, false)
+    scan_working_dir_inner(
+        root,
+        work_tree,
+        repo,
+        ignore,
+        ScanPolicy::status(),
+        None,
+        None,
+    )
 }
 
-/// Shared implementation. `use_cache` gates only whether an unchanged
-/// `(mtime, ctime, size)` may *reuse* a cached blob hash. `store_misses` gates
-/// whether freshly read files are persisted and written back to the stat cache.
-/// Vanished paths are still pruned from the cache.
+/// Shared implementation. The explicit policy keeps ordinary commit/status
+/// behavior stable while allowing capture to bypass the cache entirely and
+/// avoid even pruning vanished cache rows.
 fn scan_working_dir_inner(
     root: &Path,
     _work_tree: &Path,
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
-    use_cache: bool,
-    store_misses: bool,
+    policy: ScanPolicy,
+    after_inventory: Option<&dyn Fn()>,
+    capture_selection: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<WorkingDirScan> {
     let activity = output::activity("Scanning working tree...");
 
@@ -96,6 +213,7 @@ fn scan_working_dir_inner(
     // and never cached. `ctime_ns` (inode change time) is the forgery guard on
     // top of `(mtime, size)` — see `StatCacheEntry`; it's 0 where the platform
     // has no POSIX ctime.
+    #[derive(Clone, Debug, PartialEq, Eq)]
     struct WalkedFile {
         rel_path: String,
         abs_path: PathBuf,
@@ -103,6 +221,9 @@ fn scan_working_dir_inner(
         mtime_ns: Option<i64>,
         ctime_ns: i64,
         mode: FileMode,
+        stable_size: u64,
+        stable_mtime: Option<std::time::SystemTime>,
+        stable_ctime_ns: i64,
     }
 
     // Phase 1: walk the directory tree (no file reads — it only stats
@@ -112,25 +233,37 @@ fn scan_working_dir_inner(
     // in task-completion order, which is fine — every consumer of the file
     // list is order-insensitive (`Manifest::new` sorts by path, and the diff
     // sorts its changes before printing).
-    fn walk_dir(dir: &Path, root: &Path, ignore: &IgnorePatterns) -> Result<Vec<WalkedFile>> {
+    fn walk_dir(
+        dir: &Path,
+        root: &Path,
+        ignore: &IgnorePatterns,
+        strict_paths: bool,
+    ) -> Result<Vec<WalkedFile>> {
         fn walked_file(
             path: PathBuf,
             relative_path: &Path,
             file_type: fs::FileType,
+            strict_paths: bool,
         ) -> Result<Option<WalkedFile>> {
+            let rel_path = scan_relative_path(relative_path, strict_paths)?;
             if file_type.is_symlink() {
                 // Record the symlink itself; its content is the target path,
                 // read in phase 2 via `readlink` rather than by following it.
                 // mtime is left unset so symlinks are never served from / written
                 // to the stat cache — the materializer doesn't cache them either,
                 // so the two stay consistent and symlinks are always re-read.
+                let md = fs::symlink_metadata(&path)?;
+                let (_, _, ctime_ns) = file_stat_for_cache(&md);
                 Ok(Some(WalkedFile {
-                    rel_path: relative_path.to_string_lossy().replace('\\', "/"),
+                    rel_path,
                     abs_path: path,
                     size: 0,
                     mtime_ns: None,
                     ctime_ns: 0,
                     mode: FileMode::Symlink,
+                    stable_size: md.len(),
+                    stable_mtime: md.modified().ok(),
+                    stable_ctime_ns: ctime_ns,
                 }))
             } else if file_type.is_file() {
                 let md = fs::metadata(&path)?;
@@ -162,12 +295,15 @@ fn scan_working_dir_inner(
                     // make `oak status` after a fresh clone report every file
                     // as renamed (`foo/bar` -> `foo\bar`) and break Linux ↔
                     // Windows interop on commits authored from Windows.
-                    rel_path: relative_path.to_string_lossy().replace('\\', "/"),
+                    rel_path,
                     abs_path: path,
                     size,
                     mtime_ns,
                     ctime_ns,
                     mode,
+                    stable_size: md.len(),
+                    stable_mtime: md.modified().ok(),
+                    stable_ctime_ns: ctime_ns,
                 }))
             } else {
                 Ok(None)
@@ -197,7 +333,9 @@ fn scan_working_dir_inner(
                             oak_core::validate_tree_path(
                                 &rel.to_string_lossy().replace('\\', "/"),
                             )?;
-                            if let Some(file) = walked_file(attributes, rel, md.file_type())? {
+                            if let Some(file) =
+                                walked_file(attributes, rel, md.file_type(), strict_paths)?
+                            {
                                 files.push(file);
                             }
                         }
@@ -237,23 +375,33 @@ fn scan_working_dir_inner(
             // the file instead of corruption deep in tree serialization.
             // Checked per directory entry, so a hostile directory name is
             // caught here too, before descending into it.
-            oak_core::validate_tree_path(&relative_path.to_string_lossy().replace('\\', "/"))?;
+            oak_core::validate_tree_path(&scan_relative_path(relative_path, strict_paths)?)?;
 
             if is_real_dir {
                 subdirs.push(path);
-            } else if let Some(file) = walked_file(path.clone(), relative_path, file_type)? {
+            } else if let Some(file) =
+                walked_file(path.clone(), relative_path, file_type, strict_paths)?
+            {
                 files.push(file);
             }
         }
         let nested: Vec<Vec<WalkedFile>> = subdirs
             .par_iter()
-            .map(|d| walk_dir(d, root, ignore))
+            .map(|d| walk_dir(d, root, ignore, strict_paths))
             .collect::<Result<_>>()?;
         files.extend(nested.into_iter().flatten());
         Ok(files)
     }
 
-    let files = walk_dir(root, root, ignore)?;
+    let inventory = walk_dir(root, root, ignore, policy.verify_stable)?;
+    if let Some(after_inventory) = after_inventory {
+        after_inventory();
+    }
+    let files: Vec<WalkedFile> = inventory
+        .iter()
+        .filter(|file| capture_selection.is_none_or(|selected| selected(&file.rel_path)))
+        .cloned()
+        .collect();
 
     // Load the working-tree stat cache once. A file whose (mtime, ctime, size)
     // all match a cached row reuses that row's blob hash — no read, no re-hash.
@@ -261,7 +409,11 @@ fn scan_working_dir_inner(
     // changed; ctime is what keeps it from being fooled by a forged (mtime,
     // size) (see `StatCacheEntry`).
     activity.set_message("Checking stat cache...");
-    let cache = repo.load_stat_cache()?;
+    let cache = if policy.use_cache || policy.update_cache {
+        repo.load_stat_cache()?
+    } else {
+        HashMap::new()
+    };
 
     // Phase 2: resolve each file to a manifest entry. Cache hits are pure
     // lookups; misses read + hash + store the blob, all through one
@@ -286,7 +438,7 @@ fn scan_working_dir_inner(
         // it misses here and gets re-hashed below (see `StatCacheEntry`).
         // `oak pull/merge --continue` pass `use_cache = false` to force a
         // re-hash regardless (see `scan_working_dir_no_cache`).
-        if use_cache {
+        if policy.use_cache {
             if let (Some(mtime_ns), Some(prev)) = (f.mtime_ns, cached) {
                 if prev.mtime_ns == mtime_ns && prev.ctime_ns == f.ctime_ns && prev.size == f.size {
                     items.push(Some((
@@ -324,12 +476,52 @@ fn scan_working_dir_inner(
             let f = &files[i];
             let abs_path = f.abs_path.clone();
             let is_symlink = f.mode == FileMode::Symlink;
+            let rel_path = f.rel_path.clone();
+            let expected_size = f.stable_size;
+            let expected_mtime = f.stable_mtime;
+            let expected_ctime_ns = f.stable_ctime_ns;
+            let verify_stable = policy.verify_stable;
             BlobSource::new(Some(f.size.max(0) as u64), move || {
-                if is_symlink {
+                if verify_stable {
+                    verify_capture_file_metadata(
+                        &abs_path,
+                        &rel_path,
+                        is_symlink,
+                        expected_size,
+                        expected_mtime,
+                        expected_ctime_ns,
+                    )?;
+                }
+                let content = if is_symlink {
                     symlink_target_bytes(&abs_path)
                 } else {
                     Ok(fs::read(&abs_path)?)
                 }
+                .map_err(|error| {
+                    if verify_stable
+                        && matches!(
+                            &error,
+                            OakError::Io(io) if io.kind() == std::io::ErrorKind::NotFound
+                        )
+                    {
+                        OakError::WorktreeCaptureRaced {
+                            detail: format!("{rel_path:?} could not be read consistently: {error}"),
+                        }
+                    } else {
+                        error
+                    }
+                })?;
+                if verify_stable {
+                    verify_capture_file_metadata(
+                        &abs_path,
+                        &rel_path,
+                        is_symlink,
+                        expected_size,
+                        expected_mtime,
+                        expected_ctime_ns,
+                    )?;
+                }
+                Ok(content)
             })
         })
         .collect();
@@ -340,7 +532,7 @@ fn scan_working_dir_inner(
         activity.set_message(format!("Hashing {} changed file(s)...", misses.len()));
     }
     let mut ephemeral_blobs = HashMap::new();
-    let hashes: Vec<Hash> = if store_misses {
+    let hashes: Vec<Hash> = if policy.store_misses {
         repo.put_blob_sources(sources)?
     } else {
         sources
@@ -360,7 +552,7 @@ fn scan_working_dir_inner(
     };
     for (&i, blob_hash) in misses.iter().zip(hashes) {
         let f = &files[i];
-        let upsert = if store_misses {
+        let upsert = if policy.store_misses && policy.update_cache {
             f.mtime_ns.map(|mtime_ns| {
                 (
                     f.rel_path.clone(),
@@ -398,23 +590,92 @@ fn scan_working_dir_inner(
     // Phase 3: persist cache changes. Only rebuild the full path set when the
     // walk could have dropped a cached path; steady-state scans with no path
     // churn can write miss upserts directly (or skip the call entirely).
-    activity.set_message("Updating stat cache...");
-    if may_have_removed_paths {
-        let seen: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-        let removed: Vec<String> = cache
-            .keys()
-            .filter(|k| !seen.contains(k.as_str()))
-            .cloned()
-            .collect();
-        repo.update_stat_cache(&upserts, &removed)?;
-    } else {
-        repo.update_stat_cache(&upserts, &[])?;
+    if policy.update_cache {
+        activity.set_message("Updating stat cache...");
+        if may_have_removed_paths {
+            let seen: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+            let removed: Vec<String> = cache
+                .keys()
+                .filter(|k| !seen.contains(k.as_str()))
+                .cloned()
+                .collect();
+            repo.update_stat_cache(&upserts, &removed)?;
+        } else {
+            repo.update_stat_cache(&upserts, &[])?;
+        }
+    }
+
+    if policy.verify_stable {
+        let mut before = inventory;
+        let mut after = walk_dir(root, root, ignore, policy.verify_stable).map_err(|error| {
+            OakError::WorktreeCaptureRaced {
+                detail: format!("the working-tree inventory changed: {error}"),
+            }
+        })?;
+        before.sort_by(|a, b| a.rel_path.as_bytes().cmp(b.rel_path.as_bytes()));
+        after.sort_by(|a, b| a.rel_path.as_bytes().cmp(b.rel_path.as_bytes()));
+        if before != after {
+            return Err(OakError::WorktreeCaptureRaced {
+                detail: "the working-tree path or metadata inventory changed".to_string(),
+            });
+        }
     }
 
     Ok(WorkingDirScan {
         entries,
         ephemeral_blobs,
     })
+}
+
+fn verify_capture_file_metadata(
+    path: &Path,
+    rel_path: &str,
+    is_symlink: bool,
+    expected_size: u64,
+    expected_mtime: Option<std::time::SystemTime>,
+    expected_ctime_ns: i64,
+) -> Result<()> {
+    let md = fs::symlink_metadata(path).map_err(|error| OakError::WorktreeCaptureRaced {
+        detail: format!("{rel_path:?} changed while it was captured: {error}"),
+    })?;
+    let (_, _, ctime_ns) = file_stat_for_cache(&md);
+    if md.len() != expected_size
+        || md.modified().ok() != expected_mtime
+        || ctime_ns != expected_ctime_ns
+        || md.file_type().is_symlink() != is_symlink
+        || (!is_symlink && !md.file_type().is_file())
+    {
+        return Err(OakError::WorktreeCaptureRaced {
+            detail: format!("{rel_path:?} changed while its bytes were read"),
+        });
+    }
+    Ok(())
+}
+
+fn scan_relative_path(path: &Path, strict: bool) -> Result<String> {
+    if strict {
+        return capture_path_string(path);
+    }
+    // Ordinary commands retain their established lossy-path behavior.
+    Ok(path.to_string_lossy().replace('\\', "/"))
+}
+
+/// Convert a physical or user-supplied capture path without silently changing
+/// its identity. On Unix a backslash is a filename byte, not a separator;
+/// Oak's tree format cannot round-trip it as a distinct physical path.
+pub(crate) fn capture_path_string(path: &Path) -> Result<String> {
+    let path = path.to_str().ok_or_else(|| {
+        OakError::InvalidPath(
+            "change capture cannot represent a non-UTF-8 working-tree path".to_string(),
+        )
+    })?;
+    #[cfg(unix)]
+    if path.contains('\\') {
+        return Err(OakError::InvalidPath(format!(
+            "change capture cannot represent the literal backslash in path {path:?}; rename the path before capturing it"
+        )));
+    }
+    Ok(path.replace('\\', "/"))
 }
 
 /// Read a symlink's target as the bytes oak stores for it — the raw target
@@ -902,7 +1163,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
 /// with only the selected changes applied. Unselected paths keep their
 /// parent-commit state — the working tree still differs from the new head
 /// there, so `oak status` keeps reporting them after the commit.
-fn scoped_manifest_entries(
+pub(crate) fn scoped_manifest_entries(
     old_manifest: &Manifest,
     new_manifest: &Manifest,
     selected: &[FileChange],
@@ -1510,7 +1771,15 @@ fn scan_changes_vs_manifest(
     let ignore = IgnorePatterns::new(work_tree)?;
 
     let scan = if store_misses {
-        scan_working_dir_inner(work_tree, work_tree, repo, &ignore, true, true)?
+        scan_working_dir_inner(
+            work_tree,
+            work_tree,
+            repo,
+            &ignore,
+            ScanPolicy::commit(),
+            None,
+            None,
+        )?
     } else {
         // Status hashes dirty cache misses without writing their blobs.
         scan_working_dir_for_changes(work_tree, work_tree, repo, &ignore)?
@@ -1624,6 +1893,26 @@ fn manifest_for_head_or_empty(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_scan_returns_a_typed_race_when_an_external_writer_changes_a_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(temp.path().join(".oak")).unwrap();
+        std::fs::write(temp.path().join("raced.txt"), b"before").unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+        let ignore = IgnorePatterns::new(temp.path()).unwrap();
+
+        let error =
+            scan_working_dir_for_capture_after_inventory(temp.path(), &repo, &ignore, &|| {
+                std::fs::write(temp.path().join("raced.txt"), b"after!").unwrap()
+            })
+            .unwrap_err();
+
+        assert!(
+            matches!(error, OakError::WorktreeCaptureRaced { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
 
     /// A file whose blob the server withheld under path-based permissions
     /// (hash recorded in `RestrictedBlobs`, content absent, file never

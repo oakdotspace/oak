@@ -611,6 +611,12 @@ enum Commands {
         action: FileCommands,
     },
 
+    /// Capture immutable local objects for uncommitted changes without committing
+    Change {
+        #[command(subcommand)]
+        action: ChangeCommands,
+    },
+
     /// Inspect privileged blob integrity evidence
     Blob {
         #[command(subcommand)]
@@ -939,6 +945,18 @@ enum FileCommands {
         /// Maximum logical file bytes to verify; exhausted budgets are inconclusive
         #[arg(long, default_value_t = 16 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..=268435456))]
         max_bytes: u64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChangeCommands {
+    /// Capture working-tree changes as durable blobs and a tree without changing refs
+    Capture {
+        /// Limit the captured result to these repository-relative files or directories
+        paths: Vec<PathBuf>,
+        /// Emit the versioned capture receipt as JSON
         #[arg(long)]
         json: bool,
     },
@@ -1830,6 +1848,9 @@ fn init_logging(always_enable: bool) {
 
 fn command_outputs_structured(command: &Commands) -> bool {
     match command {
+        Commands::Change {
+            action: ChangeCommands::Capture { json, .. },
+        } => *json,
         Commands::File {
             action: FileCommands::Inspect { json, .. },
         } => *json,
@@ -1908,6 +1929,9 @@ fn command_outputs_structured(command: &Commands) -> bool {
 
 fn command_outputs_json_error_envelope(command: &Commands) -> bool {
     match command {
+        Commands::Change {
+            action: ChangeCommands::Capture { json: true, .. },
+        } => true,
         Commands::File {
             action: FileCommands::Inspect { json: true, .. },
         } => true,
@@ -2128,7 +2152,10 @@ fn main() {
     // for it to avoid a redundant prompt.
     let skip_version_notice = matches!(
         cli.command,
-        Commands::Upgrade { .. } | Commands::Completions { .. } | Commands::File { .. }
+        Commands::Upgrade { .. }
+            | Commands::Completions { .. }
+            | Commands::File { .. }
+            | Commands::Change { .. }
     );
     let skip_version_notice = skip_version_notice || command_outputs_structured(&cli.command);
     let json_error_envelope = command_outputs_json_error_envelope(&cli.command);
@@ -3162,6 +3189,10 @@ fn main() {
             Ok(false) => output::exit_process(1),
             Err(error) => Err(error),
         },
+
+        Commands::Change {
+            action: ChangeCommands::Capture { paths, json },
+        } => commands::change::capture(&cwd, &paths, json),
 
         Commands::Site { action } => match action {
             SiteCommands::Enable {

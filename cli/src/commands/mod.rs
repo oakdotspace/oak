@@ -267,6 +267,7 @@ mod tests {
 pub mod archive;
 pub mod blob_fetch;
 pub mod branch;
+pub mod change;
 pub mod checkout;
 pub mod ci;
 pub mod ci_fetch;

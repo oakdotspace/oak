@@ -54,6 +54,60 @@ legacy tree-entry rows are supported; a schema without codec/content columns is
 reported unsupported, never auto-migrated. SQLite may use WAL coordination
 sidecars while keeping its normal locking and read-snapshot semantics.
 
+## Immutable working-tree change capture
+
+### oak change capture --json [PATHS...]
+
+Capture the working tree's selected changes as immutable blobs and a derived
+tree in the native local SQLite repository without creating a commit, advancing
+HEAD or another ref, changing working-tree files, contacting the network, or
+using/updating the stat cache. With no paths the scope is full; path arguments
+use exact-or-descendant matching and are resolved lexically, so selecting a
+symlink selects the link rather than its target. On POSIX, literal backslashes
+in physical paths or path arguments are rejected before file bodies are stored,
+because Oak's canonical path format cannot round-trip those filename bytes.
+Windows path separators remain supported.
+
+Base paths outside the sparse cone are preserved. Restricted and declared
+known-loss base paths whose marked blobs are missing locally are also preserved,
+even when replacement paths are present in the working tree. Whole-tree capture
+reports these exclusions in JSON `warnings` and effective-scope counts, and in
+human warnings; present excluded bytes are explicitly reported as not captured.
+An explicit path scope containing a present unavailable base path fails with
+`capture_scope_excluded` before storing any selected bytes. Restriction remedies
+require access from an org admin; known-loss exclusions concern recorded missing
+content. Capture never grants access, clears either marker, or recovers content.
+
+The versioned receipt binds repository authority (stored origin, owner, name),
+the current branch's effective base commit/tree, requested scope, and a portable
+`CanonicalChangeSetV1` identity. That identity is BLAKE3 over domain-separated,
+length-framed fields: verified derived base/result trees and canonical ordered
+path before/after blob+mode states. It never hashes JSON, rendered hunks,
+timestamps, repository names, or commit/ref names.
+
+Receipt path and change samples are capped at 64 items. Their full counts,
+omitted counts, and completeness flags make truncation explicit; the identity
+still covers the complete canonical scope and change set. The receipt reports
+requested scope separately from the effective intersection with the sparse cone
+and unavailable-base exclusions. Stored origins are normalized and omit URL
+userinfo, query, and fragment data.
+
+Capture reads back and verifies every selected new blob row and each canonical
+node identity in the stored result-tree closure, including legacy tree rows.
+It does not hydrate or byte-verify unchanged
+inherited blobs, so the receipt says that inherited missing objects may remain.
+Selected regular-file bodies are currently read whole; backend scheduling
+limits aggregate in-flight work, but capture does not claim a strict per-file
+memory bound.
+
+Oak's workdir lock excludes cooperative Oak writers during capture. Ordinary
+filesystem writers do not honor that lock, so capture is explicitly non-atomic:
+per-file before/after metadata plus a second inventory detect observed races and
+return `worktree_capture_raced`, but success is not a claim that the filesystem
+provided an atomic point-in-time snapshot. Missing base commit/tree objects are
+reported as typed incomplete-local-data errors before working bytes are stored.
+Only the current v1 Oak object format is supported in this initial slice.
+
 ## Start a repo
 
 ### oak init [PATH]

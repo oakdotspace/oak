@@ -96,6 +96,29 @@ pub enum OakError {
     #[error("Working directory has uncommitted changes")]
     UncommittedChanges,
 
+    #[error("Working tree changed while capture was in progress: {detail}. Retry the capture.")]
+    WorktreeCaptureRaced { detail: String },
+
+    #[error("Change capture does not support repository hash format {0:?}")]
+    UnsupportedChangeCaptureFormat(String),
+
+    #[error("Change capture excluded requested path {path:?}: {reason}. {remedy}")]
+    ChangeCaptureScopeExcluded {
+        path: String,
+        reason: String,
+        remedy: String,
+    },
+
+    #[error("Captured blob integrity check failed for {path:?} ({hash}): {detail}")]
+    CapturedBlobIntegrity {
+        path: String,
+        hash: String,
+        detail: String,
+    },
+
+    #[error("Captured tree integrity check failed for {hash}: {detail}")]
+    CapturedTreeIntegrity { hash: String, detail: String },
+
     #[error("{0}")]
     DirtyWorkingTree(String),
 

@@ -690,6 +690,24 @@ impl JsonErrorEnvelope {
                 None,
                 None,
             ),
+            oak_core::OakError::WorktreeCaptureRaced { .. } => (
+                "worktree_capture_raced",
+                vec!["oak change capture --json".to_string()],
+                None,
+                None,
+            ),
+            oak_core::OakError::UnsupportedChangeCaptureFormat(_) => {
+                ("unsupported", Vec::new(), None, None)
+            }
+            oak_core::OakError::CapturedBlobIntegrity { .. } => {
+                ("captured_blob_integrity", Vec::new(), None, None)
+            }
+            oak_core::OakError::CapturedTreeIntegrity { .. } => {
+                ("captured_tree_integrity", Vec::new(), None, None)
+            }
+            oak_core::OakError::ChangeCaptureScopeExcluded { .. } => {
+                ("capture_scope_excluded", Vec::new(), None, None)
+            }
             oak_core::OakError::InvalidArgument(_) | oak_core::OakError::InvalidPath(_) => {
                 ("invalid_argument", Vec::new(), None, None)
             }

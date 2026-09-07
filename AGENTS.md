@@ -22,6 +22,7 @@ oak diff --exit-code          # exit 1 when differences exist, 0 when none (like
 oak commit          # local checkpoint only (no message — no -m; never pushes)
 oak commit --push   # checkpoint, then publish the branch
 oak commit <paths>  # checkpoint only the changes under the given files/directories
+oak change capture --json [paths...] # store immutable local change objects without committing
 oak log             # show commit history
 oak push            # publish the current branch to the remote
 oak push --json     # publish and return the exact branch/head receipt
