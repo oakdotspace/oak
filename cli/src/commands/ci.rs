@@ -728,27 +728,31 @@ impl CiClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| OakError::Http(format!("CI rerun outcome is unconfirmed: {e}; inspect oak ci runs before dispatching again")))?;
+            .map_err(|_| OakError::Http("CI rerun outcome is unconfirmed after a network failure; inspect oak ci runs before dispatching again. Transport diagnostics were omitted because they may contain credentials or private URLs".into()))?;
         let status = resp.status();
-        let body = bounded_ci_body(resp).await.map_err(|error| OakError::Server(format!("CI rerun outcome is unconfirmed: {error}; inspect oak ci runs before dispatching again")))?;
         if !status.is_success() {
+            // A legacy error/redirect is not a receipt proving whether the
+            // mutation happened. Do not read or echo arbitrary error bodies,
+            // follow Location, or retry this non-idempotent dispatch.
             return Err(OakError::Server(format!(
-                "could not dispatch CI run (HTTP {status}): {}",
-                body.chars().take(500).collect::<String>()
+                "CI rerun outcome is unconfirmed after HTTP {status}; inspect oak ci runs before dispatching again. The response body and redirect target were omitted"
             )));
         }
-        let uncertain = |message: String| {
-            OakError::Server(format!("CI rerun was accepted but its receipt is invalid: {message}; inspect oak ci runs before dispatching again"))
+        let uncertain = |reason: &'static str| {
+            OakError::Server(format!("CI rerun outcome is unconfirmed: {reason}; inspect oak ci runs before dispatching again. Remote parser diagnostics were omitted because they may contain secrets"))
         };
+        let body = bounded_ci_body(resp)
+            .await
+            .map_err(|_| uncertain("the bounded 1 MiB receipt could not be read"))?;
         let value: serde_json::Value =
-            parse_json_lenient(&body).map_err(|error| uncertain(error.to_string()))?;
+            parse_json_lenient(&body).map_err(|_| uncertain("malformed receipt JSON"))?;
         let run_ids = match value.get("run_ids") {
             Some(ids) => serde_json::from_value::<Vec<u64>>(ids.clone())
-                .map_err(|e| uncertain(e.to_string()))?,
+                .map_err(|_| uncertain("invalid run IDs"))?,
             None => vec![value
                 .get("id")
                 .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| uncertain("no run IDs".into()))?],
+                .ok_or_else(|| uncertain("no run IDs"))?],
         };
         if !valid_run_ids(&run_ids)
             || value
@@ -756,11 +760,11 @@ impl CiClient {
                 .is_some_and(|id| id.as_u64() != run_ids.first().copied())
         {
             return Err(uncertain(
-                "empty, invalid, duplicate, or inconsistent run IDs".into(),
+                "empty, invalid, duplicate, or inconsistent run IDs",
             ));
         }
-        let mut run: CiRun =
-            serde_json::from_value(value.clone()).map_err(|error| uncertain(error.to_string()))?;
+        let mut run: CiRun = serde_json::from_value(value.clone())
+            .map_err(|_| uncertain("invalid run receipt fields"))?;
         // oak.space returns the ids created by a manual trigger as
         // `{ "run_ids": [...] }`, while older/self-hosted servers returned
         // `{ "id": ... }` (or a complete run). Preserve both wire shapes.

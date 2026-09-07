@@ -748,6 +748,159 @@ async fn ci_rerun_preserves_every_id_without_claiming_requested_commit_was_verif
 }
 
 #[tokio::test]
+async fn ci_rerun_malformed_receipt_values_are_redacted_and_unconfirmed() {
+    for receipt in [
+        serde_json::json!({"run_ids":"rerun-private-secret"}),
+        serde_json::json!({"run_ids":[910],"jobs":"rerun-private-secret"}),
+    ] {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/ci/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = cancel_api(server.uri());
+        let error = api
+            .dispatch_run("ci", "main", "aabbcc")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("rerun-private-secret"), "{error}");
+        assert!(error.contains("unconfirmed"), "{error}");
+        assert!(error.contains("inspect oak ci runs"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn ci_rerun_http_failure_body_and_redirect_are_omitted_without_retry() {
+    for status in [302, 307, 400, 403, 408, 409, 429, 500, 503] {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/ci/runs"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header(
+                        "location",
+                        format!("{}/rerun-private-location", server.uri()),
+                    )
+                    .set_body_string("rerun-private-body test-token"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = cancel_api(server.uri())
+            .dispatch_run("ci", "main", "aabbcc")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !error.contains("rerun-private") && !error.contains("test-token"),
+            "{error}"
+        );
+        assert!(
+            error.contains("unconfirmed") && error.contains(&status.to_string()),
+            "{error}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn ci_rerun_interrupted_post_or_body_omits_request_url_and_never_retries() {
+    for partial_response in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut post, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let read = post.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..read]).starts_with("POST "));
+            if partial_response {
+                post.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 999\r\nconnection: close\r\n\r\n{\"run_ids\":").await.unwrap();
+            }
+            drop(post);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                    .await
+                    .is_err(),
+                "dispatch retried"
+            );
+        });
+        let api = cancel_api(format!(
+            "http://{address}/rerun-private-path?key=rerun-private-query"
+        ));
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            api.dispatch_run("ci", "main", "aabbcc"),
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+        server.await.unwrap();
+        assert!(error.contains("unconfirmed"), "{error}");
+        assert!(
+            !error.contains("rerun-private") && !error.contains(&address.to_string()),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ci_rerun_unconfirmed_cli_errors_are_single_safe_json_documents() {
+    for response in [
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"run_ids":"rerun-private-secret"})),
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"run_ids":[910],"jobs":"rerun-private-secret"})),
+        ResponseTemplate::new(200).set_body_string("{\"rerun-private-secret\": malformed}"),
+        ResponseTemplate::new(200).set_body_bytes(vec![255]),
+        ResponseTemplate::new(200).set_body_string("x".repeat(1024 * 1024 + 1)),
+        ResponseTemplate::new(204),
+        ResponseTemplate::new(500).set_body_string("rerun-private-secret"),
+        ResponseTemplate::new(307)
+            .insert_header("location", "https://rerun-private-secret@example.test/")
+            .set_body_string("rerun-private-secret"),
+    ] {
+        let temp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::builder().start().await;
+        fixture_repo(temp.path(), &server.uri());
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/ci/runs/153"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+                153,
+                "main",
+                "aabbcc",
+                "completed",
+                Some("failure"),
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/ci/runs"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = ci_command(temp.path(), &["rerun", "153", "--json"]).await;
+        assert!(!output.status.success());
+        assert!(output.stderr.is_empty());
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(payload.get("error").is_some() && payload.get("run_ids").is_none());
+        let text = payload.to_string();
+        assert!(
+            text.contains("unconfirmed") && text.contains("inspect oak ci runs"),
+            "{text}"
+        );
+        assert!(!text.contains("rerun-private-secret"), "{text}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn ci_rerun_invalid_receipts_never_report_run_zero_or_retry() {
     for receipt in [
         serde_json::json!({}),
