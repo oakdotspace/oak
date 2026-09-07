@@ -12,6 +12,48 @@ Compiled from `oak <command> --help` (v0.101). Global: `oak [--verbose] <command
 - [Sparse checkouts](#sparse-checkouts)
 - [More](#more): export, archive, open, feedback, completions, upgrade
 
+## Pinned local file evidence
+
+### oak file inspect --at HEAD|FULL_HASH --json PATH [--max-bytes N]
+
+Inspect one committed file in a native local SQLite checkout without changing
+refs, database contents, or the working tree. `PATH` is repository-relative
+(even from a subdirectory), slash-separated, and cannot contain `..`, dot,
+empty or control components. Tracked `.oak/workflows` files are supported;
+paths are looked up only in committed trees, never read from the filesystem.
+`--at` is required: `HEAD` resolves once
+inside a pinned read snapshot; an explicit revision must be 64 lowercase hex
+characters. Branch names, prefixes, remote repositories, Git backends and mounts
+are unsupported in this slice. No hydration or working-copy fallback occurs.
+
+The metadata-only JSON binds the local repository root, resolved commit, root
+tree, containing tree, path, blob hash, file mode and declared/verified logical
+size. `verified` means the V1 commit header binds the root, visited tree objects
+are canonical and hash-verified, and the decoded file bytes match their hash
+and declared size. It does **not** verify the unhashed V1 change list, ancestor
+closure, unrelated files, or remote durability. Symlink content means its
+recorded target bytes; no target is followed. Binary bytes are hashed normally.
+The canonical empty blob requires no stored payload.
+`evidence.proof_scope` repeats the local snapshot source and the `commit_files`,
+ancestor-closure, and remote-durability exclusions for machine consumers.
+
+`status` distinguishes `verified`, `path_missing` (proven against visited trees),
+`object_missing`, `corrupt`, `budget_exceeded`, `unsupported` and `unavailable`
+(e.g. database I/O). Only verified exits 0; reported non-verified evidence exits
+1. Usage/backend/open errors use the standard JSON error envelope/exit contract.
+No file content is emitted or exported.
+
+The logical blob budget defaults to 16 MiB and accepts 1 byte through 256 MiB;
+stored blob bytes are capped at that budget plus 1 MiB. Trees are capped at
+16 MiB each / 64 MiB total along the selected path, commit headers at 64 KiB,
+reference fields at 64 KiB, HEAD parent walks at 128 branches, paths at 4096
+bytes / 128 components, and zstd decoder windows at 8 MiB.
+Exhaustion is inconclusive, never proof of corruption. SQLite raw and zstd blob
+codecs are handled explicitly; unknown codecs/formats are not skipped. Existing
+legacy tree-entry rows are supported; a schema without codec/content columns is
+reported unsupported, never auto-migrated. SQLite may use WAL coordination
+sidecars while keeping its normal locking and read-snapshot semantics.
+
 ## Start a repo
 
 ### oak init [PATH]

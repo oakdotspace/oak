@@ -605,6 +605,12 @@ enum Commands {
         json: bool,
     },
 
+    /// Inspect bounded local committed-file evidence without hydration
+    File {
+        #[command(subcommand)]
+        action: FileCommands,
+    },
+
     /// Inspect privileged blob integrity evidence
     Blob {
         #[command(subcommand)]
@@ -918,6 +924,23 @@ enum Commands {
     Skill {
         #[command(subcommand)]
         action: SkillCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum FileCommands {
+    /// Verify one committed file's logical bytes in a pinned local SQLite snapshot
+    Inspect {
+        /// HEAD or a full 64-character commit hash (resolved once)
+        #[arg(long)]
+        at: String,
+        /// Repository-relative file path; symlinks are not followed
+        path: String,
+        /// Maximum logical file bytes to verify; exhausted budgets are inconclusive
+        #[arg(long, default_value_t = 16 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..=268435456))]
+        max_bytes: u64,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1781,6 +1804,9 @@ fn init_logging(always_enable: bool) {
 
 fn command_outputs_structured(command: &Commands) -> bool {
     match command {
+        Commands::File {
+            action: FileCommands::Inspect { json, .. },
+        } => *json,
         Commands::Space {
             action: SpaceCommands::Inventory { json, .. },
         } => *json,
@@ -1855,6 +1881,9 @@ fn command_outputs_structured(command: &Commands) -> bool {
 
 fn command_outputs_json_error_envelope(command: &Commands) -> bool {
     match command {
+        Commands::File {
+            action: FileCommands::Inspect { json: true, .. },
+        } => true,
         Commands::Space {
             action: SpaceCommands::Inventory { json: true, .. },
         } => true,
@@ -2072,7 +2101,7 @@ fn main() {
     // for it to avoid a redundant prompt.
     let skip_version_notice = matches!(
         cli.command,
-        Commands::Upgrade { .. } | Commands::Completions { .. }
+        Commands::Upgrade { .. } | Commands::Completions { .. } | Commands::File { .. }
     );
     let skip_version_notice = skip_version_notice || command_outputs_structured(&cli.command);
     let json_error_envelope = command_outputs_json_error_envelope(&cli.command);
@@ -3093,6 +3122,20 @@ fn main() {
             })(),
         },
 
+        Commands::File {
+            action:
+                FileCommands::Inspect {
+                    at,
+                    path,
+                    max_bytes,
+                    json,
+                },
+        } => match commands::file::inspect(&cwd, &at, &path, max_bytes, json) {
+            Ok(true) => Ok(()),
+            Ok(false) => output::exit_process(1),
+            Err(error) => Err(error),
+        },
+
         Commands::Site { action } => match action {
             SiteCommands::Enable {
                 repo,
@@ -3805,6 +3848,12 @@ fn print_help() {
         CYAN,
     );
     print_cmd("hash", "", "Print the current HEAD commit hash", CYAN);
+    print_cmd(
+        "file inspect",
+        "--at HEAD|HASH --json PATH",
+        "Verify bounded local committed-file evidence",
+        CYAN,
+    );
 
     print_group("Branches", YELLOW);
     print_cmd(
