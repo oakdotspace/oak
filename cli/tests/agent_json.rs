@@ -3902,9 +3902,13 @@ fn branch_review_merge_preview_json_predicts_local_conflicts() {
         review["changed_files"], preview["changed_files"],
         "review and embedded preview represent different diffs in this conflict case"
     );
+    // A predicted conflict is not itself a complete contribution assessment.
+    // Keep the command aligned with this fixture's unresolved review verdict.
+    assert_eq!(review["recommended_action"], "review");
+    assert_eq!(review["merge_allowed"], false);
     assert_eq!(
         review["recommended_next_commands"],
-        serde_json::json!(["oak switch feature-conflict", "oak pull", "oak merge"])
+        serde_json::json!(["oak branch review feature-conflict --merge-preview --json"])
     );
 }
 

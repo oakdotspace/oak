@@ -48,6 +48,11 @@ entry counts; a per-path `Manifest::get` would be quadratic).
 `oak merge --dry-run --json` and `oak branch review [--remote]
 --merge-preview --json` gain:
 
+Remote review pins source and target names, heads, and source-parent metadata
+from its single branch-list response. It may cache verified immutable objects,
+but it never updates local branch refs, status, descriptions, or parents; a
+missing remote head remains unavailable rather than falling back to a local one.
+
 - per-file `merge_safety` on `changed_files` entries
   (`"invariant_violation" | "branch_change" | "overlap"`; absent elsewhere);
 - top-level `invariant_violations: [paths]` — the **canonical** field for

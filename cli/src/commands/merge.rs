@@ -584,6 +584,27 @@ pub(crate) fn resolve_merge_base(
     resolve_merge_base_impl(repo, branch_a, branch_b, branch_b_head, true)
 }
 
+/// As [`resolve_merge_base`], but takes both heads and the source's declared
+/// parent from an immutable remote snapshot rather than local branch refs.
+pub(crate) fn resolve_merge_base_from_heads(
+    repo: &dyn Repository,
+    branch_a: &str,
+    branch_a_head: Option<&Hash>,
+    branch_a_parent: Option<&str>,
+    branch_b: &str,
+    branch_b_head: Option<&Hash>,
+) -> Result<MergeBaseResolution> {
+    resolve_merge_base_impl_from_heads(
+        repo,
+        branch_a,
+        branch_a_head,
+        branch_a_parent,
+        branch_b,
+        branch_b_head,
+        true,
+    )
+}
+
 fn resolve_merge_base_impl(
     repo: &dyn Repository,
     branch_a: &str,
@@ -591,7 +612,42 @@ fn resolve_merge_base_impl(
     branch_b_head: Option<&Hash>,
     require_blobs: bool,
 ) -> Result<MergeBaseResolution> {
-    let hash = match resolve_merge_base_identity(repo, branch_a, branch_b, branch_b_head)? {
+    let branch_a_head = repo.get_branch_head(branch_a)?;
+    let branch_a_parent = repo
+        .get_branch(branch_a)?
+        .and_then(|branch| branch.parent_branch);
+    let branch_b_head_owned = match branch_b_head {
+        Some(head) => Some(head.clone()),
+        None => repo.get_branch_head(branch_b)?,
+    };
+    resolve_merge_base_impl_from_heads(
+        repo,
+        branch_a,
+        branch_a_head.as_ref(),
+        branch_a_parent.as_deref(),
+        branch_b,
+        branch_b_head_owned.as_ref(),
+        require_blobs,
+    )
+}
+
+fn resolve_merge_base_impl_from_heads(
+    repo: &dyn Repository,
+    branch_a: &str,
+    branch_a_head: Option<&Hash>,
+    branch_a_parent: Option<&str>,
+    branch_b: &str,
+    branch_b_head: Option<&Hash>,
+    require_blobs: bool,
+) -> Result<MergeBaseResolution> {
+    let hash = match resolve_merge_base_identity_from_heads(
+        repo,
+        branch_a,
+        branch_a_head,
+        branch_a_parent,
+        branch_b,
+        branch_b_head,
+    )? {
         MergeBaseIdentity::Commit(hash) => hash,
         MergeBaseIdentity::DeclaredRoot => {
             return Ok(MergeBaseResolution::DeclaredRoot(Manifest::empty()))
@@ -629,18 +685,52 @@ pub(crate) enum MergeBaseIdentity {
 
 /// Select the same proven base as merge without requiring its object closure.
 /// Preparation may hydrate this identity, never invent one from missing ancestry.
+#[allow(dead_code)] // retained local-ref wrapper for callers outside remote analysis
 pub(crate) fn resolve_merge_base_identity(
     repo: &dyn Repository,
     branch_a: &str,
     branch_b: &str,
     branch_b_head: Option<&Hash>,
 ) -> Result<MergeBaseIdentity> {
+    let branch_a_head = repo.get_branch_head(branch_a)?;
+    let branch_a_parent = repo
+        .get_branch(branch_a)?
+        .and_then(|branch| branch.parent_branch);
+    let branch_b_head_owned = match branch_b_head {
+        Some(head) => Some(head.clone()),
+        None => repo.get_branch_head(branch_b)?,
+    };
+    resolve_merge_base_identity_from_heads(
+        repo,
+        branch_a,
+        branch_a_head.as_ref(),
+        branch_a_parent.as_deref(),
+        branch_b,
+        branch_b_head_owned.as_ref(),
+    )
+}
+
+/// Resolve a merge-base identity using immutable caller-supplied branch
+/// evidence. Read-only remote analysis must use this instead of installing
+/// remote branch rows or heads into the caller's repository.
+pub(crate) fn resolve_merge_base_identity_from_heads(
+    repo: &dyn Repository,
+    branch_a: &str,
+    branch_a_head: Option<&Hash>,
+    branch_a_parent: Option<&str>,
+    branch_b: &str,
+    branch_b_head: Option<&Hash>,
+) -> Result<MergeBaseIdentity> {
     // Collect ancestor hashes for both branches
-    let a_walk = collect_ancestors(repo, branch_a)?;
-    let b_walk = if let Some(head) = branch_b_head {
-        collect_ancestors_from_head(repo, head)?
-    } else {
-        collect_ancestors(repo, branch_b)?
+    let a_walk = match branch_a_head {
+        Some(head) => collect_ancestors_from_head(repo, head)?,
+        None => AncestorWalk::default(),
+    };
+    let b_walk = match branch_b_head {
+        Some(head) => collect_ancestors_from_head(repo, head)?,
+        // This is an immutable-evidence resolver. An absent remote target
+        // head is unavailable, never permission to consult a local ref.
+        None => AncestorWalk::default(),
     };
     let b_ancestor_set: HashSet<String> = b_walk.ancestors.iter().map(|h| h.to_string()).collect();
 
@@ -674,7 +764,8 @@ pub(crate) fn resolve_merge_base_identity(
     // branch was created. In that narrow root-seeded shape, the empty
     // repository tree is the declared fork point. Keep this explicit and
     // metadata-gated so unrelated disjoint histories still fail clearly.
-    if declared_root_base(repo, branch_a, branch_b, &a_walk.ancestors)? {
+    if declared_root_base_with_parent(branch_a, branch_a_parent, branch_b, &a_walk.ancestors, repo)?
+    {
         return Ok(MergeBaseIdentity::DeclaredRoot);
     }
 
@@ -775,16 +866,27 @@ fn missing_blobs_in_manifest(repo: &dyn Repository, manifest: &Manifest) -> Resu
     Ok(missing_blobs)
 }
 
+#[allow(dead_code)] // retained local-ref wrapper for callers outside remote analysis
 fn declared_root_base(
     repo: &dyn Repository,
     branch_a: &str,
     branch_b: &str,
     a_ancestors: &[Hash],
 ) -> Result<bool> {
-    let Some(branch) = repo.get_branch(branch_a)? else {
-        return Ok(false);
-    };
-    if branch.parent_branch.as_deref() != Some(branch_b) {
+    let parent = repo
+        .get_branch(branch_a)?
+        .and_then(|branch| branch.parent_branch);
+    declared_root_base_with_parent(branch_a, parent.as_deref(), branch_b, a_ancestors, repo)
+}
+
+fn declared_root_base_with_parent(
+    branch_a: &str,
+    branch_a_parent: Option<&str>,
+    branch_b: &str,
+    a_ancestors: &[Hash],
+    repo: &dyn Repository,
+) -> Result<bool> {
+    if branch_a_parent != Some(branch_b) {
         return Ok(false);
     }
     let mut root_count = 0usize;
@@ -892,6 +994,7 @@ fn collect_ancestors_from_head(repo: &dyn Repository, head: &Hash) -> Result<Anc
 /// Collect ancestor commit hashes for a branch using BFS.
 /// Follows both parent_hash and merge_parent_hash to correctly
 /// traverse the full DAG including merge commits.
+#[allow(dead_code)] // local-ref helper retained with the compatibility wrapper
 fn collect_ancestors(repo: &dyn Repository, branch_name: &str) -> Result<AncestorWalk> {
     let head = repo.get_branch_head(branch_name)?;
     if let Some(h) = head {

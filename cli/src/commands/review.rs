@@ -1320,6 +1320,20 @@ mod tests {
     }
 
     #[test]
+    fn review_verdict_cannot_be_overridden_by_a_clean_certified_preview() {
+        let preview = merge_preview(Some(true));
+        for action in [RecommendedAction::Review, RecommendedAction::Unknown] {
+            for remote in [false, true] {
+                let command = "oak branch review feature --merge-preview --json";
+                assert_eq!(
+                    review_recommendations("feature", remote, Some(&preview), action, command),
+                    vec![command.to_string()],
+                );
+            }
+        }
+    }
+
+    #[test]
     fn review_recommendations_never_merge_for_any_uncertified_shape() {
         // fb-105 fail-closed, generalized across every NOT-POSITIVELY-
         // CERTIFIED shape: an explicit uncertified verdict, a claimed
@@ -2337,6 +2351,139 @@ mod tests {
         assert_eq!(shell_quote_path("it's.txt"), r"'it'\''s.txt'");
         assert_eq!(shell_quote_path("a;b.txt"), "'a;b.txt'");
     }
+
+    #[test]
+    fn remote_comparison_uses_pinned_heads_not_matching_local_refs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let make_commit = |branch: &str, content: &str| {
+            let (entry, _) = manifest_entry(&repo, "tracked.txt", content);
+            let manifest = repo.put_manifest(vec![entry]).unwrap();
+            repo.put_commit(
+                branch.to_string(),
+                None,
+                None,
+                manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap()
+        };
+        let remote_source = make_commit("feature", "remote source\n");
+        let remote_target = make_commit("main", "remote target\n");
+        let local_source = make_commit("feature", "local unpushed\n");
+        let local_target = make_commit("main", "local target\n");
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &local_source).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &local_target).unwrap();
+
+        let comparison = remote_branch_comparison(
+            &repo,
+            &RemoteAnalysisBranch {
+                name: "feature".to_string(),
+                head: Some(remote_source.clone()),
+                parent: Some("main".to_string()),
+            },
+            &RemoteAnalysisBranch {
+                name: "main".to_string(),
+                head: Some(remote_target.clone()),
+                parent: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(comparison.branch_head, Some(remote_source));
+        assert_eq!(comparison.against_head, Some(remote_target));
+        assert_ne!(comparison.branch_head, Some(local_source));
+        assert_ne!(comparison.against_head, Some(local_target));
+    }
+
+    #[test]
+    fn remote_commit_count_storage_failure_cannot_certify_empty() {
+        let walk = ReviewAncestorWalk {
+            ancestors: vec![Hash("11".repeat(32))],
+            ..Default::default()
+        };
+        let result = count_remote_branch_commits(&walk, "feature", |_| {
+            Err(OakError::Database("count read failed".into()))
+        });
+        assert!(
+            matches!(result, Err(OakError::Database(message)) if message == "count read failed")
+        );
+    }
+
+    #[test]
+    fn remote_commit_count_disappearing_commit_cannot_certify_empty() {
+        let hash = Hash("22".repeat(32));
+        let walk = ReviewAncestorWalk {
+            ancestors: vec![hash.clone()],
+            ..Default::default()
+        };
+        let result = count_remote_branch_commits(&walk, "feature", |_| Ok(None));
+        assert!(
+            matches!(result, Err(OakError::IncompleteCommitData { missing, .. }) if missing == hash.to_string())
+        );
+    }
+
+    #[test]
+    fn remote_commit_count_missing_history_cannot_certify_empty() {
+        let walk = ReviewAncestorWalk {
+            missing_edges: vec![ReviewMissingEdge {
+                hash: Hash("33".repeat(32)),
+                depth: 1,
+            }],
+            ..Default::default()
+        };
+        let result = count_remote_branch_commits(&walk, "feature", |_| unreachable!());
+        assert!(matches!(result, Err(OakError::IncompleteAncestry { .. })));
+    }
+
+    #[test]
+    fn remote_positive_commit_count_with_missing_history_is_an_explicit_lower_bound() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let manifest = repo.put_manifest(vec![]).unwrap();
+        let head = repo
+            .put_commit(
+                "feature".to_string(),
+                Some(Hash("44".repeat(32))),
+                None,
+                manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        let comparison = remote_branch_comparison(
+            &repo,
+            &RemoteAnalysisBranch {
+                name: "feature".to_string(),
+                head: Some(head.clone()),
+                parent: Some("main".to_string()),
+            },
+            &RemoteAnalysisBranch {
+                name: "main".to_string(),
+                head: Some(head),
+                parent: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(comparison.branch_commit_count, 1);
+        assert!(comparison
+            .caveats
+            .iter()
+            .any(|caveat| caveat.contains("branch_commit_count is a lower bound")));
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -2564,6 +2711,7 @@ struct ConflictFileJson {
     conflict_type: &'static str,
 }
 
+#[derive(Clone)]
 pub(crate) struct BranchComparison {
     parent: Option<String>,
     branch_own_head: Option<Hash>,
@@ -2700,7 +2848,7 @@ pub async fn remote_branch_diff_json(
     let workspace = &preparation.workspace;
     let repo = &workspace.repo;
     let filters = crate::commands::diff::resolve_filters(path, &workspace.work_tree, paths)?;
-    let comparison = branch_comparison(repo, branch, against)?;
+    let comparison = remote_branch_comparison(repo, &preparation.source, &preparation.target)?;
     let mut computed = compute_branch_diff(repo, &comparison, branch, against, diff_mode)?;
     filter_branch_diff_computed(&mut computed, &filters);
     let next_command = changed_files_limit.map(|limit| {
@@ -2721,8 +2869,9 @@ pub async fn remote_branch_diff_json(
         changed_files_offset,
         next_command,
     );
-    let hunks_truncated = attach_branch_patches_from_store(
+    let hunks_truncated = attach_remote_branch_patches_from_snapshot(
         repo,
+        &comparison,
         branch,
         against,
         diff_mode,
@@ -2736,7 +2885,7 @@ pub async fn remote_branch_diff_json(
     let mut caveats = comparison.caveats.clone();
     caveats.extend(computed.extra_caveats);
     caveats.push(
-        "Remote branch metadata and manifests were refreshed without switching the checkout."
+        "Remote branch evidence was pinned from one fetch; verified objects may be cached, but local refs and branch metadata were not changed."
             .to_string(),
     );
 
@@ -2877,7 +3026,7 @@ pub async fn remote_branch_review_json(
     let preparation = prepare_remote_branch_review(path, branch, against).await?;
     let workspace = &preparation.workspace;
     let repo = &workspace.repo;
-    let comparison = branch_comparison(repo, branch, against)?;
+    let comparison = remote_branch_comparison(repo, &preparation.source, &preparation.target)?;
     let tree_evidence = tree_diff_evidence(repo, &comparison, branch, against)?;
     let changed_file_count = tree_evidence.changed_file_count;
     // The preparation fetched exactly (`against`, against_head) live from
@@ -2885,14 +3034,8 @@ pub async fn remote_branch_review_json(
     // recorded parent differs from `against` (or its local head differs
     // from the fetched one), the assessment reports an authority mismatch
     // and refuses to certify instead of borrowing the fetch's authority.
-    let merge_preview_data = merge_preview_for_branch_from(
-        repo,
-        branch,
-        &merge_safety::TargetDataOrigin::LiveFetched {
-            target: against,
-            head: preparation.against_head.as_ref(),
-        },
-    )?;
+    let merge_preview_data =
+        merge_preview_for_remote_branch(repo, &preparation.source, &preparation.target)?;
     let triage = branch_triage_json(
         repo,
         branch,
@@ -2940,7 +3083,7 @@ pub async fn remote_branch_review_json(
     let mut caveats = comparison.caveats.clone();
     caveats.extend(tree_evidence.extra_caveats.clone());
     caveats.push(
-        "Remote branch metadata and manifests were refreshed without switching the checkout."
+        "Remote branch evidence was pinned from one fetch; verified objects may be cached, but local refs and branch metadata were not changed."
             .to_string(),
     );
 
@@ -2971,8 +3114,19 @@ pub async fn remote_branch_review_json(
 /// fetch covered, so merge-safety certification can be bound to it.
 struct RemoteReviewPreparation {
     workspace: crate::commands::branch::RemoteWorkspace,
-    /// The fetched head of the `against` branch, when the remote had one.
-    against_head: Option<Hash>,
+    source: RemoteAnalysisBranch,
+    target: RemoteAnalysisBranch,
+}
+
+/// Immutable remote branch evidence captured by one branch-list response.
+/// It is deliberately not stored in the repository: remote review, diff, and
+/// triage may populate the content-addressed object cache but must never move
+/// local refs or replace local branch metadata.
+#[derive(Clone)]
+pub(crate) struct RemoteAnalysisBranch {
+    pub(crate) name: String,
+    pub(crate) head: Option<Hash>,
+    pub(crate) parent: Option<String>,
 }
 
 async fn prepare_remote_branch_review(
@@ -2983,23 +3137,41 @@ async fn prepare_remote_branch_review(
     let workspace = crate::commands::branch::RemoteWorkspace::open(path)?;
     let repo = &workspace.repo;
     let remote = &workspace.remote;
-    let observed_generation = repo.description_generation()?;
-    let mut branches = crate::commands::branch::fetch_remote_branches(remote).await?;
-    let branch_head = branches
+    let branches = crate::commands::branch::fetch_remote_branches(remote).await?;
+    let source_data = branches
         .iter()
         .find(|candidate| candidate.name == branch)
-        .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?
-        .head
-        .clone()
-        .ok_or_else(|| OakError::Server(format!("remote branch '{branch}' has no head")))?;
-    let against_head = branches
+        .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?;
+    let source = RemoteAnalysisBranch {
+        name: source_data.name.clone(),
+        head: source_data
+            .head
+            .as_deref()
+            .map(Hash::from_hex)
+            .transpose()?,
+        parent: source_data.parent_branch.clone(),
+    };
+    let target_data = branches
         .iter()
         .find(|candidate| candidate.name == against)
-        .and_then(|candidate| candidate.head.clone());
+        .ok_or_else(|| OakError::BranchNotFound(against.to_string()))?;
+    let target = RemoteAnalysisBranch {
+        name: target_data.name.clone(),
+        head: target_data
+            .head
+            .as_deref()
+            .map(Hash::from_hex)
+            .transpose()?,
+        parent: target_data.parent_branch.clone(),
+    };
+    let branch_head = source
+        .head
+        .as_ref()
+        .ok_or_else(|| OakError::Server(format!("remote branch '{branch}' has no head")))?;
 
-    let mut heads = vec![Hash::from_hex(&branch_head)?];
-    if let Some(head) = against_head.as_deref() {
-        heads.push(Hash::from_hex(head)?);
+    let mut heads = vec![branch_head.clone()];
+    if let Some(head) = target.head.as_ref() {
+        heads.push(head.clone());
     }
     let mut preparation_budget = crate::commands::blob_fetch::ReviewPreparationBudget::new();
     crate::commands::blob_fetch::ensure_review_commits_with_budget(
@@ -3012,40 +3184,57 @@ async fn prepare_remote_branch_review(
         &mut preparation_budget,
     )
     .await?;
-    crate::commands::branch::store_remote_branch_metadata(
-        repo,
-        &mut branches,
-        branch,
-        None,
-        None,
-        observed_generation,
-    )?;
-    if against != branch && branches.iter().any(|candidate| candidate.name == against) {
-        crate::commands::branch::store_remote_branch_metadata(
-            repo,
-            &mut branches,
-            against,
-            None,
-            None,
-            observed_generation,
-        )?;
-    }
-    let against_head = against_head.as_deref().map(Hash::from_hex).transpose()?;
-    prepare_remote_review_bases(
+    prepare_remote_review_bases_from_snapshots(
         repo,
         remote,
-        &[branch.to_string()],
-        against,
-        against_head.as_ref(),
+        std::slice::from_ref(&source),
+        &target,
         &mut preparation_budget,
     )
     .await?;
     Ok(RemoteReviewPreparation {
         workspace,
-        against_head,
+        source,
+        target,
     })
 }
 
+pub(crate) async fn prepare_remote_review_bases_from_snapshots(
+    repo: &oak_core::SqliteRepository,
+    remote: &crate::commands::branch::RemoteIdentity,
+    branches: &[RemoteAnalysisBranch],
+    against: &RemoteAnalysisBranch,
+    budget: &mut crate::commands::blob_fetch::ReviewPreparationBudget,
+) -> Result<()> {
+    let mut bases = std::collections::BTreeSet::new();
+    for branch in branches {
+        budget.check_deadline()?;
+        if let crate::commands::merge::MergeBaseIdentity::Commit(base) =
+            crate::commands::merge::resolve_merge_base_identity_from_heads(
+                repo,
+                &branch.name,
+                branch.head.as_ref(),
+                branch.parent.as_deref(),
+                &against.name,
+                against.head.as_ref(),
+            )?
+        {
+            bases.insert(base.to_string());
+        }
+    }
+    crate::commands::blob_fetch::ensure_review_commits_with_budget(
+        repo,
+        &remote.remote_url,
+        &remote.owner,
+        &remote.repo_name,
+        remote.token.as_deref(),
+        &bases.into_iter().map(Hash).collect::<Vec<_>>(),
+        budget,
+    )
+    .await
+}
+
+#[allow(dead_code)] // legacy local-ref preparation; remote paths use snapshots
 pub(crate) async fn prepare_remote_review_bases(
     repo: &oak_core::SqliteRepository,
     remote: &crate::commands::branch::RemoteIdentity,
@@ -3454,10 +3643,135 @@ fn attach_branch_patches_from_store(
     )
 }
 
+/// Patch rendering for remote diff is derived from the pinned comparison,
+/// never by resolving the same branch names through local refs. Net-merge
+/// hunks retain the pinned predicted manifest and its in-memory clean-merge
+/// blob overlay, so a complete remote prediction remains renderable.
+#[allow(clippy::too_many_arguments)]
+fn attach_remote_branch_patches_from_snapshot(
+    repo: &dyn Repository,
+    comparison: &BranchComparison,
+    branch: &str,
+    against: &str,
+    diff_mode: DiffMode,
+    hunks: bool,
+    max_bytes: Option<usize>,
+    context: usize,
+    force_text: bool,
+    summaries: &mut [FileSummaryJson],
+) -> Result<bool> {
+    if !hunks {
+        return Ok(false);
+    }
+    let base = match diff_mode {
+        DiffMode::Tree => comparison.comparison_manifest.clone(),
+        DiffMode::Contribution => match comparison.fork_point.as_ref() {
+            Some(fork) => manifest_for_head(repo, Some(fork))?,
+            None => {
+                for summary in &mut *summaries {
+                    summary.patch_omitted = true;
+                }
+                return Ok(!summaries.is_empty());
+            }
+        },
+        DiffMode::NetMerge => {
+            return attach_remote_net_merge_patches(
+                repo, comparison, branch, against, max_bytes, context, force_text, summaries,
+            )
+        }
+    };
+    let changes = diff_manifests_with_content_renames(repo, &base, &comparison.branch_manifest)?;
+    attach_patches_from_store(
+        repo,
+        &Some(base),
+        &changes,
+        summaries,
+        max_bytes,
+        context,
+        force_text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_remote_net_merge_patches(
+    repo: &dyn Repository,
+    comparison: &BranchComparison,
+    branch: &str,
+    against: &str,
+    max_bytes: Option<usize>,
+    context: usize,
+    force_text: bool,
+    summaries: &mut [FileSummaryJson],
+) -> Result<bool> {
+    let Some(against_head) = comparison.against_head.as_ref() else {
+        for summary in &mut *summaries {
+            summary.patch_omitted = true;
+        }
+        return Ok(!summaries.is_empty());
+    };
+    let prediction = predict_merge_against(
+        repo,
+        branch,
+        comparison.branch_head.as_ref(),
+        comparison.parent.as_deref(),
+        against,
+        &comparison.branch_manifest,
+        against_head,
+    )?;
+    let Some(base) = prediction.against_manifest else {
+        for summary in &mut *summaries {
+            summary.patch_omitted = true;
+        }
+        return Ok(!summaries.is_empty());
+    };
+    let changes = drop_predicted_conflicts(
+        diff_manifests_with_merged_blobs(
+            repo,
+            &base,
+            &prediction.merged_manifest,
+            &prediction.merged_blobs,
+        )?,
+        &prediction.conflict_paths,
+    );
+    attach_patches_from_store_with_overlay(
+        repo,
+        &Some(base),
+        &changes,
+        &prediction.merged_blobs,
+        summaries,
+        max_bytes,
+        context,
+        force_text,
+    )
+}
+
 fn attach_patches_from_store(
     repo: &dyn Repository,
     base_manifest: &Option<Manifest>,
     changes: &[FileChange],
+    summaries: &mut [FileSummaryJson],
+    max_bytes: Option<usize>,
+    context: usize,
+    force_text: bool,
+) -> Result<bool> {
+    attach_patches_from_store_with_overlay(
+        repo,
+        base_manifest,
+        changes,
+        &HashMap::new(),
+        summaries,
+        max_bytes,
+        context,
+        force_text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_patches_from_store_with_overlay(
+    repo: &dyn Repository,
+    base_manifest: &Option<Manifest>,
+    changes: &[FileChange],
+    merged_blobs: &HashMap<Hash, Vec<u8>>,
     summaries: &mut [FileSummaryJson],
     max_bytes: Option<usize>,
     context: usize,
@@ -3488,8 +3802,14 @@ fn attach_patches_from_store(
             summary.patch_omitted = true;
             continue;
         }
-        let Some(lines) =
-            render_change_lines_from_store(repo, &base_files, change, context, force_text)?
+        let Some(lines) = render_change_lines_from_store_with_overlay(
+            repo,
+            &base_files,
+            change,
+            merged_blobs,
+            context,
+            force_text,
+        )?
         else {
             summary.patch_omitted = true;
             truncated = true;
@@ -3508,14 +3828,17 @@ fn attach_patches_from_store(
     Ok(truncated)
 }
 
-fn render_change_lines_from_store(
+fn render_change_lines_from_store_with_overlay(
     repo: &dyn Repository,
     base_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
+    merged_blobs: &HashMap<Hash, Vec<u8>>,
     context: usize,
     force_text: bool,
 ) -> Result<Option<Vec<String>>> {
-    let Some((old_bytes, new_bytes)) = change_bytes_from_store(repo, base_files, change)? else {
+    let Some((old_bytes, new_bytes)) =
+        change_bytes_from_store_with_overlay(repo, base_files, change, merged_blobs)?
+    else {
         return Ok(None);
     };
     let path = change.old_path.as_deref().unwrap_or(&change.path);
@@ -3551,10 +3874,11 @@ fn render_change_lines_from_store(
     Ok(Some(lines))
 }
 
-fn change_bytes_from_store(
+fn change_bytes_from_store_with_overlay(
     repo: &dyn Repository,
     base_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
+    merged_blobs: &HashMap<Hash, Vec<u8>>,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     let old_path = change.old_path.as_deref().unwrap_or(&change.path);
     let old_bytes = match change.change_type {
@@ -3564,7 +3888,10 @@ fn change_bytes_from_store(
     let new_bytes = match change.change_type {
         ChangeType::Deleted => Some(Vec::new()),
         _ => match &change.new_blob_hash {
-            Some(hash) => repo.get_blob(hash)?.map(|blob| blob.content),
+            Some(hash) => match merged_blobs.get(hash) {
+                Some(content) => Some(content.clone()),
+                None => repo.get_blob(hash)?.map(|blob| blob.content),
+            },
             None => None,
         },
     };
@@ -3893,15 +4220,78 @@ pub(crate) fn merge_preview_for_branch_from(
         .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?;
     let parent = branch_row.parent_branch.clone();
     let branch_head = crate::commands::commit::resolve_effective_head(repo, branch)?;
-    let branch_manifest_result = manifest_for_head(repo, branch_head.as_ref());
     let parent_head = match parent.as_deref() {
         Some(name) => repo.get_branch_head(name)?,
         None => None,
     };
     let branch_commit_count = repo.count_commits_for_branch(branch)?;
     let comparison = branch_comparison(repo, branch, parent.as_deref().unwrap_or(DEFAULT_BRANCH))?;
+    merge_preview_from_evidence(
+        repo,
+        branch,
+        parent,
+        branch_head,
+        parent_head,
+        comparison,
+        branch_commit_count,
+        target_origin,
+    )
+}
+
+pub(crate) fn merge_preview_for_remote_branch(
+    repo: &dyn Repository,
+    source: &RemoteAnalysisBranch,
+    target: &RemoteAnalysisBranch,
+) -> Result<MergePreviewJson> {
+    let comparison = remote_branch_comparison(repo, source, target)?;
+    if source.parent.as_deref() != Some(target.name.as_str()) {
+        return Ok(unavailable_merge_preview(
+            &source.name,
+            source.parent.clone(),
+            source.head.clone(),
+            target.head.clone(),
+            &comparison,
+            "remote target does not match the source branch's declared parent",
+            vec![
+                "Remote preview refused to substitute a local or differently named target head."
+                    .to_string(),
+            ],
+        ));
+    }
+    merge_preview_from_evidence(
+        repo,
+        &source.name,
+        source.parent.clone(),
+        source.head.clone(),
+        target.head.clone(),
+        comparison.clone(),
+        comparison.branch_commit_count,
+        &merge_safety::TargetDataOrigin::LiveFetched {
+            target: &target.name,
+            head: target.head.as_ref(),
+        },
+    )
+}
+
+/// Conflict preview over explicit evidence. Remote callers supply the heads
+/// and parent captured from the remote instead of consulting local refs.
+#[allow(clippy::too_many_arguments)] // explicit immutable evidence prevents remote ref fallback
+fn merge_preview_from_evidence(
+    repo: &dyn Repository,
+    branch: &str,
+    parent: Option<String>,
+    branch_head: Option<Hash>,
+    parent_head: Option<Hash>,
+    comparison: BranchComparison,
+    branch_commit_count: usize,
+    target_origin: &merge_safety::TargetDataOrigin<'_>,
+) -> Result<MergePreviewJson> {
+    let branch_manifest_result = manifest_for_head(repo, branch_head.as_ref());
     let mut caveats = comparison.caveats.clone();
-    caveats.push("No remote fetch was performed; conflict prediction uses only local commits, manifests, and blobs.".to_string());
+    caveats.push(match target_origin {
+        merge_safety::TargetDataOrigin::LocalOnly => "No remote fetch was performed; conflict prediction uses only local commits, manifests, and blobs.",
+        merge_safety::TargetDataOrigin::LiveFetched { .. } => "Conflict prediction uses the pinned immutable cache from the preceding remote fetch; it performs no additional fetch.",
+    }.to_string());
 
     let Some(parent_name) = parent.as_deref() else {
         return Ok(unavailable_merge_preview(
@@ -3947,9 +4337,11 @@ pub(crate) fn merge_preview_for_branch_from(
         ));
     };
 
-    let base_manifest = match crate::commands::merge::resolve_merge_base(
+    let base_manifest = match crate::commands::merge::resolve_merge_base_from_heads(
         repo,
         branch,
+        branch_head.as_ref(),
+        parent.as_deref(),
         parent_name,
         Some(parent_head_hash),
     ) {
@@ -4310,6 +4702,16 @@ fn review_recommendations(
         ];
     }
 
+    // Structural merge safety cannot override an incomplete contribution
+    // assessment (for example, missing file bytes). Keep suggested actions
+    // consistent with the verdict even when the predicted tree merge is clean.
+    if matches!(
+        triage_action,
+        RecommendedAction::Review | RecommendedAction::Unknown
+    ) {
+        return vec![triage_command.to_string()];
+    }
+
     let switch_command = format!("oak switch {branch}");
     if remote && preview.clean == Some(true) {
         return vec![format!("oak merge {branch}")];
@@ -4433,6 +4835,9 @@ struct PredictedMergeAgainst {
     available: bool,
     against_manifest: Option<Manifest>,
     merged_manifest: Manifest,
+    /// Clean content-merge bytes are not stored; hunks must consume this
+    /// pinned in-memory overlay rather than resolving a local branch ref.
+    merged_blobs: HashMap<Hash, Vec<u8>>,
     /// Paths the three-way prediction says would conflict, sorted. The count
     /// is `conflict_paths.len()`; the paths themselves let diff surfaces mark
     /// the files inline instead of only reporting a number.
@@ -4568,6 +4973,8 @@ fn compute_branch_diff(
             let prediction = predict_merge_against(
                 repo,
                 branch,
+                comparison.branch_head.as_ref(),
+                comparison.parent.as_deref(),
                 against,
                 &comparison.branch_manifest,
                 against_head,
@@ -4587,14 +4994,19 @@ fn compute_branch_diff(
                 .as_ref()
                 .expect("available net-merge prediction includes against manifest");
             let changes = drop_predicted_conflicts(
-                diff_manifests_with_content_renames(
+                diff_manifests_with_merged_blobs(
                     repo,
                     against_manifest,
                     &prediction.merged_manifest,
+                    &prediction.merged_blobs,
                 )?,
                 &prediction.conflict_paths,
             );
-            let changed_files = summarize_manifest_changes(repo, &changes)?;
+            let changed_files = summarize_manifest_changes_with_merged_blobs(
+                repo,
+                &changes,
+                &prediction.merged_blobs,
+            )?;
             if !prediction.conflict_paths.is_empty() {
                 extra_caveats.push(format!(
                     "Merge prediction found {} conflict file(s); net-merge diff includes only clean merge paths.",
@@ -4757,6 +5169,8 @@ pub(crate) fn branch_mode_manifests(
             let prediction = predict_merge_against(
                 repo,
                 branch,
+                comparison.branch_head.as_ref(),
+                comparison.parent.as_deref(),
                 against,
                 &comparison.branch_manifest,
                 against_head,
@@ -4855,12 +5269,20 @@ fn unavailable_branch_diff(
 fn predict_merge_against(
     repo: &dyn Repository,
     branch: &str,
+    branch_head: Option<&Hash>,
+    branch_parent: Option<&str>,
     against: &str,
     branch_manifest: &Manifest,
     against_head: &Hash,
 ) -> Result<PredictedMergeAgainst> {
-    let resolution =
-        crate::commands::merge::resolve_merge_base(repo, branch, against, Some(against_head))?;
+    let resolution = crate::commands::merge::resolve_merge_base_from_heads(
+        repo,
+        branch,
+        branch_head,
+        branch_parent,
+        against,
+        Some(against_head),
+    )?;
     let base_manifest = match resolution {
         crate::commands::merge::MergeBaseResolution::CommonAncestor(base_manifest)
         | crate::commands::merge::MergeBaseResolution::DeclaredRoot(base_manifest) => base_manifest,
@@ -4869,6 +5291,7 @@ fn predict_merge_against(
                 available: false,
                 against_manifest: None,
                 merged_manifest: Manifest::empty(),
+                merged_blobs: HashMap::new(),
                 conflict_paths: Vec::new(),
                 caveats: vec![merge_base_unavailable_caveat(against, &reason)],
             });
@@ -4881,6 +5304,7 @@ fn predict_merge_against(
                 available: false,
                 against_manifest: None,
                 merged_manifest: Manifest::empty(),
+                merged_blobs: HashMap::new(),
                 conflict_paths: Vec::new(),
                 caveats: vec![format!(
                     "Against branch '{against}' snapshot is incomplete locally; net-merge prediction is unavailable."
@@ -4897,10 +5321,13 @@ fn predict_merge_against(
         .map(|c| c.path.clone())
         .collect();
     conflict_paths.sort();
+    let mut merged_entries = outcome.clean_entries;
+    merged_entries.extend(prediction.resolved_entries);
     Ok(PredictedMergeAgainst {
         available: true,
         against_manifest: Some(against_manifest),
-        merged_manifest: Manifest::new(outcome.clean_entries),
+        merged_manifest: Manifest::new(merged_entries),
+        merged_blobs: prediction.merged_blobs,
         conflict_paths,
         caveats: Vec::new(),
     })
@@ -5101,6 +5528,129 @@ pub(crate) fn branch_comparison(
         comparison_snapshot_available,
         caveats,
     })
+}
+
+/// Compare two heads captured from the same remote branch-list response.
+/// This deliberately has no local-ref fallbacks: doing so would turn an
+/// unpushed local commit into remote review evidence.
+pub(crate) fn remote_branch_comparison(
+    repo: &dyn Repository,
+    branch: &RemoteAnalysisBranch,
+    against: &RemoteAnalysisBranch,
+) -> Result<BranchComparison> {
+    let mut caveats = Vec::new();
+    let branch_head = branch.head.clone();
+    let against_head = against.head.clone();
+    if branch_head.is_none() {
+        caveats.push(format!(
+            "Remote branch '{}' has no head; its side of the comparison is unavailable.",
+            branch.name
+        ));
+    }
+    if against_head.is_none() {
+        caveats.push(format!(
+            "Remote against branch '{}' has no head; no local-head fallback was used.",
+            against.name
+        ));
+    }
+    let (branch_manifest, branch_snapshot_available) =
+        match manifest_for_head(repo, branch_head.as_ref()) {
+            Ok(manifest) if branch_head.is_some() => (manifest, true),
+            Ok(_) => (Manifest::empty(), false),
+            Err(err) if is_local_merge_data_unavailable(&err) => {
+                caveats.push(format!(
+                    "Remote branch '{}' snapshot is incomplete in the immutable cache.",
+                    branch.name
+                ));
+                (Manifest::empty(), false)
+            }
+            Err(err) => return Err(err),
+        };
+    let (comparison_manifest, comparison_snapshot_available) =
+        match manifest_for_head(repo, against_head.as_ref()) {
+            Ok(manifest) if against_head.is_some() => (manifest, true),
+            Ok(_) => (Manifest::empty(), false),
+            Err(err) if is_local_merge_data_unavailable(&err) => {
+                caveats.push(format!(
+                    "Remote against branch '{}' snapshot is incomplete in the immutable cache.",
+                    against.name
+                ));
+                (Manifest::empty(), false)
+            }
+            Err(err) => return Err(err),
+        };
+    let fork_point = match (branch_head.as_ref(), against_head.as_ref()) {
+        (Some(left), Some(right)) => match first_common_ancestor(repo, left, right)? {
+            ForkPointResolution::Found(hash) => Some(hash),
+            ForkPointResolution::Unavailable { missing } => {
+                caveats.push(format!("Remote lineage is incomplete; fork point is unavailable because commit(s) {} are missing.", format_missing_hashes(&missing)));
+                None
+            }
+            ForkPointResolution::None => None,
+        },
+        _ => None,
+    };
+    let branch_commit_count = match branch_head.as_ref() {
+        Some(head) => {
+            let walk = collect_ancestors(repo, head)?;
+            let count =
+                count_remote_branch_commits(&walk, &branch.name, |hash| repo.get_commit(hash))?;
+            if !walk.missing_edges.is_empty() {
+                caveats.push("branch_commit_count is a lower bound from available remote ancestry; older commits are missing.".to_string());
+            }
+            count
+        }
+        None => 0,
+    };
+    Ok(BranchComparison {
+        parent: branch.parent.clone(),
+        branch_own_head: branch_head.clone(),
+        branch_head,
+        against_head,
+        comparison_head: against.head.clone(),
+        comparison_source: "remote_branch_list_head".to_string(),
+        fork_point,
+        empty_fork_available: false,
+        branch_commit_count,
+        branch_manifest,
+        branch_snapshot_available,
+        comparison_manifest,
+        comparison_snapshot_available,
+        caveats,
+    })
+}
+
+fn count_remote_branch_commits(
+    walk: &ReviewAncestorWalk,
+    branch: &str,
+    mut load: impl FnMut(&Hash) -> Result<Option<oak_core::Commit>>,
+) -> Result<usize> {
+    let mut count = 0;
+    for hash in &walk.ancestors {
+        let commit = load(hash)?.ok_or_else(|| OakError::IncompleteCommitData {
+            context: format!("remote branch '{branch}' contribution count"),
+            missing: hash.to_string(),
+        })?;
+        if commit.branch_name == branch {
+            count += 1;
+        }
+    }
+    // A positive observed count is sufficient to rule out an empty branch,
+    // even in a shallow cache. Zero is not proof when history is incomplete.
+    if count == 0 && !walk.missing_edges.is_empty() {
+        return Err(OakError::IncompleteAncestry {
+            left: branch.to_string(),
+            right: "remote contribution history".to_string(),
+            missing: format_missing_hashes(
+                &walk
+                    .missing_edges
+                    .iter()
+                    .map(|edge| edge.hash.clone())
+                    .collect::<Vec<_>>(),
+            ),
+        });
+    }
+    Ok(count)
 }
 
 /// The manifest a branch's whole contribution should be diffed against: the
@@ -5870,6 +6420,31 @@ pub(crate) fn branch_triage_evidence(
         repo,
         branch,
         remote,
+        &comparison,
+        &tree_evidence.changes,
+        &tree_evidence.changed_files,
+        &merge_preview,
+    )?;
+    Ok((comparison, triage))
+}
+
+pub(crate) fn remote_branch_triage_evidence(
+    repo: &dyn Repository,
+    source: &RemoteAnalysisBranch,
+    target: &RemoteAnalysisBranch,
+    include_merge_preview: bool,
+) -> Result<(BranchComparison, BranchTriageJson)> {
+    let comparison = remote_branch_comparison(repo, source, target)?;
+    let tree_evidence = tree_diff_evidence(repo, &comparison, &source.name, &target.name)?;
+    let merge_preview = if include_merge_preview {
+        merge_preview_for_remote_branch(repo, source, target)?
+    } else {
+        summary_merge_preview(&source.name, &comparison)
+    };
+    let triage = branch_triage_json(
+        repo,
+        &source.name,
+        true,
         &comparison,
         &tree_evidence.changes,
         &tree_evidence.changed_files,

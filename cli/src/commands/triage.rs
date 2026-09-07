@@ -804,8 +804,7 @@ pub async fn remote_branch_triage_json(
     let workspace = RemoteWorkspace::open(path)?;
     let repo = workspace.repo;
     let remote = workspace.remote;
-    let observed_generation = repo.description_generation()?;
-    let mut remote_branches = fetch_remote_branches(&remote).await?;
+    let remote_branches = fetch_remote_branches(&remote).await?;
     let mut branches: Vec<(String, Option<String>)> = remote_branches
         .iter()
         .filter(|branch| branch.name != against)
@@ -815,7 +814,7 @@ pub async fn remote_branch_triage_json(
     branches.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut caveats = vec![
-        "Remote branch metadata was fetched without switching checkout.".to_string(),
+        "Remote branch evidence was fetched without switching checkout; local refs and branch metadata were not changed.".to_string(),
         "Batch triage uses locally available commits and manifests; run `oak fetch` when heads are missing.".to_string(),
     ];
     if !analysis_depth.wants_merge_preview() {
@@ -833,10 +832,9 @@ pub async fn remote_branch_triage_json(
     let prepare_errors = prepare_remote_branches_for_triage(
         &repo,
         &remote,
-        &mut remote_branches,
+        &remote_branches,
         &branches_to_prepare,
         against,
-        observed_generation,
     )
     .await;
 
@@ -855,8 +853,17 @@ pub async fn remote_branch_triage_json(
                 ));
                 continue;
             }
-            match analyze_one_branch(&repo, branch_name, against, true, analysis_depth, false) {
-                Ok(row) => rows.push(row),
+            let source = remote_analysis_branch(&remote_branches, branch_name)?;
+            let target = remote_analysis_branch(&remote_branches, against)?;
+            match crate::commands::review::remote_branch_triage_evidence(
+                &repo,
+                &source,
+                &target,
+                analysis_depth.wants_merge_preview(),
+            ) {
+                Ok((comparison, triage)) => {
+                    rows.push(row_from_triage(branch_name, &comparison, triage, None))
+                }
                 Err(error) => rows.push(deferred_row(
                     branch_name,
                     head.clone(),
@@ -1102,10 +1109,9 @@ fn status_filter(status: Option<&str>, branch_status: BranchStatus) -> bool {
 async fn prepare_remote_branches_for_triage(
     repo: &SqliteRepository,
     remote: &RemoteIdentity,
-    remote_branches: &mut [RemoteBranchData],
+    remote_branches: &[RemoteBranchData],
     branches: &[String],
     against: &str,
-    observed_generation: i64,
 ) -> HashMap<String, String> {
     let branch_heads: HashMap<String, Option<String>> = remote_branches
         .iter()
@@ -1173,64 +1179,53 @@ async fn prepare_remote_branches_for_triage(
         }
     }
 
-    for branch in branches {
-        if errors.contains_key(branch) {
-            continue;
-        }
-        if let Err(error) = crate::commands::branch::store_remote_branch_metadata(
-            repo,
-            remote_branches,
-            branch,
-            None,
-            None,
-            observed_generation,
-        ) {
-            errors.insert(branch.clone(), error.to_string());
-        }
-    }
-
-    if branch_heads.contains_key(against) {
-        if let Err(error) = crate::commands::branch::store_remote_branch_metadata(
-            repo,
-            remote_branches,
-            against,
-            None,
-            None,
-            observed_generation,
-        ) {
-            let message = error.to_string();
-            for branch in branches {
-                errors
-                    .entry(branch.clone())
-                    .or_insert_with(|| message.clone());
-            }
-        }
-    }
-
     let candidates: Vec<_> = branches
         .iter()
         .filter(|branch| !errors.contains_key(*branch))
-        .cloned()
+        .filter_map(|branch| remote_analysis_branch(remote_branches, branch).ok())
         .collect();
-    let against_head = branch_heads
-        .get(against)
-        .and_then(|head| head.as_deref())
-        .and_then(|head| oak_core::Hash::from_hex(head).ok());
-    if let Err(error) = crate::commands::review::prepare_remote_review_bases(
+    let target = match remote_analysis_branch(remote_branches, against) {
+        Ok(target) => target,
+        Err(error) => {
+            for branch in &candidates {
+                errors.insert(branch.name.clone(), error.to_string());
+            }
+            return errors;
+        }
+    };
+    if let Err(error) = crate::commands::review::prepare_remote_review_bases_from_snapshots(
         repo,
         remote,
         &candidates,
-        against,
-        against_head.as_ref(),
+        &target,
         &mut preparation_budget,
     )
     .await
     {
         for branch in &candidates {
-            errors.insert(branch.clone(), error.to_string());
+            errors.insert(branch.name.clone(), error.to_string());
         }
     }
     errors
+}
+
+fn remote_analysis_branch(
+    branches: &[RemoteBranchData],
+    name: &str,
+) -> Result<crate::commands::review::RemoteAnalysisBranch> {
+    let branch = branches
+        .iter()
+        .find(|branch| branch.name == name)
+        .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
+    Ok(crate::commands::review::RemoteAnalysisBranch {
+        name: branch.name.clone(),
+        head: branch
+            .head
+            .as_deref()
+            .map(oak_core::Hash::from_hex)
+            .transpose()?,
+        parent: branch.parent_branch.clone(),
+    })
 }
 
 pub fn parse_analysis_depth(value: &str) -> Result<AnalysisDepth> {
