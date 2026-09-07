@@ -136,6 +136,13 @@ or `oak ci rerun <run-id>` if the failure was infrastructure.
 
 ## Reviewing branches without switching
 
+`oak branch train A B --against main --json` previews independent sibling
+contributions cumulatively in the supplied order; `--remote` pins remote heads
+and checks for movement afterward. Each candidate has its own tree identity
+and still needs validation. It does not publish or supply CI/landing authority.
+Stacked/shared-unlanded ancestry is unsupported; missing data stops prediction.
+See `docs/branch-train-preview.md` for the contract and limits.
+
 ```bash
 oak branch review NAME [--merge-preview] [--remote] [--json]
 oak branch diff NAME            # checkout-free diff summary

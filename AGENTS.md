@@ -18,6 +18,7 @@ oak diff --branch   # show the whole branch's diff (commits + dirty files) vs it
 oak diff <branch>   # checkout-free branch diff (contribution view; --mode tree|contribution|net-merge, --against <base>)
 oak diff <rev> <rev>          # diff two branches/commits (unique hash prefixes ok; paths after `--`)
 oak diff <branch> --json      # per-file summary JSON; add --hunks for patches, --max-bytes <n> to bound them
+oak branch train A B --against main --json # cumulative read-only sibling preview; validate each candidate
 oak diff --exit-code          # exit 1 when differences exist, 0 when none (like git)
 oak commit          # local checkpoint only (no message — no -m; never pushes)
 oak commit --push   # checkpoint, then publish the branch

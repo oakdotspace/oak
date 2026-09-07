@@ -23,6 +23,8 @@ const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
 const MAX_STAT_BYTES: usize = oak_core::MAX_TEXT_DIFF_BYTES;
 const IDENTICAL_SAMPLE_LIMIT: usize = 50;
 
+pub mod train;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffMode {
     Tree,
@@ -6070,6 +6072,18 @@ fn predict_conflicts(
     branch_name: &str,
     parent_name: &str,
 ) -> Result<MergePrediction> {
+    predict_conflicts_with(base_manifest, conflicts, branch_name, parent_name, |hash| {
+        bytes_for_hash(repo, Some(hash))
+    })
+}
+
+fn predict_conflicts_with(
+    base_manifest: &Manifest,
+    conflicts: Vec<MergeConflict>,
+    branch_name: &str,
+    parent_name: &str,
+    load: impl Fn(&Hash) -> Result<Option<Vec<u8>>>,
+) -> Result<MergePrediction> {
     let mut predicted = Vec::new();
     let mut resolved_entries = Vec::new();
     let mut merged_blobs: HashMap<Hash, Vec<u8>> = HashMap::new();
@@ -6081,11 +6095,11 @@ fn predict_conflicts(
     {
         match (branch_entry, parent_entry) {
             (Some(be), Some(pe)) => {
-                let branch_bytes = bytes_for_hash(repo, Some(&be.blob_hash))?.unwrap_or_default();
-                let parent_bytes = bytes_for_hash(repo, Some(&pe.blob_hash))?.unwrap_or_default();
+                let branch_bytes = load(&be.blob_hash)?.unwrap_or_default();
+                let parent_bytes = load(&pe.blob_hash)?.unwrap_or_default();
                 let base_entry = base_manifest.get(&path);
                 let base_text = base_entry
-                    .and_then(|entry| bytes_for_hash(repo, Some(&entry.blob_hash)).ok().flatten())
+                    .and_then(|entry| load(&entry.blob_hash).ok().flatten())
                     .and_then(|bytes| String::from_utf8(bytes).ok())
                     .unwrap_or_default();
                 match (

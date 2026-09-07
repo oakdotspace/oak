@@ -993,6 +993,21 @@ enum BlobCommands {
 
 #[derive(Subcommand)]
 enum BranchCommands {
+    /// Preview an ordered train of independent sibling branches without publishing.
+    Train {
+        /// Explicit source branches, in application order (at most 32).
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Pin this initial target branch.
+        #[arg(long, default_value = "main")]
+        against: String,
+        /// Pin remote heads and recheck them after bounded preparation.
+        #[arg(long)]
+        remote: bool,
+        /// Emit one machine-readable prediction or stopped-preview document.
+        #[arg(long)]
+        json: bool,
+    },
     /// List branches
     List {
         /// Emit machine-readable JSON
@@ -1930,6 +1945,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
                             | BranchCommands::Diff { json: true, .. }
                             | BranchCommands::Review { json: true, .. }
                             | BranchCommands::Triage { json: true, .. }
+                            | BranchCommands::Train { json: true, .. }
                     )
                 )
         }
@@ -2004,6 +2020,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
                             | BranchCommands::Diff { json: true, .. }
                             | BranchCommands::Review { json: true, .. }
                             | BranchCommands::Triage { json: true, .. }
+                            | BranchCommands::Train { json: true, .. }
                     )
                 )
         }
@@ -2173,6 +2190,10 @@ fn main() {
             | Commands::Completions { .. }
             | Commands::File { .. }
             | Commands::Change { .. }
+            | Commands::Branch {
+                action: Some(BranchCommands::Train { .. }),
+                ..
+            }
     );
     let skip_version_notice = skip_version_notice || command_outputs_structured(&cli.command);
     let json_error_envelope = command_outputs_json_error_envelope(&cli.command);
@@ -2569,6 +2590,24 @@ fn main() {
                             ))
                         }
                     }
+                    Some(BranchCommands::Train {
+                        names,
+                        against,
+                        remote,
+                        json: train_json,
+                    }) => rt
+                        .block_on(commands::review::train::run(
+                            &cwd,
+                            &names,
+                            &against,
+                            remote,
+                            json || train_json,
+                        ))
+                        .map(|complete| {
+                            if !complete {
+                                output::exit_process(6);
+                            }
+                        }),
                     Some(BranchCommands::Rename { old_name, new_name }) => {
                         if json {
                             Err(oak_core::OakError::InvalidArgument(
@@ -3965,7 +4004,7 @@ fn print_help() {
     print_group("Branches", YELLOW);
     print_cmd(
         "branch",
-        "[list|show|diff|review|rename] [--json]",
+        "[list|show|diff|review|triage|train|rename] [--json]",
         "List, inspect, review, or rename branches",
         YELLOW,
     );
