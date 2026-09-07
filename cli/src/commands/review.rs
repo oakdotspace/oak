@@ -2266,7 +2266,8 @@ mod tests {
             new_mode: None,
         };
         let summary = file_summary(&change, None, None);
-        assert!(summary.binary_or_large);
+        assert!(!summary.binary_or_large);
+        assert_eq!(summary.content_unavailable_reason, Some("missing_blob"));
         assert!(!summary.stats_available);
         // The content was never readable locally; claiming "large" would be
         // a false signal. Absent category = unknown/source.
@@ -2283,6 +2284,7 @@ mod tests {
 
     fn omitted_summary(path: &str, patch_omitted: bool) -> FileSummaryJson {
         FileSummaryJson {
+            content_unavailable_reason: None,
             path: path.to_string(),
             status: "modified",
             old_path: None,
@@ -2494,6 +2496,9 @@ struct FileSummaryJson {
     binary_or_large: bool,
     #[serde(skip_serializing_if = "is_true")]
     stats_available: bool,
+    /// Content could not be read; distinct from observed binary/large bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_unavailable_reason: Option<&'static str>,
     /// Noise classification — omitted for ordinary source files, so a
     /// missing category means "source". Lets consumers skip lockfile or
     /// generated churn without spending anything on its content.
@@ -2567,6 +2572,9 @@ pub(crate) struct BranchComparison {
     comparison_head: Option<Hash>,
     comparison_source: String,
     pub(crate) fork_point: Option<Hash>,
+    /// Only a complete local history against unborn main has an empty base.
+    /// Missing ancestry and disconnected existing histories are unavailable.
+    empty_fork_available: bool,
     branch_commit_count: usize,
     branch_manifest: Manifest,
     branch_snapshot_available: bool,
@@ -2616,9 +2624,8 @@ pub fn branch_diff_json(
         changed_files_offset,
         next_command,
     );
-    let hunks_truncated = attach_branch_patches(
+    let hunks_truncated = attach_branch_patches_from_store(
         repo.as_ref(),
-        &ctx.work_tree,
         branch,
         against,
         diff_mode,
@@ -3231,7 +3238,17 @@ pub(crate) fn endpoint_diff_json(
         changed_files_offset,
         next_command,
     );
-    let hunks_truncated = if hunks {
+    let hunks_truncated = if hunks && !worktree_side {
+        attach_patches_from_store(
+            repo.as_ref(),
+            &Some(base_manifest),
+            &changes,
+            &mut changed_files,
+            max_bytes,
+            context,
+            force_text,
+        )?
+    } else if hunks {
         attach_patches(
             repo.as_ref(),
             &ctx.work_tree,
@@ -3352,36 +3369,6 @@ fn attach_patches(
         summary.patch = Some(patch);
     }
     Ok(truncated)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn attach_branch_patches(
-    repo: &dyn Repository,
-    work_tree: &Path,
-    branch: &str,
-    against: &str,
-    diff_mode: DiffMode,
-    hunks: bool,
-    max_bytes: Option<usize>,
-    context: usize,
-    force_text: bool,
-    summaries: &mut [FileSummaryJson],
-) -> Result<bool> {
-    if !hunks {
-        return Ok(false);
-    }
-    let manifests = branch_mode_manifests(repo, branch, against, diff_mode)?;
-    let changes = manifests.changes(repo)?;
-    attach_patches(
-        repo,
-        work_tree,
-        &Some(manifests.base),
-        &changes,
-        summaries,
-        max_bytes,
-        context,
-        force_text,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4464,16 +4451,20 @@ fn compute_branch_diff(
                     }
                     Err(err) => return Err(err),
                 }
-            } else {
-                extra_caveats.push(
-                        "Fork point between branch and against was unavailable; compared against the empty tree."
-                            .to_string(),
-                    );
+            } else if comparison.empty_fork_available {
                 (
                     Manifest::empty(),
                     None,
-                    "fork_point_unavailable_empty_tree".to_string(),
+                    "unborn_main_empty_tree".to_string(),
                 )
+            } else {
+                extra_caveats.push(contribution_unavailable_message(branch, against));
+                return Ok(unavailable_branch_diff(
+                    None,
+                    against,
+                    "contribution_unavailable",
+                    extra_caveats,
+                ));
             };
             let changes = diff_manifests_with_content_renames(
                 repo,
@@ -4689,12 +4680,10 @@ pub(crate) fn branch_mode_manifests(
         DiffMode::Contribution => {
             let (base, source) = match comparison.fork_point.as_ref() {
                 Some(fork) => (manifest_for_head(repo, Some(fork))?, "fork_point"),
-                None => {
-                    caveats.push(format!(
-                        "Fork point between branch '{branch}' and '{against}' was unavailable; compared against the empty tree."
-                    ));
-                    (Manifest::empty(), "fork_point_unavailable_empty_tree")
+                None if comparison.empty_fork_available => {
+                    (Manifest::empty(), "unborn_main_empty_tree")
                 }
+                None => return Err(contribution_unavailable_error(branch, against)),
             };
             Ok(EndpointManifests {
                 base,
@@ -4936,6 +4925,9 @@ pub(crate) fn branch_comparison(
     branch: &str,
     against: &str,
 ) -> Result<BranchComparison> {
+    if repo.get_branch(against)?.is_none() && !is_rowless_branch_name(repo, against)? {
+        return Err(OakError::BranchNotFound(against.to_string()));
+    }
     if branch == DEFAULT_BRANCH || against == DEFAULT_BRANCH {
         if let Some(message) =
             crate::commands::sync::parent_fetch_integrity_error(repo, DEFAULT_BRANCH)?
@@ -5031,6 +5023,12 @@ pub(crate) fn branch_comparison(
         }
         _ => None,
     };
+    let empty_fork_available = against == DEFAULT_BRANCH
+        && comparison_head.is_none()
+        && match branch_head.as_ref() {
+            Some(head) => collect_ancestors(repo, head)?.missing_edges.is_empty(),
+            None => true,
+        };
 
     Ok(BranchComparison {
         parent: branch_row.and_then(|row| row.parent_branch),
@@ -5040,6 +5038,7 @@ pub(crate) fn branch_comparison(
         comparison_head,
         comparison_source,
         fork_point,
+        empty_fork_available,
         branch_commit_count: commits.len(),
         branch_manifest,
         branch_snapshot_available,
@@ -5052,8 +5051,8 @@ pub(crate) fn branch_comparison(
 /// The manifest a branch's whole contribution should be diffed against: the
 /// fork point between `branch` and `against` (the same base `oak branch diff
 /// --diff-mode contribution` uses), so the diff shows what the branch changed
-/// without picking up unrelated movement on `against`. Falls back to the empty
-/// tree — with a caveat — when no fork point can be found.
+/// without picking up unrelated movement on `against`. An empty base is valid
+/// only for complete local history against unborn main; unavailable forks error.
 pub(crate) fn branch_fork_base_manifest(
     repo: &dyn Repository,
     branch: &str,
@@ -5095,13 +5094,21 @@ pub(crate) fn branch_fork_base_snapshot(
                 caveats,
             ))
         }
-        None => {
-            let mut caveats = comparison.caveats.clone();
-            caveats.push(format!(
-                "Fork point between branch '{branch}' and '{against}' was unavailable; compared against the empty tree."
-            ));
-            Ok((None, Manifest::empty(), caveats))
+        None if comparison.empty_fork_available => {
+            Ok((None, Manifest::empty(), comparison.caveats))
         }
+        None => Err(contribution_unavailable_error(branch, against)),
+    }
+}
+
+fn contribution_unavailable_message(branch: &str, against: &str) -> String {
+    format!("Fork point between branch '{branch}' and '{against}' is unavailable; contribution diff cannot be computed. Fetch the required history with `oak fetch` or use explicit tree mode to compare snapshots without claiming branch contribution.")
+}
+
+fn contribution_unavailable_error(branch: &str, against: &str) -> OakError {
+    OakError::IncompleteCommitData {
+        context: format!("contribution diff of '{branch}' against '{against}'"),
+        missing: contribution_unavailable_message(branch, against),
     }
 }
 
@@ -5257,8 +5264,9 @@ fn file_summary(
             old_path: change.old_path.clone(),
             additions: None,
             deletions: None,
-            binary_or_large: true,
+            binary_or_large: false,
             stats_available: false,
+            content_unavailable_reason: Some("missing_blob"),
             // The content is not locally readable (not hydrated), so only
             // path-derived categories apply; claiming "large" here would be
             // a false signal about content we never saw. Absent = unknown.
@@ -5279,6 +5287,7 @@ fn file_summary(
         deletions,
         binary_or_large,
         stats_available,
+        content_unavailable_reason: None,
         category: classify_change(&change.path, old_bytes, new_bytes, binary_or_large),
         patch: None,
         patch_omitted: false,

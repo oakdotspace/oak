@@ -18,6 +18,17 @@ Oak's `--json` output is a stable surface agents may build durable habits on.
 - **Budgets are explicit.** Hunk-emitting output honors `--max-bytes`; when
   truncated the payload says so (`hunks_truncated: true`, per-file
   `patch_omitted: true`) and names the command that fetches the rest.
+- **Unavailable content is explicit.** A file summary with
+  `content_unavailable_reason: "missing_blob"` and `stats_available: false`
+  has unreadable object bytes. It does not imply binary or large content.
+  Branch hunks use historical objects; missing bytes never come from the
+  current checkout as a substitute.
+- **Comparison identity matters.** Unknown `--against` branches error.
+  Missing or disconnected ancestry produces `contribution_unavailable`
+  lineage evidence (or an incomplete-data error), never invented additions
+  against an empty tree. Use explicit tree mode for a snapshot comparison
+  without a contribution claim. A complete initial local history against
+  unborn main can legitimately use an empty baseline.
 
 ## oak agent state
 

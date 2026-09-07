@@ -57,6 +57,147 @@ fn current_branch(dir: &Path) -> String {
     repo.get_current_branch_name().unwrap().unwrap()
 }
 
+#[test]
+fn review_rejects_unknown_explicit_against_branch() {
+    let temp = fixture_repo();
+    let branch = current_branch(temp.path());
+    for args in [
+        vec![
+            "branch",
+            "diff",
+            &branch,
+            "--against",
+            "typo-main",
+            "--json",
+        ],
+        vec!["diff", &branch, "--against", "typo-main", "--json"],
+    ] {
+        let out = oak(temp.path(), &args);
+        assert!(
+            !out.status.success(),
+            "unknown target must not produce review evidence: {}",
+            stdout(&out)
+        );
+        assert!(
+            stdout(&out).contains("typo-main") || stderr(&out).contains("typo-main"),
+            "{}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn missing_fork_never_invents_an_empty_tree_contribution() {
+    for main_available in [false, true] {
+        let temp = fixture_repo();
+        let dir = temp.path();
+        let branch = current_branch(dir);
+        let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+        let head = repo.get_branch_head(&branch).unwrap().unwrap();
+        let manifest = repo.get_commit(&head).unwrap().unwrap().manifest_hash;
+        let missing = oak_core::Hash("d2".repeat(32));
+        let main = repo
+            .put_commit(
+                "main".to_string(),
+                Some(missing.clone()),
+                None,
+                manifest.clone(),
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.store_branch(&Branch::new("main".to_string(), None, None))
+            .unwrap();
+        if main_available {
+            repo.set_branch_head("main", &main).unwrap();
+        }
+        let feature = repo
+            .put_commit(
+                branch.clone(),
+                Some(missing),
+                None,
+                manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head(&branch, &feature).unwrap();
+        drop(repo);
+
+        let out = oak(
+            dir,
+            &[
+                "branch",
+                "diff",
+                &branch,
+                "--against",
+                "main",
+                "--diff-mode",
+                "contribution",
+                "--json",
+            ],
+        );
+        let diff = json_stdout(&out);
+        assert_eq!(
+            diff["merge_lineage_evidence"]["comparison_source"],
+            "contribution_unavailable"
+        );
+        assert_eq!(
+            diff["changed_files"].as_array().unwrap().len(),
+            0,
+            "missing history must not invent additions"
+        );
+        assert_eq!(diff["files_identical_to_against"]["available"], false);
+
+        for args in [
+            vec![
+                "diff",
+                &branch,
+                "--against",
+                "main",
+                "--mode",
+                "contribution",
+            ],
+            vec!["diff", "--branch"],
+        ] {
+            let out = oak(dir, &args);
+            assert!(
+                !out.status.success(),
+                "must refuse unavailable contribution: {}",
+                stdout(&out)
+            );
+            assert!(!stdout(&out).contains("+base"));
+        }
+    }
+}
+
+#[test]
+fn contribution_from_complete_initial_history_uses_empty_main() {
+    let temp = fixture_repo();
+    let branch = current_branch(temp.path());
+    let diff = json_stdout(&oak(
+        temp.path(),
+        &[
+            "branch",
+            "diff",
+            &branch,
+            "--diff-mode",
+            "contribution",
+            "--json",
+        ],
+    ));
+    assert_eq!(diff["changed_files"][0]["path"], "tracked.txt");
+    assert_eq!(diff["changed_files"][0]["status"], "added");
+    assert_eq!(
+        diff["merge_lineage_evidence"]["comparison_source"],
+        "unborn_main_empty_tree"
+    );
+}
+
 /// Record that local `main` was verified against the remote just now, so
 /// merge-safety certification treats local target data as fresh (fb-105).
 fn mark_main_checked_now(dir: &Path) {
@@ -2989,6 +3130,12 @@ async fn remote_branch_diff_hunks_do_not_use_local_checkout_bytes_when_blob_miss
 
     assert_eq!(diff["kind"], "remote_branch_diff");
     assert_eq!(diff["hunks_truncated"], true);
+    assert_ne!(diff["changed_files"][0]["binary_or_large"], true);
+    assert_eq!(
+        diff["changed_files"][0]["content_unavailable_reason"],
+        "missing_blob"
+    );
+    assert_eq!(diff["changed_files"][0]["stats_available"], false);
     assert_eq!(diff["changed_files"][0]["patch_omitted"], true);
     assert!(diff["changed_files"][0].get("patch").is_none());
     assert!(
@@ -3008,6 +3155,38 @@ async fn remote_branch_diff_hunks_do_not_use_local_checkout_bytes_when_blob_miss
         .contains("misleading local checkout"),
         "remote hunks must not fall back to unrelated local checkout bytes"
     );
+}
+
+#[test]
+fn local_branch_diff_omits_unavailable_hunks_instead_of_using_worktree() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let main = seed_local_main_from_current_head(dir);
+    let feature = seed_remote_feature_commit_with_missing_blob(dir, main.clone());
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    repo.store_branch(&Branch::new(
+        "remote-feature".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("remote-feature", &feature).unwrap();
+    drop(repo);
+    std::fs::write(dir.join("tracked.txt"), "misleading local checkout\n").unwrap();
+    for args in [
+        vec!["branch", "diff", "remote-feature", "--json", "--hunks"],
+        vec!["diff", "remote-feature", "--json", "--hunks"],
+        vec!["diff", main.as_str(), feature.as_str(), "--json", "--hunks"],
+    ] {
+        let diff = json_stdout(&oak(dir, &args));
+        let file = &diff["changed_files"][0];
+        assert_eq!(file["content_unavailable_reason"], "missing_blob");
+        assert!(
+            file.get("patch").is_none(),
+            "missing bytes must not be substituted: {file}"
+        );
+        assert_eq!(file["patch_omitted"], true);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
