@@ -335,6 +335,26 @@ impl CiClient {
         )
     }
 
+    fn run_url(&self, id: u64) -> Result<String> {
+        let mut url = reqwest::Url::parse(&self.remote)
+            .map_err(|_| OakError::Server("Invalid CI remote URL".into()))?;
+        url.set_query(None);
+        url.set_fragment(None);
+        url.set_username("")
+            .map_err(|_| OakError::Server("Invalid CI remote URL".into()))?;
+        url.set_password(None)
+            .map_err(|_| OakError::Server("Invalid CI remote URL".into()))?;
+        url.path_segments_mut()
+            .map_err(|_| OakError::Server("Invalid CI remote URL".into()))?
+            .pop_if_empty()
+            .push(&self.owner)
+            .push(&self.repo)
+            .push("ci")
+            .push("runs")
+            .push(&id.to_string());
+        Ok(url.to_string())
+    }
+
     fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.token {
             Some(t) => req.header("authorization", format!("Bearer {t}")),
@@ -472,6 +492,8 @@ struct StatusJson<'a> {
     state: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     run: Option<&'a CiRun>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_url: Option<String>,
     recommended_next_commands: Vec<String>,
 }
 
@@ -479,6 +501,13 @@ struct StatusJson<'a> {
 struct LogsJson<'a> {
     schema_version: u32,
     run: &'a CiRun,
+    run_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projection: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logs_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_bytes_returned: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -544,18 +573,55 @@ pub async fn runs(path: &Path, limit: usize, json: bool) -> Result<()> {
 /// code: 0 concluded success, 1 concluded failure (or no runs), 3 still
 /// running — distinct so scripts can branch without parsing.
 pub async fn status(path: &Path, json: bool) -> Result<i32> {
+    status_with_run(path, json, None, None).await
+}
+
+pub async fn status_with_run(
+    path: &Path,
+    json: bool,
+    run_id: Option<u64>,
+    expected_commit: Option<&str>,
+) -> Result<i32> {
+    if run_id == Some(0) || (expected_commit.is_some() && run_id.is_none()) {
+        return Err(OakError::Server(
+            "Exact CI status requires a positive run id".into(),
+        ));
+    }
+    if let Some(hash) = expected_commit {
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(OakError::Server(
+                "Expected CI commit must be a full 64-character hash".into(),
+            ));
+        }
+    }
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
-    let branch = repo
-        .get_current_branch_name()?
-        .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
-    let head = repo
-        .get_branch_head(&branch)?
-        .ok_or(OakError::NoCommits)?
-        .to_string();
     let api = CiClient::from_open_repo(repo.as_ref())?;
-
-    let run = api.latest_run_for_commit(&head).await?;
+    let (branch, head, run) = if let Some(id) = run_id {
+        let mut run = api.get_run(id).await?;
+        if run.id != id
+            || expected_commit
+                .is_some_and(|expected| !expected.eq_ignore_ascii_case(&run.commit_hash))
+        {
+            return Err(OakError::Server(
+                "CI run identity or commit does not match the requested evidence".into(),
+            ));
+        }
+        // Status is metadata-only even when the legacy detail endpoint includes logs.
+        run.jobs = None;
+        run.extra.clear();
+        (run.branch.clone(), run.commit_hash.clone(), Some(run))
+    } else {
+        let branch = repo
+            .get_current_branch_name()?
+            .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
+        let head = repo
+            .get_branch_head(&branch)?
+            .ok_or(OakError::NoCommits)?
+            .to_string();
+        let run = api.latest_run_for_commit(&head).await?;
+        (branch, head, run)
+    };
     let short = &head[..head.len().min(12)];
 
     let Some(run) = run else {
@@ -566,6 +632,7 @@ pub async fn status(path: &Path, json: bool) -> Result<i32> {
                 commit: &head,
                 state: "no_runs",
                 run: None,
+                run_url: None,
                 recommended_next_commands: vec!["oak push".to_string(), "oak ci runs".to_string()],
             })?;
         } else {
@@ -585,7 +652,7 @@ pub async fn status(path: &Path, json: bool) -> Result<i32> {
                 format!("oak ci rerun {}", run.id),
             ],
             CiGateState::Running => vec![
-                "oak merge --wait".to_string(),
+                format!("oak ci wait {} --commit {head} --json", run.id),
                 format!("oak ci logs {}", run.id),
             ],
         };
@@ -595,6 +662,7 @@ pub async fn status(path: &Path, json: bool) -> Result<i32> {
             commit: &head,
             state: state.as_str(),
             run: Some(&run),
+            run_url: Some(api.run_url(run.id)?),
             recommended_next_commands: recommended,
         })?;
         return Ok(state.exit_code());
@@ -618,7 +686,7 @@ pub async fn status(path: &Path, json: bool) -> Result<i32> {
         }
         CiGateState::Running => {
             output::info(&format!(
-                "CI is still running for {branch}@{short} — `oak merge --wait` merges when it concludes."
+                "CI is still running for {branch}@{short} — wait read-only with `oak ci wait {} --commit {head}`.", run.id
             ));
         }
     }
@@ -627,13 +695,99 @@ pub async fn status(path: &Path, json: bool) -> Result<i32> {
 
 /// `oak ci logs <run-id> [--json]` — a run's step-by-step logs.
 pub async fn logs(path: &Path, run_id: u64, json: bool) -> Result<()> {
+    logs_with_options(path, run_id, json, LogOptions::default()).await
+}
+
+/// Optional projections preserve the legacy full-log default. The budget
+/// covers returned log text, not metadata or HTTP transfer on older servers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LogOptions {
+    pub summary: bool,
+    pub failed: bool,
+    pub max_bytes: Option<usize>,
+}
+
+pub async fn logs_with_options(
+    path: &Path,
+    run_id: u64,
+    json: bool,
+    options: LogOptions,
+) -> Result<()> {
     let api = CiClient::from_repo(path)?;
-    let run = api.get_run(run_id).await?;
+    let mut run = api.get_run(run_id).await?;
+    if run.id != run_id {
+        return Err(OakError::Server(format!(
+            "Requested CI run {run_id}, received {}",
+            run.id
+        )));
+    }
+    let projected = options.summary || options.failed || options.max_bytes.is_some();
+    let mut remaining =
+        options
+            .max_bytes
+            .unwrap_or(if options.failed { 65_536 } else { usize::MAX });
+    let mut returned = 0;
+    let mut truncated = false;
+    if projected {
+        // Unknown fields may themselves contain logs/scripts; opt-in compact
+        // projections whitelist known metadata rather than copying those fields.
+        run.extra.clear();
+        if let Some(jobs) = &mut run.jobs {
+            for job in jobs.iter_mut() {
+                job.extra.clear();
+                if options.failed {
+                    job.steps.retain(|step| {
+                        step.exit_code.is_some_and(|code| code != 0)
+                            || matches!(
+                                step.conclusion.as_deref(),
+                                Some("failure" | "timed_out" | "cancelled" | "action_required")
+                            )
+                            || matches!(
+                                step.status.as_str(),
+                                "failed" | "failure" | "timed_out" | "cancelled"
+                            )
+                    });
+                }
+                for step in &mut job.steps {
+                    step.extra.clear();
+                    step.command = None;
+                    if options.summary {
+                        step.logs = None;
+                    } else if let Some(log) = &mut step.logs {
+                        let mut end = log.len().min(remaining);
+                        while !log.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        truncated |= end < log.len();
+                        log.truncate(end);
+                        remaining -= end;
+                        returned += end;
+                    }
+                }
+            }
+            if options.failed {
+                jobs.retain(|job| {
+                    !job.steps.is_empty() || job.conclusion.as_deref() == Some("failure")
+                });
+            }
+        }
+    }
+    let run_url = api.run_url(run_id)?;
 
     if json {
         return output::print_json(&LogsJson {
             schema_version: SCHEMA_VERSION,
             run: &run,
+            run_url: run_url.to_string(),
+            projection: projected.then_some(if options.summary {
+                "summary"
+            } else if options.failed {
+                "failed"
+            } else {
+                "bounded"
+            }),
+            logs_truncated: projected.then_some(truncated),
+            log_bytes_returned: projected.then_some(returned),
         });
     }
 
@@ -663,6 +817,10 @@ pub async fn logs(path: &Path, run_id: u64, json: bool) -> Result<()> {
                 output::print_line(logs.trim_end_matches('\n'));
             }
         }
+    }
+    if truncated {
+        output::warning("CI logs truncated to the requested byte budget; use --max-bytes with a larger value or inspect the run URL.");
+        output::print_line(run_url.as_str());
     }
     Ok(())
 }

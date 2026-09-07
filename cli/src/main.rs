@@ -1136,6 +1136,14 @@ enum CiCommands {
     /// no runs found); 3 still running (retry later) — distinct so scripts
     /// can branch without parsing output.
     Status {
+        /// Inspect this exact run instead of the current checkout head.
+        #[arg(long)]
+        run: Option<u64>,
+
+        /// Require the observed run to match this full commit hash.
+        #[arg(long, requires = "run")]
+        commit: Option<String>,
+
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1166,6 +1174,18 @@ enum CiCommands {
     Logs {
         /// Run id (from `oak ci runs` / `oak ci status`).
         run_id: u64,
+
+        /// Show step metadata without logs or script bodies.
+        #[arg(long, conflicts_with_all = ["failed", "max_bytes"])]
+        summary: bool,
+
+        /// Include only failed steps (with a default 64 KiB total log budget).
+        #[arg(long)]
+        failed: bool,
+
+        /// Maximum total UTF-8 log bytes returned; truncation is explicit.
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<usize>,
 
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -1739,7 +1759,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Ci { action } => matches!(
             action,
             CiCommands::Runs { json: true, .. }
-                | CiCommands::Status { json: true }
+                | CiCommands::Status { json: true, .. }
                 | CiCommands::Wait { json: true, .. }
                 | CiCommands::Logs { json: true, .. }
                 | CiCommands::Rerun { json: true, .. }
@@ -1802,7 +1822,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         Commands::Ci { action } => matches!(
             action,
             CiCommands::Runs { json: true, .. }
-                | CiCommands::Status { json: true }
+                | CiCommands::Status { json: true, .. }
                 | CiCommands::Wait { json: true, .. }
                 | CiCommands::Logs { json: true, .. }
                 | CiCommands::Rerun { json: true, .. }
@@ -3074,7 +3094,9 @@ fn main() {
 
         Commands::Ci { action } => match action {
             CiCommands::Runs { limit, json } => rt.block_on(commands::ci::runs(&cwd, limit, json)),
-            CiCommands::Status { json } => match rt.block_on(commands::ci::status(&cwd, json)) {
+            CiCommands::Status { json, run, commit } => match rt.block_on(
+                commands::ci::status_with_run(&cwd, json, run, commit.as_deref()),
+            ) {
                 // `oak ci status` communicates the gate state through its
                 // exit code (0 success / 1 failure / 3 running) so scripts
                 // can branch without parsing output.
@@ -3099,9 +3121,22 @@ fn main() {
                 Ok(code) => output::exit_process(code),
                 Err(e) => Err(e),
             },
-            CiCommands::Logs { run_id, json } => {
-                rt.block_on(commands::ci::logs(&cwd, run_id, json))
-            }
+            CiCommands::Logs {
+                run_id,
+                json,
+                summary,
+                failed,
+                max_bytes,
+            } => rt.block_on(commands::ci::logs_with_options(
+                &cwd,
+                run_id,
+                json,
+                commands::ci::LogOptions {
+                    summary,
+                    failed,
+                    max_bytes,
+                },
+            )),
             CiCommands::Rerun { run_id, json } => {
                 rt.block_on(commands::ci::rerun(&cwd, run_id, json))
             }

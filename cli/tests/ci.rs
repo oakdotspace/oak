@@ -155,7 +155,10 @@ async fn ci_status_running_and_failure_are_distinct_nonzero() {
         .unwrap();
     let captured = oak_cli::output::end_capture();
     assert_eq!(code, 3, "running CI is exit 3 (retryable): {captured}");
-    assert!(captured.contains("oak merge --wait"), "got: {captured}");
+    assert!(
+        captured.contains(&format!("oak ci wait 172 --commit {head}")),
+        "got: {captured}"
+    );
     drop(scope);
 
     let failed = ResponseTemplate::new(200).set_body_json(serde_json::json!([{

@@ -33,14 +33,32 @@ changes main.
 
 ```bash
 oak ci status             # CI state for the current branch head (what the gate checks)
+oak ci status --run RUN_ID --commit HASH --json # inspect an exact run, independent of checkout head
 oak ci wait RUN_ID...     # wait read-only for those exact runs to finish
 oak ci wait RUN_ID --commit HASH --json  # also fail closed on head mismatch
 oak ci runs [--limit N]   # recent runs: id, branch, commit, status, duration
 oak ci logs RUN_ID        # step-by-step logs for a run
+oak ci logs RUN_ID --summary --json # metadata only, no logs or script bodies
+oak ci logs RUN_ID --failed --max-bytes 65536 --json # failed steps with bounded log text
 oak ci rerun RUN_ID       # re-dispatch at the same branch/commit; prints new run id
 ```
 
 All take `--json`.
+
+Status and logs JSON include the canonical `run_url`. Exact-run status rejects
+a mismatched returned run identity or supplied commit; it reports the observed
+run's branch/commit, not the checkout's. `--commit` requires `--run`.
+
+Log projections are opt-in: plain logs retains its full legacy payload.
+`--summary` omits logs, script bodies, and unknown fields; `--failed` selects
+failed/cancelled/timed-out steps and defaults to 64 KiB of total log text.
+`--max-bytes` limits returned UTF-8 log text across all selected steps.
+JSON reports `projection`, `logs_truncated`, and `log_bytes_returned`;
+metadata and JSON escaping do not count toward this text budget. Older servers
+still send full run details over HTTP before projection; this is an output
+budget, not a promise about server work or download size. A projection is not a
+complete diagnostic archive. For the full context use the run URL or increase
+the byte budget. New retry logic must not infer safe retries from log filtering.
 
 `oak ci status` exit codes are script-friendly without parsing:
 - `0` — CI concluded success (merge gate open)
