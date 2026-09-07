@@ -29,6 +29,8 @@ use oak_core::{OakError, Result};
 use crate::commands::mount::{remote, token_for};
 use crate::output;
 
+pub mod inventory;
+
 /// Per-space agent instructions. `{{org}}` is substituted with the org slug.
 const AGENTS_MD_TMPL: &str = include_str!("AGENTS.md.tmpl");
 

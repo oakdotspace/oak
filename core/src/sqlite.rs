@@ -526,6 +526,46 @@ fn harden_db_file_permissions(db_path: &Path) {
 }
 
 impl SqliteRepository {
+    /// Inspect an existing repository in one SQLite read transaction. Does not
+    /// create a database, migrate schema, chmod, or change journal mode. Normal
+    /// SQLite locking remains enabled (WAL coordination sidecars may be used).
+    /// Mutating Repository methods fail on this connection.
+    pub fn open_read_only(db_path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(100))
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        conn.execute_batch("BEGIN DEFERRED")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        // Pin the read snapshot now. Refuse an unknown/partial schema rather
+        // than migrating it or interpreting missing columns as empty state.
+        {
+            let mut stmt = conn
+                .prepare("SELECT version, succeeded FROM schema_migrations LIMIT 1000")
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            let versions = rows
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            if !versions
+                .iter()
+                .any(|(version, ok)| *ok && version == "0000_baseline")
+                || versions
+                    .iter()
+                    .any(|(version, ok)| !ok || !MIGRATIONS.iter().any(|m| m.version == version))
+            {
+                return Err(OakError::Database(
+                    "unsupported schema for read-only inspection".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
     /// Open or create a SQLite repository at the given path
     pub fn open(db_path: &Path) -> Result<Self> {
         let conn = Connection::open(db_path).map_err(|e| OakError::Database(e.to_string()))?;

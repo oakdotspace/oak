@@ -1345,6 +1345,17 @@ enum ConflictCommands {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Subcommand)]
 enum SpaceCommands {
+    /// Observe local checkouts and mounts; does not certify cleanup safety.
+    Inventory {
+        root: Option<PathBuf>,
+        /// Maximum filesystem entries examined (including directories).
+        #[arg(long, default_value_t=1000, value_parser=clap::value_parser!(u32).range(1..=10000))]
+        max_entries: u32,
+        #[arg(long, default_value_t=3, value_parser=clap::value_parser!(u8).range(0..=16))]
+        max_depth: u8,
+        #[arg(long)]
+        json: bool,
+    },
     /// Scaffold a new Oak space for an org. Creates the space directory
     /// (default `./<org>`) with an `AGENTS.md` explaining how to run tasks
     /// across the org's repos, a `CLAUDE.md` pointer, a `.claude/settings.json`,
@@ -1752,6 +1763,9 @@ fn init_logging(always_enable: bool) {
 
 fn command_outputs_structured(command: &Commands) -> bool {
     match command {
+        Commands::Space {
+            action: SpaceCommands::Inventory { json, .. },
+        } => *json,
         Commands::Status {
             json,
             compact,
@@ -1822,6 +1836,9 @@ fn command_outputs_structured(command: &Commands) -> bool {
 
 fn command_outputs_json_error_envelope(command: &Commands) -> bool {
     match command {
+        Commands::Space {
+            action: SpaceCommands::Inventory { json: true, .. },
+        } => true,
         Commands::Status { json: true, .. }
         | Commands::Log { json: true, .. }
         | Commands::Info { json: true }
@@ -3541,6 +3558,17 @@ fn main() {
 
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         Commands::Space { action } => match action {
+            SpaceCommands::Inventory {
+                root,
+                max_entries,
+                max_depth,
+                json,
+            } => commands::spaces::inventory::run(
+                root.as_deref().unwrap_or(&cwd),
+                max_entries,
+                max_depth,
+                json,
+            ),
             SpaceCommands::New { spec, dest, remote } => (|| {
                 let remote = remote_arg_or_env_or_default(remote.as_deref())?;
                 rt.block_on(commands::spaces::new(&spec, dest.as_deref(), &cwd, &remote))
