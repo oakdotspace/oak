@@ -118,7 +118,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
 
     let mut completed_phases = vec!["preflight".to_string()];
 
-    repo.update_branch_description(&branch_name, description)
+    repo.edit_branch_description(&branch_name, description)
         .map_err(|e| {
             finish_phase_failed(
                 "description",

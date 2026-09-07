@@ -80,6 +80,9 @@ pub fn new_branch(
         parent.clone(),
     );
     repo.store_branch(&branch)?;
+    if let Some(description) = description {
+        repo.edit_branch_description(name, description)?;
+    }
 
     if let Some(ref hash) = seed_hash {
         let commit = repo
@@ -308,6 +311,7 @@ pub async fn close_remote_branch_json(
     let workspace = RemoteWorkspace::open(path)?;
     let repo = workspace.repo;
     let remote = workspace.remote;
+    let observed_generation = repo.description_generation()?;
     let mut branches = fetch_remote_branches(&remote).await?;
     store_remote_branch_metadata(
         &repo,
@@ -315,6 +319,7 @@ pub async fn close_remote_branch_json(
         name,
         Some(BranchStatus::Closed),
         close_reason.clone(),
+        observed_generation,
     )?;
 
     push_branch_metadata(&repo, &remote, name, "couldn't close remote branch").await?;
@@ -684,6 +689,7 @@ pub(crate) fn store_remote_branch_metadata(
     branch_name: &str,
     status_override: Option<BranchStatus>,
     close_reason_override: Option<CloseReason>,
+    observed_generation: i64,
 ) -> Result<()> {
     branches.sort_by_key(|branch| {
         if branch.name == branch_name {
@@ -734,14 +740,17 @@ pub(crate) fn store_remote_branch_metadata(
                 .ok()
                 .flatten()
         };
-        repo.upsert_branch_metadata(&Branch {
-            name: branch.name.clone(),
-            description: branch.description.clone(),
-            parent_branch,
-            status,
-            close_reason,
-            created_at,
-        })?;
+        repo.upsert_branch_metadata_at_generation(
+            &Branch {
+                name: branch.name.clone(),
+                description: branch.description.clone(),
+                parent_branch,
+                status,
+                close_reason,
+                created_at,
+            },
+            observed_generation,
+        )?;
         if let Some(head) = branch.head.as_deref() {
             if let Ok(hash) = oak_core::Hash::from_hex(head) {
                 if repo.get_commit(&hash)?.is_some() {
@@ -788,7 +797,7 @@ pub fn edit_branch(path: &Path, name: &str, description: &str) -> Result<()> {
     repo.get_branch(name)?
         .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
 
-    repo.update_branch_description(name, description)?;
+    repo.edit_branch_description(name, description)?;
 
     output::success(&format!("Updated description for branch '{name}'"));
 
@@ -813,7 +822,7 @@ pub async fn edit_current_branch(path: &Path, description: &str) -> Result<()> {
     repo.get_branch(&name)?
         .ok_or_else(|| OakError::BranchNotFound(name.clone()))?;
 
-    repo.update_branch_description(&name, description)?;
+    repo.edit_branch_description(&name, description)?;
 
     output::success(&format!("Updated description for branch '{name}'"));
 
@@ -1138,6 +1147,7 @@ mod tests {
             "remote-feature",
             Some(BranchStatus::Closed),
             Some(CloseReason::parse("superseded remotely").unwrap()),
+            repo.description_generation().unwrap(),
         )
         .unwrap();
 

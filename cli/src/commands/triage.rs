@@ -804,6 +804,7 @@ pub async fn remote_branch_triage_json(
     let workspace = RemoteWorkspace::open(path)?;
     let repo = workspace.repo;
     let remote = workspace.remote;
+    let observed_generation = repo.description_generation()?;
     let mut remote_branches = fetch_remote_branches(&remote).await?;
     let mut branches: Vec<(String, Option<String>)> = remote_branches
         .iter()
@@ -835,6 +836,7 @@ pub async fn remote_branch_triage_json(
         &mut remote_branches,
         &branches_to_prepare,
         against,
+        observed_generation,
     )
     .await;
 
@@ -1103,6 +1105,7 @@ async fn prepare_remote_branches_for_triage(
     remote_branches: &mut [RemoteBranchData],
     branches: &[String],
     against: &str,
+    observed_generation: i64,
 ) -> HashMap<String, String> {
     let branch_heads: HashMap<String, Option<String>> = remote_branches
         .iter()
@@ -1178,6 +1181,7 @@ async fn prepare_remote_branches_for_triage(
             branch,
             None,
             None,
+            observed_generation,
         ) {
             errors.insert(branch.clone(), error.to_string());
         }
@@ -1190,6 +1194,7 @@ async fn prepare_remote_branches_for_triage(
             against,
             None,
             None,
+            observed_generation,
         ) {
             let message = error.to_string();
             for branch in branches {

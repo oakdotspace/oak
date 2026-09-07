@@ -13,6 +13,20 @@ use crate::{
 use crate::protocol::{BlobProofChunk, BlobProofDescriptor, BlobProofMappingPage};
 use crate::traits::{BlobSource, Repository, StatCacheEntry};
 
+fn advance_description_generation(conn: &Connection) -> Result<i64> {
+    conn.query_row(
+        "UPDATE branch_description_clock SET generation = generation + 1
+         WHERE singleton = 1 AND generation < 9223372036854775807 RETURNING generation",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|error| {
+        OakError::Database(format!(
+            "could not advance branch description generation: {error}"
+        ))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ServeMappingProofRecord {
     pub token: String,
@@ -242,6 +256,16 @@ const MIGRATIONS: &[Migration] = &[
         sql: MIGRATION_0011_SERVE_MAPPING_PROOFS,
         required: true,
     },
+    Migration {
+        version: "0012_pending_branch_description",
+        sql: include_str!("migrations/sqlite/0012_pending_branch_description.sql"),
+        required: true,
+    },
+    Migration {
+        version: "0013_branch_description_generation",
+        sql: include_str!("migrations/sqlite/0013_branch_description_generation.sql"),
+        required: true,
+    },
 ];
 
 /// zstd level for at-rest compression. 3 is the default — fast, and tree
@@ -435,6 +459,7 @@ fn migration_already_applied(version: &str, conn: &Connection) -> Result<bool> {
         "0007_blobs_codec" => column_exists(conn, "blobs", "codec"),
         "0008_trees_content" => column_exists(conn, "trees", "content"),
         "0010_branch_close_reason" => column_exists(conn, "branches", "close_reason"),
+        "0012_pending_branch_description" => column_exists(conn, "branches", "description_pending"),
         _ => Ok(false),
     }
 }
@@ -650,23 +675,88 @@ impl SqliteRepository {
         Ok(())
     }
 
-    /// Replace cached branch metadata with an authoritative remote row.
+    /// Unfenced compatibility entry point: inserts missing branches and refreshes
+    /// lifecycle fields, but conservatively preserves every existing description.
+    /// This cannot safely refresh remote description text without a fetch-start token.
+    #[deprecated(
+        note = "capture description_generation before fetching and use upsert_branch_metadata_at_generation"
+    )]
+    pub fn upsert_branch_metadata(&self, branch: &Branch) -> Result<()> {
+        self.reconcile_branch_metadata(branch, true, -1).map(|_| ())
+    }
+
+    /// Reconcile cached metadata with a remote row, retaining pending local descriptions.
     ///
     /// `store_branch` is insert-only because local callers often create a
     /// placeholder branch row before later local edits. Remote refresh paths
-    /// have the opposite contract: the server row is authoritative metadata and
-    /// stale local rows must not survive into follow-up pushes.
-    pub fn upsert_branch_metadata(&self, branch: &Branch) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO branches (name, description, parent_branch, status, close_reason, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+    /// refresh lifecycle fields, but a locally edited description remains owned
+    /// by the user until observed/published remotely with that exact value.
+    /// Returns false when a newer local generation fenced out this response's
+    /// description. Lifecycle reconciliation still follows the caller policy.
+    pub fn upsert_branch_metadata_at_generation(
+        &self,
+        branch: &Branch,
+        observed_generation: i64,
+    ) -> Result<bool> {
+        self.reconcile_branch_metadata(branch, true, observed_generation)
+    }
+
+    /// Pull preserves existing local lifecycle decisions (e.g. an unsynced
+    /// close) while refreshing descriptions that have no pending local edit.
+    /// Returns false if the response predates this branch's local generation.
+    pub fn reconcile_pulled_branch_metadata(
+        &self,
+        branch: &Branch,
+        observed_generation: i64,
+    ) -> Result<bool> {
+        self.reconcile_branch_metadata(branch, false, observed_generation)
+    }
+
+    /// Capture before issuing a remote metadata request; never reconstruct this
+    /// token from local state after the response arrives.
+    pub fn description_generation(&self) -> Result<i64> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM branch_description_clock WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| OakError::Database(error.to_string()))
+    }
+
+    fn reconcile_branch_metadata(
+        &self,
+        branch: &Branch,
+        refresh_lifecycle: bool,
+        observed_generation: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .savepoint()
+            .map_err(|error| OakError::Database(error.to_string()))?;
+        let generation = advance_description_generation(&tx)?;
+        let fresh = tx
+            .query_row(
+                "SELECT description_generation <= ?2 FROM branches WHERE name = ?1",
+                params![branch.name, observed_generation],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(|error| OakError::Database(error.to_string()))?
+            .unwrap_or(true);
+        tx.execute(
+            "INSERT INTO branches (name, description, parent_branch, status, close_reason, created_at, description_generation) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9) \
              ON CONFLICT(name) DO UPDATE SET \
-               description = excluded.description, \
-               parent_branch = excluded.parent_branch, \
-               status = excluded.status, \
-               close_reason = excluded.close_reason, \
-               created_at = excluded.created_at",
+               description = CASE WHEN branches.description_generation <= ?8 AND branches.description_pending = 0 THEN excluded.description ELSE branches.description END, \
+               description_pending = CASE WHEN branches.description_generation <= ?8 AND branches.description IS excluded.description THEN 0 ELSE branches.description_pending END, \
+               description_generation = CASE WHEN branches.description_generation <= ?8 AND (branches.description_pending = 0 OR branches.description IS excluded.description) THEN ?9 ELSE branches.description_generation END, \
+               parent_branch = CASE WHEN ?7 THEN excluded.parent_branch ELSE branches.parent_branch END, \
+               status = CASE WHEN ?7 THEN excluded.status ELSE branches.status END, \
+               close_reason = CASE WHEN ?7 THEN excluded.close_reason ELSE branches.close_reason END, \
+               created_at = CASE WHEN ?7 THEN excluded.created_at ELSE branches.created_at END",
             params![
                 branch.name,
                 branch.description,
@@ -674,10 +764,29 @@ impl SqliteRepository {
                 branch.status.as_str(),
                 branch.close_reason.as_ref().map(|r| r.as_str()),
                 branch.created_at.to_rfc3339(),
+                refresh_lifecycle,
+                observed_generation,
+                generation,
             ],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
+        tx.commit()
+            .map_err(|error| OakError::Database(error.to_string()))?;
+        Ok(fresh)
+    }
+
+    /// A description edited locally (or predating synchronization tracking)
+    /// must not be replaced by a differing remote value.
+    pub fn branch_description_pending(&self, name: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT description_pending != 0 FROM branches WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(|value| value.unwrap_or(false))
+        .map_err(|error| OakError::Database(error.to_string()))
     }
 
     /// Begin a relaxed-durability transaction for a bulk ingest (clone / pull).
@@ -2374,9 +2483,13 @@ impl Repository for SqliteRepository {
     }
 
     fn store_branch(&self, branch: &Branch) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR IGNORE INTO branches (name, description, parent_branch, status, close_reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .savepoint()
+            .map_err(|error| OakError::Database(error.to_string()))?;
+        let generation = advance_description_generation(&tx)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO branches (name, description, parent_branch, status, close_reason, created_at, description_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 branch.name,
                 branch.description,
@@ -2384,10 +2497,12 @@ impl Repository for SqliteRepository {
                 branch.status.as_str(),
                 branch.close_reason.as_ref().map(|r| r.as_str()),
                 branch.created_at.to_rfc3339(),
+                generation,
             ],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
+        tx.commit()
+            .map_err(|error| OakError::Database(error.to_string()))
     }
 
     fn get_branch(&self, name: &str) -> Result<Option<Branch>> {
@@ -2502,13 +2617,60 @@ impl Repository for SqliteRepository {
     }
 
     fn update_branch_description(&self, name: &str, description: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE branches SET description = ?1 WHERE name = ?2",
-            params![description, name],
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .savepoint()
+            .map_err(|error| OakError::Database(error.to_string()))?;
+        let generation = advance_description_generation(&tx)?;
+        tx.execute(
+            "UPDATE branches SET description = ?1, description_generation = ?3 WHERE name = ?2",
+            params![description, name, generation],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
+        tx.commit()
+            .map_err(|error| OakError::Database(error.to_string()))
+    }
+
+    fn edit_branch_description(&self, name: &str, description: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .savepoint()
+            .map_err(|error| OakError::Database(error.to_string()))?;
+        let generation = advance_description_generation(&tx)?;
+        tx.execute(
+            "UPDATE branches SET description = ?1, description_pending = 1, description_generation = ?3 WHERE name = ?2",
+            params![description, name, generation],
+        )
+        .map_err(|error| OakError::Database(error.to_string()))?;
+        tx.commit()
+            .map_err(|error| OakError::Database(error.to_string()))
+    }
+
+    fn description_publication_generation(&self) -> Result<Option<i64>> {
+        self.description_generation().map(Some)
+    }
+
+    fn acknowledge_branch_description(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        generation: Option<i64>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .savepoint()
+            .map_err(|error| OakError::Database(error.to_string()))?;
+        // Publication changes which remote responses are safe to reconcile,
+        // even when the text itself did not change. Fence fetches that began
+        // before this acknowledgment, including while the POST was in flight.
+        let acknowledged_generation = advance_description_generation(&tx)?;
+        tx.execute(
+            "UPDATE branches SET description_pending = 0, description_generation = ?4 WHERE name = ?1 AND description IS ?2 AND description_generation <= ?3",
+            params![name, description, generation, acknowledged_generation],
+        )
+        .map_err(|error| OakError::Database(error.to_string()))?;
+        tx.commit()
+            .map_err(|error| OakError::Database(error.to_string()))
     }
 
     fn rename_branch(&self, old_name: &str, new_name: &str) -> Result<()> {
@@ -2558,10 +2720,11 @@ impl Repository for SqliteRepository {
         // Insert renamed row, repoint all references, then delete the old row.
         // Insert-before-update keeps FK semantics correct if foreign_keys are
         // ever turned on; the order below is safe with FKs OFF too.
+        let generation = advance_description_generation(&tx)?;
         tx.execute(
-            "INSERT INTO branches (name, description, parent_branch, status, close_reason, created_at) \
-             SELECT ?1, description, parent_branch, status, close_reason, created_at FROM branches WHERE name = ?2",
-            params![new_name, old_name],
+            "INSERT INTO branches (name, description, parent_branch, status, close_reason, created_at, description_pending, description_generation) \
+             SELECT ?1, description, parent_branch, status, close_reason, created_at, description_pending, ?3 FROM branches WHERE name = ?2",
+            params![new_name, old_name, generation],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
 
@@ -2645,6 +2808,7 @@ impl Repository for SqliteRepository {
         let tx = conn
             .transaction()
             .map_err(|e| OakError::Database(e.to_string()))?;
+        let generation = advance_description_generation(&tx)?;
 
         tx.execute(
             "UPDATE branches SET status = ?1 WHERE name = ?2",
@@ -2652,7 +2816,7 @@ impl Repository for SqliteRepository {
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         tx.execute(
-            "INSERT OR IGNORE INTO branches (name, description, parent_branch, status, close_reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR IGNORE INTO branches (name, description, parent_branch, status, close_reason, created_at, description_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 new_branch.name,
                 new_branch.description,
@@ -2660,6 +2824,7 @@ impl Repository for SqliteRepository {
                 new_branch.status.as_str(),
                 new_branch.close_reason.as_ref().map(|r| r.as_str()),
                 new_branch.created_at.to_rfc3339(),
+                generation,
             ],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
@@ -4202,6 +4367,180 @@ mod tests {
 
         let updated = repo.get_branch("main").unwrap().unwrap();
         assert_eq!(updated.description, Some("new desc".to_string()));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn unfenced_description_upsert_preserves_text_but_reconciles_lifecycle() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let mut remote = Branch::new("feature".into(), Some("initial".into()), None);
+        repo.upsert_branch_metadata(&remote).unwrap();
+        assert_eq!(
+            repo.get_branch("feature")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("initial")
+        );
+        remote.description = Some("unfenced replacement".into());
+        remote.status = BranchStatus::Closed;
+        repo.upsert_branch_metadata(&remote).unwrap();
+        let actual = repo.get_branch("feature").unwrap().unwrap();
+        assert_eq!(actual.description.as_deref(), Some("initial"));
+        assert_eq!(actual.status, BranchStatus::Closed);
+    }
+
+    #[test]
+    fn legacy_description_requires_matching_baseline_before_remote_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("oak.db");
+        {
+            let repo = SqliteRepository::open(&path).unwrap();
+            repo.store_branch(&Branch::new(
+                "feature".into(),
+                Some("legacy local".into()),
+                None,
+            ))
+            .unwrap();
+            // Fixture of the previous schema: no local/remote synchronization evidence.
+            repo.conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "ALTER TABLE branches DROP COLUMN description_pending;
+                 DELETE FROM schema_migrations WHERE version = '0012_pending_branch_description';",
+                )
+                .unwrap();
+        }
+        let repo = SqliteRepository::open(&path).unwrap();
+        assert!(repo.branch_description_pending("feature").unwrap());
+        let mut remote = Branch::new("feature".into(), Some("remote changed".into()), None);
+        repo.upsert_branch_metadata_at_generation(&remote, repo.description_generation().unwrap())
+            .unwrap();
+        assert_eq!(
+            repo.get_branch("feature")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("legacy local")
+        );
+        remote.description = Some("legacy local".into());
+        repo.upsert_branch_metadata_at_generation(&remote, repo.description_generation().unwrap())
+            .unwrap();
+        assert!(!repo.branch_description_pending("feature").unwrap());
+        remote.description = None;
+        repo.upsert_branch_metadata_at_generation(&remote, repo.description_generation().unwrap())
+            .unwrap();
+        assert_eq!(
+            repo.get_branch("feature").unwrap().unwrap().description,
+            None
+        );
+    }
+
+    #[test]
+    fn pending_description_survives_rename_and_stale_publish_ack() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        repo.store_branch(&Branch::new("feature".into(), None, None))
+            .unwrap();
+        repo.edit_branch_description("feature", "pending").unwrap();
+        repo.rename_branch("feature", "renamed").unwrap();
+        assert!(repo.branch_description_pending("renamed").unwrap());
+        repo.edit_branch_description("renamed", "newer").unwrap();
+        repo.acknowledge_branch_description(
+            "renamed",
+            Some("pending"),
+            repo.description_publication_generation().unwrap(),
+        )
+        .unwrap();
+        assert!(repo.branch_description_pending("renamed").unwrap());
+        repo.acknowledge_branch_description(
+            "renamed",
+            Some("newer"),
+            repo.description_publication_generation().unwrap(),
+        )
+        .unwrap();
+        assert!(!repo.branch_description_pending("renamed").unwrap());
+    }
+
+    #[test]
+    fn description_fetch_fence_covers_aba_new_rows_and_overlapping_refreshes() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let mut remote = Branch::new("feature".into(), Some("A".into()), None);
+        repo.store_branch(&remote).unwrap();
+        let before = repo.description_generation().unwrap();
+        repo.edit_branch_description("feature", "B").unwrap();
+        repo.edit_branch_description("feature", "A").unwrap();
+        // Matching text from an older fetch cannot acknowledge an ABA edit.
+        assert!(!repo
+            .reconcile_pulled_branch_metadata(&remote, before)
+            .unwrap());
+        assert!(repo.branch_description_pending("feature").unwrap());
+        repo.acknowledge_branch_description("feature", Some("A"), Some(before))
+            .unwrap();
+        assert!(
+            repo.branch_description_pending("feature").unwrap(),
+            "old successful POST cannot acknowledge an ABA edit"
+        );
+        repo.acknowledge_branch_description(
+            "feature",
+            Some("A"),
+            repo.description_publication_generation().unwrap(),
+        )
+        .unwrap();
+        remote.description = Some("stale remote".into());
+        assert!(!repo
+            .reconcile_pulled_branch_metadata(&remote, before)
+            .unwrap());
+        assert_eq!(
+            repo.get_branch("feature")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("A")
+        );
+        let fresh = repo.description_generation().unwrap();
+        assert!(repo
+            .reconcile_pulled_branch_metadata(&remote, fresh)
+            .unwrap());
+        remote.description = Some("overlapping old response".into());
+        assert!(!repo
+            .upsert_branch_metadata_at_generation(&remote, fresh)
+            .unwrap());
+        assert_eq!(
+            repo.get_branch("feature")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("stale remote")
+        );
+
+        let before_creation = repo.description_generation().unwrap();
+        let mut new_branch = Branch::new("new".into(), Some("locally created".into()), None);
+        repo.store_branch(&new_branch).unwrap();
+        new_branch.description = Some("older remote response".into());
+        assert!(!repo
+            .upsert_branch_metadata_at_generation(&new_branch, before_creation)
+            .unwrap());
+        assert_eq!(
+            repo.get_branch("new")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("locally created")
+        );
+
+        // A sibling edit does not unnecessarily block this branch's refresh.
+        let before_sibling = repo.description_generation().unwrap();
+        repo.edit_branch_description("new", "sibling update")
+            .unwrap();
+        assert!(repo
+            .reconcile_pulled_branch_metadata(&remote, before_sibling)
+            .unwrap());
     }
 
     #[test]

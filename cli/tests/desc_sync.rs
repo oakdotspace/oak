@@ -73,6 +73,32 @@ async fn desc_syncs_to_server_as_metadata_only_push() {
     );
     let br = repo.get_branch("tester-b1").unwrap().unwrap();
     assert_eq!(br.description.as_deref(), Some("the real summary"));
+    assert!(!repo.branch_description_pending("tester-b1").unwrap());
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null, "branch": {
+                "name": "tester-b1", "description": "changed by another author",
+                "parent_branch": "main", "status": "open",
+                "created_at": br.created_at.to_rfc3339()
+            }, "branches": [], "commits": [], "blobs": [], "trees": []
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    for _ in 0..2 {
+        oak_cli::commands::pull::fetch_current_branch(temp.path(), &server.uri(), false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_branch("tester-b1")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("changed by another author")
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -92,6 +118,49 @@ async fn desc_without_remote_stays_local_and_silent() {
     );
     let br = repo.get_branch("tester-b1").unwrap().unwrap();
     assert_eq!(br.description.as_deref(), Some("local only"));
+    assert!(repo.branch_description_pending("tester-b1").unwrap());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn successful_desc_sync_does_not_acknowledge_a_newer_local_edit() {
+    for final_text in ["newer local text", "in flight"] {
+        let temp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = fixture_repo(temp.path(), Some(&server.uri()));
+        let db = temp.path().join(".oak/oak.db");
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/push"))
+            .and(body_partial_json(
+                serde_json::json!({"branch":{"description":"in flight"}}),
+            ))
+            .respond_with(move |_: &wiremock::Request| {
+                let concurrent = SqliteRepository::open(&db).unwrap();
+                concurrent
+                    .edit_branch_description("tester-b1", "intermediate edit")
+                    .unwrap();
+                concurrent
+                    .edit_branch_description("tester-b1", final_text)
+                    .unwrap();
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"success":true,"new_head":null,"message":"ok"}),
+                )
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        oak_cli::commands::branch::edit_current_branch(temp.path(), "in flight")
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_branch("tester-b1")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some(final_text)
+        );
+        assert!(repo.branch_description_pending("tester-b1").unwrap());
+    }
 }
 
 /// The push endpoint signals rejection as HTTP 200 + `success: false`; the
@@ -134,6 +203,7 @@ async fn desc_sync_rejection_warns_and_keeps_local_update() {
     );
     let br = repo.get_branch("tester-b1").unwrap().unwrap();
     assert_eq!(br.description.as_deref(), Some("rejected upstream"));
+    assert!(repo.branch_description_pending("tester-b1").unwrap());
 }
 
 #[tokio::test(flavor = "current_thread")]

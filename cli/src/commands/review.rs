@@ -2983,6 +2983,7 @@ async fn prepare_remote_branch_review(
     let workspace = crate::commands::branch::RemoteWorkspace::open(path)?;
     let repo = &workspace.repo;
     let remote = &workspace.remote;
+    let observed_generation = repo.description_generation()?;
     let mut branches = crate::commands::branch::fetch_remote_branches(remote).await?;
     let branch_head = branches
         .iter()
@@ -3009,7 +3010,14 @@ async fn prepare_remote_branch_review(
         &heads,
     )
     .await?;
-    crate::commands::branch::store_remote_branch_metadata(repo, &mut branches, branch, None, None)?;
+    crate::commands::branch::store_remote_branch_metadata(
+        repo,
+        &mut branches,
+        branch,
+        None,
+        None,
+        observed_generation,
+    )?;
     if against != branch && branches.iter().any(|candidate| candidate.name == against) {
         crate::commands::branch::store_remote_branch_metadata(
             repo,
@@ -3017,6 +3025,7 @@ async fn prepare_remote_branch_review(
             against,
             None,
             None,
+            observed_generation,
         )?;
     }
     let against_head = against_head.as_deref().map(Hash::from_hex).transpose()?;

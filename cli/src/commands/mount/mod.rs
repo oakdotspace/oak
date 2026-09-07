@@ -2481,7 +2481,7 @@ fn update_description_local(cfg: &MountConfig, state_dir: &Path, description: &s
     // The virtual branch is seeded into the cache db at mount-start time
     // (see `start()`), so the row exists — `update_branch_description` is
     // just a row update.
-    cache.update_branch_description(&cfg.virtual_branch, description)?;
+    cache.edit_branch_description(&cfg.virtual_branch, description)?;
     output::success(&format!(
         "Updated description for virtual branch '{}'",
         cfg.virtual_branch

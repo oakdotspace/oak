@@ -94,6 +94,9 @@ chars) select endpoints; remaining args (or after `--`) filter paths.
 Local checkpoint of the whole tree, or only the given paths. Never pushes.
 - No `-m` — commits are messageless; the branch description is the narrative
 - `--push` — checkpoint, then publish pending branch commits
+- `--push` uses the same optional credentials and server authorization as
+  `oak push`, including open loopback servers. A rejected publication keeps
+  the local checkpoint; JSON reports the completed commit and retry command.
 - `--no-verify` — skip pre-/post-commit hooks
 - `--json --quiet` — machine-readable, no human text
 
@@ -177,6 +180,15 @@ Squash-merge into the parent, server-side, CI-gated. See
 - `-r URL` remote override (env `OAK_REMOTE`)
 
 ### oak pull
+Pull refreshes remote branch descriptions while retaining unsynced local edits.
+Existing checkouts upgraded from versions without description tracking preserve
+their old text when it differs from the remote and print a warning. Inspect
+`oak branch list --remote --json`, then run `oak desc` on the affected branch
+with the chosen description. Successful publication or a matching remote pull
+establishes a baseline; subsequent remote edits refresh automatically.
+Responses that started before a newer local metadata update cannot overwrite
+or acknowledge that update. Retry `oak pull` for a fresh description snapshot.
+
 Fetch the current branch, then merge in the parent branch.
 - `-f` — discard local commits not on remote; sync to remote HEAD
 - `--continue` / `--abort` — resume/abandon a conflicted parent-sync

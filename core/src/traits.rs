@@ -180,6 +180,25 @@ pub trait Repository: Send + Sync {
         })
     }
     fn update_branch_description(&self, name: &str, description: &str) -> Result<()>;
+    /// Record user-authored text separately from server/import metadata updates.
+    fn edit_branch_description(&self, name: &str, description: &str) -> Result<()> {
+        self.update_branch_description(name, description)
+    }
+    /// Capture before reading description text for publication. Backends without
+    /// local synchronization tracking return no token and do not acknowledge.
+    fn description_publication_generation(&self) -> Result<Option<i64>> {
+        Ok(None)
+    }
+    /// Acknowledge exact text and generation, without clearing a newer/ABA edit.
+    fn acknowledge_branch_description(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        generation: Option<i64>,
+    ) -> Result<()> {
+        let _ = (name, description, generation);
+        Ok(())
+    }
     fn rename_branch(&self, old_name: &str, new_name: &str) -> Result<()> {
         let _ = (old_name, new_name);
         Err(crate::OakError::Unsupported {

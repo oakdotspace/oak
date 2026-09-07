@@ -3615,6 +3615,17 @@ pub async fn push_async_suppressing_result(
     .await
 }
 
+fn acknowledge_published_description(
+    repo: &dyn Repository,
+    name: &str,
+    description: Option<&str>,
+    generation: Option<i64>,
+) {
+    if let Err(error) = repo.acknowledge_branch_description(name, description, generation) {
+        output::warning(&format!("Description published, but local synchronization tracking could not be saved: {error}. A later pull may retain the local description until it matches the remote."));
+    }
+}
+
 /// Send a branch-metadata-only push — no commits, no blobs, no trees,
 /// just the `BranchPushData` payload so the server upserts the branch
 /// row with the current description / parent / status. Used by
@@ -3636,6 +3647,7 @@ pub async fn push_branch_metadata(
     branch_name: &str,
     api_key: Option<&str>,
 ) -> Result<()> {
+    let description_generation = repo.description_publication_generation()?;
     let branch = repo
         .get_branch(branch_name)?
         .ok_or_else(|| OakError::BranchNotFound(branch_name.to_string()))?;
@@ -3681,6 +3693,14 @@ pub async fn push_branch_metadata(
         .map_err(|e| OakError::Http(e.to_string()))?;
     if !body.success {
         return Err(OakError::Server(body.message));
+    }
+    if let Some(branch) = &push_req.branch {
+        acknowledge_published_description(
+            repo,
+            &branch.name,
+            branch.description.as_deref(),
+            description_generation,
+        );
     }
     Ok(())
 }
@@ -5290,11 +5310,19 @@ async fn push_async_with_endpoint_outcome(
     }
 
     // Build branch data if we have a current branch
+    let description_generation = repo.description_publication_generation()?;
     let branch_data = if let Some(name) = branch_name {
         repo.get_branch(name)?.as_ref().map(branch_to_push_data)
     } else {
         None
     };
+    let published_description = branch_data
+        .as_ref()
+        .map(|branch| (branch.name.clone(), branch.description.clone()));
+    let description_is_published = !staged
+        || preplanned_control
+            .as_ref()
+            .is_some_and(|(_, _, finalize, _, _)| *finalize);
 
     // Staged publication uses a structurally versioned endpoint. Never send
     // staging semantics to legacy `/push`: an old mixed-deployment replica
@@ -5394,6 +5422,16 @@ async fn push_async_with_endpoint_outcome(
     ));
 
     if push_resp.success {
+        if description_is_published {
+            if let Some((name, description)) = &published_description {
+                acknowledge_published_description(
+                    repo,
+                    name,
+                    description.as_deref(),
+                    description_generation,
+                );
+            }
+        }
         if !emit_result {
             return Ok(EndpointPushOutcome {
                 published: intended_published_head.is_some(),

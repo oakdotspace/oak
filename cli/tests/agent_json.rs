@@ -2107,7 +2107,7 @@ async fn explicit_blank_remote_is_rejected_before_defaulting_or_env_fallback() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn commit_push_json_auth_missing_recommends_login_command() {
+async fn commit_push_missing_credentials_cannot_publish_to_protected_server() {
     let temp = fixture_repo();
     let dir = temp.path();
     let server = MockServer::start().await;
@@ -2121,37 +2121,93 @@ async fn commit_push_json_auth_missing_recommends_login_command() {
     repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
     drop(repo);
     std::fs::write(dir.join("tracked.txt"), "commit push without auth\n").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("credentials required"))
+        .expect(1)
+        .mount(&server)
+        .await;
 
     let out = oak(dir, &["commit", "--push", "--json", "--quiet"]);
 
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(6));
     assert_eq!(stderr(&out), "");
     let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
-    assert_eq!(json["error"]["code"], "configuration_error");
-    assert_eq!(
-        json["error"]["recommended_next_commands"][0],
-        format!("oak login -r {}", server.uri())
-    );
-    assert!(json["error"]["recommended_next_commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|cmd| cmd == "oak info --json"));
+    assert_eq!(json["error"]["commit"]["phase"], "push");
+    assert_eq!(json["error"]["commit"]["committed"], true);
+    assert_eq!(json["error"]["commit"]["published"], false);
+    assert_eq!(json["error"]["commit"]["retry_command"], "oak push");
+    assert!(json["error"]["message"].as_str().unwrap().contains("401"));
     let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-    assert_eq!(
+    assert_ne!(
         repo.get_branch_head(&branch_name).unwrap().unwrap(),
         head_before
     );
     assert_eq!(
         repo.count_commits_for_branch(&branch_name).unwrap(),
-        commit_count_before,
-        "auth preflight must fail before creating a local checkpoint"
+        commit_count_before + 1,
+        "server rejection must retain the local checkpoint for retry"
     );
-    assert_eq!(
-        server.received_requests().await.unwrap().len(),
-        0,
-        "auth preflight must fail before contacting the remote"
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method == "GET"),
+        "authentication rejection must prevent every remote mutation"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_push_without_credentials_uses_open_loopback_server() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let temp = fixture_repo();
+    let served = tempfile::TempDir::new().unwrap();
+    let remote = oak_cli::commands::serve::spawn_loopback(served.path().to_path_buf())
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("{remote}/api/repos"))
+        .json(&serde_json::json!({"name":"oak", "organization_slug":"oak"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, &remote).unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    let branch = current_branch(temp.path());
+    repo.edit_branch_description(&branch, "published with commit")
+        .unwrap();
+    std::fs::write(
+        temp.path().join("tracked.txt"),
+        "no credentials required here\n",
+    )
+    .unwrap();
+    let out = oak(temp.path(), &["commit", "--push", "--json", "--quiet"]);
+    assert!(
+        out.status.success(),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(json["committed"], true);
+    assert_eq!(json["pushed"], true);
+    assert!(!repo.branch_description_pending(&branch).unwrap());
+    let published = reqwest::Client::new()
+        .get(format!("{remote}/api/oak/oak/branches/{branch}"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(published
+        .to_string()
+        .contains(json["head_after"].as_str().unwrap()));
 }
 
 #[tokio::test(flavor = "current_thread")]

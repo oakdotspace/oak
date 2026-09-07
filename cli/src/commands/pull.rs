@@ -1328,8 +1328,25 @@ fn resolve_response_head(
     Ok(fallback.map(|h| (branch, h)))
 }
 
+fn reconcile_pull_branch(
+    repo: &SqliteRepository,
+    branch: &Branch,
+    observed_generation: i64,
+) -> Result<()> {
+    let fresh = repo.reconcile_pulled_branch_metadata(branch, observed_generation)?;
+    if !fresh {
+        output::warning(&format!("Retained newer local description for branch {:?}: the remote response predates a local metadata update. Run `oak pull` again to refresh.", branch.name));
+    } else if repo.branch_description_pending(&branch.name)? {
+        output::warning(&format!(
+            "Retained local description for branch {:?}: it differs from the remote and has no confirmed synchronization baseline. Inspect `oak branch list --remote --json`, then use `oak desc` on that branch with your chosen description to publish it.",
+            branch.name
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn publish_pull_refs(
+fn publish_pull_refs_at_generation(
     repo: &SqliteRepository,
     pull_resp: &PullResponse,
     branch_name: Option<&str>,
@@ -1340,6 +1357,7 @@ fn publish_pull_refs(
     new_head: Option<&Hash>,
     known_lost_hashes: &[String],
     last_rename_id: i64,
+    observed_generation: i64,
 ) -> Result<PullRefPublication> {
     repo.set_foreign_keys(false)?;
     let _fk_guard = super::FkGuard { repo };
@@ -1350,7 +1368,7 @@ fn publish_pull_refs(
 
     if let Some(br_data) = &pull_resp.branch {
         let br = branch_from_pull_data(br_data)?;
-        repo.store_branch(&br)?;
+        reconcile_pull_branch(repo, &br, observed_generation)?;
 
         // Set as current if we don't have one.
         if repo.get_current_branch_name()?.is_none() {
@@ -1375,7 +1393,7 @@ fn publish_pull_refs(
             continue;
         }
         let br = branch_from_pull_data(br_data)?;
-        repo.store_branch(&br)?;
+        reconcile_pull_branch(repo, &br, observed_generation)?;
     }
 
     // Set current branch from branches vec if not already set.
@@ -1490,6 +1508,7 @@ pub async fn pull_async(
         url = format!("{}{}{}", url, separator, params.join("&"));
     }
 
+    let observed_generation = repo.description_generation()?;
     let resp = with_auth(client.get(&url), api_key)
         .send()
         .await
@@ -1554,7 +1573,7 @@ pub async fn pull_async(
             .as_ref()
             .map(|(_, head)| head.clone())
             .or_else(|| local_head.cloned());
-        let published = publish_pull_refs(
+        let published = publish_pull_refs_at_generation(
             repo,
             &pull_resp,
             branch_name,
@@ -1565,6 +1584,7 @@ pub async fn pull_async(
             new_head.as_ref(),
             &known_lost_hashes,
             last_rename_id,
+            observed_generation,
         )?;
         if published.renames_applied > 0 {
             output::info(&format!(
@@ -1641,7 +1661,7 @@ pub async fn pull_async(
         update_working_dir(lock, work_tree, repo, local_head, head, &known_lost)?;
     }
 
-    let published = publish_pull_refs(
+    let published = publish_pull_refs_at_generation(
         repo,
         &pull_resp,
         branch_name,
@@ -1652,6 +1672,7 @@ pub async fn pull_async(
         new_head.as_ref(),
         &known_lost_hashes,
         last_rename_id,
+        observed_generation,
     )?;
     if published.renames_applied > 0 {
         output::info(&format!(
@@ -2061,9 +2082,8 @@ mod verify_blob_content_tests {
 #[cfg(test)]
 mod pull_ingest_publish_tests {
     use super::{
-        publish_pull_refs, resolve_response_head, stage_pull_objects,
-        validate_known_loss_absent_from_selected_head, BranchData, BranchRenameData, CommitData,
-        PullResponse,
+        resolve_response_head, stage_pull_objects, validate_known_loss_absent_from_selected_head,
+        BranchData, BranchRenameData, CommitData, PullResponse,
     };
     use oak_core::protocol::{tree_to_wire, BlobData, FileChangeData};
     use oak_core::{
@@ -2072,10 +2092,146 @@ mod pull_ingest_publish_tests {
     };
     use tempfile::TempDir;
 
+    #[allow(clippy::too_many_arguments)]
+    fn publish_pull_refs(
+        repo: &SqliteRepository,
+        response: &PullResponse,
+        branch: Option<&str>,
+        local_head: Option<&Hash>,
+        force: bool,
+        heads: &std::collections::HashMap<String, Hash>,
+        response_head: Option<&(String, Hash)>,
+        new_head: Option<&Hash>,
+        known_lost: &[String],
+        rename_id: i64,
+    ) -> oak_core::Result<super::PullRefPublication> {
+        super::publish_pull_refs_at_generation(
+            repo,
+            response,
+            branch,
+            local_head,
+            force,
+            heads,
+            response_head,
+            new_head,
+            known_lost,
+            rename_id,
+            repo.description_generation()?,
+        )
+    }
+
     fn repo() -> (TempDir, SqliteRepository) {
         let temp = TempDir::new().unwrap();
         let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
         (temp, repo)
+    }
+
+    #[test]
+    fn pull_refreshes_remote_description_without_moving_heads() {
+        let (_temp, repo) = repo();
+        let mut remote = branch("feature");
+        repo.store_branch(&super::branch_from_pull_data(&remote).unwrap())
+            .unwrap();
+        remote.description = Some("updated remotely".to_string());
+        let (mut response, _) = response_for("feature");
+        response.branches = vec![remote];
+        response.commits.clear();
+        response.head = None;
+        for _ in 0..2 {
+            publish_pull_refs(
+                &repo,
+                &response,
+                Some("feature"),
+                None,
+                false,
+                &std::collections::HashMap::new(),
+                None,
+                None,
+                &[],
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                repo.get_branch("feature")
+                    .unwrap()
+                    .unwrap()
+                    .description
+                    .as_deref(),
+                Some("updated remotely")
+            );
+            assert_eq!(repo.get_branch_head("feature").unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn pull_preserves_pending_description_until_matching_acknowledgement() {
+        let (_temp, repo) = repo();
+        let remote = branch("feature");
+        repo.store_branch(&super::branch_from_pull_data(&remote).unwrap())
+            .unwrap();
+        repo.edit_branch_description("feature", "my unsynced text")
+            .unwrap();
+        repo.update_branch_status("feature", oak_core::BranchStatus::Closed)
+            .unwrap();
+        let (mut response, _) = response_for("feature");
+        response.branch = Some(remote);
+        response.branches.clear();
+        response.commits.clear();
+        response.head = None;
+        let publish = |response: &PullResponse| {
+            publish_pull_refs(
+                &repo,
+                response,
+                Some("feature"),
+                None,
+                false,
+                &std::collections::HashMap::new(),
+                None,
+                None,
+                &[],
+                0,
+            )
+            .unwrap();
+        };
+        crate::output::begin_capture();
+        publish(&response);
+        let warning = crate::output::end_capture();
+        assert!(warning.contains("Retained local description"));
+        assert!(warning.contains("oak branch list --remote --json"));
+        assert_eq!(
+            repo.get_branch("feature")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("my unsynced text")
+        );
+        assert!(repo.branch_description_pending("feature").unwrap());
+        assert_eq!(
+            repo.get_branch("feature").unwrap().unwrap().status,
+            oak_core::BranchStatus::Closed
+        );
+        // An older publication completing after a newer local edit cannot clear it.
+        repo.acknowledge_branch_description(
+            "feature",
+            Some("older text"),
+            repo.description_publication_generation().unwrap(),
+        )
+        .unwrap();
+        assert!(repo.branch_description_pending("feature").unwrap());
+        response.branch.as_mut().unwrap().description = Some("my unsynced text".into());
+        publish(&response);
+        assert!(!repo.branch_description_pending("feature").unwrap());
+        response.branch.as_mut().unwrap().description = Some("next remote edit".into());
+        publish(&response);
+        assert_eq!(
+            repo.get_branch("feature")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("next remote edit")
+        );
     }
 
     fn branch(name: &str) -> BranchData {

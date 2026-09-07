@@ -662,7 +662,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
 
     // Run pre-commit hook before scanning so a hook that mutates working-tree
     // files (e.g. `cargo fmt`) is reflected in the commit. For `--push`, the
-    // publish preflight above runs first so a missing link/auth never changes
+    // publish preflight above runs first so a missing remote link never changes
     // the tree or HEAD before failing.
     if !no_verify {
         hooks::run_hook(&work_tree, "pre-commit", true)?;
@@ -1048,7 +1048,6 @@ fn preflight_push_after_commit(work_tree: &Path, repo: &dyn Repository) -> Resul
             push::PUSH_REPO_PLACEHOLDER_COMMAND
         )));
     }
-    let remote = remote.url;
     let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
         OakError::Config(format!(
             "This repository is not linked to an Oak remote repo. Run `{}` once to link it before using `oak commit --push`.",
@@ -1068,15 +1067,10 @@ fn preflight_push_after_commit(work_tree: &Path, repo: &dyn Repository) -> Resul
         )));
     }
 
-    let has_token =
-        super::credentials::effective_token(&remote, repo.get_metadata(MetadataKey::ApiKey)?)
-            .is_some();
-    if !has_token {
-        return Err(OakError::Config(format!(
-            "No Oak credentials found for {remote}. Run `oak login -r {remote}` before using `oak commit --push`."
-        )));
-    }
-
+    // Authentication belongs to the same push path used by `oak push`.
+    // A configured remote may intentionally allow anonymous publication (e.g.
+    // loopback `oak serve`). Rejected publication retains the local checkpoint
+    // and returns the existing push-phase failure receipt for retry.
     Ok(())
 }
 
