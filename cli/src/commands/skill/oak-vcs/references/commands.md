@@ -210,6 +210,25 @@ Send feedback to the Oak team. Non-interactive callers must pass `-m` or
 `feature-request` alias, optional attribution flags, and submit JSON
 `{"id", "ref", "status"}` remain unchanged.
 
+### oak feedback list / oak feedback show ITEM
+
+Read the platform-admin feedback queue with reporter metadata omitted.
+`list --status nonterminal --limit 50 --json` returns one bounded page;
+use its `recommended_next_commands` or pass `--cursor` for the next page.
+`--status all` includes terminal tickets; an exact lifecycle status filters
+to that state. Limits are 1–100. `show fb-165 --json` reads one report directly.
+Both commands accept `--remote` and `--json` before or after the subcommand;
+the child remote wins. Credentials follow the same isolation as link/unlink.
+
+Responses identify `platform_admin` scope and `live_keyset` consistency:
+new insertions do not shift page offsets, but status edits may change
+membership. This is not a snapshot or an incremental change feed;
+`updated_since` is intentionally unsupported. Contact/identity and internal
+metadata are omitted; authored report text can still contain private data.
+An old-server or unauthorized 404 is explicit and never falls back to the
+unbounded export. This requires the server inventory API to be deployed;
+releasing the CLI alone does not activate it.
+
 ### oak feedback link ITEM / oak feedback unlink ITEM
 
 Admin-only manual links between a feedback item and a branch or commit.

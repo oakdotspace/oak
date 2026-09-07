@@ -1207,6 +1207,28 @@ enum CiCommands {
 
 #[derive(Subcommand)]
 enum FeedbackCommands {
+    /// Read a bounded platform-admin work queue (reporter metadata omitted).
+    List {
+        #[arg(long, default_value = "nonterminal")]
+        status: String,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=100))]
+        limit: u16,
+        /// Opaque next-page cursor returned by the preceding list response.
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read one feedback report, using fb-N, N, or a storage ID (admin-only).
+    Show {
+        item: String,
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Link a feedback item to the branch (or commit) that addresses it.
     ///
     /// Admin-only: the server answers everyone else with a quiet 404, which
@@ -1749,6 +1771,8 @@ fn command_outputs_structured(command: &Commands) -> bool {
                     Some(
                         FeedbackCommands::Link { json: true, .. }
                             | FeedbackCommands::Unlink { json: true, .. }
+                            | FeedbackCommands::List { json: true, .. }
+                            | FeedbackCommands::Show { json: true, .. }
                     )
                 )
         }
@@ -3234,6 +3258,39 @@ fn main() {
         // `--remote`/`--json` are combined from both positions, so
         // `oak feedback --json --remote X link fb-1` and
         // `oak feedback link fb-1 --json --remote X` are identical.
+        Commands::Feedback {
+            action:
+                Some(FeedbackCommands::List {
+                    status,
+                    limit,
+                    cursor,
+                    remote,
+                    json,
+                }),
+            remote: parent_remote,
+            json: parent_json,
+            ..
+        } => rt.block_on(commands::feedback::inventory::list(
+            &cwd,
+            status,
+            limit,
+            cursor,
+            remote.or(parent_remote),
+            json || parent_json,
+        )),
+
+        Commands::Feedback {
+            action: Some(FeedbackCommands::Show { item, remote, json }),
+            remote: parent_remote,
+            json: parent_json,
+            ..
+        } => rt.block_on(commands::feedback::inventory::show(
+            &cwd,
+            item,
+            remote.or(parent_remote),
+            json || parent_json,
+        )),
+
         Commands::Feedback {
             action:
                 Some(FeedbackCommands::Link {

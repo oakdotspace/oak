@@ -55,6 +55,8 @@ use serde::{Deserialize, Serialize};
 use super::credentials::{effective_token, get_token_for_server, preferred_author_name};
 use crate::output;
 
+pub mod inventory;
+
 const DEFAULT_REMOTE: &str = "https://oak.space";
 const EMAIL_UNSET_NOTE: &str = "(not set — pass --email or set OAK_EMAIL)";
 

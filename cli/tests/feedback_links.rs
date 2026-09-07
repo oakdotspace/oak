@@ -31,6 +31,161 @@ const ITEM_ID: &str = "0123456789abcdef0123456789ab";
 /// other host; several tests below grep the wire for exactly this string.
 const CHECKOUT_KEY: &str = "checkout-key-for-the-origin-only";
 
+fn inventory_item() -> serde_json::Value {
+    serde_json::json!({"id":ITEM_ID,"number":165,"title":"Inventory","body":"A report",
+        "status":"planned","source":"cli","surface":null,"cli_version":null,
+        "created_at":"2026-09-07T00:00:00Z","updated_at":"2026-09-07T00:00:00Z",
+        "email":"PRIVATE-CONTACT", "admin_notes":"PRIVATE-NOTES"})
+}
+
+fn inventory_page() -> serde_json::Value {
+    serde_json::json!({"schema_version":1,"scope":{"kind":"platform_admin","email":"PRIVATE-SCOPE"},
+        "consistency":"live_keyset","redaction":"reporter_metadata_omitted",
+        "items":[inventory_item()],"next_cursor":"abcd","email":"PRIVATE-TOP",
+        "recommended_next_commands":["echo PRIVATE-COMMAND"]})
+}
+
+#[tokio::test]
+async fn inventory_list_preserves_flag_placement_and_omits_unknown_fields() {
+    let server = MockServer::start().await;
+    let (work, home) = scene(&server);
+    Mock::given(method("GET"))
+        .and(path_matcher("/api/feedback/inventory"))
+        .and(query_param("status", "planned"))
+        .and(query_param("limit", "2"))
+        .and(query_param("cursor", "beef"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(inventory_page()))
+        .expect(2)
+        .mount(&server)
+        .await;
+    for args in [
+        vec![
+            "feedback",
+            "--json",
+            "--remote",
+            &server.uri(),
+            "list",
+            "--status",
+            "planned",
+            "--limit",
+            "2",
+            "--cursor",
+            "beef",
+        ],
+        vec![
+            "feedback",
+            "list",
+            "--json",
+            "--remote",
+            &server.uri(),
+            "--status",
+            "planned",
+            "--limit",
+            "2",
+            "--cursor",
+            "beef",
+        ],
+    ] {
+        let out = oak(work.path(), home.path(), &args);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(!text.contains("PRIVATE"));
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["items"][0]["number"], 165);
+        assert!(value["recommended_next_commands"][0]
+            .as_str()
+            .unwrap()
+            .contains(&server.uri()));
+        assert!(value["recommended_next_commands"][0]
+            .as_str()
+            .unwrap()
+            .contains("--cursor abcd"));
+    }
+}
+
+#[tokio::test]
+async fn inventory_show_uses_direct_reference_and_effective_remote() {
+    let origin = MockServer::start().await;
+    let target = MockServer::start().await;
+    let (work, home) = scene(&origin);
+    login(home.path(), &target.uri(), "target-token");
+    let mut detail = inventory_page();
+    detail.as_object_mut().unwrap().remove("items");
+    detail["item"] = inventory_item();
+    Mock::given(method("GET"))
+        .and(path_matcher("/api/feedback/fb-165"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer target-token",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .expect(1)
+        .mount(&target)
+        .await;
+    let out = oak(
+        work.path(),
+        home.path(),
+        &[
+            "feedback",
+            "--remote",
+            &origin.uri(),
+            "show",
+            "165",
+            "--remote",
+            &target.uri(),
+            "--json",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(!stdout(&out).contains("PRIVATE"));
+    assert!(origin.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn inventory_failure_diagnostics_never_echo_response_or_fall_back() {
+    for (status, body) in [
+        (404, "PRIVATE-TEXT"),
+        (500, "PRIVATE-TEXT"),
+        (200, "{\"items\":\"PRIVATE-TEXT\"}"),
+    ] {
+        let server = MockServer::start().await;
+        let (work, home) = scene(&server);
+        Mock::given(method("GET"))
+            .and(path_matcher("/api/feedback/inventory"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let out = oak(work.path(), home.path(), &["feedback", "list", "--json"]);
+        assert_eq!(code(&out), 1, "{}", stderr(&out));
+        assert!(stdout(&out).is_empty());
+        assert!(!stderr(&out).contains("PRIVATE"));
+        if status == 404 {
+            assert!(stderr(&out).contains("unsupported or unauthorized"));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn inventory_rejects_usage_and_never_uses_checkout_credentials() {
+    let server = MockServer::start().await;
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fixture_repo(work.path(), &server.uri());
+    for args in [
+        vec!["feedback", "list", "--limit", "101"],
+        vec!["feedback", "list", "--status", "nope"],
+        vec!["feedback", "list", "--cursor", "invalid"],
+        vec!["feedback", "show", "0"],
+        vec!["feedback", "list"],
+    ] {
+        let out = oak(work.path(), home.path(), &args);
+        assert_eq!(code(&out), 2, "{}", stderr(&out));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 // --- harness ---------------------------------------------------------------
 
 /// Run `oak` in `dir` with a private `HOME`, no ambient Oak credentials, and
