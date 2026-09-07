@@ -115,7 +115,7 @@ fn present(
                     work_tree,
                     &base_files,
                     &changes,
-                    &source.worktree_blobs,
+                    BlobSource::Snapshot(&source.worktree_blobs),
                 )?;
                 // Predicted-conflict paths are excluded from the change set
                 // the tool saw; surface them here so the external-tool style
@@ -135,7 +135,7 @@ fn present(
             work_tree,
             &base_files,
             &changes,
-            &source.worktree_blobs,
+            BlobSource::Snapshot(&source.worktree_blobs),
         )?;
         activity.finish_and_clear();
         for line in rows {
@@ -161,7 +161,7 @@ fn present(
             work_tree,
             &base_files,
             &changes,
-            &source.worktree_blobs,
+            BlobSource::Snapshot(&source.worktree_blobs),
             options,
         )?;
         for path in &conflicts {
@@ -175,7 +175,7 @@ fn present(
         work_tree,
         &base_files,
         &changes,
-        &source.worktree_blobs,
+        BlobSource::Snapshot(&source.worktree_blobs),
         options,
     )?;
     // Predicted-conflict paths are excluded from a net-merge change set;
@@ -223,7 +223,7 @@ fn run_external_difftool(
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
-    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    worktree_blobs: BlobSource<'_>,
 ) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let old_root = temp.path().join("old");
@@ -879,7 +879,24 @@ pub(crate) fn render_stat(
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
 ) -> Result<Vec<String>> {
-    render_stat_with_worktree_blobs(repo, work_tree, head_files, changes, &HashMap::new())
+    render_worktree_stat_with_limit(repo, work_tree, head_files, changes, None)
+}
+
+pub(crate) fn render_worktree_stat_with_limit(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    changes: &[FileChange],
+    max_rows: Option<usize>,
+) -> Result<Vec<String>> {
+    render_stat_with_limit(
+        repo,
+        work_tree,
+        head_files,
+        changes,
+        max_rows,
+        BlobSource::Worktree,
+    )
 }
 
 fn render_stat_with_worktree_blobs(
@@ -887,18 +904,18 @@ fn render_stat_with_worktree_blobs(
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
-    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    worktree_blobs: BlobSource<'_>,
 ) -> Result<Vec<String>> {
     render_stat_with_limit(repo, work_tree, head_files, changes, None, worktree_blobs)
 }
 
-pub(crate) fn render_stat_with_limit(
+fn render_stat_with_limit(
     repo: &dyn Repository,
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
     max_rows: Option<usize>,
-    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    worktree_blobs: BlobSource<'_>,
 ) -> Result<Vec<String>> {
     let mut rows = Vec::with_capacity(changes.len() + 1);
     let (mut total_added, mut total_removed) = (0usize, 0usize);
@@ -979,7 +996,7 @@ fn print_changes(
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
-    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    worktree_blobs: BlobSource<'_>,
     options: RenderOptions,
 ) -> Result<()> {
     if io::stdout().is_terminal() {
@@ -1053,7 +1070,7 @@ pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange
             work_tree,
             &head_files,
             change,
-            &worktree_blobs,
+            BlobSource::Snapshot(&worktree_blobs),
             RenderOptions::default(),
         )?);
         formatted.push('\n');
@@ -1081,7 +1098,7 @@ pub(crate) fn render_change(
         work_tree,
         head_files,
         change,
-        &HashMap::new(),
+        BlobSource::Worktree,
         RenderOptions::default(),
     )
 }
@@ -1091,7 +1108,7 @@ fn render_change_with_options(
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
-    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    worktree_blobs: BlobSource<'_>,
     options: RenderOptions,
 ) -> Result<String> {
     let mut block = String::new();
@@ -1120,7 +1137,7 @@ fn stat_counts_for_change(
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
-    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    worktree_blobs: BlobSource<'_>,
 ) -> Result<StatCounts> {
     let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change, worktree_blobs)?;
     if oak_core::binary_or_oversize_notice(
@@ -1162,28 +1179,39 @@ fn stat_counts_for_change(
 /// blob cache where possible, owned otherwise.
 type DiffBytes<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
 
+/// Recorded comparisons use stored objects or bytes captured by their scan.
+/// Live mount/working-tree helpers explicitly opt into reading each current
+/// file, keeping stat memory bounded to one file instead of preloading a tree.
+#[derive(Clone, Copy)]
+enum BlobSource<'a> {
+    Snapshot(&'a HashMap<Hash, Vec<u8>>),
+    Worktree,
+}
+
 fn change_bytes<'a>(
     repo: &dyn Repository,
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
-    worktree_blobs: &'a HashMap<Hash, Vec<u8>>,
+    worktree_blobs: BlobSource<'a>,
 ) -> Result<DiffBytes<'a>> {
     let path = &change.path;
     let current_bytes = || -> Result<Cow<'a, [u8]>> {
+        let BlobSource::Snapshot(worktree_blobs) = worktree_blobs else {
+            return Ok(Cow::Owned(read_worktree_bytes(work_tree, path)?));
+        };
         if let Some(hash) = &change.new_blob_hash {
             if let Some(bytes) = worktree_blobs.get(hash) {
                 return Ok(Cow::Borrowed(bytes.as_slice()));
             }
-            // Committed post-image (endpoint diffs like `oak diff A B`):
-            // the new side lives in the object store, not the worktree.
-            // Worktree diffs never hit this — their ephemeral hashes are
-            // not stored — so the fall-through below still serves them.
-            if let Some(blob) = repo.get_blob(hash)? {
-                return Ok(Cow::Owned(blob.content));
-            }
+            // A recorded post-image must not be replaced with unrelated checkout
+            // bytes. Worktree callers explicitly supply their scanned bytes.
+            return Ok(Cow::Owned(read_blob_bytes(repo, hash)?));
         }
-        Ok(Cow::Owned(read_worktree_bytes(work_tree, path)?))
+        Err(OakError::IncompleteBlobData {
+            context: format!("diff post-image for {path}"),
+            missing: "recorded blob hash".to_string(),
+        })
     };
     match change.change_type {
         ChangeType::Added => Ok((Cow::Borrowed(&[]), current_bytes()?)),
@@ -1236,7 +1264,17 @@ fn old_bytes_for(
 }
 
 fn read_blob_bytes(repo: &dyn Repository, hash: &Hash) -> Result<Vec<u8>> {
-    Ok(repo.get_blob(hash)?.map(|b| b.content).unwrap_or_default())
+    // The canonical empty blob needs no stored payload; missing nonempty
+    // objects, however, are unavailable content, never an empty diff side.
+    if hash == &oak_core::hash_bytes(&[]) {
+        return Ok(Vec::new());
+    }
+    repo.get_blob(hash)?
+        .map(|b| b.content)
+        .ok_or_else(|| OakError::IncompleteBlobData {
+            context: "diff content".to_string(),
+            missing: hash.to_string(),
+        })
 }
 
 fn read_worktree_bytes(work_tree: &Path, rel: &str) -> Result<Vec<u8>> {
@@ -1261,7 +1299,7 @@ pub(crate) fn render_change_lines_with_context_and_text(
         work_tree,
         head_files,
         change,
-        &HashMap::new(),
+        BlobSource::Worktree,
         RenderOptions {
             context,
             word_diff: false,
@@ -1281,7 +1319,7 @@ fn render_change_lines_with_options(
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     change: &FileChange,
-    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    worktree_blobs: BlobSource<'_>,
     options: RenderOptions,
 ) -> Result<Vec<String>> {
     let path = &change.path;
@@ -1515,7 +1553,7 @@ pub(crate) fn build_entries(
         work_tree,
         head_files,
         changes,
-        &HashMap::new(),
+        BlobSource::Worktree,
         RenderOptions::default(),
     )
 }
@@ -1525,7 +1563,7 @@ fn build_entries_with_worktree_blobs(
     work_tree: &Path,
     head_files: &HashMap<&str, &ManifestEntry>,
     changes: &[FileChange],
-    worktree_blobs: &HashMap<Hash, Vec<u8>>,
+    worktree_blobs: BlobSource<'_>,
     options: RenderOptions,
 ) -> Result<Vec<FileEntry>> {
     let mut entries = Vec::with_capacity(changes.len());
@@ -2277,6 +2315,98 @@ mod tests {
     }
 
     #[test]
+    fn historical_missing_bytes_never_become_empty_or_worktree_content() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        fs::write(temp.path().join("tracked.txt"), "unrelated checkout\n").unwrap();
+        let missing = oak_core::hash_bytes(b"missing history\n");
+        for change_type in [
+            ChangeType::Added,
+            ChangeType::Deleted,
+            ChangeType::Modified,
+            ChangeType::Renamed,
+        ] {
+            let mut change = change("tracked.txt", None);
+            change.change_type = change_type;
+            change.old_blob_hash = (change_type != ChangeType::Added).then(|| missing.clone());
+            change.new_blob_hash = (change_type != ChangeType::Deleted).then(|| missing.clone());
+            let result = render_change_lines_with_options(
+                &repo,
+                temp.path(),
+                &HashMap::new(),
+                &change,
+                BlobSource::Snapshot(&HashMap::new()),
+                RenderOptions::default(),
+            );
+            assert!(
+                matches!(result, Err(OakError::IncompleteBlobData { .. })),
+                "historical {change_type:?} must report unavailable, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_blob_and_absent_sides_need_no_stored_payload() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        fs::write(temp.path().join("tracked.txt"), "unrelated checkout\n").unwrap();
+        for change_type in [ChangeType::Added, ChangeType::Deleted, ChangeType::Renamed] {
+            let mut change = change("tracked.txt", Some("old.txt"));
+            change.change_type = change_type;
+            change.old_blob_hash =
+                (change_type != ChangeType::Added).then(|| oak_core::hash_bytes(&[]));
+            change.new_blob_hash =
+                (change_type != ChangeType::Deleted).then(|| oak_core::hash_bytes(&[]));
+            let blobs = HashMap::new();
+            let (old, new) = change_bytes(
+                &repo,
+                temp.path(),
+                &HashMap::new(),
+                &change,
+                BlobSource::Snapshot(&blobs),
+            )
+            .unwrap();
+            assert!(old.is_empty() && new.is_empty());
+        }
+    }
+
+    #[test]
+    fn worktree_only_helpers_explicitly_read_current_content() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        fs::write(temp.path().join("tracked.txt"), "current checkout\n").unwrap();
+        let mut change = change("tracked.txt", None);
+        change.old_blob_hash = Some(repo.put_blob(b"old\n".to_vec()).unwrap());
+        change.new_blob_hash = Some(oak_core::hash_bytes(b"current checkout\n"));
+        let files = HashMap::new();
+        assert!(render_change(&repo, temp.path(), &files, &change)
+            .unwrap()
+            .contains("+current checkout"));
+        assert!(render_change_lines_with_context_and_text(
+            &repo,
+            temp.path(),
+            &files,
+            &change,
+            3,
+            false
+        )
+        .unwrap()
+        .iter()
+        .any(|l| l == "+current checkout"));
+        assert!(
+            build_entries(&repo, temp.path(), &files, std::slice::from_ref(&change)).unwrap()[0]
+                .lines
+                .iter()
+                .any(|l| l == "+current checkout")
+        );
+        assert!(
+            render_worktree_stat_with_limit(&repo, temp.path(), &files, &[change], Some(5))
+                .unwrap()[0]
+                .contains("+1 -1")
+        );
+    }
+
+    #[test]
     fn render_change_uses_ephemeral_worktree_bytes_without_rereading_disk() {
         let temp = TempDir::new().unwrap();
         let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
@@ -2299,7 +2429,7 @@ mod tests {
             temp.path(),
             &HashMap::new(),
             &change,
-            &worktree_blobs,
+            BlobSource::Snapshot(&worktree_blobs),
             RenderOptions::default(),
         )
         .unwrap();

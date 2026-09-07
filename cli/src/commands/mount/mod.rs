@@ -457,13 +457,12 @@ pub fn diff(
         return super::diff::run_tui_entries(entries, &cfg.virtual_branch);
     }
     if !print {
-        for line in super::diff::render_stat_with_limit(
+        for line in super::diff::render_worktree_stat_with_limit(
             &cache,
             &cfg.mount_point,
             &head_files,
             &changes,
             Some(5),
-            &HashMap::new(),
         )? {
             output::print_line(&line);
         }

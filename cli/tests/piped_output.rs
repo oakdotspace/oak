@@ -982,6 +982,52 @@ fn diff_between_two_commits_prints_hunks_checkout_free() {
 }
 
 #[test]
+fn historical_diff_reports_missing_old_and_new_content_without_checkout_substitution() {
+    for missing_content in [
+        b"alpha\nbeta\n".as_slice(),
+        b"alpha\nBETA\ngamma\n".as_slice(),
+    ] {
+        let (temp, first, second) = endpoint_fixture_repo();
+        let conn = rusqlite::Connection::open(temp.path().join(".oak/oak.db")).unwrap();
+        let missing = oak_core::hash_bytes(missing_content);
+        assert_eq!(
+            conn.execute("DELETE FROM blobs WHERE hash = ?1", [missing.as_str()])
+                .unwrap(),
+            1
+        );
+        drop(conn);
+        std::fs::write(temp.path().join("base.txt"), "unrelated checkout\n").unwrap();
+        for flags in [
+            vec!["--print"],
+            vec!["--stat"],
+            vec![],
+            vec!["--print", "--exit-code"],
+        ] {
+            let mut args = vec!["diff", &first, &second];
+            args.extend(flags);
+            let out = oak(temp.path(), &args);
+            assert!(
+                !out.status.success(),
+                "missing historical object must fail: {}",
+                stdout(&out)
+            );
+            assert!(
+                stderr(&out).contains("Incomplete blob data"),
+                "{}",
+                stderr(&out)
+            );
+            assert!(stderr(&out).contains(missing.as_str()), "{}", stderr(&out));
+            assert!(!stdout(&out).contains("unrelated checkout"));
+            assert!(
+                !stdout(&out).contains("@@"),
+                "must not invent a partial patch: {}",
+                stdout(&out)
+            );
+        }
+    }
+}
+
+#[test]
 fn diff_single_branch_defaults_to_contribution_and_stat_fallback_is_self_describing() {
     let (temp, _, _) = endpoint_fixture_repo();
     let out = oak(temp.path(), &["diff", "feature"]);
