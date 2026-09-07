@@ -41,7 +41,9 @@ oak ci wait RUN_ID [RUN_ID...]     # wait read-only for exact runs; add --commit
                                    # (exit 0 success, 1 failure/no runs, 3 still running)
 oak ci runs [--limit N]            # list recent CI runs (id, branch, commit, status, duration)
 oak ci logs <run-id>               # a run's step-by-step logs
-oak ci rerun <run-id>              # re-dispatch a run at the same commit (infra flakes); prints the new run id
+oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --json
+                                   # exact-head ordinary CI; requires ordinary_trigger_v1; reuse key and full request on retry
+oak ci rerun <run-id>              # legacy rerun; reports all IDs, but older servers may use current branch head
 ```
 
 Branches are flat: every branch parents directly onto `main` (you can't stack

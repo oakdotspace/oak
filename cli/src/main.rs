@@ -1120,6 +1120,24 @@ enum AgentCommands {
 
 #[derive(Subcommand)]
 enum CiCommands {
+    /// Atomically trigger ordinary CI at an exact head with a durable retry key.
+    /// Requires server ordinary_trigger_v1 support; never falls back to legacy dispatch.
+    Trigger {
+        /// Full lowercase expected commit hash (never inferred from a moving head).
+        #[arg(long, value_name = "HASH")]
+        expected_commit: String,
+        /// Stable key for this request; reuse unchanged when retrying.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Branch to compare atomically (defaults to current branch).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Ordinary workflow file stem; omitted selects all ordinary workflows.
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// List recent CI runs for this repo (newest first).
     Runs {
         /// Maximum number of runs to show.
@@ -1192,9 +1210,9 @@ enum CiCommands {
         json: bool,
     },
 
-    /// Re-dispatch a run's workflow at the same branch/commit (event
-    /// `manual`) — for runs that failed for infra reasons rather than code.
-    /// Prints the new run's id.
+    /// Request a legacy manual rerun. Older servers may use the current
+    /// branch head; this is not exact-commit or idempotent dispatch.
+    /// Reports every returned run id.
     Rerun {
         /// Run id to re-run (from `oak ci runs` / `oak ci status`).
         run_id: u64,
@@ -1796,7 +1814,8 @@ fn command_outputs_structured(command: &Commands) -> bool {
         } => *json,
         Commands::Ci { action } => matches!(
             action,
-            CiCommands::Runs { json: true, .. }
+            CiCommands::Trigger { json: true, .. }
+                | CiCommands::Runs { json: true, .. }
                 | CiCommands::Status { json: true, .. }
                 | CiCommands::Wait { json: true, .. }
                 | CiCommands::Logs { json: true, .. }
@@ -1862,7 +1881,8 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         Commands::Merge { json: true, .. } => true,
         Commands::Ci { action } => matches!(
             action,
-            CiCommands::Runs { json: true, .. }
+            CiCommands::Trigger { json: true, .. }
+                | CiCommands::Runs { json: true, .. }
                 | CiCommands::Status { json: true, .. }
                 | CiCommands::Wait { json: true, .. }
                 | CiCommands::Logs { json: true, .. }
@@ -3134,6 +3154,20 @@ fn main() {
         Commands::Archive { output } => commands::archive::run(&cwd, output.as_deref()),
 
         Commands::Ci { action } => match action {
+            CiCommands::Trigger {
+                expected_commit,
+                idempotency_key,
+                branch,
+                workflow,
+                json,
+            } => rt.block_on(commands::ci::trigger(
+                &cwd,
+                branch.as_deref(),
+                &expected_commit,
+                &idempotency_key,
+                workflow.as_deref(),
+                json,
+            )),
             CiCommands::Runs { limit, json } => rt.block_on(commands::ci::runs(&cwd, limit, json)),
             CiCommands::Status { json, run, commit } => match rt.block_on(
                 commands::ci::status_with_run(&cwd, json, run, commit.as_deref()),
@@ -3841,7 +3875,7 @@ fn print_help() {
     );
     print_cmd(
         "ci",
-        "runs|status|wait|logs|rerun [--json]",
+        "runs|status|wait|logs|trigger|rerun [--json]",
         "Inspect and re-run server CI (the merge gate)",
         BLUE,
     );
@@ -3849,7 +3883,11 @@ fn print_help() {
     print_sub("status", "CI state for the current branch head");
     print_sub("wait RUN_ID...", "Wait for exact runs to finish");
     print_sub("logs RUN_ID", "Show a run's step logs");
-    print_sub("rerun RUN_ID", "Re-dispatch a run (infra flakes)");
+    print_sub(
+        "trigger --expected-commit HASH --idempotency-key KEY",
+        "Exact-head ordinary CI (capability required)",
+    );
+    print_sub("rerun RUN_ID", "Legacy rerun; commit is not guaranteed");
 
     // Mount (built on macOS, Linux, and Windows). Always advertised — `oak
     // mount` is no longer behind the `mount` feature flag.

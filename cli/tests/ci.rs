@@ -12,6 +12,306 @@ use oak_core::{Branch, MetadataKey, Repository, SqliteRepository};
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+async fn ci_command(dir: &Path, args: &[&str]) -> std::process::Output {
+    let dir = dir.to_owned();
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .current_dir(dir)
+            .arg("ci")
+            .args(args)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ci_trigger_uses_exact_capability_and_returns_all_receipt_ids() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let (_, head) = fixture_repo(temp.path(), &server.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/capabilities"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"ordinary_trigger_v1":1})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/api/oak/oak/ci/trigger"))
+        .and(body_partial_json(serde_json::json!({"protocol":"ordinary_trigger_v1","branch":"tester-ci","expected_commit":head,"idempotency_key":"review-1","workflow":"ci"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"protocol":"ordinary_trigger_v1","branch":"tester-ci","commit_hash":head,"run_ids":[910,911],"replayed":false})))
+        .expect(1).mount(&server).await;
+    let output = ci_command(
+        temp.path(),
+        &[
+            "trigger",
+            "--expected-commit",
+            &head,
+            "--idempotency-key",
+            "review-1",
+            "--workflow",
+            "ci",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["run_ids"], serde_json::json!([910, 911]));
+    assert_eq!(receipt["commit_hash"], head);
+    assert_eq!(receipt["branch"], "tester-ci");
+    assert_eq!(receipt["replayed"], false);
+}
+
+#[tokio::test]
+async fn ci_trigger_unsupported_capability_never_posts() {
+    for response in [
+        ResponseTemplate::new(404),
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"ordinary_trigger_v1":2})),
+        ResponseTemplate::new(200).set_body_string("invalid"),
+        ResponseTemplate::new(200).set_body_string("x".repeat(1024 * 1024 + 1)),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/ci/capabilities"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let api = oak_cli::commands::ci::CiClient {
+            remote: server.uri(),
+            owner: "oak".into(),
+            repo: "oak".into(),
+            token: None,
+        };
+        assert!(api
+            .trigger_exact("main", &"a".repeat(64), "stable", None)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn ci_trigger_replay_and_rejections_never_retry_or_downgrade() {
+    let head = "a".repeat(64);
+    for status in [200, 409, 412, 503] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/ci/capabilities"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ordinary_trigger_v1":1})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/api/oak/oak/ci/trigger")).and(body_partial_json(serde_json::json!({"expected_commit":head,"idempotency_key":"stable"}))).respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({"protocol":"ordinary_trigger_v1","branch":"main","commit_hash":head,"run_ids":[12],"replayed":true}))).expect(1).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/ci/runs"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let api = oak_cli::commands::ci::CiClient {
+            remote: server.uri(),
+            owner: "oak".into(),
+            repo: "oak".into(),
+            token: None,
+        };
+        let result = api.trigger_exact("main", &head, "stable", None).await;
+        if status == 200 {
+            assert!(result.unwrap().replayed);
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(&status.to_string()), "{error}");
+            assert!(error.contains("same idempotency key"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn ci_trigger_malformed_receipt_is_uncertain_not_success() {
+    let head = "a".repeat(64);
+    let valid = serde_json::json!({"protocol":"ordinary_trigger_v1","branch":"main","commit_hash":head,"run_ids":[12],"replayed":false});
+    for (field, bad) in [
+        ("protocol", serde_json::json!("v2")),
+        ("branch", serde_json::json!("other")),
+        ("commit_hash", serde_json::json!("b".repeat(64))),
+        ("run_ids", serde_json::json!([])),
+        ("run_ids", serde_json::json!([0])),
+        ("run_ids", serde_json::json!([12, 12])),
+        ("replayed", serde_json::Value::Null),
+    ] {
+        let server = MockServer::start().await;
+        let mut receipt = valid.clone();
+        receipt[field] = bad;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ordinary_trigger_v1":1})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/ci/trigger"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = oak_cli::commands::ci::CiClient {
+            remote: server.uri(),
+            owner: "oak".into(),
+            repo: "oak".into(),
+            token: None,
+        };
+        let error = api
+            .trigger_exact("main", &head, "stable", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("same idempotency key"), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ci_rerun_preserves_every_id_without_claiming_requested_commit_was_verified() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    fixture_repo(temp.path(), &server.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/153"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+            153,
+            "main",
+            "aabbcc",
+            "completed",
+            Some("failure"),
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/ci/runs"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"run_ids":[910,911]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    oak_cli::output::begin_capture();
+    let result = oak_cli::commands::ci::rerun(temp.path(), 153, true).await;
+    let output = oak_cli::output::end_capture();
+    result.unwrap();
+    let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["run_ids"], serde_json::json!([910, 911]));
+    assert_eq!(value["run"]["id"], 910);
+    assert_eq!(value["requested_commit"], "aabbcc");
+    assert_eq!(value["requested_commit_confirmed"], false);
+    assert!(!output.contains("logs 0"));
+}
+
+#[tokio::test]
+async fn ci_rerun_invalid_receipts_never_report_run_zero_or_retry() {
+    for receipt in [
+        serde_json::json!({}),
+        serde_json::json!({"run_ids":[]}),
+        serde_json::json!({"id":0}),
+        serde_json::json!({"run_ids":[910,910]}),
+        serde_json::json!({"id":12,"run_ids":[910]}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/ci/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = oak_cli::commands::ci::CiClient {
+            remote: server.uri(),
+            owner: "oak".into(),
+            repo: "oak".into(),
+            token: None,
+        };
+        match api.dispatch_run("ci", "main", "aabbcc").await {
+            Ok(_) => panic!("invalid receipt accepted"),
+            Err(error) => assert!(error.to_string().contains("inspect oak ci runs")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn ci_rerun_source_identity_mismatch_never_posts() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    fixture_repo(temp.path(), &server.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/153"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+            999,
+            "main",
+            "aabbcc",
+            "completed",
+            Some("failure"),
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    assert!(oak_cli::commands::ci::rerun(temp.path(), 153, false)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn ci_trigger_error_json_and_post_response_budget_are_truthful() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let (_, head) = fixture_repo(temp.path(), &server.uri());
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"ordinary_trigger_v1":1})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/ci/trigger"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(1024 * 1024 + 1)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = ci_command(
+        temp.path(),
+        &[
+            "trigger",
+            "--expected-commit",
+            &head,
+            "--idempotency-key",
+            "unchanged",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(!output.status.success());
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(payload.to_string().contains("same idempotency key"));
+    assert!(payload.get("run_ids").is_none());
+}
+
 fn assert_native_ci_build_budget(workflow: &str) {
     let cache = workflow
         .split("    cache:\n")

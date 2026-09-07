@@ -41,6 +41,46 @@ pub const DEFAULT_RUNS_LIMIT: usize = 20;
 /// always near the top of the reverse-chronological list.
 const STATUS_SCAN_LIMIT: usize = 50;
 
+const CI_MUTATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const CI_RECEIPT_MAX_BYTES: usize = 1024 * 1024;
+
+async fn bounded_ci_body(mut response: reqwest::Response) -> Result<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?
+    {
+        if chunk.len() > CI_RECEIPT_MAX_BYTES.saturating_sub(bytes.len()) {
+            return Err(OakError::Server(
+                "CI response exceeds the 1 MiB receipt budget".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| OakError::Server("CI response is not UTF-8".into()))
+}
+
+fn valid_run_ids(ids: &[u64]) -> bool {
+    !ids.is_empty()
+        && ids.iter().all(|id| *id > 0 && *id <= i64::MAX as u64)
+        && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len()
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TriggerReceipt {
+    pub protocol: String,
+    pub branch: String,
+    pub commit_hash: String,
+    pub run_ids: Vec<u64>,
+    pub replayed: bool,
+}
+
+pub struct CiDispatchReceipt {
+    pub run: CiRun,
+    pub run_ids: Vec<u64>,
+}
+
 // ---------------------------------------------------------------------------
 // Response types — parsed leniently (every field defaulted, unknown fields
 // preserved via `extra`) per the append-only schema policy, and re-serialized
@@ -297,6 +337,81 @@ pub struct CiClient {
 }
 
 impl CiClient {
+    /// Ordinary CI only: capability discovery cannot fall back to a mutation
+    /// whose exact-head/idempotency semantics have not been advertised.
+    pub async fn trigger_exact(
+        &self,
+        branch: &str,
+        expected_commit: &str,
+        key: &str,
+        workflow: Option<&str>,
+    ) -> Result<TriggerReceipt> {
+        if expected_commit.len() != 64
+            || !expected_commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || key.is_empty()
+            || key.len() > 128
+            || !key.bytes().all(|b| b.is_ascii_graphic())
+            || branch.is_empty()
+            || branch.len() > 255
+            || branch.chars().any(char::is_control)
+            || workflow.is_some_and(|w| {
+                w.is_empty() || w.len() > 255 || w.contains('/') || w.chars().any(char::is_control)
+            })
+        {
+            return Err(OakError::InvalidArgument("Expected a full lowercase commit hash, a 1–128 non-space ASCII idempotency key, and valid branch/workflow names".into()));
+        }
+        let base = self.runs_url();
+        let base = base.strip_suffix("/runs").expect("runs URL suffix");
+        let http = crate::http::api_client();
+        let response = self
+            .authed(http.get(format!("{base}/capabilities")))
+            .timeout(CI_MUTATION_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| {
+                OakError::Http(format!("CI capability request failed before dispatch: {e}"))
+            })?;
+        let status = response.status();
+        let body = bounded_ci_body(response).await?;
+        if !status.is_success() {
+            return Err(OakError::Server(format!("ordinary_trigger_v1 is unavailable (HTTP {status}); no CI request was dispatched. Check server support and repository write access. {}",body.chars().take(500).collect::<String>())));
+        }
+        let capabilities: serde_json::Value = serde_json::from_str(&body).map_err(|_| {
+            OakError::Server("Invalid CI capability response; no CI request was dispatched".into())
+        })?;
+        if capabilities
+            .get("ordinary_trigger_v1")
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+        {
+            return Err(OakError::Server("Server does not advertise ordinary_trigger_v1; no CI request was dispatched. Upgrade the server before using oak ci trigger".into()));
+        }
+        let ambiguity = |error: OakError| {
+            OakError::Server(format!("CI trigger outcome could not be confirmed: {error}. Retry the identical request with the same idempotency key; do not generate a new key"))
+        };
+        let response = self.authed(http.post(format!("{base}/trigger"))).timeout(CI_MUTATION_TIMEOUT).json(&serde_json::json!({
+            "protocol":"ordinary_trigger_v1", "branch":branch,"expected_commit":expected_commit,"idempotency_key":key,"workflow":workflow
+        })).send().await.map_err(|e| ambiguity(OakError::Http(e.to_string())))?;
+        let status = response.status();
+        let body = bounded_ci_body(response).await.map_err(ambiguity)?;
+        if !status.is_success() {
+            return Err(OakError::Server(format!("CI trigger rejected (HTTP {status}): {}. A 412 requires reviewing the moved head; a 409 means the key belongs to a different request. For transient/uncertain outcomes retry the identical request with the same idempotency key",body.chars().take(500).collect::<String>())));
+        }
+        let receipt: TriggerReceipt = serde_json::from_str(&body)
+            .map_err(|e| ambiguity(OakError::Server(format!("invalid receipt: {e}"))))?;
+        if receipt.protocol != "ordinary_trigger_v1"
+            || receipt.branch != branch
+            || receipt.commit_hash != expected_commit
+            || !valid_run_ids(&receipt.run_ids)
+        {
+            return Err(ambiguity(OakError::Server(
+                "CI receipt identity or run IDs do not match the request".into(),
+            )));
+        }
+        Ok(receipt)
+    }
     /// Resolve remote/owner/repo/token from the repo at `path`, using the
     /// same precedence as push/merge: `OAK_API_KEY` → repo `ApiKey` metadata
     /// → the stored login for the remote.
@@ -414,12 +529,23 @@ impl CiClient {
     }
 
     /// `POST /ci/runs` — dispatch a manual run of `workflow` at
-    /// `branch`/`commit`. Returns whatever the server tells us about the new
-    /// run (parsed leniently — `{"id": …}` or a full run object both work).
+    /// requested `branch`/`commit`. Legacy servers can ignore commit and use
+    /// the branch head; an ID-only receipt is not proof of an exact commit.
     pub async fn dispatch_run(&self, workflow: &str, branch: &str, commit: &str) -> Result<CiRun> {
+        Ok(self.dispatch_runs(workflow, branch, commit).await?.run)
+    }
+
+    /// Full legacy dispatch receipt, including every returned run ID.
+    pub async fn dispatch_runs(
+        &self,
+        workflow: &str,
+        branch: &str,
+        commit: &str,
+    ) -> Result<CiDispatchReceipt> {
         let client = crate::http::api_client();
         let req = self
             .authed(client.post(self.runs_url()))
+            .timeout(CI_MUTATION_TIMEOUT)
             .json(&serde_json::json!({
                 "workflow": workflow,
                 "branch": branch,
@@ -429,37 +555,46 @@ impl CiClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| OakError::Http(format!("CI dispatch request failed: {e}")))?;
-        if !resp.status().is_success() {
+            .map_err(|e| OakError::Http(format!("CI rerun outcome is unconfirmed: {e}; inspect oak ci runs before dispatching again")))?;
+        let status = resp.status();
+        let body = bounded_ci_body(resp).await.map_err(|error| OakError::Server(format!("CI rerun outcome is unconfirmed: {error}; inspect oak ci runs before dispatching again")))?;
+        if !status.is_success() {
             return Err(OakError::Server(format!(
-                "could not dispatch CI run: {}",
-                crate::http::error_text(resp).await
+                "could not dispatch CI run (HTTP {status}): {}",
+                body.chars().take(500).collect::<String>()
             )));
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
-        let value: serde_json::Value = parse_json_lenient(&body)?;
-        let mut run: CiRun = serde_json::from_value(value.clone()).map_err(|error| {
-            OakError::Server(format!(
-                "could not parse the CI dispatch response as JSON: {error}"
-            ))
-        })?;
+        let uncertain = |message: String| {
+            OakError::Server(format!("CI rerun was accepted but its receipt is invalid: {message}; inspect oak ci runs before dispatching again"))
+        };
+        let value: serde_json::Value =
+            parse_json_lenient(&body).map_err(|error| uncertain(error.to_string()))?;
+        let run_ids = match value.get("run_ids") {
+            Some(ids) => serde_json::from_value::<Vec<u64>>(ids.clone())
+                .map_err(|e| uncertain(e.to_string()))?,
+            None => vec![value
+                .get("id")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| uncertain("no run IDs".into()))?],
+        };
+        if !valid_run_ids(&run_ids)
+            || value
+                .get("id")
+                .is_some_and(|id| id.as_u64() != run_ids.first().copied())
+        {
+            return Err(uncertain(
+                "empty, invalid, duplicate, or inconsistent run IDs".into(),
+            ));
+        }
+        let mut run: CiRun =
+            serde_json::from_value(value.clone()).map_err(|error| uncertain(error.to_string()))?;
         // oak.space returns the ids created by a manual trigger as
         // `{ "run_ids": [...] }`, while older/self-hosted servers returned
         // `{ "id": ... }` (or a complete run). Preserve both wire shapes.
-        // A workflow-filtered rerun creates one run, so its first id is the
-        // authoritative handle the caller can immediately follow.
-        if run.id == 0 {
-            run.id = value
-                .get("run_ids")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|ids| ids.first())
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-        }
-        Ok(run)
+        // Keep the legacy `run` field as the first actual handle, but do not
+        // discard additional IDs or fabricate requested branch/commit fields.
+        run.id = run_ids[0];
+        Ok(CiDispatchReceipt { run, run_ids })
     }
 
     /// The most recent run for `commit`, if any. The list endpoint has no
@@ -515,6 +650,10 @@ struct RerunJson<'a> {
     schema_version: u32,
     rerun_of: u64,
     run: &'a CiRun,
+    run_ids: &'a [u64],
+    requested_branch: &'a str,
+    requested_commit: &'a str,
+    requested_commit_confirmed: bool,
     recommended_next_commands: Vec<String>,
 }
 
@@ -542,6 +681,55 @@ struct WaitJson<'a> {
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
+
+pub async fn trigger(
+    path: &Path,
+    branch: Option<&str>,
+    expected_commit: &str,
+    key: &str,
+    workflow: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let api = CiClient::from_open_repo(repo.as_ref())?;
+    let branch = match branch {
+        Some(branch) => branch.to_owned(),
+        None => repo.get_current_branch_name()?.ok_or_else(|| {
+            OakError::InvalidArgument("No current branch; supply --branch".into())
+        })?,
+    };
+    let receipt = api
+        .trigger_exact(&branch, expected_commit, key, workflow)
+        .await?;
+    let ids = receipt
+        .run_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let follow = format!("oak ci wait {ids} --commit {} --json", receipt.commit_hash);
+    if json {
+        let mut value =
+            serde_json::to_value(&receipt).map_err(|e| OakError::Server(e.to_string()))?;
+        value["schema_version"] = serde_json::json!(SCHEMA_VERSION);
+        value["recommended_next_commands"] = serde_json::json!([follow]);
+        output::print_json(&value)
+    } else {
+        output::success(&format!(
+            "{} CI runs {ids} at {}@{}",
+            if receipt.replayed {
+                "Replayed receipt for"
+            } else {
+                "Created"
+            },
+            receipt.branch,
+            receipt.commit_hash
+        ));
+        output::info(&follow);
+        Ok(())
+    }
+}
 
 /// `oak ci runs [--limit N] [--json]` — recent runs for this repo.
 pub async fn runs(path: &Path, limit: usize, json: bool) -> Result<()> {
@@ -826,44 +1014,59 @@ pub async fn logs_with_options(
 }
 
 /// `oak ci rerun <run-id> [--json]` — re-dispatch a run's workflow at the
-/// same branch/commit (event `manual`) and report the new run's id.
+/// requested branch/commit (event `manual`) and report all actual run IDs.
+/// Legacy servers may use the current branch head instead of that commit.
 pub async fn rerun(path: &Path, run_id: u64, json: bool) -> Result<()> {
     let api = CiClient::from_repo(path)?;
     let old = api.get_run(run_id).await?;
-    let new_run = api
-        .dispatch_run(&old.workflow_name, &old.branch, &old.commit_hash)
+    if run_id == 0
+        || old.id != run_id
+        || old.workflow_name.is_empty()
+        || old.branch.is_empty()
+        || old.commit_hash.is_empty()
+    {
+        return Err(OakError::Server(
+            "CI source run identity/workflow is missing or mismatched; no rerun dispatched".into(),
+        ));
+    }
+    let receipt = api
+        .dispatch_runs(&old.workflow_name, &old.branch, &old.commit_hash)
         .await?;
+    let new_run = &receipt.run;
+    let requested_commit_confirmed = receipt.run_ids.len() == 1
+        && new_run.branch == old.branch
+        && new_run.commit_hash == old.commit_hash;
+    let mut recommended_next_commands = vec!["oak ci status".to_string()];
+    recommended_next_commands.extend(receipt.run_ids.iter().map(|id| format!("oak ci logs {id}")));
 
     if json {
         return output::print_json(&RerunJson {
             schema_version: SCHEMA_VERSION,
             rerun_of: run_id,
-            run: &new_run,
-            recommended_next_commands: vec![
-                "oak ci status".to_string(),
-                format!("oak ci logs {}", new_run.id),
-            ],
+            run: new_run,
+            run_ids: &receipt.run_ids,
+            requested_branch: &old.branch,
+            requested_commit: &old.commit_hash,
+            requested_commit_confirmed,
+            recommended_next_commands,
         });
     }
 
-    if new_run.id > 0 {
-        output::success(&format!(
-            "Dispatched run #{} (re-run of #{run_id}, workflow '{}' at {}@{})",
-            new_run.id,
-            old.workflow_name,
-            old.branch,
-            &old.commit_hash[..old.commit_hash.len().min(12)],
-        ));
-        output::info(&format!(
-            "Follow it with `oak ci status` or `oak ci logs {}`.",
-            new_run.id
-        ));
-    } else {
-        // The server accepted the dispatch but the response shape carried no
-        // id we recognize — still a success, just less specific.
-        output::success(&format!(
-            "Dispatched a re-run of #{run_id} — see `oak ci runs` for the new run."
-        ));
+    output::success(&format!(
+        "Dispatched runs {} (requested re-run of #{run_id}, workflow '{}')",
+        receipt
+            .run_ids
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        old.workflow_name
+    ));
+    if !requested_commit_confirmed {
+        output::warning("The legacy server receipt does not confirm the requested commit; it may have used the current branch head. Inspect the returned runs before relying on them.");
+    }
+    for command in recommended_next_commands {
+        output::info(&command);
     }
     Ok(())
 }

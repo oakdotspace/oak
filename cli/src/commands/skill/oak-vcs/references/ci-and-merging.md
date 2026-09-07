@@ -40,7 +40,8 @@ oak ci runs [--limit N]   # recent runs: id, branch, commit, status, duration
 oak ci logs RUN_ID        # step-by-step logs for a run
 oak ci logs RUN_ID --summary --json # metadata only, no logs or script bodies
 oak ci logs RUN_ID --failed --max-bytes 65536 --json # failed steps with bounded log text
-oak ci rerun RUN_ID       # re-dispatch at the same branch/commit; prints new run id
+oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --json
+oak ci rerun RUN_ID       # legacy request; returns IDs, not an exact-commit guarantee
 ```
 
 All take `--json`.
@@ -73,9 +74,32 @@ commit. Use `--timeout SECONDS` to bound all polling and response I/O; retry
 commands retain the supplied `--commit` fence. `--timeout 0` is a one-shot
 probe whose single request has a one-second I/O ceiling.
 
-`oak ci rerun` is for **infra flakes** — a run that failed for reasons
-unrelated to the code. If the code is wrong, fix it and push; a new head gets
-a new run.
+`oak ci trigger` requires the server's exact `ordinary_trigger_v1` capability.
+It never falls back to legacy dispatch. Supply a full lowercase commit hash and
+a stable 1–128 non-space ASCII key; keep the key **and the entire request**
+unchanged on retry. `--branch` defaults to the current branch, so durable agent
+workflows should pass it explicitly. Optional `--workflow STEM` narrows selection;
+omitted selects all ordinary workflows. Protected deployment workflows are excluded
+server-side; this command does not issue release authorizations.
+
+The server compares the expected head atomically with run creation. JSON reports
+`protocol`, `branch`, `commit_hash`, every `run_ids` value, and `replayed`, plus an
+exact `oak ci wait ... --commit HASH` follow-up. A 412 means review the moved head;
+a 409 means the key is bound to another request. Unsupported capability causes no
+POST. Requests have a 60-second I/O timeout and capability/error/receipt bodies
+are bounded to 1 MiB. A timeout, oversized response, or malformed receipt after
+POST is an **uncertain outcome**, not success or proof nothing ran. Retry with
+the same key; the CLI neither generates keys nor automatically retries dispatch.
+
+`oak ci rerun` remains the legacy infra-flake request and is **not idempotent**.
+Some servers ignore its requested commit and use the current branch head. JSON
+preserves `run` as the first actual returned ID and adds all `run_ids`,
+`requested_branch`, `requested_commit`, and `requested_commit_confirmed`. An
+ID-only receipt never confirms a commit; the last flag is true only for one
+returned run whose server-provided branch/commit match the request. Missing or
+invalid IDs fail with an uncertain-outcome error—never a fabricated run 0.
+Inspect `oak ci runs` before retrying a legacy request with an uncertain outcome.
+If the code is wrong, fix it and push; a new head gets a new run.
 
 ## Typical landing sequence (when asked to land)
 
