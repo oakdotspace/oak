@@ -2666,13 +2666,32 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
     if unpushed > 0 {
         if let Err(e) = push(&dest).await {
             if !recover_mount_push_if_remote_has_head(&cfg, &state_dir, &cache).await? {
+                if let OakError::PublicationUnconfirmed {
+                    reconciliation_commands,
+                    ..
+                } = &e
+                {
+                    let mut commands = reconciliation_commands.clone();
+                    commands.push("oak mount status --json --compact".to_string());
+                    return Err(mount_finish_phase_failed_owned(
+                        "push",
+                        &completed_phases,
+                        &["push", "mount_end"],
+                        format!(
+                            "mount finish could not confirm whether {unpushed} commit(s) on '{}' were published: {e}",
+                            cfg.virtual_branch
+                        ),
+                        None,
+                        commands,
+                    ));
+                }
                 return Err(mount_finish_phase_failed(
                     "push",
                     &completed_phases,
                     &["push", "mount_end"],
                     format!(
                         "mount finish could not push {unpushed} unpushed commit(s) on '{}': {e}. \
-                     Run `oak push` inside the mount, then `oak mount end`.",
+                         Run `oak push` inside the mount, then `oak mount end`.",
                         cfg.virtual_branch
                     ),
                     Some("oak push".to_string()),
@@ -2702,17 +2721,36 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
         sync_description_to_server(&cfg, &state_dir)
             .await
             .map_err(|e| {
-                mount_finish_phase_failed(
-                    "metadata_sync",
-                    &completed_phases,
-                    &["metadata_sync", "mount_end"],
-                    format!(
-                        "description saved locally but could not sync to the server: {e}. \
-                     Run `oak desc --file <file>` inside the mount to retry, then `oak mount end`."
-                    ),
-                    Some("oak mount finish <path> --desc-file <file> --json".to_string()),
-                    &["oak desc --file <file>"],
-                )
+                if let OakError::PublicationUnconfirmed {
+                    reconciliation_commands,
+                    ..
+                } = &e
+                {
+                    let mut commands = reconciliation_commands.clone();
+                    commands.push("oak mount status --json --compact".to_string());
+                    mount_finish_phase_failed_owned(
+                        "metadata_sync",
+                        &completed_phases,
+                        &["metadata_sync", "mount_end"],
+                        format!(
+                            "description saved locally, but mount finish could not confirm whether it synced to the server: {e}"
+                        ),
+                        None,
+                        commands,
+                    )
+                } else {
+                    mount_finish_phase_failed(
+                        "metadata_sync",
+                        &completed_phases,
+                        &["metadata_sync", "mount_end"],
+                        format!(
+                            "description saved locally but could not sync to the server: {e}. \
+                             Run `oak desc --file <file>` inside the mount to retry, then `oak mount end`."
+                        ),
+                        Some("oak mount finish <path> --desc-file <file> --json".to_string()),
+                        &["oak desc --file <file>"],
+                    )
+                }
             })?;
         completed_phases.push("metadata_sync".to_string());
     }
@@ -2950,6 +2988,27 @@ fn mount_finish_phase_failed(
     retry_command: Option<String>,
     manual_recovery_commands: &[&str],
 ) -> OakError {
+    mount_finish_phase_failed_owned(
+        phase,
+        completed_phases,
+        pending_phases,
+        message,
+        retry_command,
+        manual_recovery_commands
+            .iter()
+            .map(|command| (*command).to_string())
+            .collect(),
+    )
+}
+
+fn mount_finish_phase_failed_owned(
+    phase: impl Into<String>,
+    completed_phases: &[String],
+    pending_phases: &[&str],
+    message: impl Into<String>,
+    retry_command: Option<String>,
+    manual_recovery_commands: Vec<String>,
+) -> OakError {
     OakError::FinishPhaseFailed(Box::new(oak_core::FinishPhaseError {
         phase: phase.into(),
         completed_phases: completed_phases.to_vec(),
@@ -2959,10 +3018,7 @@ fn mount_finish_phase_failed(
             .collect(),
         message: message.into(),
         retry_command,
-        manual_recovery_commands: manual_recovery_commands
-            .iter()
-            .map(|command| (*command).to_string())
-            .collect(),
+        manual_recovery_commands,
     }))
 }
 

@@ -1548,7 +1548,6 @@ const MAPPING_PROOF_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::
 const MAPPING_PROOF_MAX_RESTARTS: usize = 3;
 const STAGED_PUBLICATION_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5 * 60);
-const STAGED_PUBLICATION_MAX_ATTEMPTS: usize = 3;
 const STAGED_PUBLICATION_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const CHUNK_BUSY_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 const CHUNK_BUSY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1725,13 +1724,6 @@ fn mapping_proof_overall_timeout(declared_bytes: u64) -> std::time::Duration {
     std::time::Duration::from_secs((15 * 60 + transfer_seconds).clamp(60 * 60, 23 * 60 * 60))
 }
 
-fn staged_publication_overall_timeout(request_bytes: usize) -> std::time::Duration {
-    let transfer_seconds = (request_bytes as u64)
-        .div_ceil(1024 * 1024)
-        .saturating_mul(4);
-    std::time::Duration::from_secs((30 + transfer_seconds).clamp(30, 30 * 60))
-}
-
 async fn read_staged_publication_body(
     mut response: reqwest::Response,
     timeout: std::time::Duration,
@@ -1766,88 +1758,67 @@ async fn read_staged_publication_body(
 
 async fn send_staged_publication_with_cap(
     request: reqwest::RequestBuilder,
-    deadline: tokio::time::Instant,
+    body: Vec<u8>,
     request_timeout: std::time::Duration,
+    reconciliation_commands: &[String],
+    reconciliation_note: Option<&str>,
 ) -> Result<PushResponse> {
-    let template = request.try_clone().ok_or_else(|| {
-        OakError::InvalidArgument(
-            "staged publication request cannot be replayed safely; no head was advanced"
-                .to_string(),
-        )
-    })?;
-    let mut last_error = "staged publication response was unavailable".to_string();
-    for attempt_index in 0..STAGED_PUBLICATION_MAX_ATTEMPTS {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let attempt = template.try_clone().ok_or_else(|| {
-            OakError::InvalidArgument(
-                "staged publication request cannot be replayed safely; no head was advanced"
-                    .to_string(),
+    // A staged session makes an explicitly repeated request idempotent, but an
+    // ambiguous acknowledgement still must not trigger a client replay. Send
+    // this mutation envelope once; retain the session identity for explicit
+    // reconciliation or a future user-directed retry.
+    let response = crate::http::send_publication_request_with_reply_timeout(
+        request,
+        body,
+        "staged publication",
+        reconciliation_commands,
+        request_timeout,
+    )
+    .await
+    .map_err(|error| annotate_publication_error(error, reconciliation_note))?;
+    let status = response.status();
+    if status.is_success() {
+        let body = read_staged_publication_body(response, request_timeout)
+            .await
+            .map_err(|_| {
+                crate::http::publication_unconfirmed(
+                    "staged publication",
+                    publication_reason(
+                        "the successful response did not yield a complete bounded receipt",
+                        reconciliation_note,
+                    ),
+                    reconciliation_commands.to_vec(),
+                )
+            })?;
+        return serde_json::from_slice(&body).map_err(|_| {
+            crate::http::publication_unconfirmed(
+                "staged publication",
+                publication_reason(
+                    "the successful response did not contain a valid bounded receipt",
+                    reconciliation_note,
+                ),
+                reconciliation_commands.to_vec(),
             )
-        })?;
-        let response = match tokio::time::timeout(
-            request_timeout.min(remaining),
-            attempt.timeout(request_timeout.min(remaining)).send(),
-        )
-        .await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                last_error = error.to_string();
-                continue;
-            }
-            Err(_) => {
-                last_error = "response headers timed out".to_string();
-                continue;
-            }
-        };
-        let status = response.status();
-        if status.is_success() {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match read_staged_publication_body(response, request_timeout.min(remaining)).await {
-                Ok(body) => match serde_json::from_slice(&body) {
-                    Ok(decoded) => return Ok(decoded),
-                    Err(error) => last_error = format!("response JSON failed: {error}"),
-                },
-                Err(error) => last_error = error.to_string(),
-            }
-            if attempt_index + 1 < STAGED_PUBLICATION_MAX_ATTEMPTS {
-                continue;
-            }
-            break;
-        }
-        if matches!(status.as_u16(), 404 | 405) {
-            return Err(OakError::InvalidArgument(
-                "server replica does not support the required staged-v1 push endpoint; upgrade or retry after deployment converges. No head was advanced"
-                    .to_string(),
-            ));
-        }
-        if status == reqwest::StatusCode::REQUEST_TIMEOUT
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status.is_server_error()
-        {
-            last_error = format!("HTTP {status}");
-            continue;
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let body = read_staged_publication_body(response, request_timeout.min(remaining)).await?;
-        let detail = String::from_utf8_lossy(&body);
-        return Err(OakError::Server(if detail.trim().is_empty() {
-            format!("HTTP {status}")
-        } else {
-            format!("HTTP {status}: {}", detail.trim())
-        }));
+        });
+    }
+    if matches!(status.as_u16(), 404 | 405) {
+        return Err(OakError::InvalidArgument(
+            "server replica does not support the required staged-v1 push endpoint; upgrade or retry after deployment converges. No head was advanced"
+                .to_string(),
+        ));
+    }
+    if crate::http::publication_status_is_unconfirmed(status) {
+        return Err(crate::http::publication_unconfirmed(
+            "staged publication",
+            publication_reason(
+                format!("the server returned HTTP {status}"),
+                reconciliation_note,
+            ),
+            reconciliation_commands.to_vec(),
+        ));
     }
     Err(OakError::Server(format!(
-        "staged publication did not return a complete bounded response after {STAGED_PUBLICATION_MAX_ATTEMPTS} exact idempotent attempt(s): {last_error}; retry the push"
+        "staged publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
     )))
 }
 
@@ -3301,6 +3272,111 @@ struct EndpointPushOutcome {
     current_branch_pushed_head: Option<Hash>,
 }
 
+const REMOTE_OVERRIDE_RECONCILIATION_NOTE: &str = "the mutation used a remote override that is not the checkout's configured remote, so `oak branch show --remote` would inspect a different server; `oak info --json` only identifies the configured local context";
+
+fn shell_quote_recommendation_arg(value: &str) -> String {
+    let plain = !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    if plain {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+}
+
+pub(super) fn publication_branch_reconciliation_command(branch: &str) -> String {
+    let quoted = shell_quote_recommendation_arg(branch);
+    if quoted == branch {
+        format!("oak branch show {branch} --remote --json")
+    } else {
+        format!("oak branch show --remote --json -- {quoted}")
+    }
+}
+
+fn publication_reconciliation_context(
+    repo: &dyn Repository,
+    remote: &str,
+    branch_name: Option<&str>,
+) -> Result<(Vec<String>, Option<&'static str>)> {
+    let actual_remote = normalize_remote_url(remote);
+    let configured_remote = repo
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .and_then(|value| normalize_remote_url(&value));
+    if actual_remote != configured_remote {
+        return Ok((
+            vec!["oak info --json".to_string()],
+            Some(REMOTE_OVERRIDE_RECONCILIATION_NOTE),
+        ));
+    }
+    Ok((
+        branch_name
+            .map(|branch| vec![publication_branch_reconciliation_command(branch)])
+            .unwrap_or_else(|| vec!["oak info --json".to_string()]),
+        None,
+    ))
+}
+
+fn publication_reason(reason: impl Into<String>, note: Option<&str>) -> String {
+    let reason = reason.into();
+    note.map_or(reason.clone(), |note| format!("{reason}; {note}"))
+}
+
+fn annotate_publication_error(error: OakError, note: Option<&str>) -> OakError {
+    match (error, note) {
+        (
+            OakError::PublicationUnconfirmed {
+                operation,
+                reason,
+                reconciliation_commands,
+            },
+            Some(note),
+        ) => OakError::PublicationUnconfirmed {
+            operation,
+            reason: publication_reason(reason, Some(note)),
+            reconciliation_commands,
+        },
+        (error, _) => error,
+    }
+}
+
+fn validate_successful_publication_ack(
+    response: &PushResponse,
+    submitted_target: Option<&Hash>,
+    operation: &str,
+    reconciliation_commands: &[String],
+) -> Result<()> {
+    if !response.success {
+        return Ok(());
+    }
+    let Some(acknowledged) = response.new_head.as_deref() else {
+        // Released servers use null for compatible metadata-only and legacy
+        // success receipts. It confirms the operation-level response but is
+        // not independent exact-head evidence.
+        return Ok(());
+    };
+    let native_hash = acknowledged.len() == 64
+        && acknowledged
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'));
+    let matches_target = native_hash
+        && Hash::from_hex(acknowledged)
+            .ok()
+            .is_some_and(|acknowledged| {
+                submitted_target.is_none_or(|target| acknowledged == *target)
+            });
+    if !matches_target {
+        return Err(crate::http::publication_unconfirmed(
+            operation,
+            "the acknowledged head did not match the submitted target",
+            reconciliation_commands.to_vec(),
+        ));
+    }
+    Ok(())
+}
+
 /// Push commits to remote server. When the remote answers with a redirect
 /// to a trusted Oak host (the old origin has moved), the repo's stored
 /// remote is updated and the push retried once against the new origin —
@@ -3673,29 +3749,79 @@ pub async fn push_branch_metadata(
     };
 
     let client = crate::http::api_client();
-    let resp = with_auth(
+    let (reconciliation_commands, reconciliation_note) =
+        publication_reconciliation_context(repo, remote, Some(branch_name))?;
+    let body = serde_json::to_vec(&push_req).map_err(|_| {
+        OakError::InvalidArgument(
+            "could not encode branch metadata publication; no remote state was mutated".to_string(),
+        )
+    })?;
+    let request = with_auth(
         client
             .post(format!("{remote}/api/{owner}/{repo_name}/push"))
             .header("x-oak-user", super::commit::get_author())
-            .json(&push_req),
+            .header(reqwest::header::CONTENT_TYPE, "application/json"),
         api_key,
+    );
+    let resp = crate::http::send_publication_request(
+        request,
+        body,
+        "branch metadata publication",
+        &reconciliation_commands,
     )
-    .send()
     .await
-    .map_err(|e| OakError::Http(e.to_string()))?;
+    .map_err(|error| annotate_publication_error(error, reconciliation_note))?;
 
     if !resp.status().is_success() {
-        return Err(crate::http::server_error(resp).await);
+        let status = resp.status();
+        if crate::http::publication_status_is_unconfirmed(status) {
+            return Err(crate::http::publication_unconfirmed(
+                "branch metadata publication",
+                publication_reason(
+                    format!("the server returned HTTP {status}"),
+                    reconciliation_note,
+                ),
+                reconciliation_commands,
+            ));
+        }
+        return Err(OakError::Server(format!(
+            "Branch metadata publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
+        )));
     }
     // The push endpoint signals rejection as HTTP 200 + `success: false`
     // (e.g. the conflict check), so an OK status alone doesn't mean the
     // branch row landed.
-    let body: PushResponse = resp
-        .json()
+    let receipt = crate::http::bounded_publication_body(resp)
         .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+        .map_err(|reason| {
+            crate::http::publication_unconfirmed(
+                "branch metadata publication",
+                publication_reason(reason.to_string(), reconciliation_note),
+                reconciliation_commands.clone(),
+            )
+        })?;
+    let body: PushResponse = serde_json::from_slice(&receipt).map_err(|_| {
+        crate::http::publication_unconfirmed(
+            "branch metadata publication",
+            publication_reason(
+                "the successful response did not contain a valid receipt",
+                reconciliation_note,
+            ),
+            reconciliation_commands.clone(),
+        )
+    })?;
+    validate_successful_publication_ack(
+        &body,
+        None,
+        "branch metadata publication",
+        &reconciliation_commands,
+    )
+    .map_err(|error| annotate_publication_error(error, reconciliation_note))?;
     if !body.success {
-        return Err(OakError::Server(body.message));
+        return Err(OakError::Server(
+            "Branch metadata publication was explicitly rejected; the remote message was omitted because it may contain secrets"
+                .to_string(),
+        ));
     }
     if let Some(branch) = &push_req.branch {
         acknowledge_published_description(
@@ -4513,6 +4639,8 @@ async fn push_async_with_endpoint_outcome(
     } else {
         commit_data.last().map(|commit| Hash(commit.hash.clone()))
     };
+    let (publication_reconciliation_commands, publication_reconciliation_note) =
+        publication_reconciliation_context(repo, remote, branch_name)?;
 
     if !missing_local_blobs.is_empty() && repo_needs_creation {
         let mut hashes: Vec<String> = missing_local_blobs
@@ -5372,57 +5500,109 @@ async fn push_async_with_endpoint_outcome(
                 "could not encode staged publication request: {error}; no remote state was mutated"
             ))
         })?;
-        let deadline = tokio::time::Instant::now() + staged_publication_overall_timeout(body.len());
         let request = with_auth(
             client
                 .post(&request_path)
                 .header("x-oak-user", super::commit::get_author())
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body),
+                .header(reqwest::header::CONTENT_TYPE, "application/json"),
             api_key,
         );
-        send_staged_publication_with_cap(request, deadline, STAGED_PUBLICATION_REQUEST_TIMEOUT)
-            .await?
+        send_staged_publication_with_cap(
+            request,
+            body,
+            STAGED_PUBLICATION_REQUEST_TIMEOUT,
+            &publication_reconciliation_commands,
+            publication_reconciliation_note,
+        )
+        .await?
     } else {
-        let response = with_auth(
+        let ordinary_request = PushRequest {
+            expected_head: if force {
+                None
+            } else {
+                remote_head.map(|hash| hash.to_string())
+            },
+            expected_branch_head: None,
+            force,
+            branch: branch_data,
+            commits: commit_data,
+            blobs,
+            trees,
+        };
+        let body = serde_json::to_vec(&ordinary_request).map_err(|_| {
+            OakError::InvalidArgument(
+                "could not encode ordinary publication request; no remote state was mutated"
+                    .to_string(),
+            )
+        })?;
+        let request = with_auth(
             client
                 .post(&request_path)
                 .header("x-oak-user", super::commit::get_author())
-                .json(&PushRequest {
-                    expected_head: if force {
-                        None
-                    } else {
-                        remote_head.map(|hash| hash.to_string())
-                    },
-                    expected_branch_head: None,
-                    force,
-                    branch: branch_data,
-                    commits: commit_data,
-                    blobs,
-                    trees,
-                }),
+                .header(reqwest::header::CONTENT_TYPE, "application/json"),
             api_key,
+        );
+        let response = crate::http::send_publication_request(
+            request,
+            body,
+            "push publication",
+            &publication_reconciliation_commands,
         )
-        .send()
         .await
-        .map_err(|error| OakError::Http(error.to_string()))?;
+        .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))?;
         output::vlog(&format!(
             "push: publication returned {} in {:.3}s",
             response.status(),
             t_push.elapsed().as_secs_f64()
         ));
         if !response.status().is_success() {
-            return Err(crate::http::server_error(response).await);
+            let status = response.status();
+            if crate::http::publication_status_is_unconfirmed(status) {
+                return Err(crate::http::publication_unconfirmed(
+                    "push publication",
+                    publication_reason(
+                        format!("the server returned HTTP {status}"),
+                        publication_reconciliation_note,
+                    ),
+                    publication_reconciliation_commands,
+                ));
+            }
+            return Err(OakError::Server(format!(
+                "Push publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
+            )));
         }
-        response
-            .json()
+        let body = crate::http::bounded_publication_body(response)
             .await
-            .map_err(|error| OakError::Http(error.to_string()))?
+            .map_err(|reason| {
+                crate::http::publication_unconfirmed(
+                    "push publication",
+                    publication_reason(reason.to_string(), publication_reconciliation_note),
+                    publication_reconciliation_commands.clone(),
+                )
+            })?;
+        serde_json::from_slice(&body).map_err(|_| {
+            crate::http::publication_unconfirmed(
+                "push publication",
+                publication_reason(
+                    "the successful response did not contain a valid receipt",
+                    publication_reconciliation_note,
+                ),
+                publication_reconciliation_commands.clone(),
+            )
+        })?
     };
     output::vlog(&format!(
         "push: publication completed in {:.3}s",
         t_push.elapsed().as_secs_f64()
     ));
+
+    validate_successful_publication_ack(
+        &push_resp,
+        intended_published_head.as_ref(),
+        "push publication",
+        &publication_reconciliation_commands,
+    )
+    .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))?;
 
     if push_resp.success {
         if description_is_published {
@@ -5868,19 +6048,17 @@ mod tests {
         best_effort_abort_staged_session_with_timeout, collect_planned_objects, commit_to_wire,
         decode_chunk_response_json, link_remote_identity, materialize_planned_blob_batch,
         plan_outgoing_commits, prepare_staged_mapping_proofs, prove_mapping_set_once,
-        remote_missing_staged_blobs, select_staged_protocol, send_chunk_request_with_busy_retry,
-        send_mapping_proof_request_with_cap, send_presigned_chunk_put,
-        send_staged_publication_with_cap, server_push_capability, split_staged_blob_batches,
-        split_staged_tree_batches_with_limits, staged_protocol_required,
+        publication_reconciliation_context, remote_missing_staged_blobs, select_staged_protocol,
+        send_chunk_request_with_busy_retry, send_mapping_proof_request_with_cap,
+        send_presigned_chunk_put, send_staged_publication_with_cap, server_push_capability,
+        split_staged_blob_batches, split_staged_tree_batches_with_limits, staged_protocol_required,
         staged_session_capability_available, upload_mapping_set_once,
         upload_mapping_set_with_restarts, validate_blob_check_missing,
         validate_chunk_check_missing, validate_external_edge_proofs, validate_push_operation_caps,
-        validate_receipt_predicate_ack, ChunkBusyRetryState, PlannedBlob, PreparedChunk,
-        PreparedMappingProof, PushOperationTotals, RechunkWorkspace, ServerPushCapability,
-        BOOTSTRAP_BATCH_SIZE, STAGED_PUBLICATION_MAX_ATTEMPTS,
-        STAGED_PUBLICATION_RESPONSE_MAX_BYTES,
+        validate_receipt_predicate_ack, validate_successful_publication_ack, ChunkBusyRetryState,
+        PlannedBlob, PreparedChunk, PreparedMappingProof, PushOperationTotals, RechunkWorkspace,
+        ServerPushCapability, BOOTSTRAP_BATCH_SIZE, STAGED_PUBLICATION_RESPONSE_MAX_BYTES,
     };
-    #[cfg(unix)]
     use oak_core::OakError;
     use oak_core::{
         hash_bytes,
@@ -6235,7 +6413,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn staged_publication_replays_exact_request_when_final_response_body_is_withheld() {
+    async fn staged_publication_does_not_replay_when_final_response_body_is_withheld() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         async fn read_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
@@ -6269,46 +6447,161 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (bodies_tx, mut bodies_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
-            for attempt in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let bodies_tx = bodies_tx.clone();
-                tokio::spawn(async move {
-                    bodies_tx.send(read_request(&mut stream).await).unwrap();
-                    let body = br#"{"success":true,"new_head":null,"message":"ok"}"#;
-                    stream
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await
-                        .unwrap();
-                    if attempt == 0 {
-                        stream.write_all(b"{").await.unwrap();
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    } else {
-                        stream.write_all(body).await.unwrap();
-                    }
-                });
-            }
+            let (mut stream, _) = listener.accept().await.unwrap();
+            bodies_tx.send(read_request(&mut stream).await).unwrap();
+            let body = br#"{"success":true,"new_head":null,"message":"ok"}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(b"{").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         });
 
         let request_body = br#"{"stage_id":"same-request"}"#.to_vec();
-        let response = send_staged_publication_with_cap(
+        let result = send_staged_publication_with_cap(
             crate::http::api_client()
                 .post(format!("http://{address}/api/oak/oak/push/staged-v1"))
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(request_body.clone()),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                .header(reqwest::header::CONTENT_TYPE, "application/json"),
+            request_body.clone(),
             std::time::Duration::from_millis(50),
+            &[],
+            None,
         )
-        .await
+        .await;
+        assert!(matches!(
+            result,
+            Err(OakError::PublicationUnconfirmed { .. })
+        ));
+        assert_eq!(bodies_rx.recv().await.unwrap(), request_body);
+        assert!(bodies_rx.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn staged_publication_terminal_ambiguity_is_typed_and_redacted() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(502)
+                    .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let commands = vec!["oak branch show feature --remote --json".to_string()];
+        let result = send_staged_publication_with_cap(
+            crate::http::api_client().post(server.uri()),
+            b"{}".to_vec(),
+            std::time::Duration::from_secs(1),
+            &commands,
+            None,
+        )
+        .await;
+        let error = match result {
+            Ok(_) => panic!("terminal ambiguous staged response must be typed"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, OakError::PublicationUnconfirmed { .. }));
+        let message = error.to_string();
+        assert!(!message.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+        assert!(!message.contains("access_token"));
+        assert!(!message.contains("retry the push"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn staged_publication_first_rejection_is_redacted_and_not_retried() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = send_staged_publication_with_cap(
+            crate::http::api_client().post(server.uri()),
+            b"{}".to_vec(),
+            std::time::Duration::from_secs(1),
+            &[],
+            None,
+        )
+        .await;
+        let error = match result {
+            Ok(_) => panic!("explicit staged rejection must fail"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, OakError::Server(_)));
+        let message = error.to_string();
+        assert!(message.contains("400 Bad Request"));
+        assert!(!message.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+        assert!(!message.contains("access_token"));
+    }
+
+    #[test]
+    fn publication_ack_requires_a_native_lowercase_hash_when_non_null() {
+        let response = PushResponse {
+            success: true,
+            new_head: Some("a".repeat(40)),
+            message: String::new(),
+        };
+        assert!(validate_successful_publication_ack(&response, None, "metadata", &[]).is_err());
+
+        let response = PushResponse {
+            success: true,
+            new_head: Some("A".repeat(64)),
+            message: String::new(),
+        };
+        assert!(validate_successful_publication_ack(&response, None, "metadata", &[]).is_err());
+
+        let response = PushResponse {
+            success: true,
+            new_head: Some("a".repeat(64)),
+            message: String::new(),
+        };
+        validate_successful_publication_ack(&response, None, "metadata", &[]).unwrap();
+    }
+
+    #[test]
+    fn publication_reconciliation_quotes_unsafe_branch_names_and_fences_remote_overrides() {
+        let (_dir, repo) = temp_repo();
+        repo.set_metadata(MetadataKey::RemoteUrl, "https://configured.example")
+            .unwrap();
+
+        let (commands, note) = publication_reconciliation_context(
+            &repo,
+            "https://configured.example",
+            Some("topic; printf private"),
+        )
         .unwrap();
-        assert!(response.success);
-        assert_eq!(bodies_rx.recv().await.unwrap(), request_body);
-        assert_eq!(bodies_rx.recv().await.unwrap(), request_body);
+        assert_eq!(
+            commands,
+            ["oak branch show --remote --json -- 'topic; printf private'"]
+        );
+        assert!(note.is_none());
+
+        let (commands, note) =
+            publication_reconciliation_context(&repo, "https://override.example", Some("feature"))
+                .unwrap();
+        assert_eq!(commands, ["oak info --json"]);
+        let note = note.expect("a non-persisted override needs an explicit warning");
+        assert!(note.contains("different server"));
+        assert!(!note.contains("configured.example"));
+        assert!(!note.contains("override.example"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -6331,23 +6624,24 @@ mod tests {
                     .insert_header("content-type", "application/json")
                     .set_body_bytes(oversized),
             )
-            .expect(STAGED_PUBLICATION_MAX_ATTEMPTS as u64)
+            .expect(1)
             .mount(&server)
             .await;
 
         let result = send_staged_publication_with_cap(
-            crate::http::api_client()
-                .post(format!("{}/api/oak/oak/push/staged-v1", server.uri()))
-                .json(&serde_json::json!({"stage_id": "same-request"})),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            crate::http::api_client().post(format!("{}/api/oak/oak/push/staged-v1", server.uri())),
+            serde_json::to_vec(&serde_json::json!({"stage_id": "same-request"})).unwrap(),
             std::time::Duration::from_secs(1),
+            &[],
+            None,
         )
         .await;
         let error = match result {
             Ok(_) => panic!("oversized staged response must be rejected"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("exceeded 65536 bytes"));
+        assert!(matches!(error, OakError::PublicationUnconfirmed { .. }));
+        assert!(error.to_string().contains("complete bounded receipt"));
     }
 
     #[tokio::test(flavor = "current_thread")]

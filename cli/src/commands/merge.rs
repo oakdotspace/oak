@@ -1853,6 +1853,48 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn validate_merge_receipt(
+    merged: &MergeResponse,
+    submitted_branch_head: Option<&Hash>,
+    reconciliation_commands: &[String],
+) -> Result<()> {
+    let is_native_hash = |hash: &str| hash.len() == 64 && Hash::from_hex(hash).is_ok();
+    let invalid = !is_native_hash(&merged.commit_hash)
+        || merged
+            .manifest_hash
+            .as_deref()
+            .is_some_and(|hash| !is_native_hash(hash))
+        || merged
+            .parent_hash
+            .as_deref()
+            .is_some_and(|hash| !is_native_hash(hash))
+        || merged
+            .merge_parent_hash
+            .as_deref()
+            .is_some_and(|hash| !is_native_hash(hash));
+    let wrong_merge_parent = merged
+        .merge_parent_hash
+        .as_deref()
+        .and_then(|hash| Hash::from_hex(hash).ok())
+        .is_some_and(|acknowledged| {
+            submitted_branch_head.is_some_and(|submitted| acknowledged != *submitted)
+        });
+    if invalid || wrong_merge_parent {
+        return Err(crate::http::publication_unconfirmed(
+            "merge publication",
+            "the server returned a malformed or contradictory publication acknowledgement",
+            reconciliation_commands.to_vec(),
+        ));
+    }
+    Ok(())
+}
+
+fn merge_publication_reconciliation_commands(branch_name: &str) -> Vec<String> {
+    vec![super::push::publication_branch_reconciliation_command(
+        branch_name,
+    )]
+}
+
 /// Squash-merge a branch onto `main` by delegating to the server. The
 /// server is the only place `main` exists and is the only writer that
 /// uses the branch description as the merge commit's message.
@@ -1908,6 +1950,8 @@ pub(crate) async fn merge_to_main_via_server(
     );
 
     let client = crate::http::api_client();
+    let submitted_branch_head = repo.get_branch_head(branch_name)?;
+    let reconciliation_commands = merge_publication_reconciliation_commands(branch_name);
     // Merges are CI-gated server-side: while CI for the branch head is
     // running (or after it failed) the merge endpoint answers 412. Without
     // `--wait` that's a self-describing error; with it we poll the CI runs
@@ -1918,14 +1962,20 @@ pub(crate) async fn merge_to_main_via_server(
         if let Some(t) = &token {
             req = req.header("authorization", format!("Bearer {t}"));
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
+        let resp = crate::http::send_publication_request(
+            req,
+            Vec::new(),
+            "merge publication",
+            &reconciliation_commands,
+        )
+        .await?;
         if resp.status() != reqwest::StatusCode::PRECONDITION_FAILED {
             break resp;
         }
-        let gate_msg = crate::http::error_text(resp).await;
+        // 412 is an explicit CI-gate refusal, not an ambiguous mutation
+        // outcome. Do not render the remote body: proxies and custom servers
+        // may include private diagnostics in it.
+        let gate_msg = "HTTP 412 Precondition Failed".to_string();
         let Some(deadline) = deadline else {
             return Err(OakError::Server(format!(
                 "Merge failed: {gate_msg}\nCI gates this merge — check it with `oak ci status`, or run `oak merge --wait` to merge automatically when CI concludes."
@@ -1942,13 +1992,26 @@ pub(crate) async fn merge_to_main_via_server(
         // NoRuns poll; a no-workflow delivery may have drained meanwhile.
     };
 
-    if resp.status() == reqwest::StatusCode::CONFLICT {
-        let body = resp.text().await.unwrap_or_default();
+    let status = resp.status();
+    if crate::http::publication_status_is_unconfirmed(status) {
+        return Err(crate::http::publication_unconfirmed(
+            "merge publication",
+            format!("the server returned {status}"),
+            reconciliation_commands,
+        ));
+    }
+    if status == reqwest::StatusCode::CONFLICT {
+        let body = crate::http::bounded_publication_body(resp)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&body);
         return Err(server_merge_conflict_error(branch_name, &body));
     }
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = crate::http::error_text(resp).await;
+    if !status.is_success() {
+        let body = crate::http::bounded_publication_body(resp)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&body);
         // The server refuses to merge a branch it has already closed — merged
         // here earlier but the local row never caught up, merged in the web UI,
         // or landed by another agent — with `400 … is already closed`. The work
@@ -1959,13 +2022,32 @@ pub(crate) async fn merge_to_main_via_server(
         {
             return recover_already_closed_branch(lock, repo, root, branch_name, json).await;
         }
-        return Err(OakError::Server(format!("Merge failed: {body}")));
+        return Err(OakError::Server(format!(
+            "Merge publication was rejected with {status}; response body omitted to protect remote diagnostics"
+        )));
     }
 
-    let merged: MergeResponse = resp
-        .json()
+    let receipt = crate::http::bounded_publication_body(resp)
         .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+        .map_err(|error| {
+            crate::http::publication_unconfirmed(
+                "merge publication",
+                error.to_string(),
+                reconciliation_commands.clone(),
+            )
+        })?;
+    let merged: MergeResponse = serde_json::from_slice(&receipt).map_err(|_| {
+        crate::http::publication_unconfirmed(
+            "merge publication",
+            "the server returned a malformed publication receipt",
+            reconciliation_commands.clone(),
+        )
+    })?;
+    validate_merge_receipt(
+        &merged,
+        submitted_branch_head.as_ref(),
+        &reconciliation_commands,
+    )?;
 
     if !json {
         output::success(&format!("Merged '{branch_name}' onto main"));
@@ -2358,12 +2440,15 @@ async fn recover_already_closed_branch(
     Ok(())
 }
 
-/// Render a server-side squash-merge conflict (HTTP 409) the way the local
-/// merge path renders its conflicts: name each file, then say how to fix it.
-/// The server lists the conflicting paths in its error message ("… on both
-/// branches: a, b"); a structured `conflict_paths` field wins when present.
+/// Render a server-side squash-merge conflict (HTTP 409) with its bounded
+/// conflict count and safe recovery advice. The server lists paths in its
+/// error message ("… on both branches: a, b"); a structured
+/// `conflict_paths` field wins when present. Remote path strings are not
+/// echoed because this response is not independently verified against local
+/// content.
 /// Anything that doesn't match the server's envelope (a proxy error page,
-/// an older server) falls back to the generic rendering.
+/// an older server) falls back to status-only rendering so arbitrary remote
+/// text cannot disclose private diagnostics.
 fn server_merge_conflict_error(branch_name: &str, body: &str) -> OakError {
     #[derive(serde::Deserialize)]
     struct ConflictBody {
@@ -2373,12 +2458,7 @@ fn server_merge_conflict_error(branch_name: &str, body: &str) -> OakError {
     }
 
     let Ok(parsed) = serde_json::from_str::<ConflictBody>(body.trim()) else {
-        let body = body.trim();
-        return OakError::Server(if body.is_empty() {
-            "Merge failed: HTTP 409 Conflict".to_string()
-        } else {
-            format!("Merge failed: HTTP 409 Conflict: {body}")
-        });
+        return OakError::Server("Merge failed: HTTP 409 Conflict".to_string());
     };
 
     let paths = if parsed.conflict_paths.is_empty() {
@@ -2391,17 +2471,13 @@ fn server_merge_conflict_error(branch_name: &str, body: &str) -> OakError {
         parsed.conflict_paths
     };
     if paths.is_empty() {
-        return OakError::Server(format!("Merge failed: {}", parsed.error));
+        return OakError::Server("Merge failed: HTTP 409 Conflict".to_string());
     }
 
     output::warning(&format!(
         "Merge conflict: {} file(s) changed on both '{branch_name}' and main",
         paths.len()
     ));
-    for p in &paths {
-        output::info(&format!("  CONFLICT: {p}"));
-    }
-    output::info("");
     output::info("Run 'oak pull' to merge main into this branch and resolve the conflicts,");
     output::info("then run 'oak merge' again.");
 
@@ -2932,11 +3008,11 @@ mod tests {
     }
 
     #[test]
-    fn server_conflict_without_paths_keeps_server_message() {
+    fn server_conflict_without_paths_omits_server_message() {
         let body = r#"{"error":"Merge conflict: branch is read-only"}"#;
         match server_merge_conflict_error("feature", body) {
             OakError::Server(msg) => {
-                assert_eq!(msg, "Merge failed: Merge conflict: branch is read-only")
+                assert_eq!(msg, "Merge failed: HTTP 409 Conflict")
             }
             other => panic!("expected Server, got: {other}"),
         }
@@ -2946,7 +3022,7 @@ mod tests {
     fn server_conflict_non_json_body_falls_back_to_generic() {
         match server_merge_conflict_error("feature", "<html>oops</html>") {
             OakError::Server(msg) => {
-                assert_eq!(msg, "Merge failed: HTTP 409 Conflict: <html>oops</html>")
+                assert_eq!(msg, "Merge failed: HTTP 409 Conflict")
             }
             other => panic!("expected Server, got: {other}"),
         }
@@ -2954,6 +3030,54 @@ mod tests {
             OakError::Server(msg) => assert_eq!(msg, "Merge failed: HTTP 409 Conflict"),
             other => panic!("expected Server, got: {other}"),
         }
+    }
+
+    #[test]
+    fn malformed_merge_acknowledgement_is_unconfirmed_without_echoing_value() {
+        let marker = "SYNTHETIC_PRIVATE_ERROR_MARKER";
+        let merged = MergeResponse {
+            message: "merged".to_string(),
+            commit_hash: marker.to_string(),
+            manifest_hash: None,
+            parent_hash: None,
+            merge_parent_hash: None,
+        };
+        let error = validate_merge_receipt(
+            &merged,
+            Some(&Hash("a".repeat(64))),
+            &["oak branch show feature --remote --json".to_string()],
+        )
+        .expect_err("malformed successful acknowledgement must remain unconfirmed");
+        assert!(matches!(error, OakError::PublicationUnconfirmed { .. }));
+        assert!(!error.to_string().contains(marker));
+    }
+
+    #[test]
+    fn merge_reconciliation_shell_quotes_valid_unsafe_branch_names() {
+        assert_eq!(
+            merge_publication_reconciliation_commands("qa;:"),
+            ["oak branch show --remote --json -- 'qa;:'"]
+        );
+    }
+
+    #[test]
+    fn merge_acknowledgement_must_name_the_submitted_branch_head_when_present() {
+        let submitted = Hash("a".repeat(64));
+        let merged = MergeResponse {
+            message: "merged".to_string(),
+            commit_hash: "b".repeat(64),
+            manifest_hash: None,
+            parent_hash: None,
+            merge_parent_hash: Some("c".repeat(64)),
+        };
+        assert!(matches!(
+            validate_merge_receipt(
+                &merged,
+                Some(&submitted),
+                &["oak branch show feature --remote --json".to_string()],
+            ),
+            Err(OakError::PublicationUnconfirmed { .. })
+        ));
     }
 
     #[test]

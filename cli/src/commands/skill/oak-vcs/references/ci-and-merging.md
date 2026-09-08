@@ -158,8 +158,10 @@ oak ci status                                  # 0 open, 3 running, 1 failed
 oak merge --wait --json                        # rides out a running gate
 ```
 
-On failure: `oak ci logs <run-id>` → fix → `oak commit` → `oak push` → retry,
-or `oak ci rerun <run-id>` if the failure was infrastructure.
+On a confirmed CI failure: `oak ci logs <run-id>` → fix → `oak commit` →
+`oak push`, or `oak ci rerun <run-id>` if the failure was infrastructure. If
+push or merge reports an unconfirmed publication, inspect the exact remote
+branch with the emitted read-only command before deciding whether to retry.
 
 ## Reviewing branches without switching
 

@@ -680,7 +680,7 @@ async fn mount_finish_unpushed_only_pushes_and_ends() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn mount_finish_push_failure_keeps_dirty_commit_state() {
+async fn mount_finish_unconfirmed_push_keeps_dirty_commit_state_without_blind_retry() {
     let server = MockServer::start().await;
     let temp_mnt = TempDir::new().unwrap();
     let dest = temp_mnt.path();
@@ -707,7 +707,10 @@ async fn mount_finish_push_failure_keeps_dirty_commit_state() {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/oak/myrepo/push"))
-        .respond_with(ResponseTemplate::new(500).set_body_string("offline"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -727,10 +730,21 @@ async fn mount_finish_push_failure_keeps_dirty_commit_state() {
         json["error"]["finish"]["pending_phases"],
         json!(["push", "mount_end"])
     );
-    assert_eq!(json["error"]["finish"]["retry_command"], "oak push");
+    assert_eq!(
+        json["error"]["finish"]["retry_command"],
+        serde_json::Value::Null
+    );
     let msg = json["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("unpushed"), "should mention unpushed: {msg}");
-    assert!(msg.contains("oak push"), "should name next command: {msg}");
+    assert!(
+        msg.contains("1 commit(s)"),
+        "should mention pending commits: {msg}"
+    );
+    assert!(
+        msg.contains("unconfirmed"),
+        "should name uncertainty: {msg}"
+    );
+    assert!(!msg.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+    assert!(!msg.contains("do-not-print"));
     assert!(state_dir.exists(), "state dir must be preserved");
     assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
     assert_eq!(mount::state::unpushed_commit_count(&state_dir), 1);
@@ -938,7 +952,7 @@ async fn mount_finish_json_auth_preflight_leaves_description_overlay_and_head_un
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn mount_finish_json_metadata_sync_failure_reports_phase_after_description() {
+async fn mount_finish_json_unconfirmed_metadata_sync_preserves_description() {
     let server = MockServer::start().await;
     let temp_mnt = TempDir::new().unwrap();
     let dest = temp_mnt.path();
@@ -954,7 +968,10 @@ async fn mount_finish_json_metadata_sync_failure_reports_phase_after_description
         .await;
     Mock::given(method("POST"))
         .and(path("/api/oak/myrepo/push"))
-        .respond_with(ResponseTemplate::new(500).set_body_string("metadata offline"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -977,8 +994,17 @@ async fn mount_finish_json_metadata_sync_failure_reports_phase_after_description
     );
     assert_eq!(
         json["error"]["finish"]["retry_command"],
-        "oak mount finish <path> --desc-file <file> --json"
+        serde_json::Value::Null
     );
+    assert_eq!(
+        json["error"]["finish"]["manual_recovery_commands"],
+        json!([
+            format!("oak branch show {} --remote --json", cfg.virtual_branch),
+            "oak mount status --json --compact"
+        ])
+    );
+    assert!(!json.to_string().contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+    assert!(!json.to_string().contains("do-not-print"));
     let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
     let branch = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
     assert_eq!(

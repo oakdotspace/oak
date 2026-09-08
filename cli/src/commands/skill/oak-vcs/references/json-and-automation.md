@@ -73,7 +73,9 @@ These are interactive without flags and will hang or fail unattended:
 - `oak push --json` — machine-readable publication receipt; the next offline
   `oak agent state --json` uses its repository-bound local pushed-head receipt.
   `--refresh` remains authoritative and durably replaces contradicted receipt
-  evidence, including when the remote branch was deleted.
+  evidence, including when the remote branch was deleted. Exit 6 with
+  `publication_unconfirmed` means the request may have landed: run the emitted
+  read-only branch inspection command before choosing whether to retry.
 
 ## Environment variables
 

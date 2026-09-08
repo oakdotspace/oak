@@ -8,6 +8,66 @@ use tempfile::TempDir;
 use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+async fn run_linked_push_json_with_response(
+    response: ResponseTemplate,
+) -> (TempDir, std::process::Output, String, String, usize) {
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    std::fs::write(temp.path().join("hello.txt"), "preserve this work\n").unwrap();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+    let head = repo.get_branch_head(&branch).unwrap().unwrap().to_string();
+    let server = MockServer::builder().start().await;
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "agents").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "widget").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/agents/widget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/agents/widget/branches/{branch}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/agents/widget/push"))
+        .respond_with(response)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let root = temp.path().to_path_buf();
+    let command = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(["push", "--json"])
+            .current_dir(root)
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .env_remove("OAK_API_KEY")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let publication_requests = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| {
+            request.method.as_str() == "POST" && request.url.path().ends_with("/push")
+        })
+        .count();
+    (temp, command, branch, head, publication_requests)
+}
+
 fn seed_one_commit(repo: &SqliteRepository, branch_name: &str) {
     seed_one_commit_with_content(repo, branch_name, b"hello world\n".to_vec());
 }
@@ -3384,6 +3444,245 @@ async fn push_json_reports_the_exact_published_head() {
     let legacy: serde_json::Value = serde_json::from_slice(&legacy.stdout).unwrap();
     assert_eq!(legacy["needs_push"], true);
     assert!(legacy["current_branch_push_source"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_json_ambiguous_server_error_is_redacted_unconfirmed_and_not_retried() {
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    std::fs::write(temp.path().join("hello.txt"), "preserve this work\n").unwrap();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+    let head = repo.get_branch_head(&branch).unwrap().unwrap().to_string();
+
+    let server = MockServer::builder().start().await;
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "agents").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "widget").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/agents/widget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/agents/widget/branches/{branch}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/agents/widget/push"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let root = temp.path().to_path_buf();
+    let command = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(["push", "--json"])
+            .current_dir(root)
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .env_remove("OAK_API_KEY")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(command.status.code(), Some(6));
+    assert!(command.stderr.is_empty());
+    let output: serde_json::Value = serde_json::from_slice(&command.stdout).unwrap();
+    assert_eq!(output["error"]["code"], "publication_unconfirmed");
+    assert!(output["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("outcome is unconfirmed"));
+    assert!(output["error"]["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|command| command == &format!("oak branch show {branch} --remote --json")));
+    let diagnostics = format!(
+        "{}{}",
+        String::from_utf8_lossy(&command.stdout),
+        String::from_utf8_lossy(&command.stderr)
+    );
+    assert!(!diagnostics.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+    assert!(!diagnostics.contains("do-not-print"));
+    assert!(!temp.path().join(".oak/LAST_PUSHED_HEAD.json").exists());
+    assert_eq!(
+        repo.get_branch_head(&branch).unwrap().unwrap().to_string(),
+        head
+    );
+
+    let state = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["agent", "state", "--json"])
+        .current_dir(temp.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env_remove("OAK_API_KEY")
+        .output()
+        .unwrap();
+    assert!(state.status.success());
+    let state: serde_json::Value = serde_json::from_slice(&state.stdout).unwrap();
+    assert_eq!(state["needs_push"], true);
+    assert!(state["current_branch_push_source"].is_null());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn push_json_redirect_timeout_and_rate_limit_are_unconfirmed_without_retry() {
+    let cases = [
+        ResponseTemplate::new(302).insert_header(
+            "location",
+            "https://private.example.invalid/?access_token=do-not-print",
+        ),
+        ResponseTemplate::new(408).set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER timeout detail"),
+        ResponseTemplate::new(429).set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER rate detail"),
+    ];
+    for response in cases {
+        let (_temp, command, _branch, _head, publication_requests) =
+            run_linked_push_json_with_response(response).await;
+        assert_eq!(command.status.code(), Some(6));
+        let json: serde_json::Value = serde_json::from_slice(&command.stdout).unwrap();
+        assert_eq!(json["error"]["code"], "publication_unconfirmed");
+        let diagnostics = format!(
+            "{}{}",
+            String::from_utf8_lossy(&command.stdout),
+            String::from_utf8_lossy(&command.stderr)
+        );
+        assert!(!diagnostics.contains("private.example.invalid"));
+        assert!(!diagnostics.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+        assert!(!diagnostics.contains("do-not-print"));
+        assert_eq!(publication_requests, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_json_oversized_success_receipt_is_unconfirmed_without_body_disclosure() {
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    std::fs::write(temp.path().join("hello.txt"), "preserve this work\n").unwrap();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+
+    let server = MockServer::builder().start().await;
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "agents").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "widget").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/agents/widget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/agents/widget/branches/{branch}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/agents/widget/push"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "new_head": null,
+            "message": format!("SYNTHETIC_PRIVATE_ERROR_MARKER{}", "x".repeat(70 * 1024))
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let root = temp.path().to_path_buf();
+    let command = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(["push", "--json"])
+            .current_dir(root)
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .env_remove("OAK_API_KEY")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(command.status.code(), Some(6));
+    assert!(command.stderr.is_empty());
+    let output: serde_json::Value = serde_json::from_slice(&command.stdout).unwrap();
+    assert_eq!(output["error"]["code"], "publication_unconfirmed");
+    assert!(output["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("receipt exceeded 65536 bytes"));
+    assert!(!String::from_utf8_lossy(&command.stdout).contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+    assert!(!temp.path().join(".oak/LAST_PUSHED_HEAD.json").exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn push_json_malformed_success_receipt_is_redacted_unconfirmed() {
+    let (_temp, command, _branch, _head, publication_requests) =
+        run_linked_push_json_with_response(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"success":true,"new_head":"SYNTHETIC_PRIVATE_ERROR_MARKER""#),
+        )
+        .await;
+    assert_eq!(command.status.code(), Some(6));
+    let json: serde_json::Value = serde_json::from_slice(&command.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "publication_unconfirmed");
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("valid receipt"));
+    assert!(!String::from_utf8_lossy(&command.stdout).contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+    assert_eq!(publication_requests, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_json_non_null_acknowledgement_must_match_the_submitted_target() {
+    for acknowledged in ["not-a-commit-hash".to_string(), "a".repeat(64)] {
+        let (temp, command, _branch, head, publication_requests) =
+            run_linked_push_json_with_response(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "success": true,
+                    "new_head": acknowledged,
+                    "message": "SYNTHETIC_PRIVATE_ERROR_MARKER"
+                }),
+            ))
+            .await;
+
+        assert_eq!(command.status.code(), Some(6));
+        assert!(command.stderr.is_empty());
+        let output: serde_json::Value = serde_json::from_slice(&command.stdout).unwrap();
+        assert_eq!(output["error"]["code"], "publication_unconfirmed");
+        assert!(output["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("acknowledged head did not match the submitted target"));
+        assert!(
+            !String::from_utf8_lossy(&command.stdout).contains("SYNTHETIC_PRIVATE_ERROR_MARKER")
+        );
+        assert_eq!(publication_requests, 1);
+        assert!(!temp.path().join(".oak/LAST_PUSHED_HEAD.json").exists());
+        let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+        assert_eq!(
+            repo.get_branch_head(&repo.get_current_branch_name().unwrap().unwrap())
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            head
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

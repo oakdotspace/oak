@@ -221,6 +221,15 @@ pub enum OakError {
     #[error("Server error: {0}")]
     Server(String),
 
+    #[error(
+        "{operation} outcome is unconfirmed: {reason}. No automatic mutation retry was attempted; inspect remote state read-only before deciding whether to retry."
+    )]
+    PublicationUnconfirmed {
+        operation: String,
+        reason: String,
+        reconciliation_commands: Vec<String>,
+    },
+
     #[error("R2 storage error: {0}")]
     R2(String),
 

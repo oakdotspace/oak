@@ -14,9 +14,208 @@
 
 use oak_core::OakError;
 
+/// A mutation request may have committed once it was sent. Transport errors,
+/// ambiguous statuses, and invalid receipts therefore cannot be reported as
+/// rollback. Keep the reason caller-controlled: remote bodies, URLs, and
+/// parser diagnostics can contain credentials or private content.
+pub(crate) fn publication_unconfirmed(
+    operation: impl Into<String>,
+    reason: impl Into<String>,
+    reconciliation_commands: Vec<String>,
+) -> OakError {
+    OakError::PublicationUnconfirmed {
+        operation: operation.into(),
+        reason: reason.into(),
+        reconciliation_commands,
+    }
+}
+
+/// Status codes that do not prove whether a non-idempotent mutation landed.
+/// Redirects are ambiguous here because publication requests are never
+/// replayed automatically at another origin.
+pub(crate) fn publication_status_is_unconfirmed(status: reqwest::StatusCode) -> bool {
+    status.is_redirection()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
 /// Longest response-body excerpt included in an error message. Keeps a
 /// stray HTML error page from flooding the terminal.
 const MAX_BODY_EXCERPT: usize = 500;
+
+const PUBLICATION_RECEIPT_MAX_BYTES: usize = 64 * 1024;
+const PUBLICATION_RECEIPT_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const PUBLICATION_REPLY_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const PUBLICATION_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PublicationReceiptReadError {
+    #[error("the publication receipt exceeded 65536 bytes")]
+    Oversized,
+    #[error("the publication receipt body timed out")]
+    TimedOut,
+    #[error("the publication receipt stream failed")]
+    StreamFailed,
+}
+
+#[derive(Debug)]
+enum PublicationWaitError<E> {
+    Transport(E),
+    BodySignalLost,
+    ReplyTimedOut,
+}
+
+async fn wait_for_publication_response<F, T, E>(
+    response: F,
+    mut body_consumed: tokio::sync::oneshot::Receiver<()>,
+    reply_timeout: std::time::Duration,
+) -> std::result::Result<T, PublicationWaitError<E>>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    tokio::pin!(response);
+    tokio::select! {
+        result = &mut response => return result.map_err(PublicationWaitError::Transport),
+        consumed = &mut body_consumed => {
+            if consumed.is_err() {
+                return Err(PublicationWaitError::BodySignalLost);
+            }
+        }
+    }
+    tokio::time::timeout(reply_timeout, &mut response)
+        .await
+        .map_err(|_| PublicationWaitError::ReplyTimedOut)?
+        .map_err(PublicationWaitError::Transport)
+}
+
+/// Send one non-idempotent publication request without retrying it. The
+/// request-body stream remains unbounded, preserving the existing allowance
+/// for slow valid uploads. The fixed reply-header wait starts only after Hyper
+/// consumes the last body chunk (which is a transport-consumption boundary,
+/// not a server acknowledgement). The caller still owns status and receipt-
+/// shape interpretation.
+pub(crate) async fn send_publication_request(
+    request: reqwest::RequestBuilder,
+    body: Vec<u8>,
+    operation: &str,
+    reconciliation_commands: &[String],
+) -> oak_core::Result<reqwest::Response> {
+    send_publication_request_with_reply_timeout(
+        request,
+        body,
+        operation,
+        reconciliation_commands,
+        PUBLICATION_REPLY_HEADER_TIMEOUT,
+    )
+    .await
+}
+
+pub(crate) async fn send_publication_request_with_reply_timeout(
+    request: reqwest::RequestBuilder,
+    body: Vec<u8>,
+    operation: &str,
+    reconciliation_commands: &[String],
+    reply_timeout: std::time::Duration,
+) -> oak_core::Result<reqwest::Response> {
+    let body_len = body.len();
+    let body = std::sync::Arc::new(body);
+    let (body_consumed_tx, body_consumed_rx) = tokio::sync::oneshot::channel();
+    let request = if body_len == 0 {
+        // Hyper does not poll an empty body stream when Content-Length is
+        // zero, so report completion directly for bodyless mutations.
+        let _ = body_consumed_tx.send(());
+        request.body(Vec::new())
+    } else {
+        let stream = futures_util::stream::unfold(
+            (body, 0usize, Some(body_consumed_tx)),
+            |(body, offset, mut body_consumed_tx)| async move {
+                if offset >= body.len() {
+                    return None;
+                }
+                let end = offset
+                    .saturating_add(PUBLICATION_UPLOAD_CHUNK_BYTES)
+                    .min(body.len());
+                let chunk = body[offset..end].to_vec();
+                if end == body.len() {
+                    if let Some(body_consumed_tx) = body_consumed_tx.take() {
+                        let _ = body_consumed_tx.send(());
+                    }
+                }
+                Some((
+                    Ok::<Vec<u8>, std::io::Error>(chunk),
+                    (body, end, body_consumed_tx),
+                ))
+            },
+        );
+        request.body(reqwest::Body::wrap_stream(stream))
+    };
+    let response = request
+        .header(reqwest::header::CONTENT_LENGTH, body_len.to_string())
+        .send();
+    wait_for_publication_response(
+        response,
+        body_consumed_rx,
+        reply_timeout,
+    )
+    .await
+    .map_err(|error| {
+        let reason = match error {
+            PublicationWaitError::Transport(_) => {
+                "the response headers were not received after the request was sent"
+            }
+            PublicationWaitError::BodySignalLost => {
+                "request body transmission could not be tracked"
+            }
+            PublicationWaitError::ReplyTimedOut => {
+                "response headers did not arrive within the bounded wait after the request body was consumed"
+            }
+        };
+        publication_unconfirmed(
+            operation,
+            reason,
+            reconciliation_commands.to_vec(),
+        )
+    })
+}
+
+/// Consume a mutation receipt only after response headers have arrived. The
+/// fixed timeout therefore never includes request-body upload time. Both the
+/// declared and streamed sizes are bounded, and transport diagnostics are
+/// deliberately discarded because they can contain credential-bearing URLs.
+pub(crate) async fn bounded_publication_body(
+    response: reqwest::Response,
+) -> std::result::Result<Vec<u8>, PublicationReceiptReadError> {
+    bounded_publication_body_with_timeout(response, PUBLICATION_RECEIPT_BODY_TIMEOUT).await
+}
+
+async fn bounded_publication_body_with_timeout(
+    mut response: reqwest::Response,
+    timeout: std::time::Duration,
+) -> std::result::Result<Vec<u8>, PublicationReceiptReadError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > PUBLICATION_RECEIPT_MAX_BYTES as u64)
+    {
+        return Err(PublicationReceiptReadError::Oversized);
+    }
+    tokio::time::timeout(timeout, async move {
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| PublicationReceiptReadError::StreamFailed)?
+        {
+            if chunk.len() > PUBLICATION_RECEIPT_MAX_BYTES.saturating_sub(body.len()) {
+                return Err(PublicationReceiptReadError::Oversized);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    })
+    .await
+    .map_err(|_| PublicationReceiptReadError::TimedOut)?
+}
 
 /// User-Agent sent on every request the CLI makes. reqwest sends no
 /// User-Agent by default, and Cloudflare's bot rules discriminate against
@@ -264,6 +463,181 @@ fn origin_from_location(location: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::origin_from_location;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn publication_reply_timeout_starts_after_body_consumption() {
+        let (consumed_tx, consumed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let _ = consumed_tx.send(());
+        });
+        let response = async {
+            tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+            Ok::<_, ()>("receipt")
+        };
+        assert_eq!(
+            super::wait_for_publication_response(
+                response,
+                consumed_rx,
+                std::time::Duration::from_millis(40),
+            )
+            .await
+            .unwrap(),
+            "receipt"
+        );
+
+        let (consumed_tx, consumed_rx) = tokio::sync::oneshot::channel();
+        consumed_tx.send(()).unwrap();
+        let stalled = async {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            Ok::<_, ()>("late")
+        };
+        assert!(matches!(
+            super::wait_for_publication_response(
+                stalled,
+                consumed_rx,
+                std::time::Duration::from_millis(20),
+            )
+            .await,
+            Err(super::PublicationWaitError::ReplyTimedOut)
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_request_reader_does_not_spend_the_reply_header_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let header_end = loop {
+                let mut chunk = vec![0u8; 64 * 1024];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                received.extend_from_slice(&chunk[..read]);
+                if let Some(offset) = received.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break offset + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&received[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(str::trim)
+                        .and_then(|value| value.parse::<usize>().ok())
+                })
+                .unwrap();
+
+            // Hold back reads longer than the reply-header budget. A timer
+            // that starts before body-stream backpressure clears will fire.
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            let mut body_read = received.len() - header_end;
+            let mut chunk = vec![0u8; 64 * 1024];
+            while body_read < content_length {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                body_read += read;
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+
+        let body = vec![b'x'; 16 * 1024 * 1024];
+        let response = super::send_publication_request_with_reply_timeout(
+            super::api_client().post(format!("http://{address}/publish")),
+            body,
+            "test publication",
+            &[],
+            std::time::Duration::from_millis(30),
+        )
+        .await
+        .expect("slow body transmission must not consume the reply-header budget");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn accepted_request_with_lost_reply_is_unconfirmed_and_not_replayed() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let header_end = loop {
+                let mut chunk = vec![0u8; 4096];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                received.extend_from_slice(&chunk[..read]);
+                if let Some(offset) = received.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break offset + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&received[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap();
+            while received.len() - header_end < content_length {
+                let mut chunk = vec![0u8; 4096];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                received.extend_from_slice(&chunk[..read]);
+            }
+            accepted_tx
+                .send(received[header_end..header_end + content_length].to_vec())
+                .unwrap();
+            // Drop the connection after accepting the full request and before
+            // sending response headers: the client cannot infer rollback.
+        });
+
+        let body = br#"{"target":"abc"}"#.to_vec();
+        let result = super::send_publication_request(
+            super::api_client().post(format!("http://{address}/publish")),
+            body.clone(),
+            "test publication",
+            &["oak branch show feature --remote --json".to_string()],
+        )
+        .await;
+        assert_eq!(accepted_rx.await.unwrap(), body);
+        assert!(matches!(
+            result,
+            Err(oak_core::OakError::PublicationUnconfirmed { .. })
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_never_accepted_is_still_reported_as_unconfirmed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let result = super::send_publication_request(
+            super::api_client().post(format!("http://{address}/publish")),
+            b"request".to_vec(),
+            "test publication",
+            &["oak branch show feature --remote --json".to_string()],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(oak_core::OakError::PublicationUnconfirmed { .. })
+        ));
+    }
 
     #[test]
     fn origin_extracted_from_absolute_location() {

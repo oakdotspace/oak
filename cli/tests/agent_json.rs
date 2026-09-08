@@ -2444,7 +2444,7 @@ async fn finish_json_preflight_follows_trusted_remote_move() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn finish_json_push_phase_failure_reports_retryable_mutated_state() {
+async fn finish_json_unconfirmed_push_preserves_state_without_blind_retry() {
     let temp = fixture_repo();
     let dir = temp.path();
     let branch = current_branch(dir);
@@ -2471,7 +2471,10 @@ async fn finish_json_push_phase_failure_reports_retryable_mutated_state() {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/oak/oak/push"))
-        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -2501,7 +2504,17 @@ async fn finish_json_push_phase_failure_reports_retryable_mutated_state() {
         json["error"]["finish"]["pending_phases"],
         serde_json::json!(["push", "metadata_sync"])
     );
-    assert_eq!(json["error"]["finish"]["retry_command"], "oak push");
+    assert_eq!(json["error"]["finish"]["retry_command"], Value::Null);
+    assert_eq!(
+        json["error"]["finish"]["manual_recovery_commands"],
+        serde_json::json!([
+            format!("oak branch show {branch} --remote --json"),
+            "oak status --json"
+        ])
+    );
+    let diagnostics = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!diagnostics.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+    assert!(!diagnostics.contains("do-not-print"));
     let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
     let branch_after = repo.get_branch(&branch).unwrap().unwrap();
     assert_eq!(
@@ -2517,7 +2530,7 @@ async fn finish_json_push_phase_failure_reports_retryable_mutated_state() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn finish_json_metadata_sync_failure_reports_retryable_description_state() {
+async fn finish_json_unconfirmed_metadata_sync_preserves_description_without_blind_retry() {
     let temp = tempfile::TempDir::new().unwrap();
     let dir = temp.path();
     assert!(oak(dir, &["init", "."]).status.success());
@@ -2542,7 +2555,10 @@ async fn finish_json_metadata_sync_failure_reports_retryable_description_state()
         .await;
     Mock::given(method("POST"))
         .and(path("/api/oak/oak/push"))
-        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -2572,10 +2588,17 @@ async fn finish_json_metadata_sync_failure_reports_retryable_description_state()
         json["error"]["finish"]["pending_phases"],
         serde_json::json!(["metadata_sync"])
     );
+    assert_eq!(json["error"]["finish"]["retry_command"], Value::Null);
     assert_eq!(
-        json["error"]["finish"]["retry_command"],
-        "oak finish --desc-file <file> --json"
+        json["error"]["finish"]["manual_recovery_commands"],
+        serde_json::json!([
+            format!("oak branch show {branch} --remote --json"),
+            "oak status --json"
+        ])
     );
+    let diagnostics = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!diagnostics.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+    assert!(!diagnostics.contains("do-not-print"));
     let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
     let branch_after = repo.get_branch(&branch).unwrap().unwrap();
     assert_eq!(
@@ -2806,7 +2829,7 @@ async fn commit_push_json_quiet_contacts_remote_and_reports_publish() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn commit_push_json_quiet_push_failure_reports_committed_checkpoint() {
+async fn commit_push_json_quiet_unconfirmed_publication_preserves_checkpoint() {
     let temp = fixture_repo();
     let dir = temp.path();
     let branch_name = current_branch(dir);
@@ -2818,13 +2841,24 @@ async fn commit_push_json_quiet_push_failure_reports_committed_checkpoint() {
     link_remote(dir, &server);
     Mock::given(method("GET"))
         .and(path("/api/oak/oak"))
-        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path(format!("/api/oak/oak/branches/{branch_name}")))
         .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -2844,7 +2878,14 @@ async fn commit_push_json_quiet_push_failure_reports_committed_checkpoint() {
     assert_eq!(json["error"]["commit"]["branch"], branch_name);
     assert_eq!(json["error"]["commit"]["head_before"], head_before.as_str());
     assert_ne!(json["error"]["commit"]["head_after"], head_before.as_str());
-    assert_eq!(json["error"]["commit"]["retry_command"], "oak push");
+    assert_eq!(json["error"]["commit"]["retry_command"], Value::Null);
+    assert_eq!(
+        json["error"]["commit"]["manual_recovery_commands"],
+        serde_json::json!([
+            format!("oak branch show {branch_name} --remote --json"),
+            "oak status --json"
+        ])
+    );
     assert!(
         json["error"]["message"]
             .as_str()
@@ -2861,11 +2902,18 @@ async fn commit_push_json_quiet_push_failure_reports_committed_checkpoint() {
         json["error"]["commit"]["head_after"].as_str().unwrap(),
         "the JSON must report the local checkpoint that actually landed"
     );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3, "commit --push should publish once");
     assert_eq!(
-        server.received_requests().await.unwrap().len(),
-        2,
-        "commit --push should attempt the push protocol once"
+        requests
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count(),
+        1
     );
+    let diagnostics = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!diagnostics.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+    assert!(!diagnostics.contains("do-not-print"));
 }
 
 #[test]
@@ -4000,6 +4048,67 @@ async fn merge_force_json_posts_force_query_and_prints_success() {
     assert_eq!(json["manifest_hash"], manifest_hash.to_string());
     assert_eq!(json["merge_parent_hash"], branch_head.to_string());
     assert!(json["new_branch"].as_str().unwrap().starts_with("tester-"));
+}
+
+#[tokio::test]
+async fn merge_json_ambiguous_server_error_is_redacted_unconfirmed_and_not_retried() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let branch_name = current_branch(dir);
+    let branch_head = seed_local_main_from_current_head(dir);
+    let server = MockServer::builder().start().await;
+    link_remote(dir, &server);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": branch_head.to_string()
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/oak/oak/branches/{branch_name}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": branch_head.to_string()
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/oak/oak/branches/{branch_name}/merge")))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let worktree = dir.to_path_buf();
+    let out = tokio::task::spawn_blocking(move || oak(&worktree, &["merge", "--json"]))
+        .await
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(6));
+    assert_eq!(stderr(&out), "");
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["error"]["code"], "publication_unconfirmed");
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("merge publication outcome is unconfirmed"));
+    assert_eq!(
+        json["error"]["recommended_next_commands"],
+        serde_json::json!([format!("oak branch show {branch_name} --remote --json")])
+    );
+    let diagnostics = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!diagnostics.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+    assert!(!diagnostics.contains("do-not-print"));
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    assert_eq!(
+        repo.get_branch(&branch_name).unwrap().unwrap().status,
+        oak_core::BranchStatus::Open
+    );
 }
 
 #[test]

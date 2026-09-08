@@ -1223,6 +1223,30 @@ fn finalize_commit_outcome(
         if let Err(err) = push_pending_commits(work_tree, repo, opts.json || opts.quiet) {
             let remaining = unmerged_commit_count(repo, &outcome.branch)
                 .unwrap_or(outcome.unpushed_commit_count);
+            let (message, retry_command, manual_recovery_commands) =
+                if let OakError::PublicationUnconfirmed {
+                    reconciliation_commands,
+                    ..
+                } = &err
+                {
+                    let mut commands = reconciliation_commands.clone();
+                    commands.push("oak status --json".to_string());
+                    (
+                        format!(
+                            "commit saved locally, but publication outcome is unconfirmed: {err}"
+                        ),
+                        None,
+                        commands,
+                    )
+                } else {
+                    (
+                        format!(
+                            "commit saved locally, but push failed: {err}. Retry with `oak push`."
+                        ),
+                        Some("oak push".to_string()),
+                        vec!["oak status --json".to_string(), "oak push".to_string()],
+                    )
+                };
             return Err(OakError::CommitPhaseFailed(Box::new(CommitPhaseError {
                 phase: "push".to_string(),
                 committed: outcome.committed,
@@ -1233,14 +1257,9 @@ fn finalize_commit_outcome(
                 head_before: outcome.head_before.clone(),
                 head_after: outcome.head_after.clone(),
                 unpushed_commit_count: remaining,
-                message: format!(
-                    "commit saved locally, but push failed: {err}. Retry with `oak push`."
-                ),
-                retry_command: Some("oak push".to_string()),
-                manual_recovery_commands: vec![
-                    "oak status --json".to_string(),
-                    "oak push".to_string(),
-                ],
+                message,
+                retry_command,
+                manual_recovery_commands,
             })));
         }
         outcome.pushed = true;

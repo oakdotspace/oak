@@ -46,10 +46,11 @@ oak mount finish ./<task>/<repo> --desc-file /tmp/desc.txt --json
 
 Both require a linked remote before mutating, then stepwise: set the branch
 description → checkpoint the active overlay if dirty → publish the virtual
-branch → end the mount after publish succeeds. This is a **retryable saga,
+branch → end the mount after publish succeeds. This is a **multi-leg saga,
 not a rollback-atomic transaction**: if a leg fails, the mount stays intact
-and the JSON names the completed phase and the exact next manual command —
-run that command; don't start over.
+and JSON names the completed phase. Explicit rejections may name a manual retry;
+an unconfirmed publication has a null retry command and supplies read-only
+reconciliation commands instead. Do not start over blindly.
 
 ## Oak spaces
 

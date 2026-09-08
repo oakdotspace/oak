@@ -224,8 +224,10 @@ Local checkpoint of the whole tree, or only the given paths. Never pushes.
 - No `-m` — commits are messageless; the branch description is the narrative
 - `--push` — checkpoint, then publish pending branch commits
 - `--push` uses the same optional credentials and server authorization as
-  `oak push`, including open loopback servers. A rejected publication keeps
-  the local checkpoint; JSON reports the completed commit and retry command.
+  `oak push`, including open loopback servers. The local checkpoint survives a
+  publication error. An explicit rejection may report a retry command; an
+  unconfirmed acknowledgement reports no retry and supplies read-only
+  reconciliation commands instead.
 - `--no-verify` — skip pre-/post-commit hooks
 - `--json --quiet` — machine-readable, no human text
 
@@ -291,8 +293,9 @@ squash-merge message.
 
 ### oak finish [--desc TEXT | --desc-file FILE] [--json]
 Finalize the branch: preflight, save description, checkpoint dirty work,
-publish. Retryable saga — on failure the JSON names the completed phase and
-the next manual command.
+publish. The JSON names the completed phase. Explicitly rejected legs may name
+a next manual command; unconfirmed publication reports no retry command and
+supplies read-only reconciliation commands instead.
 
 ### oak close [NAME]
 Close a branch.

@@ -207,6 +207,49 @@ async fn desc_sync_rejection_warns_and_keeps_local_update() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn desc_sync_rejection_does_not_disclose_remote_message() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = fixture_repo(temp.path(), None);
+    let server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/push"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": false,
+            "new_head": null,
+            "message": "SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::branch::edit_current_branch(temp.path(), "local stays pending")
+        .await
+        .unwrap();
+    let captured = oak_cli::output::end_capture();
+
+    assert!(
+        captured.contains("couldn't sync to server"),
+        "got: {captured}"
+    );
+    assert!(!captured.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
+    assert!(!captured.contains("do-not-print"));
+    assert_eq!(
+        repo.get_branch("tester-b1")
+            .unwrap()
+            .unwrap()
+            .description
+            .as_deref(),
+        Some("local stays pending")
+    );
+    assert!(repo.branch_description_pending("tester-b1").unwrap());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn close_syncs_to_server_as_metadata_only_push() {
     let temp = tempfile::TempDir::new().unwrap();
     let repo = fixture_repo(temp.path(), None);

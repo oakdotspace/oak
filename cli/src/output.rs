@@ -819,6 +819,15 @@ impl JsonErrorEnvelope {
                 None,
                 None,
             ),
+            oak_core::OakError::PublicationUnconfirmed {
+                reconciliation_commands,
+                ..
+            } => (
+                "publication_unconfirmed",
+                reconciliation_commands.clone(),
+                None,
+                None,
+            ),
             _ => ("error", Vec::new(), None, None),
         };
         JsonErrorEnvelope {

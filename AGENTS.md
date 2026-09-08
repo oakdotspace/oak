@@ -176,9 +176,10 @@ oak finish --desc-file /tmp/oak-finish-desc.txt --json
 The agent finalizes after every prompt without waiting for confirmation:
 `oak finish` preflights the mount, writes the branch description, checkpoints
 dirty overlay work if needed, publishes the virtual branch, and ends the mount
-after publish succeeds. It is a retryable saga, not a rollback-atomic
-transaction; if one leg fails, the JSON names the completed phase and the next
-manual command. From the space root, use
+after publish succeeds. It is a multi-leg saga, not a rollback-atomic
+transaction. Explicitly rejected legs can name a manual retry, but an
+unconfirmed publication has no retry command: use its read-only reconciliation
+commands before deciding what to do. From the space root, use
 `oak mount finish ./<slug>/<repo> --desc-file <file> --json`.
 
 To sweep up any mounts left behind, clean every finished mount in the
@@ -228,7 +229,9 @@ oak finish --desc-file /tmp/oak-branch-desc.txt --json
 
 `oak commit` is a local checkpoint only; it does not publish. `oak finish
 --json` preflights before mutating, stages the branch description, publishes
-retryably, and reports any stopped phase as machine-readable JSON. Use
+once, and reports any stopped phase as machine-readable JSON. If publication
+is unconfirmed, inspect the exact remote branch named in the error before
+deciding whether to retry. Use
 `oak commit --push --json --quiet` only when you explicitly want a
 checkpoint-plus-publish before final finish. Do not merge your own branch
 unless the user explicitly asks for a safe-merge/land flow.

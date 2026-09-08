@@ -81,9 +81,11 @@ nothing at all is written (the operation is atomic). Preview with
 
 ## Interrupted finish / mount finish
 
-`oak finish` and `oak mount finish` are retryable sagas. On a failed leg the
-JSON reports the phase reached and the exact next command — run that command.
-The mount stays intact until publish succeeds; work is never dropped.
+`oak finish` and `oak mount finish` are multi-leg sagas. JSON reports the phase
+reached. An explicit rejection may name a manual retry; an unconfirmed
+publication has a null retry command and supplies read-only reconciliation
+commands instead. The mount stays intact until publish succeeds; work is never
+dropped.
 
 ## Escape hatch to git
 

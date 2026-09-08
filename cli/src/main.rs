@@ -2111,6 +2111,7 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         OakError::MergePredictionUncertified(_) => 7,
         OakError::Http(_)
         | OakError::Server(_)
+        | OakError::PublicationUnconfirmed { .. }
         | OakError::R2(_)
         | OakError::RemoteRepoNotFound(_)
         | OakError::RemoteRepoAlreadyExists(_)
