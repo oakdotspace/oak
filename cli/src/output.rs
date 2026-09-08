@@ -180,6 +180,7 @@ pub fn vlog(msg: &str) {
 /// Structured commands (`--json`, porcelain, compact rows, hook protocols) are
 /// never allowed to animate, even when `OAK_PROGRESS=always`, because Oak is an
 /// agent-first CLI and those streams must stay parseable and token-efficient.
+/// Informational progress is routed to stderr for these commands as well.
 pub fn configure_activity(structured_output: bool) {
     STRUCTURED_OUTPUT.store(structured_output, Ordering::Relaxed);
 }
@@ -1390,9 +1391,13 @@ pub fn success(msg: &str) {
     ));
 }
 
-/// Print an info message
+/// Print informational progress, keeping structured stdout free of narration.
 pub fn info(msg: &str) {
-    emit_line(msg);
+    if STRUCTURED_OUTPUT.load(Ordering::Relaxed) {
+        emit_stderr_line(msg);
+    } else {
+        emit_line(msg);
+    }
 }
 
 /// Print a warning message (to stderr — diagnostics stay off the data channel)
