@@ -174,6 +174,89 @@ fn capture_persists_immutable_bytes_without_changing_head_or_stat_cache() {
 }
 
 #[test]
+fn repeated_and_cross_branch_captures_keep_distinct_occurrence_provenance() {
+    let (dir, head) = fixture();
+    let (first_output, first) = capture(dir.path(), &[]);
+    let (repeat_output, repeat) = capture(dir.path(), &[]);
+    assert!(first_output.status.success(), "{first}");
+    assert!(repeat_output.status.success(), "{repeat}");
+    assert_eq!(first["change_set"]["id"], repeat["change_set"]["id"]);
+    assert_ne!(first["capture_id"], repeat["capture_id"]);
+
+    let repo = SqliteRepository::open(&dir.path().join(".oak/oak.db")).unwrap();
+    repo.store_branch(&Branch::new("other".into(), None, Some("main".into())))
+        .unwrap();
+    repo.set_branch_head("other", &head).unwrap();
+    repo.set_current_branch("other").unwrap();
+    drop(repo);
+
+    let (other_output, other) = capture(dir.path(), &[]);
+    assert!(other_output.status.success(), "{other}");
+    assert_eq!(first["change_set"]["id"], other["change_set"]["id"]);
+    assert_ne!(first["capture_id"], other["capture_id"]);
+    assert_ne!(repeat["capture_id"], other["capture_id"]);
+
+    let reopened = SqliteRepository::open(&dir.path().join(".oak/oak.db")).unwrap();
+    let first_record = reopened
+        .get_change_capture(first["capture_id"].as_str().unwrap())
+        .unwrap();
+    let repeat_record = reopened
+        .get_change_capture(repeat["capture_id"].as_str().unwrap())
+        .unwrap();
+    let other_record = reopened
+        .get_change_capture(other["capture_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(first_record.provenance.source_branch, "topic");
+    assert_eq!(repeat_record.provenance.source_branch, "topic");
+    assert_eq!(other_record.provenance.source_branch, "other");
+    for record in [&first_record, &repeat_record, &other_record] {
+        assert_eq!(record.provenance.owner, "acme");
+        assert_eq!(record.provenance.name, "widgets");
+        assert_eq!(
+            record.provenance.origin.as_deref(),
+            Some("https://oak.space")
+        );
+        assert_eq!(record.provenance.base_commit.as_ref(), Some(&head));
+        assert_eq!(record.change_set.id().as_str(), first["change_set"]["id"]);
+    }
+}
+
+#[test]
+fn capture_accepts_a_sanitized_origin_with_at_in_its_path() {
+    let (dir, _) = fixture();
+    let repo = SqliteRepository::open(&dir.path().join(".oak/oak.db")).unwrap();
+    repo.set_metadata(
+        MetadataKey::RemoteUrl,
+        "https://example.invalid/@tenant/path",
+    )
+    .unwrap();
+    drop(repo);
+
+    let (output, receipt) = capture(dir.path(), &[]);
+    assert!(output.status.success(), "{receipt}");
+    assert_eq!(
+        receipt["repository"]["origin"],
+        "https://example.invalid/@tenant/path"
+    );
+}
+
+#[test]
+fn capture_preserves_the_existing_long_branch_name_contract() {
+    let (dir, head) = fixture();
+    let branch = "b".repeat(256);
+    let repo = SqliteRepository::open(&dir.path().join(".oak/oak.db")).unwrap();
+    repo.store_branch(&Branch::new(branch.clone(), None, Some("main".into())))
+        .unwrap();
+    repo.set_branch_head(&branch, &head).unwrap();
+    repo.set_current_branch(&branch).unwrap();
+    drop(repo);
+
+    let (output, receipt) = capture(dir.path(), &[]);
+    assert!(output.status.success(), "{receipt}");
+    assert_eq!(receipt["base"]["branch"], branch);
+}
+
+#[test]
 fn capture_reports_an_incomplete_base_without_scanning_the_worktree() {
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join(".oak")).unwrap();
@@ -536,6 +619,14 @@ fn capture_receipt_bounds_summaries_but_identity_covers_every_selected_change() 
         receipt["change_set"]["identity_covers"],
         "complete_change_set"
     );
+    assert_eq!(receipt["lookup"], "durable_local_sqlite");
+    let capture_id = receipt["capture_id"]
+        .as_str()
+        .expect("successful captures expose an occurrence ID");
+
+    // Lookup resolves the immutable stored descriptor, never a later worktree
+    // scan. Removing every captured path after publication must not change it.
+    std::fs::remove_dir_all(dir.path().join("many")).unwrap();
 
     let repo = SqliteRepository::open(&dir.path().join(".oak/oak.db")).unwrap();
     let base_commit = repo.get_commit(&head).unwrap().unwrap();
@@ -553,6 +644,25 @@ fn capture_receipt_bounds_summaries_but_identity_covers_every_selected_change() 
     )
     .unwrap();
     assert_eq!(receipt["change_set"]["id"], reconstructed.id().as_str());
+
+    let stored = repo
+        .get_change_capture(capture_id)
+        .expect("durable lookup validates stored capture");
+    assert_eq!(stored.capture_id, capture_id);
+    assert_eq!(stored.change_set, reconstructed);
+    match stored.change_set.scope() {
+        oak_core::ChangeScopeV1::Paths { paths } => assert_eq!(paths.len(), 80),
+        oak_core::ChangeScopeV1::Full => panic!("expected the complete path-scoped descriptor"),
+    }
+    assert_eq!(stored.change_set.changes().len(), 80);
+    assert_eq!(stored.provenance.owner, "acme");
+    assert_eq!(stored.provenance.name, "widgets");
+    assert_eq!(
+        stored.provenance.origin.as_deref(),
+        Some("https://oak.space")
+    );
+    assert_eq!(stored.provenance.source_branch, "topic");
+    assert_eq!(stored.provenance.base_commit.as_ref(), Some(&head));
 }
 
 #[cfg(unix)]

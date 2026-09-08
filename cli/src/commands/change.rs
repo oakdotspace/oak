@@ -7,6 +7,7 @@ use std::time::Duration;
 use oak_core::{
     CanonicalChangeSetV1, CanonicalPathChangeV1, ChangeScopeV1, Hash, HashFormat, IgnorePatterns,
     Manifest, ManifestEntry, MetadataKey, OakError, Repository, Result, SparseCone,
+    SqliteRepository,
 };
 use serde::Serialize;
 
@@ -98,6 +99,8 @@ struct CaptureChangeSetSummary<'a> {
 struct CaptureReceipt<'a> {
     schema_version: u8,
     kind: &'static str,
+    capture_id: &'a str,
+    lookup: &'static str,
     repository: RepositoryAuthority,
     base: CaptureBase,
     scope: CaptureScopeSummary<'a>,
@@ -120,7 +123,7 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
     }
     let _lock =
         crate::workdir_lock::WorkdirLock::acquire_wait(&ctx.oak_dir, Duration::from_secs(2))?;
-    let repo = ctx.open()?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
 
     let format = HashFormat::from_metadata(repo.get_metadata(MetadataKey::HashFormat)?.as_deref())?;
     if format != HashFormat::V1 {
@@ -129,13 +132,13 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
         ));
     }
 
-    let (owner, name) = super::read_repo_identity(repo.as_ref())?;
+    let (owner, name) = super::read_repo_identity(&repo)?;
     let origin = sanitize_origin(repo.get_metadata(MetadataKey::RemoteUrl)?);
     let branch = repo
         .get_current_branch_name()?
         .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
-    let base_commit = super::commit::resolve_effective_head(repo.as_ref(), &branch)?;
-    let base_manifest = manifest_for_capture_base(repo.as_ref(), base_commit.as_ref(), &branch)?;
+    let base_commit = super::commit::resolve_effective_head(&repo, &branch)?;
+    let base_manifest = manifest_for_capture_base(&repo, base_commit.as_ref(), &branch)?;
 
     // A root selector covers the full tree but remains an explicit request.
     // Do not erase that intent when normalized filters become empty.
@@ -157,11 +160,11 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
     // selected path happens to have the same content identity.
     let sparse = SparseCone::from_metadata(repo.get_metadata(MetadataKey::SparsePaths)?.as_deref());
     let restricted: HashSet<String> =
-        super::restricted::restricted_paths_in_manifest(repo.as_ref(), &base_manifest)
+        super::restricted::restricted_paths_in_manifest(&repo, &base_manifest)
             .into_iter()
             .collect();
     let known_loss: HashSet<String> =
-        super::known_loss::known_lost_paths_in_manifest(repo.as_ref(), &base_manifest)
+        super::known_loss::known_lost_paths_in_manifest(&repo, &base_manifest)
             .into_iter()
             .collect();
     let unavailable: HashSet<String> = restricted.union(&known_loss).cloned().collect();
@@ -225,13 +228,9 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
     let selected =
         |candidate: &str| requested_and_materialized(candidate) && !unavailable.contains(candidate);
     let ignore = IgnorePatterns::new(&ctx.work_tree)?;
-    let captured_entries = super::commit::scan_working_dir_for_capture(
-        &ctx.work_tree,
-        repo.as_ref(),
-        &ignore,
-        &selected,
-    )?;
-    verify_captured_blobs(repo.as_ref(), &captured_entries)?;
+    let captured_entries =
+        super::commit::scan_working_dir_for_capture(&ctx.work_tree, &repo, &ignore, &selected)?;
+    verify_captured_blobs(&repo, &captured_entries)?;
     let selected_working_tree_paths = captured_entries.len();
     let captured_paths: HashSet<&str> = captured_entries
         .iter()
@@ -253,14 +252,14 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
     }
     let result_entries: Vec<ManifestEntry> = result.into_values().collect();
     let result_tree = repo.put_tree(result_entries.clone())?;
-    verify_captured_tree(repo.as_ref(), &result_tree, &result_entries)?;
+    verify_captured_tree(&repo, &result_tree, &result_entries)?;
     let result_manifest = Manifest {
         hash: result_tree,
         entries: result_entries,
     };
     let change_set = CanonicalChangeSetV1::from_manifests(&base_manifest, &result_manifest, scope)?;
 
-    let observed_head = super::commit::resolve_effective_head(repo.as_ref(), &branch)?;
+    let observed_head = super::commit::resolve_effective_head(&repo, &branch)?;
     if observed_head != base_commit {
         return Err(OakError::WorktreeCaptureRaced {
             detail: format!(
@@ -271,9 +270,22 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
         });
     }
 
+    let capture_id = format!("capture-{}", uuid::Uuid::new_v4().simple());
+    repo.store_change_capture(
+        &capture_id,
+        &change_set,
+        &owner,
+        &name,
+        origin.as_deref(),
+        &branch,
+        base_commit.as_ref(),
+    )?;
+
     let receipt = CaptureReceipt {
         schema_version: 1,
         kind: "working_tree_change_capture",
+        capture_id: &capture_id,
+        lookup: "durable_local_sqlite",
         repository: RepositoryAuthority {
             origin,
             owner,

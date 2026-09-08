@@ -705,6 +705,15 @@ impl JsonErrorEnvelope {
             oak_core::OakError::CapturedTreeIntegrity { .. } => {
                 ("captured_tree_integrity", Vec::new(), None, None)
             }
+            oak_core::OakError::ChangeCaptureNotFound { .. } => (
+                "change_capture_not_found",
+                vec!["oak change capture --json".to_string()],
+                None,
+                None,
+            ),
+            oak_core::OakError::ChangeCaptureIntegrity { .. } => {
+                ("change_capture_integrity", Vec::new(), None, None)
+            }
             oak_core::OakError::ChangeCaptureScopeExcluded { .. } => {
                 ("capture_scope_excluded", Vec::new(), None, None)
             }

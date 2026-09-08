@@ -119,6 +119,12 @@ pub enum OakError {
     #[error("Captured tree integrity check failed for {hash}: {detail}")]
     CapturedTreeIntegrity { hash: String, detail: String },
 
+    #[error("Change capture {capture_id:?} was not found. Rerun `oak change capture --json` to create a durable local lookup record.")]
+    ChangeCaptureNotFound { capture_id: String },
+
+    #[error("Change capture {capture_id:?} failed durable lookup validation: {detail}")]
+    ChangeCaptureIntegrity { capture_id: String, detail: String },
+
     #[error("{0}")]
     DirtyWorkingTree(String),
 
