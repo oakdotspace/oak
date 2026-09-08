@@ -876,9 +876,22 @@ async fn sync_branch_metadata_to_server(
     {
         Ok(()) if emit_success => output::success(success_message),
         Ok(()) => {}
-        Err(e) => output::warning(&format!(
-            "Saved locally but {warning_action}: {e}. Run `oak push` to retry."
-        )),
+        Err(e) => {
+            if let OakError::PublicationUnconfirmed {
+                reconciliation_commands,
+                ..
+            } = &e
+            {
+                output::warning(&format!("Saved locally but {warning_action}: {e}"));
+                for command in reconciliation_commands {
+                    output::warning(&format!("Inspect remote state: {command}"));
+                }
+            } else {
+                output::warning(&format!(
+                    "Saved locally but {warning_action}: {e}. Run `oak push` to retry."
+                ));
+            }
+        }
     }
 }
 
