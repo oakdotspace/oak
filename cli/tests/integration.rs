@@ -2381,6 +2381,123 @@ async fn test_clone_branch_clones_then_switches_to_remote_branch() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn test_legacy_clone_branch_preserves_a_headless_branch_seeded_at_main() {
+    let temp = TempDir::new().unwrap();
+    let manifest = Manifest::empty();
+    let main = oak_core::Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        manifest.hash.clone(),
+        "tester".to_string(),
+        Some("main seed".to_string()),
+        vec![],
+        chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .unwrap();
+    let main_branch = json!({
+        "name": "main",
+        "description": null,
+        "parent_branch": null,
+        "status": "open",
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    let feature_branch = json!({
+        "name": "remote-feature",
+        "description": null,
+        "parent_branch": "main",
+        "status": "open",
+        "created_at": "2026-01-01T00:00:01Z"
+    });
+
+    let server = MockServer::builder().start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/integrity/capabilities"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "oak"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": main.hash.as_str(),
+            "branch": main_branch.clone(),
+            "branches": [main_branch.clone(), feature_branch.clone()],
+            "commits": [{
+                "hash": main.hash.as_str(),
+                "branch_name": "main",
+                "parent_hash": null,
+                "manifest_hash": manifest.hash.as_str(),
+                "author": "tester",
+                "message": "main seed",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "files": []
+            }],
+            "blobs": [],
+            "trees": [{"hash": manifest.hash.as_str(), "entries": []}]
+        })))
+        .with_priority(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .and(query_param("branch_name", "remote-feature"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": main.hash.as_str(),
+            "branch": feature_branch.clone(),
+            "branches": [feature_branch],
+            "commits": [],
+            "blobs": [],
+            "trees": []
+        })))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let output = oak_bin(
+        temp.path(),
+        &[
+            "clone",
+            "--remote",
+            &server.uri(),
+            "--branch",
+            "remote-feature",
+            "--allow-legacy-scope",
+            "oak/oak",
+            "cloned",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "legacy headless branch clone failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let repo = open_repo(&temp.path().join("cloned"));
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some("remote-feature")
+    );
+    assert_eq!(
+        repo.get_branch_head("remote-feature").unwrap().as_ref(),
+        Some(&main.hash),
+        "a branch with no own commits must retain its authoritative main seed"
+    );
+    assert_eq!(repo.get_head().unwrap().as_ref(), Some(&main.hash));
+}
+
 /// Switching to a branch the remote has already merged (closed) must not
 /// resurrect it locally.
 #[tokio::test(flavor = "current_thread")]

@@ -116,7 +116,13 @@ Initialize a repository in the current (or given) directory.
 ### oak clone [ORG/REPO] [DEST]
 Clone from the server. Bare `repo` defaults to your personal org. Omitting
 the repo opens an interactive picker — always pass it when unattended.
-- `--branch NAME` — switch to that remote branch after cloning
+- `--branch NAME` — select that open remote branch; capable servers bind it to
+  the pull and materialize it directly, while legacy servers retain the
+  clone-then-fetch behavior
+- `--expected-head FULL` — with `--branch`, require the server to prove that
+  exact open branch/head before creating the destination, bind it to the pull,
+  and materialize that branch directly. The pin never falls back or retries at
+  a different head. It does not narrow history; add `--shallow` independently.
 - `--shallow` — only the newest commit on the selected branch (the default
   branch when `--branch` is omitted). Its working tree remains complete, but
   local history plus integrity-proof and recovery scope are narrower.

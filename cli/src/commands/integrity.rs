@@ -114,6 +114,9 @@ pub struct IntegrityReport {
     /// Echo of the sparse worktree contract explicitly selected for clone.
     #[serde(default)]
     pub sparse_materialization_protocol: Option<String>,
+    /// Authorized selected-branch identity bound into a clone snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_branch: Option<SelectedBranchEvidence>,
     /// Echo of the explicitly requested operator-adjudicated known-loss wire
     /// protocol. A client must not degrade without this exact acknowledgement.
     #[serde(default)]
@@ -135,8 +138,30 @@ pub struct IntegrityReport {
     pub recommended_next_commands: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SelectedBranchEvidence {
+    pub name: String,
+    pub head: String,
+    pub status: String,
+}
+
 fn bool_true() -> bool {
     true
+}
+
+/// Render one data argument in a copyable POSIX-shell command. Every dynamic
+/// acquisition value crosses this boundary so paths, remotes, and future
+/// branch-name syntax can never become shell operators.
+fn shell_argument(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@'))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 fn proves_complete_health(report: &IntegrityReport) -> bool {
@@ -203,6 +228,8 @@ struct FetchRequest<'a> {
     depth: Option<u32>,
     blob: Option<&'a str>,
     branch: Option<&'a str>,
+    selected_branch: Option<&'a str>,
+    expected_head: Option<&'a str>,
     paths: Option<&'a [String]>,
     max_chunks: Option<usize>,
     max_bytes: Option<u64>,
@@ -212,6 +239,7 @@ struct FetchRequest<'a> {
 }
 
 pub(crate) const SPARSE_MATERIALIZATION_PROTOCOL: &str = "cone_v1";
+pub(crate) const SELECTED_BRANCH_ACQUISITION: &str = "exact_head_v1";
 
 pub(crate) fn effective_token(remote: &str) -> Option<String> {
     super::credentials::effective_token(remote, None)
@@ -235,6 +263,12 @@ async fn fetch_report(
     }
     if let Some(branch) = options.branch {
         query.push(("branch", branch.to_string()));
+    }
+    if let Some(branch) = options.selected_branch {
+        query.push(("selected_branch", branch.to_string()));
+    }
+    if let Some(head) = options.expected_head {
+        query.push(("expected_head", head.to_string()));
     }
     if let Some(paths) = options.paths.filter(|paths| !paths.is_empty()) {
         query.push(("paths", paths.join(",")));
@@ -364,6 +398,8 @@ pub async fn doctor(
             depth,
             blob: None,
             branch: None,
+            selected_branch: None,
+            expected_head: None,
             paths: None,
             max_chunks,
             max_bytes,
@@ -409,6 +445,8 @@ pub async fn blob_info_scoped(
             depth,
             blob: Some(hash),
             branch,
+            selected_branch: None,
+            expected_head: None,
             paths: None,
             max_chunks: Some(100_000),
             max_bytes: Some(256 * 1024 * 1024),
@@ -514,56 +552,109 @@ pub(crate) async fn preflight_clone_with_policy_and_token(
     policy: CloneIntegrityPolicy,
     auth_token: Option<&str>,
 ) -> Result<ClonePreflightEvidence> {
-    let (credential_accepted, sparse_materialization_v1) = match probe_clone_preflight_capability(
-        remote, repo, auth_token,
+    preflight_clone_acquisition_with_policy_and_token(
+        remote, repo, shallow, branch, None, None, paths, policy, auth_token,
     )
-    .await?
-    {
-        ClonePreflightCapability::BoundedV1 {
-            credential_accepted,
-            sparse_materialization_v1,
-        } => (credential_accepted, sparse_materialization_v1),
-        ClonePreflightCapability::LegacyAccessible => {
-            let scoped =
-                shallow || branch.is_some() || paths.is_some_and(|paths| !paths.is_empty());
-            if !scoped || policy.allow_legacy_scope {
-                // Old servers cannot prove whether a presented credential was
-                // accepted. Pull may still use the bound token, but never
-                // persist it as valid without positive same-credential proof.
-                return Ok(ClonePreflightEvidence {
-                    credential_accepted: false,
-                    snapshot_token: None,
-                    known_lost_blob_hashes: std::collections::HashSet::new(),
-                    sparse_materialization_v1: false,
-                });
-            }
-            return Err(OakError::Server(
-                "this accessible server does not advertise bounded scoped integrity preflight; its pull endpoint may still honor depth, branch, and sparse paths, but Oak cannot prove that scope before download. Upgrade the server or retry with --allow-legacy-scope to waive only the preflight proof (downloaded objects remain hash-verified)"
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn preflight_clone_acquisition_with_policy_and_token(
+    remote: &str,
+    repo: &str,
+    shallow: bool,
+    branch: Option<&str>,
+    selected_branch: Option<&str>,
+    expected_head: Option<&str>,
+    paths: Option<&[String]>,
+    policy: CloneIntegrityPolicy,
+    auth_token: Option<&str>,
+) -> Result<ClonePreflightEvidence> {
+    if selected_branch.is_none() && expected_head.is_some() {
+        return Err(OakError::InvalidArgument(
+            "an expected clone head requires a selected branch".to_string(),
+        ));
+    }
+    if let Some(expected) = expected_head {
+        if expected.len() != 64 || Hash::from_hex(expected).is_err() {
+            return Err(OakError::InvalidArgument(
+                "clone --expected-head requires a full lowercase 64-character Oak commit hash"
                     .to_string(),
             ));
         }
-    };
+    }
+    let (credential_accepted, sparse_materialization_v1, selected_branch_acquisition) =
+        match probe_clone_preflight_capability(remote, repo, auth_token).await? {
+            ClonePreflightCapability::BoundedV1 {
+                credential_accepted,
+                sparse_materialization_v1,
+                selected_branch_acquisition,
+            } => {
+                if expected_head.is_some() && !selected_branch_acquisition {
+                    return Err(OakError::Server(
+                    "this server does not support exact selected-branch acquisition; upgrade the server before using --expected-head"
+                        .to_string(),
+                ));
+                }
+                (
+                    credential_accepted,
+                    sparse_materialization_v1,
+                    selected_branch_acquisition,
+                )
+            }
+            ClonePreflightCapability::LegacyAccessible => {
+                if expected_head.is_some() {
+                    return Err(OakError::Server(
+                    "this server does not support exact selected-branch acquisition; --expected-head never falls back to legacy clone behavior"
+                        .to_string(),
+                ));
+                }
+                let scoped =
+                    shallow || branch.is_some() || paths.is_some_and(|paths| !paths.is_empty());
+                if !scoped || policy.allow_legacy_scope {
+                    // Old servers cannot prove whether a presented credential was
+                    // accepted. Pull may still use the bound token, but never
+                    // persist it as valid without positive same-credential proof.
+                    return Ok(ClonePreflightEvidence {
+                        credential_accepted: false,
+                        snapshot_token: None,
+                        known_lost_blob_hashes: std::collections::HashSet::new(),
+                        sparse_materialization_v1: false,
+                        selected_branch: None,
+                    });
+                }
+                return Err(OakError::Server(
+                "this accessible server does not advertise bounded scoped integrity preflight; its pull endpoint may still honor depth, branch, and sparse paths, but Oak cannot prove that scope before download. Upgrade the server or retry with --allow-legacy-scope to waive only the preflight proof (downloaded objects remain hash-verified)"
+                    .to_string(),
+            ));
+            }
+        };
+    let selected_branch = selected_branch.filter(|_| selected_branch_acquisition);
     let verification = clone_preflight_verification();
-    let (snapshot_token, known_lost_blob_hashes) = preflight_clone_with_policy_and_verification(
-        remote,
-        repo,
-        shallow,
-        branch,
-        paths,
-        policy,
-        (
-            verification,
-            auth_token,
-            sparse_materialization_v1 && paths.is_some_and(|paths| !paths.is_empty()),
-        ),
-    )
-    .await?;
+    let (snapshot_token, known_lost_blob_hashes, selected_branch) =
+        preflight_clone_with_policy_and_verification(
+            remote,
+            repo,
+            shallow,
+            branch,
+            selected_branch,
+            expected_head,
+            paths,
+            policy,
+            (
+                verification,
+                auth_token,
+                sparse_materialization_v1 && paths.is_some_and(|paths| !paths.is_empty()),
+            ),
+        )
+        .await?;
     Ok(ClonePreflightEvidence {
         credential_accepted,
         snapshot_token: Some(snapshot_token),
         known_lost_blob_hashes,
         sparse_materialization_v1: sparse_materialization_v1
             && paths.is_some_and(|paths| !paths.is_empty()),
+        selected_branch,
     })
 }
 
@@ -572,6 +663,7 @@ pub(crate) struct ClonePreflightEvidence {
     pub snapshot_token: Option<String>,
     pub known_lost_blob_hashes: std::collections::HashSet<String>,
     pub sparse_materialization_v1: bool,
+    pub selected_branch: Option<SelectedBranchEvidence>,
 }
 
 fn clone_preflight_verification() -> Verification {
@@ -585,6 +677,7 @@ enum ClonePreflightCapability {
     BoundedV1 {
         credential_accepted: bool,
         sparse_materialization_v1: bool,
+        selected_branch_acquisition: bool,
     },
     LegacyAccessible,
 }
@@ -627,6 +720,10 @@ async fn probe_clone_preflight_capability(
                     .get("sparse_materialization_protocol")
                     .and_then(|value| value.as_str())
                     == Some(SPARSE_MATERIALIZATION_PROTOCOL),
+                selected_branch_acquisition: value
+                    .get("selected_branch_acquisition")
+                    .and_then(|value| value.as_str())
+                    == Some(SELECTED_BRANCH_ACQUISITION),
             });
         }
         return Err(OakError::Server(
@@ -655,15 +752,22 @@ async fn probe_clone_preflight_capability(
     Err(crate::http::server_error(repo_info).await)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn preflight_clone_with_policy_and_verification(
     remote: &str,
     repo: &str,
     shallow: bool,
     branch: Option<&str>,
+    selected_branch: Option<&str>,
+    expected_head: Option<&str>,
     paths: Option<&[String]>,
     policy: CloneIntegrityPolicy,
     proof: (Verification, Option<&str>, bool),
-) -> Result<(String, std::collections::HashSet<String>)> {
+) -> Result<(
+    String,
+    std::collections::HashSet<String>,
+    Option<SelectedBranchEvidence>,
+)> {
     let (verification, auth_token, sparse_materialization_v1) = proof;
     let depth = shallow.then_some(1);
     let result = fetch_report(
@@ -674,6 +778,8 @@ async fn preflight_clone_with_policy_and_verification(
             depth,
             blob: None,
             branch,
+            selected_branch,
+            expected_head,
             paths,
             max_chunks: None,
             max_bytes: None,
@@ -719,15 +825,51 @@ async fn preflight_clone_with_policy_and_verification(
             "invalid integrity response: bounded preflight omitted its snapshot token".to_string(),
         )
     })?;
+    let selected_evidence = match selected_branch {
+        Some(name) => {
+            let evidence = report.selected_branch.clone().ok_or_else(|| {
+                OakError::Server(
+                    "invalid integrity response: clone proof omitted selected branch identity"
+                        .to_string(),
+                )
+            })?;
+            let head_matches = expected_head.is_none_or(|head| evidence.head == head);
+            if evidence.name != name
+                || !head_matches
+                || evidence.status != "open"
+                || evidence.head.len() != 64
+                || Hash::from_hex(&evidence.head).is_err()
+            {
+                return Err(OakError::Server(
+                    "invalid integrity response: selected branch identity did not match the requested open branch and optional exact head"
+                        .to_string(),
+                ));
+            }
+            Some(evidence)
+        }
+        None => {
+            if report.selected_branch.is_some() {
+                return Err(OakError::Server(
+                    "invalid integrity response: server returned unrequested selected branch identity"
+                        .to_string(),
+                ));
+            }
+            None
+        }
+    };
     if proves_complete_health(&report) {
-        return Ok((snapshot_token, std::collections::HashSet::new()));
+        return Ok((
+            snapshot_token,
+            std::collections::HashSet::new(),
+            selected_evidence,
+        ));
     }
     if let Some(hashes) = adjudicated_known_loss_hashes(&report)? {
         output::warning(&format!(
             "Server reports {} operator-adjudicated historical blob(s) as permanently unavailable; clone will preserve the history metadata and report omitted content",
             hashes.len()
         ));
-        return Ok((snapshot_token, hashes));
+        return Ok((snapshot_token, hashes, selected_evidence));
     }
     let budget_only = !report.healthy
         && report.status == "content_incomplete"
@@ -747,7 +889,11 @@ async fn preflight_clone_with_policy_and_verification(
         output::warning(
             "Clone integrity proof exhausted its bounded metadata budget; proceeding because --allow-unverified-integrity was explicitly supplied",
         );
-        return Ok((snapshot_token, std::collections::HashSet::new()));
+        return Ok((
+            snapshot_token,
+            std::collections::HashSet::new(),
+            selected_evidence,
+        ));
     }
     let first = report
         .findings
@@ -756,20 +902,31 @@ async fn preflight_clone_with_policy_and_verification(
         .unwrap_or_else(|| "server reported incomplete content".to_string());
     let mut recommended_next_commands = report.recommended_next_commands.clone();
     if budget_only {
-        let mut command = format!("oak clone {repo}");
+        let mut arguments = vec!["oak".to_string(), "clone".to_string(), repo.to_string()];
         if shallow {
-            command.push_str(" --shallow");
+            arguments.push("--shallow".to_string());
         }
-        if let Some(branch) = branch {
-            command.push_str(&format!(" --branch {branch}"));
+        if let Some(branch) = selected_branch.or(branch) {
+            arguments.extend(["--branch".to_string(), branch.to_string()]);
+        }
+        if let Some(head) = expected_head {
+            arguments.extend(["--expected-head".to_string(), head.to_string()]);
         }
         if let Some(paths) = paths {
             for path in paths {
-                command.push_str(&format!(" --path {path:?}"));
+                arguments.extend(["--path".to_string(), path.clone()]);
             }
         }
-        command.push_str(" --allow-unverified-integrity");
-        command.push_str(&format!(" --remote {remote}"));
+        arguments.extend([
+            "--allow-unverified-integrity".to_string(),
+            "--remote".to_string(),
+            remote.to_string(),
+        ]);
+        let command = arguments
+            .iter()
+            .map(|argument| shell_argument(argument))
+            .collect::<Vec<_>>()
+            .join(" ");
         recommended_next_commands.insert(0, command);
     }
     let guidance = if recommended_next_commands.is_empty() {
@@ -1227,6 +1384,8 @@ mod tests {
             false,
             None,
             None,
+            None,
+            None,
             CloneIntegrityPolicy {
                 allow_legacy_scope: false,
                 allow_unverified_budget: true,
@@ -1271,6 +1430,8 @@ mod tests {
             &server.uri(),
             "oak/repo",
             false,
+            None,
+            None,
             None,
             None,
             CloneIntegrityPolicy {
@@ -1321,6 +1482,8 @@ mod tests {
             false,
             None,
             None,
+            None,
+            None,
             CloneIntegrityPolicy::default(),
             (Verification::Metadata, None, false),
         )
@@ -1332,6 +1495,126 @@ mod tests {
                 server.uri()
             )),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_clone_budget_guidance_preserves_full_selection_and_pin() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        let expected = "a".repeat(64);
+        Mock::given(method("GET"))
+            .and(path("/api/oak/repo/integrity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "schema_version": 1,
+                "repo": "oak/repo",
+                "status": "content_incomplete",
+                "healthy": false,
+                "complete": false,
+                "truncated": true,
+                "verification": "metadata",
+                "proof_profile": "bounded_v1",
+                "snapshot_token": "test-snapshot",
+                "selected_branch": {"name": "feature", "head": expected, "status": "open"},
+                "scope": {"commit_count": 1, "manifest_count": 1, "blob_count": 0, "chunk_count": 0},
+                "findings": [{
+                    "code": "clone_preflight_wall_budget_exhausted",
+                    "affected": [],
+                    "recoverability": "unknown",
+                    "detail": "synthetic bounded proof budget"
+                }],
+                "recommended_next_commands": []
+            })))
+            .mount(&server)
+            .await;
+
+        let error = preflight_clone_with_policy_and_verification(
+            &server.uri(),
+            "oak/repo",
+            false,
+            None,
+            Some("feature"),
+            Some(&expected),
+            None,
+            CloneIntegrityPolicy::default(),
+            (Verification::Metadata, None, false),
+        )
+        .await
+        .expect_err("budget exhaustion remains fail closed by default");
+        let message = error.to_string();
+        assert!(
+            message.contains("oak clone oak/repo --branch feature"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("--expected-head {expected}")),
+            "{message}"
+        );
+        assert!(!message.contains("--shallow"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn clone_budget_guidance_shell_quotes_every_dynamic_argument() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        let expected = "b".repeat(64);
+        let selected = "feature; printf QA_MARKER";
+        Mock::given(method("GET"))
+            .and(path("/api/oak/repo/integrity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "schema_version": 1,
+                "repo": "oak/repo",
+                "status": "content_incomplete",
+                "healthy": false,
+                "complete": false,
+                "truncated": true,
+                "verification": "metadata",
+                "proof_profile": "bounded_v1",
+                "snapshot_token": "test-snapshot",
+                "selected_branch": {"name": selected, "head": expected, "status": "open"},
+                "scope": {"commit_count": 1, "manifest_count": 1, "blob_count": 0, "chunk_count": 0},
+                "findings": [{
+                    "code": "clone_preflight_history_budget_exhausted",
+                    "affected": [],
+                    "recoverability": "unknown",
+                    "detail": "synthetic bounded proof budget"
+                }],
+                "recommended_next_commands": []
+            })))
+            .mount(&server)
+            .await;
+
+        let path_with_quote = "docs/it's $(data)".to_string();
+        let error = preflight_clone_with_policy_and_verification(
+            &server.uri(),
+            "oak/repo",
+            true,
+            Some(selected),
+            Some(selected),
+            Some(&expected),
+            Some(std::slice::from_ref(&path_with_quote)),
+            CloneIntegrityPolicy::default(),
+            (Verification::Metadata, None, false),
+        )
+        .await
+        .expect_err("budget exhaustion remains fail closed by default");
+        let message = error.to_string();
+        assert!(
+            message.contains("--branch 'feature; printf QA_MARKER'"),
+            "{message}"
+        );
+        assert!(
+            message.contains("--path 'docs/it'\\''s $(data)'"),
+            "{message}"
+        );
+        assert!(message.contains("--shallow"), "{message}");
+        assert!(
+            message.contains(&format!("--expected-head {expected}")),
+            "{message}"
         );
     }
 
@@ -1511,6 +1794,47 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpinned_selected_branch_proof_rejects_non_native_head_length() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oak/repo/integrity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "schema_version": 1,
+                "repo": "oak/repo",
+                "status": "healthy",
+                "healthy": true,
+                "complete": true,
+                "truncated": false,
+                "verification": "metadata",
+                "proof_profile": "bounded_v1",
+                "snapshot_token": "selected",
+                "selected_branch": {"name": "feature", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "status": "open"},
+                "scope": {"commit_count": 1, "manifest_count": 1, "blob_count": 0, "chunk_count": 0},
+                "findings": []
+            })))
+            .mount(&server)
+            .await;
+
+        let error = preflight_clone_with_policy_and_verification(
+            &server.uri(),
+            "oak/repo",
+            false,
+            None,
+            Some("feature"),
+            None,
+            None,
+            CloneIntegrityPolicy::default(),
+            (Verification::Metadata, None, false),
+        )
+        .await
+        .expect_err("selected head must use Oak's native full identity");
+        assert!(error.to_string().contains("selected branch identity"));
     }
 
     #[tokio::test]

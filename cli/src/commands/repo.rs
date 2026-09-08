@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use oak_core::protocol::{BranchPullData, PullResponse};
 use oak_core::{
@@ -211,6 +211,7 @@ pub async fn clone_interactive_with_policy(
         shallow,
         None,
         None,
+        None,
         integrity_policy,
     )
     .await
@@ -326,9 +327,10 @@ pub async fn clone_repo_sparse(
     clone_repo_sparse_on_branch(remote, spec, dest, shallow, sparse, None).await
 }
 
-/// Clone with an optional post-clone branch selection. The selected branch is
-/// included in integrity preflight; for shallow clones it also selects the
-/// single history root fetched from the server.
+/// Clone with an optional branch selection. Capable servers bind and
+/// materialize that branch directly; legacy servers retain the original
+/// clone-then-fetch behavior. For shallow clones it also selects the single
+/// history root fetched from the server.
 pub async fn clone_repo_sparse_on_branch(
     remote: &str,
     spec: &str,
@@ -344,11 +346,13 @@ pub async fn clone_repo_sparse_on_branch(
         shallow,
         sparse,
         branch,
+        None,
         super::integrity::CloneIntegrityPolicy::default(),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn clone_repo_sparse_on_branch_with_policy(
     remote: &str,
     spec: &str,
@@ -356,6 +360,7 @@ pub async fn clone_repo_sparse_on_branch_with_policy(
     shallow: bool,
     sparse: Option<SparseCone>,
     branch: Option<&str>,
+    expected_head: Option<&str>,
     integrity_policy: super::integrity::CloneIntegrityPolicy,
 ) -> Result<()> {
     // `--branch` means "switch to this working branch after clone". Main is
@@ -380,6 +385,7 @@ pub async fn clone_repo_sparse_on_branch_with_policy(
         shallow,
         sparse,
         branch,
+        expected_head,
         integrity_policy,
         auth_token: super::integrity::effective_token(remote),
     };
@@ -399,6 +405,7 @@ struct CloneOptions<'a> {
     shallow: bool,
     sparse: Option<SparseCone>,
     branch: Option<&'a str>,
+    expected_head: Option<&'a str>,
     integrity_policy: super::integrity::CloneIntegrityPolicy,
     /// One normalized credential is bound to capability, proof, pull, and
     /// persisted metadata for the entire clone attempt.
@@ -411,11 +418,57 @@ struct ClonePullRequest<'a> {
     name: &'a str,
     shallow: bool,
     branch: Option<&'a str>,
+    selected_branch: Option<&'a str>,
+    expected_head: Option<&'a str>,
     sparse: Option<&'a SparseCone>,
     auth_token: Option<&'a str>,
     snapshot_token: Option<&'a str>,
     known_loss_protocol: bool,
     sparse_materialization_v1: bool,
+}
+
+struct CloneDestinationGuard {
+    repo_dir: PathBuf,
+    oak_dir: PathBuf,
+    remove_repo_dir: bool,
+    armed: std::cell::Cell<bool>,
+}
+
+impl CloneDestinationGuard {
+    fn new(repo_dir: PathBuf, oak_dir: PathBuf, remove_repo_dir: bool) -> Self {
+        Self {
+            repo_dir,
+            oak_dir,
+            remove_repo_dir,
+            armed: std::cell::Cell::new(true),
+        }
+    }
+
+    fn cleanup(&self) {
+        if !self.armed.get() {
+            return;
+        }
+        let result = if self.remove_repo_dir {
+            fs::remove_dir_all(&self.repo_dir)
+        } else {
+            fs::remove_dir_all(&self.oak_dir)
+        };
+        if result.is_ok()
+            || matches!(result, Err(ref error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            self.armed.set(false);
+        }
+    }
+
+    fn disarm(&self) {
+        self.armed.set(false);
+    }
+}
+
+impl Drop for CloneDestinationGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
 }
 
 fn validate_pull_missing_content(
@@ -432,6 +485,82 @@ fn validate_pull_missing_content(
     let mut ordered: Vec<String> = hashes.into_iter().collect();
     ordered.sort();
     Ok(ordered)
+}
+
+fn validate_pinned_pull_selection(
+    pull: &PullResponse,
+    selected: Option<&super::integrity::SelectedBranchEvidence>,
+) -> Result<Option<(String, oak_core::Hash)>> {
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    let branches: Vec<_> = pull
+        .branches
+        .iter()
+        .filter(|branch| branch.name == selected.name)
+        .chain(
+            pull.branch
+                .iter()
+                .filter(|branch| branch.name == selected.name),
+        )
+        .collect();
+    let branch = branches.first().copied().ok_or_else(|| {
+        OakError::Server(
+            "pull omitted the snapshot-bound selected branch; clone was not created".to_string(),
+        )
+    })?;
+    if branch.status != "open" {
+        return Err(OakError::Server(
+            "pull returned the snapshot-bound selected branch as non-open; clone was not created"
+                .to_string(),
+        ));
+    }
+    let head = oak_core::Hash::from_hex(&selected.head).map_err(|error| {
+        OakError::Server(format!(
+            "invalid snapshot-bound selected branch head: {error}"
+        ))
+    })?;
+    if branches.iter().skip(1).any(|candidate| {
+        candidate.description != branch.description
+            || candidate.parent_branch != branch.parent_branch
+            || candidate.status != branch.status
+            || candidate.created_at != branch.created_at
+            || candidate.close_reason != branch.close_reason
+    }) {
+        return Err(OakError::Server(
+            "pull returned conflicting metadata for the snapshot-bound selected branch; clone was not created"
+                .to_string(),
+        ));
+    }
+    let matching_commits: Vec<_> = pull
+        .commits
+        .iter()
+        .filter(|commit| commit.hash == selected.head)
+        .collect();
+    if matching_commits.len() != 1 {
+        return Err(OakError::Server(format!(
+            "pull omitted or duplicated selected branch '{}' exact head {}; clone was not created",
+            selected.name, selected.head
+        )));
+    }
+    let commit = super::pull::commit_from_pull_data(matching_commits[0]).map_err(|error| {
+        OakError::Server(format!(
+            "pull returned an invalid selected branch exact-head commit: {error}; clone was not created"
+        ))
+    })?;
+    let root_matches = commit.manifest_hash == oak_core::Tree::empty_hash()
+        || pull.trees.iter().any(|tree| {
+            tree.hash == commit.manifest_hash.0
+                && super::pull::wire_to_core_tree(tree)
+                    .is_ok_and(|decoded| decoded.hash == commit.manifest_hash)
+        });
+    if !root_matches {
+        return Err(OakError::Server(format!(
+            "pull omitted selected branch '{}' exact-head manifest {}; clone was not created",
+            selected.name, commit.manifest_hash
+        )));
+    }
+    Ok(Some((selected.name.clone(), head)))
 }
 
 pub(super) fn parse_pull_missing_content(
@@ -472,6 +601,12 @@ async fn request_clone_pull(
         if let Some(branch) = request.branch {
             req = req.query(&[("branch_name", branch)]);
         }
+    }
+    if let Some(selected_branch) = request.selected_branch {
+        req = req.query(&[("selected_branch", selected_branch)]);
+    }
+    if let Some(expected_head) = request.expected_head {
+        req = req.query(&[("expected_head", expected_head)]);
     }
     if let Some(token) = request.auth_token {
         req = req.header("authorization", format!("Bearer {token}"));
@@ -556,6 +691,7 @@ async fn get_single_repo(
         shallow,
         sparse,
         branch,
+        expected_head,
         integrity_policy,
         auth_token,
     } = options;
@@ -564,15 +700,18 @@ async fn get_single_repo(
     // Prove the requested history is servable before creating any destination
     // state or beginning the bulk pull download. Older servers return 404 for
     // this append-only endpoint and retain the legacy pull behavior.
-    // Full clone downloads the all-history snapshot and applies `--branch`
-    // locally afterward. Only a shallow clone narrows the server-side history
-    // root to the selected branch, so its proof must use the same scope.
+    // Full clone downloads the all-history snapshot. Only a shallow clone
+    // narrows the server-side history root to the selected branch, so its
+    // history proof must use the same scope. Capable servers independently
+    // bind either shape to the requested selected-branch identity.
     let preflight_branch = shallow.then_some(branch).flatten();
-    let mut preflight = super::integrity::preflight_clone_with_policy_and_token(
+    let mut preflight = super::integrity::preflight_clone_acquisition_with_policy_and_token(
         remote,
         &format!("{owner}/{name}"),
         shallow,
         preflight_branch,
+        branch,
+        expected_head,
         sparse.as_ref().map(SparseCone::prefixes),
         integrity_policy,
         auth_token.as_deref(),
@@ -593,7 +732,22 @@ async fn get_single_repo(
     // user's existing directory is rarely what they want and on some platforms
     // fails outright (e.g. removing the current working directory).
     let we_created_dest = !repo_dir.exists();
+    if !we_created_dest {
+        let metadata = fs::symlink_metadata(&repo_dir)?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_dir()
+            || fs::read_dir(&repo_dir)?.next().transpose()?.is_some()
+        {
+            return Err(OakError::InvalidArgument(format!(
+                "clone destination '{}' is not empty or is not a plain directory (files and symlinks are refused)",
+                repo_dir.display()
+            )));
+        }
+    }
     fs::create_dir_all(&repo_dir)?;
+    let destination_guard =
+        CloneDestinationGuard::new(repo_dir.clone(), oak_dir.clone(), we_created_dest);
+    let cleanup = || destination_guard.cleanup();
 
     // Initialize local repo
     fs::create_dir_all(&oak_dir)?;
@@ -630,6 +784,11 @@ async fn get_single_repo(
             name,
             shallow,
             branch,
+            selected_branch: preflight
+                .selected_branch
+                .as_ref()
+                .map(|selected| selected.name.as_str()),
+            expected_head,
             sparse: sparse.as_ref(),
             auth_token: auth_token.as_deref(),
             snapshot_token: preflight.snapshot_token.as_deref(),
@@ -638,15 +797,6 @@ async fn get_single_repo(
         },
     )
     .await?;
-
-    let cleanup = || {
-        if we_created_dest {
-            let _ = fs::remove_dir_all(&repo_dir);
-        } else {
-            // Just remove the .oak directory we created.
-            let _ = fs::remove_dir_all(&oak_dir);
-        }
-    };
 
     if resp.status().as_u16() == 404 {
         cleanup();
@@ -657,11 +807,20 @@ async fn get_single_repo(
     // bound credential and requested scope; never reuse or weaken the stale
     // snapshot. A second race is surfaced so clone work remains finite.
     if resp.status().as_u16() == 412 {
-        preflight = super::integrity::preflight_clone_with_policy_and_token(
+        if expected_head.is_some() {
+            cleanup();
+            return Err(OakError::Server(
+                "repository snapshot or selected branch changed after exact-head preflight; the exact pinned clone was not acquired"
+                    .to_string(),
+            ));
+        }
+        preflight = super::integrity::preflight_clone_acquisition_with_policy_and_token(
             remote,
             &format!("{owner}/{name}"),
             shallow,
             preflight_branch,
+            branch,
+            None,
             sparse.as_ref().map(SparseCone::prefixes),
             integrity_policy,
             auth_token.as_deref(),
@@ -676,6 +835,11 @@ async fn get_single_repo(
                 name,
                 shallow,
                 branch,
+                selected_branch: preflight
+                    .selected_branch
+                    .as_ref()
+                    .map(|selected| selected.name.as_str()),
+                expected_head: None,
                 sparse: sparse.as_ref(),
                 auth_token: auth_token.as_deref(),
                 snapshot_token: preflight.snapshot_token.as_deref(),
@@ -761,21 +925,29 @@ async fn get_single_repo(
         .map_err(|e| OakError::Http(format!("Failed to parse server response: {e}")))?;
     drop(body_buf);
 
+    let pinned_selection =
+        validate_pinned_pull_selection(&pull_resp, preflight.selected_branch.as_ref())
+            .inspect_err(|_| cleanup())?;
+
     let known_lost = validate_pull_missing_content(
         &preflight.known_lost_blob_hashes,
         &pull_resp.missing_content,
     )
     .inspect_err(|_| cleanup())?;
-    let selected_head = pull_resp
+    let response_head = pull_resp
         .head
         .as_deref()
         .map(oak_core::Hash::from_hex)
         .transpose()
         .map_err(|error| OakError::Server(format!("invalid pull response head: {error}")))?;
+    let content_head = pinned_selection
+        .as_ref()
+        .map(|(_, head)| head)
+        .or(response_head.as_ref());
     super::pull::validate_known_loss_absent_from_selected_head(
         &repo,
         &pull_resp,
-        selected_head.as_ref(),
+        content_head,
         &preflight.known_lost_blob_hashes,
     )
     .inspect_err(|_| cleanup())?;
@@ -816,26 +988,127 @@ async fn get_single_repo(
         .await
         .inspect_err(|_| cleanup())?;
 
-    // Create a fresh personal branch unique to this clone. The name is
-    // `<author>-<rand6hex>` (see `init::default_local_branch_name`) so two
-    // clones of the same repo by the same user push to different server
-    // branches and never collide on push.
-    let chosen_name = super::init::default_local_branch_name();
-    let chosen_branch = prepare_personal_branch(&repo, &chosen_name).inspect_err(|_| {
-        cleanup();
-    })?;
+    // A negotiated selected-branch acquisition publishes that server branch
+    // directly. Unselected and legacy clones retain the longstanding local
+    // branch behavior.
+    let chosen_head = if let Some((branch, head)) = pinned_selection {
+        if repo.get_commit(&head).inspect_err(|_| cleanup())?.is_none() {
+            cleanup();
+            return Err(OakError::Server(format!(
+                "selected branch '{branch}' exact head {head} was not imported"
+            )));
+        }
+        repo.set_branch_head(&branch, &head)
+            .inspect_err(|_| cleanup())?;
+        repo.set_current_branch(&branch)
+            .inspect_err(|_| cleanup())?;
+        Some(head)
+    } else if let Some(branch) = branch {
+        let branch_data = repo.get_branch(branch).inspect_err(|_| cleanup())?;
+        if branch_data
+            .as_ref()
+            .is_none_or(|branch| branch.status != BranchStatus::Open)
+        {
+            return Err(OakError::Server(format!(
+                "legacy pull omitted open selected branch '{branch}'; clone was not created"
+            )));
+        }
+        let head = match repo.get_branch_head(branch).inspect_err(|_| cleanup())? {
+            Some(head) => Some(head),
+            None => {
+                // Pre-acquisition servers expose branch-specific content
+                // through the ordinary pull endpoint. Preserve the old
+                // clone-then-switch behavior inside the guarded destination:
+                // pull the selected branch before consulting its head
+                // endpoint (a branch with its own commit is resolved by this
+                // pull and never needs the latter request).
+                let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir)
+                    .inspect_err(|_| cleanup())?;
+                super::pull::pull_async(
+                    &lock,
+                    &repo,
+                    remote,
+                    &format!("{owner}/{name}/pull"),
+                    Some(branch),
+                    None,
+                    false,
+                    &repo_dir,
+                    auth_token.as_deref(),
+                )
+                .await
+                .inspect_err(|_| cleanup())?;
+                drop(lock);
+
+                let refreshed = repo.get_branch(branch).inspect_err(|_| cleanup())?;
+                if refreshed
+                    .as_ref()
+                    .is_none_or(|branch| branch.status != BranchStatus::Open)
+                {
+                    return Err(OakError::Server(format!(
+                        "legacy selected branch '{branch}' is no longer open; clone was not created"
+                    )));
+                }
+
+                if let Some(head) = repo.get_branch_head(branch).inspect_err(|_| cleanup())? {
+                    Some(head)
+                } else {
+                    let endpoint = format!("{owner}/{name}");
+                    let head = super::push::fetch_remote_branch_head(
+                    &client,
+                    remote,
+                    &endpoint,
+                    branch,
+                    auth_token.as_deref(),
+                )
+                .await
+                .inspect_err(|_| cleanup())?
+                .ok_or_else(|| {
+                    OakError::Server(format!(
+                        "legacy selected branch '{branch}' has no remote head; clone was not created"
+                    ))
+                })?;
+                    if repo.get_commit(&head).inspect_err(|_| cleanup())?.is_none() {
+                        // A branch with no commits of its own points at its main
+                        // seed. The branch pull can name that head without
+                        // carrying the main commit, matching the longstanding
+                        // switch fallback.
+                        super::sync::fetch_parent_from_server(&repo, oak_core::DEFAULT_BRANCH)
+                            .await
+                            .inspect_err(|_| cleanup())?;
+                    }
+                    if repo.get_commit(&head).inspect_err(|_| cleanup())?.is_none() {
+                        return Err(OakError::Server(format!(
+                        "legacy selected branch '{branch}' moved to unavailable head {head}; clone was not created"
+                    )));
+                    }
+                    repo.set_branch_head(branch, &head)
+                        .inspect_err(|_| cleanup())?;
+                    Some(head)
+                }
+            }
+        };
+        repo.set_current_branch(branch).inspect_err(|_| cleanup())?;
+        head
+    } else {
+        let chosen_name = super::init::default_local_branch_name();
+        let branch = prepare_personal_branch(&repo, &chosen_name).inspect_err(|_| {
+            cleanup();
+        })?;
+        repo.get_branch_head(&branch).inspect_err(|_| cleanup())?
+    };
 
     // Materialize the working tree from the chosen branch's head. This
     // happens AFTER `prepare_personal_branch` so the on-disk files reflect
     // the branch the user actually landed on — not whichever branch
     // happened to be picked by `store_pull_response`'s scan.
-    if let Some(head) = repo.get_branch_head(&chosen_branch)? {
-        repo.set_head(&head)?;
+    if let Some(head) = chosen_head {
+        repo.set_head(&head).inspect_err(|_| cleanup())?;
         write_working_directory(&repo, &head, &repo_dir).inspect_err(|_| {
             cleanup();
         })?;
     }
     fs::remove_file(&clone_marker).inspect_err(|_| cleanup())?;
+    destination_guard.disarm();
 
     output::success(&format!(
         "Cloned '{}/{}' with {} commit(s) into {}",
@@ -1116,6 +1389,22 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
             .into_iter()
             .collect();
     let mut known_lost_skipped: Vec<String> = Vec::new();
+
+    // Validate availability before touching the working tree. This keeps a
+    // malformed or incomplete pull from partially overwriting an existing
+    // destination before a later entry exposes the missing content.
+    for entry in &entries_to_write {
+        if repo.get_blob(&entry.blob_hash)?.is_none()
+            && !restricted.contains(&entry.path)
+            && !known_lost.contains(&entry.path)
+            && !allow_partial
+        {
+            return Err(OakError::Server(format!(
+                "clone is missing blob {} for '{}'. The server's pull response didn't include this blob — its `blob_chunks` rows or R2 backing may be incomplete. Refusing to write a partial working tree. Set OAK_ALLOW_PARTIAL_CLONE=1 to skip missing files instead.",
+                entry.blob_hash, entry.path,
+            )));
+        }
+    }
 
     for entry in &entries_to_write {
         let write_path = repo_dir.join(&entry.path);

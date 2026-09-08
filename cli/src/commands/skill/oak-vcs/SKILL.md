@@ -51,6 +51,12 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    `--allow-unverified-integrity` escape hatch; confirmed corruption never does.
    Scoped legacy fallback uses `--allow-legacy-scope` and waives only the
    pre-download proof. See [references/commands.md](references/commands.md).
+   On capable servers, `oak clone --branch NAME` binds the selected open
+   branch to the pull and materializes it directly; older servers retain the
+   legacy clone-then-fetch behavior for an unpinned branch.
+   For reproducible acquisition, `oak clone --branch NAME --expected-head FULL`
+   requires an exact server-bound open branch/head and never falls back or
+   adopts a moved head; it remains full-history unless `--shallow` is added.
    `oak doctor --verify metadata` is the cheap default diagnostic; physical
    `existence`/`bytes` proofs require authentication and explicit bounded
    budgets. Platform admins can inspect one target with `oak blob info HASH`;

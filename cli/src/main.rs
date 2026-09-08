@@ -537,6 +537,12 @@ enum Commands {
         #[arg(long, value_name = "NAME")]
         branch: Option<String>,
 
+        /// Require the selected branch to be open at this exact full Oak
+        /// commit hash. The server verifies the pin before any clone files
+        /// are created and revalidates it when serving the snapshot.
+        #[arg(long, value_name = "FULL", requires = "branch")]
+        expected_head: Option<String>,
+
         /// Clone only the newest commit on the selected branch (the default
         /// branch when --branch is omitted), like `git clone --depth=1`.
         /// This narrows local history plus preflight/recovery scope; the
@@ -3094,6 +3100,7 @@ fn main() {
             name,
             dest,
             branch,
+            expected_head,
             shallow,
             allow_unverified_integrity,
             allow_legacy_scope,
@@ -3122,6 +3129,7 @@ fn main() {
                 allow_unverified_integrity,
                 allow_legacy_scope,
             )?;
+            validate_expected_clone_head(branch.as_deref(), expected_head.as_deref())?;
             match name {
                 None => {
                     if branch.is_some() {
@@ -3177,18 +3185,13 @@ fn main() {
                             shallow,
                             sparse.clone(),
                             branch.as_deref(),
+                            expected_head.as_deref(),
                             commands::integrity::CloneIntegrityPolicy {
                                 allow_legacy_scope,
                                 allow_unverified_budget: allow_unverified_integrity,
                             },
                         )) {
-                            Ok(()) => {
-                                if let Some(branch) = branch {
-                                    commands::switch::run(&full_dest, Some(&branch), false)
-                                } else {
-                                    Ok(())
-                                }
-                            }
+                            Ok(()) => Ok(()),
                             Err(e) => Err(e),
                         }
                     }
@@ -3889,6 +3892,27 @@ fn validate_clone_integrity_override_target(
     Ok(())
 }
 
+fn validate_expected_clone_head(
+    branch: Option<&str>,
+    expected_head: Option<&str>,
+) -> oak_core::Result<()> {
+    let Some(expected) = expected_head else {
+        return Ok(());
+    };
+    if branch.is_none() {
+        return Err(oak_core::OakError::InvalidArgument(
+            "clone --expected-head requires --branch NAME".to_string(),
+        ));
+    }
+    if expected.len() != 64 || oak_core::Hash::from_hex(expected).is_err() {
+        return Err(oak_core::OakError::InvalidArgument(
+            "clone --expected-head requires a full lowercase 64-character Oak commit hash"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Print one help line. The `colors` constants render as nothing when stdout
 /// isn't a terminal (same gate as all command output — see `output`), so the
 /// line arrives here already plain or already colored.
@@ -3941,7 +3965,7 @@ fn print_help() {
     print_cmd("init", "[PATH]", "Initialize a repository", GREEN);
     print_cmd(
         "clone",
-        "[ORG/REPO] [--shallow] [--allow-unverified-integrity] [--allow-legacy-scope]",
+        "[ORG/REPO] [--branch NAME [--expected-head FULL]] [--path PREFIX] [--shallow] [--allow-unverified-integrity] [--allow-legacy-scope]",
         "Clone a repo, or pick one",
         GREEN,
     );
@@ -3979,6 +4003,12 @@ fn print_help() {
         GREEN,
     );
     print_cmd(
+        "change",
+        "capture [PATHS] [--json]",
+        "Capture a durable content-addressed change receipt without moving refs",
+        GREEN,
+    );
+    print_cmd(
         "restore",
         "[PATHS] [-s SRC]",
         "Restore files from HEAD or a commit",
@@ -3995,8 +4025,8 @@ fn print_help() {
     );
     print_cmd("hash", "", "Print the current HEAD commit hash", CYAN);
     print_cmd(
-        "file inspect",
-        "--at HEAD|HASH --json PATH",
+        "file",
+        "inspect --at HEAD|HASH --json PATH",
         "Verify bounded local committed-file evidence",
         CYAN,
     );
@@ -4070,7 +4100,7 @@ fn print_help() {
     );
     print_cmd(
         "ci",
-        "runs|status|wait|logs|trigger|rerun [--json]",
+        "runs|status|wait|logs|trigger|rerun|cancel [--json]",
         "Inspect and re-run server CI (the merge gate)",
         BLUE,
     );
@@ -4083,6 +4113,10 @@ fn print_help() {
         "Exact-head ordinary CI (capability required)",
     );
     print_sub("rerun RUN_ID", "Legacy rerun; commit is not guaranteed");
+    print_sub(
+        "cancel RUN_ID --commit HASH",
+        "Cancel an exact ordinary push/merge run",
+    );
 
     // Mount (built on macOS, Linux, and Windows). Always advertised — `oak
     // mount` is no longer behind the `mount` feature flag.
@@ -4110,6 +4144,10 @@ fn print_help() {
             MAGENTA,
         );
         print_sub("repos [ORG]", "List the org's repos to mount for a task");
+        print_sub(
+            "inventory [ROOT] [--max-entries N --max-depth N --json]",
+            "Observe local checkouts and mounts without certifying cleanup",
+        );
         print_sub("clean [DIR] [-f]", "Tear down finished mounts in a space");
     }
 
@@ -4350,6 +4388,15 @@ mod tests {
     fn interactive_clone_accepts_integrity_overrides_for_the_selected_oak_repo() {
         validate_clone_integrity_override_target(None, true, true)
             .expect("the picker selects an Oak repo before clone preflight");
+    }
+
+    #[test]
+    fn clone_expected_head_is_a_full_hash_bound_to_a_branch() {
+        let full = "a".repeat(64);
+        validate_expected_clone_head(Some("feature"), Some(&full)).unwrap();
+        assert!(validate_expected_clone_head(None, Some(&full)).is_err());
+        assert!(validate_expected_clone_head(Some("feature"), Some("abc")).is_err());
+        assert!(validate_expected_clone_head(Some("feature"), Some(&"A".repeat(64))).is_err());
     }
 
     #[test]
