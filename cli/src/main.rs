@@ -1259,6 +1259,11 @@ enum CiCommands {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+
+        /// Return bounded per-run metadata without logs (requires --json).
+        /// Full legacy run details may still be downloaded from older servers.
+        #[arg(long, requires = "json")]
+        summary: bool,
     },
 
     /// Show a run's step-by-step logs.
@@ -3364,12 +3369,14 @@ fn main() {
                 commit,
                 timeout,
                 json,
-            } => match rt.block_on(commands::ci::wait(
+                summary,
+            } => match rt.block_on(commands::ci::wait_with_summary(
                 &cwd,
                 &run_ids,
                 commit.as_deref(),
                 std::time::Duration::from_secs(timeout),
                 json,
+                summary,
             )) {
                 Ok(0) => Ok(()),
                 Ok(code) => output::exit_process(code),

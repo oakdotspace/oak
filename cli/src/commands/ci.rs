@@ -528,28 +528,50 @@ impl CiClient {
 
     /// `GET /ci/runs/:id` — one run with jobs, steps, and step logs.
     pub async fn get_run(&self, id: u64) -> Result<CiRun> {
+        self.get_run_with_redaction(id, false).await
+    }
+
+    async fn get_run_with_redaction(&self, id: u64, redact: bool) -> Result<CiRun> {
         let client = crate::http::api_client();
         let req = self.authed(client.get(format!("{}/{id}", self.runs_url())));
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| OakError::Http(format!("CI run request failed: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            if redact {
+                OakError::Http("CI run request failed; remote details omitted".into())
+            } else {
+                OakError::Http(format!("CI run request failed: {e}"))
+            }
+        })?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(OakError::Server(format!(
                 "CI run {id} not found — list recent runs with `oak ci runs`"
             )));
         }
         if !resp.status().is_success() {
+            if redact {
+                return Err(OakError::Server(format!(
+                    "could not fetch CI run {id}: HTTP {}; remote details omitted",
+                    resp.status().as_u16()
+                )));
+            }
             return Err(OakError::Server(format!(
                 "could not fetch CI run {id}: {}",
                 crate::http::error_text(resp).await
             )));
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
-        parse_json_lenient(&body)
+        let body = resp.text().await.map_err(|e| {
+            if redact {
+                OakError::Http("CI run body could not be read; remote details omitted".into())
+            } else {
+                OakError::Http(e.to_string())
+            }
+        })?;
+        parse_json_lenient(&body).map_err(|error| {
+            if redact {
+                OakError::Server("CI run response was invalid; parser details omitted".into())
+            } else {
+                error
+            }
+        })
     }
 
     async fn cancel_run_metadata(&self, id: u64) -> Result<CiRun> {
@@ -853,6 +875,114 @@ struct WaitJson<'a> {
     state: &'a str,
     observations: Vec<WaitObservation<'a>>,
     recommended_next_commands: Vec<String>,
+}
+
+/// Summary output never serializes the open-ended CiRun payload. All strings
+/// here are fixed vocabulary, validated hashes, timestamps, or generated commands.
+/// Collections from the server are bounded independently of job/log volume.
+#[derive(Serialize)]
+struct WaitSummaryObservation<'a> {
+    requested_run_id: u64,
+    observed_run_id: u64,
+    observed_commit: &'a str,
+    observed_at: &'a str,
+    state: &'static str,
+    failure_details: &'static str,
+    run_error_present: bool,
+    failed_jobs_total: usize,
+    failed_job_ids: Vec<u64>,
+    failed_jobs_omitted: usize,
+    failed_steps_total: usize,
+    failed_steps: Vec<WaitFailedStep>,
+    failed_steps_omitted: usize,
+    log_bytes_returned: usize,
+    details_command: String,
+}
+
+#[derive(Serialize)]
+struct WaitFailedStep {
+    job_id: u64,
+    step_id: u64,
+    exit_code: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct WaitSummaryJson<'a> {
+    schema_version: u32,
+    projection: &'static str,
+    provider: &'static str,
+    execution_backend: &'static str,
+    transfer_scope: &'static str,
+    requested_run_ids: &'a [u64],
+    expected_commit: Option<&'a str>,
+    state: &'a str,
+    observations: Vec<WaitSummaryObservation<'a>>,
+    recommended_next_commands: Vec<String>,
+}
+
+fn summary_failure(status: &str, conclusion: Option<&str>) -> bool {
+    // Hosted CI treats conditional/skipped jobs and steps as non-failing.
+    // This detail projection must use that contract without changing the run gate.
+    conclusion.is_some_and(|c| !matches!(c, "success" | "skipped"))
+        || matches!(status, "failed" | "failure" | "cancelled" | "timed_out")
+        || (status == "completed" && conclusion.is_none())
+}
+
+fn wait_summary_observation<'a>(run: &'a CiRun, at: &'a str) -> WaitSummaryObservation<'a> {
+    const DETAIL_LIMIT: usize = 8;
+    let mut failed_job_ids = Vec::new();
+    let mut failed_steps = Vec::new();
+    let mut failed_jobs_total = 0;
+    let mut failed_steps_total = 0;
+    for job in run.jobs.iter().flatten() {
+        if summary_failure(&job.status, job.conclusion.as_deref()) {
+            failed_jobs_total += 1;
+            if failed_job_ids.len() < DETAIL_LIMIT {
+                failed_job_ids.push(job.id);
+            }
+        }
+        for step in &job.steps {
+            if summary_failure(&step.status, step.conclusion.as_deref())
+                || step.exit_code.is_some_and(|code| code != 0)
+            {
+                failed_steps_total += 1;
+                if failed_steps.len() < DETAIL_LIMIT {
+                    failed_steps.push(WaitFailedStep {
+                        job_id: job.id,
+                        step_id: step.id,
+                        exit_code: step.exit_code,
+                    });
+                }
+            }
+        }
+    }
+    WaitSummaryObservation {
+        requested_run_id: run.id,
+        observed_run_id: run.id,
+        observed_commit: &run.commit_hash,
+        observed_at: at,
+        state: run.gate_state().as_str(),
+        failure_details: if failed_jobs_total > 0 || failed_steps_total > 0 {
+            "reported"
+        } else if run.gate_state() == CiGateState::Failure {
+            "unavailable"
+        } else {
+            "no_failures_reported"
+        },
+        run_error_present: run.error.is_some(),
+        failed_jobs_omitted: failed_jobs_total - failed_job_ids.len(),
+        failed_job_ids,
+        failed_jobs_total,
+        failed_steps_omitted: failed_steps_total - failed_steps.len(),
+        failed_steps,
+        failed_steps_total,
+        log_bytes_returned: 0,
+        details_command: format!("oak ci logs {} --summary --json", run.id),
+    }
+}
+
+fn summary_commit_valid(commit: &str) -> bool {
+    commit.len() == 64 && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Serialize)]
@@ -1301,6 +1431,31 @@ pub async fn wait(
     timeout: std::time::Duration,
     json: bool,
 ) -> Result<i32> {
+    wait_with_summary(
+        path,
+        requested_run_ids,
+        expected_commit,
+        timeout,
+        json,
+        false,
+    )
+    .await
+}
+
+/// Opt-in summary projection. The default wait contract remains unchanged.
+pub async fn wait_with_summary(
+    path: &Path,
+    requested_run_ids: &[u64],
+    expected_commit: Option<&str>,
+    timeout: std::time::Duration,
+    json: bool,
+    summary: bool,
+) -> Result<i32> {
+    if summary && (!json || expected_commit.is_some_and(|c| !summary_commit_valid(c))) {
+        return Err(OakError::InvalidArgument(
+            "CI wait summary requires --json and, if supplied, a full 64-digit commit hash".into(),
+        ));
+    }
     if requested_run_ids.is_empty() {
         return Err(OakError::InvalidArgument(
             "oak ci wait requires at least one run id".to_string(),
@@ -1325,6 +1480,7 @@ pub async fn wait(
             timeout
         };
     let mut observed = std::collections::BTreeMap::<u64, CiRun>::new();
+    let mut observed_at = std::collections::BTreeMap::<u64, String>::new();
 
     loop {
         let mut request_timed_out = false;
@@ -1335,13 +1491,24 @@ pub async fn wait(
             {
                 continue;
             }
-            let run = match tokio::time::timeout_at(deadline, api.get_run(*requested)).await {
+            let run = match tokio::time::timeout_at(
+                deadline,
+                api.get_run_with_redaction(*requested, summary),
+            )
+            .await
+            {
                 Ok(result) => result?,
                 Err(_) => {
                     request_timed_out = true;
                     break;
                 }
             };
+            if summary && !summary_commit_valid(&run.commit_hash) {
+                return Err(OakError::Server(
+                    "CI wait summary requires a full source commit identity; remote value omitted"
+                        .into(),
+                ));
+            }
             if run.id != *requested {
                 return Err(OakError::Server(format!(
                     "CI wait requested run #{requested}, but the server returned run #{}; refusing to follow a different run",
@@ -1356,6 +1523,7 @@ pub async fn wait(
                     )));
                 }
             }
+            observed_at.insert(*requested, chrono::Utc::now().to_rfc3339());
             observed.insert(*requested, run);
         }
 
@@ -1384,7 +1552,7 @@ pub async fn wait(
             } else {
                 CiGateState::Success.exit_code()
             };
-            let observations = requested_run_ids
+            let observations: Vec<_> = requested_run_ids
                 .iter()
                 .filter_map(|requested| {
                     observed.get(requested).map(|run| WaitObservation {
@@ -1397,11 +1565,18 @@ pub async fn wait(
                 })
                 .collect();
             let recommended_next_commands = match state {
+                "success" if summary => Vec::new(),
                 "success" => vec!["oak merge".to_string()],
                 "failure" => observed
                     .values()
                     .filter(|run| run.gate_state() == CiGateState::Failure)
-                    .map(|run| format!("oak ci logs {}", run.id))
+                    .map(|run| {
+                        if summary {
+                            format!("oak ci logs {} --failed --max-bytes 65536 --json", run.id)
+                        } else {
+                            format!("oak ci logs {}", run.id)
+                        }
+                    })
                     .collect(),
                 _ => {
                     let mut command = format!(
@@ -1418,11 +1593,35 @@ pub async fn wait(
                     if json {
                         command.push_str(" --json");
                     }
+                    if summary {
+                        command.push_str(" --summary");
+                    }
                     vec![command]
                 }
             };
 
-            if json {
+            if summary {
+                output::print_json(&WaitSummaryJson {
+                    schema_version: SCHEMA_VERSION,
+                    projection: "summary",
+                    provider: "oak_ci",
+                    execution_backend: "unavailable_in_summary",
+                    transfer_scope: "legacy_full_run_details",
+                    requested_run_ids,
+                    expected_commit,
+                    state,
+                    observations: requested_run_ids
+                        .iter()
+                        .filter_map(|id| {
+                            Some(wait_summary_observation(
+                                observed.get(id)?,
+                                observed_at.get(id)?,
+                            ))
+                        })
+                        .collect(),
+                    recommended_next_commands,
+                })?;
+            } else if json {
                 output::print_json(&WaitJson {
                     schema_version: SCHEMA_VERSION,
                     requested_run_ids,

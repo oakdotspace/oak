@@ -62,6 +62,10 @@ These are interactive without flags and will hang or fail unattended:
 - `oak ci status` — exit 0 passed / 1 failed-or-none / 3 still running.
 - `oak ci wait RUN_ID... --commit HASH --json` — one bounded, read-only,
   exact-head wait; exit 0 passed / 1 failed / 3 timed out still running.
+- Add `--summary` for bounded per-run metadata with no embedded logs, explicit
+  omitted-detail counts, and read-only detail commands. Legacy JSON is unchanged
+  without it; older servers still transfer full run details. Full source hashes
+  are required by summary mode. Successful observations are not landing authority.
 - Global exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree;
   5 conflicts; 6 network/server/auth.
 - `oak status --porcelain` (alias `-s`) — stable compact changed-path rows.

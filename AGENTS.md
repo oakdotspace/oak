@@ -41,6 +41,7 @@ oak merge --wait                   # wait for CI on the branch head to conclude,
 oak ci status                      # CI state for the current branch head — what the merge gate checks
 oak ci wait RUN_ID [RUN_ID...]     # wait read-only for exact runs; add --commit HASH to fence the head
                                    # (exit 0 success, 1 failure/no runs, 3 still running)
+oak ci wait RUN_ID --commit HASH --summary --json # compact metadata; no embedded logs, explicit detail commands
 oak ci runs [--limit N]            # list recent CI runs (id, branch, commit, status, duration)
 oak ci logs <run-id>               # a run's step-by-step logs
 oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --json

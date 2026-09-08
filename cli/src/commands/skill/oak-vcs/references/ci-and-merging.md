@@ -36,6 +36,7 @@ oak ci status             # CI state for the current branch head (what the gate 
 oak ci status --run RUN_ID --commit HASH --json # inspect an exact run, independent of checkout head
 oak ci wait RUN_ID...     # wait read-only for those exact runs to finish
 oak ci wait RUN_ID --commit HASH --json  # also fail closed on head mismatch
+oak ci wait RUN_ID --commit HASH --summary --json # compact, log-free exact-run observations
 oak ci runs [--limit N]   # recent runs: id, branch, commit, status, duration
 oak ci logs RUN_ID        # step-by-step logs for a run
 oak ci logs RUN_ID --summary --json # metadata only, no logs or script bodies
@@ -74,6 +75,32 @@ different returned run id, or a head mismatch fails closed as a server error
 commit. Use `--timeout SECONDS` to bound all polling and response I/O; retry
 commands retain the supplied `--commit` fence. `--timeout 0` is a one-shot
 probe whose single request has a one-second I/O ceiling.
+
+For compact agent gates use `oak ci wait RUN_ID... --summary --json`.
+This opt-in projection preserves the legacy wait payload when omitted. Summary
+mode requires full 64-digit source hashes (including `--commit`, if supplied);
+missing or malformed observed source identity fails closed without echoing the
+remote value. It reports the `oak_ci` protocol provider, exact run/source identity,
+per-run `observed_at` timestamps, gate state, and failure counts. Runner/backend
+evidence is explicitly unavailable in this projection; the provider field does
+not identify a cloud or execution host.
+
+No logs, commands, arbitrary error text, names, URLs, or unknown server fields are
+embedded. At most eight failed job IDs and eight failed step identities appear
+per run; totals and omitted counts are explicit. `details_command` retrieves the
+complete step metadata using the existing `ci logs --summary --json` surface.
+Failure advice retrieves logs only on explicit request with a 64 KiB log-text
+budget. No reported failure details is not proof of successful steps; failures
+with no details say `unavailable`.
+
+Output grows with the number of requested run IDs, not with logs/jobs/steps:
+the serialized summary is bounded by 1 KiB plus 8 KiB per requested ID. The
+existing full-detail HTTP endpoint is still used (`transfer_scope` records
+this), so output savings are not network, server-work, or memory-budget claims.
+Read time remains governed by the wait deadline. Summary errors omit arbitrary
+remote/parser diagnostics. Pending advice preserves summary mode and the commit
+fence. Success does not recommend merging: these runs are observations, not
+human approval or proof that a later merge result was tested.
 
 `oak ci trigger` requires the server's exact `ordinary_trigger_v1` capability.
 It never falls back to legacy dispatch. Supply a full lowercase commit hash and

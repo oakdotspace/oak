@@ -1477,6 +1477,298 @@ async fn ci_wait_reports_terminal_state_for_the_requested_run_and_head() {
     assert_eq!(output["observations"][0]["observed_commit"], commit);
 }
 
+#[tokio::test]
+async fn ci_wait_summary_omits_large_logs_and_preserves_exact_source() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    let (_, commit) = fixture_repo(temp.path(), &server.uri());
+    let mut run = run_json(677, "tester-ci", &commit, "completed", Some("success"));
+    run["jobs"] = serde_json::json!([{"id":1,"name":"build","status":"completed",
+        "conclusion":"success","steps":[{"id":2,"name":"test","status":"completed",
+        "conclusion":"success","logs":"PRIVATE_LOG_MARKER".repeat(30_000),
+        "command":"PRIVATE_SCRIPT_MARKER"}]}]);
+    run["provider_secret"] = serde_json::json!("PRIVATE_EXTRA_MARKER");
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/677"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = ci_command(
+        temp.path(),
+        &[
+            "wait",
+            "677",
+            "--commit",
+            &commit,
+            "--timeout",
+            "0",
+            "--summary",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        result.stdout.len() < 4096,
+        "summary grew to {} bytes",
+        result.stdout.len()
+    );
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(!text.contains("PRIVATE_"));
+    let receipt: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(receipt["projection"], "summary");
+    assert_eq!(receipt["state"], "success");
+    assert_eq!(receipt["observations"][0]["observed_commit"], commit);
+    assert_eq!(receipt["observations"][0]["observed_run_id"], 677);
+    assert_eq!(receipt["observations"][0]["log_bytes_returned"], 0);
+    assert!(receipt["observations"][0].get("run").is_none());
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.method == "GET"));
+}
+
+#[tokio::test]
+async fn ci_wait_summary_skipped_details_are_not_failures() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    let (_, commit) = fixture_repo(temp.path(), &server.uri());
+    let mut run = run_json(677, "tester-ci", &commit, "completed", Some("success"));
+    run["jobs"] = serde_json::json!([
+        {"id":1,"status":"completed","conclusion":"skipped","steps":[]},
+        {"id":2,"status":"completed","conclusion":"success","steps":[
+            {"id":3,"status":"completed","conclusion":"skipped","exit_code":null}
+        ]}
+    ]);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/677"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let result = ci_command(
+        temp.path(),
+        &["wait", "677", "--summary", "--json", "--timeout", "0"],
+    )
+    .await;
+    assert!(result.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["observations"][0]["failed_jobs_total"], 0);
+    assert_eq!(receipt["observations"][0]["failed_steps_total"], 0);
+    assert_eq!(
+        receipt["observations"][0]["failure_details"],
+        "no_failures_reported"
+    );
+}
+
+#[tokio::test]
+async fn ci_wait_summary_redacts_remote_errors() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    fixture_repo(temp.path(), &server.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/677"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("PRIVATE_REMOTE_ERROR"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let result = ci_command(temp.path(), &["wait", "677", "--summary", "--json"]).await;
+    assert_eq!(result.status.code(), Some(6));
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("PRIVATE_REMOTE_ERROR"));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("PRIVATE_REMOTE_ERROR"));
+}
+
+#[tokio::test]
+async fn ci_wait_summary_bounds_failure_details_with_executable_continuation() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    let (_, commit) = fixture_repo(temp.path(), &server.uri());
+    let mut run = run_json(678, "tester-ci", &commit, "completed", Some("failure"));
+    run["jobs"] = serde_json::json!((1..=10).map(|job| serde_json::json!({
+        "id":job,"name":"PRIVATE_JOB_NAME".repeat(100),"status":"completed","conclusion":"failure",
+        "steps":(1..=10).map(|step| serde_json::json!({"id":step,"status":"completed",
+            "conclusion":"failure","exit_code":101,"name":"PRIVATE_STEP_NAME".repeat(100),
+            "logs":"PRIVATE_LOG"})).collect::<Vec<_>>()
+    })).collect::<Vec<_>>());
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/678"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let result = ci_command(
+        temp.path(),
+        &[
+            "wait",
+            "678",
+            "--commit",
+            &commit,
+            "--timeout",
+            "0",
+            "--summary",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.len() < 8192);
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("PRIVATE_"));
+    let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let observation = &receipt["observations"][0];
+    assert_eq!(receipt["state"], "failure");
+    assert_eq!(observation["failed_jobs_total"], 10);
+    assert_eq!(observation["failed_job_ids"].as_array().unwrap().len(), 8);
+    assert_eq!(observation["failed_jobs_omitted"], 2);
+    assert_eq!(observation["failed_steps_total"], 100);
+    assert_eq!(observation["failed_steps"].as_array().unwrap().len(), 8);
+    assert_eq!(observation["failed_steps_omitted"], 92);
+    assert!(observation["observed_at"].as_str().is_some());
+    let command = observation["details_command"].as_str().unwrap();
+    let args: Vec<_> = command
+        .strip_prefix("oak ci ")
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    let details = ci_command(temp.path(), &args).await;
+    assert!(details.status.success());
+    let detailed: serde_json::Value = serde_json::from_slice(&details.stdout).unwrap();
+    assert_eq!(detailed["run"]["jobs"].as_array().unwrap().len(), 10);
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.method == "GET"));
+}
+
+#[tokio::test]
+async fn ci_wait_summary_preserves_pending_cancelled_and_unavailable_states() {
+    for (status, conclusion, exit, state) in [
+        ("queued", None, 3, "timeout"),
+        ("completed", Some("cancelled"), 1, "failure"),
+        ("completed", Some("failure"), 1, "failure"),
+    ] {
+        let temp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::builder().start().await;
+        let (_, commit) = fixture_repo(temp.path(), &server.uri());
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/ci/runs/679"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+                679,
+                "tester-ci",
+                &commit,
+                status,
+                conclusion,
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = ci_command(
+            temp.path(),
+            &[
+                "wait",
+                "679",
+                "--commit",
+                &commit,
+                "--timeout",
+                "0",
+                "--summary",
+                "--json",
+            ],
+        )
+        .await;
+        assert_eq!(
+            result.status.code(),
+            Some(exit),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["state"], state);
+        if state == "timeout" {
+            let command = receipt["recommended_next_commands"][0].as_str().unwrap();
+            assert!(command.contains(&format!("--commit {commit}")));
+            assert!(command.contains("--summary"));
+            assert!(command.contains("--json"));
+        } else {
+            assert_eq!(receipt["observations"][0]["failure_details"], "unavailable");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ci_wait_summary_rejects_stale_missing_and_malformed_sources() {
+    for (status, body) in [
+        (404, serde_json::json!({"error":"PRIVATE_ERROR"})),
+        (
+            200,
+            run_json(
+                680,
+                "tester-ci",
+                &"b".repeat(64),
+                "completed",
+                Some("success"),
+            ),
+        ),
+        (
+            200,
+            run_json(
+                681,
+                "tester-ci",
+                &"a".repeat(64),
+                "completed",
+                Some("success"),
+            ),
+        ),
+        (200, serde_json::json!({"id":"PRIVATE_PARSER_VALUE"})),
+        (
+            200,
+            run_json(
+                680,
+                "tester-ci",
+                "PRIVATE_BAD_COMMIT",
+                "completed",
+                Some("success"),
+            ),
+        ),
+    ] {
+        let temp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::builder().start().await;
+        fixture_repo(temp.path(), &server.uri());
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/ci/runs/680"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = ci_command(
+            temp.path(),
+            &[
+                "wait",
+                "680",
+                "--commit",
+                &"a".repeat(64),
+                "--timeout",
+                "0",
+                "--summary",
+                "--json",
+            ],
+        )
+        .await;
+        assert_eq!(result.status.code(), Some(6));
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("PRIVATE_"));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("PRIVATE_"));
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn ci_wait_rejects_a_run_from_a_different_head() {
     let temp = tempfile::TempDir::new().unwrap();
