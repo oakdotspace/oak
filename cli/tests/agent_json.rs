@@ -4657,6 +4657,8 @@ fn branch_review_triage_empty_branch_recommends_close() {
     );
     assert_eq!(review["reason"], "empty");
     assert_eq!(review["close_allowed"], true);
+    assert_eq!(review["worktree_dirty"], false);
+    assert_eq!(review["dirty_file_count"], 0);
     assert_eq!(review["contribution"], "empty");
     assert_eq!(review["merge_allowed"], false);
     assert_eq!(review["checks"]["required"], true);
@@ -4667,6 +4669,39 @@ fn branch_review_triage_empty_branch_recommends_close() {
         review["recommended_next_commands"],
         serde_json::json!(["oak close empty-branch --reason stale --json"])
     );
+}
+
+#[test]
+fn branch_review_dirty_current_branch_never_recommends_close() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "dirty-empty-branch"])
+        .status
+        .success());
+    std::fs::write(dir.join("unfinished.rs"), "fn unfinished() {}\n").unwrap();
+
+    let review = json_stdout(&oak(
+        dir,
+        &[
+            "branch",
+            "review",
+            "dirty-empty-branch",
+            "--merge-preview",
+            "--json",
+        ],
+    ));
+
+    assert_eq!(review["worktree_dirty"], true);
+    assert_eq!(review["dirty_file_count"], 1);
+    assert_eq!(review["close_allowed"], false);
+    assert_ne!(review["recommended_action"], "close");
+    assert_ne!(review["recommended_action_detail"]["kind"], "close_branch");
+    assert!(review["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|command| !command.as_str().unwrap().starts_with("oak close ")));
 }
 
 #[test]
@@ -5044,6 +5079,8 @@ async fn branch_review_triage_remote_does_not_switch_checkout() {
     assert_eq!(review["mergeability"], "clean");
     assert_eq!(review["vcs_merge_safe"], true);
     assert_eq!(review["merge_allowed"], false);
+    assert_eq!(review["worktree_dirty"], Value::Null);
+    assert_eq!(review["dirty_file_count"], Value::Null);
     assert_eq!(current_branch(dir), original_branch);
 }
 

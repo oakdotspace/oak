@@ -11,8 +11,9 @@ use serde::Serialize;
 
 use crate::commands::merge_safety;
 use crate::commands::triage::{
-    derive_branch_triage, BranchTriageInput, BranchTriageJson, ChecksJson, ContributionState,
-    Mergeability, RecommendedAction, TargetRisk, UniqueContributionJson,
+    derive_branch_triage, guard_dirty_current_worktree, BranchTriageInput, BranchTriageJson,
+    ChecksJson, ContributionState, Mergeability, RecommendedAction, TargetRisk,
+    UniqueContributionJson,
 };
 use crate::output;
 
@@ -2545,6 +2546,10 @@ struct ReviewJson {
     against: String,
     branch_head: Option<String>,
     parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree_dirty: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dirty_file_count: Option<usize>,
     changed_file_count: usize,
     changed_files: Vec<FileSummaryJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2943,7 +2948,7 @@ pub fn branch_review_json(
     let tree_evidence = tree_diff_evidence(repo.as_ref(), &comparison, branch, against)?;
     let changed_file_count = tree_evidence.changed_file_count;
     let merge_preview_data = merge_preview_for_branch(repo.as_ref(), branch)?;
-    let triage = branch_triage_json(
+    let mut triage = branch_triage_json(
         repo.as_ref(),
         branch,
         false,
@@ -2952,6 +2957,18 @@ pub fn branch_review_json(
         &tree_evidence.changed_files,
         &merge_preview_data,
     )?;
+    let dirty_file_count = if repo.get_current_branch_name()?.as_deref() == Some(branch) {
+        Some(
+            crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?
+                .0
+                .len(),
+        )
+    } else {
+        None
+    };
+    if dirty_file_count.is_some_and(|count| count > 0) {
+        guard_dirty_current_worktree(repo.as_ref(), branch, &mut triage)?;
+    }
     let preview = if merge_preview {
         let preview_next_command = changed_files_limit.map(|limit| {
             review_page_command(
@@ -3005,6 +3022,8 @@ pub fn branch_review_json(
         branch,
         against,
         &comparison,
+        dirty_file_count.map(|count| count > 0),
+        dirty_file_count,
         changed_file_count,
         changed_files,
         changed_files_page,
@@ -3101,6 +3120,8 @@ pub async fn remote_branch_review_json(
         branch,
         against,
         &comparison,
+        None,
+        None,
         changed_file_count,
         changed_files,
         changed_files_page,
@@ -6504,6 +6525,8 @@ fn review_json(
     branch: &str,
     against: &str,
     comparison: &BranchComparison,
+    worktree_dirty: Option<bool>,
+    dirty_file_count: Option<usize>,
     changed_file_count: usize,
     changed_files: Vec<FileSummaryJson>,
     changed_files_page: Option<ChangedFilesPageJson>,
@@ -6519,6 +6542,8 @@ fn review_json(
         against: against.to_string(),
         branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
         parent: comparison.parent.clone(),
+        worktree_dirty,
+        dirty_file_count,
         changed_file_count,
         changed_files,
         changed_files_page,

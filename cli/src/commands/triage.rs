@@ -228,6 +228,37 @@ pub fn derive_branch_triage(
     })
 }
 
+/// A local review of the current branch must not recommend closing committed
+/// history while that same checkout contains unfinished work. Remote and
+/// non-current branch reviews have no authority to make a cleanliness claim,
+/// so callers invoke this only for an exact current-branch match.
+pub(crate) fn guard_dirty_current_worktree(
+    repo: &dyn Repository,
+    branch: &str,
+    triage: &mut BranchTriageJson,
+) -> Result<()> {
+    triage.close_allowed = false;
+    if triage.recommended_action != RecommendedAction::Close {
+        return Ok(());
+    }
+
+    triage.recommended_action = RecommendedAction::Review;
+    triage.reason = "worktree_dirty".to_string();
+    triage.confidence = "high";
+    triage.analysis_depth = "worktree";
+    triage.recommended_action_detail = recommended_action_detail(RecommendedActionDetailInput {
+        branch,
+        remote: false,
+        remote_configured: repo.get_metadata(MetadataKey::RemoteUrl)?.is_some(),
+        remote_degraded: false,
+        action: RecommendedAction::Review,
+        confidence: triage.confidence,
+        reason: &triage.reason,
+        next_detail_command: "oak status --json",
+    });
+    Ok(())
+}
+
 struct RecommendedActionDetailInput<'a> {
     branch: &'a str,
     remote: bool,
