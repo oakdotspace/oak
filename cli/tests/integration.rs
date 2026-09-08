@@ -1467,6 +1467,163 @@ fn test_switch_create_without_name_creates_generated_branch_from_main_head() {
 }
 
 #[test]
+fn test_switch_create_carry_respects_live_workdir_lock_before_changing_refs() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    write_file(temp.path(), "file.txt", "committed\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    write_file(temp.path(), "file.txt", "dirty\n");
+    let repo = open_repo(temp.path());
+    let head = repo.get_head().unwrap();
+    let branch = repo.get_current_branch_name().unwrap();
+    let branch_count = repo.list_branches().unwrap().len();
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+
+    let result =
+        oak_cli::commands::switch::create(temp.path(), "locked-task", WorktreePolicy::Carry);
+
+    assert!(matches!(result, Err(oak_core::OakError::RepoLocked)));
+    assert_eq!(repo.get_head().unwrap(), head);
+    assert_eq!(repo.get_current_branch_name().unwrap(), branch);
+    assert_eq!(repo.list_branches().unwrap().len(), branch_count);
+    assert!(repo.get_branch("locked-task").unwrap().is_none());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+        "dirty\n"
+    );
+    drop(lock);
+
+    oak_cli::commands::switch::create(temp.path(), "locked-task", WorktreePolicy::Carry).unwrap();
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some("locked-task")
+    );
+    assert_eq!(repo.get_head().unwrap(), head);
+    assert_eq!(
+        fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+        "dirty\n"
+    );
+}
+
+#[test]
+fn test_switch_create_cli_serializes_all_modes_and_releases_the_lock() {
+    for named in [false, true] {
+        for discard in [false, true] {
+            for main_available in [false, true] {
+                let temp = TempDir::new().unwrap();
+                init_repo(temp.path());
+                write_file(temp.path(), "file.txt", "committed\n");
+                oak_cli::commands::commit::run(temp.path()).unwrap();
+                let repo = open_repo(temp.path());
+                let old_head = repo.get_head().unwrap();
+                let seed = if main_available {
+                    Some(seed_main_commit(&repo, "file.txt", "main\n"))
+                } else {
+                    old_head.clone()
+                };
+                write_file(temp.path(), "file.txt", "dirty\n");
+                let branch_count = repo.list_branches().unwrap().len();
+                let mut args = vec!["switch", "-c"];
+                if named {
+                    args.push("serialized-task");
+                }
+                if discard {
+                    args.push("--clean");
+                }
+                let lock =
+                    oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+
+                let blocked = oak_bin(temp.path(), &args);
+
+                assert_eq!(
+                    blocked.status.code(),
+                    Some(3),
+                    "{args:?}, main={main_available}"
+                );
+                assert_eq!(repo.get_head().unwrap(), old_head);
+                assert_eq!(
+                    repo.get_current_branch_name().unwrap().as_deref(),
+                    Some(DEFAULT_BRANCH)
+                );
+                assert_eq!(repo.list_branches().unwrap().len(), branch_count);
+                assert_eq!(
+                    fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+                    "dirty\n"
+                );
+                drop(lock);
+
+                let completed = oak_bin(temp.path(), &args);
+                assert!(
+                    completed.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&completed.stderr)
+                );
+                assert_eq!(repo.get_head().unwrap(), seed);
+                let current = repo.get_current_branch_name().unwrap().unwrap();
+                assert_ne!(current, DEFAULT_BRANCH);
+                if named {
+                    assert_eq!(current, "serialized-task");
+                }
+                assert_eq!(repo.get_branch_head(&current).unwrap(), seed);
+                assert_eq!(repo.list_branches().unwrap().len(), branch_count + 1);
+                let expected = if !discard {
+                    "dirty\n"
+                } else if main_available {
+                    "main\n"
+                } else {
+                    "committed\n"
+                };
+                assert_eq!(
+                    fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+                    expected
+                );
+                let released =
+                    oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+                drop(released);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_switch_create_locked_does_not_refresh_or_change_remote_metadata() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    write_file(temp.path(), "file.txt", "committed\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let server = MockServer::builder().start().await;
+    let repo = open_repo(temp.path());
+    let old_head = repo.get_head().unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "repo").unwrap();
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+    let worktree = temp.path().to_path_buf();
+
+    let result = tokio::task::spawn_blocking(move || {
+        oak_cli::commands::switch::fresh(&worktree, WorktreePolicy::Carry)
+    })
+    .await
+    .unwrap();
+
+    assert!(matches!(result, Err(oak_core::OakError::RepoLocked)));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(repo
+        .get_metadata(MetadataKey::MainLastCheckedAt)
+        .unwrap()
+        .is_none());
+    assert!(repo.get_branch_head("main").unwrap().is_none());
+    assert_eq!(repo.get_head().unwrap(), old_head);
+    assert_eq!(
+        repo.get_current_branch_name().unwrap().as_deref(),
+        Some(DEFAULT_BRANCH)
+    );
+    assert_eq!(repo.list_branches().unwrap().len(), 1);
+    drop(lock);
+}
+
+#[test]
 fn test_switch_create_without_name_preserves_dirty_worktree_by_default() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());

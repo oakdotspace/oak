@@ -407,6 +407,11 @@ pub fn fresh(path: &Path, policy: WorktreePolicy) -> Result<()> {
 
 fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
+    // Branch creation changes the current branch and HEAD even when carrying
+    // the worktree without materializing files. Serialize the entire state
+    // read/refresh/transition with commit and other cooperative CLI writers.
+    // Keep this guard through the reference writes, not just materialization.
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = ctx.work_tree.clone();
     let discard = policy == WorktreePolicy::Discard;
 
@@ -467,7 +472,6 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
     let materialize = discard || (!dirty && !seeded_from_current && seed_head.is_some());
     if materialize {
         let manifest = manifest_for_head(repo.as_ref(), seed_head.as_ref())?;
-        let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
         update_working_dir(&lock, &root, repo.as_ref(), &manifest)?;
     }
 
