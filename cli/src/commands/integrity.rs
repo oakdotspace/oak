@@ -172,10 +172,37 @@ fn proves_complete_health(report: &IntegrityReport) -> bool {
         && report.findings.is_empty()
 }
 
+fn proves_bounded_blob_history(report: &IntegrityReport) -> bool {
+    !report.healthy
+        && !report.complete
+        && report.status == "content_incomplete"
+        && !report.findings.is_empty()
+        && report
+            .findings
+            .iter()
+            .all(|finding| finding.code == "target_history_budget_exhausted")
+}
+
+fn is_clone_budget_finding(finding: &IntegrityFinding) -> bool {
+    matches!(
+        finding.code.as_str(),
+        "clone_preflight_history_budget_exhausted"
+            | "clone_preflight_traversal_budget_exhausted"
+            | "clone_preflight_wall_budget_exhausted"
+    )
+}
+
 fn adjudicated_known_loss_hashes(
     report: &IntegrityReport,
 ) -> Result<Option<std::collections::HashSet<String>>> {
-    if report.known_loss_protocol.as_deref() != Some(oak_core::protocol::KNOWN_LOSS_PROTOCOL) {
+    // Negotiation support alone is not an adjudicated-loss disposition. The
+    // server also echoes this protocol on healthy and budget-limited reports.
+    if report.known_loss_protocol.as_deref() != Some(oak_core::protocol::KNOWN_LOSS_PROTOCOL)
+        || !report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "known_lost_blob")
+    {
         return Ok(None);
     }
     let disposition_shape = !report.healthy
@@ -306,11 +333,56 @@ async fn fetch_report(
         .json::<IntegrityReport>()
         .await
         .map_err(|error| OakError::Http(format!("invalid integrity response: {error}")))?;
+    if report.repo != format!("{owner}/{name}") {
+        return Err(OakError::Server(
+            "invalid integrity response: repository identity did not match the request".to_string(),
+        ));
+    }
+    if let Some(hash) = options.blob {
+        if report.blob_evidence.iter().any(|blob| blob.hash != hash) {
+            return Err(OakError::Server(
+                "invalid integrity response: blob identity did not match the request".to_string(),
+            ));
+        }
+        if report.blob_evidence.len() > 1
+            || ((proves_complete_health(&report) || proves_bounded_blob_history(&report))
+                && report.blob_evidence.len() != 1)
+        {
+            return Err(OakError::Server(
+                "invalid integrity response: expected exactly one requested blob evidence record"
+                    .to_string(),
+            ));
+        }
+        if (proves_complete_health(&report) || proves_bounded_blob_history(&report))
+            && report.blob_evidence.iter().any(|blob| {
+                !blob.metadata_present
+                    || !blob.mapping_present
+                    || blob.chunks.iter().any(|chunk| {
+                        !chunk.metadata_present
+                            || chunk.object_present == Some(false)
+                            || chunk.hash_verified == Some(false)
+                    })
+            })
+        {
+            return Err(OakError::Server(
+                "invalid integrity response: successful blob proof contains negative evidence"
+                    .to_string(),
+            ));
+        }
+    }
     if report.verification != options.verification {
         return Err(OakError::Server(format!(
             "invalid integrity response: server returned {:?} proof for requested {:?} verification",
             report.verification, options.verification
         )));
+    }
+    if (proves_complete_health(&report)
+        || (options.blob.is_some() && proves_bounded_blob_history(&report)))
+        && report.scope.depth != options.depth
+    {
+        return Err(OakError::Server(
+            "invalid integrity scope: proved history depth did not match the request".to_string(),
+        ));
     }
     for command in &mut report.recommended_next_commands {
         *command = command.replace("<url>", remote);
@@ -411,15 +483,7 @@ pub async fn doctor(
     )
     .await?
     {
-        FetchResult::Report(report) => {
-            if proves_complete_health(&report) && depth.is_some() && report.scope.depth != depth {
-                return Err(OakError::Server(format!(
-                    "invalid integrity scope: server proved depth {:?}, requested {:?}",
-                    report.scope.depth, depth
-                )));
-            }
-            finish_diagnostic(*report, json)
-        }
+        FetchResult::Report(report) => finish_diagnostic(*report, json),
         FetchResult::UnsupportedOrHidden => Err(OakError::RemoteRepoNotFound(repo.to_string())),
     }
 }
@@ -459,14 +523,7 @@ pub async fn blob_info_scoped(
     .await?
     {
         FetchResult::Report(report) => {
-            let history_only = !report.complete
-                && report.status == "content_incomplete"
-                && !report.findings.is_empty()
-                && report
-                    .findings
-                    .iter()
-                    .all(|finding| finding.code == "target_history_budget_exhausted");
-            if history_only {
+            if proves_bounded_blob_history(&report) {
                 print_report(&report, json)?;
                 if !json {
                     output::warning(&format!(
@@ -799,12 +856,6 @@ async fn preflight_clone_with_policy_and_verification(
             ));
         }
     };
-    if report.repo != repo {
-        return Err(OakError::Server(format!(
-            "invalid integrity response: server reported repository '{}' while '{}' was requested",
-            report.repo, repo
-        )));
-    }
     if report.proof_profile.as_deref() != Some("bounded_v1") {
         return Err(OakError::Server(
             "invalid integrity response: server did not echo the requested bounded clone preflight profile"
@@ -820,32 +871,23 @@ async fn preflight_clone_with_policy_and_verification(
                 .to_string(),
         ));
     }
-    let snapshot_token = report.snapshot_token.clone().ok_or_else(|| {
-        OakError::Server(
-            "invalid integrity response: bounded preflight omitted its snapshot token".to_string(),
-        )
-    })?;
     let selected_evidence = match selected_branch {
         Some(name) => {
-            let evidence = report.selected_branch.clone().ok_or_else(|| {
-                OakError::Server(
-                    "invalid integrity response: clone proof omitted selected branch identity"
-                        .to_string(),
-                )
-            })?;
-            let head_matches = expected_head.is_none_or(|head| evidence.head == head);
-            if evidence.name != name
-                || !head_matches
-                || evidence.status != "open"
-                || evidence.head.len() != 64
-                || Hash::from_hex(&evidence.head).is_err()
-            {
-                return Err(OakError::Server(
+            if let Some(evidence) = report.selected_branch.as_ref() {
+                let head_matches = expected_head.is_none_or(|head| evidence.head == head);
+                if evidence.name != name
+                    || !head_matches
+                    || evidence.status != "open"
+                    || evidence.head.len() != 64
+                    || Hash::from_hex(&evidence.head).is_err()
+                {
+                    return Err(OakError::Server(
                     "invalid integrity response: selected branch identity did not match the requested open branch and optional exact head"
                         .to_string(),
-                ));
+                    ));
+                }
             }
-            Some(evidence)
+            report.selected_branch.clone()
         }
         None => {
             if report.selected_branch.is_some() {
@@ -857,14 +899,40 @@ async fn preflight_clone_with_policy_and_verification(
             None
         }
     };
+    // Inconclusive diagnostics need not have completed admission evidence.
+    // Every path that actually permits pull still requires both the snapshot
+    // and any requested selected-branch identity, including explicit overrides.
+    let admission_token = || {
+        let token = report.snapshot_token.clone().ok_or_else(|| {
+            OakError::Server(
+                "invalid integrity response: bounded preflight omitted its snapshot token"
+                    .to_string(),
+            )
+        })?;
+        if selected_branch.is_some() && selected_evidence.is_none() {
+            return Err(OakError::Server(
+                "invalid integrity response: clone proof omitted selected branch identity"
+                    .to_string(),
+            ));
+        }
+        Ok(token)
+    };
     if proves_complete_health(&report) {
         return Ok((
-            snapshot_token,
+            admission_token()?,
             std::collections::HashSet::new(),
             selected_evidence,
         ));
     }
-    if let Some(hashes) = adjudicated_known_loss_hashes(&report)? {
+    // A partial report can include loss findings without establishing the
+    // complete historical-only disposition required to admit degraded clone.
+    let known_loss = if report.complete && !report.truncated {
+        adjudicated_known_loss_hashes(&report)?
+    } else {
+        None
+    };
+    if let Some(hashes) = known_loss {
+        let snapshot_token = admission_token()?;
         output::warning(&format!(
             "Server reports {} operator-adjudicated historical blob(s) as permanently unavailable; clone will preserve the history metadata and report omitted content",
             hashes.len()
@@ -877,15 +945,9 @@ async fn preflight_clone_with_policy_and_verification(
         && report.truncated
         && report.verification == Verification::Metadata
         && !report.findings.is_empty()
-        && report.findings.iter().all(|finding| {
-            matches!(
-                finding.code.as_str(),
-                "clone_preflight_history_budget_exhausted"
-                    | "clone_preflight_traversal_budget_exhausted"
-                    | "clone_preflight_wall_budget_exhausted"
-            )
-        });
+        && report.findings.iter().all(is_clone_budget_finding);
     if policy.allow_unverified_budget && budget_only {
+        let snapshot_token = admission_token()?;
         output::warning(
             "Clone integrity proof exhausted its bounded metadata budget; proceeding because --allow-unverified-integrity was explicitly supplied",
         );
@@ -897,7 +959,9 @@ async fn preflight_clone_with_policy_and_verification(
     }
     let first = report
         .findings
-        .first()
+        .iter()
+        .find(|finding| !is_clone_budget_finding(finding))
+        .or_else(|| report.findings.first())
         .map(|finding| format!("{}: {}", finding.code, finding.detail))
         .unwrap_or_else(|| "server reported incomplete content".to_string());
     let mut recommended_next_commands = report.recommended_next_commands.clone();
@@ -917,11 +981,10 @@ async fn preflight_clone_with_policy_and_verification(
                 arguments.extend(["--path".to_string(), path.clone()]);
             }
         }
-        arguments.extend([
-            "--allow-unverified-integrity".to_string(),
-            "--remote".to_string(),
-            remote.to_string(),
-        ]);
+        if admission_token().is_ok() {
+            arguments.push("--allow-unverified-integrity".to_string());
+        }
+        arguments.extend(["--remote".to_string(), remote.to_string()]);
         let command = arguments
             .iter()
             .map(|argument| shell_argument(argument))
@@ -1050,6 +1113,7 @@ mod tests {
                 "truncated": false,
                 "verification": "bytes",
                 "scope": {
+                    "depth": 1024,
                     "commit_count": 1,
                     "manifest_count": 1,
                     "blob_count": 1,
@@ -1098,6 +1162,9 @@ mod tests {
                 "truncated": true,
                 "verification": "bytes",
                 "scope": {"commit_count": 256, "manifest_count": 256, "blob_count": 1, "chunk_count": 1},
+                "blob_evidence": [{
+                    "hash": "a".repeat(64), "metadata_present": true, "mapping_present": true
+                }],
                 "findings": [{
                     "code": "target_history_budget_exhausted",
                     "recoverability": "requires_authoritative_bytes",
@@ -1945,8 +2012,10 @@ mod tests {
         let error = preflight_clone(&server.uri(), "oak/repo", false, None, None)
             .await
             .expect_err("wrong-repository evidence must not authorize clone");
-        assert!(error.to_string().contains("oak/different"));
-        assert!(error.to_string().contains("oak/repo"));
+        assert!(error
+            .to_string()
+            .contains("repository identity did not match"));
+        assert!(!error.to_string().contains("oak/different"));
     }
 
     #[tokio::test]
