@@ -152,6 +152,13 @@ Two ways to avoid pulling a whole monorepo:
   oak sparse disable          # back to a full checkout
   ```
 
+  Add `--json` to a named Oak clone for one machine-readable acquisition
+  receipt. It records the requested history and cone, the resulting exact
+  head/manifest, observed object and unique chunk counts, materialization
+  counts, and explicitly unavailable transport/disk measurements. Legacy
+  fallback phases remain visible rather than being folded into a false
+  single-pass claim.
+
   Only files under the cone are downloaded and written; the rest of the tree
   is listed but its content is withheld, and commits carry the out-of-cone
   paths forward untouched (narrowing never deletes them). The same

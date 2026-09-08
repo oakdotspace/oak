@@ -6,7 +6,7 @@ use oak_core::{
     Branch, BranchStatus, Hash, ManifestEntry, MetadataKey, OakError, Result, SparseCone,
 };
 use oak_core::{Repository, SqliteRepository};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use dialoguer::{Confirm, FuzzySelect, Input, Select};
 
@@ -363,6 +363,32 @@ pub async fn clone_repo_sparse_on_branch_with_policy(
     expected_head: Option<&str>,
     integrity_policy: super::integrity::CloneIntegrityPolicy,
 ) -> Result<()> {
+    clone_repo_sparse_on_branch_with_policy_and_output(
+        remote,
+        spec,
+        dest,
+        shallow,
+        sparse,
+        branch,
+        expected_head,
+        integrity_policy,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn clone_repo_sparse_on_branch_with_policy_and_output(
+    remote: &str,
+    spec: &str,
+    dest: &Path,
+    shallow: bool,
+    sparse: Option<SparseCone>,
+    branch: Option<&str>,
+    expected_head: Option<&str>,
+    integrity_policy: super::integrity::CloneIntegrityPolicy,
+    json: bool,
+) -> Result<()> {
     // `--branch` means "switch to this working branch after clone". Main is
     // intentionally server-only, so reject it before credentials, network,
     // destination creation, or personal-branch initialization can happen.
@@ -388,6 +414,7 @@ pub async fn clone_repo_sparse_on_branch_with_policy(
         expected_head,
         integrity_policy,
         auth_token: super::integrity::effective_token(remote),
+        json,
     };
     match get_single_repo(remote, &owner, &name, dest, options.clone()).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
@@ -410,6 +437,139 @@ struct CloneOptions<'a> {
     /// One normalized credential is bound to capability, proof, pull, and
     /// persisted metadata for the entire clone attempt.
     auth_token: Option<String>,
+    json: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct CloneObjectCounts {
+    commits: u64,
+    trees: u64,
+    blob_descriptors: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct CloneChunkCounts {
+    required_unique: u64,
+    downloaded_unique: u64,
+    downloaded_logical_bytes: u64,
+    present_at_clone_start_unique: u64,
+    reused_from_prior_phase_unique: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct CloneMaterializationCounts {
+    passes_observed: u64,
+    path_counters_scope: &'static str,
+    observed_eligible_paths: u64,
+    written_paths: u64,
+    logical_bytes: u64,
+    restricted_paths: u64,
+    known_lost_paths: u64,
+    missing_required_paths: u64,
+    observed_out_of_cone_paths: u64,
+}
+
+impl Default for CloneMaterializationCounts {
+    fn default() -> Self {
+        Self {
+            passes_observed: 0,
+            path_counters_scope: "final_clone_materialization",
+            observed_eligible_paths: 0,
+            written_paths: 0,
+            logical_bytes: 0,
+            restricted_paths: 0,
+            known_lost_paths: 0,
+            missing_required_paths: 0,
+            observed_out_of_cone_paths: 0,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+struct ClonePhaseChunkCounts {
+    required_unique: u64,
+    downloaded_unique: u64,
+    downloaded_logical_bytes: u64,
+    valid_before_phase_fetch_unique: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ClonePullPhase {
+    name: &'static str,
+    response_body_bytes: Option<u64>,
+    counters_complete: bool,
+    object_entries_received: CloneObjectCounts,
+    chunks: ClonePhaseChunkCounts,
+    materialization_passes: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct CloneHistoryRequest {
+    mode: &'static str,
+    depth: Option<u8>,
+}
+
+#[derive(Debug, Serialize)]
+struct CloneMaterializationRequest {
+    mode: &'static str,
+    prefix_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct CloneReceiptRequest<'a> {
+    history: CloneHistoryRequest,
+    selected_branch: Option<&'a str>,
+    expected_head: Option<&'a str>,
+    materialization: CloneMaterializationRequest,
+}
+
+#[derive(Debug, Serialize)]
+struct CloneReceiptRepository<'a> {
+    origin: Option<String>,
+    owner: &'a str,
+    name: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct CloneReceiptResult {
+    local_branch: String,
+    head: Option<Hash>,
+    manifest: Option<Hash>,
+    acquisition_profile: &'static str,
+    preflight_profile: &'static str,
+    proof_scope: &'static str,
+    snapshot_bound: bool,
+    initial_pull_snapshot_bound: bool,
+    selected_branch_snapshot_bound: Option<bool>,
+    preflight_credential_disposition: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct CloneReceiptObserved {
+    elapsed_ms: f64,
+    pull_response_body_bytes_observed: u64,
+    pull_phase_counters_complete: bool,
+    pull_phases: Vec<ClonePullPhase>,
+    object_entries_received: CloneObjectCounts,
+    chunks: CloneChunkCounts,
+    materialization: CloneMaterializationCounts,
+}
+
+#[derive(Debug, Serialize)]
+struct CloneReceiptUnknown {
+    field: &'static str,
+    reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct CloneReceipt<'a> {
+    schema_version: u8,
+    operation: &'static str,
+    repository: CloneReceiptRepository<'a>,
+    request: CloneReceiptRequest<'a>,
+    result: CloneReceiptResult,
+    observed: CloneReceiptObserved,
+    unknown: Vec<CloneReceiptUnknown>,
 }
 
 struct ClonePullRequest<'a> {
@@ -687,6 +847,7 @@ async fn get_single_repo(
     dest: &Path,
     options: CloneOptions<'_>,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
     let CloneOptions {
         shallow,
         sparse,
@@ -694,6 +855,7 @@ async fn get_single_repo(
         expected_head,
         integrity_policy,
         auth_token,
+        json,
     } = options;
     let client = crate::http::api_client();
 
@@ -771,7 +933,9 @@ async fn get_single_repo(
         repo.set_metadata(MetadataKey::SparsePaths, &cone.to_metadata())?;
     }
 
-    output::info(&format!("Cloning '{owner}/{name}' from {remote}..."));
+    if !json {
+        output::info(&format!("Cloning '{owner}/{name}' from {remote}..."));
+    }
 
     // Full clone by default: omit `depth` so the server returns the entire
     // history. `--shallow` asks for just the newest commit on the selected
@@ -921,8 +1085,10 @@ async fn get_single_repo(
     }
     download_pb.finish_and_clear();
 
+    let pull_response_body_bytes = body_buf.len() as u64;
     let pull_resp: PullResponse = serde_json::from_slice(&body_buf)
-        .map_err(|e| OakError::Http(format!("Failed to parse server response: {e}")))?;
+        .map_err(|e| OakError::Http(format!("Failed to parse server response: {e}")))
+        .inspect_err(|_| cleanup())?;
     drop(body_buf);
 
     let pinned_selection =
@@ -971,22 +1137,32 @@ async fn get_single_repo(
     // an order the bulk import doesn't guarantee.
     repo.set_foreign_keys(false)?;
     let _fk_guard = super::FkGuard { repo: &repo };
-    super::pull::fetch_and_store_blobs(
+    let initial_blob_stats = super::pull::fetch_and_store_blobs_with_stats(
         &repo,
         &pull_resp.blobs,
-        &client,
-        remote,
-        owner,
-        name,
-        auth_token.as_deref(),
+        super::pull::BlobFetchContext {
+            client: &client,
+            remote,
+            owner,
+            name,
+            api_key: auth_token.as_deref(),
+            emit_human_output: !json,
+        },
     )
     .await
     .inspect_err(|_| cleanup())?;
     drop(_fk_guard);
 
+    let mut objects_received = CloneObjectCounts {
+        commits: pull_resp.commits.len() as u64,
+        trees: pull_resp.trees.len() as u64,
+        blob_descriptors: pull_resp.blobs.len() as u64,
+    };
     let commit_count = store_pull_response(&repo, &pull_resp)
         .await
         .inspect_err(|_| cleanup())?;
+    let mut legacy_pull_stats: Option<super::pull::PullAcquisitionStats> = None;
+    let mut legacy_additional_fetch_unmeasured = false;
 
     // A negotiated selected-branch acquisition publishes that server branch
     // directly. Unselected and legacy clones retain the longstanding local
@@ -1024,19 +1200,22 @@ async fn get_single_repo(
                 // pull and never needs the latter request).
                 let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir)
                     .inspect_err(|_| cleanup())?;
-                super::pull::pull_async(
-                    &lock,
-                    &repo,
-                    remote,
-                    &format!("{owner}/{name}/pull"),
-                    Some(branch),
-                    None,
-                    false,
-                    &repo_dir,
-                    auth_token.as_deref(),
-                )
-                .await
-                .inspect_err(|_| cleanup())?;
+                legacy_pull_stats = Some(
+                    super::pull::pull_async_with_stats(
+                        &lock,
+                        &repo,
+                        remote,
+                        &format!("{owner}/{name}/pull"),
+                        Some(branch),
+                        None,
+                        false,
+                        &repo_dir,
+                        auth_token.as_deref(),
+                        !json,
+                    )
+                    .await
+                    .inspect_err(|_| cleanup())?,
+                );
                 drop(lock);
 
                 let refreshed = repo.get_branch(branch).inspect_err(|_| cleanup())?;
@@ -1072,9 +1251,15 @@ async fn get_single_repo(
                         // seed. The branch pull can name that head without
                         // carrying the main commit, matching the longstanding
                         // switch fallback.
-                        super::sync::fetch_parent_from_server(&repo, oak_core::DEFAULT_BRANCH)
-                            .await
-                            .inspect_err(|_| cleanup())?;
+                        legacy_additional_fetch_unmeasured = true;
+                        super::sync::fetch_parent_from_server_with_remote_quiet(
+                            &repo,
+                            oak_core::DEFAULT_BRANCH,
+                            Some(remote),
+                            json,
+                        )
+                        .await
+                        .inspect_err(|_| cleanup())?;
                     }
                     if repo.get_commit(&head).inspect_err(|_| cleanup())?.is_none() {
                         return Err(OakError::Server(format!(
@@ -1101,32 +1286,217 @@ async fn get_single_repo(
     // happens AFTER `prepare_personal_branch` so the on-disk files reflect
     // the branch the user actually landed on — not whichever branch
     // happened to be picked by `store_pull_response`'s scan.
-    if let Some(head) = chosen_head {
-        repo.set_head(&head).inspect_err(|_| cleanup())?;
-        write_working_directory(&repo, &head, &repo_dir).inspect_err(|_| {
+    let mut materialization = if let Some(ref head) = chosen_head {
+        repo.set_head(head).inspect_err(|_| cleanup())?;
+        let mut stats = write_working_directory(&repo, head, &repo_dir).inspect_err(|_| {
             cleanup();
         })?;
-    }
+        stats.passes_observed += 1;
+        stats
+    } else {
+        CloneMaterializationCounts::default()
+    };
     fs::remove_file(&clone_marker).inspect_err(|_| cleanup())?;
     destination_guard.disarm();
 
-    output::success(&format!(
-        "Cloned '{}/{}' with {} commit(s) into {}",
-        owner,
-        name,
-        commit_count,
-        repo_dir.display(),
-    ));
-    if let Some(active) = repo.get_current_branch_name()? {
+    let active = repo
+        .get_current_branch_name()?
+        .ok_or_else(|| OakError::Server("clone completed without a current branch".to_string()))?;
+    if json {
+        let mut pull_response_body_bytes_observed = pull_response_body_bytes;
+        let mut pull_phase_counters_complete = !legacy_additional_fetch_unmeasured;
+        let mut required = initial_blob_stats.required.clone();
+        let mut downloaded = initial_blob_stats.downloaded.clone();
+        let mut downloaded_logical_bytes = initial_blob_stats.downloaded_logical_bytes;
+        let present_at_clone_start_unique = initial_blob_stats.valid_before_fetch.len() as u64;
+        let mut reused_from_prior_phase = std::collections::HashSet::new();
+        let mut pull_phases = vec![ClonePullPhase {
+            name: "initial",
+            response_body_bytes: Some(pull_response_body_bytes),
+            counters_complete: true,
+            object_entries_received: CloneObjectCounts {
+                commits: objects_received.commits,
+                trees: objects_received.trees,
+                blob_descriptors: objects_received.blob_descriptors,
+            },
+            chunks: ClonePhaseChunkCounts {
+                required_unique: initial_blob_stats.required.len() as u64,
+                downloaded_unique: initial_blob_stats.downloaded.len() as u64,
+                downloaded_logical_bytes: initial_blob_stats.downloaded_logical_bytes,
+                valid_before_phase_fetch_unique: initial_blob_stats.valid_before_fetch.len() as u64,
+            },
+            materialization_passes: 0,
+        }];
+        if let Some(ref legacy) = legacy_pull_stats {
+            if let Some(bytes) = legacy.response_body_bytes {
+                pull_response_body_bytes_observed =
+                    pull_response_body_bytes_observed.saturating_add(bytes);
+            } else {
+                pull_phase_counters_complete = false;
+            }
+            pull_phase_counters_complete &= legacy.counters_complete;
+            objects_received.commits = objects_received
+                .commits
+                .saturating_add(legacy.commits_received);
+            objects_received.trees = objects_received.trees.saturating_add(legacy.trees_received);
+            objects_received.blob_descriptors = objects_received
+                .blob_descriptors
+                .saturating_add(legacy.blob_descriptors_received);
+            reused_from_prior_phase.extend(
+                legacy
+                    .blob_fetch
+                    .valid_before_fetch
+                    .intersection(&downloaded)
+                    .cloned(),
+            );
+            required.extend(legacy.blob_fetch.required.iter().cloned());
+            downloaded.extend(legacy.blob_fetch.downloaded.iter().cloned());
+            downloaded_logical_bytes =
+                downloaded_logical_bytes.saturating_add(legacy.blob_fetch.downloaded_logical_bytes);
+            materialization.passes_observed = materialization
+                .passes_observed
+                .saturating_add(legacy.materialization_passes);
+            pull_phases.push(ClonePullPhase {
+                name: "legacy_selected_branch",
+                response_body_bytes: legacy.response_body_bytes,
+                counters_complete: legacy.counters_complete,
+                object_entries_received: CloneObjectCounts {
+                    commits: legacy.commits_received,
+                    trees: legacy.trees_received,
+                    blob_descriptors: legacy.blob_descriptors_received,
+                },
+                chunks: ClonePhaseChunkCounts {
+                    required_unique: legacy.blob_fetch.required.len() as u64,
+                    downloaded_unique: legacy.blob_fetch.downloaded.len() as u64,
+                    downloaded_logical_bytes: legacy.blob_fetch.downloaded_logical_bytes,
+                    valid_before_phase_fetch_unique: legacy.blob_fetch.valid_before_fetch.len()
+                        as u64,
+                },
+                materialization_passes: legacy.materialization_passes,
+            });
+        }
+        let mut unknown = vec![
+            CloneReceiptUnknown {
+                field: "http_header_and_tls_bytes",
+                reason: "transport stack does not expose it",
+            },
+            CloneReceiptUnknown {
+                field: "final_allocated_disk_bytes",
+                reason: "would require an additional filesystem traversal",
+            },
+            CloneReceiptUnknown {
+                field: "chunk_transfer_response_body_bytes",
+                reason: "existing download helpers expose verified logical content, not every encoded response body",
+            },
+        ];
+        if legacy_additional_fetch_unmeasured {
+            unknown.push(CloneReceiptUnknown {
+                field: "legacy_parent_hydration",
+                reason: "legacy headless-branch fallback may fetch parent objects outside the instrumented pull seam",
+            });
+        }
+        let head = repo.get_head()?;
+        let manifest = head
+            .as_ref()
+            .map(|head| {
+                repo.get_commit(head)?
+                    .map(|commit| commit.manifest_hash)
+                    .ok_or_else(|| OakError::Server(format!("clone HEAD {head} is unavailable")))
+            })
+            .transpose()?;
+        let initial_pull_snapshot_bound = preflight.snapshot_token.is_some();
+        let selected_branch_snapshot_bound = branch.map(|_| preflight.selected_branch.is_some());
+        let snapshot_bound = initial_pull_snapshot_bound
+            && selected_branch_snapshot_bound.is_none_or(std::convert::identity);
+        let (acquisition_profile, proof_scope) = if snapshot_bound {
+            (
+                preflight.disposition.as_str(),
+                preflight.disposition.proof_scope(),
+            )
+        } else if initial_pull_snapshot_bound {
+            (
+                "bounded_v1_selected_branch_unbound",
+                "initial_pull_only_selected_branch_unbound",
+            )
+        } else {
+            ("legacy_unverified", "downloaded_objects_only")
+        };
+        let preflight_credential_disposition = match (
+            auth_token.is_some(),
+            preflight.snapshot_token.is_some(),
+            preflight.credential_accepted,
+        ) {
+            (false, _, _) => "not_present",
+            (true, false, _) => "not_proven",
+            (true, true, true) => "server_reported_accepted",
+            (true, true, false) => "server_reported_not_accepted",
+        };
+        output::print_json(&CloneReceipt {
+            schema_version: 1,
+            operation: "clone",
+            repository: CloneReceiptRepository {
+                origin: super::push::normalize_remote_url(remote),
+                owner,
+                name,
+            },
+            request: CloneReceiptRequest {
+                history: CloneHistoryRequest {
+                    mode: if shallow { "shallow" } else { "full" },
+                    depth: shallow.then_some(1),
+                },
+                selected_branch: branch,
+                expected_head,
+                materialization: CloneMaterializationRequest {
+                    mode: if sparse.is_some() { "sparse" } else { "full" },
+                    prefix_count: sparse.as_ref().map_or(0, |cone| cone.prefixes().len()),
+                },
+            },
+            result: CloneReceiptResult {
+                local_branch: active,
+                head,
+                manifest,
+                acquisition_profile,
+                preflight_profile: preflight.disposition.as_str(),
+                proof_scope,
+                snapshot_bound,
+                initial_pull_snapshot_bound,
+                selected_branch_snapshot_bound,
+                preflight_credential_disposition,
+            },
+            observed: CloneReceiptObserved {
+                elapsed_ms: started.elapsed().as_secs_f64() * 1_000.0,
+                pull_response_body_bytes_observed,
+                pull_phase_counters_complete,
+                pull_phases,
+                object_entries_received: objects_received,
+                chunks: CloneChunkCounts {
+                    required_unique: required.len() as u64,
+                    downloaded_unique: downloaded.len() as u64,
+                    downloaded_logical_bytes,
+                    present_at_clone_start_unique,
+                    reused_from_prior_phase_unique: reused_from_prior_phase.len() as u64,
+                },
+                materialization,
+            },
+            unknown,
+        })?;
+    } else {
+        output::success(&format!(
+            "Cloned '{}/{}' with {} commit(s) into {}",
+            owner,
+            name,
+            commit_count,
+            repo_dir.display(),
+        ));
         output::item(&format!(
             "Working on branch {}{}{}",
             output::colors::CYAN,
             active,
             output::colors::RESET,
         ));
-    }
-    if shallow {
-        output::item("Shallow clone (recent history only) — re-run without `--shallow` for the complete history");
+        if shallow {
+            output::item("Shallow clone (recent history only) — re-run without `--shallow` for the complete history");
+        }
     }
 
     Ok(())
@@ -1337,7 +1707,11 @@ async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) 
 
 /// Materialize the commit at `head`'s manifest into the working tree at
 /// `repo_dir`. Used by `clone_repo` after the personal branch is chosen.
-fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path) -> Result<()> {
+fn write_working_directory(
+    repo: &SqliteRepository,
+    head: &Hash,
+    repo_dir: &Path,
+) -> Result<CloneMaterializationCounts> {
     let commit = repo.get_commit(head)?.unwrap();
     let manifest = repo.get_manifest(&commit.manifest_hash)?.unwrap();
 
@@ -1352,6 +1726,11 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
         .iter()
         .filter(|e| cone.as_ref().is_none_or(|c| c.covers(&e.path)))
         .collect();
+    let mut stats = CloneMaterializationCounts {
+        observed_eligible_paths: entries_to_write.len() as u64,
+        observed_out_of_cone_paths: (manifest.entries.len() - entries_to_write.len()) as u64,
+        ..CloneMaterializationCounts::default()
+    };
 
     // Reconstruct the empty blob before the missing-blob check below. Its
     // bytes follow from its hash, so a pull response that omits it (servers
@@ -1426,16 +1805,19 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
             Some(b) => b,
             None if restricted.contains(&entry.path) => {
                 restricted_skipped.push(entry.path.clone());
+                stats.restricted_paths += 1;
                 write_pb.inc(1);
                 continue;
             }
             None if known_lost.contains(&entry.path) => {
                 known_lost_skipped.push(entry.path.clone());
+                stats.known_lost_paths += 1;
                 write_pb.inc(1);
                 continue;
             }
             None if allow_partial => {
                 skipped.push(entry.path.clone());
+                stats.missing_required_paths += 1;
                 write_pb.inc(1);
                 continue;
             }
@@ -1451,6 +1833,10 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
             }
         };
         crate::materialize::materialize_path(&write_path, entry.mode, &blob.content)?;
+        stats.written_paths += 1;
+        stats.logical_bytes = stats
+            .logical_bytes
+            .saturating_add(blob.content.len() as u64);
         write_pb.inc(1);
     }
     write_pb.finish_and_clear();
@@ -1479,7 +1865,7 @@ fn write_working_directory(repo: &SqliteRepository, head: &Hash, repo_dir: &Path
         }
     }
 
-    Ok(())
+    Ok(stats)
 }
 
 #[derive(Deserialize)]

@@ -149,6 +149,12 @@ the repo opens an interactive picker — always pass it when unattended.
 - `--allow-legacy-scope` — when an accessible legacy server lacks proof
   capabilities, waive only the pre-download proof for `--shallow`, `--branch`,
   or `--path`; the pull request still carries the scope and verifies hashes.
+- `--json` — require an explicit Oak `ORG/REPO` and emit one acquisition
+  receipt on stdout. The receipt separates requested history/materialization
+  from the proof profile, counts observed pull entries and unique verified
+  chunks, and names transport/disk facts that remain unknown. Legacy fallback
+  phases are listed separately, and initial-pull versus final selected-head
+  snapshot binding is explicit; no credential value is emitted.
 - `-r, --remote URL` — server URL
 
 ### oak login / logout / whoami [-r URL]

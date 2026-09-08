@@ -576,6 +576,10 @@ enum Commands {
         /// existing `oak clone --full` invocations keep working.
         #[arg(long, hide = true, conflicts_with = "shallow")]
         full: bool,
+
+        /// Emit one bounded machine-readable acquisition receipt on success
+        #[arg(long)]
+        json: bool,
     },
 
     /// Diagnose remote repository content from reachable commits to bytes
@@ -1921,6 +1925,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Merge { json, .. } => *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
         Commands::Push { json, .. } => *json,
+        Commands::Clone { json, .. } => *json,
         Commands::Feedback { json, action, .. } => {
             *json
                 || matches!(
@@ -2001,6 +2006,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Commit { json: true, .. }
         | Commands::Finish { json: true, .. }
         | Commands::Push { json: true, .. }
+        | Commands::Clone { json: true, .. }
         | Commands::Doctor { json: true, .. }
         | Commands::Blob {
             action: BlobCommands::Info { json: true, .. },
@@ -2246,10 +2252,10 @@ fn main() {
 
         Commands::Commit {
             paths,
+            json,
             message,
             no_verify,
             push,
-            json,
             quiet,
         } => {
             if message.is_some() {
@@ -3123,6 +3129,7 @@ fn main() {
             allow_unverified_integrity,
             allow_legacy_scope,
             paths,
+            json,
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
             full: _,
@@ -3160,22 +3167,33 @@ fn main() {
                                 "Destination is ignored when using the interactive clone picker",
                             );
                         }
-                        rt.block_on(commands::repo::clone_interactive_with_policy(
-                            &remote,
-                            &cwd,
-                            shallow,
-                            commands::integrity::CloneIntegrityPolicy {
-                                allow_legacy_scope,
-                                allow_unverified_budget: allow_unverified_integrity,
-                            },
-                        ))
+                        if json {
+                            Err(oak_core::OakError::InvalidArgument(
+                                "clone --json requires ORG/REPO; the interactive picker is not a machine-readable acquisition target"
+                                    .to_string(),
+                            ))
+                        } else {
+                            rt.block_on(commands::repo::clone_interactive_with_policy(
+                                &remote,
+                                &cwd,
+                                shallow,
+                                commands::integrity::CloneIntegrityPolicy {
+                                    allow_legacy_scope,
+                                    allow_unverified_budget: allow_unverified_integrity,
+                                },
+                            ))
+                        }
                     }
                 }
                 Some(name) => {
                     // If `name` looks like a git remote URL, hand off to the git
                     // converter instead of treating it as an oak `owner/repo` spec.
                     if commands::git_clone::looks_like_git_url(&name) {
-                        if branch.is_some() {
+                        if json {
+                            Err(oak_core::OakError::InvalidArgument(
+                                "clone --json is only supported for Oak repositories".to_string(),
+                            ))
+                        } else if branch.is_some() {
                             Err(oak_core::OakError::Io(std::io::Error::other(
                                 "clone --branch is only supported for Oak repositories",
                             )))
@@ -3196,19 +3214,22 @@ fn main() {
                         } else {
                             cwd.join(dest)
                         };
-                        match rt.block_on(commands::repo::clone_repo_sparse_on_branch_with_policy(
-                            &remote,
-                            &name,
-                            &full_dest,
-                            shallow,
-                            sparse.clone(),
-                            branch.as_deref(),
-                            expected_head.as_deref(),
-                            commands::integrity::CloneIntegrityPolicy {
-                                allow_legacy_scope,
-                                allow_unverified_budget: allow_unverified_integrity,
-                            },
-                        )) {
+                        match rt.block_on(
+                            commands::repo::clone_repo_sparse_on_branch_with_policy_and_output(
+                                &remote,
+                                &name,
+                                &full_dest,
+                                shallow,
+                                sparse.clone(),
+                                branch.as_deref(),
+                                expected_head.as_deref(),
+                                commands::integrity::CloneIntegrityPolicy {
+                                    allow_legacy_scope,
+                                    allow_unverified_budget: allow_unverified_integrity,
+                                },
+                                json,
+                            ),
+                        ) {
                             Ok(()) => Ok(()),
                             Err(e) => Err(e),
                         }

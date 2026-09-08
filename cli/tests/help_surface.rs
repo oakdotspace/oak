@@ -39,6 +39,8 @@ fn clone_help_describes_selected_branch_and_narrowed_scope() {
     let help = String::from_utf8(output.stdout).expect("utf-8 help");
     assert!(help.contains("selected branch"), "{help}");
     assert!(help.contains("--expected-head <FULL>"), "{help}");
+    assert!(help.contains("--json"), "{help}");
+    assert!(help.contains("acquisition receipt"), "{help}");
     assert!(help.contains("exact full Oak commit hash"), "{help}");
     assert!(
         help.contains("narrows local history plus preflight/recovery scope"),

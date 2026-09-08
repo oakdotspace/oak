@@ -57,6 +57,9 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    For reproducible acquisition, `oak clone --branch NAME --expected-head FULL`
    requires an exact server-bound open branch/head and never falls back or
    adopts a moved head; it remains full-history unless `--shallow` is added.
+   For automation, add `--json` to a named Oak clone. It emits one bounded
+   receipt separating requested scope, proof disposition, observed object and
+   materialization counts, and explicitly unknown transport facts.
    `oak doctor --verify metadata` is the cheap default diagnostic; physical
    `existence`/`bytes` proofs require authentication and explicit bounded
    budgets. Platform admins can inspect one target with `oak blob info HASH`;

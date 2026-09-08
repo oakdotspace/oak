@@ -420,6 +420,14 @@ fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest
 /// list is rejected — the server should never advertise such a blob, and
 /// silently writing empty content here was the bug that caused 256-files-
 /// modified clones.
+#[derive(Debug, Default)]
+pub(crate) struct BlobFetchStats {
+    pub(crate) required: std::collections::HashSet<Hash>,
+    pub(crate) downloaded: std::collections::HashSet<Hash>,
+    pub(crate) valid_before_fetch: std::collections::HashSet<Hash>,
+    pub(crate) downloaded_logical_bytes: u64,
+}
+
 pub async fn fetch_and_store_blobs(
     repo: &SqliteRepository,
     blobs: &[BlobData],
@@ -429,6 +437,44 @@ pub async fn fetch_and_store_blobs(
     name: &str,
     api_key: Option<&str>,
 ) -> Result<()> {
+    fetch_and_store_blobs_with_stats(
+        repo,
+        blobs,
+        BlobFetchContext {
+            client,
+            remote,
+            owner,
+            name,
+            api_key,
+            emit_human_output: true,
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+pub(crate) struct BlobFetchContext<'a> {
+    pub(crate) client: &'a reqwest::Client,
+    pub(crate) remote: &'a str,
+    pub(crate) owner: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) api_key: Option<&'a str>,
+    pub(crate) emit_human_output: bool,
+}
+
+pub(crate) async fn fetch_and_store_blobs_with_stats(
+    repo: &SqliteRepository,
+    blobs: &[BlobData],
+    context: BlobFetchContext<'_>,
+) -> Result<BlobFetchStats> {
+    let BlobFetchContext {
+        client,
+        remote,
+        owner,
+        name,
+        api_key,
+        emit_human_output,
+    } = context;
     let validated_mappings: Vec<(Hash, Vec<ChunkInfo>)> = blobs
         .iter()
         .map(|blob| {
@@ -451,6 +497,7 @@ pub async fn fetch_and_store_blobs(
     let mut all_missing_hashes: Vec<String> = Vec::new();
     let mut all_missing_sizes: std::collections::HashMap<String, u32> =
         std::collections::HashMap::new();
+    let mut stats = BlobFetchStats::default();
 
     for (blob_data, (blob_hash, chunks)) in blobs.iter().zip(&validated_mappings) {
         if chunks.is_empty() {
@@ -468,11 +515,13 @@ pub async fn fetch_and_store_blobs(
             )));
         }
         for chunk in chunks {
-            if !chunk_is_present_and_valid(repo, &chunk.hash)?
-                && !all_missing_sizes.contains_key(chunk.hash.as_str())
-            {
-                all_missing_hashes.push(chunk.hash.to_string());
-                all_missing_sizes.insert(chunk.hash.to_string(), chunk.length);
+            if stats.required.insert(chunk.hash.clone()) {
+                if chunk_is_present_and_valid(repo, &chunk.hash)? {
+                    stats.valid_before_fetch.insert(chunk.hash.clone());
+                } else {
+                    all_missing_hashes.push(chunk.hash.to_string());
+                    all_missing_sizes.insert(chunk.hash.to_string(), chunk.length);
+                }
             }
         }
     }
@@ -854,8 +903,19 @@ pub async fn fetch_and_store_blobs(
             )));
         }
 
+        stats.downloaded = all_missing_hashes
+            .iter()
+            .map(|hash| Hash(hash.clone()))
+            .collect();
+        stats.downloaded_logical_bytes = all_missing_hashes
+            .iter()
+            .map(|hash| u64::from(*all_missing_sizes.get(hash).unwrap_or(&0)))
+            .sum();
+
         pb.finish_and_clear();
-        output::success(&format!("Downloaded {} chunk(s)", all_missing_hashes.len()));
+        if emit_human_output {
+            output::success(&format!("Downloaded {} chunk(s)", all_missing_hashes.len()));
+        }
     }
 
     // Reassemble every blob from its (now-local) chunks and write the
@@ -902,7 +962,7 @@ pub async fn fetch_and_store_blobs(
         repo,
         blobs.iter().map(|blob| blob.hash.clone()),
     )?;
-    Ok(())
+    Ok(stats)
 }
 
 /// A blob's verified plaintext, plus whether it had to be repaired from the
@@ -1189,9 +1249,18 @@ pub async fn fetch_current_branch(
 /// legacy HEAD, or rename metadata. Those are the publication surface callers
 /// observe; they move only after content is present and the worktree update has
 /// succeeded.
+#[cfg(test)]
 fn stage_pull_objects(
     repo: &SqliteRepository,
     pull_resp: &PullResponse,
+) -> Result<std::collections::HashMap<String, Hash>> {
+    stage_pull_objects_with_output(repo, pull_resp, true)
+}
+
+fn stage_pull_objects_with_output(
+    repo: &SqliteRepository,
+    pull_resp: &PullResponse,
+    emit_human_output: bool,
 ) -> Result<std::collections::HashMap<String, Hash>> {
     repo.set_foreign_keys(false)?;
     let _fk_guard = super::FkGuard { repo };
@@ -1209,13 +1278,15 @@ fn stage_pull_objects(
         repo.store_commit(&commit)?;
         branch_heads_seen.insert(commit.branch_name.clone(), commit.hash.clone());
 
-        output::item(&format!(
-            "{}{}{} {}",
-            output::colors::CYAN,
-            &commit_data.hash[..12],
-            output::colors::RESET,
-            commit_data.message.as_deref().unwrap_or(""),
-        ));
+        if emit_human_output {
+            output::item(&format!(
+                "{}{}{} {}",
+                output::colors::CYAN,
+                &commit_data.hash[..12],
+                output::colors::RESET,
+                commit_data.message.as_deref().unwrap_or(""),
+            ));
+        }
     }
 
     bulk.commit()?;
@@ -1461,6 +1532,46 @@ pub async fn pull_async(
     work_tree: &Path,
     api_key: Option<&str>,
 ) -> Result<()> {
+    pull_async_with_stats(
+        lock,
+        repo,
+        remote,
+        endpoint_pull_path,
+        branch_name,
+        local_head,
+        force,
+        work_tree,
+        api_key,
+        true,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PullAcquisitionStats {
+    pub(crate) response_body_bytes: Option<u64>,
+    pub(crate) commits_received: u64,
+    pub(crate) trees_received: u64,
+    pub(crate) blob_descriptors_received: u64,
+    pub(crate) blob_fetch: BlobFetchStats,
+    pub(crate) materialization_passes: u64,
+    pub(crate) counters_complete: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pull_async_with_stats(
+    lock: &WorkdirLock,
+    repo: &SqliteRepository,
+    remote: &str,
+    endpoint_pull_path: &str,
+    branch_name: Option<&str>,
+    local_head: Option<&Hash>,
+    force: bool,
+    work_tree: &Path,
+    api_key: Option<&str>,
+    emit_human_output: bool,
+) -> Result<PullAcquisitionStats> {
     let client = crate::http::api_client();
 
     // Build pull URL
@@ -1530,7 +1641,7 @@ pub async fn pull_async(
         // The server doesn't know our `since` commit: this branch's local
         // history isn't anchored on the remote's. Converge by snapshot
         // re-parenting instead of dead-ending (Invariant 2).
-        return reparent_after_divergence(
+        reparent_after_divergence(
             lock,
             repo,
             remote,
@@ -1539,7 +1650,11 @@ pub async fn pull_async(
             work_tree,
             api_key,
         )
-        .await;
+        .await?;
+        return Ok(PullAcquisitionStats {
+            counters_complete: false,
+            ..PullAcquisitionStats::default()
+        });
     }
 
     if force && local_head.is_some() {
@@ -1552,10 +1667,20 @@ pub async fn pull_async(
         return Err(crate::http::server_error(resp).await);
     }
 
-    let pull_resp: PullResponse = resp
-        .json()
+    let response_body = resp
+        .bytes()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
+    let pull_resp: PullResponse =
+        serde_json::from_slice(&response_body).map_err(|e| OakError::Http(e.to_string()))?;
+    let mut acquisition = PullAcquisitionStats {
+        response_body_bytes: Some(response_body.len() as u64),
+        commits_received: pull_resp.commits.len() as u64,
+        trees_received: pull_resp.trees.len() as u64,
+        blob_descriptors_received: pull_resp.blobs.len() as u64,
+        counters_complete: true,
+        ..PullAcquisitionStats::default()
+    };
 
     let known_lost = super::repo::parse_pull_missing_content(&pull_resp.missing_content)?;
     let response_head = response_head_for_branch(&pull_resp, branch_name)?;
@@ -1594,7 +1719,7 @@ pub async fn pull_async(
             last_rename_id,
             observed_generation,
         )?;
-        if published.renames_applied > 0 {
+        if emit_human_output && published.renames_applied > 0 {
             output::info(&format!(
                 "Applied {} branch rename(s)",
                 published.renames_applied
@@ -1603,27 +1728,34 @@ pub async fn pull_async(
         if !known_lost_hashes.is_empty() {
             output::warning(&super::known_loss::warning(known_lost_hashes.len()));
         }
-        output::info("Already up to date");
-        return Ok(());
+        if emit_human_output {
+            output::info("Already up to date");
+        }
+        return Ok(acquisition);
     }
 
-    output::info(&format!("Pulling {} commit(s)...", pull_resp.commits.len()));
+    if emit_human_output {
+        output::info(&format!("Pulling {} commit(s)...", pull_resp.commits.len()));
+    }
 
     // Fetch chunks from R2 (or inline from server) and materialize every
     // blob into local SQLite. Shared with `oak clone`.
     let (owner_pull, repo_pull) = super::read_repo_identity(repo)?;
-    fetch_and_store_blobs(
+    acquisition.blob_fetch = fetch_and_store_blobs_with_stats(
         repo,
         &pull_resp.blobs,
-        &client,
-        remote,
-        &owner_pull,
-        &repo_pull,
-        api_key,
+        BlobFetchContext {
+            client: &client,
+            remote,
+            owner: &owner_pull,
+            name: &repo_pull,
+            api_key,
+            emit_human_output,
+        },
     )
     .await?;
 
-    let branch_heads_seen = stage_pull_objects(repo, &pull_resp)?;
+    let branch_heads_seen = stage_pull_objects_with_output(repo, &pull_resp, emit_human_output)?;
     let response_head = resolve_response_head(repo, response_head, &branch_heads_seen)?;
 
     // Determine the head to advance the current branch / global head to.
@@ -1667,6 +1799,7 @@ pub async fn pull_async(
     // without exposing a head that the worktree did not reach.
     if let Some(ref head) = new_head {
         update_working_dir(lock, work_tree, repo, local_head, head, &known_lost)?;
+        acquisition.materialization_passes = 1;
     }
 
     let published = publish_pull_refs_at_generation(
@@ -1682,7 +1815,7 @@ pub async fn pull_async(
         last_rename_id,
         observed_generation,
     )?;
-    if published.renames_applied > 0 {
+    if emit_human_output && published.renames_applied > 0 {
         output::info(&format!(
             "Applied {} branch rename(s)",
             published.renames_applied
@@ -1691,15 +1824,16 @@ pub async fn pull_async(
     if !known_lost_hashes.is_empty() {
         output::warning(&super::known_loss::warning(known_lost_hashes.len()));
     }
-    if let Some(orphan) = published.orphaned_branch {
-        output::info(&format!(
-            "Parked local commits as '{orphan}' (recover with `oak switch {orphan}`)"
-        ));
+    if emit_human_output {
+        if let Some(orphan) = published.orphaned_branch {
+            output::info(&format!(
+                "Parked local commits as '{orphan}' (recover with `oak switch {orphan}`)"
+            ));
+        }
+        output::success(&format!("Pulled {} commit(s)", pull_resp.commits.len()));
     }
 
-    output::success(&format!("Pulled {} commit(s)", pull_resp.commits.len()));
-
-    Ok(())
+    Ok(acquisition)
 }
 
 /// Converge a diverged branch after the server rejected our `since` (HTTP

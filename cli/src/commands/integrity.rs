@@ -678,6 +678,7 @@ pub(crate) async fn preflight_clone_acquisition_with_policy_and_token(
                         known_lost_blob_hashes: std::collections::HashSet::new(),
                         sparse_materialization_v1: false,
                         selected_branch: None,
+                        disposition: ClonePreflightDisposition::LegacyUnverified,
                     });
                 }
                 return Err(OakError::Server(
@@ -688,7 +689,7 @@ pub(crate) async fn preflight_clone_acquisition_with_policy_and_token(
         };
     let selected_branch = selected_branch.filter(|_| selected_branch_acquisition);
     let verification = clone_preflight_verification();
-    let (snapshot_token, known_lost_blob_hashes, selected_branch) =
+    let (snapshot_token, known_lost_blob_hashes, selected_branch, disposition) =
         preflight_clone_with_policy_and_verification(
             remote,
             repo,
@@ -712,7 +713,36 @@ pub(crate) async fn preflight_clone_acquisition_with_policy_and_token(
         sparse_materialization_v1: sparse_materialization_v1
             && paths.is_some_and(|paths| !paths.is_empty()),
         selected_branch,
+        disposition,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClonePreflightDisposition {
+    Verified,
+    BudgetOverride,
+    AdjudicatedKnownLoss,
+    LegacyUnverified,
+}
+
+impl ClonePreflightDisposition {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "bounded_v1",
+            Self::BudgetOverride => "bounded_v1_budget_override",
+            Self::AdjudicatedKnownLoss => "bounded_v1_known_loss",
+            Self::LegacyUnverified => "legacy_unverified",
+        }
+    }
+
+    pub(crate) fn proof_scope(self) -> &'static str {
+        match self {
+            Self::Verified => "requested_history_and_materialization",
+            Self::BudgetOverride => "snapshot_bound_budget_incomplete",
+            Self::AdjudicatedKnownLoss => "requested_history_with_adjudicated_historical_loss",
+            Self::LegacyUnverified => "downloaded_objects_only",
+        }
+    }
 }
 
 pub(crate) struct ClonePreflightEvidence {
@@ -721,6 +751,7 @@ pub(crate) struct ClonePreflightEvidence {
     pub known_lost_blob_hashes: std::collections::HashSet<String>,
     pub sparse_materialization_v1: bool,
     pub selected_branch: Option<SelectedBranchEvidence>,
+    pub disposition: ClonePreflightDisposition,
 }
 
 fn clone_preflight_verification() -> Verification {
@@ -824,6 +855,7 @@ async fn preflight_clone_with_policy_and_verification(
     String,
     std::collections::HashSet<String>,
     Option<SelectedBranchEvidence>,
+    ClonePreflightDisposition,
 )> {
     let (verification, auth_token, sparse_materialization_v1) = proof;
     let depth = shallow.then_some(1);
@@ -922,6 +954,7 @@ async fn preflight_clone_with_policy_and_verification(
             admission_token()?,
             std::collections::HashSet::new(),
             selected_evidence,
+            ClonePreflightDisposition::Verified,
         ));
     }
     // A partial report can include loss findings without establishing the
@@ -937,7 +970,12 @@ async fn preflight_clone_with_policy_and_verification(
             "Server reports {} operator-adjudicated historical blob(s) as permanently unavailable; clone will preserve the history metadata and report omitted content",
             hashes.len()
         ));
-        return Ok((snapshot_token, hashes, selected_evidence));
+        return Ok((
+            snapshot_token,
+            hashes,
+            selected_evidence,
+            ClonePreflightDisposition::AdjudicatedKnownLoss,
+        ));
     }
     let budget_only = !report.healthy
         && report.status == "content_incomplete"
@@ -955,6 +993,7 @@ async fn preflight_clone_with_policy_and_verification(
             snapshot_token,
             std::collections::HashSet::new(),
             selected_evidence,
+            ClonePreflightDisposition::BudgetOverride,
         ));
     }
     let first = report
