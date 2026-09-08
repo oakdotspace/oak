@@ -71,6 +71,10 @@ open = "5"
 dirs = "6"
 tempfile.workspace = true
 uuid = { workspace = true }
+# Read-only change export distinguishes pre-capture from inconsistent schemas;
+# integrity tests also construct storage states no public API can produce.
+# Same version + features oak-core already links, so this adds no second build.
+rusqlite = { version = "0.32", features = ["bundled"] }
 toml = { workspace = true }
 rayon = { workspace = true }
 # `oak log -G <regex>`: compiled once per invocation and matched against the
@@ -138,10 +142,3 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 wiremock = "0.6"
 # Blob-verification tests forge the compressed frames a skewed server ships.
 zstd = "0.13"
-# The fb-194 regression needs a local store in a state no public API can
-# produce: HEAD's manifest referencing the empty blob while its `blobs` row is
-# gone (what a partial clone, or a server whose blob migration filtered on
-# `octet_length(content) > 0`, leaves behind). `Repository` has no blob delete,
-# so the test issues the DELETE itself. Same version + features oak-core
-# already links, so this costs no extra build.
-rusqlite = { version = "0.32", features = ["bundled"] }

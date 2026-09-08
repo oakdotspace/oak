@@ -1,15 +1,18 @@
 //! Explicit, local-only capture of immutable working-tree change objects.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use oak_core::{
-    CanonicalChangeSetV1, CanonicalPathChangeV1, ChangeScopeV1, Hash, HashFormat, IgnorePatterns,
-    Manifest, ManifestEntry, MetadataKey, OakError, Repository, Result, SparseCone,
-    SqliteRepository,
+    hash_bytes, CanonicalChangeSetV1, CanonicalPathChangeV1, ChangeScopeV1, Hash, HashFormat,
+    IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, Repository, Result, SparseCone,
+    SqliteRepository, StoredChangeCapture,
 };
 use serde::Serialize;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::resolve::Backend;
 
@@ -55,6 +58,270 @@ struct CaptureProofScope {
 }
 
 const RECEIPT_SUMMARY_LIMIT: usize = 64;
+
+#[derive(Debug, Serialize)]
+struct ExportCapture<'a> {
+    capture_id: &'a str,
+    repository: RepositoryAuthority,
+    source_branch: &'a str,
+    base_commit: Option<&'a Hash>,
+    captured_at: &'a chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportBlobPlan {
+    hash: Hash,
+    logical_size: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportPayload<'a> {
+    blob_count: u64,
+    logical_bytes: u64,
+    blobs: &'a [ExportBlobPlan],
+}
+
+#[derive(Debug, Serialize)]
+struct ExportManifest<'a> {
+    schema_version: u8,
+    kind: &'static str,
+    capture: ExportCapture<'a>,
+    change_set: &'a CanonicalChangeSetV1,
+    payload: ExportPayload<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportReceipt<'a> {
+    schema_version: u8,
+    kind: &'static str,
+    capture_id: &'a str,
+    change_id: &'a Hash,
+    output: String,
+    blob_count: u64,
+    logical_bytes: u64,
+    archive_bytes: u64,
+    remote_contacted: bool,
+}
+
+/// Export one durable local capture without contacting a remote or mutating the repository.
+pub fn export(path: &Path, capture_id: &str, output: &Path, json: bool) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    if !matches!(ctx.backend, Backend::Sqlite) {
+        return Err(OakError::Unsupported {
+            backend: "git",
+            op: "change export",
+        });
+    }
+    let db_path = ctx.db_path()?;
+    let repo = SqliteRepository::open_read_only(&db_path)?;
+    match capture_schema_state(&db_path)? {
+        CaptureSchemaState::Current => {}
+        CaptureSchemaState::PreCapture => {
+            return Err(OakError::InvalidArgument(
+                "this repository schema predates durable change captures; use a compatible current Oak binary and rerun `oak change capture --json` before exporting"
+                    .to_string(),
+            ));
+        }
+        CaptureSchemaState::Inconsistent => {
+            return Err(OakError::ChangeCaptureIntegrity {
+                capture_id: capture_id.to_string(),
+                detail: "the durable change-capture schema is incomplete or inconsistent; inspect or repair it with a compatible current Oak binary before retrying export"
+                    .to_string(),
+            });
+        }
+    }
+    let capture = repo.get_change_capture(capture_id)?;
+    let (blobs, blob_count, logical_bytes) = plan_export_blobs(&repo, &capture)?;
+    let manifest = ExportManifest {
+        schema_version: 1,
+        kind: "oak_change_export",
+        capture: ExportCapture {
+            capture_id: &capture.capture_id,
+            repository: RepositoryAuthority {
+                owner: capture.provenance.owner.clone(),
+                name: capture.provenance.name.clone(),
+                origin: capture.provenance.origin.clone(),
+            },
+            source_branch: &capture.provenance.source_branch,
+            base_commit: capture.provenance.base_commit.as_ref(),
+            captured_at: &capture.provenance.captured_at,
+        },
+        change_set: &capture.change_set,
+        payload: ExportPayload {
+            blob_count,
+            logical_bytes,
+            blobs: &blobs,
+        },
+    };
+    let manifest_json = serde_json::to_vec(&manifest)?;
+
+    crate::atomic_file::write_atomic_private_noclobber(output, |file| {
+        write_export_archive(file, &repo, capture_id, &manifest_json, &blobs)
+    })?;
+    let archive_bytes = std::fs::metadata(output)?.len();
+    let receipt = ExportReceipt {
+        schema_version: 1,
+        kind: "oak_change_export",
+        capture_id: &capture.capture_id,
+        change_id: capture.change_set.id(),
+        output: output.display().to_string(),
+        blob_count,
+        logical_bytes,
+        archive_bytes,
+        remote_contacted: false,
+    };
+    if json {
+        crate::output::print_json(&receipt)?;
+    } else {
+        crate::output::success(&format!(
+            "Exported capture {} (change {}) to {}",
+            capture.capture_id,
+            capture.change_set.id(),
+            output.display()
+        ));
+    }
+    Ok(())
+}
+
+fn plan_export_blobs(
+    repo: &SqliteRepository,
+    capture: &StoredChangeCapture,
+) -> Result<(Vec<ExportBlobPlan>, u64, u64)> {
+    let mut hashes = BTreeMap::new();
+    for change in capture.change_set.changes() {
+        for state in [change.before.as_ref(), change.after.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            hashes.insert(state.blob_hash.to_string(), state.blob_hash.clone());
+        }
+    }
+    let mut logical_bytes = 0_u64;
+    let mut blobs = Vec::with_capacity(hashes.len());
+    for (_, hash) in hashes {
+        let logical_size = match repo.get_blob_size(&hash)? {
+            Some(size) => size,
+            None if hash == hash_bytes(&[]) => 0,
+            None => return Err(missing_export_blob(repo, &capture.capture_id, &hash)),
+        };
+        logical_bytes = logical_bytes.checked_add(logical_size).ok_or_else(|| {
+            OakError::InvalidArgument("export logical byte count overflowed u64".to_string())
+        })?;
+        blobs.push(ExportBlobPlan { hash, logical_size });
+    }
+    let blob_count = u64::try_from(blobs.len())
+        .map_err(|_| OakError::InvalidArgument("export blob count overflowed u64".to_string()))?;
+    Ok((blobs, blob_count, logical_bytes))
+}
+
+fn write_export_archive(
+    file: &mut std::fs::File,
+    repo: &SqliteRepository,
+    capture_id: &str,
+    manifest_json: &[u8],
+    blobs: &[ExportBlobPlan],
+) -> Result<()> {
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .large_file(true);
+    let mut archive = ZipWriter::new(file);
+    archive
+        .start_file("manifest.json", options)
+        .map_err(zip_io)?;
+    archive.write_all(manifest_json)?;
+    for planned in blobs {
+        let blob = match repo.get_blob(&planned.hash)? {
+            Some(blob) => blob,
+            None if planned.hash == hash_bytes(&[]) => oak_core::Blob::new(Vec::new()),
+            None => return Err(missing_export_blob(repo, capture_id, &planned.hash)),
+        };
+        let actual_size = u64::try_from(blob.content.len()).map_err(|_| {
+            export_blob_integrity(&planned.hash, "logical content length overflowed u64")
+        })?;
+        if blob.size != actual_size || actual_size != planned.logical_size {
+            return Err(export_blob_integrity(
+                &planned.hash,
+                "stored, declared, and decoded logical sizes differ",
+            ));
+        }
+        if hash_bytes(&blob.content) != planned.hash {
+            return Err(export_blob_integrity(
+                &planned.hash,
+                "decoded logical bytes do not match the referenced BLAKE3 hash",
+            ));
+        }
+        archive
+            .start_file(format!("blobs/{}", planned.hash), options)
+            .map_err(zip_io)?;
+        archive.write_all(&blob.content)?;
+    }
+    archive.finish().map_err(zip_io)?;
+    Ok(())
+}
+
+fn missing_export_blob(repo: &SqliteRepository, capture_id: &str, hash: &Hash) -> OakError {
+    if super::restricted::load_restricted_blobs(repo).contains(hash.as_str()) {
+        return OakError::RestrictedContent(format!(
+            "capture {capture_id} references restricted blob {hash}; {}",
+            super::restricted::ACCESS_HINT
+        ));
+    }
+    let context = if super::known_loss::load_known_lost_blobs(repo).contains(hash.as_str()) {
+        format!(
+            "change export {capture_id}; blob is marked as {}",
+            super::known_loss::OPERATOR_LOSS_REASON
+        )
+    } else {
+        format!("change export {capture_id} from local durable capture")
+    };
+    OakError::IncompleteBlobData {
+        context,
+        missing: hash.to_string(),
+    }
+}
+
+fn export_blob_integrity(hash: &Hash, detail: &str) -> OakError {
+    OakError::CapturedBlobIntegrity {
+        path: "change export payload".to_string(),
+        hash: hash.to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+fn zip_io(error: zip::result::ZipError) -> OakError {
+    OakError::Io(io::Error::other(error))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureSchemaState {
+    Current,
+    PreCapture,
+    Inconsistent,
+}
+
+fn capture_schema_state(db_path: &Path) -> Result<CaptureSchemaState> {
+    let connection =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| OakError::Database(error.to_string()))?;
+    let table_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('change_sets', 'change_captures')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|error| OakError::Database(error.to_string()))?;
+    let migration_applied: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = '0014_change_captures' AND succeeded = 1)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| OakError::Database(error.to_string()))?;
+    Ok(match (migration_applied, table_count) {
+        (true, 2) => CaptureSchemaState::Current,
+        (false, 0) => CaptureSchemaState::PreCapture,
+        _ => CaptureSchemaState::Inconsistent,
+    })
+}
 
 #[derive(Debug, Serialize)]
 struct CaptureScopeSummary<'a> {

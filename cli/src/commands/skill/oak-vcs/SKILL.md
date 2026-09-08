@@ -69,6 +69,7 @@ oak status                        # what changed (add --json for machines)
 oak diff                          # working tree vs HEAD (--print for stdout)
 oak diff --branch                 # the whole branch vs its fork point on main
 oak change capture --json         # immutable local change objects; no commit/ref update
+oak change export CAPTURE_ID --output FILE --json  # local self-contained archive; no overwrite/network
 oak commit                        # local checkpoint (no message, never pushes)
 oak desc "add rate limiting"      # set the branch narrative
 oak push                          # publish the branch to the server

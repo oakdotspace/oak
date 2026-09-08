@@ -966,6 +966,17 @@ enum ChangeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Export one durable local capture as a self-contained archive
+    Export {
+        /// Durable local capture occurrence identifier
+        capture_id: String,
+        /// New archive file to create without replacing an existing path
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+        /// Emit the versioned export receipt as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1884,9 +1895,9 @@ fn init_logging(always_enable: bool) {
 
 fn command_outputs_structured(command: &Commands) -> bool {
     match command {
-        Commands::Change {
-            action: ChangeCommands::Capture { json, .. },
-        } => *json,
+        Commands::Change { action } => match action {
+            ChangeCommands::Capture { json, .. } | ChangeCommands::Export { json, .. } => *json,
+        },
         Commands::File {
             action: FileCommands::Inspect { json, .. },
         } => *json,
@@ -1967,9 +1978,10 @@ fn command_outputs_structured(command: &Commands) -> bool {
 
 fn command_outputs_json_error_envelope(command: &Commands) -> bool {
     match command {
-        Commands::Change {
-            action: ChangeCommands::Capture { json: true, .. },
-        } => true,
+        Commands::Change { action } => matches!(
+            action,
+            ChangeCommands::Capture { json: true, .. } | ChangeCommands::Export { json: true, .. }
+        ),
         Commands::File {
             action: FileCommands::Inspect { json: true, .. },
         } => true,
@@ -3249,9 +3261,16 @@ fn main() {
             Err(error) => Err(error),
         },
 
-        Commands::Change {
-            action: ChangeCommands::Capture { paths, json },
-        } => commands::change::capture(&cwd, &paths, json),
+        Commands::Change { action } => match action {
+            ChangeCommands::Capture { paths, json } => {
+                commands::change::capture(&cwd, &paths, json)
+            }
+            ChangeCommands::Export {
+                capture_id,
+                output,
+                json,
+            } => commands::change::export(&cwd, &capture_id, &output, json),
+        },
 
         Commands::Site { action } => match action {
             SiteCommands::Enable {
@@ -4004,8 +4023,8 @@ fn print_help() {
     );
     print_cmd(
         "change",
-        "capture [PATHS] [--json]",
-        "Capture a durable content-addressed change receipt without moving refs",
+        "capture [PATHS] [--json] | export CAPTURE_ID --output FILE [--json]",
+        "Capture immutable changes or export one self-contained local archive",
         GREEN,
     );
     print_cmd(

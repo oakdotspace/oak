@@ -108,6 +108,19 @@ provided an atomic point-in-time snapshot. Missing base commit/tree objects are
 reported as typed incomplete-local-data errors before working bytes are stored.
 Only the current v1 Oak object format is supported in this initial slice.
 
+### oak change export CAPTURE_ID --output FILE [--json]
+
+Export one durable local capture occurrence as a self-contained ZIP64 archive.
+The archive contains the complete canonical change descriptor plus deduplicated
+logical bytes for every referenced before/after blob. Export opens the SQLite
+repository read-only, never scans the current worktree, contacts no remote, and
+does not hydrate missing content. It creates a private temporary file in the
+output's existing parent and atomically publishes without replacing an existing
+file, symlink, or directory. Missing, restricted, known-lost, or corrupt local
+content fails before publication. Repositories predating durable capture tables
+must be opened with a compatible current Oak binary and recaptured; export does
+not migrate or backfill them.
+
 ## Start a repo
 
 ### oak init [PATH]
