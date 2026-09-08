@@ -314,7 +314,7 @@ enum Commands {
         /// Diff the whole branch — its commits plus uncommitted changes —
         /// against its fork point on the parent branch, instead of only
         /// uncommitted changes vs HEAD
-        #[arg(long, conflicts_with = "json")]
+        #[arg(long)]
         branch: bool,
 
         /// Exit with code 1 when differences exist and 0 when there are

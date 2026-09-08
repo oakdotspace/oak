@@ -52,6 +52,7 @@ pub fn run(
         stat,
         name_only,
         !stat && !name_only,
+        branch,
         RenderOptions::default(),
     )
 }
@@ -75,6 +76,7 @@ fn present(
     stat: bool,
     name_only: bool,
     print: bool,
+    whole_branch: bool,
     options: RenderOptions,
 ) -> Result<bool> {
     let changes = filter_changes(source.changes, filters);
@@ -147,8 +149,24 @@ fn present(
         if !stat {
             // Non-TTY fallback is a stat summary by design; tell the caller
             // exactly how to get more instead of making it guess flags.
+            let scope = if whole_branch && !filters.is_empty() {
+                format!(
+                    " -- {}",
+                    filters
+                        .iter()
+                        .map(|filter| {
+                            super::review::shell_quote_path(
+                                &work_tree.join(filter).to_string_lossy(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            } else {
+                String::new()
+            };
             output::print_line(&format!(
-                "# hunks: {stub} --print · structured: {stub} --json",
+                "# hunks: {stub} --print{scope} · structured: {stub} --json{scope}",
                 stub = source.command_stub
             ));
         }
@@ -329,6 +347,9 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
         }
         if request.json {
             drop(repo);
+            if request.branch {
+                return super::review::current_branch_diff_json(path, &paths, request.json_options);
+            }
             return super::review::worktree_diff_json(path, &paths, request.json_options);
         }
         let filters = resolve_filters(path, &work_tree, &paths)?;
@@ -341,6 +362,7 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
             request.stat,
             request.name_only,
             request.print,
+            request.branch,
             render_options(&request),
         );
     }
@@ -379,6 +401,7 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
         request.stat,
         request.name_only,
         request.print,
+        false,
         render_options(&request),
     )
 }
@@ -431,6 +454,7 @@ pub fn branch_diff_human(
         &work_tree,
         source,
         &filters,
+        false,
         false,
         false,
         false,
@@ -501,6 +525,36 @@ fn collect_source(repo: &dyn Repository, work_tree: &Path, branch: bool) -> Resu
 /// `--branch`: diff the branch's whole contribution — committed work plus the
 /// dirty working tree — against its fork point on the parent branch.
 fn branch_source(repo: &dyn Repository, work_tree: &Path) -> Result<DiffSource> {
+    let source = branch_worktree_source(repo, work_tree)?;
+    for caveat in &source.caveats {
+        output::warning(caveat);
+    }
+    Ok(DiffSource {
+        changes: source.changes,
+        base_manifest: Some(source.base_manifest),
+        worktree_blobs: source.worktree_blobs,
+        scope_label: format!("branch {} vs {}", source.branch, source.parent),
+        command_stub: "oak diff --branch".to_string(),
+        conflict_paths: Vec::new(),
+    })
+}
+
+/// One non-persisting contribution scan, shared by human and JSON output.
+/// A missing fork is an error, never a fallback to a snapshot comparison.
+pub(crate) struct BranchWorktreeSource {
+    pub changes: Vec<FileChange>,
+    pub base_manifest: oak_core::Manifest,
+    pub worktree_blobs: HashMap<Hash, Vec<u8>>,
+    pub branch: String,
+    pub parent: String,
+    pub fork: Option<Hash>,
+    pub caveats: Vec<String>,
+}
+
+pub(crate) fn branch_worktree_source(
+    repo: &dyn Repository,
+    work_tree: &Path,
+) -> Result<BranchWorktreeSource> {
     let branch = repo.get_current_branch_name()?.ok_or_else(|| {
         OakError::InvalidArgument("--branch requires an active branch".to_string())
     })?;
@@ -512,20 +566,18 @@ fn branch_source(repo: &dyn Repository, work_tree: &Path) -> Result<DiffSource> 
             "branch '{branch}' has no parent branch to diff against; --branch shows a feature branch's changes since it forked"
         )));
     };
-    let (base_manifest, caveats) =
-        super::review::branch_fork_base_manifest(repo, &branch, &parent)?;
-    for caveat in &caveats {
-        output::warning(caveat);
-    }
+    let (fork, base_manifest, caveats) =
+        super::review::branch_fork_base_snapshot(repo, &branch, &parent)?;
     let (changes, worktree_blobs) =
         super::commit::compute_worktree_changes_vs_manifest(repo, work_tree, &base_manifest)?;
-    Ok(DiffSource {
+    Ok(BranchWorktreeSource {
         changes,
-        base_manifest: Some(base_manifest),
+        base_manifest,
         worktree_blobs,
-        scope_label: format!("branch {branch} vs {parent}"),
-        command_stub: "oak diff --branch".to_string(),
-        conflict_paths: Vec::new(),
+        branch,
+        parent,
+        fork,
+        caveats,
     })
 }
 
@@ -1308,6 +1360,30 @@ pub(crate) fn render_change_lines_with_context_and_text(
     )
 }
 
+/// Render captured bytes through the same semantic headers and hunk formatter
+/// as the human diff. Snapshot mode never falls back to the live filesystem.
+pub(crate) fn render_change_lines_from_snapshot(
+    repo: &dyn Repository,
+    head_files: &HashMap<&str, &ManifestEntry>,
+    change: &FileChange,
+    blobs: &HashMap<Hash, Vec<u8>>,
+    context: usize,
+    force_text: bool,
+) -> Result<Vec<String>> {
+    render_change_lines_with_options(
+        repo,
+        Path::new(""),
+        head_files,
+        change,
+        BlobSource::Snapshot(blobs),
+        RenderOptions {
+            context,
+            word_diff: false,
+            force_text,
+        },
+    )
+}
+
 /// Compute the raw (uncolored) diff block lines for one change — the single
 /// source of truth for *what* a change's diff looks like. The first line is
 /// always the `diff --oak a/<path> b/<path>` header so the path is never
@@ -1369,11 +1445,10 @@ fn render_change_lines_with_options(
 
     if !unified.is_empty() {
         // Insert the rename/mode header right after the `diff --oak` line.
-        let header = rename_header.as_deref().or(mode_header.as_deref());
         for line in unified.lines() {
             lines.push(line.to_string());
             if line.starts_with("diff --oak") {
-                if let Some(h) = header {
+                for h in rename_header.iter().chain(mode_header.iter()) {
                     lines.extend(h.lines().map(str::to_string));
                 }
             }
@@ -1386,9 +1461,11 @@ fn render_change_lines_with_options(
         lines.push(format!("diff --oak a/{path} b/{path}"));
         if let Some(h) = &rename_header {
             lines.extend(h.lines().map(str::to_string));
-        } else if let Some(h) = &mode_header {
+        }
+        if let Some(h) = &mode_header {
             lines.extend(h.lines().map(str::to_string));
-        } else {
+        }
+        if rename_header.is_none() && mode_header.is_none() {
             lines.push(format!("Files a/{path} and b/{path} differ"));
         }
     }
@@ -2424,13 +2501,13 @@ mod tests {
         let mut worktree_blobs = HashMap::new();
         worktree_blobs.insert(new_hash, new_bytes);
 
-        let lines = render_change_lines_with_options(
+        let lines = render_change_lines_from_snapshot(
             &repo,
-            temp.path(),
             &HashMap::new(),
             &change,
-            BlobSource::Snapshot(&worktree_blobs),
-            RenderOptions::default(),
+            &worktree_blobs,
+            oak_core::DEFAULT_CONTEXT_LINES,
+            false,
         )
         .unwrap();
 

@@ -3521,6 +3521,7 @@ pub(crate) fn endpoint_diff_json(
             &ctx.work_tree,
             &Some(base_manifest),
             &changes,
+            None,
             &mut changed_files,
             max_bytes,
             context,
@@ -3587,6 +3588,7 @@ fn attach_patches(
     work_tree: &Path,
     base_manifest: &Option<Manifest>,
     changes: &[FileChange],
+    snapshot: Option<&HashMap<Hash, Vec<u8>>>,
     summaries: &mut [FileSummaryJson],
     max_bytes: Option<usize>,
     context: usize,
@@ -3617,14 +3619,34 @@ fn attach_patches(
             summary.patch_omitted = true;
             continue;
         }
-        let lines = crate::commands::diff::render_change_lines_with_context_and_text(
-            repo,
-            work_tree,
-            &base_files,
-            change,
-            context,
-            force_text,
-        )?;
+        let lines = if let Some(blobs) = snapshot {
+            match crate::commands::diff::render_change_lines_from_snapshot(
+                repo,
+                &base_files,
+                change,
+                blobs,
+                context,
+                force_text,
+            ) {
+                Ok(lines) => lines,
+                Err(OakError::IncompleteBlobData { .. }) => {
+                    // No live-file fallback for unavailable captured content.
+                    summary.patch_omitted = true;
+                    truncated = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            crate::commands::diff::render_change_lines_with_context_and_text(
+                repo,
+                work_tree,
+                &base_files,
+                change,
+                context,
+                force_text,
+            )?
+        };
         let mut patch = lines.join("\n");
         patch.push('\n');
         if max_bytes.is_some_and(|budget| used + patch.len() > budget) {
@@ -3966,7 +3988,7 @@ const OMITTED_PATCH_COMMAND_LIMIT: usize = 10;
 /// Quote a path for embedding in a recommended shell command: bare when it
 /// is plainly safe, single-quoted (with embedded quotes escaped the POSIX
 /// way) when it carries spaces or shell metacharacters.
-fn shell_quote_path(path: &str) -> String {
+pub(crate) fn shell_quote_path(path: &str) -> String {
     let plain = !path.is_empty()
         && path
             .bytes()
@@ -3988,6 +4010,14 @@ fn omitted_patch_commands(stub: &str, changed_files: &[FileSummaryJson]) -> Vec<
     } else {
         "--json --hunks"
     };
+    omitted_patch_commands_with_flags(stub, changed_files, output_flags)
+}
+
+fn omitted_patch_commands_with_flags(
+    stub: &str,
+    changed_files: &[FileSummaryJson],
+    output_flags: &str,
+) -> Vec<String> {
     let omitted: Vec<&str> = changed_files
         .iter()
         .filter(|file| file.patch_omitted)
@@ -4047,6 +4077,23 @@ pub fn worktree_diff_json(
     paths: &[std::path::PathBuf],
     options: DiffJsonOptions,
 ) -> Result<bool> {
+    worktree_diff_json_with_scope(path, paths, options, false)
+}
+
+pub(crate) fn current_branch_diff_json(
+    path: &Path,
+    paths: &[std::path::PathBuf],
+    options: DiffJsonOptions,
+) -> Result<bool> {
+    worktree_diff_json_with_scope(path, paths, options, true)
+}
+
+fn worktree_diff_json_with_scope(
+    path: &Path,
+    paths: &[std::path::PathBuf],
+    options: DiffJsonOptions,
+    whole_branch: bool,
+) -> Result<bool> {
     let DiffJsonOptions {
         changed_files_limit,
         changed_files_offset,
@@ -4063,16 +4110,61 @@ pub fn worktree_diff_json(
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let filters = crate::commands::diff::resolve_filters(path, &ctx.work_tree, paths)?;
-    let (changes, head, branch) =
-        crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
-    let changes = crate::commands::diff::filter_changes(changes, &filters);
-    let changed_files = summarize_worktree_changes(repo.as_ref(), &ctx.work_tree, &changes)?;
-    let changed_file_count = changed_files.len();
-    let next_command = changed_files_limit.map(|limit| {
-        format!(
-            "oak diff --json --changed-files-limit {limit} --changed-files-offset {}",
-            changed_files_offset.saturating_add(limit)
+    let branch_source = if whole_branch {
+        Some(crate::commands::diff::branch_worktree_source(
+            repo.as_ref(),
+            &ctx.work_tree,
+        )?)
+    } else {
+        None
+    };
+    let (changes, head, branch) = if let Some(source) = &branch_source {
+        (
+            source.changes.clone(),
+            crate::commands::commit::resolve_effective_head(repo.as_ref(), &source.branch)?,
+            Some(source.branch.clone()),
         )
+    } else {
+        crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?
+    };
+    let changes = crate::commands::diff::filter_changes(changes, &filters);
+    let changed_files = if let Some(source) = &branch_source {
+        summarize_manifest_changes_with_merged_blobs(
+            repo.as_ref(),
+            &changes,
+            &source.worktree_blobs,
+        )?
+    } else {
+        summarize_worktree_changes(repo.as_ref(), &ctx.work_tree, &changes)?
+    };
+    let changed_file_count = changed_files.len();
+    let stub = if whole_branch {
+        "oak diff --branch"
+    } else {
+        "oak diff"
+    };
+    let path_suffix = if whole_branch && !paths.is_empty() {
+        format!(
+            " -- {}",
+            paths
+                .iter()
+                .map(|p| shell_quote_path(&p.to_string_lossy()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    } else {
+        String::new()
+    };
+    let next_command = changed_files_limit.map(|limit| {
+        let mut command = format!(
+            "{stub} --json --changed-files-limit {limit} --changed-files-offset {}",
+            changed_files_offset.saturating_add(limit)
+        );
+        if whole_branch {
+            append_hunk_flags(&mut command, hunks, max_bytes, context, force_text);
+            command.push_str(&path_suffix);
+        }
+        command
     });
     let (mut changed_files, changed_files_page) = window_changed_files(
         &changed_files,
@@ -4081,15 +4173,19 @@ pub fn worktree_diff_json(
         next_command,
     );
     let hunks_truncated = if hunks {
-        let base_manifest = match head.as_ref() {
-            Some(head) => Some(manifest_for_head(repo.as_ref(), Some(head))?),
-            None => None,
+        let base_manifest = match branch_source.as_ref() {
+            Some(source) => Some(source.base_manifest.clone()),
+            None => match head.as_ref() {
+                Some(head) => Some(manifest_for_head(repo.as_ref(), Some(head))?),
+                None => None,
+            },
         };
         attach_patches(
             repo.as_ref(),
             &ctx.work_tree,
             &base_manifest,
             &changes,
+            branch_source.as_ref().map(|source| &source.worktree_blobs),
             &mut changed_files,
             max_bytes,
             context,
@@ -4104,37 +4200,71 @@ pub fn worktree_diff_json(
         .as_ref()
         .is_some_and(|page| page.omitted_count > 0)
     {
-        recommended.push("oak diff --json".to_string());
+        recommended.push(format!("{stub} --json{path_suffix}"));
     }
     if hunks_truncated {
-        recommended.extend(omitted_patch_commands("oak diff", &changed_files));
+        if whole_branch {
+            let mut flags = "--json".to_string();
+            // A single-file retrieval removes the exhausted byte cap, but
+            // preserves rendering choices and the exact contribution scope.
+            append_hunk_flags(&mut flags, true, None, context, force_text);
+            let mut command_files = changed_files.clone();
+            if path.canonicalize()? != ctx.work_tree {
+                for file in &mut command_files {
+                    file.path = ctx
+                        .work_tree
+                        .join(&file.path)
+                        .to_string_lossy()
+                        .into_owned();
+                }
+            }
+            recommended.extend(omitted_patch_commands_with_flags(
+                stub,
+                &command_files,
+                &flags,
+            ));
+        } else {
+            recommended.extend(omitted_patch_commands(stub, &changed_files));
+        }
     }
     if dirty {
         if !hunks {
-            recommended.push("oak diff --json --hunks".to_string());
+            let mut command = format!("{stub} --json --hunks");
+            if whole_branch {
+                command = format!("{stub} --json");
+                append_hunk_flags(&mut command, true, None, context, force_text);
+            }
+            command.push_str(&path_suffix);
+            recommended.push(command);
         }
-        recommended.push("oak diff --print".to_string());
-        recommended.push("oak commit".to_string());
+        recommended.push(format!("{stub} --print{path_suffix}"));
+        if !whole_branch {
+            recommended.push("oak commit".to_string());
+        }
     } else {
         recommended.push("oak status --json".to_string());
     }
 
-    output::print_json(&DiffJson {
-        schema_version: SCHEMA_VERSION,
-        kind: "working_tree_diff",
-        diff_mode: "working_tree",
-        branch,
-        against: Some("HEAD".to_string()),
-        branch_head: head.as_ref().map(ToString::to_string),
-        parent: None,
-        changed_file_count,
-        changed_files,
-        changed_files_page,
-        files_identical_to_against: None,
-        hunks_truncated,
-        conflict_file_count: 0,
-        conflict_files: Vec::new(),
-        merge_lineage_evidence: Some(LineageJson {
+    let lineage = if let Some(source) = &branch_source {
+        let own_head = repo.get_branch_head(&source.branch)?;
+        LineageJson {
+            branch_parent: Some(source.parent.clone()),
+            branch_own_head: own_head.as_ref().map(ToString::to_string),
+            branch_effective_head: head.as_ref().map(ToString::to_string),
+            against_head: crate::commands::commit::resolve_effective_head(
+                repo.as_ref(),
+                &source.parent,
+            )?
+            .as_ref()
+            .map(ToString::to_string),
+            comparison_head: source.fork.as_ref().map(ToString::to_string),
+            comparison_source: "working_tree_vs_fork_point".to_string(),
+            fork_point: source.fork.as_ref().map(ToString::to_string),
+            branch_commit_count: repo.count_commits_for_branch(&source.branch)?,
+            caveats: source.caveats.clone(),
+        }
+    } else {
+        LineageJson {
             branch_parent: None,
             branch_own_head: head.as_ref().map(ToString::to_string),
             branch_effective_head: head.as_ref().map(ToString::to_string),
@@ -4144,10 +4274,46 @@ pub fn worktree_diff_json(
             fork_point: None,
             branch_commit_count: 0,
             caveats: Vec::new(),
-        }),
-        caveats: vec![
-            "Working-tree diff was computed from local filesystem state only.".to_string(),
-        ],
+        }
+    };
+    output::print_json(&DiffJson {
+        schema_version: SCHEMA_VERSION,
+        kind: if whole_branch {
+            "current_branch_diff"
+        } else {
+            "working_tree_diff"
+        },
+        diff_mode: if whole_branch {
+            "contribution"
+        } else {
+            "working_tree"
+        },
+        branch,
+        against: Some(
+            branch_source
+                .as_ref()
+                .map_or("HEAD", |s| s.parent.as_str())
+                .to_string(),
+        ),
+        branch_head: head.as_ref().map(ToString::to_string),
+        parent: branch_source.as_ref().map(|s| s.parent.clone()),
+        changed_file_count,
+        changed_files,
+        changed_files_page,
+        files_identical_to_against: None,
+        hunks_truncated,
+        conflict_file_count: 0,
+        conflict_files: Vec::new(),
+        merge_lineage_evidence: Some(lineage),
+        caveats: if whole_branch {
+            vec![
+                "Contribution uses the locally available fork and a non-persisting worktree scan; no remote fetch or merge prediction was performed.".to_string(),
+                "Sparse checkout and path permissions limit the visible scope; excluded paths are not reported as deletions.".to_string(),
+                "Branch heads and branch_commit_count describe local committed state, not the dirty result or a pinned atomic filesystem snapshot.".to_string(),
+            ]
+        } else {
+            vec!["Working-tree diff was computed from local filesystem state only.".to_string()]
+        },
         recommended_next_commands: recommended,
     })?;
     Ok(dirty)
@@ -5681,16 +5847,7 @@ fn count_remote_branch_commits(
 /// --diff-mode contribution` uses), so the diff shows what the branch changed
 /// without picking up unrelated movement on `against`. An empty base is valid
 /// only for complete local history against unborn main; unavailable forks error.
-pub(crate) fn branch_fork_base_manifest(
-    repo: &dyn Repository,
-    branch: &str,
-    against: &str,
-) -> Result<(Manifest, Vec<String>)> {
-    let (_, manifest, caveats) = branch_fork_base_snapshot(repo, branch, against)?;
-    Ok((manifest, caveats))
-}
-
-/// Exact fork-point identity plus its manifest. Status JSON uses this to
+/// Exact fork-point identity plus its manifest. Status JSON and diff use this to
 /// label committed branch changes with the same base as contribution diff,
 /// rather than inventing a second fork-point algorithm.
 pub(crate) fn branch_fork_base_snapshot(

@@ -1681,7 +1681,7 @@ fn diff_branch_covers_commits_and_dirty_worktree() {
 }
 
 #[test]
-fn diff_branch_scopes_paths_and_rejects_json() {
+fn diff_branch_json_covers_commits_and_dirty_worktree() {
     let temp = branch_fixture_repo();
 
     let text = stdout(&oak(
@@ -1690,15 +1690,452 @@ fn diff_branch_scopes_paths_and_rejects_json() {
     ));
     assert_eq!(text, "src/a.txt\n", "got: {text}");
 
-    // --branch output has no JSON shape yet; agents get `oak branch diff
-    // --json` for that, so the combination is a usage error.
-    let out = oak(temp.path(), &["diff", "--branch", "--json"]);
+    let before = oak(temp.path(), &["status", "--json"]);
+    let out = oak(temp.path(), &["diff", "--branch", "--json", "--hunks"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["kind"], "current_branch_diff");
+    assert_eq!(json["diff_mode"], "contribution");
+    assert_eq!(json["branch"], "feature");
+    assert_eq!(json["changed_file_count"], 2);
+    let files = json["changed_files"].as_array().unwrap();
+    assert!(files
+        .iter()
+        .any(|f| f["path"] == "src/a.txt" && f["patch"].as_str().unwrap().contains("+B")));
+    assert!(files
+        .iter()
+        .any(|f| f["path"] == "docs/x.md" && f["patch"].as_str().unwrap().contains("+y")));
+    let lineage = &json["merge_lineage_evidence"];
+    assert!(lineage["fork_point"].as_str().is_some());
+    assert_eq!(lineage["comparison_source"], "working_tree_vs_fork_point");
     assert_eq!(
-        out.status.code(),
-        Some(2),
-        "usage error expected, stderr: {}",
-        stderr(&out)
+        before.stdout,
+        oak(temp.path(), &["status", "--json"]).stdout
     );
+}
+
+#[test]
+fn diff_branch_json_continuations_preserve_quoted_scope_and_rendering() {
+    let temp = branch_fixture_repo();
+    let scope = "work's dir";
+    std::fs::create_dir(temp.path().join(scope)).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(temp.path().join(scope).join(name), "new text\n").unwrap();
+    }
+    let out = oak(
+        temp.path(),
+        &[
+            "diff",
+            "--branch",
+            "--json",
+            "--hunks",
+            "--max-bytes",
+            "0",
+            "-U",
+            "0",
+            "--text",
+            "--changed-files-limit",
+            "1",
+            "--",
+            scope,
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["changed_file_count"], 2);
+    let next = json["changed_files_page"]["next_page_command"]
+        .as_str()
+        .unwrap();
+    assert_eq!(next, "oak diff --branch --json --changed-files-limit 1 --changed-files-offset 1 --hunks --max-bytes 0 -U 0 --text -- 'work'\\''s dir'");
+    let patch = json["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|s| s.contains("a.txt"))
+        .unwrap();
+    assert_eq!(
+        patch,
+        "oak diff --branch --json --hunks -U 0 --text -- 'work'\\''s dir/a.txt'"
+    );
+    #[cfg(unix)]
+    for command in [next, patch] {
+        let result = Command::new("sh")
+            .args([
+                "-c",
+                &format!(
+                    "exec \"$OAK_TEST_BINARY\" {}",
+                    command.strip_prefix("oak ").unwrap()
+                ),
+            ])
+            .env("OAK_TEST_BINARY", env!("CARGO_BIN_EXE_oak"))
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", stderr(&result));
+        let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["kind"], "current_branch_diff");
+        for file in receipt["changed_files"].as_array().unwrap() {
+            assert!(file["path"].as_str().unwrap().starts_with(scope));
+        }
+        if command == next {
+            assert_eq!(receipt["changed_file_count"], 2);
+            assert_eq!(receipt["changed_files"][0]["path"], "work's dir/b.txt");
+            assert_eq!(receipt["hunks_truncated"], true);
+        } else {
+            assert!(receipt["changed_files"][0]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+new text"));
+        }
+    }
+}
+
+#[test]
+fn diff_branch_json_keeps_sparse_scope_and_committed_changes() {
+    use oak_core::{MetadataKey, Repository, SqliteRepository};
+    let temp = branch_fixture_repo();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::SparsePaths, "src").unwrap();
+    drop(repo);
+    std::fs::remove_file(temp.path().join("docs/x.md")).unwrap();
+    let out = oak(temp.path(), &["diff", "--branch", "--json", "--hunks"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["changed_file_count"], 1);
+    assert_eq!(json["changed_files"][0]["path"], "src/a.txt");
+    assert!(json["changed_files"][0]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+B"));
+    assert!(!temp.path().join("docs/x.md").exists());
+}
+
+#[test]
+fn diff_branch_json_missing_fork_fails_without_snapshot_substitution() {
+    use oak_core::{Repository, SqliteRepository};
+    let temp = branch_fixture_repo();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let head = repo.get_branch_head("feature").unwrap().unwrap();
+    let fork = repo
+        .get_commit(&head)
+        .unwrap()
+        .unwrap()
+        .parent_hash
+        .unwrap();
+    drop(repo);
+    let conn = rusqlite::Connection::open(temp.path().join(".oak/oak.db")).unwrap();
+    // Deliberately model an incomplete acquired graph in this owned fixture.
+    conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    assert_eq!(
+        conn.execute("DELETE FROM commits WHERE hash=?", [fork.as_str()])
+            .unwrap(),
+        1
+    );
+    drop(conn);
+    let out = oak(temp.path(), &["diff", "--branch", "--json", "--hunks"]);
+    assert!(!out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_ne!(json["kind"], "current_branch_diff");
+    assert!(stdout(&out).contains("contribution"), "{}", stdout(&out));
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("docs/x.md")).unwrap(),
+        "x\ny\n"
+    );
+}
+
+#[test]
+fn diff_branch_json_clean_branch_and_noncurrent_endpoint_remain_distinct() {
+    let temp = branch_fixture_repo();
+    assert!(oak(temp.path(), &["commit"]).status.success());
+    let out = oak(temp.path(), &["diff", "--branch", "--json", "--exit-code"]);
+    assert_eq!(out.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["changed_file_count"], 2);
+    assert!(!json["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "oak commit"));
+    assert!(oak(temp.path(), &["switch", "-c", "other"])
+        .status
+        .success());
+    std::fs::write(temp.path().join("other.txt"), "unrelated local change\n").unwrap();
+    let named = oak(temp.path(), &["diff", "feature", "--json"]);
+    assert!(named.status.success(), "{}", stderr(&named));
+    assert!(!stdout(&named).contains("other.txt"));
+    let invalid = oak(temp.path(), &["diff", "feature", "--branch", "--json"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    let plain = oak(temp.path(), &["diff", "--json"]);
+    let plain: serde_json::Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert_eq!(plain["kind"], "working_tree_diff");
+    assert_eq!(plain["changed_files"][0]["path"], "other.txt");
+}
+
+#[test]
+fn diff_branch_json_retains_empty_binary_and_renamed_paths() {
+    let temp = branch_fixture_repo();
+    std::fs::rename(
+        temp.path().join("src/a.txt"),
+        temp.path().join("src/renamed.txt"),
+    )
+    .unwrap();
+    // Exact rename relative to the fork, not a tiny below-threshold similarity guess.
+    std::fs::write(temp.path().join("src/renamed.txt"), "a\nb\n").unwrap();
+    std::fs::write(temp.path().join("src/empty.txt"), b"").unwrap();
+    std::fs::write(temp.path().join("src/binary.bin"), b"\0\xffbinary").unwrap();
+    let out = oak(temp.path(), &["diff", "--branch", "--json", "--hunks"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let files = json["changed_files"].as_array().unwrap();
+    assert!(files
+        .iter()
+        .any(|f| f["path"] == "src/empty.txt" && f["status"] == "added"));
+    assert!(
+        files
+            .iter()
+            .any(|f| f["path"] == "src/binary.bin" && f["binary_or_large"] == true),
+        "{json}"
+    );
+    assert!(files
+        .iter()
+        .any(|f| f["path"] == "src/renamed.txt" && f["old_path"] == "src/a.txt"));
+}
+
+#[test]
+fn diff_branch_json_empty_contribution_and_parentless_branch_do_not_invent_a_base() {
+    use oak_core::{Repository, SqliteRepository};
+    let temp = branch_fixture_repo();
+    std::fs::write(temp.path().join("src/a.txt"), "a\nb\n").unwrap();
+    std::fs::write(temp.path().join("docs/x.md"), "x\n").unwrap();
+    let out = oak(temp.path(), &["diff", "--branch", "--json", "--exit-code"]);
+    assert_eq!(out.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["changed_file_count"], 0);
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    repo.set_current_branch("main").unwrap();
+    drop(repo);
+    let out = oak(temp.path(), &["diff", "--branch", "--json"]);
+    assert!(!out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_ne!(json["kind"], "current_branch_diff");
+}
+
+#[test]
+fn diff_branch_json_headless_branch_has_a_proven_empty_base() {
+    let temp = tempfile::TempDir::new().unwrap();
+    assert!(oak(temp.path(), &["init", "."]).status.success());
+    std::fs::write(temp.path().join("first.txt"), "first\n").unwrap();
+    let out = oak(temp.path(), &["diff", "--branch", "--json", "--hunks"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json["branch_head"].is_null());
+    assert!(json["merge_lineage_evidence"]["fork_point"].is_null());
+    assert_eq!(json["changed_file_count"], 1);
+    assert!(json["changed_files"][0]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+first"));
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_branch_json_mode_only_patch_retains_executable_transition() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = branch_fixture_repo();
+    let file = temp.path().join("src/a.txt");
+    // Remove the text edit so the only visible src change is mode metadata.
+    std::fs::write(&file, "a\nb\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let before = oak(temp.path(), &["status", "--json"]);
+    let out = oak(
+        temp.path(),
+        &["diff", "--branch", "--json", "--hunks", "--", "src/a.txt"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let patch = json["changed_files"][0]["patch"].as_str().unwrap();
+    assert!(patch.contains("old mode 100644"), "{patch}");
+    assert!(patch.contains("new mode 100755"), "{patch}");
+    assert_eq!(
+        before.stdout,
+        oak(temp.path(), &["status", "--json"]).stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_branch_json_rename_mode_and_symlink_headers_share_captured_renderer() {
+    use std::io::Write as _;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for edited in [false, true] {
+        let temp = tempfile::TempDir::new().unwrap();
+        assert!(oak(temp.path(), &["init", "."]).status.success());
+        let content = (0..50)
+            .map(|n| format!("unique important line {n}\n"))
+            .collect::<String>();
+        std::fs::write(temp.path().join("old.txt"), &content).unwrap();
+        std::fs::set_permissions(
+            temp.path().join("old.txt"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        symlink("old.txt", temp.path().join("link")).unwrap();
+        assert!(oak(temp.path(), &["commit"]).status.success());
+        assert!(oak(temp.path(), &["switch", "-c", "feature"])
+            .status
+            .success());
+        // Establish a branch-owned commit so this local-only fixture has a
+        // recorded fork even though its server-owned main has no local head.
+        std::fs::write(temp.path().join("branch.txt"), "branch\n").unwrap();
+        assert!(oak(temp.path(), &["commit"]).status.success());
+        std::fs::rename(
+            temp.path().join("old.txt"),
+            temp.path().join("new name.txt"),
+        )
+        .unwrap();
+        if edited {
+            std::fs::write(
+                temp.path().join("new name.txt"),
+                content.replace("line 25", "line twentyfive"),
+            )
+            .unwrap();
+            assert!(oak(temp.path(), &["commit"]).status.success());
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(temp.path().join("new name.txt"))
+                .unwrap()
+                .write_all(b"dirty tail\n")
+                .unwrap();
+        }
+        std::fs::set_permissions(
+            temp.path().join("new name.txt"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::remove_file(temp.path().join("link")).unwrap();
+        symlink("new name.txt", temp.path().join("link")).unwrap();
+        let before = oak(temp.path(), &["status", "--json"]);
+        let out = oak(temp.path(), &["diff", "--branch", "--json", "--hunks"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let files = json["changed_files"].as_array().unwrap();
+        let rename = files.iter().find(|f| f["path"] == "new name.txt").unwrap();
+        let patch = rename["patch"].as_str().unwrap();
+        for header in [
+            "rename from old.txt",
+            "rename to new name.txt",
+            "old mode 100644",
+            "new mode 100755",
+        ] {
+            assert!(patch.contains(header), "edited={edited}; {header}: {json}");
+        }
+        if edited {
+            assert!(patch.contains("+unique important line twentyfive"));
+            assert!(patch.contains("+dirty tail"));
+        }
+        let link = files.iter().find(|f| f["path"] == "link").unwrap()["patch"]
+            .as_str()
+            .unwrap();
+        assert!(
+            link.contains("-old.txt") && link.contains("+new name.txt"),
+            "{link}"
+        );
+        assert!(
+            !link.contains("unique important line"),
+            "must render symlink target, not referent"
+        );
+        assert_eq!(
+            before.stdout,
+            oak(temp.path(), &["status", "--json"]).stdout
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_branch_human_footer_preserves_quoted_paths_in_json_advice() {
+    let temp = branch_fixture_repo();
+    std::fs::create_dir(temp.path().join("with space")).unwrap();
+    std::fs::write(temp.path().join("with space/file.txt"), "scoped\n").unwrap();
+    let out = oak(temp.path(), &["diff", "--branch", "--", "with space"]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    let command = text
+        .lines()
+        .find_map(|line| {
+            line.split_once(" · structured: ")
+                .map(|(_, command)| command)
+        })
+        .unwrap();
+    let result = Command::new("sh")
+        .args([
+            "-c",
+            &format!(
+                "exec \"$OAK_TEST_BINARY\" {}",
+                command.strip_prefix("oak ").unwrap()
+            ),
+        ])
+        .env("OAK_TEST_BINARY", env!("CARGO_BIN_EXE_oak"))
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+    let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(json["changed_file_count"], 1);
+    assert_eq!(json["changed_files"][0]["path"], "with space/file.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_branch_json_patch_advice_executes_from_a_subdirectory() {
+    let temp = branch_fixture_repo();
+    let cwd = temp.path().join("src");
+    let out = oak(
+        &cwd,
+        &[
+            "diff",
+            "--branch",
+            "--json",
+            "--hunks",
+            "--max-bytes",
+            "0",
+            "--",
+            ".",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let command = json["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|s| s.contains("a.txt"))
+        .unwrap();
+    let result = Command::new("sh")
+        .args([
+            "-c",
+            &format!(
+                "exec \"$OAK_TEST_BINARY\" {}",
+                command.strip_prefix("oak ").unwrap()
+            ),
+        ])
+        .env("OAK_TEST_BINARY", env!("CARGO_BIN_EXE_oak"))
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+    let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["changed_file_count"], 1);
+    assert_eq!(receipt["changed_files"][0]["path"], "src/a.txt");
+    assert!(receipt["changed_files"][0]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+B"));
 }
 
 #[test]

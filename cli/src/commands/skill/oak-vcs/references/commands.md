@@ -198,12 +198,26 @@ chars) select endpoints; remaining args (or after `--`) filter paths.
 - `oak diff <branch>` — branch contribution vs fork point, checkout-free
 - `oak diff <rev> <rev>` — two revisions (default mode `tree`)
 - `--branch` — whole current branch (commits + dirty files) vs fork point
+- `oak diff --branch --json` — the same contribution plus local changes,
+  not the named-branch snapshot. Add `--hunks`, `--max-bytes`, and
+  `--changed-files-limit` for progressive disclosure; generated continuations
+  retain branch scope, path quoting, and rendering choices.
 - `--mode contribution|tree|net-merge`; `--against BASE` for branch endpoints
 - `--json` with `--hunks` adds patches; `--max-bytes N` bounds them
   (truncation is flagged: `hunks_truncated`, per-file `patch_omitted`);
   `--changed-files-limit/-offset` page the summaries
 - `--exit-code` — exit 1 when differences exist (predicted conflicts count)
 - `-U N` context lines; `--word-diff`; `-a/--text` for oversized text files
+
+Current-branch JSON uses `kind: current_branch_diff`, `diff_mode: contribution`,
+and local fork/head lineage evidence. Missing ancestry remains an error, never
+a fallback to tree mode. Sparse/path-permission exclusions remain outside the
+visible comparison; excluded files are not deletions. `branch_head` and the
+locally recorded commit count do not identify the dirty result, prove current
+remote state, or authorize merging. The worktree is scanned without persisting
+dirty blobs; this is not an atomic filesystem snapshot. Existing ordinary
+`oak diff --json` and named/two-revision diff shapes are unchanged. `--branch`
+still cannot be combined with revision endpoints or used inside a mount.
 
 ### oak commit [PATHS]
 Local checkpoint of the whole tree, or only the given paths. Never pushes.

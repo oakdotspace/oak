@@ -15,6 +15,7 @@ Git**. Do not run `git` commands; use `oak` instead.
 oak status          # show changed files
 oak diff            # show changes vs HEAD
 oak diff --branch   # show the whole branch's diff (commits + dirty files) vs its fork point on main
+oak diff --branch --json --hunks # same local contribution scope, with bounded/paged JSON options
 oak diff <branch>   # checkout-free branch diff (contribution view; --mode tree|contribution|net-merge, --against <base>)
 oak diff <rev> <rev>          # diff two branches/commits (unique hash prefixes ok; paths after `--`)
 oak diff <branch> --json      # per-file summary JSON; add --hunks for patches, --max-bytes <n> to bound them
