@@ -1554,16 +1554,24 @@ async fn backfill_parent_ancestor_chain(
     let mut report = BackfillReport::default();
 
     while let Some(ancestor_hash) = queue.pop_front() {
-        if report.linked >= MAX_CHAIN_BACKFILL {
+        if seen.contains(ancestor_hash.as_str()) {
+            continue;
+        }
+        // Bound all unique visited rows, including locally cached history.
+        // Duplicate edges must not exhaust the budget at the boundary.
+        if seen.len() >= MAX_CHAIN_BACKFILL {
             report.incomplete = true;
             break;
         }
-        if !seen.insert(ancestor_hash.to_string()) {
-            continue;
-        }
-        // Reaching history we already have means the chain is connected from
-        // here on — its ancestors were stored by an earlier clone/pull.
-        if repo.get_commit(&ancestor_hash)?.is_some() {
+        seen.insert(ancestor_hash.to_string());
+        // A cached commit may itself be the boundary of a shallow clone.
+        // Its presence proves this row, not the closure of either parent edge.
+        if let Some(commit) = repo.get_commit(&ancestor_hash)? {
+            queue.extend(
+                [commit.parent_hash, commit.merge_parent_hash]
+                    .into_iter()
+                    .flatten(),
+            );
             continue;
         }
         let ameta =
@@ -2899,6 +2907,153 @@ mod canonical_main_tests {
         );
         assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
         assert!(!temp.path().join(".oak/SYNC_MSG").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_repairs_history_beyond_a_cached_shallow_boundary() {
+        check_fetch_repairs_cached_boundary(false, false, true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_repairs_merge_parent_history_beyond_a_cached_shallow_boundary() {
+        check_fetch_repairs_cached_boundary(true, false, true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_repairs_cached_boundary_when_main_head_is_already_hydrated() {
+        check_fetch_repairs_cached_boundary(false, true, true).await;
+        check_fetch_repairs_cached_boundary(true, true, true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_keeps_missing_remote_ancestry_beyond_cached_boundary_incomplete() {
+        check_fetch_repairs_cached_boundary(false, true, false).await;
+    }
+
+    async fn check_fetch_repairs_cached_boundary(
+        merge_parent: bool,
+        head_cached: bool,
+        remote_has_ancestor: bool,
+    ) {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_worktree_repo(&temp, &server.uri());
+        let (manifest, trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".into(),
+                blob_hash: repo.put_blob(b"new main\n".to_vec()).unwrap(),
+                mode: FileMode::Regular,
+            }],
+        );
+        let boundary_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".into(),
+                blob_hash: repo.put_blob(b"shallow boundary\n".to_vec()).unwrap(),
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let ancestor = main_commit_with_manifest(Manifest::empty().hash, None, "ancestor");
+        let boundary = Commit::with_timestamp(
+            "main".into(),
+            (!merge_parent).then(|| ancestor.hash.clone()),
+            merge_parent.then(|| ancestor.hash.clone()),
+            boundary_manifest,
+            "<remote>".into(),
+            Some("shallow boundary".into()),
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+        )
+        .unwrap();
+        let head = main_commit_with_manifest(manifest, Some(boundary.hash.clone()), "new main");
+        repo.store_commit(&boundary).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".into(), None, None))
+            .unwrap();
+        if head_cached {
+            repo.store_commit(&head).unwrap();
+        }
+        repo.set_branch_head(
+            "main",
+            if head_cached {
+                &head.hash
+            } else {
+                &boundary.hash
+            },
+        )
+        .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".into(),
+            None,
+            Some("main".into()),
+        ))
+        .unwrap();
+        repo.set_branch_head("topic", &boundary.hash).unwrap();
+        repo.set_current_branch("topic").unwrap();
+        repo.set_head(&boundary.hash).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "shallow boundary\n").unwrap();
+        std::fs::write(temp.path().join("scratch.txt"), "keep local work\n").unwrap();
+        let remote_commits = if remote_has_ancestor {
+            vec![&head, &ancestor]
+        } else {
+            vec![&head]
+        };
+        mount_main_head_with_commits(&server, &head, remote_commits, trees).await;
+
+        output::begin_capture();
+        super::super::fetch::run(temp.path(), Some(&server.uri()))
+            .await
+            .unwrap();
+        let captured = output::end_capture();
+
+        assert_eq!(
+            repo.get_commit(&ancestor.hash).unwrap().is_some(),
+            remote_has_ancestor,
+            "fetch must repair a cached boundary only with verified remote evidence"
+        );
+        assert_eq!(repo.get_branch_head("main").unwrap(), Some(head.hash));
+        assert_eq!(repo.get_head().unwrap(), Some(boundary.hash.clone()));
+        assert_eq!(repo.get_branch_head("topic").unwrap(), Some(boundary.hash));
+        assert_eq!(
+            repo.get_current_branch_name().unwrap().as_deref(),
+            Some("topic")
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("scratch.txt")).unwrap(),
+            "keep local work\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+            "shallow boundary\n"
+        );
+        if !remote_has_ancestor {
+            assert!(
+                captured.contains("still incomplete"),
+                "a remote omission must remain explicit: {captured}"
+            );
+            return;
+        }
+
+        let metadata_requests = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.url.path().ends_with("/commits/info"))
+            .count();
+        super::super::fetch::run(temp.path(), Some(&server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|request| request.url.path().ends_with("/commits/info"))
+                .count(),
+            metadata_requests,
+            "a fully repaired cached graph must need no additional commit metadata request"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
