@@ -87,8 +87,8 @@ pub struct ApplyReport {
     pub deleted: Vec<String>,
 }
 
-/// Make the working dir match `target`. Writes every (matching) manifest
-/// entry, deletes per [`DeleteScope`], prunes emptied directories, and updates
+/// Make the working dir match `target`. Preserves proved-equal regular files,
+/// writes other matching entries, deletes per [`DeleteScope`], prunes emptied directories, and updates
 /// the stat cache. Classification never follows symlinks (lstat), so a
 /// working-tree symlink pointing at a directory — even one outside the repo —
 /// is treated as a single entry, never recursed into.
@@ -145,7 +145,7 @@ pub fn apply_manifest(
         }
     }
 
-    // Write every matching entry, collecting a fresh stat-cache row per
+    // Materialize every matching entry, collecting a fresh stat-cache row per
     // regular file. The cache is keyed by path only and shared across every
     // branch in the working dir, so a row left over from another branch's
     // version of a path would otherwise be trusted on the next scan and
@@ -191,6 +191,23 @@ pub fn apply_manifest(
                 }
             },
         };
+        if let Some(md) = matching_regular_file(&file_path, entry.mode, &blob.content) {
+            // Cache the metadata that was checked with these bytes, not a new
+            // path stat that might already describe an external writer's edit.
+            let (size, mtime_ns, ctime_ns) = crate::commands::commit::file_stat_for_cache(&md);
+            if let Some(mtime_ns) = mtime_ns {
+                cache_upserts.push((
+                    entry.path.clone(),
+                    oak_core::StatCacheEntry {
+                        size,
+                        mtime_ns,
+                        ctime_ns,
+                        blob_hash: entry.blob_hash.clone(),
+                    },
+                ));
+            }
+            continue;
+        }
         materialize_path_for_apply(
             root,
             &file_path,
@@ -303,6 +320,80 @@ fn format_missing_blob_hashes(missing_blobs: &[(oak_core::Hash, String)]) -> Str
 /// transitions cannot silently delete unrelated user content.
 pub(crate) fn materialize_path(file_path: &Path, mode: FileMode, content: &[u8]) -> Result<()> {
     materialize_path_inner(file_path, mode, content, None)
+}
+
+/// Preserve only a proved, stable regular file. A miss (including any I/O
+/// uncertainty) retains the existing replacement behavior. This is deliberately
+/// scoped to manifest application, not the generic atomic writer.
+#[cfg(unix)]
+fn matching_regular_file(file_path: &Path, mode: FileMode, content: &[u8]) -> Option<fs::Metadata> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let expected_mode = match mode {
+        FileMode::Regular => 0o644,
+        FileMode::Executable => 0o755,
+        FileMode::Symlink => return None,
+    };
+    let before = fs::symlink_metadata(file_path).ok()?;
+    if !before.is_file()
+        || before.nlink() != 1
+        || before.mode() & 0o7777 != expected_mode
+        || before.len() != content.len() as u64
+    {
+        return None;
+    }
+    // A path replaced by a symlink must not be followed; a raced-in FIFO must
+    // not block opening. fstat rejects every non-regular descriptor before read.
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(file_path)
+        .ok()?;
+    let observed = file.metadata().ok()?;
+    let same = |a: &fs::Metadata, b: &fs::Metadata| {
+        a.dev() == b.dev()
+            && a.ino() == b.ino()
+            && a.mode() == b.mode()
+            && a.nlink() == b.nlink()
+            && a.len() == b.len()
+            && a.mtime() == b.mtime()
+            && a.mtime_nsec() == b.mtime_nsec()
+            && a.ctime() == b.ctime()
+            && a.ctime_nsec() == b.ctime_nsec()
+    };
+    if !observed.is_file() || !same(&before, &observed) {
+        return None;
+    }
+    let mut buffer = [0u8; 64 * 1024];
+    for expected in content.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..expected.len()]).ok()?;
+        if buffer[..expected.len()] != *expected {
+            return None;
+        }
+    }
+    if file.read(&mut buffer[..1]).ok()? != 0 {
+        return None;
+    }
+    if !same(&observed, &file.metadata().ok()?)
+        || !same(&observed, &fs::symlink_metadata(file_path).ok()?)
+    {
+        return None;
+    }
+    // WorkdirLock excludes cooperating Oak writers. Noncooperating writes
+    // after this observation remain possible, as after an atomic replacement;
+    // retaining this metadata makes subsequent edits invalidate the stat cache.
+    Some(observed)
+}
+
+#[cfg(not(unix))]
+fn matching_regular_file(
+    _file_path: &Path,
+    _mode: FileMode,
+    _content: &[u8],
+) -> Option<fs::Metadata> {
+    // No portable no-follow descriptor proof: retain the existing safe path.
+    None
 }
 
 fn materialize_path_for_apply(
@@ -587,6 +678,156 @@ mod tests {
     use super::*;
     use oak_core::{FileMode, Hash, Manifest, ManifestEntry, SqliteRepository};
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    fn preservation_fixture(mode: FileMode) -> (TempDir, SqliteRepository, WorkdirLock, Manifest) {
+        let temp = TempDir::new().unwrap();
+        fs::create_dir(temp.path().join("work")).unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let lock = WorkdirLock::acquire(temp.path()).unwrap();
+        let blob = repo.put_blob(b"target\n".to_vec()).unwrap();
+        let manifest = Manifest::new(vec![ManifestEntry {
+            path: "file".into(),
+            blob_hash: blob,
+            mode,
+        }]);
+        repo.store_manifest(&manifest).unwrap();
+        apply_manifest(
+            &lock,
+            &temp.path().join("work"),
+            &repo,
+            &manifest,
+            ApplyOpts::default(),
+        )
+        .unwrap();
+        (temp, repo, lock, manifest)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_preserves_exact_regular_and_executable_files_but_repairs_same_size_edits() {
+        use std::os::unix::fs::MetadataExt;
+        for mode in [FileMode::Regular, FileMode::Executable] {
+            let (temp, repo, lock, manifest) = preservation_fixture(mode);
+            let root = temp.path().join("work");
+            let file = root.join("file");
+            let before = fs::metadata(&file).unwrap();
+            fs::write(root.join("remove-me"), "untracked").unwrap();
+            apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
+            let after = fs::metadata(&file).unwrap();
+            assert_eq!(before.ino(), after.ino());
+            assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+            assert!(!root.join("remove-me").exists());
+            let cache = repo.load_stat_cache().unwrap();
+            let cached = cache.get("file").unwrap();
+            assert_eq!(cached.blob_hash, manifest.entries[0].blob_hash);
+            assert_eq!(
+                (cached.size, Some(cached.mtime_ns), cached.ctime_ns),
+                crate::commands::commit::file_stat_for_cache(&after)
+            );
+            fs::write(&file, b"dirty!\n").unwrap();
+            fs::File::open(&file)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
+                .unwrap();
+            apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), b"target\n");
+            assert_ne!(fs::metadata(&file).unwrap().ino(), after.ino());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_normalizes_all_permission_bits_before_preserving_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for (mode, wanted) in [(FileMode::Regular, 0o644), (FileMode::Executable, 0o755)] {
+            let (temp, repo, lock, manifest) = preservation_fixture(mode);
+            let root = temp.path().join("work");
+            let file = root.join("file");
+            for dirty_mode in [
+                0o600,
+                0o666,
+                0o777,
+                wanted | 0o4000,
+                wanted | 0o2000,
+                wanted | 0o1000,
+            ] {
+                fs::set_permissions(&file, fs::Permissions::from_mode(dirty_mode)).unwrap();
+                let before = fs::metadata(&file).unwrap();
+                apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
+                let after = fs::metadata(&file).unwrap();
+                assert_eq!(after.mode() & 0o7777, wanted);
+                assert_ne!(after.ino(), before.ino());
+                assert_eq!(fs::read(&file).unwrap(), b"target\n");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_replaces_symlinks_hardlinks_and_special_files_without_reading_aliases() {
+        use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt};
+        use std::os::unix::net::UnixListener;
+        let (temp, repo, lock, manifest) = preservation_fixture(FileMode::Regular);
+        let root = temp.path().join("work");
+        let file = root.join("file");
+        let outside = temp.path().join("outside");
+        fs::write(&outside, b"target\n").unwrap();
+        fs::remove_file(&file).unwrap();
+        symlink(&outside, &file).unwrap();
+        apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
+        assert!(fs::symlink_metadata(&file).unwrap().is_file());
+        assert_eq!(fs::read(&outside).unwrap(), b"target\n");
+        fs::remove_file(&file).unwrap();
+        fs::hard_link(&outside, &file).unwrap();
+        apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
+        assert_ne!(
+            fs::metadata(&outside).unwrap().ino(),
+            fs::metadata(&file).unwrap().ino()
+        );
+        fs::write(&outside, b"alias!\n").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"target\n");
+        fs::remove_file(&file).unwrap();
+        let listener = UnixListener::bind(&file).unwrap();
+        assert!(fs::symlink_metadata(&file).unwrap().file_type().is_socket());
+        apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"target\n");
+        drop(listener);
+        fs::remove_file(&file).unwrap();
+        let name = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"target\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_preservation_respects_sparse_scope_and_missing_blob_preflight() {
+        use std::os::unix::fs::MetadataExt;
+        let (temp, repo, lock, mut manifest) = preservation_fixture(FileMode::Regular);
+        let root = temp.path().join("work");
+        let before = fs::metadata(root.join("file")).unwrap();
+        manifest.entries.push(ManifestEntry {
+            path: "outside".into(),
+            blob_hash: Hash("a".repeat(64)),
+            mode: FileMode::Regular,
+        });
+        repo.set_metadata(oak_core::MetadataKey::SparsePaths, "file")
+            .unwrap();
+        fs::write(root.join("outside"), "preserve outside cone").unwrap();
+        apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
+        assert_eq!(fs::metadata(root.join("file")).unwrap().ino(), before.ino());
+        assert_eq!(
+            fs::read_to_string(root.join("outside")).unwrap(),
+            "preserve outside cone"
+        );
+        repo.set_metadata(oak_core::MetadataKey::SparsePaths, "")
+            .unwrap();
+        let error =
+            apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap_err();
+        assert!(matches!(error, OakError::IncompleteBlobData { .. }));
+        assert_eq!(fs::metadata(root.join("file")).unwrap().ino(), before.ino());
+    }
 
     #[test]
     fn missing_blob_error_names_path_and_hash() {

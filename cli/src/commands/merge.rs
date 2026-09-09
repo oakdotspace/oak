@@ -4325,6 +4325,47 @@ mod tests {
         (repo, main_head, feature_head, feature_manifest)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn postmerge_equal_tree_refresh_preserves_regular_files_and_rotates_branch() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        let (repo, main_head, feature_head, manifest) = seed_main_and_feature(temp.path());
+        let lock = crate::workdir_lock::WorkdirLock::acquire(temp.path()).unwrap();
+        crate::commands::reset::reset_to_manifest(&lock, &root, &repo, &manifest).unwrap();
+        let before = fs::metadata(root.join("README.md")).unwrap();
+        let merged = repo
+            .put_commit(
+                "main".into(),
+                Some(main_head),
+                Some(feature_head),
+                manifest.hash.clone(),
+                "tester".into(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        repo.set_branch_head("main", &merged).unwrap();
+        let fresh =
+            switch_to_fresh_main_branch(&lock, &repo, &root, "feature", Some(merged.clone()))
+                .unwrap();
+        let after = fs::metadata(root.join("README.md")).unwrap();
+        assert_eq!(
+            after.ino(),
+            before.ino(),
+            "equal-tree postmerge refresh must preserve the existing source file"
+        );
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(fs::read(root.join("README.md")).unwrap(), b"base\n");
+        assert_eq!(fs::read(root.join("feature.txt")).unwrap(), b"feature\n");
+        assert_eq!(repo.get_current_branch_name().unwrap(), Some(fresh.clone()));
+        assert_eq!(repo.get_branch_head(&fresh).unwrap(), Some(merged));
+        assert!(repo.get_branch("feature").unwrap().is_none());
+    }
+
     // The success path (and a successful already-closed recovery) hands the
     // helper main's fresh head: the new branch seeds there and the worktree is
     // reset to main, dropping feature-only files.
