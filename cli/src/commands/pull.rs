@@ -1543,9 +1543,19 @@ pub async fn pull_async(
         work_tree,
         api_key,
         true,
+        PullWorktreeMode::Apply,
     )
     .await
     .map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PullWorktreeMode {
+    /// Complete the ordinary pull lifecycle before publishing local refs.
+    Apply,
+    /// A guarded clone owns the empty destination and will materialize the
+    /// selected head once after this fetch publishes its local object graph.
+    DeferToClone,
 }
 
 #[derive(Debug, Default)]
@@ -1571,6 +1581,7 @@ pub(crate) async fn pull_async_with_stats(
     work_tree: &Path,
     api_key: Option<&str>,
     emit_human_output: bool,
+    worktree_mode: PullWorktreeMode,
 ) -> Result<PullAcquisitionStats> {
     let client = crate::http::api_client();
 
@@ -1781,7 +1792,7 @@ pub(crate) async fn pull_async_with_stats(
     // refuse a dirty tree the same way; the 409-divergence path has its own
     // clean probe. `--force` opts into the overwrite (and parked any
     // local-only commits just above).
-    if new_head.is_some() && !force {
+    if new_head.is_some() && !force && worktree_mode == PullWorktreeMode::Apply {
         let clean = super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree)?;
         if !clean {
             return Err(OakError::DirtyWorkingTree(
@@ -1797,9 +1808,14 @@ pub(crate) async fn pull_async_with_stats(
     // deletions relative to the pre-pull head. Keep refs on the old state
     // until this succeeds, so a crash before publication can be retried
     // without exposing a head that the worktree did not reach.
-    if let Some(ref head) = new_head {
-        update_working_dir(lock, work_tree, repo, local_head, head, &known_lost)?;
-        acquisition.materialization_passes = 1;
+    // A legacy selected-branch clone has an empty, guarded destination. Its
+    // caller performs the one final materialization after selecting the exact
+    // local branch head, so applying here would rewrite the entire tree twice.
+    if worktree_mode == PullWorktreeMode::Apply {
+        if let Some(ref head) = new_head {
+            update_working_dir(lock, work_tree, repo, local_head, head, &known_lost)?;
+            acquisition.materialization_passes = 1;
+        }
     }
 
     let published = publish_pull_refs_at_generation(

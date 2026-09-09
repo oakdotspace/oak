@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use oak_core::protocol::{BranchPullData, PullResponse};
 use oak_core::{
-    Branch, BranchStatus, Hash, ManifestEntry, MetadataKey, OakError, Result, SparseCone,
+    Branch, BranchStatus, FileMode, Hash, ManifestEntry, MetadataKey, OakError, Result, SparseCone,
 };
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
@@ -1212,6 +1212,7 @@ async fn get_single_repo(
                         &repo_dir,
                         auth_token.as_deref(),
                         !json,
+                        super::pull::PullWorktreeMode::DeferToClone,
                     )
                     .await
                     .inspect_err(|_| cleanup())?,
@@ -1768,6 +1769,7 @@ fn write_working_directory(
             .into_iter()
             .collect();
     let mut known_lost_skipped: Vec<String> = Vec::new();
+    let mut cache_upserts = Vec::new();
 
     // Validate availability before touching the working tree. This keeps a
     // malformed or incomplete pull from partially overwriting an existing
@@ -1833,6 +1835,15 @@ fn write_working_directory(
             }
         };
         crate::materialize::materialize_path(&write_path, entry.mode, &blob.content)?;
+        if entry.mode != FileMode::Symlink {
+            if let Some(upsert) = crate::commands::commit::stat_cache_upsert(
+                &entry.path,
+                &write_path,
+                &entry.blob_hash,
+            ) {
+                cache_upserts.push(upsert);
+            }
+        }
         stats.written_paths += 1;
         stats.logical_bytes = stats
             .logical_bytes
@@ -1840,6 +1851,14 @@ fn write_working_directory(
         write_pb.inc(1);
     }
     write_pb.finish_and_clear();
+
+    // This is the clone's final materialization, so cache the metadata from
+    // the files as they exist after their last write/chmod and discard any
+    // rows left by an earlier legacy pull pass. Without this refresh the
+    // optimized path had no rows, while the old two-pass path kept rows made
+    // stale by the final rewrite; either state forces the first scan to hash
+    // every file again.
+    crate::commands::commit::refresh_stat_cache_after_materialize(repo, cache_upserts)?;
 
     if !restricted_skipped.is_empty() {
         output::warning(&super::restricted::withheld_summary(

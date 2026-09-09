@@ -1,5 +1,7 @@
 use oak_core::protocol::tree_to_wire;
-use oak_core::{hash_bytes, Commit, FileMode, Tree, TreeEntry, TreeEntryKind};
+use oak_core::{
+    hash_bytes, Commit, FileMode, Repository, SqliteRepository, Tree, TreeEntry, TreeEntryKind,
+};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -15,6 +17,46 @@ fn commit_wire(commit: &Commit) -> serde_json::Value {
         "timestamp": commit.timestamp.to_rfc3339(),
         "files": []
     })
+}
+
+fn assert_valid_stat_cache(destination: &std::path::Path, expected: &[(&str, &oak_core::Hash)]) {
+    let repo = SqliteRepository::open(&destination.join(".oak/oak.db")).unwrap();
+    let cache = repo.load_stat_cache().unwrap();
+    assert_eq!(
+        cache.len(),
+        expected.len(),
+        "unexpected stat-cache coverage"
+    );
+    for (path, blob_hash) in expected {
+        let entry = cache
+            .get(*path)
+            .unwrap_or_else(|| panic!("missing cache row for {path}"));
+        let metadata = std::fs::metadata(destination.join(path)).unwrap();
+        let mtime_ns = metadata
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        #[cfg(unix)]
+        let ctime_ns = {
+            use std::os::unix::fs::MetadataExt;
+            metadata
+                .ctime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(metadata.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let ctime_ns = 0;
+        assert_eq!(entry.blob_hash, **blob_hash, "wrong cached blob for {path}");
+        assert_eq!(
+            entry.size,
+            metadata.len() as i64,
+            "wrong cached size for {path}"
+        );
+        assert_eq!(entry.mtime_ns, mtime_ns, "stale cached mtime for {path}");
+        assert_eq!(entry.ctime_ns, ctime_ns, "stale cached ctime for {path}");
+    }
 }
 
 #[tokio::test]
@@ -310,15 +352,32 @@ async fn clone_json_counts_verified_download_and_materialization_without_rescann
 }
 
 #[tokio::test]
-async fn legacy_selected_clone_json_aggregates_both_pulls_and_intra_attempt_reuse() {
+async fn legacy_selected_clone_materializes_once_after_both_pulls() {
     let content = b"shared legacy bytes".to_vec();
     let blob_hash = hash_bytes(&content);
-    let tree = Tree::new(vec![TreeEntry {
-        name: "shared.txt".to_string(),
-        kind: TreeEntryKind::Blob,
-        hash: blob_hash.clone(),
-        mode: FileMode::Regular,
-    }])
+    let executable_content = b"#!/bin/sh\nexit 0\n".to_vec();
+    let executable_hash = hash_bytes(&executable_content);
+    let empty_hash = hash_bytes(b"");
+    let tree = Tree::new(vec![
+        TreeEntry {
+            name: "shared.txt".to_string(),
+            kind: TreeEntryKind::Blob,
+            hash: blob_hash.clone(),
+            mode: FileMode::Regular,
+        },
+        TreeEntry {
+            name: "tool.sh".to_string(),
+            kind: TreeEntryKind::Blob,
+            hash: executable_hash.clone(),
+            mode: FileMode::Executable,
+        },
+        TreeEntry {
+            name: "empty.txt".to_string(),
+            kind: TreeEntryKind::Blob,
+            hash: empty_hash.clone(),
+            mode: FileMode::Regular,
+        },
+    ])
     .unwrap();
     let main = Commit::with_timestamp(
         "main".to_string(),
@@ -361,6 +420,12 @@ async fn legacy_selected_clone_json_aggregates_both_pulls_and_intra_attempt_reus
         "size": content.len(),
         "chunks": [{"hash": blob_hash, "offset": 0, "size": content.len()}]
     });
+    let executable_blob = serde_json::json!({
+        "hash": executable_hash,
+        "content": [],
+        "size": executable_content.len(),
+        "chunks": [{"hash": executable_hash, "offset": 0, "size": executable_content.len()}]
+    });
     let server = MockServer::builder().start().await;
     Mock::given(method("GET"))
         .and(path("/api/oak/repo/integrity/capabilities"))
@@ -399,7 +464,7 @@ async fn legacy_selected_clone_json_aggregates_both_pulls_and_intra_attempt_reus
             "branch": branch("feature", Some("main")),
             "branches": [branch("main", None), branch("feature", Some("main"))],
             "commits": [commit_wire(&feature)],
-            "blobs": [blob.clone()],
+            "blobs": [blob.clone(), executable_blob.clone()],
             "trees": [tree_to_wire(&tree)],
             "renames": [],
             "restricted_blobs": [],
@@ -415,7 +480,7 @@ async fn legacy_selected_clone_json_aggregates_both_pulls_and_intra_attempt_reus
             "branch": branch("main", None),
             "branches": [branch("main", None), branch("feature", Some("main"))],
             "commits": [commit_wire(&main)],
-            "blobs": [blob],
+            "blobs": [blob, executable_blob],
             "trees": [tree_to_wire(&tree)],
             "renames": [],
             "restricted_blobs": [],
@@ -427,7 +492,10 @@ async fn legacy_selected_clone_json_aggregates_both_pulls_and_intra_attempt_reus
     Mock::given(method("POST"))
         .and(path("/api/oak/repo/chunks/download"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "chunks": [{"hash": blob_hash, "content": content}]
+            "chunks": [
+                {"hash": blob_hash, "content": content},
+                {"hash": executable_hash, "content": executable_content}
+            ]
         })))
         .expect(1)
         .mount(&server)
@@ -490,23 +558,215 @@ async fn legacy_selected_clone_json_aggregates_both_pulls_and_intra_attempt_reus
     assert_eq!(receipt["observed"]["object_entries_received"]["trees"], 2);
     assert_eq!(
         receipt["observed"]["object_entries_received"]["blob_descriptors"],
-        2
+        4
     );
-    assert_eq!(receipt["observed"]["chunks"]["required_unique"], 1);
-    assert_eq!(receipt["observed"]["chunks"]["downloaded_unique"], 1);
+    assert_eq!(receipt["observed"]["chunks"]["required_unique"], 2);
+    assert_eq!(receipt["observed"]["chunks"]["downloaded_unique"], 2);
     assert_eq!(
         receipt["observed"]["chunks"]["present_at_clone_start_unique"],
         0
     );
     assert_eq!(
         receipt["observed"]["chunks"]["reused_from_prior_phase_unique"],
-        1
+        2
     );
-    assert_eq!(receipt["observed"]["materialization"]["passes_observed"], 2);
+    assert_eq!(receipt["observed"]["materialization"]["passes_observed"], 1);
+    assert_eq!(receipt["observed"]["materialization"]["written_paths"], 3);
     assert_eq!(
         std::fs::read(destination.join("shared.txt")).unwrap(),
         content
     );
+    assert_eq!(
+        std::fs::read(destination.join("tool.sh")).unwrap(),
+        executable_content
+    );
+    assert_eq!(std::fs::read(destination.join("empty.txt")).unwrap(), b"");
+    assert_valid_stat_cache(
+        &destination,
+        &[
+            ("empty.txt", &empty_hash),
+            ("shared.txt", &blob_hash),
+            ("tool.sh", &executable_hash),
+        ],
+    );
+    let hash = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .arg("hash")
+        .current_dir(&destination)
+        .env("HOME", home.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(hash.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&hash.stdout).trim(),
+        feature.hash.as_str()
+    );
+    let status = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["status", "--json"])
+        .current_dir(&destination)
+        .env("HOME", home.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(status.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["branch"], "feature");
+    assert_eq!(status["head"], feature.hash.as_str());
+    assert_eq!(status["working_changes"]["changes"], serde_json::json!([]));
+    let mut same_size_edit = content.clone();
+    same_size_edit[0] ^= 0x20;
+    std::fs::write(destination.join("shared.txt"), &same_size_edit).unwrap();
+    let changed = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["status", "--json"])
+        .current_dir(&destination)
+        .env("HOME", home.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(changed.status.success());
+    let changed: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+    assert_eq!(
+        changed["working_changes"]["changes"][0]["path"],
+        "shared.txt"
+    );
+    let commit = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .arg("commit")
+        .current_dir(&destination)
+        .env("HOME", home.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let changed_head = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .arg("hash")
+        .current_dir(&destination)
+        .env("HOME", home.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(changed_head.status.success());
+    assert_ne!(
+        String::from_utf8_lossy(&changed_head.stdout).trim(),
+        feature.hash.as_str()
+    );
+    assert!(!destination.join(".oak/clone_in_progress").exists());
+}
+
+#[tokio::test]
+async fn legacy_selected_clone_preserves_unresolvable_409_and_cleans_destination() {
+    let tree = Tree::new(Vec::new()).unwrap();
+    let main = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        tree.hash.clone(),
+        "tester".to_string(),
+        None,
+        Vec::new(),
+        chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .unwrap();
+    let branch = |name: &str, parent: Option<&str>| {
+        serde_json::json!({
+            "name": name,
+            "description": null,
+            "parent_branch": parent,
+            "status": "open",
+            "created_at": "2026-01-01T00:00:00Z"
+        })
+    };
+    let server = MockServer::builder().start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity/capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "schema_version": 1,
+            "clone_preflight_profile": "bounded_v1",
+            "credential_presented": false,
+            "credential_accepted": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "schema_version": 1,
+            "repo": "oak/repo",
+            "status": "healthy",
+            "healthy": true,
+            "complete": true,
+            "truncated": false,
+            "verification": "metadata",
+            "proof_profile": "bounded_v1",
+            "snapshot_token": "initial-only-snapshot",
+            "scope": {"commit_count": 1, "manifest_count": 1, "blob_count": 0, "chunk_count": 0},
+            "findings": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/pull"))
+        .and(query_param("branch_name", "feature"))
+        .respond_with(ResponseTemplate::new(409))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": main.hash,
+            "branch": branch("main", None),
+            "branches": [branch("main", None), branch("feature", Some("main"))],
+            "commits": [commit_wire(&main)],
+            "blobs": [],
+            "trees": [],
+            "renames": [],
+            "restricted_blobs": [],
+            "missing_content": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("repo");
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args([
+            "clone",
+            "--json",
+            "--allow-legacy-scope",
+            "--remote",
+            &server.uri(),
+            "--branch",
+            "feature",
+            "oak/repo",
+            destination.to_str().unwrap(),
+        ])
+        .env("HOME", home.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .await
+        .unwrap();
+
+    assert!(!output.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Run 'oak pull' to converge"));
+    assert!(!destination.exists());
 }
 
 #[tokio::test]
@@ -887,6 +1147,7 @@ async fn sparse_clone_json_counts_only_observed_manifest_dispositions() {
     assert_eq!(receipt["observed"]["materialization"]["written_paths"], 1);
     assert!(destination.join("in.txt").exists());
     assert!(!destination.join("out.txt").exists());
+    assert_valid_stat_cache(&destination, &[("in.txt", &in_hash)]);
 }
 
 #[tokio::test]
@@ -1020,6 +1281,7 @@ async fn clone_json_reports_historical_known_loss_without_calling_it_materialize
     );
     assert!(destination.join("visible.txt").exists());
     assert!(!destination.join("old.txt").exists());
+    assert_valid_stat_cache(&destination, &[("visible.txt", &healthy_hash)]);
 }
 
 #[tokio::test]
@@ -1108,6 +1370,7 @@ async fn clone_json_reports_current_permission_withholding_separately() {
         0
     );
     assert!(!destination.join("private.txt").exists());
+    assert_valid_stat_cache(&destination, &[]);
 }
 
 #[tokio::test]
@@ -1195,4 +1458,5 @@ async fn clone_json_reports_explicit_partial_recovery_as_missing_required_path()
         0
     );
     assert!(!destination.join("missing.txt").exists());
+    assert_valid_stat_cache(&destination, &[]);
 }
