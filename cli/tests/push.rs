@@ -11,6 +11,13 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 async fn run_linked_push_json_with_response(
     response: ResponseTemplate,
 ) -> (TempDir, std::process::Output, String, String, usize) {
+    run_linked_push_json_with_response_and_receipt_obstruction(response, false).await
+}
+
+async fn run_linked_push_json_with_response_and_receipt_obstruction(
+    response: ResponseTemplate,
+    obstruct_receipt: bool,
+) -> (TempDir, std::process::Output, String, String, usize) {
     let temp = TempDir::new().unwrap();
     oak_cli::commands::init::run(temp.path(), false).unwrap();
     std::fs::write(temp.path().join("hello.txt"), "preserve this work\n").unwrap();
@@ -44,6 +51,10 @@ async fn run_linked_push_json_with_response(
         .mount(&server)
         .await;
 
+    if obstruct_receipt {
+        std::fs::create_dir(temp.path().join(".oak/LAST_PUSHED_HEAD.json")).unwrap();
+    }
+
     let root = temp.path().to_path_buf();
     let command = tokio::task::spawn_blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
@@ -56,16 +67,214 @@ async fn run_linked_push_json_with_response(
     })
     .await
     .unwrap();
-    let publication_requests = server
-        .received_requests()
-        .await
-        .unwrap()
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        3,
+        "durability tracking must not add normal-path HTTP requests"
+    );
+    let publication_requests = requests
         .into_iter()
         .filter(|request| {
             request.method.as_str() == "POST" && request.url.path().ends_with("/push")
         })
         .count();
     (temp, command, branch, head, publication_requests)
+}
+
+#[tokio::test]
+async fn lost_publication_reply_leaves_durable_restart_evidence_without_replay() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn read_request(stream: &mut std::net::TcpStream) -> (String, String) {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert!(read > 0, "client closed before request headers");
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]);
+        let request_line = headers.lines().next().unwrap();
+        let mut parts = request_line.split_ascii_whitespace();
+        let method = parts.next().unwrap().to_string();
+        let path = parts.next().unwrap().to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                line.split_once(':').and_then(|(name, value)| {
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+            })
+            .unwrap_or(0);
+        while bytes.len() - header_end < content_length {
+            let read = stream.read(&mut buffer).unwrap();
+            assert!(read > 0, "client closed before request body");
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        (method, path)
+    }
+
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    std::fs::write(temp.path().join("hello.txt"), "preserve this work\n").unwrap();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "agents").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "widget").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = format!("http://{}", listener.local_addr().unwrap());
+    repo.set_metadata(MetadataKey::RemoteUrl, &remote).unwrap();
+    let posts = Arc::new(AtomicUsize::new(0));
+    let server_posts = Arc::clone(&posts);
+    let server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (method, path) = read_request(&mut stream);
+            if method == "POST" && path == "/api/agents/widget/push" {
+                server_posts.fetch_add(1, Ordering::SeqCst);
+                // The server accepted and consumed the complete body, then the
+                // transport disappeared before response headers.
+                drop(stream);
+                break;
+            }
+            let (status, body) =
+                if method == "GET" && path.starts_with("/api/agents/widget/branches/") {
+                    ("404 Not Found", "{}")
+                } else if method == "GET" && path == "/api/agents/widget" {
+                    ("200 OK", r#"{"head":null}"#)
+                } else {
+                    panic!("unexpected request: {method} {path}");
+                };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let root = temp.path().to_path_buf();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(["push", "--json"])
+            .current_dir(root)
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .env_remove("OAK_API_KEY")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    server.join().unwrap();
+    assert!(!output.status.success(), "lost reply must remain uncertain");
+    assert_eq!(posts.load(Ordering::SeqCst), 1, "mutation must not replay");
+
+    let page = oak_cli::publication_state::AttemptStore::checkout(&temp.path().join(".oak"))
+        .page(None, 50)
+        .unwrap();
+    assert_eq!(page.pending_publication_count, 1);
+    assert_eq!(
+        page.pending_publications[0].state,
+        oak_cli::publication_state::AttemptState::SentUnconfirmed
+    );
+    assert_eq!(page.pending_publications[0].owner, "agents");
+    assert_eq!(page.pending_publications[0].repo, "widget");
+
+    std::fs::write(
+        temp.path().join("after.txt"),
+        "new work after uncertainty\n",
+    )
+    .unwrap();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let head_after = repo
+        .get_branch_head(&page.pending_publications[0].branch)
+        .unwrap()
+        .unwrap()
+        .to_string();
+    assert_ne!(head_after, page.pending_publications[0].target_head);
+
+    let state = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["agent", "state", "--json", "--compact"])
+        .current_dir(temp.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env_remove("OAK_API_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        state.status.success(),
+        "{}",
+        String::from_utf8_lossy(&state.stderr)
+    );
+    let state: serde_json::Value = serde_json::from_slice(&state.stdout).unwrap();
+    assert_eq!(state["pending_publication_count"], 1);
+    assert_eq!(
+        state["pending_publications"][0]["acknowledgement"],
+        "unconfirmed"
+    );
+    assert_eq!(state["finish_eligible"], false);
+    assert_eq!(state["needs_push"], true);
+    assert_eq!(state["head"], head_after);
+    assert_eq!(state["publication_blocked"], true);
+    assert_eq!(
+        state["recommended_next_commands"][0],
+        "oak agent state --refresh --json --compact"
+    );
+    assert!(!state["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|command| command == "oak push"));
+
+    let operation_id = page.pending_publications[0].operation_id.clone();
+    let refused = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["agent", "publication", "forget", &operation_id, "--json"])
+        .current_dir(temp.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(
+        oak_cli::publication_state::AttemptStore::checkout(&temp.path().join(".oak"))
+            .page(None, 50)
+            .unwrap()
+            .pending_publication_count,
+        1
+    );
+    let forgotten = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args([
+            "agent",
+            "publication",
+            "forget",
+            &operation_id,
+            "--acknowledge-unknown",
+            "--json",
+        ])
+        .current_dir(temp.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(
+        forgotten.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forgotten.stderr)
+    );
+    let forgotten: serde_json::Value = serde_json::from_slice(&forgotten.stdout).unwrap();
+    assert_eq!(forgotten["operation_id"], operation_id);
+    assert_eq!(forgotten["outcome"], "unknown_acknowledged_by_user");
+    assert_eq!(forgotten["remote_contacted"], false);
 }
 
 fn seed_one_commit(repo: &SqliteRepository, branch_name: &str) {
@@ -3646,6 +3855,131 @@ async fn push_json_malformed_success_receipt_is_redacted_unconfirmed() {
         .contains("valid receipt"));
     assert!(!String::from_utf8_lossy(&command.stdout).contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
     assert_eq!(publication_requests, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn valid_legacy_null_ack_retires_attempt_without_extra_http() {
+    let (temp, command, _branch, _head, publication_requests) = run_linked_push_json_with_response(
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok"
+        })),
+    )
+    .await;
+    assert!(
+        command.status.success(),
+        "{}",
+        String::from_utf8_lossy(&command.stdout)
+    );
+    assert_eq!(publication_requests, 1);
+    assert_eq!(
+        oak_cli::publication_state::AttemptStore::checkout(&temp.path().join(".oak"))
+            .page(None, 50)
+            .unwrap()
+            .pending_publication_count,
+        0
+    );
+    assert!(temp.path().join(".oak/LAST_PUSHED_HEAD.json").exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn full_publication_record_capacity_refuses_before_any_mutation_post() {
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    std::fs::write(temp.path().join("hello.txt"), "capacity guard\n").unwrap();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+    let server = MockServer::builder().start().await;
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "agents").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "widget").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/agents/widget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"head": null})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/agents/widget/branches/{branch}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let records = temp.path().join(".oak/publication-attempts");
+    std::fs::create_dir(&records).unwrap();
+    for _ in 0..4096 {
+        std::fs::write(
+            records.join(format!("{}.json", uuid::Uuid::new_v4())),
+            b"{}",
+        )
+        .unwrap();
+    }
+
+    let root = temp.path().to_path_buf();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(["push", "--json"])
+            .current_dir(root)
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .env_remove("OAK_API_KEY")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("publication_state_full"));
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|request| request.method.as_str() != "POST"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn acknowledged_publication_with_failed_local_receipt_stays_durable_without_retry_advice() {
+    let (temp, command, _branch, _head, publication_requests) =
+        run_linked_push_json_with_response_and_receipt_obstruction(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "new_head": null,
+                "message": "ok"
+            })),
+            true,
+        )
+        .await;
+    assert!(!command.status.success());
+    assert_eq!(publication_requests, 1);
+    let diagnostics = format!(
+        "{}{}",
+        String::from_utf8_lossy(&command.stdout),
+        String::from_utf8_lossy(&command.stderr)
+    );
+    assert!(diagnostics.contains("acknowledgement was valid"));
+    assert!(diagnostics.contains("do not retry the mutation"));
+    assert!(diagnostics.contains("durable operation"));
+
+    let page = oak_cli::publication_state::AttemptStore::checkout(&temp.path().join(".oak"))
+        .page(None, 50)
+        .unwrap();
+    assert_eq!(page.pending_publication_count, 1);
+    assert_eq!(
+        page.pending_publications[0].state,
+        oak_cli::publication_state::AttemptState::Acknowledged
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

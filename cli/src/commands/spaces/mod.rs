@@ -309,6 +309,11 @@ fn mount_in_flight(dest: &Path) -> Option<String> {
     if mount::state::overlay_state_unreadable(&state_dir) {
         return Some("unreadable overlay state".to_string());
     }
+    match crate::publication_state::AttemptStore::mount(&state_dir).has_records() {
+        Ok(true) => return Some("unresolved publication outcome".to_string()),
+        Ok(false) => {}
+        Err(_) => return Some("unverifiable publication state".to_string()),
+    }
     match mount::unpushed_commits_checked(&state_dir) {
         Some(0) => None,
         Some(n) => Some(format!("{n} unpushed commit(s)")),

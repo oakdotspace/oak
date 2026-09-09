@@ -1,77 +1,128 @@
 # Interrupted publication reconciliation
 
-Status: design for the next implementation slice. The current CLI reports
-uncertain publication outcomes but does not persist or reconcile operations
-across process restarts.
+Status: implemented for ordinary and staged-final branch-head publication from
+checkouts and mounts. Metadata-only publication, merge-created targets, and
+repository creation are not yet covered by durable restart records.
 
-## Boundary
+## Durable boundary
 
-The existing checkout observation in `work_state.rs` is
-`.oak/LAST_PUSHED_HEAD.json` schema 2: one identity-bound, atomically written,
-overwritten record of a successful push or remote refresh. It is a positive
-head/cache observation, not a multi-operation intent log. Its absence cannot be
-interpreted as rejection, and its one-row lifecycle cannot safely represent
-multiple in-flight publications. Finish-phase errors currently exist only in
-the process response; they do not create a restart record. Mounts use their
-separate state adapter and `unpushed_commit_count` rather than the checkout
-receipt, so their lifecycle must be measured and designed explicitly rather
-than assumed equivalent.
+The existing checkout observation `.oak/LAST_PUSHED_HEAD.json` schema 2 is one
+identity-bound, atomically written successful-push or remote-refresh cache row.
+Mounts have a separate pushed-head observation in their mount state. Neither is
+an intent log, and absence of either receipt is not evidence that a request was
+rejected.
 
-The follow-on may deepen these existing boundaries. Before one mutation is
-sent, persist a bounded intent containing:
+Before a covered mutation is handed to the HTTP client, Oak creates a private
+record under `.oak/publication-attempts/` or the mount's equivalent state
+directory. Each record has a non-reused UUID and contains only bounded,
+redacted evidence: normalized destination identity and its fingerprint,
+repository and branch, expected predecessor, submitted target and desired
+branch-state digest, transport, request digest, timestamps, and state. It does
+not store credentials, response bodies, descriptions, or content objects.
+The request digest hashes the already serialized body; it does not make a
+second body copy or add an HTTP request.
 
-- a locally generated operation ID;
-- normalized remote and repository identity, branch, expected predecessor, and
-  submitted target;
-- operation kind and request identity; and
-- state `before_send`.
-
-Never store credentials, response bodies, or content already held by Oak's
-content-addressed store. A local operation ID correlates local evidence; it is
-not a server idempotency key and does not make replay safe.
-
-The initial state machine is:
+The state machine is:
 
 ```
-before_send -> sent_unconfirmed -> confirmed
-                             \-> rejected
-                             \-> superseded_unknown
+before_send -> sent_unconfirmed -> acknowledged -> downstream receipt -> remove
+                             \-> rejected -> remove
 ```
 
-Write `sent_unconfirmed` immediately before handing the request to the HTTP
-client. A valid request-shaped acknowledgement may produce `confirmed`.
-An explicit rejection may produce `rejected`. Disconnects, timeouts, ambiguous
-statuses, invalid receipts, and interruption before receipt persistence remain
-`sent_unconfirmed`.
+Disconnects, timeouts, ambiguous statuses, invalid receipts, and interruption
+before downstream receipt persistence retain the record. Acknowledged records
+are not allocator-reclaimable: the owning operation removes one only after the
+existing positive pushed-head receipt is durable. Separate processes reserve
+separate UUID records under a short local allocation lock; no lock is held over
+the network.
 
-## Restart reconciliation
+On Unix, Oak syncs a newly created attempt directory through its parent before
+the first reservation and syncs each private record and directory transition.
+Windows uses the platform's available file flushes but cannot provide Unix
+directory-fsync semantics. No client can preserve evidence across `SIGKILL`,
+power loss, or storage hardware that does not honor completed flushes with an
+absolute guarantee.
 
-Reconciliation is read-only. Query the exact repository and branch recorded in
-the intent, under current authorization:
+Each checkout or mount has a hard capacity of 4096 records, with 8 KiB per
+record. Capacity failure occurs before remote mutation and does not evict
+unresolved or retained evidence.
 
-- observed head equals target: `confirmed_current_state`; this proves current
-  state, not which actor caused it;
-- observed head equals expected predecessor: retain `sent_unconfirmed` unless
-  the retained evidence proves the mutation was rejected;
-- observed head is different: `superseded_unknown`;
-- missing, unauthorized, unavailable, or insufficient evidence: retain
-  `sent_unconfirmed` with the specific observation failure.
+Malformed, oversized, identity-mismatched, and newer-schema UUID records still
+count against that capacity and keep publication blocked. Agent state reports
+bounded diagnostics with the exact local operation ID and unknown owner
+liveness; Oak neither refreshes nor automatically deletes an invalid record.
 
-Reconciliation never resends a mutation, rewinds a branch, overwrites later
-work, or converts a later advance into proof that this operation succeeded.
-The next slice must choose a bounded per-operation storage location, maximum
-record count or byte budget, terminal-record retention, and eviction behavior
-for both checkouts and mounts. It must not overload the single checkout receipt
-or silently discard unresolved intents. No schema or journal is introduced by
-this design slice.
+## Read-only reconciliation
 
-## Executable boundary fixture
+Inspect the first bounded page after a restart:
 
-`http::tests::accepted_request_with_lost_reply_is_unconfirmed_and_not_replayed`
-accepts an entire publication request and closes the connection before response
-headers. `request_never_accepted_is_still_reported_as_unconfirmed` covers a
-connection refused before server acceptance. The push and finish integration
-tests separately prove that uncertainty preserves local work and suppresses
-blind retry advice. A follow-on implementation must additionally inject process
-termination in `before_send`, after acceptance, and after acknowledgement but
-before local receipt persistence, then verify the persisted transitions above.
+```bash
+oak agent state --refresh --json --compact
+```
+
+The document reports `pending_publication_count`, bounded
+`pending_publications`, `pending_publications_has_more`, and an executable
+`pending_publications_next_after` continuation. A page contains at most 50 rows
+and 48 KiB of encoded record data. Continue with:
+
+```bash
+oak agent state --json --compact --publication-after OPERATION_ID
+```
+
+Refresh makes at most one read-only branch request per displayed operation,
+within one 30-second budget for the whole displayed page. Header wait and
+incremental body reads share that deadline, and streamed bytes are capped at
+64 KiB even when the response omits `Content-Length`. It
+uses credentials only when they are bound to the recorded normalized
+destination and repository identity, never follows redirects, and bounds the
+response. Missing required branch fields remain insufficient evidence. The
+live producer's omitted `close_reason` is the defined `None` representation.
+Self-hosted `oak serve` currently returns only the branch head. Refresh may
+report that head as an observation, but it classifies a metadata-bearing
+attempt as `target_head_current_insufficient_branch_fields`; it does not
+fabricate the missing branch state or upgrade the observation to full-state or
+acknowledgement evidence.
+
+Observations distinguish:
+
+- `current_state_satisfied`: the exact head and branch state are current;
+- `predecessor_current`: the recorded predecessor is current;
+- `superseded_unknown`: another head is current;
+- `absent_unknown`: the branch is absent; and
+- unavailable, malformed, oversized, or unauthorized evidence.
+
+Even `current_state_satisfied` proves only current state. It does not prove an
+acknowledgement or which actor caused the state, and refresh never deletes a
+record. While any record remains, `publication_blocked` is true,
+`finish_eligible` is false, and agent state suppresses bare push/finish advice.
+The independent `needs_push` fact remains honest, including when new local work
+was committed after the unresolved attempt.
+
+## Explicit local retirement
+
+After separately deciding to accept that one operation's outcome remains
+unknown, remove exactly that local record with:
+
+```bash
+oak agent publication forget OPERATION_ID --acknowledge-unknown --json
+```
+
+This command performs no network request, never runs automatically, requires a
+canonical UUID, and refuses a record still owned by a live process. Non-force
+mount teardown and `oak space clean` preserve mounts with retained publication
+evidence. Force teardown remains the explicit destructive override.
+
+## Evidence limits
+
+These records are local client evidence, not server idempotency keys,
+attestations, or proof of actor causality. Oak never automatically replays a
+mutation from them. `oak agent state --refresh` is observation, not a write or
+an acknowledgement. Later slices may cover other mutation kinds, but must keep
+that distinction and must not reinterpret old pushed-head cache absence as
+rejection.
+
+For staged publication, cancellation before final handoff may abort an
+incomplete session. Once the final envelope may have been handed off, a lost
+reply or Ctrl-C remains `publication_unconfirmed`, retains the operation ID,
+and sends no follow-on abort or replay that could contradict the unknown
+outcome.

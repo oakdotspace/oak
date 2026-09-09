@@ -192,9 +192,14 @@ Full JSON retains `changes` for compatibility and also separates
 ### oak info [--json]
 Repo/branch metadata (org/repo link, remote, current branch).
 
-### oak agent state [--json] [--compact] [--refresh]
+### oak agent state [--json] [--compact] [--refresh] [--publication-after ID]
 One compact JSON document with current state and the next useful agent
-actions. `--refresh` also refreshes remote freshness fields.
+actions. `--refresh` also refreshes remote freshness fields and read-only
+observations for displayed interrupted branch-head publications. Continue a
+bounded publication page with `--publication-after ID`. After separately
+accepting an exact operation's unknown outcome, `oak agent publication forget
+ID --acknowledge-unknown --json` removes only that local record without network
+access; it refuses a record owned by a live process.
 
 ### oak diff [REVS] [PATHS]
 Up to two leading args naming a branch/commit (unique hash prefix ≥ 4 hex
@@ -233,7 +238,9 @@ Local checkpoint of the whole tree, or only the given paths. Never pushes.
   `oak push`, including open loopback servers. The local checkpoint survives a
   publication error. An explicit rejection may report a retry command; an
   unconfirmed acknowledgement reports no retry and supplies read-only
-  reconciliation commands instead.
+  reconciliation commands instead. Covered branch-head publications persist a
+  bounded local operation record; inspect it after restart with `oak agent
+  state --refresh --json --compact`.
 - `--no-verify` — skip pre-/post-commit hooks
 - `--json --quiet` — machine-readable, no human text
 
@@ -301,7 +308,9 @@ squash-merge message.
 Finalize the branch: preflight, save description, checkpoint dirty work,
 publish. The JSON names the completed phase. Explicitly rejected legs may name
 a next manual command; unconfirmed publication reports no retry command and
-supplies read-only reconciliation commands instead.
+supplies read-only reconciliation commands instead. A retained branch-head
+operation blocks further push/finish advice until it is reconciled and
+explicitly retired.
 
 ### oak close [NAME]
 Close a branch.

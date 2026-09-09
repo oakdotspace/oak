@@ -1192,6 +1192,28 @@ enum AgentCommands {
         /// Omit null/default fields and redundant aliases from JSON output.
         #[arg(long)]
         compact: bool,
+
+        /// Continue the bounded publication-attempt page after this operation.
+        #[arg(long, value_name = "OPERATION_ID")]
+        publication_after: Option<String>,
+    },
+
+    /// Manage local interrupted-publication evidence without remote mutation.
+    Publication {
+        #[command(subcommand)]
+        action: AgentPublicationCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentPublicationCommands {
+    /// Forget one exact local record after accepting its outcome remains unknown.
+    Forget {
+        operation_id: String,
+        #[arg(long)]
+        acknowledge_unknown: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2681,19 +2703,56 @@ fn main() {
                 json,
                 refresh,
                 compact,
+                publication_after,
             } => {
                 if !json {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak agent state` currently requires --json".to_string(),
                     ))
                 } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                    commands::mount::agent_state_json(&dest, refresh, compact)
+                    rt.block_on(commands::mount::agent_state_json_paged(
+                        &dest,
+                        refresh,
+                        compact,
+                        publication_after.as_deref(),
+                    ))
                 } else {
                     rt.block_on(commands::status::run_agent_state_json(
-                        &cwd, refresh, compact,
+                        &cwd,
+                        refresh,
+                        compact,
+                        publication_after.as_deref(),
                     ))
                 }
             }
+            AgentCommands::Publication { action } => match action {
+                AgentPublicationCommands::Forget {
+                    operation_id,
+                    acknowledge_unknown,
+                    json,
+                } => {
+                    if !acknowledge_unknown || !json {
+                        Err(oak_core::OakError::InvalidArgument(
+                            "`oak agent publication forget` requires --acknowledge-unknown --json"
+                                .to_string(),
+                        ))
+                    } else {
+                        (|| -> oak_core::Result<()> {
+                            let store = oak_cli::publication_state::store_for_work_tree(&cwd)?;
+                            let forgotten = store.forget(&operation_id)?;
+                            output::print_json(&serde_json::json!({
+                                "schema_version": 1,
+                                "operation_id": forgotten.operation_id,
+                                "forgotten": true,
+                                "outcome": "unknown_acknowledged_by_user",
+                                "remote_contacted": false,
+                                "recommended_next_commands": ["oak agent state --json --compact"]
+                            }))?;
+                            Ok(())
+                        })()
+                    }
+                }
+            },
         },
         Commands::Conflict { action } => match action {
             ConflictCommands::Status { json } => {

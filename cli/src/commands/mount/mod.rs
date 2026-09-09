@@ -147,6 +147,7 @@ pub(crate) fn config_for_dest(dest: &Path) -> Result<(MountConfig, std::path::Pa
         ))
     })?;
     let state_dir = state_dir_for(&id)?;
+
     let cfg = load_config(&state_dir)?;
     Ok((cfg, state_dir))
 }
@@ -2172,7 +2173,18 @@ pub fn log_json(dest: &Path, limit: Option<usize>) -> Result<()> {
 }
 
 pub fn agent_state_json(dest: &Path, refresh: bool, compact: bool) -> Result<()> {
-    let state = crate::work_state::mount_agent_state_json(dest, refresh)?;
+    tokio::runtime::Runtime::new()
+        .map_err(|error| OakError::Server(format!("could not start agent-state runtime: {error}")))?
+        .block_on(agent_state_json_paged(dest, refresh, compact, None))
+}
+
+pub async fn agent_state_json_paged(
+    dest: &Path,
+    refresh: bool,
+    compact: bool,
+    publication_after: Option<&str>,
+) -> Result<()> {
+    let state = crate::work_state::mount_agent_state_json(dest, refresh, publication_after).await?;
     if compact {
         output::print_json(&output::AgentStateCompactJson::from(state))
     } else {
@@ -2665,26 +2677,26 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
     let unpushed = state::unpushed_commit_count(&state_dir);
     if unpushed > 0 {
         if let Err(e) = push(&dest).await {
+            if let OakError::PublicationUnconfirmed {
+                reconciliation_commands,
+                ..
+            } = &e
+            {
+                let mut commands = reconciliation_commands.clone();
+                commands.push("oak mount status --json --compact".to_string());
+                return Err(mount_finish_phase_failed_owned(
+                    "push",
+                    &completed_phases,
+                    &["push", "mount_end"],
+                    format!(
+                        "mount finish could not confirm whether {unpushed} commit(s) on '{}' were published: {e}",
+                        cfg.virtual_branch
+                    ),
+                    None,
+                    commands,
+                ));
+            }
             if !recover_mount_push_if_remote_has_head(&cfg, &state_dir, &cache).await? {
-                if let OakError::PublicationUnconfirmed {
-                    reconciliation_commands,
-                    ..
-                } = &e
-                {
-                    let mut commands = reconciliation_commands.clone();
-                    commands.push("oak mount status --json --compact".to_string());
-                    return Err(mount_finish_phase_failed_owned(
-                        "push",
-                        &completed_phases,
-                        &["push", "mount_end"],
-                        format!(
-                            "mount finish could not confirm whether {unpushed} commit(s) on '{}' were published: {e}",
-                            cfg.virtual_branch
-                        ),
-                        None,
-                        commands,
-                    ));
-                }
                 return Err(mount_finish_phase_failed(
                     "push",
                     &completed_phases,
@@ -3033,6 +3045,13 @@ pub fn end(dest: &Path, force: bool) -> Result<()> {
     let id = lookup_id_for(dest)?
         .ok_or_else(|| OakError::Server(format!("no mount registered for '{}'", dest.display())))?;
     let state_dir = state_dir_for(&id)?;
+
+    if !force && crate::publication_state::AttemptStore::mount(&state_dir).has_records()? {
+        return Err(OakError::Server(format!(
+            "refusing to end mount '{}': it has an unresolved or retained publication record. Run `oak agent state --refresh --json --compact` inside the mount, then explicitly acknowledge the exact operation before teardown",
+            dest.display()
+        )));
+    }
 
     // Refuse to end a mount with uncommitted work so the user doesn't
     // silently lose changes. `--force` overrides this for the "yes I want

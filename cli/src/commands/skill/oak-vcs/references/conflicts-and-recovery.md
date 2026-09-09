@@ -85,7 +85,10 @@ nothing at all is written (the operation is atomic). Preview with
 reached. An explicit rejection may name a manual retry; an unconfirmed
 publication has a null retry command and supplies read-only reconciliation
 commands instead. The mount stays intact until publish succeeds; work is never
-dropped.
+dropped. Covered branch-head attempts survive process restart; inspect them with
+`oak agent state --refresh --json --compact`. Current state is not an
+acknowledgement, so Oak never retires a record merely because the target is now
+visible.
 
 ## Escape hatch to git
 

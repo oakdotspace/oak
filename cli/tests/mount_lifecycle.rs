@@ -702,7 +702,7 @@ async fn mount_finish_unconfirmed_push_keeps_dirty_commit_state_without_blind_re
             cfg.virtual_branch
         )))
         .respond_with(ResponseTemplate::new(404))
-        .expect(2)
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -748,6 +748,130 @@ async fn mount_finish_unconfirmed_push_keeps_dirty_commit_state_without_blind_re
     assert!(state_dir.exists(), "state dir must be preserved");
     assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
     assert_eq!(mount::state::unpushed_commit_count(&state_dir), 1);
+    let page = oak_cli::publication_state::AttemptStore::mount(&state_dir)
+        .page(None, 50)
+        .unwrap();
+    assert_eq!(page.pending_publication_count, 1);
+    assert_eq!(
+        page.pending_publications[0].state,
+        oak_cli::publication_state::AttemptState::SentUnconfirmed
+    );
+
+    let restarted = oak_with_mounts_root(
+        dest,
+        &["agent", "state", "--json", "--compact"],
+        state_dir.parent().unwrap(),
+    );
+    assert!(
+        restarted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    let restarted: Value = serde_json::from_slice(&restarted.stdout).unwrap();
+    assert_eq!(restarted["pending_publication_count"], 1);
+    assert_eq!(restarted["publication_blocked"], true);
+    assert_eq!(restarted["needs_push"], true);
+    assert_eq!(restarted["finish_eligible"], false);
+    assert!(!restarted["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|command| command == "oak push" || command == "oak finish --json"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mount_finish_does_not_turn_an_unconfirmed_push_into_head_only_success() {
+    let server = MockServer::builder().start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    dirty_readme(&state_dir);
+    mount::commit(dest).unwrap();
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let local_head = cache.get_branch_head(&cfg.virtual_branch).unwrap().unwrap();
+    drop(cache);
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": cfg.base_commit.as_str(),
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/myrepo/branches/{}",
+            cfg.virtual_branch
+        )))
+        .respond_with({
+            let accepted = std::sync::Arc::clone(&accepted);
+            let local_head = local_head.to_string();
+            move |_: &wiremock::Request| {
+                if accepted.load(std::sync::atomic::Ordering::SeqCst) {
+                    ResponseTemplate::new(200).set_body_json(json!({ "head": local_head }))
+                } else {
+                    ResponseTemplate::new(404)
+                }
+            }
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/push"))
+        .respond_with({
+            let accepted = std::sync::Arc::clone(&accepted);
+            move |_: &wiremock::Request| {
+                accepted.store(true, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(500)
+            }
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mount::finish_json(dest, "keep uncertain push evidence")
+        .await
+        .expect_err("an ambiguous publication must remain a failed push phase");
+    let json = serde_json::to_value(output::JsonErrorEnvelope::from_error(&err)).unwrap();
+    assert_eq!(json["error"]["finish"]["phase"], "push");
+    assert_eq!(
+        json["error"]["finish"]["completed_phases"],
+        json!(["preflight", "description"])
+    );
+    assert_eq!(
+        json["error"]["finish"]["pending_phases"],
+        json!(["push", "mount_end"])
+    );
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("durable local operation id"));
+    assert_eq!(
+        mount::state::load_pushed_head(&state_dir),
+        None,
+        "head-only recovery must not manufacture an acknowledged mount receipt"
+    );
+    let page = oak_cli::publication_state::AttemptStore::mount(&state_dir)
+        .page(None, 50)
+        .unwrap();
+    assert_eq!(page.pending_publication_count, 1);
+    assert_eq!(
+        page.pending_publications[0].state,
+        oak_cli::publication_state::AttemptState::SentUnconfirmed
+    );
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == wiremock::http::Method::POST)
+            .count(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -778,7 +902,10 @@ async fn mount_finish_retry_after_push_failure_succeeds_and_ends() {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/oak/myrepo/push"))
-        .respond_with(ResponseTemplate::new(500).set_body_string("offline"))
+        // An explicit rejection is safe for a deliberate later retry. The
+        // separate unconfirmed-finish case covers ambiguous 5xx outcomes,
+        // which retain durable evidence and must not be retried blindly.
+        .respond_with(ResponseTemplate::new(400).set_body_string("rejected"))
         .expect(1)
         .mount(&server)
         .await;
@@ -1672,6 +1799,59 @@ fn end_refuses_unpushed_commits_without_force() {
     mount::end(dest, false).expect("end after push should succeed");
     assert!(!state_dir.exists());
     assert!(mount::state::lookup_id_for(dest).unwrap().is_none());
+}
+
+#[test]
+fn end_refuses_to_erase_mount_publication_evidence() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let target = cache
+        .get_branch_head(&cfg.virtual_branch)
+        .unwrap()
+        .unwrap()
+        .to_string();
+    let branch = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
+    let desired = oak_cli::publication_state::DesiredBranchState {
+        head: target.clone(),
+        description: branch.description,
+        parent_branch: branch.parent_branch,
+        status: branch.status.to_string(),
+        close_reason: branch
+            .close_reason
+            .map(|reason| reason.as_str().to_string()),
+    };
+    let store = oak_cli::publication_state::store_for_work_tree(dest)
+        .expect("registered mount selects the mount-state publication adapter");
+    let _attempt = store
+        .reserve(oak_cli::publication_state::NewAttempt {
+            remote: &cfg.remote_url,
+            owner: &cfg.owner,
+            repo: &cfg.repo,
+            branch: &cfg.virtual_branch,
+            expected_predecessor: oak_cli::publication_state::ExpectedPredecessor::Absent,
+            target_head: &target,
+            desired_branch: &desired,
+            transport: oak_cli::publication_state::PublicationTransport::Ordinary,
+            request_body: b"{}",
+            endpoint_path: "oak/myrepo",
+        })
+        .unwrap();
+    assert_eq!(
+        oak_cli::publication_state::AttemptStore::mount(&state_dir)
+            .page(None, 50)
+            .unwrap()
+            .pending_publication_count,
+        1
+    );
+
+    let error = mount::end(dest, false).expect_err("retained evidence must block teardown");
+    assert!(error.to_string().contains("publication record"));
+    assert!(error.to_string().contains("oak agent state --refresh"));
+    assert!(state_dir.exists());
+    assert!(mount::state::lookup_id_for(dest).unwrap().is_some());
 }
 
 #[test]

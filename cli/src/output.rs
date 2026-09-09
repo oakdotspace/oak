@@ -1030,6 +1030,14 @@ pub struct AgentStateJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocking_reason: Option<String>,
     pub finish_eligible: bool,
+    pub pending_publication_count: usize,
+    pub pending_publications: Vec<crate::publication_state::PendingPublicationJson>,
+    pub pending_publication_diagnostics: Vec<crate::publication_state::PublicationRecordDiagnostic>,
+    pub pending_publications_has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_publications_next_after: Option<String>,
+    pub publication_capacity: usize,
+    pub publication_blocked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mount: Option<serde_json::Value>,
 }
@@ -1088,6 +1096,19 @@ pub struct AgentStateCompactJson {
     pub progress_state: ProgressStateJson,
     pub recommended_next_commands: Vec<String>,
     pub recommended_action: AgentRecommendedActionJson,
+    #[serde(skip_serializing_if = "usize_is_zero")]
+    pub pending_publication_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_publications: Vec<crate::publication_state::PendingPublicationJson>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_publication_diagnostics: Vec<crate::publication_state::PublicationRecordDiagnostic>,
+    #[serde(skip_serializing_if = "bool_is_false")]
+    pub pending_publications_has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_publications_next_after: Option<String>,
+    pub publication_capacity: usize,
+    #[serde(skip_serializing_if = "bool_is_false")]
+    pub publication_blocked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocking_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1171,6 +1192,13 @@ impl From<AgentStateJson> for AgentStateCompactJson {
             progress_state: state.progress_state,
             recommended_next_commands,
             recommended_action: state.recommended_action,
+            pending_publication_count: state.pending_publication_count,
+            pending_publications: state.pending_publications,
+            pending_publication_diagnostics: state.pending_publication_diagnostics,
+            pending_publications_has_more: state.pending_publications_has_more,
+            pending_publications_next_after: state.pending_publications_next_after,
+            publication_capacity: state.publication_capacity,
+            publication_blocked: state.publication_blocked,
             blocking_reason: state.blocking_reason,
             mount: state.mount,
         }

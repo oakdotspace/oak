@@ -52,6 +52,50 @@ fn fixture_repo() -> tempfile::TempDir {
     temp
 }
 
+#[test]
+fn agent_state_preserves_malformed_publication_evidence_with_bounded_guidance() {
+    let temp = fixture_repo();
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let records = temp.path().join(".oak/publication-attempts");
+    std::fs::create_dir(&records).unwrap();
+    std::fs::write(records.join(format!("{operation_id}.json")), b"{not-json").unwrap();
+
+    let out = oak(temp.path(), &["agent", "state", "--json", "--compact"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        out.stdout.len() < 16 * 1024,
+        "diagnostic output must stay bounded"
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["pending_publication_count"], 1);
+    assert_eq!(value["publication_blocked"], true);
+    assert_eq!(
+        value["pending_publication_diagnostics"][0]["operation_id"],
+        operation_id
+    );
+    assert_eq!(
+        value["pending_publication_diagnostics"][0]["problem"],
+        "malformed"
+    );
+    assert_eq!(
+        value["pending_publication_diagnostics"][0]["owner_liveness"],
+        "unknown"
+    );
+    assert!(
+        value["pending_publication_diagnostics"][0]["operator_action"]
+            .as_str()
+            .unwrap()
+            .contains("will not remove")
+    );
+    assert!(!value["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|command| command
+            .as_str()
+            .is_some_and(|command| command.contains("forget"))));
+}
+
 fn current_branch(dir: &Path) -> String {
     let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
     repo.get_current_branch_name().unwrap().unwrap()
@@ -2505,9 +2549,14 @@ async fn finish_json_unconfirmed_push_preserves_state_without_blind_retry() {
         serde_json::json!(["push", "metadata_sync"])
     );
     assert_eq!(json["error"]["finish"]["retry_command"], Value::Null);
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("durable local operation id"));
     assert_eq!(
         json["error"]["finish"]["manual_recovery_commands"],
         serde_json::json!([
+            "oak agent state --refresh --json --compact",
             format!("oak branch show {branch} --remote --json"),
             "oak status --json"
         ])
@@ -2879,9 +2928,14 @@ async fn commit_push_json_quiet_unconfirmed_publication_preserves_checkpoint() {
     assert_eq!(json["error"]["commit"]["head_before"], head_before.as_str());
     assert_ne!(json["error"]["commit"]["head_after"], head_before.as_str());
     assert_eq!(json["error"]["commit"]["retry_command"], Value::Null);
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("durable local operation id"));
     assert_eq!(
         json["error"]["commit"]["manual_recovery_commands"],
         serde_json::json!([
+            "oak agent state --refresh --json --compact",
             format!("oak branch show {branch_name} --remote --json"),
             "oak status --json"
         ])

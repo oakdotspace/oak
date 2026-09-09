@@ -178,8 +178,9 @@ The agent finalizes after every prompt without waiting for confirmation:
 dirty overlay work if needed, publishes the virtual branch, and ends the mount
 after publish succeeds. It is a multi-leg saga, not a rollback-atomic
 transaction. Explicitly rejected legs can name a manual retry, but an
-unconfirmed publication has no retry command: use its read-only reconciliation
-commands before deciding what to do. From the space root, use
+unconfirmed publication has no retry command: use `oak agent state --refresh
+--json --compact` to inspect its durable local operation record before deciding
+what to do. From the space root, use
 `oak mount finish ./<slug>/<repo> --desc-file <file> --json`.
 
 To sweep up any mounts left behind, clean every finished mount in the
@@ -190,9 +191,9 @@ oak space clean [dir] [--force]
 ```
 
 `oak space clean` tears down mounts whose working tree is clean (already
-committed and pushed/merged). Mounts with in-flight work — uncommitted
-changes or commits not yet pushed — are skipped so it is never lost;
-`--force` discards and removes those too. Use `oak mount list` to see
+committed and pushed/merged). Mounts with in-flight work — uncommitted changes,
+commits not yet pushed, or retained publication records — are skipped so it is
+never lost; `--force` discards and removes those too. Use `oak mount list` to see
 active mounts and their virtual branches.
 
 ## Working on the Oak source in this repo
@@ -230,8 +231,9 @@ oak finish --desc-file /tmp/oak-branch-desc.txt --json
 `oak commit` is a local checkpoint only; it does not publish. `oak finish
 --json` preflights before mutating, stages the branch description, publishes
 once, and reports any stopped phase as machine-readable JSON. If publication
-is unconfirmed, inspect the exact remote branch named in the error before
-deciding whether to retry. Use
+is unconfirmed, run `oak agent state --refresh --json --compact`; its retained
+operation remains unacknowledged even when the exact desired state is now
+visible remotely. Use
 `oak commit --push --json --quiet` only when you explicitly want a
 checkpoint-plus-publish before final finish. Do not merge your own branch
 unless the user explicitly asks for a safe-merge/land flow.

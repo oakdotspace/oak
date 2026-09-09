@@ -94,8 +94,9 @@ So a space for `{{org}}` might hold:
   linked remote before mutating, then stepwise set the branch description,
   checkpoint the active overlay if needed, publish the virtual branch, and
   tear down the mount after publish succeeds. They are not rollback-atomic; if
-  finalization fails, the mount stays intact and the command names the next
-  manual step.
+  finalization fails, the mount stays intact. An unconfirmed covered
+  publication retains a local operation record; inspect it with `oak agent
+  state --refresh --json --compact` instead of blindly retrying.
 - Each repo's mount is independent — commit, push, and describe them
   separately, even within one cross-repo task.
 
@@ -206,7 +207,8 @@ To abandon a repo without pushing: `oak mount end --force ./<slug>/<repo>`
 ## Cleaning up
 
 `oak space clean` tears down every mount in this space whose work is
-fully saved — no uncommitted overlay and no unpushed commits — i.e.
+fully saved — no uncommitted overlay, unpushed commits, or retained publication
+records — i.e.
 tasks you've already committed and pushed/merged, across all their
 repos. Mounts with in-flight work are left untouched so you don't lose
 it; pass `--force` to discard and remove those too. Run it from the
@@ -223,6 +225,8 @@ space root, or `oak space clean <path>` to clean one task.
   lowest-token preflight document with recommended next commands. Use full
   `oak agent state --json` when you need every field; add `--refresh` only
   when you explicitly want remote freshness fields and accept the network call.
+  Publication observations report current state, not actor causality, and do
+  not acknowledge or delete retained records automatically.
 - Use `oak status --porcelain`/`oak status --short`, `oak diff --name-only`,
   `oak diff --stat`, and `oak log --oneline -n N` before widening to full
   JSON or full diff output.

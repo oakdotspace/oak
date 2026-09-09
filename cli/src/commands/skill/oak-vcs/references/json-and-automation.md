@@ -74,8 +74,10 @@ These are interactive without flags and will hang or fail unattended:
   `oak agent state --json` uses its repository-bound local pushed-head receipt.
   `--refresh` remains authoritative and durably replaces contradicted receipt
   evidence, including when the remote branch was deleted. Exit 6 with
-  `publication_unconfirmed` means the request may have landed: run the emitted
-  read-only branch inspection command before choosing whether to retry.
+  `publication_unconfirmed` means the request may have landed. Covered
+  branch-head publications also retain a local operation ID across restarts;
+  run `oak agent state --refresh --json --compact`. Observation never proves
+  actor causality or acknowledges the operation automatically.
 
 ## Environment variables
 

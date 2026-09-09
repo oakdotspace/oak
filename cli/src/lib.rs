@@ -10,6 +10,7 @@ pub mod http;
 pub mod materialize;
 pub mod output;
 pub mod pathutil;
+pub mod publication_state;
 pub mod resolve;
 pub mod work_state;
 pub mod workdir_lock;

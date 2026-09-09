@@ -50,7 +50,9 @@ branch → end the mount after publish succeeds. This is a **multi-leg saga,
 not a rollback-atomic transaction**: if a leg fails, the mount stays intact
 and JSON names the completed phase. Explicit rejections may name a manual retry;
 an unconfirmed publication has a null retry command and supplies read-only
-reconciliation commands instead. Do not start over blindly.
+reconciliation commands instead. Its bounded local operation record survives a
+restart and blocks non-force teardown; inspect it with `oak agent state
+--refresh --json --compact`. Do not start over blindly.
 
 ## Oak spaces
 

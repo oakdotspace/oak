@@ -71,6 +71,8 @@ open = "5"
 dirs = "6"
 tempfile.workspace = true
 uuid = { workspace = true }
+# Publication-state fingerprints; the macOS mounter corruption guard shares it.
+sha2 = "0.10"
 # Read-only change export distinguishes pre-capture from inconsistent schemas;
 # integrity tests also construct storage states no public API can produce.
 # Same version + features oak-core already links, so this adds no second build.
@@ -117,9 +119,6 @@ fuser = { version = "0.15", default-features = false }
 # libSystem, no crate needed).
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "0.6" }
-# Corruption guard for the downloaded "Oak Mounter" app zip after the macOS
-# auto-install path verifies the release minisig.
-sha2 = "0.10"
 
 # Microsoft's Rust bindings for the Win32 ProjFS API. Pulled in only on
 # Windows; the `windows-core` types (PCWSTR, HRESULT, GUID) come along.

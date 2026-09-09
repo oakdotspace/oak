@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use oak_core::{BranchStatus, MetadataKey, Result, SqliteRepository};
+use oak_core::{BranchStatus, MetadataKey, Repository, Result, SqliteRepository};
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -152,6 +152,13 @@ pub struct AgentWorkState {
     pub recommended_action: output::AgentRecommendedActionJson,
     pub blocking_reason: Option<String>,
     pub finish_eligible: bool,
+    pub pending_publication_count: usize,
+    pub pending_publications: Vec<crate::publication_state::PendingPublicationJson>,
+    pub pending_publication_diagnostics: Vec<crate::publication_state::PublicationRecordDiagnostic>,
+    pub pending_publications_has_more: bool,
+    pub pending_publications_next_after: Option<String>,
+    pub publication_capacity: usize,
+    pub publication_blocked: bool,
     pub mount: Option<serde_json::Value>,
 }
 
@@ -186,6 +193,13 @@ impl From<AgentWorkState> for output::AgentStateJson {
             recommended_action: state.recommended_action,
             blocking_reason: state.blocking_reason,
             finish_eligible: state.finish_eligible,
+            pending_publication_count: state.pending_publication_count,
+            pending_publications: state.pending_publications,
+            pending_publication_diagnostics: state.pending_publication_diagnostics,
+            pending_publications_has_more: state.pending_publications_has_more,
+            pending_publications_next_after: state.pending_publications_next_after,
+            publication_capacity: state.publication_capacity,
+            publication_blocked: state.publication_blocked,
             mount: state.mount,
         }
     }
@@ -194,16 +208,39 @@ impl From<AgentWorkState> for output::AgentStateJson {
 pub async fn checkout_agent_state_json(
     path: &Path,
     refresh: bool,
+    publication_after: Option<&str>,
 ) -> Result<output::AgentStateJson> {
-    Ok(checkout_agent_state(path, refresh).await?.into())
+    Ok(checkout_agent_state(path, refresh, publication_after)
+        .await?
+        .into())
 }
 
-pub fn mount_agent_state_json(dest: &Path, refresh: bool) -> Result<output::AgentStateJson> {
-    Ok(mount_agent_state(dest, refresh)?.into())
+pub async fn mount_agent_state_json(
+    dest: &Path,
+    refresh: bool,
+    publication_after: Option<&str>,
+) -> Result<output::AgentStateJson> {
+    Ok(mount_agent_state(dest, refresh, publication_after)
+        .await?
+        .into())
 }
 
-pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWorkState> {
+pub async fn checkout_agent_state(
+    path: &Path,
+    refresh: bool,
+    publication_after: Option<&str>,
+) -> Result<AgentWorkState> {
     let ctx = crate::resolve::resolve(path)?;
+    let publication_page = crate::publication_state::AttemptStore::checkout(&ctx.oak_dir).page(
+        publication_after,
+        crate::publication_state::DEFAULT_PAGE_LIMIT,
+    )?;
+    let pending_publication_count = publication_page.pending_publication_count;
+    let pending_publications_has_more = publication_page.pending_publications_has_more;
+    let pending_publications_next_after = publication_page.pending_publications_next_after.clone();
+    let pending_publication_diagnostics = publication_page.pending_publication_diagnostics.clone();
+    let publication_capacity = publication_page.publication_capacity;
+    let has_pending_publication = pending_publication_count > 0;
     let repo = ctx.open()?;
     let (changes, head, branch_name) =
         commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
@@ -334,6 +371,21 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
             }
         }
     }
+    let current_publication_identity = receipt_remote
+        .as_ref()
+        .zip(repo_owner.as_ref())
+        .zip(repo_name.as_ref())
+        .map(
+            |((remote, owner), repo_name)| crate::publication_state::CurrentIdentity {
+                remote: remote.clone(),
+                owner: owner.clone(),
+                repo: repo_name.clone(),
+                repository_token: repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+            },
+        );
+    let pending_publications = publication_page
+        .into_json_rows(refresh, current_publication_identity.as_ref())
+        .await;
     let remote_url = receipt_remote;
     let remote_configured = repo_owner.is_some() && repo_name.is_some() && remote_url.is_some();
     let remote_auth_configured = remote_url
@@ -358,7 +410,7 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
     } else {
         local_work_commit_count > 0
     };
-    let can_finish = can_finish(
+    let mut can_finish = can_finish(
         &progress.json,
         branch_name.as_deref(),
         branch_closed,
@@ -366,8 +418,8 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         remote_configured,
         remote_auth_configured,
     );
-    let finish_eligible = can_finish;
-    let blocking_reason = blocking_reason(
+    let mut finish_eligible = can_finish;
+    let mut blocking_reason = blocking_reason(
         &progress.json,
         branch_name.as_deref(),
         branch_closed,
@@ -389,6 +441,19 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         remote_url.as_deref(),
         &progress.json.next_commands,
     );
+    if has_pending_publication {
+        can_finish = false;
+        finish_eligible = false;
+        blocking_reason = Some("publication_outcome_unconfirmed".to_string());
+        recommended_next_commands.retain(|command| !is_publication_mutation_command(command));
+        recommended_next_commands
+            .insert(0, "oak agent state --refresh --json --compact".to_string());
+        if let Some(after) = pending_publications_next_after.as_deref() {
+            recommended_next_commands.push(format!(
+                "oak agent state --json --compact --publication-after {after}"
+            ));
+        }
+    }
     let recommended_action = recommended_action(
         WorkContext::Checkout,
         &recommended_next_commands,
@@ -447,13 +512,43 @@ pub async fn checkout_agent_state(path: &Path, refresh: bool) -> Result<AgentWor
         recommended_action,
         blocking_reason,
         finish_eligible,
+        pending_publication_count,
+        pending_publications,
+        pending_publication_diagnostics,
+        pending_publications_has_more,
+        pending_publications_next_after,
+        publication_capacity,
+        publication_blocked: has_pending_publication,
         mount: None,
     })
 }
 
-pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
+pub async fn mount_agent_state(
+    dest: &Path,
+    refresh: bool,
+    publication_after: Option<&str>,
+) -> Result<AgentWorkState> {
     let (cfg, state_dir) = commands::mount::config_for_dest(dest)?;
+    let publication_page = crate::publication_state::AttemptStore::mount(&state_dir).page(
+        publication_after,
+        crate::publication_state::DEFAULT_PAGE_LIMIT,
+    )?;
+    let pending_publication_count = publication_page.pending_publication_count;
+    let pending_publications_has_more = publication_page.pending_publications_has_more;
+    let pending_publications_next_after = publication_page.pending_publications_next_after.clone();
+    let pending_publication_diagnostics = publication_page.pending_publication_diagnostics.clone();
+    let publication_capacity = publication_page.publication_capacity;
+    let has_pending_publication = pending_publication_count > 0;
     let cache = SqliteRepository::open_relaxed(&commands::mount::state::cache_db_path(&state_dir))?;
+    let current_publication_identity = crate::publication_state::CurrentIdentity {
+        remote: cfg.remote_url.clone(),
+        owner: cfg.owner.clone(),
+        repo: cfg.repo.clone(),
+        repository_token: cache.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    };
+    let pending_publications = publication_page
+        .into_json_rows(refresh, Some(&current_publication_identity))
+        .await;
     let overlay = commands::mount::state::load_overlay_meta(&state_dir)?;
     let changes = commands::mount::overlay_status_changes(&overlay);
     let progress_state = commands::mount::mount_progress_state(&state_dir)?;
@@ -466,7 +561,7 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
     // Mounts are always remote-backed: cfg.owner/cfg.repo/cfg.remote_url are always
     // Some, so a mount always has a configured remote.
     let branch_closed = branch_status.as_deref() == Some("closed");
-    let can_finish = can_finish(
+    let mut can_finish = can_finish(
         &progress_state,
         branch.as_deref(),
         branch_closed,
@@ -474,8 +569,8 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
         true,
         true,
     );
-    let finish_eligible = can_finish;
-    let blocking_reason = blocking_reason(
+    let mut finish_eligible = can_finish;
+    let mut blocking_reason = blocking_reason(
         &progress_state,
         branch.as_deref(),
         branch_closed,
@@ -487,7 +582,7 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
         .then(|| "refresh is not supported inside mounts yet".to_string())
         .into_iter()
         .collect();
-    let recommended_next_commands = mount_next_commands(
+    let mut recommended_next_commands = mount_next_commands(
         finish_eligible,
         branch_closed,
         progress_state.in_progress,
@@ -495,6 +590,19 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
         unpushed_commit_count,
         &progress_state.next_commands,
     );
+    if has_pending_publication {
+        can_finish = false;
+        finish_eligible = false;
+        blocking_reason = Some("publication_outcome_unconfirmed".to_string());
+        recommended_next_commands.retain(|command| !is_publication_mutation_command(command));
+        recommended_next_commands
+            .insert(0, "oak agent state --refresh --json --compact".to_string());
+        if let Some(after) = pending_publications_next_after.as_deref() {
+            recommended_next_commands.push(format!(
+                "oak agent state --json --compact --publication-after {after}"
+            ));
+        }
+    }
     let recommended_action = recommended_action(
         WorkContext::Mount,
         &recommended_next_commands,
@@ -541,8 +649,23 @@ pub fn mount_agent_state(dest: &Path, refresh: bool) -> Result<AgentWorkState> {
         recommended_action,
         blocking_reason,
         finish_eligible,
+        pending_publication_count,
+        pending_publications,
+        pending_publication_diagnostics,
+        pending_publications_has_more,
+        pending_publications_next_after,
+        publication_capacity,
+        publication_blocked: has_pending_publication,
         mount: Some(serde_json::json!(commands::mount::mount_context_json(&cfg))),
     })
+}
+
+fn is_publication_mutation_command(command: &str) -> bool {
+    command == "oak push"
+        || command.starts_with("oak push ")
+        || command == "oak finish"
+        || command.starts_with("oak finish ")
+        || command.starts_with("oak commit --push")
 }
 
 #[derive(Debug)]

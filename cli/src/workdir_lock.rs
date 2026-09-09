@@ -134,7 +134,7 @@ fn stale_lock_snapshot(lock_path: &Path) -> Result<Option<LockSnapshot>> {
         len: meta.len(),
         modified: meta.modified().ok(),
     };
-    Ok((!is_process_alive(pid)).then_some(snapshot))
+    Ok(matches!(process_liveness(pid), ProcessLiveness::Dead).then_some(snapshot))
 }
 
 fn remove_if_unchanged(lock_path: &Path, snapshot: &LockSnapshot) -> Result<bool> {
@@ -171,29 +171,61 @@ fn lock_age(lock_path: &Path) -> Option<Duration> {
         .and_then(|modified| modified.elapsed().ok())
 }
 
-fn is_process_alive(pid: u32) -> bool {
-    // Use /proc on Linux, sysctl-based check on macOS
-    #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessLiveness {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+pub(crate) fn process_liveness(pid: u32) -> ProcessLiveness {
+    #[cfg(unix)]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return ProcessLiveness::Alive;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => ProcessLiveness::Dead,
+            Some(libc::EPERM) => ProcessLiveness::Unknown,
+            _ => ProcessLiveness::Unknown,
+        }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
     {
-        // `kill -0` via Command — returns success if process exists
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FALSE};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    // ERROR_INVALID_PARAMETER is Windows' documented result
+                    // for a PID that no longer names a process. Access denied
+                    // and every unclassified failure are conservative unknowns.
+                    return if error.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+                        ProcessLiveness::Dead
+                    } else {
+                        ProcessLiveness::Unknown
+                    };
+                }
+            };
+            let mut code = 0u32;
+            let result = GetExitCodeProcess(handle, &mut code);
+            let _ = CloseHandle(handle);
+            match result {
+                Ok(()) if code == STILL_ACTIVE => ProcessLiveness::Alive,
+                Ok(()) => ProcessLiveness::Dead,
+                Err(_) => ProcessLiveness::Unknown,
+            }
+        }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
-        // Fail safe where we do not have a real liveness probe: keep the lock
-        // rather than allowing concurrent working-tree writers.
-        true
+        ProcessLiveness::Unknown
     }
 }
 
@@ -294,6 +326,26 @@ mod tests {
 
         assert!(oak_dir.is_dir());
         assert!(oak_dir.join("wdlock").is_file());
+        drop(lock);
+        assert!(!oak_dir.join("wdlock").exists());
+    }
+
+    #[test]
+    fn exited_process_lock_is_recoverable_without_treating_unknown_as_dead() {
+        let temp = tempfile::tempdir().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        fs::create_dir(&oak_dir).unwrap();
+        let mut child = Command::new(env::current_exe().unwrap())
+            .arg("--help")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        fs::write(oak_dir.join("wdlock"), pid.to_string()).unwrap();
+
+        let lock = WorkdirLock::acquire(&oak_dir).unwrap();
         drop(lock);
         assert!(!oak_dir.join("wdlock").exists());
     }

@@ -2551,6 +2551,8 @@ async fn publish_staged_plan(
     let blob_batches = preflight_staged_blob_batches(repo, remote_missing_blobs)?;
     let stage_id = uuid::Uuid::new_v4().simple().to_string();
     let abort_expected_head = expected_head.clone();
+    let final_handoff = StagedFinalHandoff::default();
+    let final_handoff_for_operation = final_handoff.clone();
     let operation = async {
         for batch in blob_batches {
             let objects = materialize_planned_blob_batch(repo, batch)?;
@@ -2570,6 +2572,7 @@ async fn publish_staged_plan(
                     finalize: false,
                     target_head: None,
                     objects: Some(objects),
+                    final_handoff: None,
                 }),
                 None,
                 false,
@@ -2594,6 +2597,7 @@ async fn publish_staged_plan(
                     finalize: false,
                     target_head: None,
                     objects: Some(objects),
+                    final_handoff: None,
                 }),
                 None,
                 false,
@@ -2623,6 +2627,7 @@ async fn publish_staged_plan(
                         blobs: Vec::new(),
                         chunks: Vec::new(),
                     }),
+                    final_handoff: None,
                 }),
                 None,
                 false,
@@ -2632,7 +2637,7 @@ async fn publish_staged_plan(
                 progress.inc(batch_len as u64);
             }
         }
-        Box::pin(push_async_with_endpoint(
+        let result = Box::pin(push_async_with_endpoint(
             repo,
             work_tree,
             remote,
@@ -2652,24 +2657,19 @@ async fn publish_staged_plan(
                     blobs: Vec::new(),
                     chunks: Vec::new(),
                 }),
+                final_handoff: Some(final_handoff_for_operation.clone()),
             }),
             None,
             false,
         ))
-        .await
-    };
-    tokio::pin!(operation);
-    let result = tokio::select! {
-        result = &mut operation => result,
-        signal = tokio::signal::ctrl_c() => {
-            let detail = signal.map_or_else(
-                |error| format!("push cancellation monitor failed: {error}"),
-                |_| "push interrupted before staged finalization".to_string(),
-            );
-            Err(OakError::InvalidArgument(detail))
+        .await;
+        if !matches!(&result, Err(OakError::PublicationUnconfirmed { .. })) {
+            final_handoff_for_operation.clear();
         }
+        result
     };
-    if result.is_err() {
+    let result = await_staged_operation(operation, tokio::signal::ctrl_c(), &final_handoff).await;
+    if should_abort_staged_session(&result, &final_handoff) {
         best_effort_abort_staged_session(
             &client,
             remote,
@@ -2682,6 +2682,42 @@ async fn publish_staged_plan(
         .await;
     }
     result
+}
+
+fn should_abort_staged_session(result: &Result<()>, final_handoff: &StagedFinalHandoff) -> bool {
+    result.is_err()
+        && final_handoff.operation_id().is_none()
+        && !matches!(result, Err(OakError::PublicationUnconfirmed { .. }))
+}
+
+async fn await_staged_operation<Operation, Signal>(
+    operation: Operation,
+    signal: Signal,
+    final_handoff: &StagedFinalHandoff,
+) -> Result<()>
+where
+    Operation: std::future::Future<Output = Result<()>>,
+    Signal: std::future::Future<Output = std::io::Result<()>>,
+{
+    tokio::pin!(operation);
+    tokio::pin!(signal);
+    tokio::select! {
+        result = &mut operation => result,
+        signal = &mut signal => match final_handoff.operation_id() {
+            Some(operation_id) => Err(crate::http::publication_unconfirmed(
+                "staged publication",
+                signal.map_or_else(
+                    |_| format!("cancellation monitoring ended after possible staged-final handoff; durable local operation id {operation_id}"),
+                    |_| format!("the process was interrupted after possible staged-final handoff; durable local operation id {operation_id}"),
+                ),
+                vec!["oak agent state --refresh --json --compact".to_string()],
+            )),
+            None => Err(OakError::InvalidArgument(signal.map_or_else(
+                |error| format!("push cancellation monitor failed before staged finalization: {error}"),
+                |_| "push interrupted before staged finalization".to_string(),
+            ))),
+        },
+    }
 }
 
 /// Minute-zero bridge for a fixed server whose staged workers are not ready.
@@ -2748,6 +2784,7 @@ async fn publish_phase_one_ordinary_bootstrap(
                 finalize: false,
                 target_head: None,
                 objects: Some(objects),
+                final_handoff: None,
             }),
             None,
             false,
@@ -2772,6 +2809,7 @@ async fn publish_phase_one_ordinary_bootstrap(
                 finalize: false,
                 target_head: None,
                 objects: Some(objects),
+                final_handoff: None,
             }),
             None,
             false,
@@ -2799,6 +2837,7 @@ async fn publish_phase_one_ordinary_bootstrap(
                 blobs: Vec::new(),
                 chunks: Vec::new(),
             }),
+            final_handoff: None,
         }),
         None,
         false,
@@ -3377,6 +3416,175 @@ fn validate_successful_publication_ack(
     Ok(())
 }
 
+fn publication_identity(endpoint_path: &str) -> Option<(&str, &str)> {
+    let (owner, repo) = endpoint_path.split_once('/')?;
+    (!owner.is_empty() && !repo.is_empty() && !repo.contains('/')).then_some((owner, repo))
+}
+
+struct PublicationAttemptInput<'a> {
+    branch: Option<&'a BranchData>,
+    target: Option<&'a Hash>,
+    expected: Option<&'a Hash>,
+    force: bool,
+    transport: crate::publication_state::PublicationTransport,
+    body: &'a [u8],
+    request_url: &'a str,
+    final_handoff: Option<&'a StagedFinalHandoff>,
+}
+
+fn prepare_publication_attempt(
+    work_tree: &Path,
+    remote: &str,
+    endpoint_path: &str,
+    input: PublicationAttemptInput<'_>,
+) -> Result<Option<crate::publication_state::AttemptHandle>> {
+    let (Some(branch), Some(target), Some((owner, repo))) = (
+        input.branch,
+        input.target,
+        publication_identity(endpoint_path),
+    ) else {
+        return Ok(None);
+    };
+    let desired = crate::publication_state::DesiredBranchState {
+        head: target.to_string(),
+        description: branch.description.clone(),
+        parent_branch: branch.parent_branch.clone(),
+        status: branch.status.clone(),
+        close_reason: branch.close_reason.clone(),
+    };
+    let expected_predecessor = if input.force {
+        crate::publication_state::ExpectedPredecessor::Unconstrained
+    } else if let Some(expected) = input.expected {
+        crate::publication_state::ExpectedPredecessor::Exact(expected.to_string())
+    } else {
+        crate::publication_state::ExpectedPredecessor::Absent
+    };
+    let request_url = reqwest::Url::parse(input.request_url).map_err(|_| {
+        OakError::InvalidArgument(
+            "could not record the publication request path; no remote state was mutated"
+                .to_string(),
+        )
+    })?;
+    let store = match crate::publication_state::store_for_work_tree(work_tree) {
+        Ok(store) => store,
+        // This low-level helper is also used with standalone in-memory/test
+        // repositories that have neither a checkout nor a registered mount.
+        // Public CLI checkout and mount callers always have one of the two
+        // durable adapters; keep the older embedding seam operational without
+        // claiming restart coverage for it.
+        Err(OakError::RepoNotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut attempt = store.reserve(crate::publication_state::NewAttempt {
+        remote,
+        owner,
+        repo,
+        branch: &branch.name,
+        expected_predecessor,
+        target_head: target.as_str(),
+        desired_branch: &desired,
+        transport: input.transport,
+        request_body: input.body,
+        endpoint_path: request_url.path(),
+    })?;
+    attempt.mark_sent()?;
+    if let Some(handoff) = input.final_handoff {
+        handoff.record(attempt.operation_id());
+    }
+    Ok(Some(attempt))
+}
+
+fn publication_error_with_operation(
+    error: OakError,
+    attempt: Option<&crate::publication_state::AttemptHandle>,
+) -> OakError {
+    let Some(attempt) = attempt else { return error };
+    match error {
+        OakError::PublicationUnconfirmed {
+            operation,
+            reason,
+            mut reconciliation_commands,
+        } => {
+            reconciliation_commands
+                .insert(0, "oak agent state --refresh --json --compact".to_string());
+            OakError::PublicationUnconfirmed {
+                operation,
+                reason: format!(
+                    "{reason}; durable local operation id {}",
+                    attempt.operation_id()
+                ),
+                reconciliation_commands,
+            }
+        }
+        error => error,
+    }
+}
+
+fn reject_and_retire_publication_attempt(
+    attempt: &mut Option<crate::publication_state::AttemptHandle>,
+) {
+    if let Some(mut handle) = attempt.take() {
+        if handle.mark_rejected().is_ok() {
+            let _ = handle.retire();
+        }
+    }
+}
+
+fn acknowledge_and_finish_publication_attempt(
+    attempt: &mut Option<crate::publication_state::AttemptHandle>,
+    work_tree: &Path,
+    remote: &str,
+    endpoint_path: &str,
+    branch_name: Option<&str>,
+    target: Option<&Hash>,
+) -> Result<()> {
+    let Some(mut handle) = attempt.take() else {
+        return Ok(());
+    };
+    handle.mark_acknowledged().map_err(|error| {
+        OakError::InvalidArgument(format!(
+            "publication acknowledgement was valid, but durable operation {} could not record it: {error}; do not retry the mutation; inspect `oak agent state --refresh --json --compact`",
+            handle.operation_id()
+        ))
+    })?;
+    let (owner, repo_name) = publication_identity(endpoint_path).ok_or_else(|| {
+        OakError::InvalidArgument(format!(
+            "publication acknowledgement was valid, but durable operation {} has no repository-shaped receipt destination; do not retry the mutation",
+            handle.operation_id()
+        ))
+    })?;
+    let branch = branch_name.ok_or_else(|| {
+        OakError::InvalidArgument(
+            "acknowledged branch-head publication lost its branch identity".to_string(),
+        )
+    })?;
+    let target = target.ok_or_else(|| {
+        OakError::InvalidArgument(
+            "acknowledged branch-head publication lost its target identity".to_string(),
+        )
+    })?;
+    crate::publication_state::persist_downstream_receipt(
+        work_tree,
+        remote,
+        owner,
+        repo_name,
+        branch,
+        target.as_str(),
+    )
+    .map_err(|error| {
+        OakError::InvalidArgument(format!(
+            "publication acknowledgement was valid, but its downstream receipt could not be saved for durable operation {}: {error}; do not retry the mutation; inspect `oak agent state --refresh --json --compact`",
+            handle.operation_id()
+        ))
+    })?;
+    let operation_id = handle.operation_id().to_string();
+    handle.retire().map_err(|error| {
+        OakError::InvalidArgument(format!(
+            "publication acknowledgement and downstream receipt were saved, but durable operation {operation_id} could not be retired: {error}; do not retry the mutation; inspect `oak agent state --refresh --json --compact`"
+        ))
+    })
+}
+
 /// Push commits to remote server. When the remote answers with a redirect
 /// to a trusted Oak host (the old origin has moved), the repo's stored
 /// remote is updated and the push retried once against the new origin —
@@ -3871,6 +4079,28 @@ struct PreplannedBatch {
     finalize: bool,
     target_head: Option<Hash>,
     objects: Option<PreplannedObjects>,
+    final_handoff: Option<StagedFinalHandoff>,
+}
+
+#[derive(Clone, Default)]
+struct StagedFinalHandoff(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+impl StagedFinalHandoff {
+    fn record(&self, operation_id: &str) {
+        *self.0.lock().expect("staged final handoff lock poisoned") =
+            Some(operation_id.to_string());
+    }
+
+    fn clear(&self) {
+        *self.0.lock().expect("staged final handoff lock poisoned") = None;
+    }
+
+    fn operation_id(&self) -> Option<String> {
+        self.0
+            .lock()
+            .expect("staged final handoff lock poisoned")
+            .clone()
+    }
 }
 
 /// Async push implementation that works with both repo and space endpoints.
@@ -4262,6 +4492,7 @@ async fn push_async_with_endpoint_outcome(
                                     finalize: false,
                                     target_head: None,
                                     objects: None,
+                                    final_handoff: None,
                                 }),
                                 repo_path_for_web,
                                 emit_result,
@@ -4331,6 +4562,7 @@ async fn push_async_with_endpoint_outcome(
             batch.finalize,
             batch.expected_head.clone(),
             batch.target_head.clone(),
+            batch.final_handoff.clone(),
         )
     });
     let preplanned_objects = preplanned_batch
@@ -4491,7 +4723,7 @@ async fn push_async_with_endpoint_outcome(
         && !has_preplanned_objects
         && preplanned_control
             .as_ref()
-            .is_none_or(|(_, _, _, _, target)| target.is_none())
+            .is_none_or(|(_, _, _, _, target, _)| target.is_none())
     {
         // Preserve empty-repo auto-creation, but keep even that persistent
         // mutation behind the same (trivially empty) admission boundary.
@@ -4631,11 +4863,11 @@ async fn push_async_with_endpoint_outcome(
     admit_outgoing_wire_objects(&commit_data, &trees)?;
     let staged = preplanned_control
         .as_ref()
-        .is_some_and(|(_, staged, _, _, _)| *staged);
+        .is_some_and(|(_, staged, _, _, _, _)| *staged);
     let intended_published_head = if staged {
         preplanned_control
             .as_ref()
-            .and_then(|(_, _, finalize, _, target)| finalize.then(|| target.clone()).flatten())
+            .and_then(|(_, _, finalize, _, target, _)| finalize.then(|| target.clone()).flatten())
     } else {
         commit_data.last().map(|commit| Hash(commit.hash.clone()))
     };
@@ -5453,7 +5685,7 @@ async fn push_async_with_endpoint_outcome(
     let description_is_published = !staged
         || preplanned_control
             .as_ref()
-            .is_some_and(|(_, _, finalize, _, _)| *finalize);
+            .is_some_and(|(_, _, finalize, _, _, _)| *finalize);
 
     // Staged publication uses a structurally versioned endpoint. Never send
     // staging semantics to legacy `/push`: an old mixed-deployment replica
@@ -5470,8 +5702,9 @@ async fn push_async_with_endpoint_outcome(
         "push: POST {request_path} ({commit_count} commit(s), {blob_count} blob(s), {tree_count} tree(s))"
     ));
     let t_push = std::time::Instant::now();
+    let mut publication_attempt;
     let push_resp: PushResponse = if staged {
-        let (stage_id, _, finalize, expected_head, target_head) =
+        let (stage_id, _, finalize, expected_head, target_head, final_handoff) =
             preplanned_control.expect("staged request has preplanned control");
         let branch = branch_data.ok_or_else(|| {
             OakError::InvalidArgument(
@@ -5479,6 +5712,8 @@ async fn push_async_with_endpoint_outcome(
                     .to_string(),
             )
         })?;
+        let attempt_expected = expected_head.clone();
+        let attempt_target = target_head.clone();
         let staged_request = StagedPushRequest {
             stage_id: stage_id.ok_or_else(|| {
                 OakError::InvalidArgument(
@@ -5507,20 +5742,45 @@ async fn push_async_with_endpoint_outcome(
                 .header(reqwest::header::CONTENT_TYPE, "application/json"),
             api_key,
         );
-        send_staged_publication_with_cap(
+        publication_attempt = prepare_publication_attempt(
+            work_tree,
+            remote,
+            endpoint_path,
+            PublicationAttemptInput {
+                branch: Some(&staged_request.branch),
+                target: attempt_target.as_ref(),
+                expected: attempt_expected.as_ref(),
+                force,
+                transport: crate::publication_state::PublicationTransport::StagedFinal,
+                body: &body,
+                request_url: &request_path,
+                final_handoff: final_handoff.as_ref(),
+            },
+        )?;
+        match send_staged_publication_with_cap(
             request,
             body,
             STAGED_PUBLICATION_REQUEST_TIMEOUT,
             &publication_reconciliation_commands,
             publication_reconciliation_note,
         )
-        .await?
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let error = publication_error_with_operation(error, publication_attempt.as_ref());
+                if !matches!(error, OakError::PublicationUnconfirmed { .. }) {
+                    reject_and_retire_publication_attempt(&mut publication_attempt);
+                }
+                return Err(error);
+            }
+        }
     } else {
         let ordinary_request = PushRequest {
             expected_head: if force {
                 None
             } else {
-                remote_head.map(|hash| hash.to_string())
+                remote_head.as_ref().map(|hash| hash.to_string())
             },
             expected_branch_head: None,
             force,
@@ -5542,14 +5802,38 @@ async fn push_async_with_endpoint_outcome(
                 .header(reqwest::header::CONTENT_TYPE, "application/json"),
             api_key,
         );
-        let response = crate::http::send_publication_request(
+        publication_attempt = prepare_publication_attempt(
+            work_tree,
+            remote,
+            endpoint_path,
+            PublicationAttemptInput {
+                branch: ordinary_request.branch.as_ref(),
+                target: intended_published_head.as_ref(),
+                expected: remote_head.as_ref(),
+                force,
+                transport: crate::publication_state::PublicationTransport::Ordinary,
+                body: &body,
+                request_url: &request_path,
+                final_handoff: None,
+            },
+        )?;
+        let response = match crate::http::send_publication_request(
             request,
             body,
             "push publication",
             &publication_reconciliation_commands,
         )
         .await
-        .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))?;
+        .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(publication_error_with_operation(
+                    error,
+                    publication_attempt.as_ref(),
+                ));
+            }
+        };
         output::vlog(&format!(
             "push: publication returned {} in {:.3}s",
             response.status(),
@@ -5558,15 +5842,19 @@ async fn push_async_with_endpoint_outcome(
         if !response.status().is_success() {
             let status = response.status();
             if crate::http::publication_status_is_unconfirmed(status) {
-                return Err(crate::http::publication_unconfirmed(
-                    "push publication",
-                    publication_reason(
-                        format!("the server returned HTTP {status}"),
-                        publication_reconciliation_note,
+                return Err(publication_error_with_operation(
+                    crate::http::publication_unconfirmed(
+                        "push publication",
+                        publication_reason(
+                            format!("the server returned HTTP {status}"),
+                            publication_reconciliation_note,
+                        ),
+                        publication_reconciliation_commands,
                     ),
-                    publication_reconciliation_commands,
+                    publication_attempt.as_ref(),
                 ));
             }
+            reject_and_retire_publication_attempt(&mut publication_attempt);
             return Err(OakError::Server(format!(
                 "Push publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
             )));
@@ -5574,20 +5862,26 @@ async fn push_async_with_endpoint_outcome(
         let body = crate::http::bounded_publication_body(response)
             .await
             .map_err(|reason| {
-                crate::http::publication_unconfirmed(
-                    "push publication",
-                    publication_reason(reason.to_string(), publication_reconciliation_note),
-                    publication_reconciliation_commands.clone(),
+                publication_error_with_operation(
+                    crate::http::publication_unconfirmed(
+                        "push publication",
+                        publication_reason(reason.to_string(), publication_reconciliation_note),
+                        publication_reconciliation_commands.clone(),
+                    ),
+                    publication_attempt.as_ref(),
                 )
             })?;
         serde_json::from_slice(&body).map_err(|_| {
-            crate::http::publication_unconfirmed(
-                "push publication",
-                publication_reason(
-                    "the successful response did not contain a valid receipt",
-                    publication_reconciliation_note,
+            publication_error_with_operation(
+                crate::http::publication_unconfirmed(
+                    "push publication",
+                    publication_reason(
+                        "the successful response did not contain a valid receipt",
+                        publication_reconciliation_note,
+                    ),
+                    publication_reconciliation_commands.clone(),
                 ),
-                publication_reconciliation_commands.clone(),
+                publication_attempt.as_ref(),
             )
         })?
     };
@@ -5596,15 +5890,29 @@ async fn push_async_with_endpoint_outcome(
         t_push.elapsed().as_secs_f64()
     ));
 
-    validate_successful_publication_ack(
+    if let Err(error) = validate_successful_publication_ack(
         &push_resp,
         intended_published_head.as_ref(),
         "push publication",
         &publication_reconciliation_commands,
     )
-    .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))?;
+    .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))
+    {
+        return Err(publication_error_with_operation(
+            error,
+            publication_attempt.as_ref(),
+        ));
+    }
 
     if push_resp.success {
+        acknowledge_and_finish_publication_attempt(
+            &mut publication_attempt,
+            work_tree,
+            remote,
+            endpoint_path,
+            branch_name,
+            intended_published_head.as_ref(),
+        )?;
         if description_is_published {
             if let Some((name, description)) = &published_description {
                 acknowledge_published_description(
@@ -5630,6 +5938,7 @@ async fn push_async_with_endpoint_outcome(
             output::success("Push complete");
         }
     } else {
+        reject_and_retire_publication_attempt(&mut publication_attempt);
         return Err(OakError::ConflictDetected);
     }
 
@@ -6481,6 +6790,221 @@ mod tests {
         ));
         assert_eq!(bodies_rx.recv().await.unwrap(), request_body);
         assert!(bodies_rx.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn staged_final_ambiguity_persists_one_restart_record() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::commands::init::run(dir.path(), false).unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), "staged target\n").unwrap();
+        crate::commands::commit::run(dir.path()).unwrap();
+        let repo = SqliteRepository::open(&dir.path().join(".oak/oak.db")).unwrap();
+        let branch = repo.get_current_branch_name().unwrap().unwrap();
+        let target = repo.get_branch_head(&branch).unwrap().unwrap();
+        let server = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": null
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/oak/oak/branches/{branch}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": null
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/push/staged-v1"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = super::push_async_with_endpoint_outcome(
+            &repo,
+            dir.path(),
+            &server.uri(),
+            "oak/oak",
+            Some(&branch),
+            false,
+            Some("test-token"),
+            Some(super::PreplannedBatch {
+                stage_id: Some("staged-final-test".to_string()),
+                expected_head: None,
+                commits: Vec::new(),
+                staged_protocol: true,
+                finalize: true,
+                target_head: Some(target),
+                objects: Some(super::PreplannedObjects {
+                    trees: Vec::new(),
+                    blobs: Vec::new(),
+                    chunks: Vec::new(),
+                }),
+                final_handoff: None,
+            }),
+            Some("oak/oak"),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, OakError::PublicationUnconfirmed { .. }));
+        let page = crate::publication_state::AttemptStore::checkout(&dir.path().join(".oak"))
+            .page(None, 50)
+            .unwrap();
+        assert_eq!(page.pending_publication_count, 1);
+        assert_eq!(
+            page.pending_publications[0].transport,
+            crate::publication_state::PublicationTransport::StagedFinal
+        );
+        assert_eq!(
+            page.pending_publications[0].state,
+            crate::publication_state::AttemptState::SentUnconfirmed
+        );
+    }
+
+    #[test]
+    fn durable_request_identity_binds_the_actual_publication_route() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::commands::init::run(dir.path(), false).unwrap();
+        let target = Hash("a".repeat(64));
+        let branch = super::BranchData {
+            name: "topic".to_string(),
+            description: None,
+            parent_branch: Some("main".to_string()),
+            status: "open".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            close_reason: None,
+        };
+        let body = b"exact staged body";
+        let handle = super::prepare_publication_attempt(
+            dir.path(),
+            "https://example.com/base",
+            "owner/repo",
+            super::PublicationAttemptInput {
+                branch: Some(&branch),
+                target: Some(&target),
+                expected: None,
+                force: false,
+                transport: crate::publication_state::PublicationTransport::StagedFinal,
+                body,
+                request_url: "https://example.com/base/api/owner/repo/push/staged-v1",
+                final_handoff: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let page = crate::publication_state::AttemptStore::checkout(&dir.path().join(".oak"))
+            .page(None, 50)
+            .unwrap();
+        let mut digest = Sha256::new();
+        digest.update(b"POST\0/base/api/owner/repo/push/staged-v1\0");
+        digest.update(body);
+        assert_eq!(
+            page.pending_publications[0].request_identity,
+            format!("{:x}", digest.finalize())
+        );
+
+        let ordinary_body = b"exact ordinary body";
+        let ordinary = super::prepare_publication_attempt(
+            dir.path(),
+            "https://example.com/base",
+            "owner/repo",
+            super::PublicationAttemptInput {
+                branch: Some(&branch),
+                target: Some(&target),
+                expected: None,
+                force: false,
+                transport: crate::publication_state::PublicationTransport::Ordinary,
+                body: ordinary_body,
+                request_url: "https://example.com/base/api/owner/repo/push",
+                final_handoff: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let page = crate::publication_state::AttemptStore::checkout(&dir.path().join(".oak"))
+            .page(None, 50)
+            .unwrap();
+        let recorded = page
+            .pending_publications
+            .iter()
+            .find(|attempt| {
+                attempt.transport == crate::publication_state::PublicationTransport::Ordinary
+            })
+            .unwrap();
+        let mut digest = Sha256::new();
+        digest.update(b"POST\0/base/api/owner/repo/push\0");
+        digest.update(ordinary_body);
+        assert_eq!(
+            recorded.request_identity,
+            format!("{:x}", digest.finalize())
+        );
+        drop(handle);
+        drop(ordinary);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_after_final_handoff_is_unconfirmed_and_not_abortable() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::commands::init::run(dir.path(), false).unwrap();
+        let target = Hash("a".repeat(64));
+        let branch = super::BranchData {
+            name: "topic".to_string(),
+            description: None,
+            parent_branch: Some("main".to_string()),
+            status: "open".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            close_reason: None,
+        };
+        let handoff = super::StagedFinalHandoff::default();
+        let handle = super::prepare_publication_attempt(
+            dir.path(),
+            "https://example.com",
+            "owner/repo",
+            super::PublicationAttemptInput {
+                branch: Some(&branch),
+                target: Some(&target),
+                expected: None,
+                force: false,
+                transport: crate::publication_state::PublicationTransport::StagedFinal,
+                body: b"final body",
+                request_url: "https://example.com/api/owner/repo/push/staged-v1",
+                final_handoff: Some(&handoff),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let operation_id = handle.operation_id().to_string();
+        drop(handle);
+
+        let result = super::await_staged_operation(
+            std::future::pending::<oak_core::Result<()>>(),
+            std::future::ready(Ok(())),
+            &handoff,
+        )
+        .await;
+        let error = result.as_ref().unwrap_err();
+        assert!(matches!(error, OakError::PublicationUnconfirmed { .. }));
+        assert!(error.to_string().contains(&operation_id));
+        assert!(!super::should_abort_staged_session(&result, &handoff));
+        let page = crate::publication_state::AttemptStore::checkout(&dir.path().join(".oak"))
+            .page(None, 50)
+            .unwrap();
+        assert_eq!(page.pending_publication_count, 1);
+        assert_eq!(
+            page.pending_publications[0].state,
+            crate::publication_state::AttemptState::SentUnconfirmed
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
