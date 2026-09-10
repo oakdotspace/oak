@@ -241,7 +241,7 @@ enum Commands {
         /// Paths to restore (restores everything if omitted)
         paths: Vec<PathBuf>,
 
-        /// Source commit hash to restore from (defaults to HEAD)
+        /// Source commit hash or HEAD to restore from (defaults to HEAD)
         #[arg(short, long)]
         source: Option<String>,
 

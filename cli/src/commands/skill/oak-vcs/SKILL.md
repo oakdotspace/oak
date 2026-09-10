@@ -125,6 +125,11 @@ oak log -n 10 --oneline           # history; -S/-G search like git log
 | `git branch --show-current` | `oak branch --show-current` |
 | escape hatch to git | `oak export <dest>` — replays history into a fresh git repo |
 
+`oak restore --source HEAD <p>` is equivalent to omitting `--source`: it
+restores from the current branch's HEAD without creating a commit. A full
+commit hash selects historical content instead. Noninteractive discards
+require `--force`.
+
 ## Finishing a task (agents)
 
 When your work on a branch is done, leave it reviewable and server-visible.

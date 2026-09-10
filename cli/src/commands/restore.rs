@@ -17,6 +17,9 @@ pub fn run(
     source: Option<&str>,
     force: bool,
 ) -> Result<()> {
+    // Literal HEAD has all the default-source semantics, including current
+    // branch selection, unborn repositories, output, and ignored-path warnings.
+    let source = source.filter(|src| *src != "HEAD");
     let ctx = crate::resolve::resolve(cwd)?;
     let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = ctx.work_tree.clone();
