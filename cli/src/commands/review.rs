@@ -2851,7 +2851,8 @@ pub async fn remote_branch_diff_json(
         force_text,
     } = options;
     validate_changed_files_window(changed_files_limit)?;
-    let preparation = prepare_remote_branch_review(path, branch, against).await?;
+    let preparation =
+        prepare_remote_branch_review(path, branch, against, diff_mode != DiffMode::Tree).await?;
     let workspace = &preparation.workspace;
     let repo = &workspace.repo;
     let filters = crate::commands::diff::resolve_filters(path, &workspace.work_tree, paths)?;
@@ -3044,7 +3045,7 @@ pub async fn remote_branch_review_json(
     changed_files_offset: usize,
 ) -> Result<()> {
     validate_changed_files_window(changed_files_limit)?;
-    let preparation = prepare_remote_branch_review(path, branch, against).await?;
+    let preparation = prepare_remote_branch_review(path, branch, against, true).await?;
     let workspace = &preparation.workspace;
     let repo = &workspace.repo;
     let comparison = remote_branch_comparison(repo, &preparation.source, &preparation.target)?;
@@ -3156,6 +3157,7 @@ async fn prepare_remote_branch_review(
     path: &Path,
     branch: &str,
     against: &str,
+    prepare_ancestry: bool,
 ) -> Result<RemoteReviewPreparation> {
     let workspace = crate::commands::branch::RemoteWorkspace::open(path)?;
     let repo = &workspace.repo;
@@ -3207,19 +3209,102 @@ async fn prepare_remote_branch_review(
         &mut preparation_budget,
     )
     .await?;
-    prepare_remote_review_bases_from_snapshots(
-        repo,
-        remote,
-        std::slice::from_ref(&source),
-        &target,
-        &mut preparation_budget,
-    )
-    .await?;
+    if prepare_ancestry && target.head.is_some() {
+        prepare_remote_review_ancestry(repo, remote, &source, &target, &mut preparation_budget)
+            .await?;
+    } else {
+        prepare_remote_review_bases_from_snapshots(
+            repo,
+            remote,
+            std::slice::from_ref(&source),
+            &target,
+            &mut preparation_budget,
+        )
+        .await?;
+    }
     Ok(RemoteReviewPreparation {
         workspace,
         source,
         target,
     })
+}
+
+/// Bounded frontier hydration for one pinned review pair.
+/// Batch triage/train retain their existing failure-isolation behavior.
+async fn prepare_remote_review_ancestry(
+    repo: &oak_core::SqliteRepository,
+    remote: &crate::commands::branch::RemoteIdentity,
+    source: &RemoteAnalysisBranch,
+    target: &RemoteAnalysisBranch,
+    budget: &mut crate::commands::blob_fetch::ReviewPreparationBudget,
+) -> Result<()> {
+    const MAX_EXACT_COMMITS: usize = 256;
+    let mut requested: std::collections::BTreeSet<String> = source
+        .head
+        .iter()
+        .chain(target.head.iter())
+        .map(ToString::to_string)
+        .collect();
+    loop {
+        budget.check_deadline()?;
+        let resolution = crate::commands::merge::resolve_merge_base_identity_from_heads(
+            repo,
+            &source.name,
+            source.head.as_ref(),
+            source.parent.as_deref(),
+            &target.name,
+            target.head.as_ref(),
+        )?;
+        budget.check_deadline()?;
+        let missing = match resolution {
+            crate::commands::merge::MergeBaseIdentity::Unavailable(
+                crate::commands::merge::MergeBaseUnavailable::IncompleteAncestry { missing },
+            ) => missing,
+            crate::commands::merge::MergeBaseIdentity::Commit(base) => {
+                requested.insert(base.to_string());
+                if requested.len() > MAX_EXACT_COMMITS {
+                    return Err(OakError::Server(
+                        "review preparation incomplete: cumulative exact-commit budget exceeded"
+                            .into(),
+                    ));
+                }
+                return crate::commands::blob_fetch::ensure_review_commits_with_budget(
+                    repo,
+                    &remote.remote_url,
+                    &remote.owner,
+                    &remote.repo_name,
+                    remote.token.as_deref(),
+                    &[base],
+                    budget,
+                )
+                .await;
+            }
+            _ => return Ok(()),
+        };
+        let missing: std::collections::BTreeSet<_> =
+            missing.into_iter().map(|hash| hash.to_string()).collect();
+        if missing.is_empty() || missing.iter().any(|hash| requested.contains(hash)) {
+            return Err(OakError::Server(
+                "review preparation incomplete: ancestry hydration made no progress".into(),
+            ));
+        }
+        if requested.len().saturating_add(missing.len()) > MAX_EXACT_COMMITS {
+            return Err(OakError::Server(
+                "review preparation incomplete: cumulative exact-commit budget exceeded".into(),
+            ));
+        }
+        requested.extend(missing.iter().cloned());
+        crate::commands::blob_fetch::ensure_review_commits_with_budget(
+            repo,
+            &remote.remote_url,
+            &remote.owner,
+            &remote.repo_name,
+            remote.token.as_deref(),
+            &missing.into_iter().map(Hash).collect::<Vec<_>>(),
+            budget,
+        )
+        .await?;
+    }
 }
 
 pub(crate) async fn prepare_remote_review_bases_from_snapshots(
