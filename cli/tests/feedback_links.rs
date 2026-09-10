@@ -542,6 +542,63 @@ async fn inventory_show_uses_direct_reference_and_effective_remote() {
 }
 
 #[tokio::test]
+async fn inventory_method_rejection_is_specific_without_disclosing_server_data() {
+    for (args, endpoint) in [
+        (
+            vec!["feedback", "list", "--json"],
+            "/api/feedback/inventory",
+        ),
+        (
+            vec!["feedback", "show", "fb-165", "--json"],
+            "/api/feedback/fb-165",
+        ),
+    ] {
+        // Classification uses only405, never inferred route age, auth status,
+        // or Allow parsing. Even contradictory or malformed headers stay inert.
+        for allow in [
+            Some("PATCH"),
+            Some("GET, PATCH"),
+            Some("PRIVATE-MALFORMED;??"),
+            None,
+        ] {
+            let server = MockServer::start().await;
+            let (work, home) = scene(&server);
+            let mut response = ResponseTemplate::new(405)
+                .insert_header("X-Private", "PRIVATE-HEADER")
+                .set_body_string("PRIVATE-BODY admin-token-for-this-server");
+            if let Some(value) = allow {
+                response = response.insert_header("Allow", value);
+            }
+            Mock::given(method("GET"))
+                .and(path_matcher(endpoint))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let out = oak(work.path(), home.path(), &args);
+            assert_eq!(code(&out), 1);
+            assert!(out.stdout.is_empty(), "JSON error stdout must stay empty");
+            let error = stderr(&out);
+            assert!(error.contains("feedback GET request rejected (HTTP 405 Method Not Allowed)"));
+            assert!(error.contains("does not establish whether credentials are valid"));
+            assert!(error.contains("No legacy fallback was attempted"));
+            for secret in [
+                "PRIVATE",
+                "admin-token-for-this-server",
+                CHECKOUT_KEY,
+                "PATCH",
+            ] {
+                assert!(!error.contains(secret));
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method.as_str(), "GET");
+            assert_eq!(requests[0].url.path(), endpoint);
+        }
+    }
+}
+
+#[tokio::test]
 async fn inventory_failure_diagnostics_never_echo_response_or_fall_back() {
     for (status, body) in [
         (404, "PRIVATE-TEXT"),
@@ -562,6 +619,11 @@ async fn inventory_failure_diagnostics_never_echo_response_or_fall_back() {
         assert!(!stderr(&out).contains("PRIVATE"));
         if status == 404 {
             assert!(stderr(&out).contains("unsupported or unauthorized"));
+            assert!(!stderr(&out).contains("GET request rejected"));
+        }
+        if status == 500 {
+            assert!(stderr(&out).contains("feedback inventory request failed: HTTP 500"));
+            assert!(!stderr(&out).contains("GET request rejected"));
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }

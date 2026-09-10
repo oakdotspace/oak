@@ -107,6 +107,9 @@ async fn read<T: serde::de::DeserializeOwned>(
     if status.as_u16() == 404 {
         return Err(failed("feedback inventory is unsupported or unauthorized (or the item is missing); verify the server version and platform-admin login. The legacy export is not used as a fallback."));
     }
+    if status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+        return Err(failed("feedback GET request rejected (HTTP 405 Method Not Allowed); check server feedback route/API compatibility. This response does not establish whether credentials are valid. No legacy fallback was attempted."));
+    }
     if !status.is_success() {
         // Never display a server error body: it may echo credentials or PII.
         return Err(failed(format!(
