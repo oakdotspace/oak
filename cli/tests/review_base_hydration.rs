@@ -20,7 +20,7 @@ async fn remote_review_repairs_missing_nested_base_tree() {
 }
 
 #[tokio::test]
-async fn base_tree_hydration_does_not_certify_missing_blob_content() {
+async fn base_tree_hydration_does_not_require_unused_deleted_blob_content() {
     run(false, false, true).await;
 }
 
@@ -159,12 +159,11 @@ async fn run(triage: bool, partial_tree: bool, missing_blob: bool) {
     let json: serde_json::Value = serde_json::from_str(captured.trim()).unwrap();
     if !triage {
         assert_eq!(
-            json["merge_preview"]["prediction_available"], !missing_blob,
+            json["merge_preview"]["prediction_available"], true,
             "{json}"
         );
-        if missing_blob {
-            assert!(captured.contains("blob data is incomplete"), "{captured}");
-        }
+        // Both heads identically deleted dir/file. No review content reader
+        // needs its former bytes; metadata alone proves that deletion.
         oak_cli::output::begin_capture();
         oak_cli::commands::review::remote_branch_review_json(
             temp.path(),

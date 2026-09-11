@@ -24,6 +24,7 @@ const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
 const MAX_STAT_BYTES: usize = oak_core::MAX_TEXT_DIFF_BYTES;
 const IDENTICAL_SAMPLE_LIMIT: usize = 50;
 
+mod remote_content;
 pub mod train;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3045,19 +3046,42 @@ pub async fn remote_branch_review_json(
     changed_files_offset: usize,
 ) -> Result<()> {
     validate_changed_files_window(changed_files_limit)?;
-    let preparation = prepare_remote_branch_review(path, branch, against, true).await?;
+    let mut preparation = prepare_remote_branch_review(path, branch, against, true).await?;
     let workspace = &preparation.workspace;
     let repo = &workspace.repo;
     let comparison = remote_branch_comparison(repo, &preparation.source, &preparation.target)?;
-    let tree_evidence = tree_diff_evidence(repo, &comparison, branch, against)?;
+    let content = remote_content::prepare(
+        repo,
+        &workspace.remote,
+        &preparation.source,
+        &preparation.target,
+        &comparison,
+        &mut preparation.budget,
+    )
+    .await?;
+    let tree_evidence =
+        if content.is_some() || remote_content::snapshot_content_verified(repo, &comparison)? {
+            tree_diff_evidence(repo, &comparison, branch, against)?
+        } else {
+            remote_content::unverified_tree_evidence(&comparison, against)
+        };
     let changed_file_count = tree_evidence.changed_file_count;
     // The preparation fetched exactly (`against`, against_head) live from
     // the remote; certification is bound to that pair. If the branch's
     // recorded parent differs from `against` (or its local head differs
     // from the fetched one), the assessment reports an authority mismatch
     // and refuses to certify instead of borrowing the fetch's authority.
-    let merge_preview_data =
-        merge_preview_for_remote_branch(repo, &preparation.source, &preparation.target)?;
+    let merge_preview_data = match content.as_ref() {
+        Some(content) => merge_preview_for_remote_branch_with_content(
+            repo, &preparation.source, &preparation.target, Some(content),
+        )?,
+        None => unavailable_merge_preview(
+            branch, preparation.source.parent.clone(), preparation.source.head.clone(),
+            preparation.target.head.clone(), &comparison,
+            "required remote review content unavailable",
+            vec!["Required review content could not be verified within the bounded raw-file preparation; prediction is unavailable. No broad fetch or fallback was attempted.".into()],
+        ),
+    };
     let triage = branch_triage_json(
         repo,
         branch,
@@ -3140,6 +3164,7 @@ struct RemoteReviewPreparation {
     workspace: crate::commands::branch::RemoteWorkspace,
     source: RemoteAnalysisBranch,
     target: RemoteAnalysisBranch,
+    budget: crate::commands::blob_fetch::ReviewPreparationBudget,
 }
 
 /// Immutable remote branch evidence captured by one branch-list response.
@@ -3226,6 +3251,7 @@ async fn prepare_remote_branch_review(
         workspace,
         source,
         target,
+        budget: preparation_budget,
     })
 }
 
@@ -4509,6 +4535,7 @@ pub(crate) fn merge_preview_for_branch_from(
         comparison,
         branch_commit_count,
         target_origin,
+        None,
     )
 }
 
@@ -4516,6 +4543,15 @@ pub(crate) fn merge_preview_for_remote_branch(
     repo: &dyn Repository,
     source: &RemoteAnalysisBranch,
     target: &RemoteAnalysisBranch,
+) -> Result<MergePreviewJson> {
+    merge_preview_for_remote_branch_with_content(repo, source, target, None)
+}
+
+fn merge_preview_for_remote_branch_with_content(
+    repo: &dyn Repository,
+    source: &RemoteAnalysisBranch,
+    target: &RemoteAnalysisBranch,
+    content: Option<&remote_content::VerifiedContent>,
 ) -> Result<MergePreviewJson> {
     let comparison = remote_branch_comparison(repo, source, target)?;
     if source.parent.as_deref() != Some(target.name.as_str()) {
@@ -4544,6 +4580,7 @@ pub(crate) fn merge_preview_for_remote_branch(
             target: &target.name,
             head: target.head.as_ref(),
         },
+        content,
     )
 }
 
@@ -4559,6 +4596,7 @@ fn merge_preview_from_evidence(
     comparison: BranchComparison,
     branch_commit_count: usize,
     target_origin: &merge_safety::TargetDataOrigin<'_>,
+    content: Option<&remote_content::VerifiedContent>,
 ) -> Result<MergePreviewJson> {
     let branch_manifest_result = manifest_for_head(repo, branch_head.as_ref());
     let mut caveats = comparison.caveats.clone();
@@ -4611,31 +4649,35 @@ fn merge_preview_from_evidence(
         ));
     };
 
-    let base_manifest = match crate::commands::merge::resolve_merge_base_from_heads(
-        repo,
-        branch,
-        branch_head.as_ref(),
-        parent.as_deref(),
-        parent_name,
-        Some(parent_head_hash),
-    ) {
-        Ok(
-            crate::commands::merge::MergeBaseResolution::CommonAncestor(base_manifest)
-            | crate::commands::merge::MergeBaseResolution::DeclaredRoot(base_manifest),
-        ) => base_manifest,
-        Ok(crate::commands::merge::MergeBaseResolution::Unavailable(reason)) => {
-            caveats.push(merge_base_unavailable_caveat(parent_name, &reason));
-            return Ok(unavailable_merge_preview(
-                branch,
-                parent,
-                branch_head,
-                parent_head,
-                &comparison,
-                merge_base_unavailable_reason(&reason),
-                caveats,
-            ));
+    let base_manifest = if let Some(content) = content {
+        content.base().clone()
+    } else {
+        match crate::commands::merge::resolve_merge_base_from_heads(
+            repo,
+            branch,
+            branch_head.as_ref(),
+            parent.as_deref(),
+            parent_name,
+            Some(parent_head_hash),
+        ) {
+            Ok(
+                crate::commands::merge::MergeBaseResolution::CommonAncestor(base_manifest)
+                | crate::commands::merge::MergeBaseResolution::DeclaredRoot(base_manifest),
+            ) => base_manifest,
+            Ok(crate::commands::merge::MergeBaseResolution::Unavailable(reason)) => {
+                caveats.push(merge_base_unavailable_caveat(parent_name, &reason));
+                return Ok(unavailable_merge_preview(
+                    branch,
+                    parent,
+                    branch_head,
+                    parent_head,
+                    &comparison,
+                    merge_base_unavailable_reason(&reason),
+                    caveats,
+                ));
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
     };
     let parent_manifest = match manifest_for_head(repo, Some(parent_head_hash)) {
         Ok(manifest) => manifest,

@@ -34,7 +34,7 @@ impl ReviewPreparationBudget {
     pub(crate) fn new() -> Self {
         Self::with_limits(128 * 1024 * 1024, Duration::from_secs(30))
     }
-    pub(super) fn with_limits(bytes: usize, time: Duration) -> Self {
+    pub(crate) fn with_limits(bytes: usize, time: Duration) -> Self {
         Self {
             bytes_left: bytes,
             deadline: Instant::now() + time,
