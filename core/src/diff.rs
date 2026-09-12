@@ -107,23 +107,66 @@ pub enum DiffLine {
     Removed(String),
 }
 
+/// The unified-diff marker that follows a line whose side of the file ended
+/// without a newline terminator. Applicators (`git apply`, `patch`) need it
+/// to reproduce the exact final bytes; without it they either reject the
+/// hunk or silently add a newline the intended content never had.
+pub const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
+
+/// Split text into lines that keep their `\n` terminator, splitting on `\n`
+/// only. `similar`'s own line tokenizer also ends a line at a lone `\r`,
+/// which git does not: a file `a\rb` is one line to `git apply`, and a side
+/// ending in `c\r` has no newline. Only the final line can lack a `\n`.
+fn split_lines_keep_newline(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find('\n') {
+        lines.push(&rest[..=idx]);
+        rest = &rest[idx + 1..];
+    }
+    if !rest.is_empty() {
+        lines.push(rest);
+    }
+    lines
+}
+
 /// Result of diffing two files
+///
+/// Construct with [`FileDiff::new`]; the struct is `#[non_exhaustive]` so
+/// fields can be added without breaking downstream crates again.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct FileDiff {
     pub path: String,
     pub lines: Vec<DiffLine>,
     pub has_changes: bool,
+    /// Indices into `lines` whose content was the final line of its side and
+    /// carried no newline terminator (at most one per side, so at most two).
+    /// The line strings themselves are always terminator-free, so this is the
+    /// only record of that information; a faithful renderer emits
+    /// [`NO_NEWLINE_MARKER`] right after each of these lines.
+    pub missing_newline_at: Vec<usize>,
 }
 
 impl FileDiff {
     /// Create a diff between two text contents
     pub fn new(path: &str, old: &str, new: &str) -> Self {
-        let diff = TextDiff::from_lines(old, new);
+        let old_lines = split_lines_keep_newline(old);
+        let new_lines = split_lines_keep_newline(new);
+        let diff = TextDiff::configure().diff_slices(&old_lines, &new_lines);
         let mut lines = Vec::new();
         let mut has_changes = false;
+        let mut missing_newline_at = Vec::new();
 
         for change in diff.iter_all_changes() {
-            let line = change.value().trim_end_matches('\n').to_string();
+            // Line tokens keep their terminator, so a final `c` and a final
+            // `c\n` are different tokens and never pair up as one Equal.
+            // Record the missing terminator before stripping it.
+            let value: &str = change.value();
+            if !value.ends_with('\n') {
+                missing_newline_at.push(lines.len());
+            }
+            let line = value.strip_suffix('\n').unwrap_or(value).to_string();
             match change.tag() {
                 ChangeTag::Equal => {
                     lines.push(DiffLine::Context(line));
@@ -143,6 +186,7 @@ impl FileDiff {
             path: path.to_string(),
             lines,
             has_changes,
+            missing_newline_at,
         }
     }
 
@@ -167,19 +211,9 @@ impl FileDiff {
         let hunks = self.compute_hunks(context);
 
         for hunk in hunks {
-            // Output hunk header
-            output.push_str(&format!(
-                "@@ -{},{} +{},{} @@\n",
-                hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
-            ));
-
-            // Output hunk lines
-            for line in &hunk.lines {
-                match line {
-                    DiffLine::Context(s) => output.push_str(&format!(" {s}\n")),
-                    DiffLine::Added(s) => output.push_str(&format!("+{s}\n")),
-                    DiffLine::Removed(s) => output.push_str(&format!("-{s}\n")),
-                }
+            for line in hunk.unified_lines() {
+                output.push_str(&line);
+                output.push('\n');
             }
         }
 
@@ -241,6 +275,15 @@ impl FileDiff {
 
         // Collect the lines for this hunk
         let lines: Vec<DiffLine> = self.lines[start..end].to_vec();
+        // Re-base the missing-terminator record onto the hunk's own indices;
+        // a final line that falls outside this hunk's context needs no marker
+        // here (the hunk never mentions it), exactly as git renders it.
+        let missing_newline_at: Vec<usize> = self
+            .missing_newline_at
+            .iter()
+            .filter(|&&idx| idx >= start && idx < end)
+            .map(|&idx| idx - start)
+            .collect();
 
         // Calculate line numbers for the hunk header
         // We need to track old line number and new line number
@@ -284,23 +327,83 @@ impl FileDiff {
             }
         }
 
-        Hunk {
+        Hunk::new(
             old_start,
             old_count,
             new_start,
             new_count,
             lines,
-        }
+            missing_newline_at,
+        )
     }
 }
 
 /// A hunk in a unified diff
+///
+/// Produced by [`FileDiff::hunks`]; build one by hand with [`Hunk::new`].
+/// `#[non_exhaustive]` so fields can be added without breaking downstream
+/// crates again.
+#[non_exhaustive]
 pub struct Hunk {
     pub old_start: usize,
     pub old_count: usize,
     pub new_start: usize,
     pub new_count: usize,
     pub lines: Vec<DiffLine>,
+    /// Indices into `lines` that must be followed by [`NO_NEWLINE_MARKER`];
+    /// see [`FileDiff::missing_newline_at`].
+    pub missing_newline_at: Vec<usize>,
+}
+
+impl Hunk {
+    /// Assemble a hunk. `missing_newline_at` indexes `lines`.
+    pub fn new(
+        old_start: usize,
+        old_count: usize,
+        new_start: usize,
+        new_count: usize,
+        lines: Vec<DiffLine>,
+        missing_newline_at: Vec<usize>,
+    ) -> Self {
+        Hunk {
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            lines,
+            missing_newline_at,
+        }
+    }
+
+    /// The `@@ -a,b +c,d @@` header line (no trailing newline).
+    pub fn header(&self) -> String {
+        format!(
+            "@@ -{},{} +{},{} @@",
+            self.old_start, self.old_count, self.new_start, self.new_count
+        )
+    }
+
+    /// The hunk as unified-diff lines without trailing newlines: the header,
+    /// then each ` `/`+`/`-` prefixed line, with [`NO_NEWLINE_MARKER`] after
+    /// any line whose side of the file ended there without a terminator.
+    ///
+    /// Every renderer that prints hunk bodies should go through this so the
+    /// applicator-facing details (prefixes, markers) cannot drift apart.
+    pub fn unified_lines(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.lines.len() + 1 + self.missing_newline_at.len());
+        out.push(self.header());
+        for (idx, line) in self.lines.iter().enumerate() {
+            out.push(match line {
+                DiffLine::Context(s) => format!(" {s}"),
+                DiffLine::Added(s) => format!("+{s}"),
+                DiffLine::Removed(s) => format!("-{s}"),
+            });
+            if self.missing_newline_at.contains(&idx) {
+                out.push(NO_NEWLINE_MARKER.to_string());
+            }
+        }
+        out
+    }
 }
 
 /// Represents overall status of a file
@@ -545,6 +648,207 @@ mod tests {
         // CRLF and LF should be treated as different content
         let diff = FileDiff::new("f.txt", "line\r\n", "line\n");
         assert!(diff.has_changes);
+    }
+
+    // --- terminal-newline fidelity (fb521) -------------------------------
+    //
+    // Unified output must carry `\ No newline at end of file` exactly where
+    // git puts it, so `git apply`/`patch` reproduce the intended bytes.
+    // These compare whole strings: substring checks cannot catch a marker
+    // that is missing, duplicated, or attached to the wrong line.
+
+    fn hunk_body(path: &str, old: &str, new: &str, context: usize) -> String {
+        let unified = FileDiff::new(path, old, new).to_unified_with_context(context);
+        let header = format!("diff --oak a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n");
+        unified
+            .strip_prefix(&header)
+            .unwrap_or_else(|| panic!("unexpected file header in {unified:?}"))
+            .to_string()
+    }
+
+    #[test]
+    fn missing_newline_on_both_sides_marks_removed_and_added_final_lines() {
+        // The retained fb521 reproduction: `a\nb\nc` -> `a\nB\nc`.
+        let diff = FileDiff::new("f.txt", "a\nb\nc", "a\nB\nc");
+        // `c` is one Context line shared by both sides, so one record.
+        assert_eq!(diff.missing_newline_at, vec![3]);
+        assert_eq!(
+            hunk_body("f.txt", "a\nb\nc", "a\nB\nc", 3),
+            "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n\\ No newline at end of file\n"
+        );
+    }
+
+    #[test]
+    fn newline_only_transitions_render_as_a_marked_replace() {
+        // Old side lacks the terminator, new side gains it.
+        assert_eq!(
+            hunk_body("f.txt", "a\nb\nc", "a\nb\nc\n", 3),
+            "@@ -1,3 +1,3 @@\n a\n b\n-c\n\\ No newline at end of file\n+c\n"
+        );
+        // And the reverse: the marker moves to the added line.
+        assert_eq!(
+            hunk_body("f.txt", "a\nb\nc\n", "a\nb\nc", 3),
+            "@@ -1,3 +1,3 @@\n a\n b\n-c\n+c\n\\ No newline at end of file\n"
+        );
+    }
+
+    #[test]
+    fn unterminated_final_line_that_changes_gets_a_marker_on_each_side() {
+        let diff = FileDiff::new("f.txt", "a\nb\nc", "a\nb\nC");
+        assert_eq!(diff.missing_newline_at, vec![2, 3]);
+        assert_eq!(
+            hunk_body("f.txt", "a\nb\nc", "a\nb\nC", 3),
+            "@@ -1,3 +1,3 @@\n a\n b\n-c\n\\ No newline at end of file\n+C\n\\ No newline at end of file\n"
+        );
+        // Growing past an unterminated line: the old `c` is replaced by a
+        // terminated `c` and a new unterminated `d`.
+        assert_eq!(
+            hunk_body("f.txt", "a\nb\nc", "a\nb\nc\nd", 3),
+            "@@ -1,3 +1,4 @@\n a\n b\n-c\n\\ No newline at end of file\n+c\n+d\n\\ No newline at end of file\n"
+        );
+    }
+
+    #[test]
+    fn marker_follows_the_final_line_only_when_the_hunk_reaches_it() {
+        let old = "a\nb\nc\nd\ne\nf\ng\nh";
+        let new = "a\nX\nc\nd\ne\nf\ng\nh";
+        // Default context stops at `e`; the unterminated `h` is not in the
+        // hunk, so no marker (git does the same).
+        assert_eq!(
+            hunk_body("f.txt", old, new, 3),
+            "@@ -1,5 +1,5 @@\n a\n-b\n+X\n c\n d\n e\n"
+        );
+        // Wide context reaches `h`: marker after that context line, once.
+        assert_eq!(
+            hunk_body("f.txt", old, new, 10),
+            "@@ -1,8 +1,8 @@\n a\n-b\n+X\n c\n d\n e\n f\n g\n h\n\\ No newline at end of file\n"
+        );
+        // Hunk indices are re-based: the marker index refers to the hunk's
+        // own `lines`, not the whole diff.
+        let diff = FileDiff::new("f.txt", old, new);
+        let hunks = diff.hunks(10);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].missing_newline_at, vec![hunks[0].lines.len() - 1]);
+        assert!(diff.hunks(3)[0].missing_newline_at.is_empty());
+    }
+
+    #[test]
+    fn multiple_hunks_keep_their_count_and_only_the_last_can_carry_a_marker() {
+        let old = (1..=20)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new = old
+            .replace("line2\n", "change1\n")
+            .replace("line20", "change2");
+        let diff = FileDiff::new("f.txt", &old, &new);
+        let hunks = diff.hunks(3);
+        assert_eq!(hunks.len(), 2, "two far-apart edits stay two hunks");
+        assert!(hunks[0].missing_newline_at.is_empty());
+        assert_eq!(hunks[1].missing_newline_at.len(), 2);
+        let rendered = diff.to_unified();
+        assert_eq!(rendered.matches("\n@@ ").count(), 2);
+        assert!(rendered.ends_with(
+            "-line20\n\\ No newline at end of file\n+change2\n\\ No newline at end of file\n"
+        ));
+    }
+
+    #[test]
+    fn added_and_deleted_unterminated_files_are_marked() {
+        // (Empty ranges print `-1,0`/`+1,0` where git prints `0,0`; the
+        // header numbering is a separate, applicator-tolerated concern and
+        // is pinned here only so the marker placement is compared exactly.)
+        assert_eq!(
+            hunk_body("new.txt", "", "hello\nworld", 3),
+            "@@ -1,0 +1,2 @@\n+hello\n+world\n\\ No newline at end of file\n"
+        );
+        assert_eq!(
+            hunk_body("gone.txt", "hello\nworld", "", 3),
+            "@@ -1,2 +1,0 @@\n-hello\n-world\n\\ No newline at end of file\n"
+        );
+        // Terminated content stays marker-free.
+        assert_eq!(
+            hunk_body("new.txt", "", "hello\nworld\n", 3),
+            "@@ -1,0 +1,2 @@\n+hello\n+world\n"
+        );
+    }
+
+    #[test]
+    fn crlf_content_keeps_its_carriage_returns_and_marks_the_missing_lf() {
+        assert_eq!(
+            hunk_body("f.txt", "a\r\nb\r\nc", "a\r\nB\r\nc", 3),
+            "@@ -1,3 +1,3 @@\n a\r\n-b\r\n+B\r\n c\n\\ No newline at end of file\n"
+        );
+        assert_eq!(
+            hunk_body("f.txt", "a\r\nb", "a\r\nb\r\n", 3),
+            "@@ -1,2 +1,2 @@\n a\r\n-b\n\\ No newline at end of file\n+b\r\n"
+        );
+    }
+
+    #[test]
+    fn lone_carriage_return_is_content_not_a_line_terminator() {
+        // git sees `a\rb` as one line; so must the patch, or it cannot apply.
+        let diff = FileDiff::new("f.txt", "a\rb", "a\rB");
+        assert_eq!(
+            diff.lines,
+            vec![
+                DiffLine::Removed("a\rb".to_string()),
+                DiffLine::Added("a\rB".to_string())
+            ]
+        );
+        assert_eq!(
+            hunk_body("f.txt", "a\rb", "a\rB", 3),
+            "@@ -1,1 +1,1 @@\n-a\rb\n\\ No newline at end of file\n+a\rB\n\\ No newline at end of file\n"
+        );
+        // A side ending in `c\r` has no LF: it must be marked, not silently
+        // given one.
+        assert_eq!(
+            hunk_body("f.txt", "a\nc\r", "a\nc\r\n", 3),
+            "@@ -1,2 +1,2 @@\n a\n-c\r\n\\ No newline at end of file\n+c\r\n"
+        );
+        // Mid-file lone `\r` stays inside its line on both sides.
+        assert!(!FileDiff::new("f.txt", "x\ry\nz\n", "x\ry\nz\n").has_changes);
+    }
+
+    #[test]
+    fn split_lines_keep_newline_splits_on_lf_only() {
+        assert_eq!(split_lines_keep_newline(""), Vec::<&str>::new());
+        assert_eq!(split_lines_keep_newline("\n"), vec!["\n"]);
+        assert_eq!(split_lines_keep_newline("a"), vec!["a"]);
+        assert_eq!(split_lines_keep_newline("a\nb"), vec!["a\n", "b"]);
+        assert_eq!(
+            split_lines_keep_newline("a\r\nb\r\n"),
+            vec!["a\r\n", "b\r\n"]
+        );
+        assert_eq!(split_lines_keep_newline("a\rb\n"), vec!["a\rb\n"]);
+        assert_eq!(split_lines_keep_newline("a\n\n"), vec!["a\n", "\n"]);
+    }
+
+    #[test]
+    fn terminated_content_never_carries_a_marker() {
+        for (old, new) in [
+            ("a\nb\nc\n", "a\nB\nc\n"),
+            ("", "\n"),
+            ("\n", ""),
+            ("a\n\n", "a\n"),
+        ] {
+            let diff = FileDiff::new("f.txt", old, new);
+            assert!(diff.missing_newline_at.is_empty(), "{old:?} -> {new:?}");
+            assert!(!diff.to_unified().contains(NO_NEWLINE_MARKER));
+        }
+    }
+
+    #[test]
+    fn hunk_unified_lines_match_the_unified_string() {
+        let diff = FileDiff::new("f.txt", "a\nb\nc", "a\nB\nc\nd");
+        let mut from_hunks = String::from("diff --oak a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n");
+        for hunk in diff.hunks(3) {
+            for line in hunk.unified_lines() {
+                from_hunks.push_str(&line);
+                from_hunks.push('\n');
+            }
+        }
+        assert_eq!(from_hunks, diff.to_unified());
     }
 
     #[test]

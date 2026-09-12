@@ -4014,18 +4014,10 @@ fn render_change_lines_from_store_with_overlay(
     lines.push(format!("diff --oak a/{path} b/{}", change.path));
     lines.push(format!("--- a/{path}"));
     lines.push(format!("+++ b/{}", change.path));
+    // Shared hunk-body renderer: header, prefixed lines and the
+    // `\ No newline at end of file` marker, identical to `oak diff --print`.
     for hunk in diff.hunks(context) {
-        lines.push(format!(
-            "@@ -{},{} +{},{} @@",
-            hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
-        ));
-        for line in hunk.lines {
-            match line {
-                DiffLine::Context(s) => lines.push(format!(" {s}")),
-                DiffLine::Added(s) => lines.push(format!("+{s}")),
-                DiffLine::Removed(s) => lines.push(format!("-{s}")),
-            }
-        }
+        lines.extend(hunk.unified_lines());
     }
     Ok(Some(lines))
 }

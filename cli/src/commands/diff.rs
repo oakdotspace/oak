@@ -20,8 +20,10 @@ use crate::output;
 /// worktree; it only needs committed pre-image blobs from the object store.
 /// Status, diff, and commit must still agree on *which* files changed. In
 /// particular, diff must never silently omit a path just because it can't render
-/// a textual hunk for it (binary files, a trailing-newline-only change, a pure
-/// mode change): it emits a "differ" notice instead. (It used to gate every file
+/// a textual hunk for it (binary files, a pure mode change, bytes that decode
+/// lossily to identical text): it emits a "differ" notice instead. (A
+/// trailing-newline-only change *does* render, as a marked replace of the
+/// final line.) (It used to gate every file
 /// on `FileDiff::has_changes`, which dropped binary edits that status/commit
 /// still counted.)
 ///
@@ -1037,8 +1039,10 @@ pub(crate) fn print_formatted(formatted: &str) {
         // Fall through to direct output if pager fails to spawn
     }
 
-    // Non-TTY or pager failed: print directly
-    for line in formatted.lines() {
+    // Non-TTY or pager failed: print directly. Split on `\n` only so CRLF
+    // content keeps its `\r` (`str::lines` would strip it, and the printed
+    // patch would no longer apply to the file it describes).
+    for line in formatted.split_terminator('\n') {
         output::print_line(line);
     }
 }
@@ -1079,7 +1083,8 @@ fn print_changes(
             worktree_blobs,
             options,
         )?;
-        for line in block.lines() {
+        // `split_terminator`, not `lines`: keep the `\r` of CRLF content.
+        for line in block.split_terminator('\n') {
             output::print_line(line);
         }
         output::print_line("");
@@ -1172,7 +1177,16 @@ fn render_change_with_options(
         worktree_blobs,
         options,
     )? {
-        block.push_str(&output::format_diff_line(&line));
+        // Keep a CRLF line's `\r` outside the colour wrap, as git does:
+        // `\r` followed by a reset code renders as a visible `^M` in
+        // `less -R`, while `\r\n` does not. Bytes are identical when colour
+        // is off, so piped patches are unaffected.
+        let (body, cr) = match line.strip_suffix('\r') {
+            Some(body) => (body, "\r"),
+            None => (line.as_str(), ""),
+        };
+        block.push_str(&output::format_diff_line(body));
+        block.push_str(cr);
         block.push('\n');
     }
     Ok(block)
@@ -1387,9 +1401,9 @@ pub(crate) fn render_change_lines_from_snapshot(
 /// Compute the raw (uncolored) diff block lines for one change — the single
 /// source of truth for *what* a change's diff looks like. The first line is
 /// always the `diff --oak a/<path> b/<path>` header so the path is never
-/// dropped, even when there's no textual hunk (binary, pure rename, mode-only,
-/// trailing-newline-only). [`render_change`] colorizes these for `--print`; the
-/// TUI in [`build_entries`] styles them per-line for the browser.
+/// dropped, even when there's no textual hunk (binary, pure rename, mode-only).
+/// [`render_change`] colorizes these for `--print`; the TUI in
+/// [`build_entries`] styles them per-line for the browser.
 fn render_change_lines_with_options(
     repo: &dyn Repository,
     work_tree: &Path,
@@ -1441,23 +1455,27 @@ fn render_change_lines_with_options(
     let old_str = String::from_utf8_lossy(&old_bytes);
     let new_str = String::from_utf8_lossy(&new_bytes);
     let diff = FileDiff::new(path, &old_str, &new_str);
-    let unified = diff.to_unified_with_context(options.context);
 
-    if !unified.is_empty() {
-        // Insert the rename/mode header right after the `diff --oak` line.
-        for line in unified.lines() {
-            lines.push(line.to_string());
-            if line.starts_with("diff --oak") {
-                for h in rename_header.iter().chain(mode_header.iter()) {
-                    lines.extend(h.lines().map(str::to_string));
-                }
-            }
+    if diff.has_changes {
+        // Same shape as `FileDiff::to_unified_with_context`, taken straight
+        // from the hunks (no render-then-resplit): the `diff --oak` header,
+        // rename/mode headers, `---`/`+++`, then each hunk through the one
+        // shared body renderer so prefixes and the no-newline marker cannot
+        // drift between surfaces. Line bytes (including any `\r`) are intact.
+        lines.push(format!("diff --oak a/{path} b/{path}"));
+        for h in rename_header.iter().chain(mode_header.iter()) {
+            lines.extend(h.lines().map(str::to_string));
+        }
+        lines.push(format!("--- a/{path}"));
+        lines.push(format!("+++ b/{path}"));
+        for hunk in diff.hunks(options.context) {
+            lines.extend(hunk.unified_lines());
         }
     } else {
         // No textual hunk: a pure rename, a mode-only change, or a byte-level
-        // change the line differ can't represent (e.g. a trailing-newline
-        // difference). The blob hash still differs, so emit the header — never
-        // drop the path.
+        // change the line differ can't represent (e.g. distinct invalid UTF-8
+        // sequences that decode lossily to the same text). The blob hash
+        // still differs, so emit the header — never drop the path.
         lines.push(format!("diff --oak a/{path} b/{path}"));
         if let Some(h) = &rename_header {
             lines.extend(h.lines().map(str::to_string));
@@ -1503,35 +1521,44 @@ fn compute_line_emphasis(lines: &[String]) -> Vec<Vec<std::ops::Range<usize>>> {
     }
     let is_removed = |i: usize| hunk_starts[i] && lines[i].starts_with('-');
     let is_added = |i: usize| hunk_starts[i] && lines[i].starts_with('+');
+    // `\ No newline at end of file` is metadata about the line before it,
+    // not a line of its own: it must not split a removed run from the added
+    // run that follows, or the final line of a file would lose its emphasis.
+    // (Content lines always carry a ` `/`-`/`+` prefix, so a bare marker
+    // string can only be the marker itself.)
+    let is_marker = |i: usize| lines[i] == oak_core::diff::NO_NEWLINE_MARKER;
     let mut i = 0;
     while i < lines.len() {
         if !is_removed(i) {
             i += 1;
             continue;
         }
-        let removed_start = i;
-        while i < lines.len() && is_removed(i) {
+        let mut removed = Vec::new();
+        while i < lines.len() && (is_removed(i) || is_marker(i)) {
+            if is_removed(i) {
+                removed.push(i);
+            }
             i += 1;
         }
-        let added_start = i;
-        while i < lines.len() && is_added(i) {
+        let mut added = Vec::new();
+        while i < lines.len() && (is_added(i) || is_marker(i)) {
+            if is_added(i) {
+                added.push(i);
+            }
             i += 1;
         }
-        let pairs = (added_start - removed_start)
-            .min(i - added_start)
-            .min(MAX_INLINE_PAIRS);
-        for k in 0..pairs {
-            let old_line = &lines[removed_start + k];
-            let new_line = &lines[added_start + k];
+        for (&old_index, &new_index) in removed.iter().zip(&added).take(MAX_INLINE_PAIRS) {
+            let old_line = &lines[old_index];
+            let new_line = &lines[new_index];
             if let Some((old_ranges, new_ranges)) =
                 oak_core::inline_diff_ranges(&old_line[1..], &new_line[1..])
             {
                 // Shift past the +/- prefix byte.
-                emphasis[removed_start + k] = old_ranges
+                emphasis[old_index] = old_ranges
                     .into_iter()
                     .map(|r| r.start + 1..r.end + 1)
                     .collect();
-                emphasis[added_start + k] = new_ranges
+                emphasis[new_index] = new_ranges
                     .into_iter()
                     .map(|r| r.start + 1..r.end + 1)
                     .collect();
@@ -2481,6 +2508,71 @@ mod tests {
                 .unwrap()[0]
                 .contains("+1 -1")
         );
+    }
+
+    /// Rendering must hand the applicator every byte of the line: CRLF
+    /// content keeps its `\r`, and an unterminated final line is followed
+    /// by the marker (fb521). Pre-fix, `str::lines` ate the `\r`.
+    #[test]
+    fn rendered_lines_keep_carriage_returns_and_mark_missing_final_newline() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let old = b"a\r\nb\r\nc".to_vec();
+        let new = b"a\r\nB\r\nc".to_vec();
+        let mut change = change("f.txt", None);
+        change.old_blob_hash = Some(repo.put_blob(old).unwrap());
+        let new_hash = oak_core::hash_bytes(&new);
+        change.new_blob_hash = Some(new_hash.clone());
+        let mut blobs = HashMap::new();
+        blobs.insert(new_hash, new);
+        let lines = render_change_lines_from_snapshot(
+            &repo,
+            &HashMap::new(),
+            &change,
+            &blobs,
+            oak_core::DEFAULT_CONTEXT_LINES,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "diff --oak a/f.txt b/f.txt",
+                "--- a/f.txt",
+                "+++ b/f.txt",
+                "@@ -1,3 +1,3 @@",
+                " a\r",
+                "-b\r",
+                "+B\r",
+                " c",
+                oak_core::diff::NO_NEWLINE_MARKER,
+            ]
+        );
+    }
+
+    /// The marker sits between a removed run and its added run when the
+    /// old final line changes; `--word-diff` must still pair those lines.
+    #[test]
+    fn word_diff_pairs_across_the_no_newline_marker() {
+        let mut lines: Vec<String> = [
+            "diff --oak a/f.txt b/f.txt",
+            "--- a/f.txt",
+            "+++ b/f.txt",
+            "@@ -1,2 +1,2 @@",
+            " a",
+            "-the quick brown fox",
+            oak_core::diff::NO_NEWLINE_MARKER,
+            "+the quick red fox",
+            oak_core::diff::NO_NEWLINE_MARKER,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        apply_word_diff_markers(&mut lines);
+        assert_eq!(lines[5], "-the quick [-brown-] fox");
+        assert_eq!(lines[6], oak_core::diff::NO_NEWLINE_MARKER);
+        assert_eq!(lines[7], "+the quick {+red+} fox");
+        assert_eq!(lines[8], oak_core::diff::NO_NEWLINE_MARKER);
     }
 
     #[test]
