@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use oak_core::{Branch, MetadataKey, Repository, SqliteRepository};
+use oak_core::{Branch, Hash, MetadataKey, Repository, SqliteRepository};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -745,6 +745,13 @@ async fn ci_rerun_preserves_every_id_without_claiming_requested_commit_was_verif
     assert_eq!(value["requested_commit"], "aabbcc");
     assert_eq!(value["requested_commit_confirmed"], false);
     assert!(!output.contains("logs 0"));
+    assert_eq!(
+        value["recommended_next_commands"],
+        serde_json::json!([
+            "oak ci wait 910 911 --json --timeout 0",
+            "oak ci wait 910 911 --json"
+        ])
+    );
 }
 
 #[tokio::test]
@@ -1308,7 +1315,657 @@ async fn ci_status_json_names_state_and_next_commands() {
     assert_eq!(v["branch"], "tester-ci");
     assert_eq!(v["commit"], head);
     assert_eq!(v["run"]["id"], 171);
-    assert_eq!(v["recommended_next_commands"][0], "oak merge");
+    assert_eq!(v["subject"], "current_head");
+    assert_eq!(v["checkout_branch"], "tester-ci");
+    assert_eq!(v["checkout_head"], head);
+    assert_eq!(v["checkout_matches_observed"], true);
+    assert_eq!(
+        v["recommended_next_commands"],
+        serde_json::json!(["oak merge"])
+    );
+}
+
+/// Exact-run status binds its report to the requested run, which can be
+/// another branch or an older head of the current one. A successful run there
+/// is an observation about that subject: bare `oak merge` acts on the current
+/// checkout, so it must not be the recommended next action. The current-head
+/// contract (run at the checkout head → `oak merge`) is unchanged.
+#[tokio::test(flavor = "current_thread")]
+async fn ci_status_exact_run_success_binds_merge_advice_to_checkout_identity() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    let (_repo, head) = fixture_repo(temp.path(), &server.uri());
+    let other_commit = "b".repeat(64);
+    let older_commit = "a".repeat(64);
+    for (id, branch, commit) in [
+        (501, "other-branch", other_commit.as_str()),
+        (502, "tester-ci", older_commit.as_str()),
+        (503, "tester-ci", head.as_str()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/oak/oak/ci/runs/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+                id,
+                branch,
+                commit,
+                "completed",
+                Some("success"),
+            )))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // Wrong branch: read-only follow-up bound to the observed branch.
+    oak_cli::output::begin_capture();
+    let code = oak_cli::commands::ci::status_with_run(temp.path(), true, Some(501), None)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(oak_cli::output::end_capture().trim()).unwrap();
+    assert_eq!(code, 0, "CI success exit code is preserved");
+    assert_eq!(v["state"], "success");
+    assert_eq!(v["subject"], "exact_run");
+    assert_eq!(v["branch"], "other-branch");
+    assert_eq!(v["commit"], other_commit);
+    assert_eq!(v["checkout_branch"], "tester-ci");
+    assert_eq!(v["checkout_head"], head);
+    assert_eq!(v["checkout_matches_observed"], false);
+    assert_eq!(
+        v["recommended_next_commands"],
+        serde_json::json!(["oak branch show other-branch --remote --json"])
+    );
+
+    // Same branch, older head (the checkout advanced): the checkout's own gate
+    // is the next validated observation, not a merge.
+    oak_cli::output::begin_capture();
+    let code = oak_cli::commands::ci::status_with_run(
+        temp.path(),
+        true,
+        Some(502),
+        Some(older_commit.as_str()),
+    )
+    .await
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(oak_cli::output::end_capture().trim()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(v["state"], "success");
+    assert_eq!(v["commit"], older_commit);
+    assert_eq!(v["checkout_matches_observed"], false);
+    assert_eq!(
+        v["recommended_next_commands"],
+        serde_json::json!(["oak ci status --json"])
+    );
+
+    // Exact run at the checkout's own branch and head: identity positively
+    // established, merge advice preserved.
+    oak_cli::output::begin_capture();
+    let code = oak_cli::commands::ci::status_with_run(temp.path(), true, Some(503), Some(&head))
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(oak_cli::output::end_capture().trim()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(v["subject"], "exact_run");
+    assert_eq!(v["checkout_matches_observed"], true);
+    assert_eq!(
+        v["recommended_next_commands"],
+        serde_json::json!(["oak merge"])
+    );
+
+    // Text mode: the mismatch is named and no "merge is unblocked" claim is made.
+    for (id, expected_next) in [
+        (501, "`oak branch show other-branch --remote --json`"),
+        (502, "`oak ci status`"),
+    ] {
+        oak_cli::output::begin_capture();
+        let code = oak_cli::commands::ci::status_with_run(temp.path(), false, Some(id), None)
+            .await
+            .unwrap();
+        let captured = oak_cli::output::end_capture();
+        assert_eq!(code, 0);
+        assert!(captured.contains(&format!("#{id}")), "got: {captured}");
+        assert!(
+            !captured.contains("`oak merge` is unblocked"),
+            "got: {captured}"
+        );
+        assert!(
+            captured.contains("tester-ci@"),
+            "names the checkout: {captured}"
+        );
+        assert!(captured.contains(expected_next), "got: {captured}");
+    }
+    oak_cli::output::begin_capture();
+    oak_cli::commands::ci::status_with_run(temp.path(), false, Some(503), None)
+        .await
+        .unwrap();
+    let captured = oak_cli::output::end_capture();
+    assert!(
+        captured.contains("`oak merge` is unblocked"),
+        "got: {captured}"
+    );
+}
+
+/// A server-reported branch name is never interpolated raw into advice: the
+/// shared reconciliation builder shell-quotes anything that is not a plain
+/// token (empty, whitespace, flag-shaped, path separators, and shell
+/// metacharacters such as `;`, `$(`, backticks, pipes, and quotes), and the
+/// command always carries `--remote --json`, which this binary requires.
+#[tokio::test(flavor = "current_thread")]
+async fn ci_status_exact_run_never_interpolates_unsafe_branch_names() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    fixture_repo(temp.path(), &server.uri());
+    let other_commit = "b".repeat(64);
+    let cases: [(u64, &str, &str); 9] = [
+        (608, "", "oak status --json"),
+        (
+            609,
+            "feature with space",
+            "oak branch show --remote --json -- 'feature with space'",
+        ),
+        (
+            610,
+            "--force",
+            "oak branch show --remote --json -- '--force'",
+        ),
+        (611, "a/b", "oak branch show --remote --json -- 'a/b'"),
+        (
+            612,
+            "x;echo${IFS}pwned|sh",
+            "oak branch show --remote --json -- 'x;echo${IFS}pwned|sh'",
+        ),
+        (613, "$(id)", "oak branch show --remote --json -- '$(id)'"),
+        (614, "`id`", "oak branch show --remote --json -- '`id`'"),
+        (615, "it's", r"oak branch show --remote --json -- 'it'\''s'"),
+        (616, "main", "oak branch show main --remote --json"),
+    ];
+    for (id, branch, expected) in cases {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/oak/oak/ci/runs/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+                id,
+                branch,
+                &other_commit,
+                "completed",
+                Some("success"),
+            )))
+            .mount(&server)
+            .await;
+        for json in [true, false] {
+            oak_cli::output::begin_capture();
+            let code = oak_cli::commands::ci::status_with_run(temp.path(), json, Some(id), None)
+                .await
+                .unwrap();
+            let captured = oak_cli::output::end_capture();
+            assert_eq!(code, 0);
+            if json {
+                let v: serde_json::Value = serde_json::from_str(captured.trim()).unwrap();
+                assert_eq!(v["checkout_matches_observed"], false);
+                assert_eq!(
+                    v["recommended_next_commands"],
+                    serde_json::json!([expected]),
+                    "branch {branch:?}"
+                );
+            } else {
+                // Text mode drops --json from the checkout-status forms only;
+                // branch-show advice keeps it because the command requires it.
+                let text_expected = if expected.starts_with("oak status") {
+                    expected.trim_end_matches(" --json")
+                } else {
+                    expected
+                };
+                assert!(
+                    captured.contains(&format!("`{text_expected}`")),
+                    "branch {branch:?}: {captured}"
+                );
+                assert!(!captured.contains("`oak merge` is unblocked"), "{captured}");
+            }
+            if branch != "main" && !branch.is_empty() {
+                assert!(
+                    !captured.contains(&format!("show {branch} --remote")),
+                    "raw interpolation for {branch:?}: {captured}"
+                );
+            }
+            if branch.is_empty() && !json {
+                assert!(captured.contains("Could not confirm"), "{captured}");
+            }
+        }
+    }
+}
+
+/// Exact-run failure/running advice stays bound to the run id regardless of
+/// checkout identity: diagnostics are not dropped by the merge-advice fence.
+#[tokio::test(flavor = "current_thread")]
+async fn ci_status_exact_run_failure_and_running_keep_run_bound_diagnostics() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    fixture_repo(temp.path(), &server.uri());
+    let other_commit = "b".repeat(64);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/504"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+            504,
+            "other-branch",
+            &other_commit,
+            "completed",
+            Some("failure"),
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/505"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+            505,
+            "other-branch",
+            &other_commit,
+            "running",
+            None,
+        )))
+        .mount(&server)
+        .await;
+
+    oak_cli::output::begin_capture();
+    let code = oak_cli::commands::ci::status_with_run(temp.path(), true, Some(504), None)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(oak_cli::output::end_capture().trim()).unwrap();
+    assert_eq!(code, 1);
+    assert_eq!(v["checkout_matches_observed"], false);
+    assert_eq!(
+        v["recommended_next_commands"],
+        serde_json::json!(["oak ci logs 504", "oak ci rerun 504"])
+    );
+
+    oak_cli::output::begin_capture();
+    let code = oak_cli::commands::ci::status_with_run(temp.path(), true, Some(505), None)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(oak_cli::output::end_capture().trim()).unwrap();
+    assert_eq!(code, 3);
+    assert_eq!(
+        v["recommended_next_commands"],
+        serde_json::json!([
+            format!("oak ci wait 505 --commit {other_commit} --json"),
+            "oak ci logs 505"
+        ])
+    );
+}
+
+/// Rerun receipts advise read-only observation of exactly the returned ids.
+/// A confirmed receipt with a full hash gets one commit-fenced summary wait.
+/// Anything unconfirmed, or confirmed with a short legacy hash, gets a
+/// one-shot probe (immediate, non-blocking inspection) then a plain wait —
+/// never `--summary`, which fails closed on runs without a full hash — and
+/// never branch-latest status, eager logs, or another dispatch.
+#[tokio::test(flavor = "current_thread")]
+async fn ci_rerun_advises_exact_waits_and_summary_only_for_confirmed_full_hashes() {
+    let full_commit = "c".repeat(64);
+    let short_commit = "abcd1234";
+    let many_ids: Vec<u64> = (900..911).collect();
+    let many = many_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cases: Vec<(&str, serde_json::Value, bool, Vec<String>)> = vec![
+        (
+            full_commit.as_str(),
+            serde_json::json!({"run_ids": [910, 911]}),
+            false,
+            vec![
+                "oak ci wait 910 911 --json --timeout 0".to_string(),
+                "oak ci wait 910 911 --json".to_string(),
+            ],
+        ),
+        (
+            full_commit.as_str(),
+            serde_json::json!({"id": 912, "branch": "tester-ci", "commit_hash": full_commit,
+                "workflow_name": "ci", "event": "manual", "status": "queued"}),
+            true,
+            vec![format!(
+                "oak ci wait 912 --commit {full_commit} --json --summary"
+            )],
+        ),
+        (
+            short_commit,
+            serde_json::json!({"id": 914, "branch": "tester-ci", "commit_hash": short_commit,
+                "workflow_name": "ci", "event": "manual", "status": "queued"}),
+            true,
+            vec![
+                "oak ci wait 914 --json --timeout 0".to_string(),
+                "oak ci wait 914 --json".to_string(),
+            ],
+        ),
+        (
+            full_commit.as_str(),
+            serde_json::json!({"run_ids": many_ids}),
+            false,
+            vec![
+                format!("oak ci wait {many} --json --timeout 0"),
+                format!("oak ci wait {many} --json"),
+            ],
+        ),
+    ];
+    for (source_commit, receipt, confirmed, expected) in cases {
+        let temp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::builder().start().await;
+        fixture_repo(temp.path(), &server.uri());
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/ci/runs/170"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+                170,
+                "tester-ci",
+                source_commit,
+                "completed",
+                Some("failure"),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/ci/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/ci/runs"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        oak_cli::output::begin_capture();
+        oak_cli::commands::ci::rerun(temp.path(), 170, true)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&oak_cli::output::end_capture()).unwrap();
+        assert_eq!(v["requested_commit_confirmed"], confirmed);
+        assert_eq!(v["recommended_next_commands"], serde_json::json!(expected));
+        let ids: Vec<u64> = v["run_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_u64().unwrap())
+            .collect();
+        for command in &expected {
+            let advised: Vec<u64> = command
+                .trim_start_matches("oak ci wait ")
+                .split(" --")
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(|w| w.parse().unwrap())
+                .collect();
+            assert_eq!(advised, ids, "every command names exactly the returned ids");
+        }
+
+        oak_cli::output::begin_capture();
+        oak_cli::commands::ci::rerun(temp.path(), 170, false)
+            .await
+            .unwrap();
+        let text = oak_cli::output::end_capture();
+        for command in &expected {
+            let text_command = command.replace(" --json", "").replace(" --summary", "");
+            assert!(
+                text.contains(&text_command),
+                "missing {text_command:?} in: {text}"
+            );
+        }
+        assert!(!text.contains("--summary"), "got: {text}");
+        assert!(!text.contains("oak ci status"), "got: {text}");
+        assert!(!text.contains("oak ci logs"), "got: {text}");
+    }
+}
+
+/// The identity fence in `oak ci wait` must be read when the decision is
+/// made, not snapshotted before a poll loop that can last half an hour: a
+/// checkout switch or commit during the wait must not leave a stale match
+/// that recommends merging something else.
+#[tokio::test(flavor = "current_thread")]
+async fn ci_wait_reads_checkout_identity_at_decision_time_not_before_polling() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    let (_repo, head) = fixture_repo(temp.path(), &server.uri());
+    // First poll: still running. Second poll: success at the original head.
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/678"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+            678,
+            "tester-ci",
+            &head,
+            "running",
+            None,
+        )))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/678"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+            678,
+            "tester-ci",
+            &head,
+            "completed",
+            Some("success"),
+        )))
+        .mount(&server)
+        .await;
+    // Between the two polls, another process commits on the same branch, so
+    // the checkout head advances past the run's commit.
+    let db = temp.path().join(".oak").join("oak.db");
+    let parent = Hash::from_hex(&head).unwrap();
+    let mutate = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let repo = SqliteRepository::open(&db).unwrap();
+        repo.put_commit_and_advance_refs(
+            "tester-ci".to_string(),
+            Some(parent),
+            None,
+            Vec::new(),
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            Vec::new(),
+        )
+        .unwrap()
+    });
+
+    oak_cli::output::begin_capture();
+    let exit = oak_cli::commands::ci::wait(
+        temp.path(),
+        &[678],
+        Some(&head),
+        std::time::Duration::from_secs(5),
+        true,
+    )
+    .await
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&oak_cli::output::end_capture()).unwrap();
+    let new_head = mutate.join().unwrap();
+    assert_ne!(new_head.to_string(), head, "the checkout head advanced");
+    assert_eq!(exit, 0);
+    assert_eq!(v["state"], "success");
+    assert_eq!(v["observations"][0]["observed_run_id"], 678);
+    assert_eq!(v["observations"][0]["observed_commit"], head);
+    // Same branch, older head: the checkout's own gate, never a merge.
+    assert_eq!(
+        v["recommended_next_commands"],
+        serde_json::json!(["oak ci status --json"]),
+        "identity must be read at decision time"
+    );
+}
+
+/// A server-reported commit hash that is not a full 64-hex hash is never
+/// interpolated into an advised `--commit` fence, in status running advice or
+/// rerun advice, and the advised command still parses.
+#[tokio::test(flavor = "current_thread")]
+async fn ci_advice_never_interpolates_malformed_commit_hashes() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    fixture_repo(temp.path(), &server.uri());
+    let hostile = "x;echo${IFS}pwned|sh";
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/620"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+            620,
+            "other-branch",
+            hostile,
+            "running",
+            None,
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/621"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+            621,
+            "tester-ci",
+            hostile,
+            "completed",
+            Some("failure"),
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/ci/runs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 622, "branch": "tester-ci", "commit_hash": hostile,
+            "workflow_name": "ci", "event": "manual", "status": "queued"
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    for json in [true, false] {
+        oak_cli::output::begin_capture();
+        let code = oak_cli::commands::ci::status_with_run(temp.path(), json, Some(620), None)
+            .await
+            .unwrap();
+        let captured = oak_cli::output::end_capture();
+        assert_eq!(code, 3);
+        assert!(!captured.contains("--commit"), "got: {captured}");
+        assert!(!captured.contains("pwned|sh`"), "got: {captured}");
+        if json {
+            let v: serde_json::Value = serde_json::from_str(captured.trim()).unwrap();
+            assert_eq!(v["recommended_next_commands"][0], "oak ci wait 620 --json");
+        } else {
+            assert!(captured.contains("`oak ci wait 620`"), "got: {captured}");
+        }
+
+        oak_cli::output::begin_capture();
+        oak_cli::commands::ci::rerun(temp.path(), 621, json)
+            .await
+            .unwrap();
+        let captured = oak_cli::output::end_capture();
+        assert!(!captured.contains("--commit"), "got: {captured}");
+        if json {
+            let v: serde_json::Value = serde_json::from_str(captured.trim()).unwrap();
+            assert_eq!(v["requested_commit_confirmed"], true);
+            assert_eq!(
+                v["recommended_next_commands"],
+                serde_json::json!([
+                    "oak ci wait 622 --json --timeout 0",
+                    "oak ci wait 622 --json"
+                ])
+            );
+        } else {
+            assert!(
+                captured.contains("oak ci wait 622 --timeout 0"),
+                "got: {captured}"
+            );
+        }
+    }
+}
+
+/// `oak ci wait` (legacy non-summary payload) has the same subject problem as
+/// exact-run status: the requested runs need not belong to the checkout head.
+#[tokio::test(flavor = "current_thread")]
+async fn ci_wait_success_recommends_merge_only_for_the_checkout_head() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    let (_repo, head) = fixture_repo(temp.path(), &server.uri());
+    let other_commit = "b".repeat(64);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/677"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+            677,
+            "main",
+            &other_commit,
+            "completed",
+            Some("success"),
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/678"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_json(
+            678,
+            "tester-ci",
+            &head,
+            "completed",
+            Some("success"),
+        )))
+        .mount(&server)
+        .await;
+
+    oak_cli::output::begin_capture();
+    let exit = oak_cli::commands::ci::wait(
+        temp.path(),
+        &[677],
+        Some(&other_commit),
+        std::time::Duration::from_secs(1),
+        true,
+    )
+    .await
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&oak_cli::output::end_capture()).unwrap();
+    assert_eq!(exit, 0);
+    assert_eq!(v["state"], "success");
+    assert_eq!(
+        v["recommended_next_commands"],
+        serde_json::json!(["oak branch show main --remote --json"])
+    );
+
+    oak_cli::output::begin_capture();
+    let exit = oak_cli::commands::ci::wait(
+        temp.path(),
+        &[678],
+        Some(&head),
+        std::time::Duration::from_secs(1),
+        true,
+    )
+    .await
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&oak_cli::output::end_capture()).unwrap();
+    assert_eq!(exit, 0);
+    assert_eq!(
+        v["recommended_next_commands"],
+        serde_json::json!(["oak merge"])
+    );
+
+    // Mixed subjects: one run at the head is not enough to advise a merge.
+    oak_cli::output::begin_capture();
+    let exit = oak_cli::commands::ci::wait(
+        temp.path(),
+        &[677, 678],
+        None,
+        std::time::Duration::from_secs(1),
+        true,
+    )
+    .await
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&oak_cli::output::end_capture()).unwrap();
+    assert_eq!(exit, 0);
+    let advised = v["recommended_next_commands"].as_array().unwrap();
+    assert!(
+        !advised.iter().any(|c| c == "oak merge"),
+        "got: {advised:?}"
+    );
+    assert!(advised.contains(&serde_json::json!("oak branch show main --remote --json")));
 }
 
 /// fb-30: the single-run endpoint may embed raw control characters (ANSI
@@ -1389,7 +2046,13 @@ async fn ci_rerun_dispatches_manual_run_and_reports_new_id() {
     let captured = oak_cli::output::end_capture();
 
     assert!(captured.contains("#171"), "got: {captured}");
-    assert!(captured.contains("oak ci logs 171"), "got: {captured}");
+    // Legacy id-only receipt with a short hash: exact-id wait, no fence, no
+    // summary (summary mode needs full hashes), no branch-latest status, no
+    // eager logs.
+    assert!(captured.contains("oak ci wait 171"), "got: {captured}");
+    assert!(!captured.contains("--commit"), "got: {captured}");
+    assert!(!captured.contains("oak ci status"), "got: {captured}");
+    assert!(!captured.contains("oak ci logs"), "got: {captured}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1433,7 +2096,13 @@ async fn ci_rerun_reports_id_from_hosted_run_ids_response() {
     let output: serde_json::Value = serde_json::from_str(&captured).unwrap();
 
     assert_eq!(output["run"]["id"], 677);
-    assert_eq!(output["recommended_next_commands"][1], "oak ci logs 677");
+    assert_eq!(
+        output["recommended_next_commands"],
+        serde_json::json!([
+            "oak ci wait 677 --json --timeout 0",
+            "oak ci wait 677 --json"
+        ])
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1853,7 +2522,7 @@ async fn ci_wait_timeout_bounds_network_and_preserves_the_head_fence() {
         .respond_with(
             ResponseTemplate::new(200)
                 .set_delay(std::time::Duration::from_millis(2200))
-                .set_body_json(run_json(677, "tester-ci", "target", "running", None)),
+                .set_body_json(run_json(677, "tester-ci", &"d".repeat(64), "running", None)),
         )
         .mount(&server)
         .await;
@@ -1863,7 +2532,7 @@ async fn ci_wait_timeout_bounds_network_and_preserves_the_head_fence() {
     let exit = oak_cli::commands::ci::wait(
         temp.path(),
         &[677],
-        Some("target"),
+        Some(&"d".repeat(64)),
         std::time::Duration::from_secs(1),
         true,
     )
@@ -1881,5 +2550,5 @@ async fn ci_wait_timeout_bounds_network_and_preserves_the_head_fence() {
     assert!(output["recommended_next_commands"][0]
         .as_str()
         .unwrap()
-        .contains("--commit target"));
+        .contains(&format!("--commit {}", "d".repeat(64))));
 }

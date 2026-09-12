@@ -52,6 +52,24 @@ Status and logs JSON include the canonical `run_url`. Exact-run status rejects
 a mismatched returned run identity or supplied commit; it reports the observed
 run's branch/commit, not the checkout's. `--commit` requires `--run`.
 
+Status JSON names its subject: `subject` is `current_head` (the checkout head
+the merge gate checks) or `exact_run` (the `--run` argument, which may be
+another branch or an older head). `checkout_branch`/`checkout_head` are the
+local checkout identity when it resolves, and `checkout_matches_observed` is
+true only when the observed branch and commit equal them. Bare `oak merge`
+acts on the current checkout, so success recommends it only when that flag is
+true. A successful run elsewhere is an observation about that run, not a merge
+prediction or authorization: success on an older head of the current branch
+recommends `oak ci status --json` (the checkout head's own gate); success on
+another branch recommends `oak branch show BRANCH --remote --json` (always
+with `--json`, which that command requires; a name that is not a plain token
+is shell-quoted after `--`, never interpolated raw); an unresolved checkout
+recommends `oak status --json`, as does a run the server reports without a
+branch. Text-mode status prints the same follow-ups
+and never claims `oak merge` is unblocked for a non-checkout subject. Failure
+and running advice stay bound to the run id in every case. The server gate
+still decides every merge; this flag is client-side identity, not approval.
+
 Log projections are opt-in: plain logs retains its full legacy payload.
 `--summary` omits logs, script bodies, and unknown fields; `--failed` selects
 failed/cancelled/timed-out steps and defaults to 64 KiB of total log text.
@@ -72,9 +90,16 @@ the byte budget. New retry logic must not infer safe retries from log filtering.
 timeout. It never dispatches or re-runs work. An absent requested run, a
 different returned run id, or a head mismatch fails closed as a server error
 (`6`). Its JSON names the requested run ids plus every observed run id and
-commit. Use `--timeout SECONDS` to bound all polling and response I/O; retry
-commands retain the supplied `--commit` fence. `--timeout 0` is a one-shot
-probe whose single request has a one-second I/O ceiling.
+commit. Legacy (non-summary) JSON success recommends `oak merge` only when
+every observed run is at the checkout's own branch and head, read at decision
+time (after the poll, not before it); otherwise it gives the same read-only
+follow-ups as exact-run status. Text-mode wait prints no next commands. On
+failure the plain payload names `oak ci logs ID`; the bounded
+`--failed --max-bytes` form is summary mode's advice. Use `--timeout SECONDS` to
+bound all polling and response I/O; retry commands retain the supplied
+`--commit` fence when it is a full 64-hex hash (no other value is ever
+echoed into an advised command). `--timeout 0` is a one-shot probe whose
+single request has a one-second I/O ceiling.
 
 For compact agent gates use `oak ci wait RUN_ID... --summary --json`.
 This opt-in projection preserves the legacy wait payload when omitted. Summary
@@ -128,6 +153,17 @@ returned run whose server-provided branch/commit match the request. Missing or
 invalid IDs fail with an uncertain-outcome error—never a fabricated run 0.
 Inspect `oak ci runs` before retrying a legacy request with an uncertain outcome.
 If the code is wrong, fix it and push; a new head gets a new run.
+
+The receipt's `recommended_next_commands` observe exactly the returned ids.
+When `requested_commit_confirmed` is true and the hash is a full 64 digits,
+the one follow-up is `oak ci wait ID --commit HASH --json --summary`. Otherwise
+(unconfirmed, multi-id, or a short legacy hash) it names a one-shot probe
+`oak ci wait ID... --json --timeout 0` for immediate inspection of what
+actually ran, then the same wait without `--timeout 0`; `--summary` is not
+advised there because it fails closed on runs that omit a full hash. It does
+not recommend branch-latest `oak ci status` (the checkout head may not be
+what was re-run), eager `oak ci logs` for runs that have only just been
+queued, or another dispatch.
 
 `oak ci cancel` is deliberately narrower than the server endpoint. It requires
 one explicit positive run ID and its full lowercase commit hash, reads that

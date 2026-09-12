@@ -828,7 +828,165 @@ struct StatusJson<'a> {
     run: Option<&'a CiRun>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run_url: Option<String>,
+    /// What `branch`/`commit` describe: "current_head" (the checkout head the
+    /// merge gate checks) or "exact_run" (the `--run` argument, whose subject
+    /// may be another branch or an older head).
+    subject: &'a str,
+    /// The current checkout's branch and head, when both resolve locally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkout_branch: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkout_head: Option<&'a str>,
+    /// True only when `branch`/`commit` equal the checkout's branch and head:
+    /// the subject a bare `oak merge` would act on. A successful run whose
+    /// subject differs is an observation about that subject, not merge advice
+    /// for the current checkout.
+    checkout_matches_observed: bool,
     recommended_next_commands: Vec<String>,
+}
+
+/// The current checkout's branch and head. Errors name the missing piece
+/// (no current branch / no commits) so current-head status keeps its
+/// existing failure contract.
+fn checkout_identity(repo: &dyn Repository) -> Result<(String, String)> {
+    let branch = repo
+        .get_current_branch_name()?
+        .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
+    let head = repo
+        .get_branch_head(&branch)?
+        .ok_or(OakError::NoCommits)?
+        .to_string();
+    Ok((branch, head))
+}
+
+/// Fresh checkout identity read from disk right now. `None` means the
+/// identity is not positively established (no branch, no commits, or the
+/// repository could not be reopened), so advice must not assume a bare
+/// `oak merge` acts on the observed subject; it renders as `oak status`. Advice that follows a long wait
+/// must call this at decision time, not reuse a snapshot from before the
+/// wait: another process may have committed or switched meanwhile.
+fn current_checkout_identity(path: &Path) -> Option<(String, String)> {
+    let ctx = crate::resolve::resolve(path).ok()?;
+    let repo = ctx.open().ok()?;
+    checkout_identity(repo.as_ref()).ok()
+}
+
+/// One read-only `oak ci wait` invocation over exact ids. Every recommended
+/// wait is built here so flag rules stay in one place. A `--commit` fence is
+/// emitted only for a full 64-hex hash: a server-reported or user-supplied
+/// value of any other shape is never interpolated into an advised command
+/// (a real fence can only ever equal a full hash anyway).
+fn wait_command(
+    run_ids: &[u64],
+    commit: Option<&str>,
+    json: bool,
+    summary: bool,
+    timeout: Option<u64>,
+) -> String {
+    let mut command = format!(
+        "oak ci wait {}",
+        run_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    if let Some(commit) = commit.filter(|commit| summary_commit_valid(commit)) {
+        command.push_str(&format!(" --commit {commit}"));
+    }
+    if json {
+        command.push_str(" --json");
+    }
+    if summary {
+        command.push_str(" --summary");
+    }
+    if let Some(timeout) = timeout {
+        command.push_str(&format!(" --timeout {timeout}"));
+    }
+    command
+}
+
+/// Whether an observed `(branch, commit)` is exactly the checkout subject.
+fn observed_is_checkout(checkout: Option<&(String, String)>, branch: &str, commit: &str) -> bool {
+    checkout.is_some_and(|(checkout_branch, checkout_head)| {
+        checkout_branch == branch && checkout_head.eq_ignore_ascii_case(commit)
+    })
+}
+
+/// Next actions after every observed run in `observed` concluded success.
+///
+/// Bare `oak merge` acts on the current checkout, so it is recommended only
+/// when every observed subject is exactly the checkout's branch and head.
+/// Otherwise the advice stays read-only and bound to what was observed: the
+/// checkout's own gate for an older head of the same branch, the remote
+/// branch record for another branch, or the checkout identity when it could
+/// not be established. CI success is never a merge prediction or
+/// authorization; the server gate still decides.
+fn success_advice(
+    checkout: Option<&(String, String)>,
+    observed: &[(&str, &str)],
+    json: bool,
+) -> Vec<String> {
+    if !observed.is_empty()
+        && observed
+            .iter()
+            .all(|(branch, commit)| observed_is_checkout(checkout, branch, commit))
+    {
+        return vec!["oak merge".to_string()];
+    }
+    let json_flag = if json { " --json" } else { "" };
+    let Some((checkout_branch, _)) = checkout else {
+        return vec![format!("oak status{json_flag}")];
+    };
+    let mut commands = Vec::new();
+    for (branch, _) in observed {
+        let command = if branch.is_empty() {
+            // A run without a branch cannot be bound to any subject.
+            format!("oak status{json_flag}")
+        } else if *branch == checkout_branch {
+            format!("oak ci status{json_flag}")
+        } else {
+            // `oak branch show --remote` requires --json on this binary, and
+            // the server-reported name is shell-quoted by the shared builder
+            // rather than interpolated raw.
+            super::push::publication_branch_reconciliation_command(branch)
+        };
+        if !commands.contains(&command) {
+            commands.push(command);
+        }
+    }
+    commands
+}
+
+/// Read-only follow-ups for a rerun receipt over the exact returned ids.
+/// A confirmed receipt (one run whose server-reported branch/commit match the
+/// request, with a full hash) gets a commit-fenced wait, in summary mode for
+/// JSON because every observed source hash is then known to be full-length.
+/// An unconfirmed receipt gets a one-shot probe first (immediate inspection
+/// of what actually ran, never blocking) and then a plain wait: summary mode
+/// would fail closed on legacy runs that omit the hash. Never branch-latest
+/// status, eager logs, or another dispatch.
+fn rerun_wait_advice(
+    run_ids: &[u64],
+    requested_commit: &str,
+    requested_commit_confirmed: bool,
+    json: bool,
+) -> Vec<String> {
+    let confirmed_full_hash = requested_commit_confirmed && summary_commit_valid(requested_commit);
+    if confirmed_full_hash {
+        return vec![wait_command(
+            run_ids,
+            Some(requested_commit),
+            json,
+            json,
+            None,
+        )];
+    }
+    let commit = requested_commit_confirmed.then_some(requested_commit);
+    vec![
+        wait_command(run_ids, commit, json, false, Some(0)),
+        wait_command(run_ids, commit, json, false, None),
+    ]
 }
 
 #[derive(Serialize)]
@@ -1021,13 +1179,13 @@ pub async fn trigger(
     let receipt = api
         .trigger_exact(&branch, expected_commit, key, workflow)
         .await?;
-    let ids = receipt
-        .run_ids
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let follow = format!("oak ci wait {ids} --commit {} --json", receipt.commit_hash);
+    let follow = wait_command(
+        &receipt.run_ids,
+        Some(&receipt.commit_hash),
+        true,
+        false,
+        None,
+    );
     if json {
         let mut value =
             serde_json::to_value(&receipt).map_err(|e| OakError::Server(e.to_string()))?;
@@ -1035,6 +1193,12 @@ pub async fn trigger(
         value["recommended_next_commands"] = serde_json::json!([follow]);
         output::print_json(&value)
     } else {
+        let ids = receipt
+            .run_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
         output::success(&format!(
             "{} CI runs {ids} at {}@{}",
             if receipt.replayed {
@@ -1125,16 +1289,21 @@ pub async fn status_with_run(
             "Exact CI status requires a positive run id".into(),
         ));
     }
-    if let Some(hash) = expected_commit {
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(OakError::Server(
-                "Expected CI commit must be a full 64-character hash".into(),
-            ));
-        }
+    if expected_commit.is_some_and(|hash| !summary_commit_valid(hash)) {
+        return Err(OakError::Server(
+            "Expected CI commit must be a full 64-character hash".into(),
+        ));
     }
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let api = CiClient::from_open_repo(repo.as_ref())?;
+    let identity = checkout_identity(repo.as_ref());
+    let checkout = identity.as_ref().ok().cloned();
+    let subject = if run_id.is_some() {
+        "exact_run"
+    } else {
+        "current_head"
+    };
     let (branch, head, run) = if let Some(id) = run_id {
         let mut run = api.get_run(id).await?;
         if run.id != id
@@ -1150,17 +1319,16 @@ pub async fn status_with_run(
         run.extra.clear();
         (run.branch.clone(), run.commit_hash.clone(), Some(run))
     } else {
-        let branch = repo
-            .get_current_branch_name()?
-            .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
-        let head = repo
-            .get_branch_head(&branch)?
-            .ok_or(OakError::NoCommits)?
-            .to_string();
+        let (branch, head) = identity?;
         let run = api.latest_run_for_commit(&head).await?;
         (branch, head, run)
     };
     let short = &head[..head.len().min(12)];
+    let checkout_matches_observed = observed_is_checkout(checkout.as_ref(), &branch, &head);
+    let (checkout_branch, checkout_head) = match &checkout {
+        Some((branch, head)) => (Some(branch.as_str()), Some(head.as_str())),
+        None => (None, None),
+    };
 
     let Some(run) = run else {
         if json {
@@ -1171,6 +1339,10 @@ pub async fn status_with_run(
                 state: "no_runs",
                 run: None,
                 run_url: None,
+                subject,
+                checkout_branch,
+                checkout_head,
+                checkout_matches_observed,
                 recommended_next_commands: vec!["oak push".to_string(), "oak ci runs".to_string()],
             })?;
         } else {
@@ -1182,15 +1354,16 @@ pub async fn status_with_run(
     };
 
     let state = run.gate_state();
+    let success_next = || success_advice(checkout.as_ref(), &[(&branch, &head)], json);
     if json {
         let recommended = match state {
-            CiGateState::Success => vec!["oak merge".to_string()],
+            CiGateState::Success => success_next(),
             CiGateState::Failure => vec![
                 format!("oak ci logs {}", run.id),
                 format!("oak ci rerun {}", run.id),
             ],
             CiGateState::Running => vec![
-                format!("oak ci wait {} --commit {head} --json", run.id),
+                wait_command(&[run.id], Some(&head), true, false, None),
                 format!("oak ci logs {}", run.id),
             ],
         };
@@ -1201,6 +1374,10 @@ pub async fn status_with_run(
             state: state.as_str(),
             run: Some(&run),
             run_url: Some(api.run_url(run.id)?),
+            subject,
+            checkout_branch,
+            checkout_head,
+            checkout_matches_observed,
             recommended_next_commands: recommended,
         })?;
         return Ok(state.exit_code());
@@ -1208,9 +1385,30 @@ pub async fn status_with_run(
 
     output::print_line(&run.summary_line());
     match state {
-        CiGateState::Success => {
+        CiGateState::Success if checkout_matches_observed => {
             output::success(&format!(
                 "CI passed for {branch}@{short} — `oak merge` is unblocked."
+            ));
+        }
+        CiGateState::Success => {
+            output::success(&format!(
+                "CI passed for {branch}@{short} (run #{}).",
+                run.id
+            ));
+            let claim = match &checkout {
+                Some((checkout_branch, checkout_head)) if !branch.is_empty() => format!(
+                    "This run is not the current checkout head (the current checkout is {checkout_branch}@{})",
+                    &checkout_head[..checkout_head.len().min(12)]
+                ),
+                _ => "Could not confirm this run is the current checkout head (the checkout or run subject could not be established)".to_string(),
+            };
+            output::warning(&format!(
+                "{claim}; it does not validate a bare `oak merge`. Next: {}.",
+                success_next()
+                    .iter()
+                    .map(|command| format!("`{command}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         CiGateState::Failure => {
@@ -1224,7 +1422,8 @@ pub async fn status_with_run(
         }
         CiGateState::Running => {
             output::info(&format!(
-                "CI is still running for {branch}@{short} — wait read-only with `oak ci wait {} --commit {head}`.", run.id
+                "CI is still running for {branch}@{short} — wait read-only with `{}`.",
+                wait_command(&[run.id], Some(&head), false, false, None)
             ));
         }
     }
@@ -1386,8 +1585,12 @@ pub async fn rerun(path: &Path, run_id: u64, json: bool) -> Result<()> {
     let requested_commit_confirmed = receipt.run_ids.len() == 1
         && new_run.branch == old.branch
         && new_run.commit_hash == old.commit_hash;
-    let mut recommended_next_commands = vec!["oak ci status".to_string()];
-    recommended_next_commands.extend(receipt.run_ids.iter().map(|id| format!("oak ci logs {id}")));
+    let recommended_next_commands = rerun_wait_advice(
+        &receipt.run_ids,
+        &old.commit_hash,
+        requested_commit_confirmed,
+        json,
+    );
 
     if json {
         return output::print_json(&RerunJson {
@@ -1565,8 +1768,19 @@ pub async fn wait_with_summary(
                 })
                 .collect();
             let recommended_next_commands = match state {
-                "success" if summary => Vec::new(),
-                "success" => vec!["oak merge".to_string()],
+                // Summary never advises a merge; plain text prints no advice.
+                "success" if summary || !json => Vec::new(),
+                // Read the checkout identity now, not before the poll loop:
+                // a commit or switch during the wait must not leave a stale
+                // match that recommends merging something else.
+                "success" => success_advice(
+                    current_checkout_identity(path).as_ref(),
+                    &observed
+                        .values()
+                        .map(|run| (run.branch.as_str(), run.commit_hash.as_str()))
+                        .collect::<Vec<_>>(),
+                    json,
+                ),
                 "failure" => observed
                     .values()
                     .filter(|run| run.gate_state() == CiGateState::Failure)
@@ -1578,26 +1792,13 @@ pub async fn wait_with_summary(
                         }
                     })
                     .collect(),
-                _ => {
-                    let mut command = format!(
-                        "oak ci wait {}",
-                        requested_run_ids
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    );
-                    if let Some(commit) = expected_commit {
-                        command.push_str(&format!(" --commit {commit}"));
-                    }
-                    if json {
-                        command.push_str(" --json");
-                    }
-                    if summary {
-                        command.push_str(" --summary");
-                    }
-                    vec![command]
-                }
+                _ => vec![wait_command(
+                    requested_run_ids,
+                    expected_commit,
+                    json,
+                    summary,
+                    None,
+                )],
             };
 
             if summary {
