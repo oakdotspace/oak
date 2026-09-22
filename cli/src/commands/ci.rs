@@ -41,7 +41,9 @@ pub const DEFAULT_RUNS_LIMIT: usize = 20;
 /// How many recent runs to scan when looking for the current head's run.
 /// CI dispatches at most a couple of runs per push, so the head's run is
 /// always near the top of the reverse-chronological list.
-const STATUS_SCAN_LIMIT: usize = 50;
+/// Also the `--limit` advised after `no_runs`, so the follow-up inspects at
+/// least as many runs as `status` already scanned.
+pub const STATUS_SCAN_LIMIT: usize = 50;
 
 const CI_MUTATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const CI_RECEIPT_MAX_BYTES: usize = 1024 * 1024;
@@ -1258,7 +1260,11 @@ pub async fn runs(path: &Path, limit: usize, json: bool) -> Result<()> {
     }
 
     if runs.is_empty() {
-        output::info("No CI runs yet — a push or merge dispatches the repo's workflows.");
+        // Empty recent list ≠ "push will dispatch": workflows may be absent,
+        // and push can be already-up-to-date with published:false.
+        output::info(
+            "No CI runs in this recent list (bounded; not full history). Absence here does not mean a push or merge will dispatch workflows.",
+        );
         return Ok(());
     }
     for run in &runs {
@@ -1343,11 +1349,17 @@ pub async fn status_with_run(
                 checkout_branch,
                 checkout_head,
                 checkout_matches_observed,
-                recommended_next_commands: vec!["oak push".to_string(), "oak ci runs".to_string()],
+                // Missing run ≠ unpublished work: `oak push` can be
+                // already-up-to-date with published:false and still not
+                // dispatch CI. Inspect at least as many recent runs as
+                // status already scanned (STATUS_SCAN_LIMIT).
+                recommended_next_commands: vec![format!(
+                    "oak ci runs --json --limit {STATUS_SCAN_LIMIT}"
+                )],
             })?;
         } else {
             output::warning(&format!(
-                "No CI runs found for {branch}@{short} — `oak push` dispatches CI; see recent runs with `oak ci runs`."
+                "No CI runs found for {branch}@{short} — list recent runs with `oak ci runs --json --limit {STATUS_SCAN_LIMIT}` (bounded recent list, not full history)."
             ));
         }
         return Ok(CiGateState::Failure.exit_code());

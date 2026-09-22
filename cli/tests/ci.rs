@@ -1204,6 +1204,36 @@ async fn ci_runs_lists_recent_runs() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn ci_runs_empty_text_does_not_promise_push_dispatches() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    fixture_repo(temp.path(), &server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::ci::runs(temp.path(), 20, false)
+        .await
+        .unwrap();
+    let text = oak_cli::output::end_capture();
+    assert!(
+        text.to_lowercase().contains("no ci runs") || text.contains("No CI runs"),
+        "mentions empty list: {text}"
+    );
+    assert!(
+        !text.contains("dispatches the repo")
+            && !text.contains("dispatches CI")
+            && !text.contains("a push or merge dispatches"),
+        "must not unconditionally promise push/merge dispatches workflows: {text}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn ci_status_exit_codes_track_the_merge_gate() {
     let temp = tempfile::TempDir::new().unwrap();
     let server = MockServer::builder().start().await;
@@ -1322,6 +1352,109 @@ async fn ci_status_json_names_state_and_next_commands() {
     assert_eq!(
         v["recommended_next_commands"],
         serde_json::json!(["oak merge"])
+    );
+}
+
+/// Missing run for the current head is not evidence that the branch is
+/// unpublished or that a repeat `oak push` will dispatch CI (`push` can be
+/// already-up-to-date with `published:false`). Advise a bounded read-only
+/// inspection first; do not recommend mutation or claim a recent-run list
+/// proves absence for all history.
+#[tokio::test(flavor = "current_thread")]
+async fn ci_status_no_runs_recommends_read_only_inspection_not_push() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    let (_repo, head) = fixture_repo(temp.path(), &server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    for mutation in [
+        "/api/oak/oak/ci/trigger",
+        "/api/oak/oak/ci/runs",
+        "/api/oak/oak/push",
+    ] {
+        Mock::given(method("POST"))
+            .and(path(mutation))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+
+    oak_cli::output::begin_capture();
+    let code = oak_cli::commands::ci::status(temp.path(), true)
+        .await
+        .unwrap();
+    let captured = oak_cli::output::end_capture();
+    assert_eq!(code, 1, "no_runs is exit 1: {captured}");
+    // Single JSON document (no trailing junk / multi-doc stream).
+    let v: serde_json::Value = serde_json::from_str(captured.trim()).unwrap();
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["state"], "no_runs");
+    assert_eq!(v["subject"], "current_head");
+    assert_eq!(v["branch"], "tester-ci");
+    assert_eq!(v["commit"], head);
+    assert!(
+        v.get("run").is_none(),
+        "no_runs omits run (skip_serializing_if); got {:?}",
+        v.get("run")
+    );
+    assert_eq!(v["checkout_branch"], "tester-ci");
+    assert_eq!(v["checkout_head"], head);
+    assert_eq!(v["checkout_matches_observed"], true);
+    let advised = v["recommended_next_commands"].as_array().unwrap();
+    assert!(
+        !advised.is_empty(),
+        "expected at least one recommendation: {advised:?}"
+    );
+    let expected = format!(
+        "oak ci runs --json --limit {}",
+        oak_cli::commands::ci::STATUS_SCAN_LIMIT
+    );
+    assert_eq!(
+        advised[0], expected,
+        "first advice must be bounded read-only inspection at status's scan depth"
+    );
+    for cmd in advised {
+        let s = cmd.as_str().unwrap();
+        assert!(
+            !s.contains("oak push")
+                && !s.contains("oak ci trigger")
+                && !s.contains("oak ci rerun")
+                && !s.contains("oak merge"),
+            "no_runs must not advise mutation: {s}"
+        );
+    }
+
+    oak_cli::output::begin_capture();
+    let code = oak_cli::commands::ci::status(temp.path(), false)
+        .await
+        .unwrap();
+    let text = oak_cli::output::end_capture();
+    assert_eq!(code, 1, "text no_runs exit 1: {text}");
+    assert!(text.contains("tester-ci@"), "names subject: {text}");
+    assert!(
+        text.contains("oak ci runs")
+            && text.contains("--limit")
+            && text.contains(&oak_cli::commands::ci::STATUS_SCAN_LIMIT.to_string()),
+        "mentions read-only runs list at status scan depth: {text}"
+    );
+    assert!(
+        !text.contains("dispatches CI") && !text.contains("`oak push`"),
+        "must not claim push will dispatch CI: {text}"
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        !requests.is_empty(),
+        "status should have listed runs read-only"
+    );
+    assert!(
+        requests.iter().all(|r| r.method == "GET"),
+        "no_runs status must not mutate: {requests:?}"
     );
 }
 
