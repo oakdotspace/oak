@@ -23,8 +23,8 @@ empty or control components. Tracked `.oak/workflows` files are supported;
 paths are looked up only in committed trees, never read from the filesystem.
 `--at` is required: `HEAD` resolves once
 inside a pinned read snapshot; an explicit revision must be 64 lowercase hex
-characters. Branch names, prefixes, remote repositories, Git backends and mounts
-are unsupported in this slice. No hydration or working-copy fallback occurs.
+characters. Branch names, prefixes, Git backends and mounts are unsupported
+locally; remote repositories use `--remote` (below). No hydration or working-copy fallback occurs.
 
 The metadata-only JSON binds the local repository root, resolved commit, root
 tree, containing tree, path, blob hash, file mode and declared/verified logical
@@ -42,6 +42,20 @@ ancestor-closure, and remote-durability exclusions for machine consumers.
 (e.g. database I/O). Only verified exits 0; reported non-verified evidence exits
 1. Usage/backend/open errors use the standard JSON error envelope/exit contract.
 No file content is emitted or exported.
+
+### oak file inspect --remote --at BRANCH|FULL_HASH PATH [--json] [--max-bytes N]
+
+Read one committed file from the configured remote without a clone or checkout.
+A branch name is pinned once from the remote branch list; a full 64-hex hash is
+used as-is (abbreviations are rejected). Only that commit's metadata is fetched,
+then the file's bytes come from the permission-checked raw route and are
+admitted only when they hash to the pinned manifest entry (cached verified
+bytes are reused). Local refs never change. Without `--json` it prints the exact
+bytes; `--json` binds `commit`, `head_source`, `blob`, `mode`, `status`
+(`verified`, `path_missing`, `not_a_file`, `access_denied`, `not_found`,
+`budget_exceeded`, `hash_mismatch`, `invalid_path`, `unavailable`), UTF-8
+`content` (or `content_omitted_reason: "binary"`) and an `acquisition` receipt.
+Only verified exits 0.
 
 The logical blob budget defaults to 16 MiB and accepts 1 byte through 256 MiB;
 stored blob bytes are capped at that budget plus 1 MiB. Trees are capped at
@@ -282,7 +296,11 @@ Print the current HEAD commit hash.
 ### oak branch [list|show|diff|review|triage|rename] [--json]
 - bare / `list` — list branches; `--show-current` prints the current name
 - `show NAME` — one branch
-- `diff NAME` — checkout-free diff summary
+- `diff NAME` — checkout-free diff summary; `--remote` pins the remote heads,
+  and with `--hunks` (or `--remote --print` for a plain unified patch) hydrates
+  only the returned files' bytes through the verified raw route (bounded,
+  hash-checked, ref-free). Per-file `patch_omitted_reason` says why a patch is
+  missing; `acquisition` reports requests/objects/bytes (zero when warm)
 - `review NAME` — checkout-free review evidence; `--merge-preview` adds local
   conflict prediction; `--remote` reviews the remote branch without switching
 - `triage` — batch analysis over many branches (`--against`, `--status`,

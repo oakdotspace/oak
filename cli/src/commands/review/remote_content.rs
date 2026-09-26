@@ -179,7 +179,9 @@ pub(super) async fn prepare(
             missing.push((Hash(hash.clone()), location));
         }
     }
+    budget.record_reused_objects(required.len() - missing.len());
     if missing.len() > 256 {
+        budget.record_exhaustion("object_count");
         return Ok(None);
     }
     let client = crate::http::api_client(); // no redirects or credential forwarding
@@ -241,38 +243,207 @@ async fn read_raw(
     hash: &Hash,
     budget: &mut ReviewPreparationBudget,
 ) -> Option<Vec<u8>> {
-    let url = raw_url(remote, head, path)?;
+    read_raw_verified(client, remote, head, path, hash, budget)
+        .await
+        .ok()
+}
+
+/// Why a verified raw read produced no bytes. Never carries response bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RawReadFailure {
+    /// The path cannot be expressed as a raw route without normalization.
+    InvalidPath,
+    /// The shared byte budget or deadline ran out.
+    Budget,
+    /// The server refused access (401/403).
+    Denied,
+    /// The server has no such commit/path (404).
+    NotFound,
+    /// Any other non-success status or transport failure.
+    Unavailable,
+    /// Bytes arrived but did not hash to the frozen manifest hash.
+    HashMismatch,
+}
+
+impl RawReadFailure {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidPath => "invalid_path",
+            Self::Budget => "budget_exhausted",
+            Self::Denied => "access_denied",
+            Self::NotFound => "not_found",
+            Self::Unavailable => "unavailable",
+            Self::HashMismatch => "hash_mismatch",
+        }
+    }
+}
+
+/// One bounded GET of `raw/{head}/{path}`, admitted only when the bytes hash
+/// to `hash` (taken from a frozen manifest, never from the response).
+pub(crate) async fn read_raw_verified(
+    client: &reqwest::Client,
+    remote: &RemoteIdentity,
+    head: &Hash,
+    path: &str,
+    hash: &Hash,
+    budget: &mut ReviewPreparationBudget,
+) -> std::result::Result<Vec<u8>, RawReadFailure> {
+    let url = raw_url(remote, head, path).ok_or(RawReadFailure::InvalidPath)?;
     let mut request = client.get(url);
     if let Some(token) = remote.token.as_deref() {
         request = request.bearer_auth(token);
     }
+    budget.record_raw_request();
     // Both response headers and every body frame share the original preparation
     // deadline. No retry, error-body reflection, or ordinary-fetch fallback.
-    let response = tokio::time::timeout(budget.remaining(), request.send())
-        .await
-        .ok()?
-        .ok()?;
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|n| n > budget.bytes_left as u64)
+    let response = match tokio::time::timeout(budget.remaining(), request.send()).await {
+        Ok(response) => response.map_err(|_| RawReadFailure::Unavailable)?,
+        Err(_) => {
+            budget.record_exhaustion("time");
+            return Err(RawReadFailure::Budget);
+        }
+    };
+    match response.status().as_u16() {
+        200..=299 => {}
+        401 | 403 => return Err(RawReadFailure::Denied),
+        404 => return Err(RawReadFailure::NotFound),
+        _ => return Err(RawReadFailure::Unavailable),
+    }
+    if response
+        .content_length()
+        .is_some_and(|n| n > budget.bytes_left as u64)
     {
-        return None;
+        budget.record_exhaustion("bytes");
+        return Err(RawReadFailure::Budget);
     }
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
-    while let Some(frame) = tokio::time::timeout(budget.remaining(), stream.next())
-        .await
-        .ok()?
-    {
-        let frame = frame.ok()?;
+    loop {
+        let Ok(next) = tokio::time::timeout(budget.remaining(), stream.next()).await else {
+            budget.record_exhaustion("time");
+            return Err(RawReadFailure::Budget);
+        };
+        let Some(frame) = next else {
+            break;
+        };
+        let frame = frame.map_err(|_| RawReadFailure::Unavailable)?;
         if frame.len() > budget.bytes_left {
-            return None;
+            budget.record_exhaustion("bytes");
+            return Err(RawReadFailure::Budget);
         }
         budget.bytes_left -= frame.len();
+        budget.record_downloaded_bytes(frame.len());
         bytes.extend_from_slice(&frame);
     }
-    (oak_core::hash_bytes(&bytes) == *hash).then_some(bytes)
+    if oak_core::hash_bytes(&bytes) != *hash {
+        return Err(RawReadFailure::HashMismatch);
+    }
+    budget.record_verified_object();
+    Ok(bytes)
+}
+
+/// Upper bound on raw reads one remote diff may issue; matches the review
+/// preparation's content cap.
+const MAX_DIFF_HYDRATION_OBJECTS: usize = 256;
+
+/// Per-file outcome of bounded remote diff hydration (fb-197).
+#[derive(Debug, Default)]
+pub(super) struct DiffHydration {
+    /// Display path -> why that file's bytes stayed unavailable
+    /// (`remote_content_budget` or `remote_content_unavailable`).
+    pub(super) unavailable: HashMap<String, &'static str>,
+    /// Objects already present locally (no request issued).
+    pub(super) reused_objects: usize,
+    /// Objects fetched and admitted after hash verification.
+    pub(super) downloaded_objects: usize,
+}
+
+/// One pinned side of a remote diff: an exact commit and its frozen manifest.
+pub(super) struct DiffSide<'a> {
+    pub(super) head: &'a Hash,
+    pub(super) manifest: &'a Manifest,
+}
+
+/// Hydrate the content of exactly the listed files from the pinned sides,
+/// through the same bounded, hash-verified, ref-free raw reads the remote
+/// review uses. Unlike review preparation this is per-file best effort: a
+/// file whose bytes cannot be acquired is reported, the others still render.
+/// `files` is `(display path, lookup paths)`, lookup paths covering renames.
+pub(super) async fn hydrate_diff_files(
+    repo: &dyn Repository,
+    remote: &RemoteIdentity,
+    sides: &[DiffSide<'_>],
+    files: &[(String, Vec<String>)],
+    budget: &mut ReviewPreparationBudget,
+) -> Result<DiffHydration> {
+    let mut outcome = DiffHydration::default();
+    let restricted = crate::commands::restricted::load_restricted_blobs(repo);
+    let lost = crate::commands::known_loss::load_known_lost_blobs(repo);
+    let client = crate::http::api_client(); // no redirects or credential forwarding
+    let mut settled: HashMap<Hash, Option<&'static str>> = HashMap::new();
+    let mut requests = 0usize;
+    for (display, lookups) in files {
+        let mut file_failure: Option<&'static str> = None;
+        for side in sides {
+            for lookup in lookups {
+                let Some(entry) = side.manifest.get(lookup) else {
+                    continue;
+                };
+                let hash = entry.blob_hash.clone();
+                let result = match settled.get(&hash) {
+                    Some(result) => *result,
+                    None => {
+                        let result = if repo.has_blob(&hash)?
+                            || oak_core::ensure_empty_blob(repo, &hash)?
+                        {
+                            outcome.reused_objects += 1;
+                            budget.record_reused_objects(1);
+                            None
+                        } else if restricted.contains(hash.as_str()) || lost.contains(hash.as_str())
+                        {
+                            // Markers never authorize a bypass read.
+                            Some(OMITTED_REMOTE_CONTENT_UNAVAILABLE)
+                        } else if requests >= MAX_DIFF_HYDRATION_OBJECTS {
+                            budget.record_exhaustion("object_count");
+                            Some(OMITTED_REMOTE_CONTENT_BUDGET)
+                        } else if budget.remaining().is_zero() {
+                            budget.record_exhaustion("time");
+                            Some(OMITTED_REMOTE_CONTENT_BUDGET)
+                        } else {
+                            requests += 1;
+                            match read_raw_verified(
+                                &client, remote, side.head, lookup, &hash, budget,
+                            )
+                            .await
+                            {
+                                Ok(bytes) => {
+                                    // Verified against the frozen manifest hash.
+                                    repo.put_blob(bytes)?;
+                                    outcome.downloaded_objects += 1;
+                                    None
+                                }
+                                Err(RawReadFailure::Budget) => Some(OMITTED_REMOTE_CONTENT_BUDGET),
+                                Err(_) => Some(OMITTED_REMOTE_CONTENT_UNAVAILABLE),
+                            }
+                        };
+                        settled.insert(hash, result);
+                        result
+                    }
+                };
+                // An unservable side dominates a budget miss: rerunning alone
+                // cannot fix it.
+                file_failure = match (file_failure, result) {
+                    (Some(OMITTED_REMOTE_CONTENT_UNAVAILABLE), _) => file_failure,
+                    (_, Some(reason)) => Some(reason),
+                    (current, None) => current,
+                };
+            }
+        }
+        if let Some(reason) = file_failure {
+            outcome.unavailable.insert(display.clone(), reason);
+        }
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

@@ -43,7 +43,7 @@ fn shared_client() -> reqwest::Client {
 
 use super::pull::{download_client, max_concurrent_downloads};
 mod review_budget;
-pub(crate) use review_budget::ReviewPreparationBudget;
+pub(crate) use review_budget::{AcquisitionCounters, ReviewPreparationBudget};
 
 #[derive(Serialize)]
 struct BlobInfoRequest<'a> {
@@ -376,7 +376,10 @@ async fn ensure_commits_local_impl(
         if let Some(budget) = review_budget.as_deref_mut() {
             if let Some(commit) = repo.get_commit(hash)? {
                 match budget.inspect(&commit.manifest_hash, |hash| repo.get_tree(hash)) {
-                    Ok(()) => continue,
+                    Ok(()) => {
+                        budget.record_commit_reused();
+                        continue;
+                    }
                     Err(OakError::ManifestNotFound(_)) => {
                         missing.push(hash.to_string());
                         continue;
@@ -401,6 +404,9 @@ async fn ensure_commits_local_impl(
     missing.sort();
     missing.dedup();
 
+    if let Some(budget) = review_budget.as_deref_mut() {
+        budget.record_commit_request(missing.len());
+    }
     let client = shared_client();
     let url = format!("{remote_url}/api/{owner}/{repo_name}/commits/info");
     let resp = with_auth(
@@ -441,6 +447,7 @@ async fn ensure_commits_local_impl(
                 ));
             }
             budget.bytes_left -= frame.len();
+            budget.record_downloaded_bytes(frame.len());
             bytes.extend_from_slice(&frame);
         }
         budget.check_deadline()?;

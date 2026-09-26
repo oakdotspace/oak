@@ -22,6 +22,32 @@ pub(crate) struct ReviewPreparationBudget {
     charged: HashSet<Hash>,
     nodes: u64,
     path_bytes: u64,
+    acquisition: AcquisitionCounters,
+}
+
+/// What one bounded review/diff preparation actually acquired (fb-524).
+/// Counters only; they never influence admission decisions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct AcquisitionCounters {
+    /// Remote branch-list requests used to pin heads.
+    pub(crate) branch_list_requests: usize,
+    /// `commits/info` requests issued (commit + manifest metadata).
+    pub(crate) commit_info_requests: usize,
+    /// Exact commits asked for across those requests.
+    pub(crate) commits_requested: usize,
+    /// Exact commits whose metadata was already local (no request needed).
+    pub(crate) commits_reused: usize,
+    /// Raw file-content requests issued.
+    pub(crate) raw_requests: usize,
+    /// Content objects admitted after hash verification.
+    pub(crate) objects_verified: usize,
+    /// Content objects the preparation needed that were already local.
+    pub(crate) objects_reused: usize,
+    /// Response bytes downloaded under this budget (metadata and content).
+    pub(crate) bytes_downloaded: usize,
+    /// First budget that ran out (`bytes`, `time`, `object_count`), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_exhausted: Option<&'static str>,
 }
 
 fn exhausted(detail: &str) -> OakError {
@@ -42,7 +68,36 @@ impl ReviewPreparationBudget {
             charged: HashSet::new(),
             nodes: 0,
             path_bytes: 0,
+            acquisition: AcquisitionCounters::default(),
         }
+    }
+    pub(crate) fn acquisition(&self) -> AcquisitionCounters {
+        self.acquisition
+    }
+    pub(crate) fn record_branch_list_request(&mut self) {
+        self.acquisition.branch_list_requests += 1;
+    }
+    pub(crate) fn record_commit_request(&mut self, requested: usize) {
+        self.acquisition.commit_info_requests += 1;
+        self.acquisition.commits_requested += requested;
+    }
+    pub(crate) fn record_commit_reused(&mut self) {
+        self.acquisition.commits_reused += 1;
+    }
+    pub(crate) fn record_raw_request(&mut self) {
+        self.acquisition.raw_requests += 1;
+    }
+    pub(crate) fn record_downloaded_bytes(&mut self, bytes: usize) {
+        self.acquisition.bytes_downloaded += bytes;
+    }
+    pub(crate) fn record_reused_objects(&mut self, count: usize) {
+        self.acquisition.objects_reused += count;
+    }
+    pub(crate) fn record_exhaustion(&mut self, reason: &'static str) {
+        self.acquisition.budget_exhausted.get_or_insert(reason);
+    }
+    pub(crate) fn record_verified_object(&mut self) {
+        self.acquisition.objects_verified += 1;
     }
     pub(crate) fn check_deadline(&self) -> Result<()> {
         if Instant::now() >= self.deadline {

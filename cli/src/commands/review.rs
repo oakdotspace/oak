@@ -24,7 +24,7 @@ const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
 const MAX_STAT_BYTES: usize = oak_core::MAX_TEXT_DIFF_BYTES;
 const IDENTICAL_SAMPLE_LIMIT: usize = 50;
 
-mod remote_content;
+pub(crate) mod remote_content;
 pub mod train;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1420,12 +1420,20 @@ mod tests {
             triage.recommended_action,
             "oak branch review feature --merge-preview --json",
         );
+        // fb-338: never a mutating `oak fetch` as the default; with no
+        // remote configured nothing can add evidence, so nothing is named.
+        assert!(commands.is_empty(), "{commands:?}");
+        let configured = review_recommendations_with_remote(
+            "feature",
+            false,
+            true,
+            Some(&review_preview),
+            triage.recommended_action,
+            "oak branch review feature --merge-preview --json",
+        );
         assert_eq!(
-            commands,
-            vec![
-                "oak fetch".to_string(),
-                "oak branch review feature --merge-preview --json".to_string(),
-            ]
+            configured,
+            vec!["# if 'feature' is pushed, review it checkout-free with: oak branch review feature --remote --merge-preview --json".to_string()]
         );
         assert!(
             !commands.iter().any(|command| command.contains("oak merge")),
@@ -1514,12 +1522,20 @@ mod tests {
             triage.recommended_action,
             "oak branch review feature --merge-preview --json",
         );
+        // fb-338: never a mutating `oak fetch` as the default; with no
+        // remote configured nothing can add evidence, so nothing is named.
+        assert!(commands.is_empty(), "{commands:?}");
+        let configured = review_recommendations_with_remote(
+            "feature",
+            false,
+            true,
+            Some(&review_preview),
+            triage.recommended_action,
+            "oak branch review feature --merge-preview --json",
+        );
         assert_eq!(
-            commands,
-            vec![
-                "oak fetch".to_string(),
-                "oak branch review feature --merge-preview --json".to_string(),
-            ]
+            configured,
+            vec!["# if 'feature' is pushed, review it checkout-free with: oak branch review feature --remote --merge-preview --json".to_string()]
         );
         assert!(
             !commands.iter().any(|command| command.contains("oak merge")),
@@ -1598,16 +1614,23 @@ mod tests {
                             "uncertified ({shape_name}, clean={clean:?}, action={action:?}, \
                              remote={remote}) must never recommend a merge: {commands:?}"
                         );
-                        let remote_flag = if remote { " --remote" } else { "" };
+                        // Never the identical command (a remote re-run
+                        // cannot acquire more) and never a bare `oak fetch`.
+                        let expected = if remote {
+                            "# bounded remote evidence could not certify this merge; \
+                             `oak fetch` performs a full ancestry walk and updates local \
+                             refs, after which run: oak branch review remote-feature \
+                             --merge-preview --json"
+                        } else {
+                            ""
+                        };
+                        let expected: Vec<String> = if expected.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![expected.to_string()]
+                        };
                         assert_eq!(
-                            commands,
-                            vec![
-                                "oak fetch".to_string(),
-                                format!(
-                                    "oak branch review remote-feature{remote_flag} \
-                                     --merge-preview --json"
-                                ),
-                            ],
+                            commands, expected,
                             "uncertified ({shape_name}, clean={clean:?}, action={action:?}, \
                              remote={remote}) must steer through a fetch and a re-review"
                         );
@@ -2517,6 +2540,7 @@ mod tests {
             category: None,
             patch: None,
             patch_omitted,
+            patch_omitted_reason: patch_omitted.then_some(OMITTED_BYTE_BUDGET),
             merge_safety: None,
         }
     }
@@ -2723,8 +2747,27 @@ struct DiffJson {
     /// diffs): absent means "not computed", never "computed as all-zero".
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_lineage_evidence: Option<LineageJson>,
+    /// Remote diffs only: what this invocation acquired (fb-524).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acquisition: Option<AcquisitionJson>,
     caveats: Vec<String>,
     recommended_next_commands: Vec<String>,
+}
+
+/// Receipt of the bounded, ref-free acquisition behind one remote diff or
+/// review (fb-524). A warm rerun reports zero commit/raw requests.
+#[derive(Debug, Serialize)]
+struct AcquisitionJson {
+    #[serde(flatten)]
+    counters: crate::commands::blob_fetch::AcquisitionCounters,
+}
+
+impl AcquisitionJson {
+    fn from_budget(budget: &crate::commands::blob_fetch::ReviewPreparationBudget) -> Self {
+        Self {
+            counters: budget.acquisition(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -2777,6 +2820,9 @@ struct ReviewJson {
     unique_contribution: UniqueContributionJson,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     missing_data: Vec<String>,
+    /// Remote reviews only: what this invocation acquired (fb-524).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acquisition: Option<AcquisitionJson>,
     caveats: Vec<String>,
     recommended_next_commands: Vec<String>,
 }
@@ -2869,6 +2915,15 @@ struct FileSummaryJson {
     /// filter.
     #[serde(skip_serializing_if = "is_false")]
     patch_omitted: bool,
+    /// Why `patch_omitted` is set (fb-328): `byte_budget` (the `--max-bytes`
+    /// budget ran out; a path-filtered rerun without the cap succeeds),
+    /// `missing_blob` (content is not in the local object store),
+    /// `remote_content_budget` (bounded remote hydration ran out of its
+    /// byte/time/object budget before this file), `remote_content_unavailable`
+    /// (the server did not serve verifiable bytes), `fork_unavailable` or
+    /// `merge_prediction_unavailable` (the diff base itself is unknown).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    patch_omitted_reason: Option<&'static str>,
     /// Four-tree merge-safety class for this predicted change
     /// ("invariant_violation" | "branch_change" | "overlap"). Only set on
     /// merge-preview changed_files; absent elsewhere.
@@ -3010,6 +3065,18 @@ pub fn branch_diff_json(
             recommended_next_commands.insert(0, command);
         }
     }
+    if repo
+        .get_metadata(oak_core::MetadataKey::RemoteUrl)?
+        .is_some()
+    {
+        let remote_stub = branch_diff_command_stub(branch, against, true, diff_mode);
+        for command in missing_content_remote_commands(branch, &remote_stub, &changed_files)
+            .into_iter()
+            .rev()
+        {
+            recommended_next_commands.insert(0, command);
+        }
+    }
 
     output::print_json(&DiffJson {
         schema_version: SCHEMA_VERSION,
@@ -3031,6 +3098,7 @@ pub fn branch_diff_json(
         conflict_file_count: computed.conflict_paths.len(),
         conflict_files: computed.conflict_paths,
         merge_lineage_evidence: Some(lineage),
+        acquisition: None,
         caveats,
         recommended_next_commands,
     })
@@ -3044,6 +3112,63 @@ pub async fn remote_branch_diff_json(
     paths: &[std::path::PathBuf],
     options: DiffJsonOptions,
 ) -> Result<()> {
+    let diff = remote_branch_diff(path, branch, against, diff_mode, paths, options).await?;
+    output::print_json(&diff)
+}
+
+/// `oak branch diff --remote --print`: the same pinned, hydrated remote diff
+/// rendered as a unified patch (fb-94). Omitted patches are named on stderr
+/// with their reason, never silently dropped.
+pub async fn remote_branch_diff_print(
+    path: &Path,
+    branch: &str,
+    against: &str,
+    diff_mode: DiffMode,
+    paths: &[std::path::PathBuf],
+    options: DiffJsonOptions,
+) -> Result<()> {
+    let options = DiffJsonOptions {
+        hunks: true,
+        ..options
+    };
+    let diff = remote_branch_diff(path, branch, against, diff_mode, paths, options).await?;
+    let mut out = String::new();
+    let mut omitted = Vec::new();
+    for file in &diff.changed_files {
+        match (&file.patch, file.patch_omitted_reason) {
+            (Some(patch), _) => out.push_str(patch),
+            (None, Some(reason)) => omitted.push(format!("{} ({reason})", file.path)),
+            (None, None) => {}
+        }
+    }
+    if let Some(patch) = out.strip_suffix('\n') {
+        output::print_line(patch);
+    }
+    if !omitted.is_empty() {
+        eprintln!(
+            "oak: patch omitted for {} file(s): {}",
+            omitted.len(),
+            omitted.join(", ")
+        );
+    }
+    if !diff.conflict_files.is_empty() {
+        eprintln!(
+            "oak: {} predicted conflict path(s) are excluded from this net-merge patch: {}",
+            diff.conflict_files.len(),
+            diff.conflict_files.join(", ")
+        );
+    }
+    Ok(())
+}
+
+async fn remote_branch_diff(
+    path: &Path,
+    branch: &str,
+    against: &str,
+    diff_mode: DiffMode,
+    paths: &[std::path::PathBuf],
+    options: DiffJsonOptions,
+) -> Result<DiffJson> {
     let DiffJsonOptions {
         changed_files_limit,
         changed_files_offset,
@@ -3053,14 +3178,12 @@ pub async fn remote_branch_diff_json(
         force_text,
     } = options;
     validate_changed_files_window(changed_files_limit)?;
-    let preparation =
+    let mut preparation =
         prepare_remote_branch_review(path, branch, against, diff_mode != DiffMode::Tree).await?;
     let workspace = &preparation.workspace;
     let repo = &workspace.repo;
     let filters = crate::commands::diff::resolve_filters(path, &workspace.work_tree, paths)?;
     let comparison = remote_branch_comparison(repo, &preparation.source, &preparation.target)?;
-    let mut computed = compute_branch_diff(repo, &comparison, branch, against, diff_mode)?;
-    filter_branch_diff_computed(&mut computed, &filters);
     let next_command = changed_files_limit.map(|limit| {
         let mut command = diff_page_command(
             branch,
@@ -3073,12 +3196,73 @@ pub async fn remote_branch_diff_json(
         append_hunk_flags(&mut command, hunks, max_bytes, context, force_text);
         command
     });
-    let (mut changed_files, changed_files_page) = window_changed_files(
-        &computed.changed_files,
-        changed_files_limit,
-        changed_files_offset,
-        next_command,
-    );
+    let window = || -> Result<_> {
+        let mut computed = compute_branch_diff(repo, &comparison, branch, against, diff_mode)?;
+        filter_branch_diff_computed(&mut computed, &filters);
+        let (changed_files, changed_files_page) = window_changed_files(
+            &computed.changed_files,
+            changed_files_limit,
+            changed_files_offset,
+            next_command.clone(),
+        );
+        Ok((computed, changed_files, changed_files_page))
+    };
+    let (mut computed, mut changed_files, mut changed_files_page) = window()?;
+    // fb-197: hunks need bytes. Hydrate exactly the returned window's files
+    // through the verified raw-read path remote review uses (bounded,
+    // hash-checked against the pinned manifests, no ref changes), then
+    // recompute so stats and patches come from the same verified content.
+    let mut hydration = None;
+    if hunks && !changed_files.is_empty() {
+        let fork_manifest = match comparison.fork_point.as_ref() {
+            Some(fork) if diff_mode != DiffMode::Tree => {
+                match manifest_for_head(repo, Some(fork)) {
+                    Ok(manifest) => Some((fork.clone(), manifest)),
+                    Err(error) if is_local_merge_data_unavailable(&error) => None,
+                    Err(error) => return Err(error),
+                }
+            }
+            _ => None,
+        };
+        let mut sides = Vec::new();
+        if let Some(head) = comparison.branch_head.as_ref() {
+            sides.push(remote_content::DiffSide {
+                head,
+                manifest: &comparison.branch_manifest,
+            });
+        }
+        if diff_mode != DiffMode::Contribution {
+            if let Some(head) = comparison.against_head.as_ref() {
+                sides.push(remote_content::DiffSide {
+                    head,
+                    manifest: &comparison.comparison_manifest,
+                });
+            }
+        }
+        if let Some((head, manifest)) = fork_manifest.as_ref() {
+            sides.push(remote_content::DiffSide { head, manifest });
+        }
+        let files: Vec<(String, Vec<String>)> = changed_files
+            .iter()
+            .map(|file| {
+                let mut lookups = vec![file.path.clone()];
+                lookups.extend(file.old_path.clone());
+                (file.path.clone(), lookups)
+            })
+            .collect();
+        let report = remote_content::hydrate_diff_files(
+            repo,
+            &workspace.remote,
+            &sides,
+            &files,
+            &mut preparation.budget,
+        )
+        .await?;
+        if report.downloaded_objects > 0 {
+            (computed, changed_files, changed_files_page) = window()?;
+        }
+        hydration = Some(report);
+    }
     let hunks_truncated = attach_remote_branch_patches_from_snapshot(
         repo,
         &comparison,
@@ -3091,6 +3275,17 @@ pub async fn remote_branch_diff_json(
         force_text,
         &mut changed_files,
     )?;
+    let mut unavailable_after_hydration = 0usize;
+    if let Some(report) = hydration.as_ref() {
+        for file in &mut changed_files {
+            if file.patch_omitted_reason == Some(OMITTED_MISSING_BLOB) {
+                if let Some(reason) = report.unavailable.get(&file.path) {
+                    file.patch_omitted_reason = Some(reason);
+                }
+                unavailable_after_hydration += 1;
+            }
+        }
+    }
     let lineage = lineage_json_for_diff(&comparison, &computed);
     let mut caveats = comparison.caveats.clone();
     caveats.extend(computed.extra_caveats);
@@ -3098,20 +3293,31 @@ pub async fn remote_branch_diff_json(
         "Remote branch evidence was pinned from one fetch; verified objects may be cached, but local refs and branch metadata were not changed."
             .to_string(),
     );
+    if unavailable_after_hydration > 0 {
+        caveats.push(format!(
+            "{unavailable_after_hydration} returned file(s) have no patch because their content could not be verified from the remote within bounded preparation (see patch_omitted_reason). `oak fetch` performs a full ancestry walk and updates local refs; it is not needed for the other files."
+        ));
+    }
 
     let mut recommended_next_commands =
         branch_diff_recommendations(branch, against, true, diff_mode);
     if hunks_truncated {
         let stub = branch_diff_command_stub(branch, against, true, diff_mode);
-        for command in omitted_patch_commands(&stub, &changed_files)
-            .into_iter()
-            .rev()
+        // A remote-budget miss is worth a narrower single-path rerun only
+        // when this window held more than that one file.
+        let narrower = changed_files.len() > 1;
+        for command in per_file_commands(&stub, &changed_files, "--json --hunks", |file| {
+            file.patch_omitted_reason == Some(OMITTED_BYTE_BUDGET)
+                || (narrower && file.patch_omitted_reason == Some(OMITTED_REMOTE_CONTENT_BUDGET))
+        })
+        .into_iter()
+        .rev()
         {
             recommended_next_commands.insert(0, command);
         }
     }
 
-    output::print_json(&DiffJson {
+    Ok(DiffJson {
         schema_version: SCHEMA_VERSION,
         kind: "remote_branch_diff",
         diff_mode: diff_mode.as_str(),
@@ -3131,6 +3337,7 @@ pub async fn remote_branch_diff_json(
         conflict_file_count: computed.conflict_paths.len(),
         conflict_files: computed.conflict_paths,
         merge_lineage_evidence: Some(lineage),
+        acquisition: Some(AcquisitionJson::from_budget(&preparation.budget)),
         caveats,
         recommended_next_commands,
     })
@@ -3213,13 +3420,26 @@ pub fn branch_review_json(
         "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
     );
 
-    let recommended = review_recommendations(
+    let remote_configured = repo
+        .get_metadata(oak_core::MetadataKey::RemoteUrl)?
+        .is_some();
+    let recommended = review_recommendations_with_remote(
         branch,
         false,
+        remote_configured,
         preview.as_ref(),
         triage.recommended_action,
         &triage.recommended_action_detail.command,
     );
+    let mut preview = preview;
+    if !remote_configured {
+        // The shared preview's refresh advice needs a remote to succeed.
+        if let Some(preview) = preview.as_mut() {
+            preview
+                .recommended_next_commands
+                .retain(|command| command != "oak fetch" && !command.starts_with("oak pull"));
+        }
+    }
 
     output::print_json(&review_json(
         branch,
@@ -3292,7 +3512,7 @@ pub async fn remote_branch_review_json(
         &tree_evidence.changed_files,
         &merge_preview_data,
     )?;
-    let preview = if merge_preview {
+    let mut preview = if merge_preview {
         let preview_next_command = changed_files_limit.map(|limit| {
             review_page_command(
                 branch,
@@ -3341,8 +3561,20 @@ pub async fn remote_branch_review_json(
         triage.recommended_action,
         &triage.recommended_action_detail.command,
     );
+    // The nested preview's generic refresh advice (`oak fetch` / `oak pull`)
+    // mutates local refs; a read-only remote review names the same next
+    // steps as its top level instead.
+    if let Some(preview) = preview.as_mut() {
+        if preview
+            .recommended_next_commands
+            .iter()
+            .any(|command| command == "oak fetch" || command.starts_with("oak pull"))
+        {
+            preview.recommended_next_commands = recommended.clone();
+        }
+    }
 
-    output::print_json(&review_json(
+    let mut json = review_json(
         branch,
         against,
         &comparison,
@@ -3356,7 +3588,9 @@ pub async fn remote_branch_review_json(
         caveats,
         recommended,
         triage,
-    ))
+    );
+    json.acquisition = Some(AcquisitionJson::from_budget(&preparation.budget));
+    output::print_json(&json)
 }
 
 /// A remote-review workspace plus the exact `(against, head)` the live
@@ -3425,6 +3659,7 @@ async fn prepare_remote_branch_review(
         heads.push(head.clone());
     }
     let mut preparation_budget = crate::commands::blob_fetch::ReviewPreparationBudget::new();
+    preparation_budget.record_branch_list_request(); // the one listing above
     crate::commands::blob_fetch::ensure_review_commits_with_budget(
         repo,
         &remote.remote_url,
@@ -3904,6 +4139,7 @@ pub(crate) fn endpoint_diff_json(
         // honest shape (an all-null stub with branch_commit_count 0 would
         // be indistinguishable from real zeros).
         merge_lineage_evidence: None,
+        acquisition: None,
         caveats,
         recommended_next_commands,
     })?;
@@ -3948,13 +4184,14 @@ fn attach_patches(
         .collect();
 
     let mut used = 0usize;
-    let mut truncated = false;
+    let mut budget_exhausted = false;
+    let mut omitted = false;
     for summary in summaries.iter_mut() {
         let Some(change) = by_path.get(summary.path.as_str()) else {
             continue;
         };
-        if truncated {
-            summary.patch_omitted = true;
+        if budget_exhausted {
+            omit_patch(summary, OMITTED_BYTE_BUDGET);
             continue;
         }
         let lines = if let Some(blobs) = snapshot {
@@ -3969,8 +4206,10 @@ fn attach_patches(
                 Ok(lines) => lines,
                 Err(OakError::IncompleteBlobData { .. }) => {
                     // No live-file fallback for unavailable captured content.
-                    summary.patch_omitted = true;
-                    truncated = true;
+                    // Missing content is per-file: it never spends the byte
+                    // budget or hides later files whose bytes are local.
+                    omit_patch(summary, OMITTED_MISSING_BLOB);
+                    omitted = true;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -3988,14 +4227,15 @@ fn attach_patches(
         let mut patch = lines.join("\n");
         patch.push('\n');
         if max_bytes.is_some_and(|budget| used + patch.len() > budget) {
-            truncated = true;
-            summary.patch_omitted = true;
+            budget_exhausted = true;
+            omitted = true;
+            omit_patch(summary, OMITTED_BYTE_BUDGET);
             continue;
         }
         used += patch.len();
         summary.patch = Some(patch);
     }
-    Ok(truncated)
+    Ok(omitted)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4052,7 +4292,7 @@ fn attach_remote_branch_patches_from_snapshot(
             Some(fork) => manifest_for_head(repo, Some(fork))?,
             None => {
                 for summary in &mut *summaries {
-                    summary.patch_omitted = true;
+                    omit_patch(summary, OMITTED_FORK_UNAVAILABLE);
                 }
                 return Ok(!summaries.is_empty());
             }
@@ -4088,7 +4328,7 @@ fn attach_remote_net_merge_patches(
 ) -> Result<bool> {
     let Some(against_head) = comparison.against_head.as_ref() else {
         for summary in &mut *summaries {
-            summary.patch_omitted = true;
+            omit_patch(summary, OMITTED_PREDICTION_UNAVAILABLE);
         }
         return Ok(!summaries.is_empty());
     };
@@ -4103,7 +4343,7 @@ fn attach_remote_net_merge_patches(
     )?;
     let Some(base) = prediction.against_manifest else {
         for summary in &mut *summaries {
-            summary.patch_omitted = true;
+            omit_patch(summary, OMITTED_PREDICTION_UNAVAILABLE);
         }
         return Ok(!summaries.is_empty());
     };
@@ -4176,13 +4416,14 @@ fn attach_patches_from_store_with_overlay(
         .collect();
 
     let mut used = 0usize;
-    let mut truncated = false;
+    let mut budget_exhausted = false;
+    let mut omitted = false;
     for summary in summaries.iter_mut() {
         let Some(change) = by_path.get(summary.path.as_str()) else {
             continue;
         };
-        if truncated {
-            summary.patch_omitted = true;
+        if budget_exhausted {
+            omit_patch(summary, OMITTED_BYTE_BUDGET);
             continue;
         }
         let Some(lines) = render_change_lines_from_store_with_overlay(
@@ -4194,21 +4435,24 @@ fn attach_patches_from_store_with_overlay(
             force_text,
         )?
         else {
-            summary.patch_omitted = true;
-            truncated = true;
+            // fb-328: one missing blob is that file's problem only; later
+            // files with local bytes still get their patches.
+            omit_patch(summary, OMITTED_MISSING_BLOB);
+            omitted = true;
             continue;
         };
         let mut patch = lines.join("\n");
         patch.push('\n');
         if max_bytes.is_some_and(|budget| used + patch.len() > budget) {
-            truncated = true;
-            summary.patch_omitted = true;
+            budget_exhausted = true;
+            omitted = true;
+            omit_patch(summary, OMITTED_BYTE_BUDGET);
             continue;
         }
         used += patch.len();
         summary.patch = Some(patch);
     }
-    Ok(truncated)
+    Ok(omitted)
 }
 
 fn render_change_lines_from_store_with_overlay(
@@ -4288,6 +4532,31 @@ fn blob_bytes_from_store(
     }
 }
 
+const OMITTED_BYTE_BUDGET: &str = "byte_budget";
+const OMITTED_MISSING_BLOB: &str = "missing_blob";
+const OMITTED_REMOTE_CONTENT_BUDGET: &str = "remote_content_budget";
+const OMITTED_REMOTE_CONTENT_UNAVAILABLE: &str = "remote_content_unavailable";
+const OMITTED_FORK_UNAVAILABLE: &str = "fork_unavailable";
+const OMITTED_PREDICTION_UNAVAILABLE: &str = "merge_prediction_unavailable";
+
+fn omit_patch(summary: &mut FileSummaryJson, reason: &'static str) {
+    summary.patch = None;
+    summary.patch_omitted = true;
+    summary.patch_omitted_reason = Some(reason);
+}
+
+/// Only omissions a narrower rerun can actually resolve earn a per-file
+/// command: the exhausted `--max-bytes` budget (dropped in the rerun), or
+/// the remote hydration budget (a single-path rerun hydrates just that
+/// file). Missing or unservable content would only loop (fb-328/fb-485).
+fn omission_is_rerunnable(file: &FileSummaryJson) -> bool {
+    file.patch_omitted
+        && matches!(
+            file.patch_omitted_reason,
+            Some(OMITTED_BYTE_BUDGET) | Some(OMITTED_REMOTE_CONTENT_BUDGET)
+        )
+}
+
 fn append_hunk_flags(
     command: &mut String,
     hunks: bool,
@@ -4348,9 +4617,46 @@ fn omitted_patch_commands_with_flags(
     changed_files: &[FileSummaryJson],
     output_flags: &str,
 ) -> Vec<String> {
+    per_file_commands(stub, changed_files, output_flags, omission_is_rerunnable)
+}
+
+/// A local branch diff whose bytes are not in the object store cannot be
+/// fixed by re-running it; the checkout-free `--remote` variant hydrates
+/// just those files (bounded, hash-verified, no ref changes) instead of
+/// steering to a mutating `oak fetch` (fb-338/fb-485).
+///
+/// A local diff cannot know whether the branch exists on the remote (it may
+/// never have been pushed), so the suggestion is one conditional comment line
+/// rather than a command that could fail with "branch not found".
+fn missing_content_remote_commands(
+    branch: &str,
+    remote_stub: &str,
+    changed_files: &[FileSummaryJson],
+) -> Vec<String> {
+    let missing = changed_files
+        .iter()
+        .filter(|file| {
+            file.patch_omitted_reason == Some(OMITTED_MISSING_BLOB)
+                || file.content_unavailable_reason == Some(OMITTED_MISSING_BLOB)
+        })
+        .count();
+    if missing == 0 {
+        return Vec::new();
+    }
+    vec![format!(
+        "# {missing} file(s) have no local content (missing_blob); if '{branch}' is pushed, hydrate them checkout-free with: {remote_stub} --json --hunks -- <path>"
+    )]
+}
+
+fn per_file_commands(
+    stub: &str,
+    changed_files: &[FileSummaryJson],
+    output_flags: &str,
+    include: impl Fn(&FileSummaryJson) -> bool,
+) -> Vec<String> {
     let omitted: Vec<&str> = changed_files
         .iter()
-        .filter(|file| file.patch_omitted)
+        .filter(|file| include(file))
         .map(|file| file.path.as_str())
         .collect();
     let mut commands: Vec<String> = omitted
@@ -4635,6 +4941,7 @@ fn worktree_diff_json_with_scope(
         conflict_file_count: 0,
         conflict_files: Vec::new(),
         merge_lineage_evidence: Some(lineage),
+        acquisition: None,
         caveats: if whole_branch {
             vec![
                 "Contribution uses the locally available fork and a non-persisting worktree scan; no remote fetch or merge prediction was performed.".to_string(),
@@ -5190,6 +5497,26 @@ fn review_recommendations(
     triage_action: RecommendedAction,
     triage_command: &str,
 ) -> Vec<String> {
+    review_recommendations_with_remote(
+        branch,
+        remote,
+        remote,
+        preview,
+        triage_action,
+        triage_command,
+    )
+}
+
+/// `remote_configured` gates any suggestion that needs a remote: a local
+/// review in a repository without one must never name a `--remote` command.
+fn review_recommendations_with_remote(
+    branch: &str,
+    remote: bool,
+    remote_configured: bool,
+    preview: Option<&ReviewMergePreviewJson>,
+    triage_action: RecommendedAction,
+    triage_command: &str,
+) -> Vec<String> {
     let remote_flag = if remote { " --remote" } else { "" };
     match triage_action {
         RecommendedAction::Close | RecommendedAction::Rebuild | RecommendedAction::DoNotMerge => {
@@ -5231,10 +5558,7 @@ fn review_recommendations(
             .as_ref()
             .is_some_and(|violations| violations.is_empty());
     if !certified {
-        return vec![
-            "oak fetch".to_string(),
-            format!("oak branch review {branch}{remote_flag} --merge-preview --json"),
-        ];
+        return uncertified_review_recommendations(branch, remote, remote_configured);
     }
 
     // Structural merge safety cannot override an incomplete contribution
@@ -5261,6 +5585,34 @@ fn review_recommendations(
         None => commands.push("oak merge --dry-run --json".to_string()),
     }
     commands
+}
+
+/// Next steps for an uncertified review (fb-338/fb-350). Local evidence
+/// steers to the checkout-free `--remote` review, which hydrates exactly the
+/// pinned heads without moving refs. A remote review already did that within
+/// its bounds, so re-running the identical command cannot help; the only
+/// broader acquisition is `oak fetch`, which performs a full ancestry walk and
+/// updates local refs, so it is named as an explicit choice, never a default.
+///
+/// A local review cannot know whether the branch exists on the remote (it may
+/// never have been pushed), so that suggestion is phrased conditionally; with
+/// no remote configured nothing can acquire more evidence and nothing is named.
+fn uncertified_review_recommendations(
+    branch: &str,
+    remote: bool,
+    remote_configured: bool,
+) -> Vec<String> {
+    if !remote {
+        if !remote_configured {
+            return Vec::new();
+        }
+        return vec![format!(
+            "# if '{branch}' is pushed, review it checkout-free with: oak branch review {branch} --remote --merge-preview --json"
+        )];
+    }
+    vec![format!(
+        "# bounded remote evidence could not certify this merge; `oak fetch` performs a full ancestry walk and updates local refs, after which run: oak branch review {branch} --merge-preview --json"
+    )]
 }
 
 fn unavailable_merge_preview(
@@ -6398,6 +6750,7 @@ fn file_summary(
             category: classify_change(&change.path, None, None, false),
             patch: None,
             patch_omitted: false,
+            patch_omitted_reason: None,
             merge_safety: None,
         };
     }
@@ -6416,6 +6769,7 @@ fn file_summary(
         category: classify_change(&change.path, old_bytes, new_bytes, binary_or_large),
         patch: None,
         patch_omitted: false,
+        patch_omitted_reason: None,
         merge_safety: None,
     }
 }
@@ -7023,6 +7377,7 @@ fn review_json(
         target_risk: triage.target_risk,
         unique_contribution: triage.unique_contribution,
         missing_data: triage.missing_data,
+        acquisition: None,
         caveats,
         recommended_next_commands,
     }

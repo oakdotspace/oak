@@ -18,6 +18,11 @@ Oak's `--json` output is a stable surface agents may build durable habits on.
 - **Budgets are explicit.** Hunk-emitting output honors `--max-bytes`; when
   truncated the payload says so (`hunks_truncated: true`, per-file
   `patch_omitted: true`) and names the command that fetches the rest.
+  `patch_omitted_reason` separates `byte_budget` (rerun that path without the
+  cap) from `missing_blob` (local bytes absent; use the `--remote` variant),
+  `remote_content_budget`, `remote_content_unavailable`, `fork_unavailable`
+  and `merge_prediction_unavailable`. Only omissions a rerun can fix get a
+  per-file command; one missing file never hides later patches.
 - **Unavailable content is explicit.** A file summary with
   `content_unavailable_reason: "missing_blob"` and `stats_available: false`
   has unreadable object bytes. It does not imply binary or large content.

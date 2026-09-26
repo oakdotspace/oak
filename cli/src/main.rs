@@ -1000,8 +1000,10 @@ enum Commands {
 #[derive(Subcommand)]
 enum FileCommands {
     /// Verify one committed file's logical bytes in a pinned local SQLite snapshot
+    /// (or, with --remote, read it from one exact remote commit, hash-verified)
     Inspect {
-        /// HEAD or a full 64-character commit hash (resolved once)
+        /// HEAD or a full 64-character commit hash (resolved once); with
+        /// --remote, a remote branch name (head pinned once) or a full hash
         #[arg(long)]
         at: String,
         /// Repository-relative file path; symlinks are not followed
@@ -1011,6 +1013,12 @@ enum FileCommands {
         max_bytes: u64,
         #[arg(long)]
         json: bool,
+        /// Read the file from the configured remote without a clone or
+        /// checkout: bounded, permission-checked, verified against the
+        /// pinned commit's manifest hash; prints exact bytes without --json.
+        /// Local refs never change.
+        #[arg(long)]
+        remote: bool,
     },
 }
 
@@ -1141,23 +1149,30 @@ enum BranchCommands {
         #[arg(long, requires = "json")]
         hunks: bool,
 
-        /// Byte budget across all --hunks patches
-        #[arg(long, requires = "hunks")]
+        /// Byte budget across all --hunks (or --remote --print) patches
+        #[arg(long)]
         max_bytes: Option<usize>,
 
         /// Number of context lines around hunks
-        #[arg(short = 'U', long = "unified", value_name = "N", requires = "hunks")]
+        #[arg(short = 'U', long = "unified", value_name = "N")]
         unified: Option<usize>,
 
-        /// Treat oversized text files as text in --json --hunks output.
-        /// NUL-containing binary files still stay binary.
-        #[arg(short = 'a', long = "text", requires = "hunks")]
+        /// Treat oversized text files as text in --hunks (or --remote
+        /// --print) output. NUL-containing binary files still stay binary.
+        #[arg(short = 'a', long = "text")]
         text: bool,
 
         /// Review the configured remote branch without switching to it.
-        /// This refreshes local remote metadata and blobs for evidence.
+        /// Pins both heads from one branch listing; with --hunks/--print it
+        /// hydrates only the returned files' content (bounded, hash-verified)
+        /// into the object cache. Local refs are never changed.
         #[arg(long)]
         remote: bool,
+
+        /// With --remote: print the pinned diff as a unified patch instead of
+        /// JSON. Files whose patch is omitted are named on stderr with why.
+        #[arg(long, requires = "remote", conflicts_with = "json")]
+        print: bool,
 
         /// Limit the diff to these files or directories
         paths: Vec<PathBuf>,
@@ -2824,9 +2839,18 @@ fn main() {
                         unified,
                         text,
                         remote,
+                        print,
                         paths,
                     }) => match commands::review::DiffMode::parse(&diff_mode) {
                         Err(err) => Err(err),
+                        Ok(_) if !(hunks || print)
+                            && (max_bytes.is_some() || unified.is_some() || text) =>
+                        {
+                            Err(oak_core::OakError::InvalidArgument(
+                                "--max-bytes, -U/--unified and -a/--text require --hunks (or --remote --print)"
+                                    .to_string(),
+                            ))
+                        }
                         Ok(diff_mode) => {
                             let options = commands::review::DiffJsonOptions {
                                 changed_files_limit,
@@ -2841,9 +2865,13 @@ fn main() {
                                     rt.block_on(commands::review::remote_branch_diff_json(
                                         &cwd, &name, &against, diff_mode, &paths, options,
                                     ))
+                                } else if print {
+                                    rt.block_on(commands::review::remote_branch_diff_print(
+                                        &cwd, &name, &against, diff_mode, &paths, options,
+                                    ))
                                 } else {
                                     Err(oak_core::OakError::InvalidArgument(
-                                        "`oak branch diff --remote` currently requires --json"
+                                        "`oak branch diff --remote` requires --json or --print"
                                             .to_string(),
                                     ))
                                 }
@@ -3617,8 +3645,15 @@ fn main() {
                     path,
                     max_bytes,
                     json,
+                    remote,
                 },
-        } => match commands::file::inspect(&cwd, &at, &path, max_bytes, json) {
+        } => match if remote {
+            rt.block_on(commands::file::inspect_remote(
+                &cwd, &at, &path, max_bytes, json,
+            ))
+        } else {
+            commands::file::inspect(&cwd, &at, &path, max_bytes, json)
+        } {
             Ok(true) => Ok(()),
             Ok(false) => output::exit_process(1),
             Err(error) => Err(error),
