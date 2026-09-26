@@ -59,6 +59,210 @@ impl DiffMode {
 mod tests {
     use super::*;
 
+    // ---- fork point / merge base certification on partial graphs -----------
+
+    use crate::commands::merge::merge_base_fixtures as fx;
+    use crate::commands::merge::{
+        resolve_merge_base_identity_from_heads, MergeBaseIdentity, MergeBaseUnavailable,
+    };
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Resolved {
+        Base(Hash),
+        Unavailable(Vec<Hash>),
+        Other(String),
+    }
+
+    fn fork_point(repo: &dyn Repository, a: &Hash, b: &Hash) -> Resolved {
+        match first_common_ancestor(repo, a, b).unwrap() {
+            ForkPointResolution::Found(hash) => Resolved::Base(hash),
+            ForkPointResolution::Unavailable { missing } => Resolved::Unavailable(missing),
+            ForkPointResolution::None => Resolved::Other("none".into()),
+        }
+    }
+
+    fn merge_base(repo: &dyn Repository, a: &Hash, b: &Hash) -> Resolved {
+        match resolve_merge_base_identity_from_heads(repo, "a", Some(a), None, "b", Some(b))
+            .unwrap()
+        {
+            MergeBaseIdentity::Commit(hash) => Resolved::Base(hash),
+            MergeBaseIdentity::Unavailable(MergeBaseUnavailable::IncompleteAncestry {
+                missing,
+                ..
+            }) => Resolved::Unavailable(missing),
+            MergeBaseIdentity::Unavailable(other) => Resolved::Other(format!("{other:?}")),
+            MergeBaseIdentity::DeclaredRoot => Resolved::Other("declared-root".into()),
+        }
+    }
+
+    #[test]
+    fn fork_point_partial_graph_never_certifies_stale_base_behind_target_gap() {
+        let s = fx::squash_revert();
+        let (_full_dir, full) = s.graph.materialize(|_| true);
+        assert_eq!(fork_point(&full, &s.a1, &s.h), Resolved::Base(s.x.clone()));
+        for dropped in [
+            vec![s.m[6].clone()],
+            std::iter::once(s.r.clone())
+                .chain(s.m[..7].iter().cloned())
+                .collect::<Vec<_>>(),
+        ] {
+            let (_dir, partial) = s.graph.materialize(|c| !dropped.contains(&c.hash));
+            match fork_point(&partial, &s.a1, &s.h) {
+                Resolved::Base(base) => {
+                    assert_ne!(base, s.c, "review fork point certified stale base C");
+                    assert_eq!(base, s.x);
+                }
+                Resolved::Unavailable(missing) => {
+                    assert!(dropped.iter().any(|d| missing.contains(d)), "{missing:?}")
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// Differential property: on seeded random Oak-shaped DAGs with random
+    /// shallow boundaries and holes, the bounded (partial-graph) result of
+    /// both resolvers is the complete-graph result or unavailable; the
+    /// complete-graph result is a best common ancestor (independent oracle);
+    /// and replaying the review hydration loop (fetch the reported gaps,
+    /// retry) converges on the complete-graph result.
+    #[test]
+    fn partial_graph_merge_base_is_full_graph_result_or_unavailable() {
+        // 64 seeds keep CI fast; set OAK_MERGE_BASE_PROPERTY_SEEDS for a soak.
+        let seeds: u64 = std::env::var("OAK_MERGE_BASE_PROPERTY_SEEDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(64);
+        let mut violations: Vec<String> = Vec::new();
+        let mut stats = [0usize; 4]; // [pairs, bounded-certified, bounded-unavailable, hydration rounds]
+        for seed in 0..seeds {
+            let mut rng = fx::Rng::new(0x0a4b_5eed ^ seed);
+            let dag = fx::random_oak_dag(&mut rng);
+            let (_full_dir, full) = dag.graph.materialize(|_| true);
+            let main_head = dag.main.last().unwrap().clone();
+            let mut pairs: Vec<(Hash, Hash)> = dag
+                .branch_heads
+                .iter()
+                .map(|head| (head.clone(), main_head.clone()))
+                .collect();
+            if dag.branch_heads.len() >= 2 {
+                let i = rng.below(dag.branch_heads.len());
+                let j = rng.below(dag.branch_heads.len());
+                pairs.push((dag.branch_heads[i].clone(), dag.branch_heads[j].clone()));
+            }
+            if let Some(head) = dag.branch_heads.first() {
+                pairs.push((main_head.clone(), head.clone()));
+            }
+            let n = dag.graph.commits.len();
+            for (a, b) in pairs {
+                stats[0] += 1;
+                let best = dag.graph.best_common_ancestors(&a, &b);
+                let full_mb = merge_base(&full, &a, &b);
+                let full_fp = fork_point(&full, &a, &b);
+                if full_mb != full_fp {
+                    violations.push(format!(
+                        "seed {seed}: full merge base {full_mb:?} != fork point {full_fp:?}"
+                    ));
+                }
+                let Resolved::Base(truth) = full_mb.clone() else {
+                    violations.push(format!(
+                        "seed {seed}: full graph did not resolve: {full_mb:?}"
+                    ));
+                    continue;
+                };
+                if !best.contains(&truth) {
+                    violations.push(format!(
+                        "seed {seed}: full-graph base {} is not a best common ancestor",
+                        truth.short()
+                    ));
+                }
+                // Partial shapes: shallow boundary, random holes, both.
+                for variant in 0..3 {
+                    let cutoff = if variant != 1 { rng.below(n) } else { 0 };
+                    let hole_pct = if variant != 0 {
+                        10 + rng.below(30) as u64
+                    } else {
+                        0
+                    };
+                    let dropped: std::collections::HashSet<Hash> = dag
+                        .graph
+                        .commits
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, c)| {
+                            c.hash != a && c.hash != b && (*i < cutoff || rng.chance(hole_pct))
+                        })
+                        .map(|(_, c)| c.hash.clone())
+                        .collect();
+                    let (_dir, partial) = dag.graph.materialize(|c| !dropped.contains(&c.hash));
+                    for (name, bounded) in [
+                        ("merge base", merge_base(&partial, &a, &b)),
+                        ("fork point", fork_point(&partial, &a, &b)),
+                    ] {
+                        match &bounded {
+                            Resolved::Base(base) if *base == truth => stats[1] += 1,
+                            Resolved::Unavailable(_) => stats[2] += 1,
+                            other => violations.push(format!(
+                                "seed {seed} variant {variant} {name}: bounded {other:?} but full graph {} ({} of {n} rows dropped)",
+                                truth.short(),
+                                dropped.len()
+                            )),
+                        }
+                    }
+                    // Hydration loop convergence (review preparation policy).
+                    let rounds = match fx::hydrate_like_review(&dag.graph, &partial, &a, &b, n + 2)
+                    {
+                        Ok((MergeBaseIdentity::Commit(base), rounds)) => {
+                            if base != truth {
+                                violations.push(format!(
+                                    "seed {seed} variant {variant}: hydration certified {} not {}",
+                                    base.short(),
+                                    truth.short()
+                                ));
+                            }
+                            rounds
+                        }
+                        Ok((_, rounds)) => {
+                            violations.push(format!(
+                                "seed {seed} variant {variant}: hydration did not resolve a commit"
+                            ));
+                            rounds
+                        }
+                        Err(error) => {
+                            violations.push(format!("seed {seed} variant {variant}: {error}"));
+                            0
+                        }
+                    };
+                    stats[3] += rounds;
+                }
+            }
+        }
+        eprintln!(
+            "pairs={} bounded_certified={} bounded_unavailable={} hydration_rounds={} violations={}",
+            stats[0],
+            stats[1],
+            stats[2],
+            stats[3],
+            violations.len()
+        );
+        assert!(
+            violations.is_empty(),
+            "{} violations; first 10:\n{}",
+            violations.len(),
+            violations
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        // The property must exercise both outcomes to be meaningful.
+        assert!(
+            stats[1] > 0 && stats[2] > 0,
+            "degenerate coverage: {stats:?}"
+        );
+    }
+
     fn manifest_entry(repo: &dyn Repository, path: &str, content: &str) -> (ManifestEntry, Hash) {
         let blob_hash = repo.put_blob(content.as_bytes().to_vec()).unwrap();
         (
@@ -2441,10 +2645,7 @@ mod tests {
     #[test]
     fn remote_commit_count_missing_history_cannot_certify_empty() {
         let walk = ReviewAncestorWalk {
-            missing_edges: vec![ReviewMissingEdge {
-                hash: Hash("33".repeat(32)),
-                depth: 1,
-            }],
+            missing_edges: vec![Hash("33".repeat(32))],
             ..Default::default()
         };
         let result = count_remote_branch_commits(&walk, "feature", |_| unreachable!());
@@ -3271,6 +3472,7 @@ async fn prepare_remote_review_ancestry(
         .chain(target.head.iter())
         .map(ToString::to_string)
         .collect();
+    let mut uncertified_candidate_rounds = 0usize;
     loop {
         budget.check_deadline()?;
         let resolution = crate::commands::merge::resolve_merge_base_identity_from_heads(
@@ -3284,8 +3486,33 @@ async fn prepare_remote_review_ancestry(
         budget.check_deadline()?;
         let missing = match resolution {
             crate::commands::merge::MergeBaseIdentity::Unavailable(
-                crate::commands::merge::MergeBaseUnavailable::IncompleteAncestry { missing },
-            ) => missing,
+                crate::commands::merge::MergeBaseUnavailable::IncompleteAncestry {
+                    missing,
+                    link_gaps,
+                },
+            ) => {
+                // Fetch exactly the blocking gaps first. When a candidate stays
+                // uncertified for a second round, also fetch its first-parent
+                // gap so deep blocking chains (e.g. a merged branch forked
+                // below the candidate) can link into its ancestry instead of
+                // being walked to the root; the certification rule itself is
+                // unchanged by what is fetched.
+                if link_gaps.is_empty() {
+                    uncertified_candidate_rounds = 0;
+                    missing
+                } else {
+                    uncertified_candidate_rounds += 1;
+                    let mut wanted = missing;
+                    if uncertified_candidate_rounds >= 2 {
+                        wanted.extend(
+                            link_gaps
+                                .into_iter()
+                                .filter(|gap| !requested.contains(gap.as_str())),
+                        );
+                    }
+                    wanted
+                }
+            }
             crate::commands::merge::MergeBaseIdentity::Commit(base) => {
                 requested.insert(base.to_string());
                 if requested.len() > MAX_EXACT_COMMITS {
@@ -5949,13 +6176,7 @@ fn count_remote_branch_commits(
         return Err(OakError::IncompleteAncestry {
             left: branch.to_string(),
             right: "remote contribution history".to_string(),
-            missing: format_missing_hashes(
-                &walk
-                    .missing_edges
-                    .iter()
-                    .map(|edge| edge.hash.clone())
-                    .collect::<Vec<_>>(),
-            ),
+            missing: format_missing_hashes(&walk.missing_edges),
         });
     }
     Ok(count)
@@ -6569,105 +6790,65 @@ fn first_common_ancestor(
     left: &Hash,
     right: &Hash,
 ) -> Result<ForkPointResolution> {
-    let left_walk = collect_ancestors(repo, left)?;
-    let right_walk = collect_ancestors(repo, right)?;
-    let right_ancestors: HashSet<String> = right_walk
-        .ancestors
-        .iter()
-        .map(|hash| hash.to_string())
-        .collect();
-    for hash in &left_walk.ancestors {
-        if right_ancestors.contains(&hash.to_string()) {
-            let left_depth = left_walk.depth(hash).unwrap_or(usize::MAX);
-            let right_depth = right_walk.depth(hash).unwrap_or(usize::MAX);
-            let missing =
-                missing_edges_that_can_hide_fork(&left_walk, left_depth, &right_walk, right_depth);
-            if !missing.is_empty() {
-                return Ok(ForkPointResolution::Unavailable { missing });
-            }
-            return Ok(ForkPointResolution::Found(hash.clone()));
+    // One certification rule for merge base and review fork point: a fork
+    // point on a partial graph is either the complete-graph result or
+    // unavailable (see `certify_common_ancestor_from_walks`).
+    use crate::commands::merge::CommonAncestorCertificate;
+    let (certificate, left_walk, right_walk) =
+        crate::commands::merge::certify_common_ancestor(repo, left, right)?;
+    Ok(match certificate {
+        CommonAncestorCertificate::Certified(hash) => ForkPointResolution::Found(hash),
+        CommonAncestorCertificate::Uncertified { missing, .. } => {
+            ForkPointResolution::Unavailable { missing }
         }
-    }
-    let missing = all_missing_edges(&left_walk, &right_walk);
-    if !missing.is_empty() {
-        return Ok(ForkPointResolution::Unavailable { missing });
-    }
-    Ok(ForkPointResolution::None)
+        CommonAncestorCertificate::NoCommonAncestor => {
+            let missing: Vec<Hash> = left_walk
+                .missing_edges()
+                .iter()
+                .chain(right_walk.missing_edges())
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                ForkPointResolution::None
+            } else {
+                ForkPointResolution::Unavailable { missing }
+            }
+        }
+    })
 }
 
+/// Local ancestry of one head, for contribution counting. Merge-base / fork
+/// point selection uses `merge::certify_common_ancestor` instead.
 #[derive(Default)]
 struct ReviewAncestorWalk {
     ancestors: Vec<Hash>,
-    depths: HashMap<String, usize>,
-    missing_edges: Vec<ReviewMissingEdge>,
-}
-
-impl ReviewAncestorWalk {
-    fn depth(&self, hash: &Hash) -> Option<usize> {
-        self.depths.get(hash.as_str()).copied()
-    }
-}
-
-struct ReviewMissingEdge {
-    hash: Hash,
-    depth: usize,
+    missing_edges: Vec<Hash>,
 }
 
 fn collect_ancestors(repo: &dyn Repository, head: &Hash) -> Result<ReviewAncestorWalk> {
     let mut out = Vec::new();
-    let mut depths = HashMap::new();
     let mut missing_edges = Vec::new();
-    let mut queue = VecDeque::from([(head.clone(), 0usize)]);
+    let mut queue = VecDeque::from([head.clone()]);
     let mut seen = HashSet::new();
-    while let Some((hash, depth)) = queue.pop_front() {
+    while let Some(hash) = queue.pop_front() {
         if !seen.insert(hash.to_string()) {
             continue;
         }
         let Some(commit) = repo.get_commit(&hash)? else {
-            missing_edges.push(ReviewMissingEdge { hash, depth });
+            missing_edges.push(hash);
             continue;
         };
-        depths.insert(hash.to_string(), depth);
         out.push(hash);
-        if let Some(parent) = commit.parent_hash {
-            queue.push_back((parent, depth + 1));
-        }
-        if let Some(merge_parent) = commit.merge_parent_hash {
-            queue.push_back((merge_parent, depth + 1));
-        }
+        queue.extend(
+            [commit.parent_hash, commit.merge_parent_hash]
+                .into_iter()
+                .flatten(),
+        );
     }
     Ok(ReviewAncestorWalk {
         ancestors: out,
-        depths,
         missing_edges,
     })
-}
-
-fn missing_edges_that_can_hide_fork(
-    left: &ReviewAncestorWalk,
-    left_depth: usize,
-    right: &ReviewAncestorWalk,
-    right_depth: usize,
-) -> Vec<Hash> {
-    left.missing_edges
-        .iter()
-        .filter(|edge| edge.depth <= left_depth)
-        .chain(
-            right
-                .missing_edges
-                .iter()
-                .filter(|edge| edge.depth <= right_depth),
-        )
-        .map(|edge| edge.hash.clone())
-        .collect()
-}
-
-fn all_missing_edges(left: &ReviewAncestorWalk, right: &ReviewAncestorWalk) -> Vec<Hash> {
-    left.missing_edges
-        .iter()
-        .chain(right.missing_edges.iter())
-        .map(|edge| edge.hash.clone())
-        .collect()
 }
 
 fn format_missing_hashes(hashes: &[Hash]) -> String {
