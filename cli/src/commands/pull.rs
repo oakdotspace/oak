@@ -1087,8 +1087,92 @@ pub async fn run(
     continue_after_conflict: bool,
     abort: bool,
 ) -> Result<()> {
+    run_with_options(
+        path,
+        remote_url,
+        PullOptions {
+            force,
+            branch_only: false,
+        },
+        continue_after_conflict,
+        abort,
+    )
+    .await
+}
+
+/// Per-invocation `oak pull` switches beyond the remote.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PullOptions {
+    /// Discard local commits not on the remote (phase 2 only).
+    pub force: bool,
+    /// Refresh only the current branch head + metadata; skip the parent
+    /// sync (phase 3) and the merged-branch sweep (phase 4) (fb-314).
+    pub branch_only: bool,
+}
+
+/// Human `oak pull` with options. Output and exit codes match the historical
+/// command; `--branch-only` adds a loud "parent not synced" warning.
+pub async fn run_with_options(
+    path: &Path,
+    remote_url: Option<&str>,
+    options: PullOptions,
+    continue_after_conflict: bool,
+    abort: bool,
+) -> Result<()> {
+    let Some(pull) =
+        run_resolving_remote(path, remote_url, options, continue_after_conflict, abort).await?
+    else {
+        return Ok(());
+    };
+    if pull.receipt.parent_sync == ParentSyncState::Skipped {
+        if let Some(parent) = pull.receipt.parent.as_deref() {
+            output::warning(&format!(
+                "Parent '{parent}' was not synced (--branch-only). Run `oak pull` to converge this branch with '{parent}' before merging."
+            ));
+        }
+    }
+    match pull.deferred_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// `oak pull --json` (fb-319/353): the same pull, reporting one JSON
+/// document on stdout. Narration goes to stderr. A parent-sync conflict (or
+/// other parent-sync failure) still prints the receipt, then exits with the
+/// same non-zero code as the human command.
+pub async fn run_json(path: &Path, remote_url: Option<&str>, options: PullOptions) -> Result<()> {
+    output::route_narration_to_stderr();
+    let Some(pull) = run_resolving_remote(path, remote_url, options, false, false).await? else {
+        return Err(OakError::InvalidArgument(
+            "`oak pull --json` cannot be combined with --continue or --abort".to_string(),
+        ));
+    };
+    let mut receipt = pull.receipt;
+    if pull.deferred_error.is_some() {
+        receipt.conflict_paths = crate::work_state::conflict_paths_for_path(path);
+    }
+    output::print_json(&receipt)?;
+    match pull.deferred_error {
+        Some(error) => {
+            // The receipt IS this run's JSON document; the error goes to
+            // stderr and the exit code carries it (no second document).
+            output::mark_json_payload_emitted();
+            Err(error)
+        }
+        None => Ok(()),
+    }
+}
+
+async fn run_resolving_remote(
+    path: &Path,
+    remote_url: Option<&str>,
+    options: PullOptions,
+    continue_after_conflict: bool,
+    abort: bool,
+) -> Result<Option<PullRun>> {
     if continue_after_conflict || abort {
-        return run_once(path, "", false, force, continue_after_conflict, abort).await;
+        return run_once(path, "", false, options, continue_after_conflict, abort).await;
     }
 
     let remote = super::push::resolve_push_remote(path, remote_url)?;
@@ -1096,7 +1180,7 @@ pub async fn run(
         path,
         &remote.url,
         remote.persist,
-        force,
+        options,
         continue_after_conflict,
         abort,
     )
@@ -1115,7 +1199,7 @@ pub async fn run(
                 path,
                 &origin,
                 remote.persist,
-                force,
+                options,
                 continue_after_conflict,
                 abort,
             )
@@ -1125,57 +1209,573 @@ pub async fn run(
     }
 }
 
+/// One completed pull: the receipt plus the parent-sync error (if any) the
+/// caller must still surface with the historical exit code.
+struct PullRun {
+    receipt: PullJson,
+    deferred_error: Option<OakError>,
+}
+
+/// How phase 2 moved the current branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchUpdateState {
+    UpToDate,
+    FastForward,
+    /// History was re-anchored (409 divergence re-parent, or `--force`).
+    Reparented,
+    /// `--force` replaced local-only history (parked on an orphan branch).
+    Forced,
+    /// Without `--force` and without a re-parent edge, the branch head moved
+    /// to a commit that does not contain the previous head: local commits
+    /// may no longer be on the branch. Never reported as benign.
+    Replaced,
+}
+
+/// What phase 3 (parent sync) did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentSyncState {
+    /// The parent had nothing new for this branch.
+    UpToDate,
+    /// The branch was moved to the parent head (empty-branch reseed).
+    FastForward,
+    /// A sync commit merged the parent into the branch.
+    Merged,
+    /// The branch had already been merged on main; switched to a new branch.
+    ReconciledMergedBranch,
+    /// Conflicts were written; finish with `oak pull --continue`.
+    Conflict,
+    /// The parent sync failed; see `parent_sync_error`.
+    Failed,
+    /// Skipped on request (`--branch-only`).
+    Skipped,
+    /// Not attempted: the branch fetch itself paused on a conflict (the
+    /// 409 divergence re-parent overlapped local edits).
+    NotRun,
+    /// The branch has no parent to sync from.
+    NoParent,
+    /// The parent has no commits yet.
+    ParentEmpty,
+    /// The branch has no commits and nothing to seed.
+    NoCommits,
+    /// The branch head moved in a way this receipt cannot classify.
+    Updated,
+}
+
+/// `oak pull --json` receipt. Append-only within `schema_version`.
+#[derive(Debug, serde::Serialize)]
+pub struct PullJson {
+    pub schema_version: u32,
+    /// Remote URL this pull contacted (userinfo redacted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// `owner/name` of the remote repository, when linked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Current branch when the pull started.
+    pub branch: Option<String>,
+    /// Current branch when the pull finished (differs only when a branch
+    /// that was already merged on main was reconciled onto a new branch).
+    pub branch_after: Option<String>,
+    pub head_before: Option<String>,
+    pub head_after: Option<String>,
+    pub parent: Option<String>,
+    /// Local parent head before the pull (the last observed remote head).
+    pub parent_head_before: Option<String>,
+    /// Local parent head after the pull. Equals `parent_head_before` when
+    /// the parent was not synced.
+    pub parent_head_after: Option<String>,
+    /// Commits the branch fetch received; null when not observable (see
+    /// `unknowns`).
+    pub commits_fetched: Option<u64>,
+    /// How the branch fetch moved the branch head.
+    pub branch_update: BranchUpdateState,
+    /// `true` only when this run completed a parent sync (including a no-op
+    /// "already up to date" or a branch without a parent).
+    pub parent_synced: bool,
+    pub parent_sync: ParentSyncState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_sync_error: Option<String>,
+    /// Stable error code of a failed parent sync (the `error.code` the JSON
+    /// error envelope would have carried), e.g. `remote_error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_sync_error_code: Option<String>,
+    /// Summary: `up_to_date`, `fast_forward`, `reparented`, `merged`,
+    /// `reconciled_merged_branch`, `conflict`, `failed`, or
+    /// `parent_not_synced` (`--branch-only`).
+    pub convergence: &'static str,
+    /// `refreshed`, `unchanged`, `retained_local`, `retained_newer_local`,
+    /// or `unknown`.
+    pub description: &'static str,
+    pub description_refreshed: bool,
+    pub description_retained_local: bool,
+    /// Local description still differs from its confirmed remote baseline.
+    pub description_pending: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pruned: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflict_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_count: Option<usize>,
+    /// Fields this receipt could not observe, by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unknowns: Vec<String>,
+    pub recommended_next_commands: Vec<String>,
+}
+
+/// Local branch/parent/description state observed before and after pull
+/// phases. Reads only; never takes the workdir lock.
+struct PullObservation {
+    branch: Option<String>,
+    head: Option<Hash>,
+    parent: Option<String>,
+    parent_head: Option<Hash>,
+    description_pending: bool,
+}
+
+fn observe_pull_state(path: &Path) -> Result<PullObservation> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let branch = repo
+        .get_current_branch_name()?
+        .filter(|name| !name.is_empty());
+    let head = match branch.as_deref() {
+        Some(name) => repo.get_branch_head(name)?,
+        None => repo.get_head()?,
+    };
+    let row = match branch.as_deref() {
+        Some(name) => repo.get_branch(name)?,
+        None => None,
+    };
+    let parent = row.as_ref().and_then(|row| row.parent_branch.clone());
+    let parent_head = match parent.as_deref() {
+        Some(parent) => repo.get_branch_head(parent)?,
+        None => None,
+    };
+    let description_pending = match branch.as_deref() {
+        Some(name) => repo.branch_description_pending(name)?,
+        None => false,
+    };
+    Ok(PullObservation {
+        branch,
+        head,
+        parent,
+        parent_head,
+        description_pending,
+    })
+}
+
+fn classify_branch_update(
+    path: &Path,
+    before: Option<&Hash>,
+    after: Option<&Hash>,
+    force: bool,
+) -> Result<BranchUpdateState> {
+    let (before, after) = match (before, after) {
+        (_, None) => return Ok(BranchUpdateState::UpToDate),
+        (None, Some(_)) => return Ok(BranchUpdateState::FastForward),
+        (Some(before), Some(after)) if before == after => return Ok(BranchUpdateState::UpToDate),
+        (Some(before), Some(after)) => (before, after),
+    };
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    if super::sync::local_history_contains(&repo, after, before)? {
+        // A 409 re-parent also descends from the old tip (merge-parent
+        // edge); it records the old tip as merge parent, a fast-forward
+        // does not.
+        let reparented = repo
+            .get_commit(after)?
+            .and_then(|commit| commit.merge_parent_hash)
+            .is_some_and(|merge_parent| &merge_parent == before);
+        return Ok(if reparented {
+            BranchUpdateState::Reparented
+        } else {
+            BranchUpdateState::FastForward
+        });
+    }
+    Ok(if force {
+        BranchUpdateState::Forced
+    } else {
+        BranchUpdateState::Replaced
+    })
+}
+
+fn classify_parent_sync(
+    path: &Path,
+    head_before_sync: Option<&Hash>,
+    after: &PullObservation,
+) -> Result<ParentSyncState> {
+    if after.parent_head.is_none() {
+        return Ok(ParentSyncState::ParentEmpty);
+    }
+    if after.head.as_ref() == head_before_sync {
+        return Ok(ParentSyncState::UpToDate);
+    }
+    if after.head.is_some() && after.head == after.parent_head {
+        return Ok(ParentSyncState::FastForward);
+    }
+    let Some(head) = after.head.as_ref() else {
+        return Ok(ParentSyncState::Updated);
+    };
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let merged = repo.get_commit(head)?.is_some_and(|commit| {
+        commit.merge_parent_hash.as_ref() == after.parent_head.as_ref()
+            && commit.parent_hash.as_ref() == head_before_sync
+    });
+    Ok(if merged {
+        ParentSyncState::Merged
+    } else {
+        ParentSyncState::Updated
+    })
+}
+
+/// `oak pull --branch-only` leaves a durable per-branch marker so `oak
+/// status` keeps saying that branch still needs a parent sync; only a
+/// completed parent sync of that same branch clears its entry.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ParentSyncDeferred {
+    pub branch: String,
+    pub parent: String,
+    /// Unix seconds.
+    pub deferred_at: u64,
+}
+
+/// Stored form: one entry per branch. The first release of this marker wrote
+/// a single `ParentSyncDeferred` object; it is still read (as a one-entry
+/// set) and rewritten in this form on the next update.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ParentSyncDeferredSet {
+    branches: std::collections::BTreeMap<String, ParentSyncDeferred>,
+}
+
+fn load_parent_sync_deferred(repo: &dyn Repository) -> ParentSyncDeferredSet {
+    let Some(raw) = repo
+        .get_metadata(MetadataKey::ParentSyncDeferred)
+        .ok()
+        .flatten()
+        .filter(|raw| !raw.is_empty())
+    else {
+        return ParentSyncDeferredSet::default();
+    };
+    if let Ok(set) = serde_json::from_str::<ParentSyncDeferredSet>(&raw) {
+        return set;
+    }
+    let mut set = ParentSyncDeferredSet::default();
+    if let Ok(single) = serde_json::from_str::<ParentSyncDeferred>(&raw) {
+        set.branches.insert(single.branch.clone(), single);
+    }
+    set
+}
+
+fn store_parent_sync_deferred(repo: &dyn Repository, set: &ParentSyncDeferredSet) -> Result<()> {
+    if set.branches.is_empty() {
+        repo.set_metadata(MetadataKey::ParentSyncDeferred, "")
+    } else {
+        repo.set_metadata(
+            MetadataKey::ParentSyncDeferred,
+            &serde_json::to_string(set)?,
+        )
+    }
+}
+
+pub(crate) fn read_parent_sync_deferred(
+    repo: &dyn Repository,
+    branch: &str,
+) -> Option<ParentSyncDeferred> {
+    load_parent_sync_deferred(repo).branches.remove(branch)
+}
+
+fn record_parent_sync_deferred(path: &Path, branch: &str, parent: &str) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let mut set = load_parent_sync_deferred(&repo);
+    set.branches.insert(
+        branch.to_string(),
+        ParentSyncDeferred {
+            branch: branch.to_string(),
+            parent: parent.to_string(),
+            deferred_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or_default(),
+        },
+    );
+    store_parent_sync_deferred(&repo, &set)
+}
+
+/// Clear the deferral of exactly the branches whose parent sync completed.
+fn clear_parent_sync_deferred(path: &Path, branches: &[Option<&str>]) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let mut set = load_parent_sync_deferred(&repo);
+    let mut changed = false;
+    for branch in branches.iter().flatten() {
+        changed |= set.branches.remove(*branch).is_some();
+    }
+    if changed {
+        store_parent_sync_deferred(&repo, &set)?;
+    }
+    Ok(())
+}
+
+fn hex(hash: Option<&Hash>) -> Option<String> {
+    hash.map(ToString::to_string)
+}
+
 async fn run_once(
     path: &Path,
     remote_url: &str,
     persist_remote: bool,
-    force: bool,
+    options: PullOptions,
     continue_after_conflict: bool,
     abort: bool,
-) -> Result<()> {
+) -> Result<Option<PullRun>> {
+    let force = options.force;
     if continue_after_conflict && abort {
         return Err(OakError::Io(std::io::Error::other(
             "--continue and --abort cannot be combined",
         )));
     }
     if continue_after_conflict {
-        return super::sync::sync_continue(path);
+        let branch = observe_pull_state(path)?.branch;
+        super::sync::sync_continue(path)?;
+        // This branch's paused parent sync is now complete.
+        clear_parent_sync_deferred(path, &[branch.as_deref()])?;
+        return Ok(None);
     }
     if abort {
-        return super::sync::sync_abort(path);
+        super::sync::sync_abort(path)?;
+        return Ok(None);
     }
 
     let branch_open_at_pull_start = current_open_branch_name(path)?;
+    let before = observe_pull_state(path)?;
 
-    // Phase 2: fetch current branch
-    fetch_current_branch(path, remote_url, persist_remote, force).await?;
+    // Phase 2: fetch current branch. A divergence re-parent whose overlay
+    // overlaps local edits pauses in the ordinary conflict flow; report it
+    // in the receipt like a parent-sync conflict (same exit code).
+    let (stats, fetch_conflict) =
+        match fetch_current_branch_with_stats(path, remote_url, persist_remote, force).await {
+            Ok(stats) => (Some(stats), None),
+            Err(OakError::MergeConflict(count)) => (None, Some(count)),
+            Err(error) => return Err(error),
+        };
+    let after_fetch = observe_pull_state(path)?;
+    let branch_update =
+        classify_branch_update(path, before.head.as_ref(), after_fetch.head.as_ref(), force)?;
 
-    // Phase 3: sync parent into current branch. The branch may have no
-    // parent (e.g. detached or a freshly-init'd repo with no remote yet);
-    // surface those as success — there's nothing to sync.
-    match super::sync::sync_from_parent_for_pull(
-        path,
-        branch_open_at_pull_start.as_deref(),
-        Some(remote_url),
-    )
-    .await
-    {
-        Ok(Some(reconciled)) => super::merge::print_remote_merge_reconcile(&reconciled),
-        Ok(None) => {}
-        Err(OakError::BranchNotFound(msg)) if msg.contains("no parent to sync from") => {}
-        Err(OakError::NoCommits) => {}
-        Err(e) => return Err(e),
+    let mut unknowns = Vec::new();
+    let mut replaced_head = None;
+    if branch_update == BranchUpdateState::Replaced {
+        if let (Some(old), Some(new)) = (before.head.as_ref(), after_fetch.head.as_ref()) {
+            output::warning(&format!(
+                "Branch head moved from {} to {}, which does not contain it: local commits after the remote head may no longer be on this branch. The old commit {} is still in the local store; inspect it with `oak diff {}` before doing anything else.",
+                old.short(),
+                new.short(),
+                old,
+                old
+            ));
+            replaced_head = Some(old.to_string());
+        }
+        unknowns.push("local_commits_preserved".to_string());
+    }
+    let commits_fetched = match stats.as_ref() {
+        Some(stats) if stats.counters_complete => Some(stats.commits_received),
+        _ => {
+            unknowns.push("commits_fetched".to_string());
+            None
+        }
+    };
+    let description = match stats.as_ref().and_then(|stats| stats.branch_description) {
+        Some(outcome) => outcome.as_str(),
+        None => {
+            unknowns.push("description".to_string());
+            "unknown"
+        }
+    };
+
+    let mut deferred_error = None;
+    let mut parent_sync_error = None;
+    let mut parent_sync_error_code = None;
+    let mut conflict_count = None;
+    let mut pruned = Vec::new();
+    let parent_sync = if let Some(count) = fetch_conflict {
+        conflict_count = Some(count);
+        deferred_error = Some(OakError::MergeConflict(count));
+        ParentSyncState::NotRun
+    } else if options.branch_only {
+        // Phase 3/4 skipped on request. Phase 2's publication is the same
+        // one an ordinary pull commits before its parent sync, so the branch
+        // is in a state every later command already handles; the marker only
+        // keeps `oak status` honest about the pending convergence.
+        if let (Some(branch), Some(parent)) =
+            (after_fetch.branch.as_deref(), after_fetch.parent.as_deref())
+        {
+            record_parent_sync_deferred(path, branch, parent)?;
+        }
+        ParentSyncState::Skipped
+    } else {
+        // Phase 3: sync parent into current branch. The branch may have no
+        // parent (e.g. detached or a freshly-init'd repo with no remote yet);
+        // surface those as success — there's nothing to sync.
+        let state = match super::sync::sync_from_parent_for_pull(
+            path,
+            branch_open_at_pull_start.as_deref(),
+            Some(remote_url),
+        )
+        .await
+        {
+            Ok(Some(reconciled)) => {
+                super::merge::print_remote_merge_reconcile(&reconciled);
+                ParentSyncState::ReconciledMergedBranch
+            }
+            Ok(None) => {
+                let after = observe_pull_state(path)?;
+                classify_parent_sync(path, after_fetch.head.as_ref(), &after)?
+            }
+            Err(OakError::BranchNotFound(msg)) if msg.contains("no parent to sync from") => {
+                ParentSyncState::NoParent
+            }
+            Err(OakError::NoCommits) => ParentSyncState::NoCommits,
+            Err(OakError::MergeConflict(count)) => {
+                conflict_count = Some(count);
+                deferred_error = Some(OakError::MergeConflict(count));
+                ParentSyncState::Conflict
+            }
+            Err(error) => {
+                parent_sync_error = Some(error.to_string());
+                parent_sync_error_code = Some(
+                    output::JsonErrorEnvelope::from_error(&error)
+                        .error
+                        .code
+                        .clone(),
+                );
+                deferred_error = Some(error);
+                ParentSyncState::Failed
+            }
+        };
+
+        if deferred_error.is_none() {
+            // Only the branch whose parent sync just completed (and, when a
+            // merged branch was reconciled onto a new one, the closed one).
+            clear_parent_sync_deferred(
+                path,
+                &[after_fetch.branch.as_deref(), before.branch.as_deref()],
+            )?;
+            // Phase 4: with main's history freshly refreshed, sweep local
+            // rows for branches whose work already landed on main (merged
+            // here, by another client, or in the web UI) so they stop
+            // cluttering `oak switch`.
+            let ctx = crate::resolve::resolve(path)?;
+            let repo = SqliteRepository::open(&ctx.db_path()?)?;
+            pruned = super::merge::prune_merged_branches(&repo)?;
+            super::merge::print_pruned_branches(&pruned);
+        }
+        state
+    };
+
+    let after = observe_pull_state(path)?;
+    let parent_synced = matches!(
+        parent_sync,
+        ParentSyncState::UpToDate
+            | ParentSyncState::FastForward
+            | ParentSyncState::Merged
+            | ParentSyncState::ReconciledMergedBranch
+            | ParentSyncState::NoParent
+            | ParentSyncState::ParentEmpty
+            | ParentSyncState::NoCommits
+            | ParentSyncState::Updated
+    );
+    let convergence = match parent_sync {
+        ParentSyncState::Conflict => "conflict",
+        _ if conflict_count.is_some() => "conflict",
+        ParentSyncState::Failed => "failed",
+        ParentSyncState::Skipped => "parent_not_synced",
+        ParentSyncState::ReconciledMergedBranch => "reconciled_merged_branch",
+        ParentSyncState::Merged | ParentSyncState::Updated => "merged",
+        _ if branch_update == BranchUpdateState::Replaced => "replaced",
+        _ if matches!(
+            branch_update,
+            BranchUpdateState::Reparented | BranchUpdateState::Forced
+        ) =>
+        {
+            "reparented"
+        }
+        ParentSyncState::FastForward => "fast_forward",
+        _ if branch_update == BranchUpdateState::FastForward => "fast_forward",
+        _ => "up_to_date",
+    };
+
+    let mut recommended_next_commands = Vec::new();
+    match parent_sync {
+        ParentSyncState::Conflict | ParentSyncState::NotRun => {
+            recommended_next_commands.extend([
+                "oak conflict status --json".to_string(),
+                "oak pull --continue".to_string(),
+                "oak pull --abort".to_string(),
+            ]);
+        }
+        ParentSyncState::Failed => {
+            recommended_next_commands.push("oak status --json".to_string());
+        }
+        ParentSyncState::Skipped => {
+            recommended_next_commands.push("oak pull --json".to_string());
+        }
+        _ => {
+            recommended_next_commands.push("oak status --json".to_string());
+        }
+    }
+    if let Some(old) = replaced_head.as_deref() {
+        recommended_next_commands.insert(0, format!("oak diff {old} --stat"));
+        recommended_next_commands.insert(1, "oak log --json".to_string());
     }
 
-    // Phase 4: with main's history freshly refreshed, sweep local rows for
-    // branches whose work already landed on main (merged here, by another
-    // client, or in the web UI) so they stop cluttering `oak switch`.
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = SqliteRepository::open(&ctx.db_path()?)?;
-    let pruned = super::merge::prune_merged_branches(&repo)?;
-    super::merge::print_pruned_branches(&pruned);
+    let repo_identity = {
+        let ctx = crate::resolve::resolve(path)?;
+        let repo = SqliteRepository::open(&ctx.db_path()?)?;
+        super::read_repo_identity(&repo)
+            .ok()
+            .map(|(owner, name)| format!("{owner}/{name}"))
+    };
 
-    Ok(())
+    let receipt = PullJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        remote: (!remote_url.is_empty())
+            .then(|| crate::http::redact_url_userinfo(remote_url.trim_end_matches('/'))),
+        repo: repo_identity,
+        branch: before.branch.clone(),
+        branch_after: after.branch.clone(),
+        head_before: hex(before.head.as_ref()),
+        head_after: hex(after.head.as_ref()),
+        parent: before.parent.clone().or_else(|| after.parent.clone()),
+        parent_head_before: hex(before.parent_head.as_ref()),
+        parent_head_after: hex(after.parent_head.as_ref()),
+        commits_fetched,
+        branch_update,
+        parent_synced,
+        parent_sync,
+        parent_sync_error,
+        parent_sync_error_code,
+        convergence,
+        description,
+        description_refreshed: description == "refreshed",
+        description_retained_local: matches!(
+            description,
+            "retained_local" | "retained_newer_local"
+        ),
+        description_pending: after.description_pending,
+        pruned,
+        conflict_paths: Vec::new(),
+        conflict_count,
+        unknowns,
+        recommended_next_commands,
+    };
+    Ok(Some(PullRun {
+        receipt,
+        deferred_error,
+    }))
 }
 
 fn current_open_branch_name(path: &Path) -> Result<Option<String>> {
@@ -1203,6 +1803,19 @@ pub async fn fetch_current_branch(
     persist_remote: bool,
     force: bool,
 ) -> Result<()> {
+    fetch_current_branch_with_stats(path, remote_url, persist_remote, force)
+        .await
+        .map(|_| ())
+}
+
+/// [`fetch_current_branch`], returning what the fetch observed (commit
+/// counts, the pulled branch's description outcome) for `oak pull --json`.
+pub(crate) async fn fetch_current_branch_with_stats(
+    path: &Path,
+    remote_url: &str,
+    persist_remote: bool,
+    force: bool,
+) -> Result<PullAcquisitionStats> {
     let ctx = crate::resolve::resolve(path)?;
     let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
     let db_path = ctx.db_path()?;
@@ -1226,7 +1839,7 @@ pub async fn fetch_current_branch(
 
     let (owner, repo_name) = super::read_repo_identity(&repo)?;
 
-    pull_async(
+    pull_async_with_stats(
         &lock,
         &repo,
         remote_url,
@@ -1236,6 +1849,8 @@ pub async fn fetch_current_branch(
         force,
         &work_tree,
         api_key.as_deref(),
+        true,
+        PullWorktreeMode::Apply,
     )
     .await
 }
@@ -1324,6 +1939,9 @@ fn apply_pull_renames(
 struct PullRefPublication {
     orphaned_branch: Option<String>,
     renames_applied: usize,
+    /// Description outcome for the pulled (requested) branch, when the
+    /// response carried its row.
+    branch_description: Option<PulledDescription>,
 }
 
 struct PublishTxn<'a> {
@@ -1396,21 +2014,58 @@ fn resolve_response_head(
     Ok(fallback.map(|h| (branch, h)))
 }
 
+/// What one pull did to a branch's local description (fb-319 receipt).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PulledDescription {
+    /// The remote value replaced a different local value.
+    Refreshed,
+    /// The local value already matched what the response carried.
+    Unchanged,
+    /// A pending local edit (no confirmed sync baseline) was kept.
+    RetainedLocal,
+    /// A local edit newer than this response was kept (generation fence).
+    RetainedNewerLocal,
+}
+
+impl PulledDescription {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            PulledDescription::Refreshed => "refreshed",
+            PulledDescription::Unchanged => "unchanged",
+            PulledDescription::RetainedLocal => "retained_local",
+            PulledDescription::RetainedNewerLocal => "retained_newer_local",
+        }
+    }
+}
+
 fn reconcile_pull_branch(
     repo: &SqliteRepository,
     branch: &Branch,
     observed_generation: i64,
-) -> Result<()> {
+) -> Result<PulledDescription> {
+    let before = repo
+        .get_branch(&branch.name)?
+        .and_then(|existing| existing.description);
     let fresh = repo.reconcile_pulled_branch_metadata(branch, observed_generation)?;
     if !fresh {
         output::warning(&format!("Retained newer local description for branch {:?}: the remote response predates a local metadata update. Run `oak pull` again to refresh.", branch.name));
-    } else if repo.branch_description_pending(&branch.name)? {
+        return Ok(PulledDescription::RetainedNewerLocal);
+    }
+    if repo.branch_description_pending(&branch.name)? {
         output::warning(&format!(
             "Retained local description for branch {:?}: it differs from the remote and has no confirmed synchronization baseline. Inspect `oak branch list --remote --json`, then use `oak desc` on that branch with your chosen description to publish it.",
             branch.name
         ));
+        return Ok(PulledDescription::RetainedLocal);
     }
-    Ok(())
+    let after = repo
+        .get_branch(&branch.name)?
+        .and_then(|existing| existing.description);
+    Ok(if before == after {
+        PulledDescription::Unchanged
+    } else {
+        PulledDescription::Refreshed
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1440,9 +2095,13 @@ fn publish_pull_refs_at_generation(
     // with the generation the first reconcile just advanced and falsely
     // report a "newer local description" (D1).
     let mut reconciled: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut branch_description = None;
     if let Some(br_data) = &pull_resp.branch {
         let br = branch_from_pull_data(br_data)?;
-        reconcile_pull_branch(repo, &br, observed_generation)?;
+        let outcome = reconcile_pull_branch(repo, &br, observed_generation)?;
+        if branch_name == Some(br_data.name.as_str()) {
+            branch_description = Some(outcome);
+        }
         reconciled.insert(br_data.name.as_str());
 
         // Set as current if we don't have one.
@@ -1471,7 +2130,10 @@ fn publish_pull_refs_at_generation(
             continue;
         }
         let br = branch_from_pull_data(br_data)?;
-        reconcile_pull_branch(repo, &br, observed_generation)?;
+        let outcome = reconcile_pull_branch(repo, &br, observed_generation)?;
+        if branch_name == Some(br_data.name.as_str()) {
+            branch_description = Some(outcome);
+        }
     }
 
     // Set current branch from branches vec if not already set.
@@ -1522,6 +2184,7 @@ fn publish_pull_refs_at_generation(
     Ok(PullRefPublication {
         orphaned_branch,
         renames_applied,
+        branch_description,
     })
 }
 
@@ -1574,6 +2237,10 @@ pub(crate) struct PullAcquisitionStats {
     pub(crate) blob_fetch: BlobFetchStats,
     pub(crate) materialization_passes: u64,
     pub(crate) counters_complete: bool,
+    /// Description outcome for the requested branch; `None` when the
+    /// response did not carry its row or the pull took the 409 re-parent
+    /// path (which does not observe the remote description).
+    pub(crate) branch_description: Option<PulledDescription>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1737,6 +2404,7 @@ pub(crate) async fn pull_async_with_stats(
             last_rename_id,
             observed_generation,
         )?;
+        acquisition.branch_description = published.branch_description;
         if emit_human_output && published.renames_applied > 0 {
             output::info(&format!(
                 "Applied {} branch rename(s)",
@@ -1838,6 +2506,7 @@ pub(crate) async fn pull_async_with_stats(
         last_rename_id,
         observed_generation,
     )?;
+    acquisition.branch_description = published.branch_description;
     if emit_human_output && published.renames_applied > 0 {
         output::info(&format!(
             "Applied {} branch rename(s)",

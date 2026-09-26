@@ -160,11 +160,14 @@ pub struct AgentWorkState {
     pub publication_capacity: usize,
     pub publication_blocked: bool,
     pub mount: Option<serde_json::Value>,
+    /// `oak pull --branch-only` skipped this branch's parent sync.
+    pub parent_sync_deferred: Option<output::ParentSyncDeferredJson>,
 }
 
 impl From<AgentWorkState> for output::AgentStateJson {
     fn from(state: AgentWorkState) -> Self {
         output::AgentStateJson {
+            parent_sync_deferred: state.parent_sync_deferred,
             schema_version: AGENT_STATE_SCHEMA_VERSION,
             context: state.context.as_str().to_string(),
             repo_owner: state.repo_owner,
@@ -484,7 +487,15 @@ pub async fn checkout_agent_state(
         branch_name.as_deref(),
     ));
 
+    let parent_sync_deferred =
+        output::ParentSyncDeferredJson::for_branch(repo.as_ref(), branch_name.as_deref());
+    if let Some(deferred) = &parent_sync_deferred {
+        if !recommended_next_commands.contains(&deferred.sync_command) {
+            recommended_next_commands.push(deferred.sync_command.clone());
+        }
+    }
     Ok(AgentWorkState {
+        parent_sync_deferred,
         context: WorkContext::Checkout,
         repo_owner,
         repo_name,
@@ -622,6 +633,7 @@ pub async fn mount_agent_state(
     );
 
     Ok(AgentWorkState {
+        parent_sync_deferred: None,
         context: WorkContext::Mount,
         repo_owner: Some(cfg.owner.clone()),
         repo_name: Some(cfg.repo.clone()),

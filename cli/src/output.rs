@@ -20,6 +20,7 @@ static VERBOSE: AtomicBool = AtomicBool::new(false);
 static START: OnceLock<Instant> = OnceLock::new();
 static STRUCTURED_OUTPUT: AtomicBool = AtomicBool::new(false);
 static JSON_PAYLOAD_EMITTED: AtomicBool = AtomicBool::new(false);
+static NARRATION_TO_STDERR: AtomicBool = AtomicBool::new(false);
 
 /// Record that a command already wrote its full JSON payload to stdout.
 ///
@@ -502,8 +503,40 @@ fn emit_line(s: &str) {
         }
     });
     if !captured {
+        if NARRATION_TO_STDERR.load(Ordering::Relaxed) {
+            eprintln!("{s}");
+        } else {
+            write_stdout(s, true);
+        }
+    }
+}
+
+/// Internal: like [`emit_line`], but for the command's data document. Never
+/// rerouted by [`route_narration_to_stderr`], so a JSON command's one
+/// document still lands on stdout.
+fn emit_data_line(s: &str) {
+    let captured = CAPTURE_BUFFER.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        if let Some(ref mut lines) = *buf {
+            lines.push(s.to_string());
+            true
+        } else {
+            false
+        }
+    });
+    if !captured {
         write_stdout(s, true);
     }
+}
+
+/// Process-wide: send human narration (success/item/print_line/header lines
+/// that normally go to stdout) to stderr instead, leaving stdout for the one
+/// JSON document written through [`print_json`]. Unlike [`begin_capture`]
+/// (thread-local, discards narration), this keeps progress visible on
+/// stderr and also covers lines emitted from other runtime threads. Used by
+/// `oak pull --json` and `oak push --plan --json`.
+pub fn route_narration_to_stderr() {
+    NARRATION_TO_STDERR.store(true, Ordering::Relaxed);
 }
 
 /// Internal: write a complete diagnostic line to the capture buffer or to
@@ -558,7 +591,7 @@ pub fn print_json<T: Serialize>(value: &T) -> oak_core::Result<()> {
             doc.push('}');
         }
     }
-    emit_line(&doc);
+    emit_data_line(&doc);
     Ok(())
 }
 
@@ -609,6 +642,16 @@ pub struct JsonErrorBody {
     pub finish: Option<FinishErrorJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<CommitErrorJson>,
+    /// `description_stale` only: the stable refusal state
+    /// (`remote_changed`, `pending_local_edit`, `remote_unverified`,
+    /// `local_changed`), the branch, and whether simply retrying the same
+    /// command later may succeed (true only for `remote_unverified`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -912,9 +955,12 @@ impl JsonErrorEnvelope {
                 None,
                 None,
             ),
+            oak_core::OakError::DescriptionStale {
+                refresh_commands, ..
+            } => ("description_stale", refresh_commands.clone(), None, None),
             _ => ("error", Vec::new(), None, None),
         };
-        JsonErrorEnvelope {
+        let mut envelope = JsonErrorEnvelope {
             schema_version: crate::work_state::SCHEMA_VERSION,
             error: JsonErrorBody {
                 code: code.to_string(),
@@ -925,8 +971,17 @@ impl JsonErrorEnvelope {
                 recommended_next_commands,
                 finish,
                 commit,
+                state: None,
+                branch: None,
+                retryable: None,
             },
+        };
+        if let oak_core::OakError::DescriptionStale { branch, state, .. } = err {
+            envelope.error.state = Some(state.clone());
+            envelope.error.branch = Some(branch.clone());
+            envelope.error.retryable = Some(state == "remote_unverified");
         }
+        envelope
     }
 }
 
@@ -1031,6 +1086,34 @@ pub struct StatusJson {
     /// checkout is not linked to a remote).
     #[serde(flatten)]
     pub identity: crate::commands::RepoIdentityJson,
+    /// Present when `oak pull --branch-only` refreshed this branch without
+    /// converging with its parent; cleared by the next full `oak pull`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
+}
+
+/// The branch still needs a parent sync (fb-314).
+#[derive(Debug, Clone, Serialize)]
+pub struct ParentSyncDeferredJson {
+    pub parent: String,
+    /// Unix seconds when the parent sync was skipped.
+    pub deferred_at: u64,
+    /// Why the sync is pending: `pull_branch_only`.
+    pub reason: &'static str,
+    /// Exact command that converges the branch with its parent.
+    pub sync_command: String,
+}
+
+impl ParentSyncDeferredJson {
+    pub fn for_branch(repo: &dyn oak_core::Repository, branch: Option<&str>) -> Option<Self> {
+        let marker = crate::commands::pull::read_parent_sync_deferred(repo, branch?)?;
+        Some(Self {
+            parent: marker.parent,
+            deferred_at: marker.deferred_at,
+            reason: "pull_branch_only",
+            sync_command: "oak pull".to_string(),
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1077,6 +1160,9 @@ pub struct StatusCompactJson {
     pub recommended_next_commands: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mount: Option<serde_json::Value>,
+    /// See [`StatusJson::parent_sync_deferred`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -1162,6 +1248,8 @@ pub struct AgentStateJson {
     pub publication_blocked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mount: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1235,6 +1323,8 @@ pub struct AgentStateCompactJson {
     pub blocking_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mount: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
@@ -1299,6 +1389,7 @@ impl From<AgentStateJson> for AgentStateCompactJson {
             refresh_errors: state.refresh_errors,
             needs_pull: state.needs_pull,
             needs_push: state.needs_push,
+            parent_sync_deferred: state.parent_sync_deferred.clone(),
             finish_eligible: state.finish_eligible,
             dirty: state.dirty,
             change_count,

@@ -182,6 +182,8 @@ fn print_status_json(
         caveats: Vec::new(),
     };
     let progress = crate::work_state::checkout_progress_state(ctx);
+    let parent_sync_deferred =
+        output::ParentSyncDeferredJson::for_branch(repo, branch_name.as_deref());
 
     if compact {
         let counts = output::status_change_counts(&changes);
@@ -192,6 +194,9 @@ fn print_status_json(
         if changes_truncated {
             recommended_next_commands.push("oak status --json".to_string());
             recommended_next_commands.push("oak status --porcelain".to_string());
+        }
+        if let Some(deferred) = &parent_sync_deferred {
+            recommended_next_commands.push(deferred.sync_command.clone());
         }
         output::print_json(&output::StatusCompactJson {
             schema_version: crate::work_state::SCHEMA_VERSION,
@@ -214,6 +219,7 @@ fn print_status_json(
             progress_state: progress.json,
             recommended_next_commands,
             mount: None,
+            parent_sync_deferred,
         })?;
         return Ok(());
     }
@@ -246,6 +252,7 @@ fn print_status_json(
         sync_in_progress: progress.sync_in_progress,
         progress_state: progress.json,
         identity,
+        parent_sync_deferred,
     })
 }
 
@@ -505,6 +512,15 @@ fn print_status(
             }
             if let Some(parent) = branch.parent_branch.as_deref() {
                 output::print_line(&format!("Parent: {parent}"));
+            }
+            if let Some(deferred) = output::ParentSyncDeferredJson::for_branch(repo, Some(name)) {
+                output::print_line(&format!(
+                    "{}Parent sync pending:{} '{}' was not synced by `oak pull --branch-only`; run `{}` before merging",
+                    output::colors::YELLOW,
+                    output::colors::RESET,
+                    deferred.parent,
+                    deferred.sync_command,
+                ));
             }
             output::print_line(&format!(
                 "Created: {}",

@@ -557,6 +557,92 @@ async fn pull_409_overlapping_edits_route_to_existing_conflict_flow() {
     assert_eq!(blob.content, b"resolved\n");
 }
 
+/// `oak pull --json` (fb-319): a divergence re-parent that pauses on
+/// overlapping edits still prints ONE receipt on stdout (convergence
+/// `conflict`, the `--continue`/`--abort` commands, the conflicted path) and
+/// keeps the historical exit code 5.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_json_divergence_conflict_prints_receipt_and_exits_5() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let (repo, old_tip) = seed_diverged_workdir(&temp, &server.uri());
+    drop(repo);
+
+    let theirs_content = b"theirs version\n";
+    let theirs_blob = oak_core::hash_bytes(theirs_content);
+    let (root, wire_trees) = wire_tree_fixture(vec![ManifestEntry {
+        path: "ours.txt".to_string(),
+        blob_hash: theirs_blob,
+        mode: FileMode::Regular,
+    }]);
+    let seed_timestamp = chrono::DateTime::from_timestamp(1_700_000_700, 0).unwrap();
+    let seed = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        Hash(root.clone()),
+        "<remote>".to_string(),
+        Some("merged something".to_string()),
+        Vec::new(),
+        seed_timestamp,
+    )
+    .unwrap()
+    .hash;
+    mount_moved_seed_server(
+        &server,
+        &seed,
+        &root,
+        seed_timestamp,
+        &wire_trees,
+        "ours.txt",
+        theirs_content,
+    )
+    .await;
+
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .current_dir(temp.path())
+        .env("HOME", &home)
+        .env_remove("OAK_API_KEY")
+        .env_remove("OAK_REMOTE")
+        .env_remove("OAK_REPO")
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .args(["pull", "--json"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "stdout={stdout} stderr={stderr}"
+    );
+    let mut docs = serde_json::Deserializer::from_str(&stdout).into_iter::<serde_json::Value>();
+    let json = docs.next().expect("one receipt").expect("valid JSON");
+    assert!(docs.next().is_none(), "exactly one document: {stdout}");
+    assert!(json.get("error").is_none(), "receipt, not envelope: {json}");
+    assert_eq!(json["branch"], "tester");
+    assert_eq!(json["head_before"], old_tip.as_str());
+    assert_eq!(json["convergence"], "conflict");
+    assert_eq!(json["parent_sync"], "not_run");
+    assert_eq!(json["parent_synced"], false);
+    assert_eq!(json["conflict_count"], 1);
+    assert_eq!(json["conflict_paths"], serde_json::json!(["ours.txt"]));
+    assert!(json["commits_fetched"].is_null());
+    assert!(json["unknowns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|field| field == "commits_fetched"));
+    let next = json["recommended_next_commands"].as_array().unwrap();
+    assert!(next.iter().any(|c| c == "oak pull --continue"), "{json}");
+    assert!(next.iter().any(|c| c == "oak pull --abort"), "{json}");
+    // Narration (the conflict instructions) went to stderr, not stdout.
+    assert!(stderr.contains("oak pull --continue"), "stderr: {stderr}");
+    assert!(temp.path().join(".oak/SYNC_HEAD").exists());
+}
+
 /// A 409 when the branch already extends the server's head (commits simply
 /// not pushed yet) is benign: no new commit, no head movement.
 #[tokio::test(flavor = "current_thread")]

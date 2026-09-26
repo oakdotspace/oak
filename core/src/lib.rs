@@ -1352,6 +1352,12 @@ pub enum MetadataKey {
     /// an `oak serve` branch head. A superset is safe because hashes are
     /// immutable; it avoids rescanning all published history on every stage.
     ServePublishedClosure,
+    /// JSON marker `{"branch","parent","deferred_at"}` written by
+    /// `oak pull --branch-only`: the named branch was refreshed from its
+    /// remote without converging with its parent. Cleared (set empty) by the
+    /// next pull that completes the parent sync. Consumers must ignore it
+    /// when empty, unparseable, or naming a different branch.
+    ParentSyncDeferred,
 }
 
 impl MetadataKey {
@@ -1374,6 +1380,7 @@ impl MetadataKey {
             MetadataKey::StagedPushV1Sessions => "staged_push_v1_sessions",
             MetadataKey::ServeMappingProofJobs => "serve_mapping_proof_jobs",
             MetadataKey::ServePublishedClosure => "serve_published_closure",
+            MetadataKey::ParentSyncDeferred => "parent_sync_deferred",
         }
     }
 }

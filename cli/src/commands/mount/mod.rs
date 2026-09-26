@@ -2113,6 +2113,7 @@ pub fn status_compact_json(dest: &Path) -> Result<()> {
             dirty_overlay,
             unpushed_commit_count,
         })),
+        parent_sync_deferred: None,
     })
 }
 

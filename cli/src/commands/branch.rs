@@ -873,16 +873,7 @@ async fn edit_current_branch_with_outcome(
 ) -> Result<(String, MetadataSyncOutcome)> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
-    let name = repo.get_current_branch_name()?.ok_or_else(|| {
-        OakError::Io(std::io::Error::other(
-            "No current branch set; switch to a branch before setting a description",
-        ))
-    })?;
-    if name.is_empty() {
-        return Err(OakError::Io(std::io::Error::other(
-            "HEAD is detached; switch to a branch before setting a description",
-        )));
-    }
+    let name = current_branch_for_description(repo.as_ref())?;
 
     repo.get_branch(&name)?
         .ok_or_else(|| OakError::BranchNotFound(name.clone()))?;
@@ -904,6 +895,284 @@ async fn edit_current_branch_with_outcome(
     .await;
 
     Ok((name, outcome))
+}
+
+fn current_branch_for_description(repo: &dyn Repository) -> Result<String> {
+    let name = repo.get_current_branch_name()?.ok_or_else(|| {
+        OakError::Io(std::io::Error::other(
+            "No current branch set; switch to a branch before setting a description",
+        ))
+    })?;
+    if name.is_empty() {
+        return Err(OakError::Io(std::io::Error::other(
+            "HEAD is detached; switch to a branch before setting a description",
+        )));
+    }
+    Ok(name)
+}
+
+/// Where `oak desc --append` got the description it appended to (fb-388).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DescAppendBase {
+    /// The remote branch row carried exactly the local description.
+    RemoteMatch,
+    /// The remote has no row for this branch yet; nothing to overwrite.
+    NoRemoteBranch,
+    /// The checkout has no remote; the append is local only.
+    NotLinked,
+}
+
+/// `append` block of the `oak desc --append --json` receipt.
+#[derive(Debug, Serialize)]
+pub struct DescAppendJson {
+    /// How the base description was verified before appending.
+    pub base: DescAppendBase,
+    /// The description the text was appended to (null when there was none).
+    pub previous_description: Option<String>,
+    /// The appended text, verbatim.
+    pub appended: String,
+}
+
+/// What a read-only probe learned about the remote row for one branch.
+enum RemoteDescriptionProbe {
+    /// The branch exists remotely with this description.
+    Found(Option<String>),
+    /// The server answered and has no row for the branch.
+    Absent,
+}
+
+fn normalize_description(description: Option<String>) -> Option<String> {
+    description.filter(|text| !text.is_empty())
+}
+
+/// Read-only lookup of a branch's remote description. Uses the branch list
+/// (hosted); servers without that route (`oak serve`) answer the same
+/// question through the pull endpoint's branch row, scoped by `since` to the
+/// local branch head so the response stays small. Never writes locally.
+async fn probe_remote_description(
+    remote: &RemoteIdentity,
+    branch: &str,
+    local_head: Option<&oak_core::Hash>,
+) -> Result<RemoteDescriptionProbe> {
+    let client = crate::http::api_client();
+    let with_token = |req: reqwest::RequestBuilder| match remote.token.as_deref() {
+        Some(token) => req.header("authorization", format!("Bearer {token}")),
+        None => req,
+    };
+    let list_url = format!(
+        "{}/api/{}/{}/branches",
+        remote.remote_url, remote.owner, remote.repo_name
+    );
+    let resp = with_token(client.get(&list_url))
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if resp.status().is_success() {
+        let list: RemoteBranchList = resp
+            .json()
+            .await
+            .map_err(|e| OakError::Http(e.to_string()))?;
+        return Ok(
+            match list.branches.into_iter().find(|row| row.name == branch) {
+                Some(row) => RemoteDescriptionProbe::Found(normalize_description(row.description)),
+                None => RemoteDescriptionProbe::Absent,
+            },
+        );
+    }
+    if !matches!(resp.status().as_u16(), 404 | 405) {
+        return Err(crate::http::server_error(resp).await);
+    }
+
+    let mut pull_url = format!(
+        "{}/api/{}/{}/pull?branch_name={}",
+        remote.remote_url,
+        remote.owner,
+        remote.repo_name,
+        urlencoding::encode(branch)
+    );
+    match local_head {
+        Some(head) => pull_url.push_str(&format!("&since={head}")),
+        None => pull_url.push_str("&depth=1"),
+    }
+    let resp = with_token(client.get(&pull_url))
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(crate::http::server_error(resp).await);
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    let row = body
+        .get("branch")
+        .filter(|row| row.get("name").and_then(|name| name.as_str()) == Some(branch));
+    Ok(match row {
+        Some(row) => RemoteDescriptionProbe::Found(normalize_description(
+            row.get("description")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+        )),
+        None => RemoteDescriptionProbe::Absent,
+    })
+}
+
+fn description_stale(branch: &str, state: &str, message: String) -> OakError {
+    let quoted = crate::output::shell_quote(branch);
+    let refresh_commands = match state {
+        "remote_changed" => vec![
+            "oak pull --branch-only --json".to_string(),
+            format!("oak branch show --remote --json -- {quoted}"),
+        ],
+        _ => vec![
+            format!("oak branch show --remote --json -- {quoted}"),
+            "oak status --json".to_string(),
+        ],
+    };
+    OakError::DescriptionStale {
+        branch: branch.to_string(),
+        state: state.to_string(),
+        message,
+        refresh_commands,
+    }
+}
+
+/// `oak desc --append`: append `addition` (after a blank line) to the current
+/// branch description, refusing instead of clobbering when the local copy is
+/// not a verified image of the remote one (fb-388).
+pub async fn append_current_branch(path: &Path, addition: &str) -> Result<()> {
+    append_current_branch_with_outcome(path, addition, true)
+        .await
+        .map(|_| ())
+}
+
+/// `oak desc --append --json`: the L1 description receipt plus an `append`
+/// block naming how the base was verified.
+pub async fn append_current_branch_json(path: &Path, addition: &str) -> Result<DescReceiptJson> {
+    let (branch, description, outcome, append) =
+        append_current_branch_with_outcome(path, addition, false).await?;
+    // No verbatim retry: re-running the append would append twice. A failed
+    // sync leaves the full text pending locally, and a later `--append`
+    // refuses until it is published, so the generic guidance (re-send the
+    // receipt's full `description`) is the safe retry.
+    let mut receipt = DescReceiptJson::new(branch, &description, &outcome, None);
+    receipt.append = Some(append);
+    Ok(receipt)
+}
+
+async fn append_current_branch_with_outcome(
+    path: &Path,
+    addition: &str,
+    human: bool,
+) -> Result<(String, String, MetadataSyncOutcome, DescAppendJson)> {
+    if addition.trim().is_empty() {
+        return Err(OakError::InvalidArgument(
+            "oak desc --append needs non-empty text to append".to_string(),
+        ));
+    }
+    let ctx = crate::resolve::resolve(path)?;
+    // Native repositories only: the pending-edit flag the refusal relies on
+    // lives in the SQLite store (git-backed checkouts report Unsupported).
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let name = current_branch_for_description(&repo)?;
+    let row = repo
+        .get_branch(&name)?
+        .ok_or_else(|| OakError::BranchNotFound(name.clone()))?;
+    let local = normalize_description(row.description.clone());
+    let pending = repo.branch_description_pending(&name)?;
+
+    let base = match RemoteIdentity::from_repo(&repo) {
+        Err(_) => DescAppendBase::NotLinked,
+        Ok(remote) => {
+            let head = repo.get_branch_head(&name)?;
+            let probe = probe_remote_description(&remote, &name, head.as_ref())
+                .await
+                .map_err(|error| {
+                    description_stale(
+                        &name,
+                        "remote_unverified",
+                        format!(
+                            "Refusing to append to the description of branch '{name}': the remote description could not be read ({error}), so the local copy cannot be verified as current. Nothing was changed."
+                        ),
+                    )
+                })?;
+            match probe {
+                RemoteDescriptionProbe::Absent => DescAppendBase::NoRemoteBranch,
+                RemoteDescriptionProbe::Found(remote_description)
+                    if remote_description == local =>
+                {
+                    DescAppendBase::RemoteMatch
+                }
+                RemoteDescriptionProbe::Found(_) if pending => {
+                    return Err(description_stale(
+                        &name,
+                        "pending_local_edit",
+                        format!(
+                            "Refusing to append to the description of branch '{name}': the local description has unpublished edits that differ from the remote one, so appending would overwrite the remote text. Inspect both (`oak branch show --remote --json -- {}`), then publish the full text you want with `oak desc --file <file>`. Nothing was changed.",
+                            crate::output::shell_quote(&name)
+                        ),
+                    ));
+                }
+                RemoteDescriptionProbe::Found(_) => {
+                    return Err(description_stale(
+                        &name,
+                        "remote_changed",
+                        format!(
+                            "Refusing to append to the description of branch '{name}': the remote description changed since this checkout last synced it. Refresh with `oak pull --branch-only`, review it, then re-run the append. Nothing was changed."
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+
+    // The probe awaited the network; refuse if a concurrent local writer
+    // changed the description meanwhile rather than appending to stale text.
+    let current = normalize_description(
+        repo.get_branch(&name)?
+            .and_then(|branch| branch.description),
+    );
+    if current != local {
+        return Err(description_stale(
+            &name,
+            "local_changed",
+            format!(
+                "Refusing to append to the description of branch '{name}': it changed locally while the remote copy was being checked. Re-run the append. Nothing was changed."
+            ),
+        ));
+    }
+
+    let description = match local.as_deref() {
+        // The previous text is kept byte for byte; only the blank-line
+        // separator is inserted.
+        Some(previous) => format!("{previous}\n\n{addition}"),
+        None => addition.to_string(),
+    };
+    repo.edit_branch_description(&name, &description)?;
+    if human {
+        output::success(&format!("Appended to description for branch '{name}'"));
+    }
+    let outcome = sync_branch_metadata_to_server(
+        &repo,
+        &name,
+        "Description synced to server",
+        "couldn't sync to server",
+        DESC_RETRY_HINT,
+        human,
+    )
+    .await;
+    Ok((
+        name,
+        description,
+        outcome,
+        DescAppendJson {
+            base,
+            previous_description: local,
+            appended: addition.to_string(),
+        },
+    ))
 }
 
 /// What happened to a best-effort branch-metadata sync. Callers that print
@@ -954,6 +1223,10 @@ pub struct DescReceiptJson {
     pub retry_guidance: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recommended_next_commands: Vec<String>,
+    /// Present for `oak desc --append`: how the base was verified and what
+    /// was appended. `description` above is the full resulting text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub append: Option<DescAppendJson>,
 }
 
 impl DescReceiptJson {
@@ -1054,6 +1327,7 @@ impl DescReceiptJson {
             retry_command: retry,
             retry_guidance: guidance,
             recommended_next_commands: next,
+            append: None,
         }
     }
 }

@@ -212,6 +212,16 @@ enum Commands {
         /// remote_synced (true/false/"unknown"/"not_linked") with retry guidance
         #[arg(long)]
         json: bool,
+
+        /// Append the text (inline or --file) to the current description,
+        /// after a blank line (the existing text is kept byte for byte).
+        /// Refuses (`description_stale`, with a machine `state`) instead of
+        /// overwriting when the local description is pending or differs from
+        /// the remote one (exit 5), or when the remote copy cannot be read
+        /// (`remote_unverified`, exit 6, retryable); the error names the
+        /// exact refresh command.
+        #[arg(long)]
+        append: bool,
     },
 
     /// Finalize a branch with preflight, push, and description sync.
@@ -535,6 +545,16 @@ enum Commands {
         /// Emit one machine-readable result after publication succeeds.
         #[arg(long)]
         json: bool,
+
+        /// Read-only: report what push would send (outgoing commits with
+        /// parent/merge-parent edges, trees, and which referenced blobs the
+        /// server already has) using push's own planner, bound to the local
+        /// head and the observed server heads. The blob fields report server
+        /// presence, not the upload set: push may still send present blobs
+        /// inline (small operations) or re-upload blobs lacking verified
+        /// receipts. Sends no mutating request. Requires --json.
+        #[arg(long, requires = "json")]
+        plan: bool,
     },
 
     /// Bring the local clone fully up to date: fetch new commits on the
@@ -556,6 +576,20 @@ enum Commands {
         /// Abort a parent-sync in progress
         #[arg(long)]
         abort: bool,
+
+        /// Emit one JSON receipt on stdout (progress on stderr): branch,
+        /// head_before/after, parent, parent_head_before/after,
+        /// commits_fetched, description outcome, convergence, and unknowns.
+        /// Exit codes are unchanged (a parent-sync conflict still exits 5
+        /// after printing the receipt).
+        #[arg(long, conflicts_with_all = ["continue", "abort"])]
+        json: bool,
+
+        /// Refresh only the current branch head and metadata from the
+        /// remote; skip the parent sync. Reports `parent_synced: false`, and
+        /// `oak status` keeps showing that the branch still needs `oak pull`.
+        #[arg(long, conflicts_with_all = ["continue", "abort"])]
+        branch_only: bool,
     },
 
     /// Refresh local copy of `main` from the remote without touching the
@@ -2259,6 +2293,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Merge { json, .. } => *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
         Commands::Push { json, .. } => *json,
+        Commands::Pull { json, .. } => *json,
         Commands::Clone { json, .. } => *json,
         Commands::Feedback { json, action, .. } => {
             *json
@@ -2357,6 +2392,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Commit { json: true, .. }
         | Commands::Finish { json: true, .. }
         | Commands::Push { json: true, .. }
+        | Commands::Pull { json: true, .. }
         | Commands::Clone { json: true, .. }
         | Commands::Doctor { json: true, .. }
         | Commands::Blob {
@@ -2578,6 +2614,9 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         | OakError::MergeConflict(_)
         | OakError::MergeInvariantViolation(_)
         | OakError::MergeInProgress => 5,
+        // The remote could not be read: a transport-class failure (retry).
+        OakError::DescriptionStale { state, .. } if state == "remote_unverified" => 6,
+        OakError::DescriptionStale { .. } => 5,
         OakError::MergePredictionUncertified(_) => 7,
         OakError::IntegrityInconclusive { .. } => 8,
         OakError::Http(_)
@@ -2970,10 +3009,25 @@ fn main() {
             description,
             file,
             json,
+            append,
         } => {
             let retry_command = desc_retry_command(description.as_deref(), file.as_deref(), &cwd);
             read_desc_input("oak desc", description, file).and_then(|description| {
-                if json {
+                if append {
+                    if mount_dest_for_cwd(&cwd).is_some() {
+                        Err(oak_core::OakError::InvalidArgument(
+                            "`oak desc --append` is not supported inside mounts yet".to_string(),
+                        ))
+                    } else if json {
+                        rt.block_on(commands::branch::append_current_branch_json(
+                            &cwd,
+                            &description,
+                        ))
+                        .and_then(|receipt| output::print_json(&receipt))
+                    } else {
+                        rt.block_on(commands::branch::append_current_branch(&cwd, &description))
+                    }
+                } else if json {
                     let receipt = if let Some(dest) = mount_dest_for_cwd(&cwd) {
                         rt.block_on(commands::mount::desc_json(
                             &dest,
@@ -3685,8 +3739,17 @@ fn main() {
             force,
             repo,
             json,
+            plan,
         } => {
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
+            if plan {
+                if mount_dest_for_cwd(&cwd).is_some() {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak push --plan` is not supported inside mounts yet".to_string(),
+                    ))
+                } else {
+                    rt.block_on(commands::push::plan_json(&cwd, remote.as_deref(), force))
+                }
+            } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 // Inside a mount, route to mount push. The mount config
                 // already knows the owner/repo/remote, so `remote`, `force`,
                 // and `repo` flags from the top-level are ignored here.
@@ -3722,17 +3785,29 @@ fn main() {
             force,
             r#continue,
             abort,
+            json,
+            branch_only,
         } => {
+            let options = commands::pull::PullOptions { force, branch_only };
             // Inside a mount, pull the trunk into the virtual branch (and drive
             // its conflict-resolution state machine) instead of running the
             // regular working-tree pull, which has no `.oak/` repo to operate on.
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                rt.block_on(commands::mount::pull::run(&dest, force, r#continue, abort))
+                if json || branch_only {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak pull --json` / `--branch-only` are not supported inside mounts yet"
+                            .to_string(),
+                    ))
+                } else {
+                    rt.block_on(commands::mount::pull::run(&dest, force, r#continue, abort))
+                }
+            } else if json {
+                rt.block_on(commands::pull::run_json(&cwd, remote.as_deref(), options))
             } else {
-                rt.block_on(commands::pull::run(
+                rt.block_on(commands::pull::run_with_options(
                     &cwd,
                     remote.as_deref(),
-                    force,
+                    options,
                     r#continue,
                     abort,
                 ))

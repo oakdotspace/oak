@@ -79,9 +79,11 @@ oak change export CAPTURE_ID --output FILE --json  # local self-contained archiv
 oak commit                        # local checkpoint (no message, never pushes)
 oak desc "add rate limiting"      # set the branch narrative
 oak desc --file f.md --json       # receipt: local_saved + remote_synced (true/false/"unknown"/"not_linked")
+oak desc --append "follow-up"      # append after a blank line; refuses (exit 5) if local desc is stale vs remote
 oak open --print                  # print the branch/repo web URL (no browser); --json adds identity
 oak push                          # publish the branch to the server
 oak push --json                   # publish with exact branch/head receipt
+oak push --plan --json            # read-only preview of what push would send (no mutation)
 oak merge --wait                  # squash-merge into main once CI passes
 ```
 
@@ -93,6 +95,8 @@ oak switch -c                     # same, with a generated name
 oak switch -c --clean             # new branch, discard dirty files, fresh main
 oak switch my-feature             # switch to an existing branch (fetches if remote-only)
 oak pull                          # update current branch: fetch it, then merge in parent
+oak pull --json                   # same, one receipt: heads before/after, description, convergence
+oak pull --branch-only            # refresh only this branch + desc; parent NOT synced (status says so)
 oak fetch                         # refresh local main only; touches nothing else
 ```
 

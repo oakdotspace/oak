@@ -553,6 +553,189 @@ fn validate_external_edge_proofs(
     Ok(())
 }
 
+/// What the two boundary GETs of a push observed.
+struct ObservedPushBoundaries {
+    /// The repo GET answered 404: the first publication must create it.
+    repo_needs_creation: bool,
+    boundaries: PushBoundaries,
+}
+
+/// Resolve the server boundaries a push plans against: the repo head and,
+/// for a branch-scoped push, the branch head, fetched concurrently. Both
+/// requests are read-only. Shared by push and `push --plan`.
+async fn fetch_push_boundaries(
+    client: &reqwest::Client,
+    remote: &str,
+    endpoint_path: &str,
+    branch_name: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<ObservedPushBoundaries> {
+    output::vlog(&format!(
+        "push: GET {remote}/api/{endpoint_path} (fetch remote head{})",
+        if branch_name.is_some() {
+            " + branch head, concurrent"
+        } else {
+            ""
+        }
+    ));
+    let t0 = std::time::Instant::now();
+    let repo_head_fut =
+        with_auth(client.get(format!("{remote}/api/{endpoint_path}")), api_key).send();
+    let branch_head_fut = async {
+        match branch_name {
+            Some(name) => {
+                let branch = super::branch_api_segment(name);
+                Some(
+                    with_auth(
+                        client.get(format!("{remote}/api/{endpoint_path}/branches/{branch}")),
+                        api_key,
+                    )
+                    .send()
+                    .await,
+                )
+            }
+            None => None,
+        }
+    };
+    let (resp, branch_head_resp) = tokio::join!(repo_head_fut, branch_head_fut);
+    let resp = resp.map_err(|e| OakError::Http(e.to_string()))?;
+    output::vlog(&format!(
+        "push: GET head returned {} in {:.3}s",
+        resp.status(),
+        t0.elapsed().as_secs_f64()
+    ));
+
+    // Repo-wide head (server's `main` head). For branch-scoped pushes this
+    // is the *wrong* "since" point — `default` and `main` are independent
+    // chains, so using the repo head would treat every commit on the
+    // pushed branch as new and re-collect tree objects for commits the
+    // server already has. We only use the repo GET here to confirm the
+    // repo exists (and to auto-create it on 404); the actual
+    // `remote_head` for a branch push is fetched from the per-branch
+    // endpoint below. A 404 is remembered rather than immediately creating
+    // the repo: creation is a persistent mutation and must wait until the
+    // exact outgoing commit/tree DTOs pass local admission.
+    let mut repo_needs_creation = false;
+    let repo_head: Option<Hash> = if resp.status().is_success() {
+        let repo_info: RepoResponse = resp
+            .json()
+            .await
+            .map_err(|e| OakError::Http(e.to_string()))?;
+        repo_info.head.map(Hash)
+    } else if resp.status().as_u16() == 404 {
+        repo_needs_creation = true;
+        None
+    } else {
+        return Err(crate::http::server_error(resp).await);
+    };
+
+    // Resolve the branch boundary before planning any mutation. Bootstrap
+    // admission needs both the target branch boundary and main's boundary so
+    // it can certify the whole operation, not merely the first batch.
+    let remote_head: Option<Hash> = if let Some(resp) = branch_head_resp {
+        let resp = resp.map_err(|e| OakError::Http(e.to_string()))?;
+        if resp.status().is_success() {
+            let body: BranchHeadResponse = resp
+                .json()
+                .await
+                .map_err(|e| OakError::Http(e.to_string()))?;
+            body.head.map(Hash)
+        } else if resp.status().as_u16() == 404 {
+            None
+        } else {
+            return Err(crate::http::server_error(resp).await);
+        }
+    } else {
+        repo_head.clone()
+    };
+    Ok(ObservedPushBoundaries {
+        repo_needs_creation,
+        boundaries: PushBoundaries {
+            repo_head,
+            remote_head,
+        },
+    })
+}
+/// The server heads a branch push plans against: the repo head (server
+/// `main`) and the pushed branch's own head.
+#[derive(Clone, Debug)]
+struct PushBoundaries {
+    repo_head: Option<Hash>,
+    remote_head: Option<Hash>,
+}
+
+/// With an empty server repo (no repo head), a branch parented on `main`
+/// whose local `main` has commits first bootstraps `main`. Shared by push
+/// and `push --plan`.
+fn push_needs_main_bootstrap(repo: &SqliteRepository, branch_name: &str) -> Result<bool> {
+    let on_main_child = branch_name != "main"
+        && repo
+            .get_branch(branch_name)?
+            .and_then(|branch| branch.parent_branch)
+            .is_some_and(|parent| parent == "main");
+    Ok(on_main_child && repo.get_branch_head("main")?.is_some())
+}
+
+/// Whether the local target no longer extends the server's head. For a
+/// branch push this is ancestry, not mere presence; the repo-scoped fallback
+/// keeps the legacy presence check. Shared by push and `push --plan`.
+fn push_target_diverged(
+    repo: &SqliteRepository,
+    branch_name: Option<&str>,
+    remote_head: &Hash,
+) -> Result<bool> {
+    Ok(match branch_name {
+        Some(name) => match repo.get_branch_head(name)? {
+            Some(lh) => {
+                lh != *remote_head && !super::sync::local_history_contains(repo, &lh, remote_head)?
+            }
+            None => false,
+        },
+        None => repo.get_head()?.is_some() && !repo.has_commit(remote_head)?,
+    })
+}
+
+/// The exact outgoing commit suffix an ordinary (non-bootstrap, not
+/// pre-planned) branch push admits over the server boundaries. Shared by
+/// push and `push --plan` so the plan cannot drift from what push sends.
+#[allow(clippy::too_many_arguments)]
+async fn plan_ordinary_branch_commits(
+    repo: &SqliteRepository,
+    client: &reqwest::Client,
+    remote: &str,
+    endpoint_path: &str,
+    api_key: Option<&str>,
+    branch_name: &str,
+    boundaries: PushBoundaries,
+    bootstrap_head: Option<&Hash>,
+    force: bool,
+) -> Result<Vec<oak_core::Commit>> {
+    let allowed_external: std::collections::HashSet<String> = [
+        boundaries.repo_head.as_ref(),
+        boundaries.remote_head.as_ref(),
+        bootstrap_head,
+    ]
+    .into_iter()
+    .flatten()
+    .map(ToString::to_string)
+    .collect();
+    let required_boundary = (!force)
+        .then_some(boundaries.remote_head.as_ref())
+        .flatten();
+    plan_target_with_remote_proofs(
+        repo,
+        client,
+        remote,
+        endpoint_path,
+        api_key,
+        branch_name,
+        repo.get_branch_head(branch_name)?.as_ref(),
+        required_boundary,
+        allowed_external,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn plan_target_with_remote_proofs(
     repo: &SqliteRepository,
@@ -3649,6 +3832,251 @@ pub async fn run_json(
     })
 }
 
+/// Most commits / missing-blob hashes listed individually in a push plan.
+const PUSH_PLAN_LIST_LIMIT: usize = 1000;
+
+/// One outgoing commit in a push plan, in wire (parent-before-child) order.
+#[derive(Debug, serde::Serialize)]
+pub struct PushPlanCommitJson {
+    pub hash: String,
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_parent: Option<String>,
+    pub file_changes: usize,
+}
+
+/// Something the plan could not determine, and why.
+#[derive(Debug, serde::Serialize)]
+pub struct PushPlanIncompleteJson {
+    pub reason: &'static str,
+    pub detail: String,
+}
+
+/// `oak push --plan --json` (fb-471). Read-only: bound to `local_head` and
+/// the observed server heads of `remote`/`repo`; any change to either makes
+/// the plan stale. Append-only within `schema_version`.
+#[derive(Debug, serde::Serialize)]
+pub struct PushPlanJson {
+    pub schema_version: u32,
+    pub plan: bool,
+    /// Always false: planning sends only read-only requests.
+    pub mutated: bool,
+    pub remote: String,
+    pub repo: String,
+    pub branch: String,
+    pub local_head: Option<String>,
+    /// The server's head for this branch when planned (null: none yet).
+    pub remote_head: Option<String>,
+    /// The server's repository head (`main`) when planned.
+    pub repo_head: Option<String>,
+    /// The repository does not exist on the server yet; push creates it.
+    pub repo_will_be_created: bool,
+    pub force: bool,
+    /// True when every field below was determined; see `incomplete`.
+    pub plan_complete: bool,
+    /// True when push would publish nothing (the server already has
+    /// `local_head` as this branch's head).
+    pub up_to_date: bool,
+    pub commit_count: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<PushPlanCommitJson>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub commits_truncated: bool,
+    pub tree_count: Option<usize>,
+    pub blob_count: Option<usize>,
+    pub declared_blob_bytes: Option<u64>,
+    /// Outgoing blobs the server reported it already has (read-only
+    /// `blobs/check` probe without the verified-receipt predicate); null when
+    /// the probe was not possible. This is server PRESENCE, not an upload
+    /// estimate: push sends every blob inline for small operations (it skips
+    /// the check below its byte threshold), and the staged protocol also
+    /// re-uploads present blobs that lack verified receipts. See
+    /// `blob_fields_semantics`.
+    pub blobs_server_has: Option<usize>,
+    pub blobs_missing_on_server_count: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blobs_missing_on_server: Vec<String>,
+    /// Always `"server_presence_not_upload_set"`: names what the blob
+    /// fields above measure so callers do not read them as bytes to send.
+    pub blob_fields_semantics: &'static str,
+    /// Outgoing blobs absent from the local store.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_local_blobs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<PushPlanIncompleteJson>,
+    pub recommended_next_commands: Vec<String>,
+}
+
+/// `oak push --plan --json`: run push's own boundary resolution and outgoing
+/// planner, plus read-only presence probes, and stop before the first
+/// mutating request. Never persists a remote, links a repository, creates
+/// one, re-parents, or writes local state.
+pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Result<()> {
+    output::route_narration_to_stderr();
+    let remote = resolve_push_remote(path, remote_url)?;
+    let remote_url = remote.url;
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let branch = repo
+        .get_current_branch_name()?
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
+    let owner = repo.get_metadata(MetadataKey::RepoOwner)?;
+    let repo_name = repo.get_metadata(MetadataKey::RepoName)?;
+    let (Some(owner), Some(repo_name)) = (owner, repo_name) else {
+        return Err(OakError::InvalidArgument(
+            "`oak push --plan` needs a linked repository (clone one, or publish once with `oak push --repo <org>/<repo>`); it never links or creates one"
+                .to_string(),
+        ));
+    };
+    let endpoint_path = format!("{owner}/{repo_name}");
+    let api_key = super::credentials::effective_token_for_repository(&remote_url, &repo);
+    let client = crate::http::api_client();
+    let local_head = repo.get_branch_head(&branch)?;
+
+    let observed = fetch_push_boundaries(
+        &client,
+        &remote_url,
+        &endpoint_path,
+        Some(&branch),
+        api_key.as_deref(),
+    )
+    .await?;
+    let boundaries = observed.boundaries.clone();
+
+    let mut plan = PushPlanJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        plan: true,
+        mutated: false,
+        remote: crate::http::redact_url_userinfo(&remote_url),
+        repo: endpoint_path.clone(),
+        branch: branch.clone(),
+        local_head: local_head.as_ref().map(ToString::to_string),
+        remote_head: boundaries.remote_head.as_ref().map(ToString::to_string),
+        repo_head: boundaries.repo_head.as_ref().map(ToString::to_string),
+        repo_will_be_created: observed.repo_needs_creation,
+        force,
+        plan_complete: false,
+        up_to_date: false,
+        commit_count: None,
+        commits: Vec::new(),
+        commits_truncated: false,
+        tree_count: None,
+        blob_count: None,
+        declared_blob_bytes: None,
+        blobs_server_has: None,
+        blobs_missing_on_server_count: None,
+        blobs_missing_on_server: Vec::new(),
+        blob_fields_semantics: "server_presence_not_upload_set",
+        missing_local_blobs: Vec::new(),
+        incomplete: Vec::new(),
+        recommended_next_commands: vec!["oak push --json".to_string()],
+    };
+
+    // Push paths this read-only plan does not model are reported, not
+    // guessed: each would plan differently (or mutate) before sending.
+    if boundaries.repo_head.is_none() && push_needs_main_bootstrap(&repo, &branch)? {
+        plan.incomplete.push(PushPlanIncompleteJson {
+            reason: "bootstrap_main",
+            detail: "the server repository has no main; push first bootstraps main from local history as a separate operation".to_string(),
+        });
+        return output::print_json(&plan);
+    }
+    if !force {
+        if let Some(remote_head) = boundaries.remote_head.as_ref() {
+            if push_target_diverged(&repo, Some(&branch), remote_head)? {
+                plan.incomplete.push(PushPlanIncompleteJson {
+                    reason: "diverged",
+                    detail: format!(
+                        "the server branch head {remote_head} is not in local history; push would first re-parent (or ask for `oak pull`), so the outgoing commits are not known yet"
+                    ),
+                });
+                plan.recommended_next_commands =
+                    vec!["oak pull --json".to_string(), "oak push --json".to_string()];
+                return output::print_json(&plan);
+            }
+        }
+    }
+
+    let commits = plan_ordinary_branch_commits(
+        &repo,
+        &client,
+        &remote_url,
+        &endpoint_path,
+        api_key.as_deref(),
+        &branch,
+        boundaries,
+        None,
+        force,
+    )
+    .await?;
+    let refs: Vec<&oak_core::Commit> = commits.iter().collect();
+    let objects = collect_planned_objects(&repo, &refs)?;
+
+    plan.up_to_date = commits.is_empty();
+    plan.commit_count = Some(commits.len());
+    plan.commits_truncated = commits.len() > PUSH_PLAN_LIST_LIMIT;
+    plan.commits = commits
+        .iter()
+        .take(PUSH_PLAN_LIST_LIMIT)
+        .map(|commit| PushPlanCommitJson {
+            hash: commit.hash.to_string(),
+            parent: commit.parent_hash.as_ref().map(ToString::to_string),
+            merge_parent: commit.merge_parent_hash.as_ref().map(ToString::to_string),
+            file_changes: commit.files.len(),
+        })
+        .collect();
+    plan.tree_count = Some(objects.tree_hashes.len());
+    plan.blob_count = Some(objects.blobs.len());
+    plan.declared_blob_bytes = Some(
+        objects
+            .blobs
+            .iter()
+            .fold(0u64, |total, blob| total.saturating_add(blob.size)),
+    );
+    let mut missing_local: Vec<String> = objects
+        .missing_blobs
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    missing_local.sort();
+    plan.missing_local_blobs = missing_local;
+
+    if objects.blobs.is_empty() {
+        plan.blobs_server_has = Some(0);
+        plan.blobs_missing_on_server_count = Some(0);
+    } else if observed.repo_needs_creation {
+        plan.blobs_server_has = Some(0);
+        plan.blobs_missing_on_server_count = Some(objects.blobs.len());
+    } else {
+        match remote_missing_staged_blobs(
+            &client,
+            &remote_url,
+            &endpoint_path,
+            api_key.as_deref(),
+            &objects.blobs,
+            false,
+        )
+        .await
+        {
+            Ok(missing) => {
+                let mut hashes: Vec<String> = missing.iter().map(ToString::to_string).collect();
+                hashes.sort();
+                plan.blobs_server_has = Some(objects.blobs.len().saturating_sub(missing.len()));
+                plan.blobs_missing_on_server_count = Some(missing.len());
+                hashes.truncate(PUSH_PLAN_LIST_LIMIT);
+                plan.blobs_missing_on_server = hashes;
+            }
+            Err(error) => plan.incomplete.push(PushPlanIncompleteJson {
+                reason: "blob_presence_unknown",
+                detail: error.to_string(),
+            }),
+        }
+    }
+    plan.plan_complete = plan.incomplete.is_empty();
+    output::print_json(&plan)
+}
+
 pub(crate) async fn run_resolved(
     path: &Path,
     remote_url: &str,
@@ -4163,89 +4591,19 @@ async fn push_async_with_endpoint_outcome(
     // sequencing them doubled the fixed latency of every push. A 404 from
     // the branch GET (repo or branch not on the server yet) means "no
     // remote head", same as before.
-    output::vlog(&format!(
-        "push: GET {remote}/api/{endpoint_path} (fetch remote head{})",
-        if branch_name.is_some() {
-            " + branch head, concurrent"
-        } else {
-            ""
-        }
-    ));
-    let t0 = std::time::Instant::now();
-    let repo_head_fut =
-        with_auth(client.get(format!("{remote}/api/{endpoint_path}")), api_key).send();
-    let branch_head_fut = async {
-        match branch_name {
-            Some(name) => {
-                let branch = super::branch_api_segment(name);
-                Some(
-                    with_auth(
-                        client.get(format!("{remote}/api/{endpoint_path}/branches/{branch}")),
-                        api_key,
-                    )
-                    .send()
-                    .await,
-                )
-            }
-            None => None,
-        }
-    };
-    let (resp, branch_head_resp) = tokio::join!(repo_head_fut, branch_head_fut);
-    let resp = resp.map_err(|e| OakError::Http(e.to_string()))?;
-    output::vlog(&format!(
-        "push: GET head returned {} in {:.3}s",
-        resp.status(),
-        t0.elapsed().as_secs_f64()
-    ));
-
-    // Repo-wide head (server's `main` head). For branch-scoped pushes this
-    // is the *wrong* "since" point — `default` and `main` are independent
-    // chains, so using the repo head would treat every commit on the
-    // pushed branch as new and re-collect tree objects for commits the
-    // server already has. We only use the repo GET here to confirm the
-    // repo exists (and to auto-create it on 404); the actual
-    // `remote_head` for a branch push is fetched from the per-branch
-    // endpoint below. A 404 is remembered rather than immediately creating
-    // the repo: creation is a persistent mutation and must wait until the
-    // exact outgoing commit/tree DTOs pass local admission.
     // Tracks whether we auto-created the repo on this push. Used after
     // the push succeeds to prompt for a merge — a fresh repo with only a
     // feature-branch push looks empty in the web UI until `main` has a
     // commit, which reads like the push silently failed.
     let mut created_repo = false;
-    let mut repo_needs_creation = false;
-    let repo_head: Option<Hash> = if resp.status().is_success() {
-        let repo_info: RepoResponse = resp
-            .json()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
-        repo_info.head.map(Hash)
-    } else if resp.status().as_u16() == 404 {
-        repo_needs_creation = true;
-        None
-    } else {
-        return Err(crate::http::server_error(resp).await);
-    };
-
-    // Resolve the branch boundary before planning any mutation. Bootstrap
-    // admission needs both the target branch boundary and main's boundary so
-    // it can certify the whole operation, not merely the first batch.
-    let remote_head: Option<Hash> = if let Some(resp) = branch_head_resp {
-        let resp = resp.map_err(|e| OakError::Http(e.to_string()))?;
-        if resp.status().is_success() {
-            let body: BranchHeadResponse = resp
-                .json()
-                .await
-                .map_err(|e| OakError::Http(e.to_string()))?;
-            body.head.map(Hash)
-        } else if resp.status().as_u16() == 404 {
-            None
-        } else {
-            return Err(crate::http::server_error(resp).await);
-        }
-    } else {
-        repo_head.clone()
-    };
+    let ObservedPushBoundaries {
+        repo_needs_creation,
+        boundaries: PushBoundaries {
+            repo_head,
+            remote_head,
+        },
+    } = fetch_push_boundaries(&client, remote, endpoint_path, branch_name, api_key).await?;
+    let mut repo_needs_creation = repo_needs_creation;
     if let Some(batch) = &preplanned_batch {
         if remote_head != batch.expected_head {
             return Err(OakError::RemoteCommitsNotInLocalHistory);
@@ -4261,12 +4619,7 @@ async fn push_async_with_endpoint_outcome(
     let mut planned_target_commits: Option<Vec<oak_core::Commit>> = None;
     if repo_head.is_none() {
         if let Some(name) = branch_name {
-            let on_main_child = name != "main"
-                && repo
-                    .get_branch(name)?
-                    .and_then(|branch| branch.parent_branch)
-                    .is_some_and(|parent| parent == "main");
-            if on_main_child && repo.get_branch_head("main")?.is_some() {
+            if push_needs_main_bootstrap(repo, name)? {
                 let server_main =
                     fetch_remote_branch_head(&client, remote, endpoint_path, "main", api_key)
                         .await?;
@@ -4527,13 +4880,7 @@ async fn push_async_with_endpoint_outcome(
             // `has_commit` alone would wave the push through to a guaranteed
             // server-side rejection. The repo-scoped fallback keeps the
             // legacy presence check.
-            let diverged = match branch_name {
-                Some(name) => match repo.get_branch_head(name)? {
-                    Some(lh) => lh != *rh && !super::sync::local_history_contains(repo, &lh, rh)?,
-                    None => false,
-                },
-                None => repo.get_head()?.is_some() && !repo.has_commit(rh)?,
-            };
+            let diverged = push_target_diverged(repo, branch_name, rh)?;
             if diverged {
                 self_heal_diverged_push(
                     repo,
@@ -4578,26 +4925,19 @@ async fn push_async_with_endpoint_outcome(
             .then(|| repo.get_branch_head("main"))
             .transpose()?
             .flatten();
-        let allowed_external: std::collections::HashSet<String> = [
-            repo_head.as_ref(),
-            remote_head.as_ref(),
-            bootstrap_head.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(ToString::to_string)
-        .collect();
-        let required_boundary = (!force).then_some(remote_head.as_ref()).flatten();
-        plan_target_with_remote_proofs(
+        plan_ordinary_branch_commits(
             repo,
             &client,
             remote,
             endpoint_path,
             api_key,
             name,
-            repo.get_branch_head(name)?.as_ref(),
-            required_boundary,
-            allowed_external,
+            PushBoundaries {
+                repo_head: repo_head.clone(),
+                remote_head: remote_head.clone(),
+            },
+            bootstrap_head.as_ref(),
+            force,
         )
         .await?
     } else {

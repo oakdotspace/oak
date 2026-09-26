@@ -31,13 +31,17 @@ oak change capture --json [paths...] # store immutable local change objects with
 oak log             # show commit history
 oak push            # publish the current branch to the remote
 oak push --json     # publish and return the exact branch/head receipt
+oak push --plan --json # read-only: outgoing commits/edges + blobs the server already has, via push's planner
 oak pull            # bring the current branch up to date
+oak pull --json     # same, one receipt on stdout: heads, parent heads, description, convergence
+oak pull --branch-only # refresh only this branch + description; skips parent sync (status shows parent_sync_deferred)
 
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files)
 oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files)
 oak switch -c --clean              # create a clean generated branch, discarding dirty files
 oak desc "what this branch does"   # set the current branch's description
 oak desc --file F --json           # description receipt: local_saved, remote_synced (true/false/"unknown"/"not_linked")
+oak desc --append "more" --json    # append after a blank line; refuses (description_stale + state; exit 5, or 6 if remote unreadable) when local is pending/stale
 oak open --print                   # print the branch (or repo) web URL without launching a browser
 oak repo list --json               # repositories visible to you on the remote (owner, name, full_name)
 oak auth status --json             # credential source (never the secret), identity, admin reachability

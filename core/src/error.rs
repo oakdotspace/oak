@@ -301,6 +301,20 @@ pub enum OakError {
     /// withheld (paths when known, blob hashes otherwise).
     #[error("{0}")]
     RestrictedContent(String),
+
+    /// A read-modify-write of the branch description (`oak desc --append`)
+    /// was refused because the local copy is not a verified image of the
+    /// remote one. Nothing was written locally or remotely. `state` is a
+    /// stable machine label (`pending_local_edit`, `remote_changed`,
+    /// `remote_unverified`); `refresh_commands` are exact commands that bring
+    /// the local copy up to date or let the caller inspect both sides.
+    #[error("{message}")]
+    DescriptionStale {
+        branch: String,
+        state: String,
+        message: String,
+        refresh_commands: Vec<String>,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, OakError>;
