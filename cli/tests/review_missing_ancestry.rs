@@ -216,7 +216,15 @@ async fn scenario(base_cached: bool, shape: &str) -> serde_json::Value {
             serde_json::json!({"error":error.to_string()})
         }
     };
-    let requests = server.received_requests().await.unwrap();
+    // Exclude the read-only exact-head CI listing (fb-120) from the
+    // ancestry download budget.
+    let requests: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| !r.url.path().ends_with("/ci/runs"))
+        .collect();
     let info: Vec<_> = requests
         .iter()
         .filter(|r| r.url.path().ends_with("/commits/info"))

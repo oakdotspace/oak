@@ -5743,10 +5743,19 @@ async fn remote_branch_triage_json_does_not_switch_checkout() {
     assert!(rows[0]["merge_allowed"].as_bool() == Some(false));
     assert_eq!(current_branch(dir), original_branch);
 
+    let requests = server.received_requests().await.unwrap();
+    let (ci, other): (Vec<_>, Vec<_>) = requests
+        .iter()
+        .partition(|r| r.url.path().ends_with("/ci/runs"));
     assert_eq!(
-        server.received_requests().await.unwrap().len(),
+        other.len(),
         1,
         "remote batch triage should fetch the branch list once instead of once per branch"
+    );
+    assert_eq!(
+        ci.len(),
+        1,
+        "one exact-head CI runs listing serves the whole batch (fb-120)"
     );
 }
 

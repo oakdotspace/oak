@@ -3052,6 +3052,7 @@ fn main() {
                                 "main",
                                 changed_files_limit,
                                 changed_files_offset,
+                                Some(&rt),
                             )
                         } else {
                             Err(oak_core::OakError::InvalidArgument(

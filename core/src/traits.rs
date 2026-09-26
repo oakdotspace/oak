@@ -159,6 +159,15 @@ pub trait Repository: Send + Sync {
     fn store_branch(&self, branch: &Branch) -> Result<()>;
     fn get_branch(&self, name: &str) -> Result<Option<Branch>>;
     fn list_branches(&self) -> Result<Vec<Branch>>;
+    /// Like [`Self::list_branches`], but one stored row whose metadata cannot
+    /// be decoded becomes an `Err(UnreadableBranch)` entry instead of failing
+    /// the whole listing (fb-118). Batch assessment uses this so a single
+    /// corrupt row cannot hide every other branch.
+    fn list_branches_isolated(
+        &self,
+    ) -> Result<Vec<std::result::Result<Branch, crate::UnreadableBranch>>> {
+        Ok(self.list_branches()?.into_iter().map(Ok).collect())
+    }
     fn update_branch_status(&self, name: &str, status: BranchStatus) -> Result<()>;
     /// Close a branch and optionally record an explicit close reason.
     fn close_branch(&self, name: &str, close_reason: Option<crate::CloseReason>) -> Result<()> {

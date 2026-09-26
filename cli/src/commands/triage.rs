@@ -57,11 +57,67 @@ pub enum TargetRisk {
     Unknown,
 }
 
+/// Required-check evidence for one exact branch head (fb-120/fb-327).
+///
+/// This is an observation of the CI runs listing, bound to the exact head
+/// commit; it is never authorization. `known_passed` is true only for a
+/// concluded success of the newest run per workflow at that exact commit.
 #[derive(Debug, Serialize)]
 pub struct ChecksJson {
     pub required: bool,
     pub known_passed: bool,
+    /// `ci_run:<id>@<head>` when a run at the exact head decided the state,
+    /// `ci_runs_listing` when the listing was read but held no run for the
+    /// head, `unavailable` when CI could not be read, null when not queried.
     pub source: Option<String>,
+    /// `success`, `failure`, `running`, `no_runs`, `unavailable`, or
+    /// `not_queried`.
+    pub state: &'static str,
+    /// The exact commit the evidence is bound to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub run_ids: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ChecksJson {
+    /// No CI evidence was gathered (the pre-fb-120 shape, with a reason).
+    pub fn not_queried(reason: &str) -> Self {
+        Self {
+            required: true,
+            known_passed: false,
+            source: None,
+            state: CHECKS_NOT_QUERIED,
+            head: None,
+            run_id: None,
+            run_ids: Vec::new(),
+            run_url: None,
+            binding: None,
+            scan_limit: None,
+            reason: Some(reason.to_string()),
+        }
+    }
+}
+
+/// Per-branch error for a row that could not be assessed (fb-118). Carries
+/// a stable code and a bounded message; never a raw storage/parser dump.
+#[derive(Debug, Clone, Serialize)]
+pub struct TriageRowErrorJson {
+    pub code: &'static str,
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<&'static str>,
+    pub message: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -214,12 +270,9 @@ pub fn derive_branch_triage(
         next_detail_command,
         close_allowed,
         vcs_merge_safe,
+        // Filled from exact-head CI evidence by `apply_checks` (fb-120).
         merge_allowed: false,
-        checks: ChecksJson {
-            required: true,
-            known_passed: false,
-            source: None,
-        },
+        checks: ChecksJson::not_queried(CHECKS_REASON_NOT_REQUESTED),
         mergeability,
         contribution,
         target_risk,
@@ -755,6 +808,10 @@ pub struct BranchTriageRow {
     missing_data: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deferred: Option<bool>,
+    /// Set when this branch could not be assessed; other rows are
+    /// unaffected (fb-118).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<TriageRowErrorJson>,
 }
 
 #[derive(Debug, Serialize)]
@@ -769,6 +826,7 @@ struct BatchTriageJson {
     rows: Vec<BranchTriageRow>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn branch_triage_json(
     path: &Path,
     against: &str,
@@ -776,20 +834,54 @@ pub fn branch_triage_json(
     analysis_depth: AnalysisDepth,
     only: Option<TriageOnlyFilter>,
     limit: Option<usize>,
+    rt: Option<&tokio::runtime::Runtime>,
 ) -> Result<()> {
     let started = Instant::now();
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
-    let mut branches: Vec<(String, Option<String>)> = repo
-        .list_branches()?
-        .into_iter()
-        .filter(|branch| branch.name != against)
-        .filter(|branch| status_filter(status, branch.status))
-        .map(|branch| {
-            let head = repo.get_branch_head(&branch.name)?.map(|h| h.to_string());
-            Ok((branch.name, head))
-        })
-        .collect::<Result<_>>()?;
+    // One corrupt stored row must not abort the batch (fb-118): readable
+    // rows are assessed normally, unreadable ones become error rows.
+    let mut branches: Vec<(String, Option<String>)> = Vec::new();
+    let mut error_rows = Vec::new();
+    for entry in repo.list_branches_isolated()? {
+        match entry {
+            Ok(branch) => {
+                if branch.name == against || !status_filter(status, branch.status) {
+                    continue;
+                }
+                match repo.get_branch_head(&branch.name) {
+                    Ok(head) => branches.push((branch.name, head.map(|h| h.to_string()))),
+                    Err(error) => {
+                        let mut row = deferred_row(
+                            &branch.name,
+                            None,
+                            None,
+                            analysis_depth,
+                            false,
+                            false,
+                            vec!["branch_head_unreadable".to_string()],
+                        );
+                        let mut row_error = row_error(&branch.name, &error);
+                        row_error.column = Some("head");
+                        row.reason = row_error.code.to_string();
+                        row.error = Some(row_error);
+                        error_rows.push(row);
+                    }
+                }
+            }
+            Err(unreadable) => {
+                if unreadable.name == against || !status_filter(status, unreadable.status) {
+                    continue;
+                }
+                let head = repo
+                    .get_branch_head(&unreadable.name)
+                    .ok()
+                    .flatten()
+                    .map(|h| h.to_string());
+                error_rows.push(unreadable_row(&unreadable, head, analysis_depth));
+            }
+        }
+    }
     branches.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut caveats =
@@ -799,7 +891,16 @@ pub fn branch_triage_json(
             "Summary analysis depth skips merge prediction; vcs_merge_safe stays null.".to_string(),
         );
     }
-    let rows = analyze_branch_rows(
+    let ci = match rt {
+        Some(rt) => rt.block_on(CiEvidence::observe_for_repo(repo.as_ref())),
+        None => CiEvidence::NotQueried(CHECKS_REASON_NOT_REQUESTED),
+    };
+    if matches!(ci, CiEvidence::Listed { .. }) {
+        caveats.push(format!(
+            "Checks were read from one CI runs listing (newest {CHECKS_SCAN_LIMIT} runs) and bound to each local branch head; a local head that was never pushed has no run."
+        ));
+    }
+    let mut rows = analyze_branch_rows(
         repo.as_ref(),
         &branches,
         against,
@@ -808,7 +909,20 @@ pub fn branch_triage_json(
         only,
         limit,
         &mut caveats,
+        &ci,
     )?;
+    if !error_rows.is_empty() {
+        caveats.push(format!(
+            "{} branch row(s) could not be read from local storage and are reported with an `error`; all other branches were assessed.",
+            error_rows.len()
+        ));
+        rows.extend(apply_only_filter(error_rows, only));
+        rows.sort_by(|a, b| a.branch.cmp(&b.branch));
+    }
+    attach_unassessed_checks(&mut rows, &ci);
+    if rows.iter().any(|row| window_incomplete(&row.checks)) {
+        caveats.push(CHECKS_WINDOW_INCOMPLETE_CAVEAT.to_string());
+    }
     let (analyzed, deferred) = count_analyzed_deferred(&rows);
 
     output::print_json(&BatchTriageJson {
@@ -868,6 +982,14 @@ pub async fn remote_branch_triage_json(
         against,
     )
     .await;
+    // One runs listing for the whole batch, bound per row to the pinned
+    // remote head (fb-120).
+    let ci = CiEvidence::observe_for_remote(&remote).await;
+    if matches!(ci, CiEvidence::Listed { .. }) {
+        caveats.push(format!(
+            "Checks were read from one CI runs listing (newest {CHECKS_SCAN_LIMIT} runs) and bound to each pinned remote head."
+        ));
+    }
 
     let mut rows = Vec::new();
     for (index, (branch_name, head)) in branches.iter().enumerate() {
@@ -892,17 +1014,17 @@ pub async fn remote_branch_triage_json(
                 &target,
                 analysis_depth.wants_merge_preview(),
             ) {
-                Ok((comparison, triage)) => {
+                Ok((comparison, mut triage)) => {
+                    let pinned = comparison.branch_head.as_ref().map(ToString::to_string);
+                    apply_checks(&mut triage, ci.checks_for(branch_name, pinned.as_deref()));
                     rows.push(row_from_triage(branch_name, &comparison, triage, None))
                 }
-                Err(error) => rows.push(deferred_row(
+                Err(error) => rows.push(failed_row(
                     branch_name,
                     head.clone(),
-                    None,
                     analysis_depth,
                     true,
-                    false,
-                    vec![format!("analysis_failed: {error}")],
+                    &error,
                 )),
             }
         } else {
@@ -918,6 +1040,10 @@ pub async fn remote_branch_triage_json(
         }
     }
     rows = apply_only_filter(rows, only);
+    attach_unassessed_checks(&mut rows, &ci);
+    if rows.iter().any(|row| window_incomplete(&row.checks)) {
+        caveats.push(CHECKS_WINDOW_INCOMPLETE_CAVEAT.to_string());
+    }
     let (analyzed, deferred) = count_analyzed_deferred(&rows);
 
     output::print_json(&BatchTriageJson {
@@ -942,6 +1068,7 @@ fn analyze_branch_rows(
     only: Option<TriageOnlyFilter>,
     limit: Option<usize>,
     caveats: &mut Vec<String>,
+    ci: &CiEvidence,
 ) -> Result<Vec<BranchTriageRow>> {
     if against != DEFAULT_BRANCH && repo.get_branch_head(against)?.is_none() {
         caveats.push(format!(
@@ -953,16 +1080,22 @@ fn analyze_branch_rows(
     let mut rows = Vec::with_capacity(branches.len());
     for (index, (branch_name, head)) in branches.iter().enumerate() {
         if index < analyze_count {
-            match analyze_one_branch(repo, branch_name, against, remote, analysis_depth, false) {
+            match analyze_one_branch(
+                repo,
+                branch_name,
+                against,
+                remote,
+                analysis_depth,
+                false,
+                ci,
+            ) {
                 Ok(row) => rows.push(row),
-                Err(error) => rows.push(deferred_row(
+                Err(error) => rows.push(failed_row(
                     branch_name,
                     head.clone(),
-                    None,
                     analysis_depth,
                     remote,
-                    false,
-                    vec![format!("analysis_failed: {error}")],
+                    &error,
                 )),
             }
         } else {
@@ -987,6 +1120,7 @@ fn analyze_one_branch(
     remote: bool,
     analysis_depth: AnalysisDepth,
     deferred: bool,
+    ci: &CiEvidence,
 ) -> Result<BranchTriageRow> {
     if deferred {
         return Ok(deferred_row(
@@ -1000,13 +1134,15 @@ fn analyze_one_branch(
         ));
     }
 
-    let (comparison, triage) = branch_triage_evidence(
+    let (comparison, mut triage) = branch_triage_evidence(
         repo,
         branch,
         against,
         remote,
         analysis_depth.wants_merge_preview(),
     )?;
+    let head = comparison.branch_head.as_ref().map(ToString::to_string);
+    apply_checks(&mut triage, ci.checks_for(branch, head.as_deref()));
     Ok(row_from_triage(branch, &comparison, triage, None))
 }
 
@@ -1038,6 +1174,7 @@ fn row_from_triage(
         next_detail_command: triage.next_detail_command,
         missing_data: triage.missing_data,
         deferred,
+        error: None,
     }
 }
 
@@ -1088,11 +1225,7 @@ fn deferred_row(
         close_allowed: false,
         vcs_merge_safe: None,
         merge_allowed: false,
-        checks: ChecksJson {
-            required: true,
-            known_passed: false,
-            source: None,
-        },
+        checks: ChecksJson::not_queried(CHECKS_REASON_NOT_ASSESSED),
         mergeability: Mergeability::Unknown,
         contribution: ContributionState::Unknown,
         target_risk: TargetRisk::Unknown,
@@ -1103,6 +1236,7 @@ fn deferred_row(
         next_detail_command,
         missing_data,
         deferred: Some(true),
+        error: None,
     }
 }
 
@@ -1293,7 +1427,7 @@ pub fn run_branch_triage_command(
             limit,
         ))
     } else {
-        branch_triage_json(path, against, status, depth, only_filter, limit)
+        branch_triage_json(path, against, status, depth, only_filter, limit, Some(rt))
     }
 }
 
@@ -1308,9 +1442,354 @@ pub fn parse_only_filter(value: &str) -> Result<TriageOnlyFilter> {
     }
 }
 
+// --- Exact-head CI evidence (fb-120 / fb-327) ---
+
+pub const CHECKS_NOT_QUERIED: &str = "not_queried";
+pub const CHECKS_REASON_NOT_REQUESTED: &str = "ci_query_not_requested";
+pub const CHECKS_REASON_NOT_ASSESSED: &str = "branch_not_assessed";
+pub const CHECKS_REASON_NO_REMOTE: &str = "no_remote_configured";
+const CHECKS_BINDING: &str = "latest_run_per_workflow_for_exact_commit_on_branch";
+/// One bounded runs listing serves every branch in a triage batch; the list
+/// endpoint has no commit filter, so this is the window heads are matched in.
+pub const CHECKS_SCAN_LIMIT: usize = 200;
+const CHECKS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// One observation of the CI runs listing, shared by every branch assessed
+/// in the same invocation (one request, not one per branch).
+pub(crate) enum CiEvidence {
+    /// No remote is configured (or CI was not requested): unchanged offline
+    /// behaviour, reported with an explicit reason.
+    NotQueried(&'static str),
+    /// The listing could not be read; the reason is a bounded code.
+    Unavailable(String),
+    Listed {
+        client: crate::commands::ci::CiClient,
+        runs: Vec<crate::commands::ci::CiRun>,
+    },
+}
+
+impl CiEvidence {
+    /// Read the runs listing once for a local checkout. No remote → not
+    /// queried; any failure → unavailable (never a guess).
+    pub(crate) async fn observe_for_repo(repo: &dyn Repository) -> Self {
+        match repo.get_metadata(MetadataKey::RemoteUrl) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Self::NotQueried(CHECKS_REASON_NO_REMOTE),
+            Err(_) => return Self::Unavailable("remote_metadata_unreadable".into()),
+        }
+        match crate::commands::ci::CiClient::from_open_repo(repo) {
+            Ok(client) => Self::observe(client).await,
+            Err(_) => Self::Unavailable("repository_identity_unavailable".into()),
+        }
+    }
+
+    pub(crate) async fn observe_for_remote(remote: &RemoteIdentity) -> Self {
+        Self::observe(crate::commands::ci::CiClient {
+            remote: remote.remote_url.clone(),
+            owner: remote.owner.clone(),
+            repo: remote.repo_name.clone(),
+            token: remote.token.clone(),
+        })
+        .await
+    }
+
+    pub(crate) async fn observe(client: crate::commands::ci::CiClient) -> Self {
+        match tokio::time::timeout(CHECKS_TIMEOUT, client.list_runs(CHECKS_SCAN_LIMIT)).await {
+            Ok(Ok(runs)) => Self::Listed { client, runs },
+            Ok(Err(OakError::Http(_))) => Self::Unavailable("ci_request_failed".into()),
+            Ok(Err(_)) => Self::Unavailable("ci_runs_listing_rejected_or_invalid".into()),
+            Err(_) => Self::Unavailable("ci_request_timed_out".into()),
+        }
+    }
+
+    /// Checks evidence for `branch` at exactly `head`, mirroring the server
+    /// merge gate (newest run per workflow for the commit, any branch;
+    /// completed success or skipped passes):
+    /// - positive evidence comes only from runs recorded on `branch` at that
+    ///   exact commit — another branch's success is never borrowed;
+    /// - negative evidence is not filtered: a newest-per-workflow run for the
+    ///   exact commit on another branch that failed or is still running makes
+    ///   the head fail/run here too (`reason: other_branch_same_commit`),
+    ///   because the server gate would refuse on it (QA-L5 H1);
+    /// - the runs listing is one bounded window; a success is claimed only
+    ///   when the listing is provably the whole run history, else
+    ///   `unavailable`/`scan_window_incomplete` (QA-L5 M1/R2-M1). No
+    ///   client-authored value (such as a commit timestamp) is trusted to
+    ///   prove completeness.
+    pub(crate) fn checks_for(&self, branch: &str, head: Option<&str>) -> ChecksJson {
+        let mut checks = match self {
+            Self::NotQueried(reason) => return ChecksJson::not_queried(reason),
+            Self::Unavailable(reason) => ChecksJson {
+                source: Some("unavailable".into()),
+                state: "unavailable",
+                reason: Some(reason.clone()),
+                ..ChecksJson::not_queried(reason)
+            },
+            Self::Listed { .. } => ChecksJson {
+                source: Some("ci_runs_listing".into()),
+                state: "no_runs",
+                binding: Some(CHECKS_BINDING),
+                scan_limit: Some(CHECKS_SCAN_LIMIT),
+                reason: None,
+                ..ChecksJson::not_queried("")
+            },
+        };
+        let Some(head) = head else {
+            checks.state = "unavailable";
+            checks.source = Some("unavailable".into());
+            checks.reason = Some("branch_head_unavailable".into());
+            return checks;
+        };
+        checks.head = Some(head.to_string());
+        let Self::Listed { client, runs } = self else {
+            return checks;
+        };
+        use crate::commands::ci::{current_head_run_ids, CiGateState, CiRun};
+        let lookup = |ids: &[u64]| -> Vec<&CiRun> {
+            ids.iter()
+                .filter_map(|id| runs.iter().find(|run| run.id == *id))
+                .collect()
+        };
+        let branch_ids = current_head_run_ids(runs, head, Some(branch));
+        let branch_runs = lookup(&branch_ids);
+        if branch_runs.is_empty() {
+            checks.reason = Some(format!(
+                "no_run_for_exact_head_in_recent_{CHECKS_SCAN_LIMIT}_runs"
+            ));
+            return checks;
+        }
+        // Newest run per workflow for the commit on any branch: the set the
+        // server gate evaluates. Only its non-passing members are used.
+        let gate_ids = current_head_run_ids(runs, head, None);
+        let blocking_elsewhere: Vec<&CiRun> = lookup(&gate_ids)
+            .into_iter()
+            .filter(|run| run.branch != branch && gate_state(run) != CiGateState::Success)
+            .collect();
+
+        let decide = |candidates: &[&CiRun]| -> Option<(CiGateState, u64)> {
+            for wanted in [CiGateState::Failure, CiGateState::Running] {
+                if let Some(run) = candidates
+                    .iter()
+                    .filter(|run| gate_state(run) == wanted)
+                    .max_by_key(|run| run.id)
+                {
+                    return Some((wanted, run.id));
+                }
+            }
+            None
+        };
+        let mut run_ids = branch_ids.clone();
+        let (state, decisive) = if let Some(found) = decide(&branch_runs) {
+            found
+        } else if let Some(found) = decide(&blocking_elsewhere) {
+            checks.reason = Some("other_branch_same_commit".into());
+            run_ids.extend(blocking_elsewhere.iter().map(|run| run.id));
+            run_ids.sort_unstable();
+            run_ids.dedup();
+            found
+        } else if !window_complete(runs) {
+            // Every visible run passes, but an older non-passing run of
+            // the same commit may sit outside the listing window.
+            checks.state = "unavailable";
+            checks.source = Some("unavailable".into());
+            checks.reason = Some(CHECKS_WINDOW_INCOMPLETE.into());
+            checks.run_ids = branch_ids;
+            return checks;
+        } else {
+            let newest = branch_runs
+                .iter()
+                .map(|run| run.id)
+                .max()
+                .expect("non-empty");
+            (CiGateState::Success, newest)
+        };
+        checks.state = state.as_str();
+        checks.known_passed = state == CiGateState::Success;
+        checks.source = Some(format!("ci_run:{decisive}@{head}"));
+        checks.run_id = Some(decisive);
+        checks.run_ids = run_ids;
+        checks.run_url = client.run_url(decisive).ok();
+        checks
+    }
+}
+
+/// The server gate's pass rule: a completed success or skipped conclusion
+/// passes (QA-L5 L1); everything else follows [`CiRun::gate_state`].
+fn gate_state(run: &crate::commands::ci::CiRun) -> crate::commands::ci::CiGateState {
+    if run.conclusion.as_deref() == Some("skipped") {
+        return crate::commands::ci::CiGateState::Success;
+    }
+    run.gate_state()
+}
+
+/// Listings shorter than this are treated as the repository's whole run
+/// history. Server dependency (QA-L5 R2-L5): oakspace `api/ci.rs` pages
+/// `GET /ci/runs` newest-first with `DEFAULT_RUN_LIMIT = 50` and clamps to
+/// `MAX_RUN_LIMIT = 200`; a short page is only proof of completeness while
+/// the server's page cap is at least this value. A server capping below 50
+/// would make every short listing look complete.
+const CHECKS_COMPLETE_LISTING_BELOW: usize = 50;
+
+/// True only when the newest-first runs listing is provably the whole run
+/// history (it came back shorter than any page the server could have cut
+/// it to). Busy repositories therefore cannot prove a success from the
+/// listing; that needs a per-commit gate query on the server.
+pub const CHECKS_WINDOW_INCOMPLETE: &str = "scan_window_incomplete";
+/// Caveat attached whenever any checks result is `scan_window_incomplete`.
+pub const CHECKS_WINDOW_INCOMPLETE_CAVEAT: &str = "checks.state is `unavailable` (scan_window_incomplete) where every visible run passed but the CI runs listing was a full page: the server offers no per-commit query, so a busy repository cannot prove that no older failing run of the same commit exists. Confirm with `oak ci status --json` or rely on the server merge gate until a per-commit gate query exists.";
+
+pub(crate) fn window_incomplete(checks: &ChecksJson) -> bool {
+    checks.reason.as_deref() == Some(CHECKS_WINDOW_INCOMPLETE)
+}
+
+fn window_complete(runs: &[crate::commands::ci::CiRun]) -> bool {
+    runs.len() < CHECKS_COMPLETE_LISTING_BELOW.min(CHECKS_SCAN_LIMIT)
+}
+
+/// Feed exact-head evidence into an assessment. `merge_allowed` stays the
+/// conjunction of the existing gates — a certified-safe merge prediction
+/// that recommends merging — and passed checks; CI alone never sets it.
+pub(crate) fn apply_checks(triage: &mut BranchTriageJson, checks: ChecksJson) {
+    triage.merge_allowed =
+        merge_allowed_from(triage.recommended_action, triage.vcs_merge_safe, &checks);
+    triage.checks = checks;
+}
+
+fn merge_allowed_from(
+    action: RecommendedAction,
+    vcs_merge_safe: Option<bool>,
+    checks: &ChecksJson,
+) -> bool {
+    action == RecommendedAction::ValidateThenMerge
+        && vcs_merge_safe == Some(true)
+        && checks.known_passed
+}
+
+/// Classify an assessment failure into a stable code and a bounded message.
+/// Storage errors are summarized — their raw text can carry parser or SQL
+/// internals (fb-118).
+fn row_error(branch: &str, error: &OakError) -> TriageRowErrorJson {
+    let message = error.to_string();
+    let (code, message) = match error {
+        OakError::Database(text) if text.starts_with(oak_core::BRANCH_METADATA_UNREADABLE) => {
+            (oak_core::BRANCH_METADATA_UNREADABLE, message)
+        }
+        OakError::Database(_) => (
+            "storage_unreadable",
+            "local storage could not be read for this branch; diagnostics omitted".to_string(),
+        ),
+        _ => ("analysis_failed", message),
+    };
+    TriageRowErrorJson {
+        code,
+        branch: branch.to_string(),
+        column: None,
+        message,
+    }
+}
+
+/// Rows that failed assessment (not budget-deferred ones) still report CI
+/// evidence for their known head: checks do not depend on tree analysis.
+/// `merge_allowed` stays false — no merge prediction backs these rows.
+fn attach_unassessed_checks(rows: &mut [BranchTriageRow], ci: &CiEvidence) {
+    for row in rows.iter_mut().filter(|row| {
+        row.deferred == Some(true) && !row.analysis_budget_exhausted && row.branch_head.is_some()
+    }) {
+        row.checks = ci.checks_for(&row.branch, row.branch_head.as_deref());
+    }
+}
+
+fn failed_row(
+    branch: &str,
+    branch_head: Option<String>,
+    analysis_depth: AnalysisDepth,
+    remote: bool,
+    error: &OakError,
+) -> BranchTriageRow {
+    let row_error = row_error(branch, error);
+    let mut row = deferred_row(
+        branch,
+        branch_head,
+        None,
+        analysis_depth,
+        remote,
+        false,
+        vec![format!("analysis_failed: {}", row_error.message)],
+    );
+    row.error = Some(row_error);
+    row
+}
+
+fn unreadable_row(
+    unreadable: &oak_core::UnreadableBranch,
+    branch_head: Option<String>,
+    analysis_depth: AnalysisDepth,
+) -> BranchTriageRow {
+    let mut row = deferred_row(
+        &unreadable.name,
+        branch_head,
+        None,
+        analysis_depth,
+        false,
+        false,
+        vec![format!("{}:{}", unreadable.code(), unreadable.column)],
+    );
+    row.reason = unreadable.code().to_string();
+    row.error = Some(TriageRowErrorJson {
+        code: unreadable.code(),
+        branch: unreadable.name.clone(),
+        column: Some(unreadable.column),
+        message: format!(
+            "branch '{}' has an unreadable {} value in local storage; other branches were assessed normally",
+            unreadable.name, unreadable.column
+        ),
+    });
+    row
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_allowed_requires_every_gate_not_ci_alone() {
+        let passed = ChecksJson {
+            known_passed: true,
+            state: "success",
+            ..ChecksJson::not_queried("")
+        };
+        let not_passed = ChecksJson::not_queried(CHECKS_REASON_NO_REMOTE);
+        let merge = RecommendedAction::ValidateThenMerge;
+        assert!(merge_allowed_from(merge, Some(true), &passed));
+        assert!(!merge_allowed_from(merge, Some(true), &not_passed));
+        assert!(!merge_allowed_from(merge, None, &passed));
+        assert!(!merge_allowed_from(merge, Some(false), &passed));
+        assert!(!merge_allowed_from(
+            RecommendedAction::Review,
+            Some(true),
+            &passed
+        ));
+    }
+
+    #[test]
+    fn storage_errors_are_summarized_not_dumped() {
+        let error = row_error(
+            "feature",
+            &OakError::Database("premature end of input at column 7".into()),
+        );
+        assert_eq!(error.code, "storage_unreadable");
+        assert!(!error.message.contains("premature"));
+        let typed = oak_core::UnreadableBranch {
+            name: "feature".into(),
+            status: BranchStatus::Open,
+            column: "created_at",
+        }
+        .to_error();
+        assert_eq!(
+            row_error("feature", &typed).code,
+            oak_core::BRANCH_METADATA_UNREADABLE
+        );
+    }
 
     #[test]
     fn simple_text_hunks_detect_inclusion() {
@@ -1387,5 +1866,196 @@ mod tests {
             .risk_notes
             .iter()
             .any(|note| note == "switch_refuses_dirty_worktree"));
+    }
+}
+
+#[cfg(test)]
+mod qa_l5_probe {
+    use super::*;
+    use crate::commands::ci::{CiClient, CiRun};
+
+    fn run(id: u64, branch: &str, commit: &str, wf: &str, conclusion: Option<&str>) -> CiRun {
+        CiRun {
+            id,
+            workflow_name: wf.into(),
+            workflow_path: Some(format!(".oak/workflows/{wf}.yml")),
+            branch: branch.into(),
+            commit_hash: commit.into(),
+            status: if conclusion.is_some() {
+                "completed".into()
+            } else {
+                "running".into()
+            },
+            conclusion: conclusion.map(Into::into),
+            ..CiRun::default()
+        }
+    }
+
+    fn listed(runs: Vec<CiRun>) -> CiEvidence {
+        CiEvidence::Listed {
+            client: CiClient {
+                remote: "http://127.0.0.1:9".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                token: None,
+            },
+            runs,
+        }
+    }
+
+    /// Server gate (oakspace check_merge_gate) = newest run per workflow_path
+    /// for the commit across ALL branches. A newer failing run of the same
+    /// commit on another branch blocks the server merge; the client must not
+    /// report known_passed=true in that case.
+    #[test]
+    fn qa_other_branch_newer_failure_same_commit_must_not_pass() {
+        let head = "h".repeat(64);
+        let ci = listed(vec![
+            run(11, "other", &head, "ci", Some("failure")),
+            run(10, "feature", &head, "ci", Some("success")),
+        ]);
+        let checks = ci.checks_for("feature", Some(&head));
+        assert!(
+            !checks.known_passed,
+            "client says known_passed (state={}, source={:?}) while the server gate's newest \
+             same-commit run for workflow `ci` is #11 failure",
+            checks.state, checks.source
+        );
+    }
+
+    #[test]
+    fn qa_other_branch_newer_running_same_commit_must_not_pass() {
+        let head = "h".repeat(64);
+        let ci = listed(vec![
+            run(11, "other", &head, "ci", None),
+            run(10, "feature", &head, "ci", Some("success")),
+        ]);
+        assert!(!ci.checks_for("feature", Some(&head)).known_passed);
+    }
+
+    /// Controls that must hold (expected GREEN).
+    #[test]
+    fn qa_controls() {
+        let head = "a".repeat(64);
+        let other = "b".repeat(64);
+        // Different commit never borrowed.
+        let ci = listed(vec![run(5, "feature", &other, "ci", Some("success"))]);
+        let c = ci.checks_for("feature", Some(&head));
+        assert!(!c.known_passed);
+        assert_eq!(c.state, "no_runs");
+        // Rerun supersedes: older success, newer failure -> failure.
+        let ci = listed(vec![
+            run(6, "feature", &head, "ci", Some("failure")),
+            run(5, "feature", &head, "ci", Some("success")),
+        ]);
+        assert!(!ci.checks_for("feature", Some(&head)).known_passed);
+        // Newer success supersedes older failure.
+        let ci = listed(vec![
+            run(6, "feature", &head, "ci", Some("success")),
+            run(5, "feature", &head, "ci", Some("failure")),
+        ]);
+        assert!(ci.checks_for("feature", Some(&head)).known_passed);
+        // Cancelled newest -> not passed.
+        let ci = listed(vec![run(7, "feature", &head, "ci", Some("cancelled"))]);
+        assert!(!ci.checks_for("feature", Some(&head)).known_passed);
+        // Multi-workflow: one running -> not passed; one missing is invisible.
+        let ci = listed(vec![
+            run(8, "feature", &head, "ci", Some("success")),
+            run(9, "feature", &head, "bench", None),
+        ]);
+        let c = ci.checks_for("feature", Some(&head));
+        assert!(!c.known_passed);
+        assert_eq!(c.state, "running");
+        // Other-branch-only success at same commit -> no_runs (not borrowed).
+        let ci = listed(vec![run(9, "other", &head, "ci", Some("success"))]);
+        let c = ci.checks_for("feature", Some(&head));
+        assert!(!c.known_passed);
+        assert_eq!(c.state, "no_runs");
+        // Server treats `skipped` as pass; so does the client (QA-L5 L1).
+        let ci = listed(vec![run(9, "feature", &head, "ci", Some("skipped"))]);
+        let c = ci.checks_for("feature", Some(&head));
+        assert!(c.known_passed);
+        assert_eq!(c.state, "success");
+    }
+
+    #[test]
+    fn other_branch_blocking_run_is_reported_with_reason() {
+        let head = "h".repeat(64);
+        let ci = listed(vec![
+            run(11, "other", &head, "ci", Some("failure")),
+            run(10, "feature", &head, "ci", Some("success")),
+        ]);
+        let c = ci.checks_for("feature", Some(&head));
+        assert_eq!(c.state, "failure");
+        assert_eq!(c.reason.as_deref(), Some("other_branch_same_commit"));
+        assert_eq!(c.run_id, Some(11));
+        // An older other-branch failure superseded by a newer same-workflow
+        // success (on any branch) does not block, matching the server.
+        let ci = listed(vec![
+            run(12, "feature", &head, "ci", Some("success")),
+            run(11, "other", &head, "ci", Some("failure")),
+        ]);
+        assert!(ci.checks_for("feature", Some(&head)).known_passed);
+    }
+
+    fn full_window(head: &str, head_queued: &str, oldest_queued: &str) -> Vec<CiRun> {
+        let mut runs = vec![CiRun {
+            queued_at: Some(head_queued.into()),
+            ..run(1000, "feature", head, "ci", Some("success"))
+        }];
+        for id in (901..1000).rev() {
+            runs.push(CiRun {
+                queued_at: Some(oldest_queued.into()),
+                ..run(id, "noise", &"c".repeat(64), "ci", Some("success"))
+            });
+        }
+        runs
+    }
+
+    #[test]
+    fn full_listing_window_is_not_proof_of_success() {
+        let head = "h".repeat(64);
+        // A full page: an older non-passing run of the head (e.g. a failed
+        // second workflow) may sit outside the window, whatever the
+        // queue times say.
+        for oldest in ["2026-09-26T12:30:00Z", "2026-09-26T01:00:00Z"] {
+            let ci = listed(full_window(&head, "2026-09-26T13:00:00Z", oldest));
+            let c = ci.checks_for("feature", Some(&head));
+            assert!(!c.known_passed);
+            assert_eq!(c.state, "unavailable");
+            assert_eq!(c.reason.as_deref(), Some("scan_window_incomplete"));
+        }
+        // A short listing is the whole history: success is provable.
+        let mut runs = full_window(&head, "2026-09-26T13:00:00Z", "2026-09-26T12:30:00Z");
+        runs.truncate(CHECKS_COMPLETE_LISTING_BELOW - 1);
+        assert!(listed(runs).checks_for("feature", Some(&head)).known_passed);
+        // A visible failure is reported whatever the window.
+        let mut runs = full_window(&head, "2026-09-26T13:00:00Z", "2026-09-26T12:30:00Z");
+        runs[0].conclusion = Some("failure".into());
+        assert_eq!(
+            listed(runs).checks_for("feature", Some(&head)).state,
+            "failure"
+        );
+    }
+
+    /// QA-L5 r2 probe, adapted: the commit timestamp is client-authored
+    /// (clock skew, git import, forgery) and is no longer an input to the
+    /// window proof at all, so a forward-dated head (claims 13:00, really
+    /// 11:00 with a failing run at 11:05 outside the window, window oldest
+    /// 12:30) cannot turn an incomplete window into a complete one.
+    #[test]
+    fn qa_r2_forward_dated_commit_must_not_prove_window() {
+        let head = "h".repeat(64);
+        let ci = listed(full_window(
+            &head,
+            "2026-09-26T13:30:00Z",
+            "2026-09-26T12:30:00Z",
+        ));
+        let c = ci.checks_for("feature", Some(&head));
+        assert!(
+            !c.known_passed,
+            "forward-dated committed_at proved an incomplete window complete: {c:?}"
+        );
+        assert_eq!(c.reason.as_deref(), Some("scan_window_incomplete"));
     }
 }

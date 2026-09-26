@@ -1223,6 +1223,56 @@ impl Branch {
     }
 }
 
+/// Stable code for a stored branch row whose metadata cannot be decoded.
+pub const BRANCH_METADATA_UNREADABLE: &str = "branch_metadata_unreadable";
+
+/// A stored branch row that exists but whose metadata cannot be decoded
+/// (for example a corrupt `created_at`). Listing callers get one of these
+/// per bad row instead of the whole listing failing (fb-118).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableBranch {
+    pub name: String,
+    /// Raw stored lifecycle status; decodable independently of the bad column.
+    pub status: BranchStatus,
+    /// The column that could not be decoded (`created_at`, `close_reason`).
+    pub column: &'static str,
+}
+
+impl UnreadableBranch {
+    pub fn code(&self) -> &'static str {
+        BRANCH_METADATA_UNREADABLE
+    }
+
+    /// The typed error a strict read of this row reports. Names the branch
+    /// and column only; never echoes the stored value or parser internals.
+    pub fn to_error(&self) -> OakError {
+        OakError::Database(format!(
+            "{}: branch '{}' has an unreadable {} value in local storage",
+            BRANCH_METADATA_UNREADABLE, self.name, self.column
+        ))
+    }
+}
+
+/// Decode a stored branch/tag timestamp.
+///
+/// Oak writes RFC 3339, but legacy rows written through the SQLite column
+/// default (`datetime('now')`, e.g. `2026-01-02 03:04:05`) or by older
+/// writers use SQLite's space-separated UTC form. Those are unambiguous UTC
+/// instants and decode losslessly. Anything else returns `None`; callers
+/// must treat it as unreadable, never as a fabricated time (fb-118).
+pub fn parse_stored_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    let value = value.trim();
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
+        return Some(parsed.with_timezone(&Utc));
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(value, format) {
+            return Some(naive.and_utc());
+        }
+    }
+    None
+}
+
 /// The repository trunk. Oak's branching model is intentionally *flat*:
 /// branch-per-task off the trunk, and merge lands the branch back onto the
 /// trunk. A branch is never stacked on another feature branch — that creates

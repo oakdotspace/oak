@@ -14,6 +14,39 @@ use crate::{
 use crate::protocol::{BlobProofChunk, BlobProofDescriptor, BlobProofMappingPage};
 use crate::traits::{BlobSource, Repository, StatCacheEntry};
 
+/// Decode one stored `branches` row. A column that cannot be decoded yields
+/// an [`crate::UnreadableBranch`] naming the branch and column (fb-118);
+/// legacy SQLite-default timestamps decode losslessly.
+fn decode_branch_row(
+    name: String,
+    description: Option<String>,
+    parent_branch: Option<String>,
+    status: BranchStatus,
+    close_reason: Option<String>,
+    created_at: &str,
+) -> std::result::Result<Branch, crate::UnreadableBranch> {
+    let unreadable = |name: &str, column| crate::UnreadableBranch {
+        name: name.to_string(),
+        status,
+        column,
+    };
+    let Some(created_at) = crate::parse_stored_timestamp(created_at) else {
+        return Err(unreadable(&name, "created_at"));
+    };
+    let close_reason = match close_reason.as_deref().map(CloseReason::parse).transpose() {
+        Ok(reason) => reason,
+        Err(_) => return Err(unreadable(&name, "close_reason")),
+    };
+    Ok(Branch {
+        name,
+        description,
+        parent_branch,
+        status,
+        close_reason,
+        created_at,
+    })
+}
+
 fn advance_description_generation(conn: &Connection) -> Result<i64> {
     conn.query_row(
         "UPDATE branch_description_clock SET generation = generation + 1
@@ -3121,27 +3154,31 @@ impl Repository for SqliteRepository {
         match result {
             Some((description, parent_branch, status_str, close_reason_str, created_at_str)) => {
                 let status = BranchStatus::from_db_str(&status_str);
-                let close_reason = close_reason_str
-                    .as_deref()
-                    .map(CloseReason::parse)
-                    .transpose()?;
-                let created_at = chrono::DateTime::parse_from_rfc3339(&created_at_str)
-                    .map_err(|e| OakError::Database(e.to_string()))?
-                    .with_timezone(&chrono::Utc);
-                Ok(Some(Branch {
-                    name: name.to_string(),
+                decode_branch_row(
+                    name.to_string(),
                     description,
                     parent_branch,
                     status,
-                    close_reason,
-                    created_at,
-                }))
+                    close_reason_str,
+                    &created_at_str,
+                )
+                .map(Some)
+                .map_err(|unreadable| unreadable.to_error())
             }
             None => Ok(None),
         }
     }
 
     fn list_branches(&self) -> Result<Vec<Branch>> {
+        self.list_branches_isolated()?
+            .into_iter()
+            .map(|row| row.map_err(|unreadable| unreadable.to_error()))
+            .collect()
+    }
+
+    fn list_branches_isolated(
+        &self,
+    ) -> Result<Vec<std::result::Result<Branch, crate::UnreadableBranch>>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT name, description, parent_branch, status, close_reason, created_at FROM branches ORDER BY created_at ASC")
@@ -3179,24 +3216,17 @@ impl Repository for SqliteRepository {
                     close_reason_str,
                     created_at_str,
                 )| {
-                    let status = BranchStatus::from_db_str(&status_str);
-                    let close_reason = close_reason_str
-                        .as_deref()
-                        .map(CloseReason::parse)
-                        .transpose()?;
-                    let created_at = chrono::DateTime::parse_from_rfc3339(&created_at_str)
-                        .map_err(|e| OakError::Database(e.to_string()))?
-                        .with_timezone(&chrono::Utc);
-                    Ok(Branch {
+                    decode_branch_row(
                         name,
                         description,
                         parent_branch,
-                        status,
-                        close_reason,
-                        created_at,
-                    })
+                        BranchStatus::from_db_str(&status_str),
+                        close_reason_str,
+                        &created_at_str,
+                    )
                 },
             )
+            .map(Ok)
             .collect()
     }
 
@@ -3826,9 +3856,12 @@ impl Repository for SqliteRepository {
 
         tags.into_iter()
             .map(|(name, commit_hash, created_at_str)| {
-                let created_at = chrono::DateTime::parse_from_rfc3339(&created_at_str)
-                    .map_err(|e| OakError::Database(e.to_string()))?
-                    .with_timezone(&chrono::Utc);
+                let created_at =
+                    crate::parse_stored_timestamp(&created_at_str).ok_or_else(|| {
+                        OakError::Database(format!(
+                            "tag '{name}' has an unreadable created_at value in local storage"
+                        ))
+                    })?;
                 Ok(Tag {
                     name,
                     commit_hash: Hash(commit_hash),
@@ -4767,6 +4800,80 @@ mod tests {
 
         let all = repo.list_branches().unwrap();
         assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn legacy_sqlite_default_created_at_decodes_losslessly() {
+        // fb-118: rows written through the column default `datetime('now')`
+        // (space-separated UTC, no offset) used to abort every listing with
+        // "premature end of input".
+        let repo = SqliteRepository::in_memory().unwrap();
+        repo.store_branch(&Branch::new("main".into(), None, None))
+            .unwrap();
+        repo.store_branch(&Branch::new("legacy".into(), None, Some("main".into())))
+            .unwrap();
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE branches SET created_at = '2026-03-04 05:06:07' WHERE name = 'legacy'",
+                [],
+            )
+            .unwrap();
+
+        let legacy = repo.get_branch("legacy").unwrap().unwrap();
+        assert_eq!(legacy.created_at.to_rfc3339(), "2026-03-04T05:06:07+00:00");
+        assert_eq!(repo.list_branches().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn corrupt_created_at_is_isolated_to_its_row() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        repo.store_branch(&Branch::new("main".into(), None, None))
+            .unwrap();
+        repo.store_branch(&Branch::new("broken".into(), None, Some("main".into())))
+            .unwrap();
+        repo.store_branch(&Branch::new("healthy".into(), None, Some("main".into())))
+            .unwrap();
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE branches SET created_at = 'not-a-time' WHERE name = 'broken'",
+                [],
+            )
+            .unwrap();
+
+        let rows = repo.list_branches_isolated().unwrap();
+        assert_eq!(rows.len(), 3);
+        let unreadable: Vec<_> = rows.iter().filter_map(|row| row.as_ref().err()).collect();
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0].name, "broken");
+        assert_eq!(unreadable[0].column, "created_at");
+        assert_eq!(unreadable[0].status, BranchStatus::Open);
+        assert_eq!(unreadable[0].code(), crate::BRANCH_METADATA_UNREADABLE);
+
+        // Point reads of other rows are unaffected; the bad row's own read
+        // fails with a typed error naming the branch, not a parser dump.
+        assert!(repo.get_branch("healthy").unwrap().is_some());
+        let error = repo.get_branch("broken").unwrap_err().to_string();
+        assert!(error.contains("branch_metadata_unreadable"), "{error}");
+        assert!(error.contains("'broken'") && error.contains("created_at"));
+        assert!(!error.contains("not-a-time") && !error.contains("premature"));
+    }
+
+    #[test]
+    fn parse_stored_timestamp_accepts_rfc3339_and_sqlite_forms_only() {
+        use crate::parse_stored_timestamp as parse;
+        assert!(parse("2026-03-04T05:06:07.123456+00:00").is_some());
+        assert!(parse("2026-03-04T05:06:07Z").is_some());
+        assert_eq!(
+            parse("2026-03-04 05:06:07.250").unwrap().to_rfc3339(),
+            "2026-03-04T05:06:07.250+00:00"
+        );
+        assert!(parse("2026-03-04").is_none());
+        assert!(parse("").is_none());
+        assert!(parse("yesterday").is_none());
     }
 
     #[test]

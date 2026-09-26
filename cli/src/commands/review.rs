@@ -11,9 +11,9 @@ use serde::Serialize;
 
 use crate::commands::merge_safety;
 use crate::commands::triage::{
-    derive_branch_triage, guard_dirty_current_worktree, BranchTriageInput, BranchTriageJson,
-    ChecksJson, ContributionState, Mergeability, RecommendedAction, TargetRisk,
-    UniqueContributionJson,
+    apply_checks, derive_branch_triage, guard_dirty_current_worktree, BranchTriageInput,
+    BranchTriageJson, ChecksJson, CiEvidence, ContributionState, Mergeability, RecommendedAction,
+    TargetRisk, UniqueContributionJson,
 };
 use crate::output;
 
@@ -3343,6 +3343,8 @@ async fn remote_branch_diff(
     })
 }
 
+/// `rt` enables the read-only exact-head CI lookup that fills `checks`
+/// (fb-120); `None` reports `checks.state = "not_queried"`.
 pub fn branch_review_json(
     path: &Path,
     branch: &str,
@@ -3350,6 +3352,7 @@ pub fn branch_review_json(
     against: &str,
     changed_files_limit: Option<usize>,
     changed_files_offset: usize,
+    rt: Option<&tokio::runtime::Runtime>,
 ) -> Result<()> {
     validate_changed_files_window(changed_files_limit)?;
     let ctx = crate::resolve::resolve(path)?;
@@ -3379,6 +3382,14 @@ pub fn branch_review_json(
     if dirty_file_count.is_some_and(|count| count > 0) {
         guard_dirty_current_worktree(repo.as_ref(), branch, &mut triage)?;
     }
+    let ci = match rt {
+        Some(rt) => rt.block_on(CiEvidence::observe_for_repo(repo.as_ref())),
+        None => CiEvidence::NotQueried(crate::commands::triage::CHECKS_REASON_NOT_REQUESTED),
+    };
+    let head = comparison.branch_head.as_ref().map(ToString::to_string);
+    apply_checks(&mut triage, ci.checks_for(branch, head.as_deref()));
+    let dirty_merge_withheld = dirty_file_count.is_some_and(|count| count > 0)
+        && std::mem::take(&mut triage.merge_allowed);
     let preview = if merge_preview {
         let preview_next_command = changed_files_limit.map(|limit| {
             review_page_command(
@@ -3419,6 +3430,21 @@ pub fn branch_review_json(
     caveats.push(
         "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
     );
+    if crate::commands::triage::window_incomplete(&triage.checks) {
+        caveats.push(crate::commands::triage::CHECKS_WINDOW_INCOMPLETE_CAVEAT.to_string());
+    }
+    if dirty_merge_withheld {
+        caveats.push(
+            "merge_allowed is false because the worktree has uncommitted changes; `oak merge` refuses a dirty worktree and the checks cover only the committed head."
+                .to_string(),
+        );
+    }
+    if matches!(ci, CiEvidence::Listed { .. }) {
+        caveats.push(
+            "checks were read (read-only) from the CI runs listing and bound to the exact local branch head; a head that was never pushed has no run."
+                .to_string(),
+        );
+    }
 
     let remote_configured = repo
         .get_metadata(oak_core::MetadataKey::RemoteUrl)?
@@ -3503,7 +3529,7 @@ pub async fn remote_branch_review_json(
             vec!["Required review content could not be verified within the bounded raw-file preparation; prediction is unavailable. No broad fetch or fallback was attempted.".into()],
         ),
     };
-    let triage = branch_triage_json(
+    let mut triage = branch_triage_json(
         repo,
         branch,
         true,
@@ -3512,6 +3538,10 @@ pub async fn remote_branch_review_json(
         &tree_evidence.changed_files,
         &merge_preview_data,
     )?;
+    // Output-only: exact-head CI evidence for the pinned remote head.
+    let ci = CiEvidence::observe_for_remote(&workspace.remote).await;
+    let pinned = comparison.branch_head.as_ref().map(ToString::to_string);
+    apply_checks(&mut triage, ci.checks_for(branch, pinned.as_deref()));
     let mut preview = if merge_preview {
         let preview_next_command = changed_files_limit.map(|limit| {
             review_page_command(
@@ -3549,6 +3579,9 @@ pub async fn remote_branch_review_json(
     );
     let mut caveats = comparison.caveats.clone();
     caveats.extend(tree_evidence.extra_caveats.clone());
+    if crate::commands::triage::window_incomplete(&triage.checks) {
+        caveats.push(crate::commands::triage::CHECKS_WINDOW_INCOMPLETE_CAVEAT.to_string());
+    }
     caveats.push(
         "Remote branch evidence was pinned from one fetch; verified objects may be cached, but local refs and branch metadata were not changed."
             .to_string(),

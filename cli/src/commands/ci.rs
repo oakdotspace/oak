@@ -498,7 +498,7 @@ impl CiClient {
         )
     }
 
-    fn run_url(&self, id: u64) -> Result<String> {
+    pub(crate) fn run_url(&self, id: u64) -> Result<String> {
         let mut url = reqwest::Url::parse(&self.remote)
             .map_err(|_| OakError::Server("Invalid CI remote URL".into()))?;
         url.set_query(None);
@@ -2420,7 +2420,7 @@ pub(crate) const BINDING_OTHER_BRANCH: &str = "other_branch_same_commit";
 /// Newest run per workflow for exactly `commit`, optionally restricted to
 /// runs recorded on `branch`. Like the server gate's per-workflow query but
 /// NOT publication-aware. Returned ids are sorted.
-fn current_head_run_ids(runs: &[CiRun], commit: &str, branch: Option<&str>) -> Vec<u64> {
+pub(crate) fn current_head_run_ids(runs: &[CiRun], commit: &str, branch: Option<&str>) -> Vec<u64> {
     let mut newest = std::collections::BTreeMap::<&str, u64>::new();
     for run in runs
         .iter()
