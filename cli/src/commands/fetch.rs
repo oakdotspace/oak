@@ -63,14 +63,23 @@ async fn run_once(path: &Path, remote_url: Option<&str>) -> Result<()> {
 
     let before = repo.get_branch_head("main").ok().flatten();
     activity.set_message("Fetching main from remote...");
-    let after =
-        match super::sync::fetch_parent_from_server_with_remote(&repo, "main", remote_url).await {
-            Ok(after) => after,
-            Err(err) => {
-                super::sync::record_parent_integrity_failure_if_any(&repo, "main", &err);
-                return Err(err);
-            }
-        };
+    // `oak fetch` is the history repair that review/diff/merge errors name
+    // for incomplete local lineage, so it keeps the complete ancestry
+    // backfill (head-only refreshes live in `switch -c` / `agent state`).
+    let after = match super::sync::fetch_parent_from_server_with_remote(
+        &repo,
+        "main",
+        remote_url,
+        super::sync::AncestryNeed::Complete,
+    )
+    .await
+    {
+        Ok(after) => after,
+        Err(err) => {
+            super::sync::record_parent_integrity_failure_if_any(&repo, "main", &err);
+            return Err(err);
+        }
+    };
     activity.finish_and_clear();
 
     match (before.as_ref(), after.as_ref()) {

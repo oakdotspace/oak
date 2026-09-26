@@ -312,10 +312,13 @@ pub async fn checkout_agent_state(
             .is_some_and(|parent| parent == oak_core::DEFAULT_BRANCH)
         {
             output::begin_capture();
+            // Only main's head is reported here; merge-base callers link
+            // the complete ancestry themselves.
             let fetched = commands::sync::fetch_parent_from_server_with_remote(
                 repo.as_ref(),
                 oak_core::DEFAULT_BRANCH,
                 receipt_remote.as_deref(),
+                commands::sync::AncestryNeed::HeadOnly,
             )
             .await;
             let _captured = output::end_capture();

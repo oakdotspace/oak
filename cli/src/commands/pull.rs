@@ -1886,6 +1886,7 @@ async fn reparent_after_divergence(
         oak_core::DEFAULT_BRANCH,
         None,
         true,
+        super::sync::AncestryNeed::Complete,
     )
     .await
     {

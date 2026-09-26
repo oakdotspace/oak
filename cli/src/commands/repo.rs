@@ -1253,14 +1253,26 @@ async fn get_single_repo(
                         // carrying the main commit, matching the longstanding
                         // switch fallback.
                         legacy_additional_fetch_unmeasured = true;
-                        super::sync::fetch_parent_from_server_with_remote_quiet(
-                            &repo,
-                            oak_core::DEFAULT_BRANCH,
-                            Some(remote),
-                            json,
-                        )
-                        .await
-                        .inspect_err(|_| cleanup())?;
+                        // Head-only first (the seed is normally main's head);
+                        // an older seed is only reachable through main's
+                        // ancestry, so fall back to the complete backfill.
+                        for need in [
+                            super::sync::AncestryNeed::HeadOnly,
+                            super::sync::AncestryNeed::Complete,
+                        ] {
+                            super::sync::fetch_parent_from_server_with_remote_quiet(
+                                &repo,
+                                oak_core::DEFAULT_BRANCH,
+                                Some(remote),
+                                json,
+                                need,
+                            )
+                            .await
+                            .inspect_err(|_| cleanup())?;
+                            if repo.get_commit(&head).inspect_err(|_| cleanup())?.is_some() {
+                                break;
+                            }
+                        }
                     }
                     if repo.get_commit(&head).inspect_err(|_| cleanup())?.is_none() {
                         return Err(OakError::Server(format!(

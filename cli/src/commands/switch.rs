@@ -367,8 +367,21 @@ fn fetch_remote_branch(
                 ))
             })?;
         if repo.get_commit(&head)?.is_none() {
-            // The seed is usually a main commit we haven't pulled yet.
-            rt.block_on(super::sync::fetch_parent_from_server(&repo, "main"))?;
+            // The seed is usually main's head, which a head-only refresh
+            // stores. An older seed is only reachable through main's
+            // ancestry, so fall back to the complete backfill for it.
+            rt.block_on(super::sync::fetch_parent_from_server(
+                &repo,
+                "main",
+                super::sync::AncestryNeed::HeadOnly,
+            ))?;
+            if repo.get_commit(&head)?.is_none() {
+                rt.block_on(super::sync::fetch_parent_from_server(
+                    &repo,
+                    "main",
+                    super::sync::AncestryNeed::Complete,
+                ))?;
+            }
         }
         let materializable = match repo.get_commit(&head)? {
             Some(c) => repo.get_manifest(&c.manifest_hash)?.is_some(),
@@ -519,9 +532,12 @@ fn latest_main_head(ctx: &crate::resolve::RepoContext) -> Result<Option<Hash>> {
             let db_path = ctx.db_path()?;
             let sqlite_repo = SqliteRepository::open(&db_path)?;
             let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
+            // Branch creation only needs main's head; the first merge-base
+            // caller (sync/pull/push re-parent) links the full ancestry.
             match rt.block_on(super::sync::fetch_parent_from_server(
                 &sqlite_repo,
                 oak_core::DEFAULT_BRANCH,
+                super::sync::AncestryNeed::HeadOnly,
             )) {
                 Ok(head) => Ok(head),
                 Err(err) => {
@@ -717,7 +733,11 @@ fn prompt_create_and_switch(
             let sqlite_repo = SqliteRepository::open(&db_path)?;
             let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
             let head = rt
-                .block_on(super::sync::fetch_parent_from_server(&sqlite_repo, "main"))?
+                .block_on(super::sync::fetch_parent_from_server(
+                    &sqlite_repo,
+                    "main",
+                    super::sync::AncestryNeed::HeadOnly,
+                ))?
                 .ok_or_else(|| OakError::Server("Server has no commits on main yet".to_string()))?;
             drop(sqlite_repo);
             super::branch::new_branch(path, name, None, Some(head.as_str()), Some("main"))

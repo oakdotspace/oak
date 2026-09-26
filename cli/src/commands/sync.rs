@@ -114,7 +114,14 @@ pub(crate) async fn sync_from_parent_for_pull(
     // and using a stale head silently produces a sync commit pointing at
     // the wrong LCA, which later merges then 409 on.
     let parent_head = if parent_name == "main" {
-        match fetch_parent_from_server_with_remote(&repo, &parent_name, remote_override).await {
+        match fetch_parent_from_server_with_remote(
+            &repo,
+            &parent_name,
+            remote_override,
+            AncestryNeed::Complete,
+        )
+        .await
+        {
             Ok(head) => head,
             Err(err) => {
                 record_parent_integrity_failure_if_any(&repo, &parent_name, &err);
@@ -1046,12 +1053,16 @@ pub(crate) async fn prepare_reparent(
     .await?
     {
         Some(seed) => seed,
-        None => match fetch_parent_from_server(repo, oak_core::DEFAULT_BRANCH).await? {
-            Some(head) => head,
-            // Neither the branch nor main exists remotely — there is no
-            // remote history to diverge from.
-            None => return Ok(ReparentCheck::AlreadyAnchored),
-        },
+        None => {
+            match fetch_parent_from_server(repo, oak_core::DEFAULT_BRANCH, AncestryNeed::Complete)
+                .await?
+            {
+                Some(head) => head,
+                // Neither the branch nor main exists remotely — there is no
+                // remote history to diverge from.
+                None => return Ok(ReparentCheck::AlreadyAnchored),
+            }
+        }
     };
 
     if seed == old_tip || local_history_contains(repo, &old_tip, &seed)? {
@@ -1233,8 +1244,9 @@ struct RepoInfoResponse {
 pub(crate) async fn fetch_parent_from_server(
     repo: &dyn Repository,
     parent_name: &str,
+    need: AncestryNeed,
 ) -> Result<Option<Hash>> {
-    match fetch_parent_from_server_with_remote(repo, parent_name, None).await {
+    match fetch_parent_from_server_with_remote(repo, parent_name, None, need).await {
         Ok(head) => Ok(head),
         Err(err) => {
             record_parent_integrity_failure_if_any(repo, parent_name, &err);
@@ -1247,8 +1259,38 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
     repo: &dyn Repository,
     parent_name: &str,
     remote_override: Option<&str>,
+    need: AncestryNeed,
 ) -> Result<Option<Hash>> {
-    fetch_parent_from_server_with_remote_quiet(repo, parent_name, remote_override, false).await
+    fetch_parent_from_server_with_remote_quiet(repo, parent_name, remote_override, false, need)
+        .await
+}
+
+/// How much of the parent's commit graph a `fetch_parent_*` caller needs.
+///
+/// Either way the parent's head commit row is stored only after
+/// `Commit::rehydrate_verified` reproduces the server's hash, its snapshot is
+/// hydrated, and the branch/head pointers end up identical. The variants
+/// differ only in how much *ancestry* is linked below that head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AncestryNeed {
+    /// The caller only uses the parent's head (`oak switch -c`,
+    /// `oak agent state --refresh`, remote-branch seed lookup). The only
+    /// difference from `Complete`: when the server's head is *already* the
+    /// local, hydrated parent head, pre-existing gaps below it (a shallow
+    /// clone's boundary, partial state from older binaries) are not walked
+    /// and repaired here — the local graph is untouched, so every reader sees
+    /// exactly what it saw before the call, and the next `Complete` caller
+    /// repairs before any merge-base use. A *moved* head always links the
+    /// complete ancestry, exactly like `Complete`: advancing the shared local
+    /// ref must never leave other local branches' fork points less resolvable
+    /// than a complete refresh would. The legacy parentless-head repair also
+    /// still runs.
+    HeadOnly,
+    /// The caller computes a merge base, re-parents, or decides containment
+    /// (sync/pull, push re-parent, merge finish/recovery, `oak fetch` as the
+    /// advertised history repair): link the complete ancestry closure and
+    /// repair gaps left by shallow clones or older binaries.
+    Complete,
 }
 
 pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
@@ -1256,6 +1298,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     parent_name: &str,
     remote_override: Option<&str>,
     quiet: bool,
+    need: AncestryNeed,
 ) -> Result<Option<Hash>> {
     // We only know how to fetch `main` automatically — that's the parent
     // that doesn't get pushed under the normal personal-branch model.
@@ -1340,12 +1383,20 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
                 .get_commits_for_branch(parent_name)?
                 .into_iter()
                 .any(|commit| commit.hash != head_hash);
+        // The head didn't move, so the local graph readers see is unchanged.
+        // A head-only caller therefore skips the (history-sized) walk for
+        // gaps below it — a shallow clone's boundary or older binaries'
+        // partial state — which the next `Complete` caller repairs before any
+        // merge-base use. A parentless legacy head row is repaired either way:
+        // it would read as a root, not as a gap.
         if parentless_head_with_other_main_commits
-            || local_ancestry_has_missing_edges(
-                repo,
-                [local_parent.clone(), local_merge_parent.clone()],
-            )?
+            || (need == AncestryNeed::Complete
+                && local_ancestry_has_missing_edges(
+                    repo,
+                    [local_parent.clone(), local_merge_parent.clone()],
+                )?)
         {
+            // Only the head's parent edges are read here, never its trees.
             let head_meta = fetch_commit_metadata(
                 &client,
                 &remote,
@@ -1353,6 +1404,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
                 &repo_name,
                 &head_hash,
                 api_key.as_deref(),
+                true,
             )
             .await;
             let report = backfill_parent_ancestor_chain(
@@ -1390,6 +1442,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
         &repo_name,
         &head_hash,
         api_key.as_deref(),
+        false,
     )
     .await;
 
@@ -1498,7 +1551,10 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     })?;
     repo.store_commit(&commit)?;
 
-    // 6b. Backfill the parent commit chain.
+    // 6b. Backfill the parent commit chain. This runs for every caller,
+    //     `HeadOnly` included: the head moved, and the local `main` ref is
+    //     shared by every local branch whose fork point lies below the new
+    //     segment (squash-merge parents included).
     let report = backfill_parent_ancestor_chain(
         repo,
         &client,
@@ -1574,8 +1630,18 @@ async fn backfill_parent_ancestor_chain(
             );
             continue;
         }
-        let ameta =
-            fetch_commit_metadata(client, remote, owner, repo_name, &ancestor_hash, api_key).await;
+        // Ancestor rows never store trees, so don't ask the server to walk
+        // them (servers that predate `metadata_only` ignore the field).
+        let ameta = fetch_commit_metadata(
+            client,
+            remote,
+            owner,
+            repo_name,
+            &ancestor_hash,
+            api_key,
+            true,
+        )
+        .await;
         // Without the server's manifest_hash we can't store a faithful row
         // (the commit's hash derives from it); stop this edge rather than
         // corrupting the chain with a placeholder.
@@ -1883,6 +1949,10 @@ pub(crate) fn files_for_remote_commit(
 #[derive(Serialize)]
 struct CommitInfoReq<'a> {
     hashes: Vec<&'a str>,
+    /// Existing `CommitInfoRequest` field: skip the tree walk. Omitted when
+    /// false so the request body is byte-identical to earlier clients.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    metadata_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -1964,10 +2034,12 @@ async fn fetch_commit_metadata(
     repo_name: &str,
     head: &Hash,
     api_key: Option<&str>,
+    metadata_only: bool,
 ) -> RemoteCommitMeta {
     let url = format!("{remote}/api/{owner}/{repo_name}/commits/info");
     let body = CommitInfoReq {
         hashes: vec![head.0.as_str()],
+        metadata_only,
     };
     let resp = match with_auth(client.post(&url).json(&body), api_key)
         .send()
@@ -3125,10 +3197,32 @@ mod canonical_main_tests {
         )
         .await;
 
+        // A head-only caller gets the verified hydrated head as-is: no
+        // metadata request, and the gap is left for the next merge-base
+        // caller to repair.
         output::begin_capture();
-        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
-            .await
-            .expect("hydrated fast path should still repair missing ancestry");
+        let head_only = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::HeadOnly,
+        )
+        .await
+        .expect("head-only refresh of a hydrated head");
+        let _ = output::end_capture();
+        assert_eq!(head_only, Some(head_commit.hash.clone()));
+        assert_eq!(commit_info_request_count(&server).await, 0);
+        assert!(repo.get_commit(&ancestor_commit.hash).unwrap().is_none());
+
+        output::begin_capture();
+        let fetched = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::Complete,
+        )
+        .await
+        .expect("hydrated fast path should still repair missing ancestry");
         let captured = output::end_capture();
 
         assert_eq!(fetched, Some(head_commit.hash));
@@ -3139,6 +3233,416 @@ mod canonical_main_tests {
         assert!(
             captured.contains("linked 1 ancestor commit(s) of 'main'"),
             "expected backfill message, got {captured:?}"
+        );
+    }
+
+    async fn commit_info_request_count(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.url.path().ends_with("/commits/info"))
+            .count()
+    }
+
+    /// `count` remote-only first-parent `main` commits on top of `base`, all
+    /// sharing `manifest` (oldest first).
+    fn main_chain(base: Option<Hash>, manifest: &Hash, count: usize, tag: &str) -> Vec<Commit> {
+        let mut parent = base;
+        (0..count)
+            .map(|i| {
+                let commit = main_commit_with_manifest(
+                    manifest.clone(),
+                    parent.clone(),
+                    &format!("{tag} {i}"),
+                );
+                parent = Some(commit.hash.clone());
+                commit
+            })
+            .collect()
+    }
+
+    /// Shallow-clone state with a deep remote main: a head-only refresh of a
+    /// local, hydrated head makes no metadata request and stores nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn head_only_refresh_of_hydrated_shallow_head_skips_ancestry() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+        let blob = repo.put_blob(b"main\n".to_vec()).unwrap();
+        let (manifest, trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".into(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        let ancestors = main_chain(None, &manifest, 60, "ancestor");
+        let head = main_commit_with_manifest(
+            manifest,
+            Some(ancestors.last().unwrap().hash.clone()),
+            "head",
+        );
+        repo.store_commit(&head).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".into(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &head.hash).unwrap();
+        let mut remote: Vec<&Commit> = ancestors.iter().collect();
+        remote.push(&head);
+        mount_main_head_with_commits(&server, &head, remote, trees).await;
+
+        output::begin_capture();
+        let got = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::HeadOnly,
+        )
+        .await
+        .unwrap();
+        let _ = output::end_capture();
+
+        assert_eq!(got, Some(head.hash.clone()));
+        assert_eq!(repo.get_branch_head("main").unwrap(), Some(head.hash));
+        assert_eq!(commit_info_request_count(&server).await, 0);
+        assert!(ancestors
+            .iter()
+            .all(|c| repo.get_commit(&c.hash).unwrap().is_none()));
+        assert!(
+            repo.get_metadata(MetadataKey::MainLastCheckedAt)
+                .unwrap()
+                .is_some(),
+            "a verified head refresh is still recorded"
+        );
+    }
+
+    /// QA-1 Low #1: a parentless legacy row stored by an older binary under
+    /// main's head hash reads as a root, not as a gap, so even a head-only
+    /// refresh still repairs it from the server's verified parent edges.
+    #[tokio::test(flavor = "current_thread")]
+    async fn head_only_refresh_still_repairs_parentless_legacy_head_row() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+        let blob = repo.put_blob(b"main\n".to_vec()).unwrap();
+        let (manifest, trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".into(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        let ancestors = main_chain(None, &manifest, 3, "ancestor");
+        let head = main_commit_with_manifest(
+            manifest.clone(),
+            Some(ancestors.last().unwrap().hash.clone()),
+            "head",
+        );
+        let older_local_main = main_commit_with_manifest(manifest, None, "older local main");
+        let mut legacy = head.clone();
+        legacy.parent_hash = None;
+        legacy.merge_parent_hash = None;
+        repo.store_commit(&older_local_main).unwrap();
+        repo.store_commit(&legacy).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".into(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &head.hash).unwrap();
+        let mut remote: Vec<&Commit> = ancestors.iter().collect();
+        remote.push(&head);
+        mount_main_head_with_commits(&server, &head, remote, trees).await;
+
+        output::begin_capture();
+        let got = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::HeadOnly,
+        )
+        .await
+        .unwrap();
+        let _ = output::end_capture();
+
+        assert_eq!(got, Some(head.hash));
+        assert!(
+            ancestors
+                .iter()
+                .all(|c| repo.get_commit(&c.hash).unwrap().is_some()),
+            "the verified ancestry behind a parentless legacy head is linked"
+        );
+    }
+
+    /// A moved head in a shallow worker behaves exactly as 0.103.0's complete
+    /// refresh, even for a head-only caller: the new segment, the squash
+    /// merge parents it names and the history below the shallow boundary are
+    /// all linked (QA-1 High on 6fa4a09b), so no local branch's fork point
+    /// becomes less resolvable. Every stored row passes `rehydrate_verified`;
+    /// ancestor requests skip trees.
+    #[tokio::test(flavor = "current_thread")]
+    async fn head_only_refresh_of_moved_head_links_complete_ancestry() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_worktree_repo(&temp, &server.uri());
+        let blob = repo.put_blob(b"main\n".to_vec()).unwrap();
+        let (manifest, trees) = tree_fixture(
+            &repo,
+            vec![ManifestEntry {
+                path: "tracked.txt".into(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            }],
+        );
+        // Below the shallow boundary: remote only.
+        let below = main_chain(None, &manifest, 40, "below");
+        let boundary = main_commit_with_manifest(
+            manifest.clone(),
+            Some(below.last().unwrap().hash.clone()),
+            "boundary",
+        );
+        repo.store_commit(&boundary).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".into(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &boundary.hash).unwrap();
+
+        // The current branch, since squash-merged on the server.
+        let topic_tip = Commit::with_timestamp(
+            "topic".into(),
+            Some(boundary.hash.clone()),
+            None,
+            manifest.clone(),
+            "tester".into(),
+            Some("topic work".into()),
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_400, 0).unwrap(),
+        )
+        .unwrap();
+        repo.store_commit(&topic_tip).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".into(),
+            None,
+            Some("main".into()),
+        ))
+        .unwrap();
+        repo.set_branch_head("topic", &topic_tip.hash).unwrap();
+        repo.set_current_branch("topic").unwrap();
+
+        // Remote-only feature tip merged by another squash commit: its own
+        // ancestry reaches below the boundary.
+        let foreign_tip = Commit::with_timestamp(
+            "foreign".into(),
+            Some(below[3].hash.clone()),
+            None,
+            manifest.clone(),
+            "other".into(),
+            None,
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_500, 0).unwrap(),
+        )
+        .unwrap();
+        let squash = Commit::with_timestamp(
+            "main".into(),
+            Some(boundary.hash.clone()),
+            Some(topic_tip.hash.clone()),
+            manifest.clone(),
+            "<remote>".into(),
+            Some("merge topic".into()),
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_600, 0).unwrap(),
+        )
+        .unwrap();
+        let foreign_squash = Commit::with_timestamp(
+            "main".into(),
+            Some(squash.hash.clone()),
+            Some(foreign_tip.hash.clone()),
+            manifest.clone(),
+            "<remote>".into(),
+            Some("merge foreign".into()),
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_700, 0).unwrap(),
+        )
+        .unwrap();
+        let head =
+            main_commit_with_manifest(manifest, Some(foreign_squash.hash.clone()), "new head");
+        let mut remote: Vec<&Commit> = below.iter().collect();
+        remote.extend([&boundary, &foreign_tip, &squash, &foreign_squash, &head]);
+        mount_main_head_with_commits(&server, &head, remote, trees).await;
+
+        output::begin_capture();
+        let got = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::HeadOnly,
+        )
+        .await
+        .unwrap();
+        let _ = output::end_capture();
+
+        assert_eq!(got, Some(head.hash.clone()));
+        assert_eq!(repo.get_branch_head("main").unwrap(), Some(head.hash));
+        // Head (with trees) + both squash commits + the foreign tip + all of
+        // the history below the boundary: exactly the Complete walk.
+        assert_eq!(
+            commit_info_request_count(&server).await,
+            1 + 2 + 1 + below.len()
+        );
+        for linked in [&squash, &foreign_squash, &foreign_tip]
+            .into_iter()
+            .chain(below.iter())
+        {
+            assert_eq!(
+                repo.get_commit(&linked.hash).unwrap().map(|c| c.hash),
+                Some(linked.hash.clone()),
+                "linked row must be the verified server commit"
+            );
+        }
+        // Merged-branch detection reads main's first-parent squash record.
+        assert!(super::super::merge::plan_remote_merge_reconcile(
+            &repo,
+            super::super::merge::RemoteMergeReconcileScope::CurrentBranch,
+        )
+        .unwrap()
+        .is_some());
+        let bodies: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/commits/info"))
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(
+            bodies[0].get("metadata_only"),
+            None,
+            "the head request needs trees"
+        );
+        assert!(bodies[1..].iter().all(|b| b["metadata_only"] == true));
+    }
+
+    /// Invariant: a gap a head-only refresh leaves between an old fork point
+    /// and main's head (plus the shallow history below it) is repaired by the
+    /// merge-base caller before it computes the base, exactly as before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_backfills_gap_left_by_head_only_refresh_before_merge_base_use() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_worktree_repo(&temp, &server.uri());
+        let base_blob = repo.put_blob(b"base\n".to_vec()).unwrap();
+        let tracked = ManifestEntry {
+            path: "tracked.txt".into(),
+            blob_hash: base_blob,
+            mode: FileMode::Regular,
+        };
+        let base_manifest = repo.put_manifest(vec![tracked.clone()]).unwrap();
+
+        let below = main_chain(None, &base_manifest, 10, "below");
+        let fork = main_commit_with_manifest(
+            base_manifest.clone(),
+            Some(below.last().unwrap().hash.clone()),
+            "fork point",
+        );
+        let gap = main_chain(Some(fork.hash.clone()), &base_manifest, 49, "gap");
+        let head = main_commit_with_manifest(
+            base_manifest.clone(),
+            Some(gap.last().unwrap().hash.clone()),
+            "head-only refreshed head",
+        );
+        repo.store_commit(&fork).unwrap();
+        repo.store_commit(&head).unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".into(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &head.hash).unwrap();
+
+        let topic_blob = repo.put_blob(b"topic\n".to_vec()).unwrap();
+        let topic_entry = ManifestEntry {
+            path: "topic.txt".into(),
+            blob_hash: topic_blob.clone(),
+            mode: FileMode::Regular,
+        };
+        let topic_manifest = repo
+            .put_manifest(vec![tracked.clone(), topic_entry])
+            .unwrap();
+        let topic_head = repo
+            .put_commit(
+                "topic".into(),
+                Some(fork.hash.clone()),
+                None,
+                topic_manifest,
+                "tester".into(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: "topic.txt".into(),
+                    change_type: oak_core::ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(topic_blob),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(FileMode::Regular),
+                }],
+            )
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "topic".into(),
+            None,
+            Some("main".into()),
+        ))
+        .unwrap();
+        repo.set_branch_head("topic", &topic_head).unwrap();
+        repo.set_current_branch("topic").unwrap();
+        repo.set_head(&topic_head).unwrap();
+        std::fs::write(temp.path().join("tracked.txt"), "base\n").unwrap();
+        std::fs::write(temp.path().join("topic.txt"), "topic\n").unwrap();
+
+        let main_blob = repo.put_blob(b"main\n".to_vec()).unwrap();
+        let (new_manifest, trees) = tree_fixture(
+            &repo,
+            vec![
+                tracked,
+                ManifestEntry {
+                    path: "main.txt".into(),
+                    blob_hash: main_blob,
+                    mode: FileMode::Regular,
+                },
+            ],
+        );
+        let new_head = main_commit_with_manifest(new_manifest, Some(head.hash.clone()), "moved");
+        let mut remote: Vec<&Commit> = below.iter().chain(gap.iter()).collect();
+        remote.extend([&fork, &head, &new_head]);
+        mount_main_head_with_commits(&server, &new_head, remote, trees).await;
+
+        output::begin_capture();
+        let result =
+            sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri())).await;
+        let captured = output::end_capture();
+        result.unwrap_or_else(|e| panic!("sync must repair the gap and merge: {e:?}\n{captured}"));
+
+        assert!(
+            below
+                .iter()
+                .chain(gap.iter())
+                .all(|c| repo.get_commit(&c.hash).unwrap().is_some()),
+            "the merge-base caller links the complete ancestry"
+        );
+        assert_eq!(
+            commit_info_request_count(&server).await,
+            1 + below.len() + gap.len()
+        );
+        let synced = repo.get_branch_head("topic").unwrap().unwrap();
+        assert_ne!(synced, topic_head);
+        assert_eq!(
+            repo.get_commit(&synced).unwrap().unwrap().merge_parent_hash,
+            Some(new_head.hash)
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("main.txt")).unwrap(),
+            "main\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("topic.txt")).unwrap(),
+            "topic\n"
         );
     }
 
@@ -3236,9 +3740,14 @@ mod canonical_main_tests {
         .await;
 
         output::begin_capture();
-        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
-            .await
-            .expect("merged feature tip must verify under its own branch name");
+        let fetched = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::Complete,
+        )
+        .await
+        .expect("merged feature tip must verify under its own branch name");
         let captured = output::end_capture();
 
         assert_eq!(fetched, Some(head_commit.hash));
@@ -3400,9 +3909,14 @@ mod canonical_main_tests {
         .await;
 
         output::begin_capture();
-        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
-            .await
-            .expect("µs-truncated merged tip must verify via ns-tail recovery");
+        let fetched = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::Complete,
+        )
+        .await
+        .expect("µs-truncated merged tip must verify via ns-tail recovery");
         let captured = output::end_capture();
 
         assert_eq!(fetched, Some(fixture.head_commit.hash));
@@ -3446,9 +3960,14 @@ mod canonical_main_tests {
         .await;
 
         output::begin_capture();
-        let err = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
-            .await
-            .expect_err("tampered ancestor fields must abort the fetch");
+        let err = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::Complete,
+        )
+        .await
+        .expect_err("tampered ancestor fields must abort the fetch");
         let _ = output::end_capture();
 
         assert!(
@@ -3513,9 +4032,14 @@ mod canonical_main_tests {
             .await;
 
         output::begin_capture();
-        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
-            .await
-            .expect("missing branch_name should leave the gap, not abort fetch");
+        let fetched = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::Complete,
+        )
+        .await
+        .expect("missing branch_name should leave the gap, not abort fetch");
         let captured = output::end_capture();
 
         assert_eq!(fetched, Some(head_commit.hash));
@@ -3575,9 +4099,14 @@ mod canonical_main_tests {
             .await;
 
         output::begin_capture();
-        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
-            .await
-            .expect("unverifiable ancestor should leave the gap, not abort fetch");
+        let fetched = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::Complete,
+        )
+        .await
+        .expect("unverifiable ancestor should leave the gap, not abort fetch");
         let captured = output::end_capture();
 
         assert_eq!(fetched, Some(head_commit.hash));
@@ -3661,9 +4190,14 @@ mod canonical_main_tests {
             .mount(&server)
             .await;
 
-        let fetched = fetch_parent_from_server_with_remote(&repo, "main", Some(&server.uri()))
-            .await
-            .expect("complete local chain should not need commit metadata");
+        let fetched = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::Complete,
+        )
+        .await
+        .expect("complete local chain should not need commit metadata");
 
         assert_eq!(fetched, Some(head));
     }
@@ -3750,7 +4284,9 @@ mod canonical_main_tests {
             .mount(&server)
             .await;
 
-        let got = fetch_parent_from_server(&repo, "main").await.unwrap();
+        let got = fetch_parent_from_server(&repo, "main", AncestryNeed::Complete)
+            .await
+            .unwrap();
         assert_eq!(got.as_ref().map(|h| h.to_string()), Some(head.clone()));
 
         let commit = repo.get_commit(&Hash(head.clone())).unwrap().unwrap();
@@ -3854,7 +4390,9 @@ mod canonical_main_tests {
             .mount(&server)
             .await;
 
-        let got = fetch_parent_from_server(&repo, "main").await.unwrap();
+        let got = fetch_parent_from_server(&repo, "main", AncestryNeed::Complete)
+            .await
+            .unwrap();
 
         assert_eq!(got.map(|h| h.to_string()), Some(head.clone()));
         assert!(
@@ -3903,7 +4441,7 @@ mod canonical_main_tests {
             .mount(&server)
             .await;
 
-        let err = fetch_parent_from_server(&repo, "main")
+        let err = fetch_parent_from_server(&repo, "main", AncestryNeed::Complete)
             .await
             .expect_err("missing canonical tree objects must fail closed");
         assert!(
@@ -4196,7 +4734,9 @@ mod canonical_main_tests {
             .mount(&server)
             .await;
 
-        let got = fetch_parent_from_server(&repo, "main").await.unwrap();
+        let got = fetch_parent_from_server(&repo, "main", AncestryNeed::Complete)
+            .await
+            .unwrap();
         assert_eq!(got.map(|h| h.to_string()), Some(canonical.clone()));
         assert_eq!(
             repo.get_branch_head("main").unwrap().map(|h| h.to_string()),

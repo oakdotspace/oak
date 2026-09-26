@@ -2234,7 +2234,13 @@ pub(crate) async fn merge_to_main_via_server(
     // `oak pull` recovers once connectivity returns.
     let new_main_head = match try_ingest_merged_main(repo, &merged)? {
         Some(h) => Some(h),
-        None => match super::sync::fetch_parent_from_server(repo, "main").await {
+        None => match super::sync::fetch_parent_from_server(
+            repo,
+            "main",
+            super::sync::AncestryNeed::Complete,
+        )
+        .await
+        {
             Ok(Some(h)) => Some(h),
             Ok(None) => None,
             Err(e) => {
@@ -2522,7 +2528,10 @@ async fn recover_already_closed_branch(
     // want the side effect (main's commits in local storage), not the returned
     // head. (Don't mark the branch closed yet: the reconcile plan treats a
     // closed current branch as a no-op.)
-    if let Err(e) = super::sync::fetch_parent_from_server(repo, "main").await {
+    if let Err(e) =
+        super::sync::fetch_parent_from_server(repo, "main", super::sync::AncestryNeed::Complete)
+            .await
+    {
         if !json {
             output::warning(&format!("Couldn't refresh main locally: {e}"));
         }
