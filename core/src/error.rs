@@ -200,6 +200,23 @@ pub enum OakError {
     #[error("Merge prediction uncertified: {0}")]
     MergePredictionUncertified(String),
 
+    /// A remote content-integrity proof ran out of budget before it could
+    /// conclude. This is neither proof of health nor evidence of missing
+    /// content; callers must not treat it as either.
+    #[error("Integrity proof inconclusive: {detail}")]
+    IntegrityInconclusive {
+        detail: String,
+        /// Exact, shell-quoted invocations for the natural next step, in
+        /// preference order (e.g. the narrower `--shallow` clone first).
+        recommended_next_commands: Vec<String>,
+    },
+
+    /// The server refused to start an integrity proof because it was busy
+    /// and the client's bounded wait for admission ran out. Nothing was
+    /// downloaded or created.
+    #[error("Integrity proof not admitted: {0}")]
+    IntegrityAdmissionBusy(String),
+
     #[error("A merge is already in progress. Use 'oak merge --continue' or 'oak merge --abort'.")]
     MergeInProgress,
 

@@ -375,3 +375,264 @@ async fn repository_identity_uses_the_normalized_request_subject() {
     .await;
     assert!(output.status.success(), "{:?}", output);
 }
+
+#[tokio::test]
+async fn doctor_exits_inconclusive_not_server_error_on_budget_exhaustion() {
+    // Both server generations: pre-A1 mislabels the finding, post-A1 labels
+    // it inconclusive. Either way it is neither health nor loss.
+    for recoverability in ["requires_authoritative_bytes", "inconclusive"] {
+        let mut report = wall_budget_report();
+        report["findings"][0]["code"] = json!("integrity_wall_budget_exhausted");
+        report["findings"][0]["recoverability"] = json!(recoverability);
+        report.as_object_mut().unwrap().remove("proof_profile");
+        let output = diagnostic(report, &["doctor", "--verify", "metadata"]).await;
+        assert_eq!(output.status.code(), Some(8), "{output:?}");
+        let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON report");
+        assert_eq!(body["outcome"], json!("inconclusive"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("Server error"), "{stderr}");
+    }
+
+    let mut failed = wall_budget_report();
+    failed["findings"] = json!([{
+        "code": "missing_blob_mapping", "blob_hash": "aa".repeat(32),
+        "recoverability": "requires_authoritative_bytes", "detail": "gone"
+    }]);
+    failed.as_object_mut().unwrap().remove("proof_profile");
+    let output = diagnostic(failed, &["doctor", "--verify", "metadata"]).await;
+    assert_eq!(output.status.code(), Some(6), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON report");
+    assert_eq!(body["outcome"], json!("failed"));
+
+    let output = diagnostic(healthy_report(), &["doctor", "--verify", "metadata"]).await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON report");
+    assert_eq!(body["outcome"], json!("verified"));
+}
+
+#[tokio::test]
+async fn plain_clone_refuses_a_pinned_inconclusive_proof_with_exit_8() {
+    let mut report = wall_budget_report();
+    report["snapshot_token"] = json!("inconclusive-pin");
+    report["findings"][0]["recoverability"] = json!("inconclusive");
+    let output = clone_preflight(report, &[]).await;
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("oak clone oak/repo --shallow --remote"),
+        "{error}"
+    );
+    assert!(error.contains("--allow-unverified-integrity"), "{error}");
+}
+
+#[tokio::test]
+async fn waived_clone_on_adjudicated_loss_repo_exits_inconclusive_without_reproof() {
+    let server = MockServer::builder().start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity/capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "clone_preflight_profile": "bounded_v1",
+            "selected_branch_acquisition": "exact_head_v1"
+        })))
+        .mount(&server)
+        .await;
+    let mut report = wall_budget_report();
+    report
+        .as_object_mut()
+        .unwrap()
+        .remove("known_loss_protocol");
+    report["snapshot_token"] = json!("inconclusive-pin");
+    report["findings"][0]["recoverability"] = json!("inconclusive");
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(report))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Exact text the post-A1 server returns for this case.
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/pull"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "inconclusive integrity proof cannot carry this repository's 1 operator-adjudicated historical loss(es), so --allow-unverified-integrity cannot acquire full history here; nothing is known to have changed. Retry with `oak clone oak/repo --shallow`, or retry the full clone when the proof can conclude"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("destination");
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args([
+            "clone",
+            "oak/repo",
+            destination.to_str().unwrap(),
+            "--remote",
+            &server.uri(),
+            "--allow-unverified-integrity",
+        ])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env_remove("OAK_API_KEY")
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    assert!(!destination.exists(), "no destination after a refused pull");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("operator-adjudicated"), "{error}");
+    assert!(error.contains("--shallow"), "{error}");
+    assert!(!error.contains("changed again"), "{error}");
+}
+
+async fn clone_json_envelope(report: Value) -> (std::process::Output, String) {
+    let server = MockServer::builder().start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity/capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "clone_preflight_profile": "bounded_v1",
+            "selected_branch_acquisition": "exact_head_v1"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(report))
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("destination");
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args([
+            "clone",
+            "--json",
+            "oak/repo",
+            destination.to_str().unwrap(),
+            "--remote",
+            &server.uri(),
+        ])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env_remove("OAK_API_KEY")
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(!destination.exists());
+    (output, server.uri())
+}
+
+#[tokio::test]
+async fn inconclusive_clone_json_envelope_is_typed_with_exact_next_commands() {
+    let mut pinned = wall_budget_report();
+    pinned["snapshot_token"] = json!("inconclusive-pin");
+    let (output, remote) = clone_json_envelope(pinned).await;
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON envelope");
+    assert_eq!(body["error"]["code"], json!("integrity_inconclusive"));
+    assert_eq!(
+        body["error"]["recommended_next_commands"],
+        json!([
+            format!("oak clone oak/repo --shallow --remote {remote}"),
+            format!("oak clone oak/repo --allow-unverified-integrity --remote {remote}"),
+        ])
+    );
+
+    let (output, remote) = clone_json_envelope(wall_budget_report()).await;
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON envelope");
+    assert_eq!(body["error"]["code"], json!("integrity_inconclusive"));
+    assert_eq!(
+        body["error"]["recommended_next_commands"],
+        json!([format!("oak clone oak/repo --shallow --remote {remote}")]),
+        "no waiver advice without a pin"
+    );
+}
+
+#[tokio::test]
+async fn admission_exhaustion_json_envelope_is_typed_with_a_retry() {
+    let server = MockServer::builder().start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "600")
+                .set_body_json(json!({
+                    "error": "the server is at its integrity proof capacity; retry after 3 seconds",
+                    "code": "integrity_busy_server"
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args([
+            "doctor",
+            "--verify",
+            "metadata",
+            "--remote",
+            &server.uri(),
+            "--repo",
+            "oak/repo",
+            "--json",
+        ])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env_remove("OAK_API_KEY")
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(6), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON envelope");
+    assert_eq!(body["error"]["code"], json!("integrity_admission_busy"));
+    let retry = body["error"]["recommended_next_commands"][0]
+        .as_str()
+        .expect("retry command");
+    assert!(retry.starts_with("oak doctor "), "{retry}");
+    assert!(retry.contains("--json"), "{retry}");
+}
+
+#[tokio::test]
+async fn recommended_commands_never_echo_remote_credentials() {
+    let server = MockServer::builder().start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/integrity"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "600")
+                .set_body_json(json!({"error": "busy", "code": "integrity_busy_server"})),
+        )
+        .mount(&server)
+        .await;
+    let secret_remote = server
+        .uri()
+        .replacen("http://", "http://agent:s3cret-token@", 1);
+    let home = tempfile::tempdir().unwrap();
+    for remote_args in [
+        vec!["--remote".to_string(), secret_remote.clone()],
+        vec![format!("--remote={secret_remote}")],
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args([
+                "doctor", "--verify", "metadata", "--repo", "oak/repo", "--json",
+            ])
+            .args(&remote_args)
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env_remove("OAK_API_KEY")
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(6), "{output:?}");
+        let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON envelope");
+        assert_eq!(body["error"]["code"], json!("integrity_admission_busy"));
+        let retry = body["error"]["recommended_next_commands"][0]
+            .as_str()
+            .expect("retry command");
+        assert!(!retry.contains("s3cret"), "{retry}");
+        assert!(!retry.contains("agent:"), "{retry}");
+        assert!(retry.contains(&server.uri()), "{retry}");
+    }
+}

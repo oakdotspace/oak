@@ -47,8 +47,10 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    [references/mounts-and-spaces.md](references/mounts-and-spaces.md).
 8. **Clone proof is bounded and structural.** Clone negotiates a metadata-only
    preflight even when credentials are present, then hash-verifies transferred
-   objects during pull. Budget-only exhaustion requires the explicit
-   `--allow-unverified-integrity` escape hatch; confirmed corruption never does.
+   objects during pull. Budget-only exhaustion is *inconclusive* (exit `8`),
+   not evidence of loss: prefer the recommended `--shallow` retry, or pass the
+   explicit `--allow-unverified-integrity` escape hatch. Clone never falls back
+   on its own, and confirmed corruption is never waivable.
    Scoped legacy fallback uses `--allow-legacy-scope` and waives only the
    pre-download proof. See [references/commands.md](references/commands.md).
    On capable servers, `oak clone --branch NAME` binds the selected open
@@ -181,7 +183,9 @@ land it.** Pushing makes work reviewable; merging changes main.
 
 `0` success · `1` generic failure · `2` usage · `3` repo locked ·
 `4` dirty working tree blocked the operation · `5` conflicts ·
-`6` network/server/auth. (`oak ci status`: `0` passed, `1` failed or no runs,
+`6` network/server/auth · `7` merge prediction uncertified ·
+`8` integrity proof inconclusive (budget ran out; not evidence of missing
+content). (`oak ci status`: `0` passed, `1` failed or no runs,
 `3` still running. `oak ci wait`: `0` passed, `1` failed, `3` timed out
 (or, with `--current`, no run dispatched yet for the head);
 an absent requested run or a head mismatch fails closed with `6`.)

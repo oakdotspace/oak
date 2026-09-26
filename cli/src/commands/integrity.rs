@@ -136,6 +136,11 @@ pub struct IntegrityReport {
     pub shallow_recovery_available: bool,
     #[serde(default)]
     pub recommended_next_commands: Vec<String>,
+    /// Client-derived doctor classification (`verified`, `inconclusive`, or
+    /// `failed`), added only to `oak doctor --json` output. Servers never
+    /// send it; it is ignored if one ever does.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -164,6 +169,61 @@ fn shell_argument(value: &str) -> String {
     }
 }
 
+/// Which retry a generated clone command offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloneRetry {
+    /// The independently proved depth-one clone of the same selection.
+    Shallow,
+    /// The same selection with the explicit budget waiver.
+    Waiver,
+}
+
+/// The caller's clone selection, preserved verbatim by every generated retry.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CloneRetrySelection<'a> {
+    pub shallow: bool,
+    pub branch: Option<&'a str>,
+    pub expected_head: Option<&'a str>,
+    pub paths: Option<&'a [String]>,
+}
+
+/// Exact, shell-quoted clone retry that keeps the caller's full selection
+/// (branch, pin, sparse cone) and differs only in the flag it adds.
+pub(crate) fn clone_retry_command(
+    remote: &str,
+    repo: &str,
+    selection: CloneRetrySelection<'_>,
+    retry: CloneRetry,
+) -> String {
+    let mut arguments = vec!["oak".to_string(), "clone".to_string(), repo.to_string()];
+    if selection.shallow || retry == CloneRetry::Shallow {
+        arguments.push("--shallow".to_string());
+    }
+    if let Some(branch) = selection.branch {
+        arguments.extend(["--branch".to_string(), branch.to_string()]);
+    }
+    if let Some(head) = selection.expected_head {
+        arguments.extend(["--expected-head".to_string(), head.to_string()]);
+    }
+    if let Some(paths) = selection.paths {
+        for path in paths {
+            arguments.extend(["--path".to_string(), path.clone()]);
+        }
+    }
+    if retry == CloneRetry::Waiver {
+        arguments.push("--allow-unverified-integrity".to_string());
+    }
+    arguments.extend([
+        "--remote".to_string(),
+        crate::http::redact_url_userinfo(remote),
+    ]);
+    arguments
+        .iter()
+        .map(|argument| shell_argument(argument))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn proves_complete_health(report: &IntegrityReport) -> bool {
     report.healthy
         && report.status == "healthy"
@@ -183,6 +243,9 @@ fn proves_bounded_blob_history(report: &IntegrityReport) -> bool {
             .all(|finding| finding.code == "target_history_budget_exhausted")
 }
 
+/// The exact findings `--allow-unverified-integrity` may waive. This set is
+/// deliberately closed: it never grows from a server-supplied label, so a new
+/// or relabelled server finding can never widen what the override permits.
 fn is_clone_budget_finding(finding: &IntegrityFinding) -> bool {
     matches!(
         finding.code.as_str(),
@@ -190,6 +253,49 @@ fn is_clone_budget_finding(finding: &IntegrityFinding) -> bool {
             | "clone_preflight_traversal_budget_exhausted"
             | "clone_preflight_wall_budget_exhausted"
     )
+}
+
+/// Whether a finding only says the proof stopped early. The decision is by
+/// the closed set of known budget codes, never by the server's label alone:
+/// current servers label these `inconclusive`, older servers mislabelled them
+/// `requires_authoritative_bytes`, and a label on any other code (such as a
+/// missing mapping) must never turn a content failure into "inconclusive".
+fn is_inconclusive_finding(finding: &IntegrityFinding) -> bool {
+    is_clone_budget_finding(finding)
+        || matches!(
+            finding.code.as_str(),
+            "integrity_wall_budget_exhausted"
+                | "target_wall_budget_exhausted"
+                | "target_history_budget_exhausted"
+                | "target_traversal_budget_exhausted"
+                | "mapping_budget_exhausted"
+                | "verification_budget_exhausted"
+                | "finding_budget_exhausted"
+                | "target_evidence_budget_exhausted"
+        )
+}
+
+/// A report whose every finding is budget exhaustion: the server neither
+/// proved the content healthy nor found anything wrong with it.
+fn proves_inconclusive(report: &IntegrityReport) -> bool {
+    !report.healthy
+        && !report.complete
+        && !report.head_affected
+        && report.status == "content_incomplete"
+        && !report.findings.is_empty()
+        && report.findings.iter().all(is_inconclusive_finding)
+}
+
+/// Doctor's three-way outcome: `verified`, `inconclusive` (the proof ran out
+/// of budget), or `failed` (the proof found a content/structure problem).
+fn diagnostic_outcome(report: &IntegrityReport) -> &'static str {
+    if proves_complete_health(report) {
+        "verified"
+    } else if proves_inconclusive(report) {
+        "inconclusive"
+    } else {
+        "failed"
+    }
 }
 
 fn adjudicated_known_loss_hashes(
@@ -263,7 +369,17 @@ struct FetchRequest<'a> {
     proof_profile: Option<&'a str>,
     sparse_materialization_protocol: Option<&'a str>,
     known_loss_protocol: Option<&'a str>,
+    /// Bound on the total time spent waiting for the server to admit the
+    /// proof (HTTP 429 + Retry-After). The proof's own run time is bounded by
+    /// the server's request wall budget and is not counted here.
+    admission_wait: std::time::Duration,
 }
+
+/// Default bound on waiting for integrity-proof admission. A busy repository
+/// frees within the server's 45-second proof wall budget, so this covers one
+/// full proof plus Retry-After slack without letting clone or doctor wait
+/// indefinitely behind a saturated server.
+pub(crate) const INTEGRITY_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) const SPARSE_MATERIALIZATION_PROTOCOL: &str = "cone_v1";
 pub(crate) const SELECTED_BRANCH_ACQUISITION: &str = "exact_head_v1";
@@ -319,10 +435,7 @@ async fn fetch_report(
     if let Some(token) = auth_token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| OakError::Http(error.to_string()))?;
+    let response = send_with_bounded_admission(request, options.admission_wait).await?;
     if response.status().as_u16() == 404 {
         return Ok(FetchResult::UnsupportedOrHidden);
     }
@@ -393,6 +506,163 @@ async fn fetch_report(
     Ok(FetchResult::Report(Box::new(report)))
 }
 
+/// How long a busy server asked the client to wait before retrying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryAfter {
+    /// A usable delay (delta-seconds, or an HTTP-date converted to a delay).
+    Wait(std::time::Duration),
+    /// Present but unusable (garbled, negative, or beyond any budget). The
+    /// client cannot honour it, so it stops instead of guessing an interval.
+    Unusable,
+}
+
+fn parse_retry_after(value: &str) -> RetryAfter {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value
+            .parse::<u64>()
+            .map(|seconds| RetryAfter::Wait(std::time::Duration::from_secs(seconds.max(1))))
+            .unwrap_or(RetryAfter::Unusable);
+    }
+    match chrono::DateTime::parse_from_rfc2822(value) {
+        Ok(at) => {
+            let delta = at.with_timezone(&chrono::Utc) - chrono::Utc::now();
+            let seconds = u64::try_from(delta.num_seconds()).unwrap_or(0).max(1);
+            RetryAfter::Wait(std::time::Duration::from_secs(seconds))
+        }
+        Err(_) => RetryAfter::Unusable,
+    }
+}
+
+/// Bound and sanitize untrusted server text before it reaches a terminal:
+/// control characters (including ANSI escape introducers) are dropped and
+/// the result is capped like `http::error_text` excerpts.
+fn sanitize_server_text(text: &str) -> String {
+    const MAX_EXCERPT_BYTES: usize = 500;
+    let clean: String = text
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    if clean.len() <= MAX_EXCERPT_BYTES {
+        return clean;
+    }
+    let mut cut = MAX_EXCERPT_BYTES;
+    while !clean.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &clean[..cut])
+}
+
+/// A 429 from the integrity endpoint that is an *admission* refusal: the
+/// server declined to start a proof and said when to come back.
+struct AdmissionRefusal {
+    retry_after: RetryAfter,
+    reason: String,
+}
+
+/// Classify a 429. Only an admission refusal is retried: it always carries
+/// `Retry-After` (typed and legacy servers alike). Any other 429, such as the
+/// hourly physical-verification rate limit whose refused requests still
+/// count against the caller, is returned unchanged so it fails at once.
+async fn admission_refusal(
+    response: reqwest::Response,
+) -> std::result::Result<AdmissionRefusal, reqwest::Response> {
+    let Some(header) = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .map(|value| value.to_str().map(str::to_string).unwrap_or_default())
+    else {
+        return Err(response);
+    };
+    let retry_after = parse_retry_after(&header);
+    let body = response.text().await.unwrap_or_default();
+    let value = serde_json::from_str::<serde_json::Value>(&body).ok();
+    let code = value
+        .as_ref()
+        .and_then(|value| value.get("code"))
+        .and_then(|value| value.as_str());
+    let message = value
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(|value| value.as_str())
+        .map(sanitize_server_text)
+        .unwrap_or_else(|| sanitize_server_text(&body));
+    // Current servers type the refusal. Older servers send one untyped
+    // message for every case, so it is quoted (bounded) rather than guessed.
+    let reason = match code {
+        Some("integrity_busy_repository") => {
+            "another integrity proof for this repository is already running".to_string()
+        }
+        Some("integrity_busy_server") => "the server is at its integrity proof capacity".to_string(),
+        Some("integrity_busy_diagnostic") => {
+            "the server is running its maximum number of diagnostic integrity proofs (doctor / blob info)"
+                .to_string()
+        }
+        _ if message.is_empty() => "the server is busy (HTTP 429)".to_string(),
+        _ => format!("the server is busy: {message}"),
+    };
+    Ok(AdmissionRefusal {
+        retry_after,
+        reason,
+    })
+}
+
+/// Send an integrity GET, honouring the server's admission Retry-After until
+/// `admission_wait` is spent. The request is a read-only GET, so replay is
+/// safe. Anything other than an admission 429 is returned unchanged.
+async fn send_with_bounded_admission(
+    request: reqwest::RequestBuilder,
+    admission_wait: std::time::Duration,
+) -> Result<reqwest::Response> {
+    let started = tokio::time::Instant::now();
+    let deadline = started + admission_wait;
+    loop {
+        let attempt = request.try_clone().ok_or_else(|| {
+            OakError::InvalidArgument("integrity request cannot be replayed safely".to_string())
+        })?;
+        let response = attempt
+            .send()
+            .await
+            .map_err(|error| OakError::Http(error.to_string()))?;
+        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(response);
+        }
+        let refusal = match admission_refusal(response).await {
+            Ok(refusal) => refusal,
+            Err(response) => return Err(crate::http::server_error(response).await),
+        };
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        let elapsed = now.saturating_duration_since(started).as_secs();
+        let budget = admission_wait.as_secs();
+        let wait = match refusal.retry_after {
+            RetryAfter::Wait(wait) if wait <= remaining => wait,
+            RetryAfter::Wait(wait) => {
+                return Err(OakError::IntegrityAdmissionBusy(format!(
+                    "{}. The server asked to retry after {}s, which exceeds the {}s left of the {budget}s admission-wait budget ({elapsed}s elapsed, including request time). Nothing was downloaded or created; retry the same command later.",
+                    refusal.reason,
+                    wait.as_secs(),
+                    remaining.as_secs(),
+                )));
+            }
+            RetryAfter::Unusable => {
+                return Err(OakError::IntegrityAdmissionBusy(format!(
+                    "{}. The server's Retry-After could not be interpreted, so no retry was attempted ({elapsed}s elapsed). Nothing was downloaded or created; retry the same command later.",
+                    refusal.reason,
+                )));
+            }
+        };
+        output::warning(&format!(
+            "{}; retrying integrity proof in {}s ({}s of admission budget left)",
+            refusal.reason,
+            wait.as_secs(),
+            remaining.as_secs(),
+        ));
+        tokio::time::sleep(wait).await;
+    }
+}
+
 fn print_report(report: &IntegrityReport, json: bool) -> Result<()> {
     if json {
         output::print_json(report)?;
@@ -409,6 +679,18 @@ fn print_report(report: &IntegrityReport, json: bool) -> Result<()> {
         ));
         for advisory in &report.advisories {
             output::warning(&format!("{}: {}", advisory.code, advisory.detail));
+        }
+    } else if proves_inconclusive(report) {
+        output::warning(&format!(
+            "inconclusive: the integrity proof for {} ran out of budget before concluding ({} finding(s)); this is not evidence of missing content",
+            report.repo,
+            report.findings.len()
+        ));
+        for finding in &report.findings {
+            output::item(&format!("{}: {}", finding.code, finding.detail));
+        }
+        for command in &report.recommended_next_commands {
+            output::item(&format!("Next: {command}"));
         }
     } else {
         output::error(&format!(
@@ -430,6 +712,27 @@ fn finish_diagnostic(report: IntegrityReport, json: bool) -> Result<()> {
     print_report(&report, json)?;
     if proves_complete_health(&report) {
         Ok(())
+    } else if proves_inconclusive(&report) {
+        let codes = report
+            .findings
+            .iter()
+            .map(|finding| finding.code.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let next = if report.recommended_next_commands.is_empty() {
+            String::new()
+        } else {
+            format!(" Next: {}", report.recommended_next_commands.join("; "))
+        };
+        Err(OakError::IntegrityInconclusive {
+            detail: format!(
+                "the proof for {} ran out of budget before concluding ({codes}); nothing is known to be missing, and nothing was proved healthy. Narrow the proof with --depth to get a conclusive answer.{next}",
+                report.repo
+            ),
+            recommended_next_commands: report.recommended_next_commands.clone(),
+        })
     } else {
         Err(OakError::Server(format!(
             "content_incomplete: {} integrity finding(s) for {}",
@@ -478,12 +781,16 @@ pub async fn doctor(
             proof_profile: None,
             sparse_materialization_protocol: None,
             known_loss_protocol: None,
+            admission_wait: INTEGRITY_ADMISSION_WAIT,
         },
         auth_token.as_deref(),
     )
     .await?
     {
-        FetchResult::Report(report) => finish_diagnostic(*report, json),
+        FetchResult::Report(mut report) => {
+            report.outcome = Some(diagnostic_outcome(&report).to_string());
+            finish_diagnostic(*report, json)
+        }
         FetchResult::UnsupportedOrHidden => Err(OakError::RemoteRepoNotFound(repo.to_string())),
     }
 }
@@ -517,6 +824,7 @@ pub async fn blob_info_scoped(
             proof_profile: None,
             sparse_materialization_protocol: None,
             known_loss_protocol: None,
+            admission_wait: INTEGRITY_ADMISSION_WAIT,
         },
         auth_token.as_deref(),
     )
@@ -858,6 +1166,7 @@ async fn preflight_clone_with_policy_and_verification(
     ClonePreflightDisposition,
 )> {
     let (verification, auth_token, sparse_materialization_v1) = proof;
+    let admission_wait = INTEGRITY_ADMISSION_WAIT;
     let depth = shallow.then_some(1);
     let result = fetch_report(
         remote,
@@ -876,6 +1185,7 @@ async fn preflight_clone_with_policy_and_verification(
             sparse_materialization_protocol: sparse_materialization_v1
                 .then_some(SPARSE_MATERIALIZATION_PROTOCOL),
             known_loss_protocol: Some(oak_core::protocol::KNOWN_LOSS_PROTOCOL),
+            admission_wait,
         },
         auth_token,
     )
@@ -984,10 +1294,52 @@ async fn preflight_clone_with_policy_and_verification(
         && report.verification == Verification::Metadata
         && !report.findings.is_empty()
         && report.findings.iter().all(is_clone_budget_finding);
+    let retry_command = |retry: CloneRetry| {
+        clone_retry_command(
+            remote,
+            repo,
+            CloneRetrySelection {
+                shallow,
+                branch: selected_branch.or(branch),
+                expected_head,
+                paths,
+            },
+            retry,
+        )
+    };
+    let first_budget_finding = || {
+        report
+            .findings
+            .first()
+            .map(|finding| format!("{}: {}", finding.code, finding.detail))
+            .unwrap_or_else(|| "bounded proof exhausted its budget".to_string())
+    };
     if policy.allow_unverified_budget && budget_only {
+        // The explicit override may only pin what the server captured. A
+        // server that predates inconclusive admission issues no pin, and
+        // without one the download could drift to an unobserved snapshot.
+        if report.snapshot_token.is_none() {
+            let recommended_next_commands = if shallow {
+                Vec::new()
+            } else {
+                vec![retry_command(CloneRetry::Shallow)]
+            };
+            let shallow_hint = if recommended_next_commands.is_empty() {
+                String::new()
+            } else {
+                format!(" Next: {}", recommended_next_commands.join("; "))
+            };
+            return Err(OakError::IntegrityInconclusive {
+                detail: format!(
+                    "clone stopped before download. {}. This server issued no snapshot token for its inconclusive proof, so --allow-unverified-integrity cannot bind the download to the captured branch roots (upgrade the server). Nothing is known to be missing.{shallow_hint}",
+                    first_budget_finding()
+                ),
+                recommended_next_commands,
+            });
+        }
         let snapshot_token = admission_token()?;
         output::warning(
-            "Clone integrity proof exhausted its bounded metadata budget; proceeding because --allow-unverified-integrity was explicitly supplied",
+            "Clone integrity proof was inconclusive (it exhausted its bounded metadata budget); proceeding because --allow-unverified-integrity was explicitly supplied. Content completeness was NOT proved; the download stays pinned to the proof's captured branch roots and every downloaded object is still hash-verified",
         );
         return Ok((
             snapshot_token,
@@ -996,6 +1348,39 @@ async fn preflight_clone_with_policy_and_verification(
             ClonePreflightDisposition::BudgetOverride,
         ));
     }
+    if budget_only {
+        // Inconclusive is not failure: recommend the explicit, independently
+        // proved narrower scope first, and the waiver only when the server
+        // actually issued the pin it needs. Never retry automatically.
+        let mut recommended_next_commands = Vec::new();
+        if !shallow {
+            recommended_next_commands.push(retry_command(CloneRetry::Shallow));
+        }
+        if admission_token().is_ok() {
+            recommended_next_commands.push(retry_command(CloneRetry::Waiver));
+        }
+        for command in &report.recommended_next_commands {
+            // Either we already offered the shallow retry, or the request
+            // was shallow and the hint would repeat the failed command.
+            let duplicate_shallow = command.starts_with("oak clone ")
+                && command.split_whitespace().any(|word| word == "--shallow");
+            if !duplicate_shallow && !recommended_next_commands.contains(command) {
+                recommended_next_commands.push(command.clone());
+            }
+        }
+        let guidance = if recommended_next_commands.is_empty() {
+            String::new()
+        } else {
+            format!(" Next: {}", recommended_next_commands.join("; "))
+        };
+        return Err(OakError::IntegrityInconclusive {
+            detail: format!(
+                "clone stopped before download. {}. The server's proof ran out of budget before concluding; nothing is known to be missing, and nothing was proved complete.{guidance}",
+                first_budget_finding()
+            ),
+            recommended_next_commands,
+        });
+    }
     let first = report
         .findings
         .iter()
@@ -1003,38 +1388,10 @@ async fn preflight_clone_with_policy_and_verification(
         .or_else(|| report.findings.first())
         .map(|finding| format!("{}: {}", finding.code, finding.detail))
         .unwrap_or_else(|| "server reported incomplete content".to_string());
-    let mut recommended_next_commands = report.recommended_next_commands.clone();
-    if budget_only {
-        let mut arguments = vec!["oak".to_string(), "clone".to_string(), repo.to_string()];
-        if shallow {
-            arguments.push("--shallow".to_string());
-        }
-        if let Some(branch) = selected_branch.or(branch) {
-            arguments.extend(["--branch".to_string(), branch.to_string()]);
-        }
-        if let Some(head) = expected_head {
-            arguments.extend(["--expected-head".to_string(), head.to_string()]);
-        }
-        if let Some(paths) = paths {
-            for path in paths {
-                arguments.extend(["--path".to_string(), path.clone()]);
-            }
-        }
-        if admission_token().is_ok() {
-            arguments.push("--allow-unverified-integrity".to_string());
-        }
-        arguments.extend(["--remote".to_string(), remote.to_string()]);
-        let command = arguments
-            .iter()
-            .map(|argument| shell_argument(argument))
-            .collect::<Vec<_>>()
-            .join(" ");
-        recommended_next_commands.insert(0, command);
-    }
-    let guidance = if recommended_next_commands.is_empty() {
+    let guidance = if report.recommended_next_commands.is_empty() {
         String::new()
     } else {
-        format!(" Next: {}", recommended_next_commands.join("; "))
+        format!(" Next: {}", report.recommended_next_commands.join("; "))
     };
     Err(OakError::Server(format!(
         "content_incomplete: clone stopped before download. {first}.{guidance}"
@@ -1649,16 +2006,26 @@ mod tests {
         )
         .await
         .expect_err("budget exhaustion remains fail closed by default");
+        assert!(
+            matches!(error, OakError::IntegrityInconclusive { .. }),
+            "{error:?}"
+        );
         let message = error.to_string();
-        assert!(
-            message.contains("oak clone oak/repo --branch feature"),
-            "{message}"
+        // The waiver keeps the full-history selection and the exact pin;
+        // narrowing is offered only as its own, separately proved command.
+        let remote = server.uri();
+        let waiver = format!(
+            "oak clone oak/repo --branch feature --expected-head {expected} --allow-unverified-integrity --remote {remote}"
         );
-        assert!(
-            message.contains(&format!("--expected-head {expected}")),
-            "{message}"
+        let narrower = format!(
+            "oak clone oak/repo --shallow --branch feature --expected-head {expected} --remote {remote}"
         );
-        assert!(!message.contains("--shallow"), "{message}");
+        assert!(message.contains(&waiver), "{message}");
+        assert!(message.contains(&narrower), "{message}");
+        assert!(
+            message.find(&narrower) < message.find(&waiver),
+            "the verifiable narrower scope is recommended before the waiver: {message}"
+        );
     }
 
     #[tokio::test]
@@ -2143,5 +2510,509 @@ mod tests {
         .await
         .expect_err("zero depth must be invalid");
         assert!(error.to_string().contains("greater than zero"));
+    }
+
+    /// Wall-budget report exactly as a given server generation emits it.
+    /// `with_pin` is the post-A1 server (inconclusive label + snapshot pin);
+    /// without it, the currently deployed server (legacy label, no pin).
+    fn wall_budget_clone_report(with_pin: bool) -> serde_json::Value {
+        let mut report = serde_json::json!({
+            "schema_version": 1,
+            "repo": "oak/repo",
+            "status": "content_incomplete",
+            "healthy": false,
+            "complete": false,
+            "truncated": true,
+            "verification": "metadata",
+            "proof_profile": "bounded_v1",
+            "known_loss_protocol": "report_v1",
+            "scope": {"commit_count": 0, "manifest_count": 0, "blob_count": 0, "chunk_count": 0},
+            "findings": [{
+                "code": "clone_preflight_wall_budget_exhausted",
+                "recoverability": "requires_authoritative_bytes",
+                "detail": "integrity inspection exceeded its 45-second request wall budget"
+            }],
+            "head_affected": false,
+            "shallow_recovery_available": false
+        });
+        if with_pin {
+            report["snapshot_token"] = serde_json::json!("inconclusive-pin");
+            report["findings"][0]["recoverability"] = serde_json::json!("inconclusive");
+        }
+        report
+    }
+
+    async fn wall_budget_clone(
+        with_pin: bool,
+        policy: CloneIntegrityPolicy,
+    ) -> Result<(
+        String,
+        std::collections::HashSet<String>,
+        Option<SelectedBranchEvidence>,
+        ClonePreflightDisposition,
+    )> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oak/repo/integrity"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(wall_budget_clone_report(with_pin)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        preflight_clone_with_policy_and_verification(
+            &server.uri(),
+            "oak/repo",
+            false,
+            None,
+            None,
+            None,
+            None,
+            policy,
+            (Verification::Metadata, None, false),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn plain_full_clone_refuses_an_inconclusive_proof_even_with_a_pin() {
+        for with_pin in [false, true] {
+            let error = wall_budget_clone(with_pin, CloneIntegrityPolicy::default())
+                .await
+                .expect_err("an inconclusive proof never admits a plain full clone");
+            assert!(
+                matches!(error, OakError::IntegrityInconclusive { .. }),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(message.contains("--shallow"), "{message}");
+            assert!(
+                message.contains("nothing is known to be missing"),
+                "{message}"
+            );
+            assert!(!message.starts_with("Server error"), "{message}");
+            // The waiver is only offered when the server issued the pin it
+            // needs; otherwise it would be dead advice.
+            assert_eq!(
+                message.contains("--allow-unverified-integrity"),
+                with_pin,
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_waiver_uses_an_inconclusive_pin_and_is_labelled_as_such() {
+        let (token, lost, _, disposition) = wall_budget_clone(
+            true,
+            CloneIntegrityPolicy {
+                allow_legacy_scope: false,
+                allow_unverified_budget: true,
+            },
+        )
+        .await
+        .expect("explicit waiver admits an inconclusive, pinned proof");
+        assert_eq!(token, "inconclusive-pin");
+        assert!(lost.is_empty());
+        assert_eq!(disposition, ClonePreflightDisposition::BudgetOverride);
+        assert_eq!(
+            disposition.proof_scope(),
+            "snapshot_bound_budget_incomplete"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_waiver_against_a_server_without_pins_fails_honestly() {
+        // Currently deployed servers (pre-A1) return no pin on wall budget.
+        let error = wall_budget_clone(
+            false,
+            CloneIntegrityPolicy {
+                allow_legacy_scope: false,
+                allow_unverified_budget: true,
+            },
+        )
+        .await
+        .expect_err("a waiver cannot proceed without a snapshot pin");
+        assert!(
+            matches!(error, OakError::IntegrityInconclusive { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("snapshot token"), "{message}");
+        assert!(message.contains("upgrade the server"), "{message}");
+        assert!(
+            message.contains("oak clone oak/repo --shallow --remote"),
+            "{message}"
+        );
+        assert!(!message.contains("invalid integrity response"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn waiver_scope_never_widens_to_server_labelled_inconclusive_codes() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        let mut report = wall_budget_clone_report(true);
+        report["findings"][0]["code"] =
+            serde_json::json!("clone_preflight_future_budget_exhausted");
+        Mock::given(method("GET"))
+            .and(path("/api/oak/repo/integrity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(report))
+            .mount(&server)
+            .await;
+        let error = preflight_clone_with_policy_and_verification(
+            &server.uri(),
+            "oak/repo",
+            false,
+            None,
+            None,
+            None,
+            None,
+            CloneIntegrityPolicy {
+                allow_legacy_scope: false,
+                allow_unverified_budget: true,
+            },
+            (Verification::Metadata, None, false),
+        )
+        .await
+        .expect_err("only the fixed budget codes can be waived");
+        assert!(
+            matches!(error, OakError::Server(_)),
+            "an unknown finding stays a hard content_incomplete refusal: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shallow_budget_refusal_does_not_recommend_itself() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        let mut report = wall_budget_clone_report(false);
+        report["scope"]["depth"] = serde_json::json!(1);
+        report["recommended_next_commands"] =
+            serde_json::json!(["oak clone oak/repo --shallow --remote https://oak.space"]);
+        Mock::given(method("GET"))
+            .and(path("/api/oak/repo/integrity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(report))
+            .mount(&server)
+            .await;
+        let error = preflight_clone_with_policy_and_verification(
+            &server.uri(),
+            "oak/repo",
+            true,
+            None,
+            None,
+            None,
+            None,
+            CloneIntegrityPolicy::default(),
+            (Verification::Metadata, None, false),
+        )
+        .await
+        .expect_err("inconclusive shallow proof still refuses");
+        let message = error.to_string();
+        assert!(!message.contains("Next:"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn server_shallow_recommendation_is_not_duplicated() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        let mut report = wall_budget_clone_report(true);
+        report["recommended_next_commands"] =
+            serde_json::json!(["oak clone oak/repo --shallow --remote https://oak.space"]);
+        Mock::given(method("GET"))
+            .and(path("/api/oak/repo/integrity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(report))
+            .mount(&server)
+            .await;
+        let error = preflight_clone_with_policy_and_verification(
+            &server.uri(),
+            "oak/repo",
+            false,
+            None,
+            None,
+            None,
+            None,
+            CloneIntegrityPolicy::default(),
+            (Verification::Metadata, None, false),
+        )
+        .await
+        .expect_err("inconclusive proof refuses");
+        let message = error.to_string();
+        assert_eq!(message.matches("--shallow").count(), 1, "{message}");
+    }
+
+    async fn busy_then(
+        busy: ResponseTemplateSpec,
+        busy_times: u64,
+        then_healthy: bool,
+    ) -> (Result<()>, std::time::Duration, usize) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        let mut template = ResponseTemplate::new(429).set_body_json(busy.body);
+        if let Some(retry_after) = busy.retry_after {
+            template = template.insert_header("retry-after", retry_after);
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/oak/repo/integrity"))
+            .respond_with(template)
+            .up_to_n_times(busy_times)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        if then_healthy {
+            Mock::given(method("GET"))
+                .and(path("/api/oak/repo/integrity"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "schema_version": 1,
+                    "repo": "oak/repo",
+                    "status": "healthy",
+                    "healthy": true,
+                    "verification": "metadata",
+                    "scope": {"commit_count": 1, "manifest_count": 1, "blob_count": 0, "chunk_count": 0}
+                })))
+                .with_priority(2)
+                .mount(&server)
+                .await;
+        }
+        let started = std::time::Instant::now();
+        let result = doctor(
+            &server.uri(),
+            "oak/repo",
+            Verification::Metadata,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        let requests = server.received_requests().await.unwrap_or_default().len();
+        (result, started.elapsed(), requests)
+    }
+
+    struct ResponseTemplateSpec {
+        body: serde_json::Value,
+        retry_after: Option<&'static str>,
+    }
+
+    #[tokio::test]
+    async fn legacy_untyped_busy_response_is_retried_after_its_retry_after() {
+        // Exact shape of the currently deployed server's 429.
+        let (result, elapsed, requests) = busy_then(
+            ResponseTemplateSpec {
+                body: serde_json::json!({
+                    "error": "an integrity proof for this repository is already running; retry after 2 seconds"
+                }),
+                retry_after: Some("2"),
+            },
+            1,
+            true,
+        )
+        .await;
+        result.expect("admitted after one Retry-After interval");
+        assert_eq!(requests, 2);
+        assert!(elapsed >= std::time::Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn typed_busy_beyond_the_admission_budget_fails_fast_and_typed() {
+        let (result, elapsed, requests) = busy_then(
+            ResponseTemplateSpec {
+                body: serde_json::json!({
+                    "error": "the server is at its integrity proof capacity; retry after 3 seconds",
+                    "code": "integrity_busy_server",
+                    "retry_after_seconds": 600
+                }),
+                retry_after: Some("600"),
+            },
+            u64::MAX,
+            false,
+        )
+        .await;
+        let error = result.expect_err("a wait past the budget is not attempted");
+        assert!(
+            matches!(error, OakError::IntegrityAdmissionBusy(_)),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("capacity"), "{message}");
+        assert!(!message.contains("this repository"), "{message}");
+        assert!(message.contains("600s"), "{message}");
+        assert!(message.contains("Nothing was downloaded"), "{message}");
+        assert_eq!(requests, 1);
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    #[test]
+    fn doctor_outcome_distinguishes_inconclusive_from_failure() {
+        let mut report: IntegrityReport =
+            serde_json::from_value(wall_budget_clone_report(false)).unwrap();
+        // Legacy servers mislabel budget exhaustion; the code still decides.
+        report.findings[0].code = "integrity_wall_budget_exhausted".to_string();
+        assert_eq!(diagnostic_outcome(&report), "inconclusive");
+        report.findings[0].recoverability = "inconclusive".to_string();
+        assert_eq!(diagnostic_outcome(&report), "inconclusive");
+
+        let mut mixed = report.clone();
+        mixed.findings.push(IntegrityFinding {
+            code: "missing_blob_mapping".to_string(),
+            commit_hash: None,
+            tree_hash: None,
+            manifest_hash: None,
+            blob_hash: Some("ab".repeat(32)),
+            chunk_hash: None,
+            affected: Vec::new(),
+            recoverability: "requires_authoritative_bytes".to_string(),
+            detail: "missing".to_string(),
+        });
+        assert_eq!(diagnostic_outcome(&mixed), "failed");
+
+        let error = finish_diagnostic(report, true).expect_err("inconclusive is not success");
+        assert!(
+            matches!(error, OakError::IntegrityInconclusive { .. }),
+            "{error:?}"
+        );
+        let error = finish_diagnostic(mixed, true).expect_err("failure");
+        assert!(matches!(error, OakError::Server(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn non_admission_429_fails_at_once_without_retry() {
+        // The hourly physical-verification limiter sends no Retry-After and
+        // counts refused requests; retrying it would lock the caller out.
+        let (result, elapsed, requests) = busy_then(
+            ResponseTemplateSpec {
+                body: serde_json::json!({
+                    "error": "physical integrity verification rate limit exceeded; retry later or use verify=metadata"
+                }),
+                retry_after: None,
+            },
+            u64::MAX,
+            false,
+        )
+        .await;
+        let error = result.expect_err("rate limit is not an admission refusal");
+        assert!(matches!(error, OakError::Server(_)), "{error:?}");
+        assert!(error.to_string().contains("rate limit exceeded"), "{error}");
+        assert_eq!(requests, 1);
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn busy_body_is_bounded_and_stripped_of_terminal_controls() {
+        let huge = format!("\u{1b}[31m{}", "x".repeat(1024 * 1024));
+        let (result, _, requests) = busy_then(
+            ResponseTemplateSpec {
+                body: serde_json::json!({ "error": huge }),
+                retry_after: Some("600"),
+            },
+            u64::MAX,
+            false,
+        )
+        .await;
+        let message = result.expect_err("beyond budget").to_string();
+        assert_eq!(requests, 1);
+        assert!(message.len() < 2048, "{} bytes", message.len());
+        assert!(
+            !message.contains('\u{1b}'),
+            "escape codes must not reach the terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn unusable_or_distant_retry_after_is_not_replaced_by_polling() {
+        for header in [
+            "Wed, 21 Oct 2099 07:28:00 GMT",
+            "soon",
+            "99999999999999999999999",
+        ] {
+            let (result, elapsed, requests) = busy_then(
+                ResponseTemplateSpec {
+                    body: serde_json::json!({"error": "busy", "code": "integrity_busy_server"}),
+                    retry_after: Some(header),
+                },
+                u64::MAX,
+                false,
+            )
+            .await;
+            let error = result.expect_err("cannot honour this Retry-After within budget");
+            assert!(
+                matches!(error, OakError::IntegrityAdmissionBusy(_)),
+                "{header}: {error:?}"
+            );
+            assert_eq!(requests, 1, "{header}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "{header}: {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_after_parses_delta_seconds_and_http_dates() {
+        assert_eq!(
+            parse_retry_after("5"),
+            RetryAfter::Wait(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_retry_after("0"),
+            RetryAfter::Wait(std::time::Duration::from_secs(1))
+        );
+        assert_eq!(parse_retry_after("-5"), RetryAfter::Unusable);
+        assert_eq!(parse_retry_after(""), RetryAfter::Unusable);
+        let soon = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
+        match parse_retry_after(&soon) {
+            RetryAfter::Wait(wait) => assert!(wait.as_secs() >= 25 && wait.as_secs() <= 31),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn doctor_classification_uses_known_budget_codes_not_labels() {
+        let mut report: IntegrityReport =
+            serde_json::from_value(wall_budget_clone_report(false)).unwrap();
+        report.findings[0].code = "missing_blob_mapping".to_string();
+        report.findings[0].recoverability = "inconclusive".to_string();
+        assert_eq!(
+            diagnostic_outcome(&report),
+            "failed",
+            "a server label cannot make a content failure inconclusive"
+        );
+        for code in [
+            "finding_budget_exhausted",
+            "target_evidence_budget_exhausted",
+        ] {
+            report.findings[0].code = code.to_string();
+            report.findings[0].recoverability = "requires_authoritative_bytes".to_string();
+            assert_eq!(diagnostic_outcome(&report), "inconclusive", "{code}");
+        }
+    }
+
+    #[test]
+    fn clone_retry_commands_redact_remote_credentials() {
+        let command = clone_retry_command(
+            "https://agent:s3cret@oak.example",
+            "oak/repo",
+            CloneRetrySelection {
+                shallow: false,
+                branch: None,
+                expected_head: None,
+                paths: None,
+            },
+            CloneRetry::Shallow,
+        );
+        assert_eq!(
+            command,
+            "oak clone oak/repo --shallow --remote https://oak.example"
+        );
     }
 }

@@ -85,7 +85,11 @@ These are interactive without flags and will hang or fail unattended:
   Check `binding`: `other_branch_same_commit` means the runs came from another
   branch at the same commit. Not publication-aware; not landing authority.
 - Global exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree;
-  5 conflicts; 6 network/server/auth.
+  5 conflicts; 6 network/server/auth; 7 merge prediction uncertified;
+  8 integrity proof inconclusive (a remote proof ran out of budget — not
+  evidence of missing content; JSON error code `integrity_inconclusive`, with
+  exact `recommended_next_commands`). An integrity proof the server would not
+  admit within the bounded wait is exit 6, code `integrity_admission_busy`.
 - `oak status --porcelain` (alias `-s`) — stable compact changed-path rows.
 - `oak commit --json --quiet` — machine-readable checkpoint, silent no-op.
 - `oak push --json` — machine-readable publication receipt; the next offline

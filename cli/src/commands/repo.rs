@@ -1206,6 +1206,35 @@ async fn get_single_repo(
 
     if !resp.status().is_success() {
         cleanup();
+        // A waived (inconclusive) preflight cannot carry an operator-
+        // adjudicated loss disposition; capable servers refuse that pull with
+        // a truthful 409 instead of a retry-inviting 412. It is the same
+        // inconclusive outcome as the preflight itself, so it keeps exit 8.
+        if resp.status() == reqwest::StatusCode::CONFLICT
+            && preflight.disposition == super::integrity::ClonePreflightDisposition::BudgetOverride
+        {
+            let text = crate::http::error_text(resp).await;
+            if text.contains("inconclusive integrity proof") {
+                let shallow_retry = super::integrity::clone_retry_command(
+                    remote,
+                    &format!("{owner}/{name}"),
+                    super::integrity::CloneRetrySelection {
+                        shallow,
+                        branch,
+                        expected_head,
+                        paths: sparse.as_ref().map(SparseCone::prefixes),
+                    },
+                    super::integrity::CloneRetry::Shallow,
+                );
+                return Err(OakError::IntegrityInconclusive {
+                    detail: format!(
+                        "clone stopped before materializing anything: {text}. Next: {shallow_retry}"
+                    ),
+                    recommended_next_commands: vec![shallow_retry],
+                });
+            }
+            return Err(OakError::Server(text));
+        }
         return Err(crate::http::server_error(resp).await);
     }
 

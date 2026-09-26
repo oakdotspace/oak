@@ -32,6 +32,8 @@ Exit codes:
   6 network, server, or auth failure
   7 merge prediction uncertified (not certified safe — no authoritative target
     head, or no prediction ran at all; run `oak fetch`)
+  8 integrity proof inconclusive (the server's proof ran out of budget; not
+    evidence of missing content — narrow the scope, e.g. `--shallow`/`--depth`)
 
 Partial clones:
   oak clone <org>/<repo> --path <prefix>   sparse (partial) clone, Perforce-style
@@ -610,9 +612,12 @@ enum Commands {
         #[arg(long)]
         shallow: bool,
 
-        /// Proceed when the server's bounded metadata preflight exhausts only
-        /// its history/tree/path budget. Pull still hash-verifies downloaded
-        /// objects; corruption findings are never overridden.
+        /// Proceed when the server's bounded metadata preflight is inconclusive
+        /// because it exhausted only its history/tree/path or wall-time
+        /// budget. Completeness is then not proved; the download stays pinned
+        /// to the proof's snapshot and pull still hash-verifies objects.
+        /// Corruption findings are never overridden. Without this flag such a
+        /// clone exits 8 and recommends the exact `--shallow` retry.
         #[arg(long)]
         allow_unverified_integrity: bool,
 
@@ -641,7 +646,11 @@ enum Commands {
         json: bool,
     },
 
-    /// Diagnose remote repository content from reachable commits to bytes
+    /// Diagnose remote repository content from reachable commits to bytes.
+    ///
+    /// Exits 0 when verified, 6 when the proof found a problem, and 8 when
+    /// the proof ran out of budget (inconclusive — narrow it with --depth).
+    /// `--json` adds `outcome`: `verified`, `failed`, or `inconclusive`.
     Doctor {
         /// Repository in ORG/REPO form
         #[arg(long, value_name = "ORG/REPO")]
@@ -2435,7 +2444,9 @@ fn commit_positional_looks_like_message(cwd: &std::path::Path, paths: &[PathBuf]
 /// in-progress conflict state; 6 network/server/auth failure; 7 merge
 /// prediction uncertified — NOT certified safe, whether because no
 /// authoritative target head backed the classification or because no
-/// prediction ran at all (fetch and retry). Only 0 means "certified safe".
+/// prediction ran at all (fetch and retry); 8 integrity proof inconclusive —
+/// a remote proof exhausted its budget, which is neither health nor loss.
+/// Only 0 means "certified safe".
 fn exit_code(err: &oak_core::OakError) -> i32 {
     use oak_core::OakError;
 
@@ -2455,7 +2466,9 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         | OakError::MergeInvariantViolation(_)
         | OakError::MergeInProgress => 5,
         OakError::MergePredictionUncertified(_) => 7,
+        OakError::IntegrityInconclusive { .. } => 8,
         OakError::Http(_)
+        | OakError::IntegrityAdmissionBusy(_)
         | OakError::Server(_)
         | OakError::AuthRequired { .. }
         | OakError::PublicationUnconfirmed { .. }
@@ -4925,7 +4938,7 @@ fn print_help() {
         "\nRun {GREEN}oak <command> --help{RESET} for details on any command.\n"
     ));
     help_line(
-        "Exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree; 5 conflicts; 6 network/server/auth; 7 merge prediction uncertified.",
+        "Exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree; 5 conflicts; 6 network/server/auth; 7 merge prediction uncertified; 8 integrity proof inconclusive.",
     );
     help_line("");
     help_line(&format!(
@@ -5039,6 +5052,25 @@ mod tests {
                 "no authoritative target head".to_string(),
             )),
             7
+        );
+    }
+
+    #[test]
+    fn inconclusive_integrity_proof_uses_its_own_exit_code() {
+        // An exhausted proof is neither success nor a server/content failure.
+        assert_eq!(
+            exit_code(&oak_core::OakError::IntegrityInconclusive {
+                detail: "wall budget".to_string(),
+                recommended_next_commands: Vec::new(),
+            }),
+            8
+        );
+        // A refused admission is a transient server-side condition.
+        assert_eq!(
+            exit_code(&oak_core::OakError::IntegrityAdmissionBusy(
+                "busy".to_string(),
+            )),
+            6
         );
     }
 

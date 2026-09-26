@@ -159,7 +159,12 @@ the repo opens an interactive picker — always pass it when unattended.
   access but never silently upgrades this to physical object probing; pull
   independently verifies every transferred hash.
 - `--allow-unverified-integrity` — proceed only when that bounded proof stops
-  on its typed history/tree/path budget. It never overrides corruption.
+  on its typed history/tree/path/wall budget. It never overrides corruption.
+  Without it, such an inconclusive proof exits `8` and recommends the exact
+  `--shallow` retry (clone never narrows on its own). The waiver needs the
+  snapshot pin current servers issue with an inconclusive report; older
+  servers issue none, so use `--shallow` there. A busy server (HTTP 429) is
+  retried per its Retry-After for up to 60s, then fails with exit `6`.
 - `--allow-legacy-scope` — when an accessible legacy server lacks proof
   capabilities, waive only the pre-download proof for `--shallow`, `--branch`,
   or `--path`; the pull request still carries the scope and verifies hashes.
@@ -180,6 +185,8 @@ cheap structural mode. Physical `existence`/`bytes` modes require login;
 `--verify bytes` additionally requires `--depth` and an explicit
 `--max-chunks` or `--max-bytes`. JSON may include non-fatal operator
 `advisories` for safely readable legacy trees above current write policy.
+JSON adds `outcome`: `verified` (exit 0), `failed` (exit 6), or `inconclusive`
+(exit 8 — the proof ran out of budget; narrow it with `--depth N`).
 
 ### oak blob info HASH --repo ORG/REPO [-r URL] [--depth N [--branch NAME]] [--json]
 Platform-admin, target-only byte evidence. It is deliberately bounded at

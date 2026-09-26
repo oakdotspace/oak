@@ -855,6 +855,21 @@ impl JsonErrorEnvelope {
                     }),
                 )
             }
+            oak_core::OakError::IntegrityInconclusive {
+                recommended_next_commands,
+                ..
+            } => (
+                "integrity_inconclusive",
+                recommended_next_commands.clone(),
+                None,
+                None,
+            ),
+            oak_core::OakError::IntegrityAdmissionBusy(_) => (
+                "integrity_admission_busy",
+                invoked_command().into_iter().collect(),
+                None,
+                None,
+            ),
             oak_core::OakError::Http(_)
             | oak_core::OakError::Server(_)
             | oak_core::OakError::R2(_)
@@ -903,6 +918,35 @@ impl JsonErrorEnvelope {
             },
         }
     }
+}
+
+/// The exact command line this process was invoked with, shell-quoted, for
+/// errors whose natural next step is "retry the same command later".
+fn invoked_command() -> Option<String> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.is_empty() {
+        return None;
+    }
+    let mut command = String::from("oak");
+    for argument in arguments {
+        command.push(' ');
+        command.push_str(&shell_quote(&redact_argument_userinfo(&argument)));
+    }
+    Some(command)
+}
+
+/// Strip URL userinfo (credentials) from one argv element before it is echoed
+/// in a recommended command: both a bare URL and a `--flag=URL` form.
+fn redact_argument_userinfo(argument: &str) -> String {
+    if let Some((flag, value)) = argument.split_once('=') {
+        if flag.starts_with('-') && value.contains("://") {
+            return format!("{flag}={}", crate::http::redact_url_userinfo(value));
+        }
+    }
+    if argument.contains("://") {
+        return crate::http::redact_url_userinfo(argument);
+    }
+    argument.to_string()
 }
 
 fn finish_recommended_commands(
