@@ -1437,9 +1437,16 @@ fn publish_pull_refs_at_generation(
     let (renames_applied, highest_rename_id) =
         apply_pull_renames(repo, &pull_resp.renames, last_rename_id)?;
 
+    // Each branch's metadata is reconciled at most once per publication. The
+    // response usually repeats the current branch in `branches`; reconciling
+    // it a second time against the same `observed_generation` would compare
+    // with the generation the first reconcile just advanced and falsely
+    // report a "newer local description" (D1).
+    let mut reconciled: std::collections::HashSet<&str> = std::collections::HashSet::new();
     if let Some(br_data) = &pull_resp.branch {
         let br = branch_from_pull_data(br_data)?;
         reconcile_pull_branch(repo, &br, observed_generation)?;
+        reconciled.insert(br_data.name.as_str());
 
         // Set as current if we don't have one.
         if repo.get_current_branch_name()?.is_none() {
@@ -1456,6 +1463,9 @@ fn publish_pull_refs_at_generation(
         |b: &&BranchData| b.parent_branch.as_deref(),
     );
     for br_data in sorted_branches {
+        if !reconciled.insert(br_data.name.as_str()) {
+            continue;
+        }
         let status = BranchStatus::from_db_str(&br_data.status);
         // A branch that's already closed on the server and has no local row is
         // finished history (merged or abandoned elsewhere) — don't materialize
@@ -2320,6 +2330,104 @@ mod pull_ingest_publish_tests {
             );
             assert_eq!(repo.get_branch_head("feature").unwrap(), None);
         }
+    }
+
+    #[test]
+    fn pull_refreshing_current_branch_listed_twice_does_not_warn_retained() {
+        // D1: the response carries the current branch both as `branch` and
+        // inside `branches`; the refresh must not report a retained newer
+        // local description it did not retain.
+        let (_temp, repo) = repo();
+        let mut remote = branch("feature");
+        repo.store_branch(&super::branch_from_pull_data(&remote).unwrap())
+            .unwrap();
+        remote.description = Some("updated remotely".to_string());
+        let (mut response, _) = response_for("feature");
+        response.branch = Some(super::BranchData {
+            description: remote.description.clone(),
+            ..branch("feature")
+        });
+        response.branches = vec![remote];
+        response.commits.clear();
+        response.head = None;
+
+        crate::output::begin_capture();
+        let result = publish_pull_refs(
+            &repo,
+            &response,
+            Some("feature"),
+            None,
+            false,
+            &std::collections::HashMap::new(),
+            None,
+            None,
+            &[],
+            0,
+        );
+        let captured = crate::output::end_capture();
+        result.unwrap();
+
+        assert!(!captured.contains("Retained"), "{captured}");
+        assert_eq!(
+            repo.get_branch("feature")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("updated remotely")
+        );
+    }
+
+    #[test]
+    fn pull_warns_retained_only_when_local_description_is_newer() {
+        let (_temp, repo) = repo();
+        let mut remote = branch("feature");
+        repo.store_branch(&super::branch_from_pull_data(&remote).unwrap())
+            .unwrap();
+        // The pull observed the metadata clock before a concurrent local edit.
+        let observed = repo.description_generation().unwrap();
+        repo.edit_branch_description("feature", "newer local text")
+            .unwrap();
+        remote.description = Some("stale remote text".to_string());
+        let (mut response, _) = response_for("feature");
+        response.branch = Some(super::BranchData {
+            description: remote.description.clone(),
+            ..branch("feature")
+        });
+        response.branches = vec![remote];
+        response.commits.clear();
+        response.head = None;
+
+        crate::output::begin_capture();
+        let result = super::publish_pull_refs_at_generation(
+            &repo,
+            &response,
+            Some("feature"),
+            None,
+            false,
+            &std::collections::HashMap::new(),
+            None,
+            None,
+            &[],
+            0,
+            observed,
+        );
+        let captured = crate::output::end_capture();
+        result.unwrap();
+
+        assert_eq!(
+            captured.matches("Retained newer local description").count(),
+            1,
+            "{captured}"
+        );
+        assert_eq!(
+            repo.get_branch("feature")
+                .unwrap()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("newer local text")
+        );
     }
 
     #[test]

@@ -575,6 +575,21 @@ fn print_status(
 /// situation with a quick summary of what's here, then offer to initialize a
 /// repo on the spot (interactive only).
 fn not_a_repo(path: &Path) -> Result<()> {
+    if let Some(root) = crate::resolve::incomplete_oak_root(path) {
+        // An incomplete `.oak/` (no oak.db) is not a repository, and status
+        // must not turn it into one by creating `oak.db`. Its other contents
+        // (e.g. tracked `.oak/workflows`, `.oak/attributes`) may matter, so
+        // never suggest deleting it.
+        output::warning(&format!(
+            "Not an Oak repository: {} looks like an incomplete Oak repository (it has no oak.db).",
+            root.join(".oak").display()
+        ));
+        output::info(&format!(
+            "Run `oak init` in {} to create a repository there (existing .oak/ files are kept), or `oak clone <org>/<repo>` into a new directory.",
+            root.display()
+        ));
+        return Ok(());
+    }
     output::warning(&format!(
         "Not an Oak repository (no .oak found in {} or any parent).",
         path.display()

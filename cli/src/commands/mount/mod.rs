@@ -1479,6 +1479,10 @@ struct MountListEntryJson {
     unpushed_commits: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     config_error: Option<String>,
+    /// The registration's mount directory no longer exists (fb-67). Only
+    /// ever set on a non-live entry; prune with `oak mount forget --orphaned`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    orphaned: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1850,6 +1854,12 @@ fn mount_status_for(mount_point: &Path, state_dir: &Path) -> String {
     }
 }
 
+/// A registration is orphaned when it is not live and its mount directory
+/// is gone: there is nothing left to remount into, only state to recover.
+fn mount_is_orphaned(mount_point: &Path, status: &str) -> bool {
+    status != "live" && !mount_point.exists()
+}
+
 fn mount_list_entry(mount_point: &str, id: &str) -> Result<MountListEntryJson> {
     let mount_path = PathBuf::from(mount_point);
     let state_dir = state_dir_for(id)?;
@@ -1859,6 +1869,7 @@ fn mount_list_entry(mount_point: &str, id: &str) -> Result<MountListEntryJson> {
         .exists()
         .then(|| state::unpushed_commit_count(&state_dir));
     let status = mount_status_for(&mount_path, &state_dir);
+    let orphaned = mount_is_orphaned(&mount_path, &status);
 
     match load_config(&state_dir) {
         Ok(cfg) => Ok(MountListEntryJson {
@@ -1879,6 +1890,7 @@ fn mount_list_entry(mount_point: &str, id: &str) -> Result<MountListEntryJson> {
             dirty_overlay,
             unpushed_commits,
             config_error: None,
+            orphaned,
         }),
         Err(e) => Ok(MountListEntryJson {
             mount_point: mount_point.to_string(),
@@ -1891,6 +1903,7 @@ fn mount_list_entry(mount_point: &str, id: &str) -> Result<MountListEntryJson> {
             dirty_overlay,
             unpushed_commits,
             config_error: Some(e.to_string()),
+            orphaned,
         }),
     }
 }
@@ -1911,15 +1924,30 @@ pub fn list(json: bool) -> Result<()> {
         output::info("No active mounts.");
         return Ok(());
     }
-    output::info("Active mounts:");
+    // Registrations are not all live mounts (fb-67): label each one so a
+    // stale or orphaned entry never reads as active.
+    output::info("Registered mounts:");
     output::print_line("");
-    for (mount_point, id) in &idx.mounts {
+    let mut entries: Vec<(&String, &String)> = idx.mounts.iter().collect();
+    entries.sort();
+    let (mut stale, mut orphaned) = (0usize, 0usize);
+    for (mount_point, id) in entries {
         let state_dir = state_dir_for(id)?;
-        let cfg = load_config(&state_dir).ok();
-        match cfg {
+        let mount_path = PathBuf::from(mount_point);
+        let status = mount_status_for(&mount_path, &state_dir);
+        let label = if mount_is_orphaned(&mount_path, &status) {
+            orphaned += 1;
+            "orphaned"
+        } else {
+            if status != "live" {
+                stale += 1;
+            }
+            status.as_str()
+        };
+        match load_config(&state_dir).ok() {
             Some(cfg) => {
                 output::print_line(&format!(
-                    "  {}\n    -> {}/{}@{} (virtual branch: {})",
+                    "  [{label}] {}\n    -> {}/{}@{} (virtual branch: {})",
                     mount_point,
                     cfg.owner,
                     cfg.repo,
@@ -1928,9 +1956,25 @@ pub fn list(json: bool) -> Result<()> {
                 ));
             }
             None => {
-                output::print_line(&format!("  {mount_point} (id={id}, config missing)"));
+                output::print_line(&format!(
+                    "  [{label}] {mount_point} (id={id}, config missing)"
+                ));
             }
         }
+    }
+    if stale > 0 {
+        output::print_line("");
+        output::info(&format!(
+            "{stale} stale mount(s): re-run `oak mount <owner>/<repo> <dest>` to remount, \
+             or `oak mount forget <dest>` to drop the registration."
+        ));
+    }
+    if orphaned > 0 {
+        output::print_line("");
+        output::info(&format!(
+            "{orphaned} orphaned mount(s) (directory missing): `oak mount forget --orphaned` \
+             drops those registrations and keeps their state on disk."
+        ));
     }
     Ok(())
 }
@@ -2824,13 +2868,19 @@ async fn preflight_mount_finish_remote_status(
 ) -> Result<()> {
     let client = crate::http::api_client();
     let endpoint = format!("{}/{}", cfg.owner, cfg.repo);
-    let Some(token) = token_for_mount(cfg, state_dir) else {
+    // Without a credential only an open loopback `oak serve` is accepted
+    // (fb-64 / D2); anything else keeps the pre-mutation `auth_missing`
+    // refusal. See `finish::credentialless_remote_is_open_loopback`.
+    let token = token_for_mount(cfg, state_dir);
+    if token.is_none()
+        && !super::finish::credentialless_remote_is_open_loopback(&client, &cfg.remote_url).await
+    {
         return Err(mount_finish_auth_missing_error(
             &cfg.remote_url,
             pending_phases,
         ));
-    };
-    match super::push::preflight_remote_repo(&client, &cfg.remote_url, &endpoint, Some(&token))
+    }
+    match super::push::preflight_remote_repo(&client, &cfg.remote_url, &endpoint, token.as_deref())
         .await
     {
         Ok(super::push::RemoteRepoPreflight::Exists) => Ok(()),
@@ -2855,17 +2905,21 @@ async fn preflight_mount_finish_remote_status(
                     cfg.remote_url
                 ));
             }
-            let Some(token) = token_for_mount_remote(&cfg.remote_url, state_dir) else {
+            let token = token_for_mount_remote(&cfg.remote_url, state_dir);
+            if token.is_none()
+                && !super::finish::credentialless_remote_is_open_loopback(&client, &cfg.remote_url)
+                    .await
+            {
                 return Err(mount_finish_auth_missing_error(
                     &cfg.remote_url,
                     pending_phases,
                 ));
-            };
+            }
             match super::push::preflight_remote_repo(
                 &client,
                 &cfg.remote_url,
                 &endpoint,
-                Some(&token),
+                token.as_deref(),
             )
             .await
             {
@@ -3255,6 +3309,48 @@ pub fn forget(dest: &Path, force: bool) -> Result<()> {
         output::info(&format!(
             "Mount state kept at {} (it may hold unpushed commits); delete it manually \
              once you're sure it isn't needed.",
+            state_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// `oak mount forget --orphaned` — drop every registration whose mount
+/// directory no longer exists and that is not live (fb-67). Like `forget`,
+/// on-disk mount state is kept (it may hold unpushed commits) and reported.
+pub fn forget_orphaned() -> Result<()> {
+    // Classify and remove under the index lock so a mount re-registered at
+    // the same path between the check and the removal is never dropped.
+    let removed = state::unregister_mounts_where(|mount_point, id| {
+        let state_dir = state_dir_for(id)?;
+        let mount_path = PathBuf::from(mount_point);
+        let status = mount_status_for(&mount_path, &state_dir);
+        Ok(mount_is_orphaned(&mount_path, &status))
+    })?;
+    if removed.is_empty() {
+        output::info("No orphaned mount registrations.");
+        return Ok(());
+    }
+    for (mount_point, _) in &removed {
+        output::success(&format!("Forgot orphaned mount '{mount_point}'"));
+    }
+    for (mount_point, id) in removed {
+        let state_dir = state_dir_for(&id)?;
+        if !state_dir.exists() {
+            continue;
+        }
+        let unpushed = if cache_db_path(&state_dir).exists() {
+            state::unpushed_commit_count(&state_dir)
+        } else {
+            0
+        };
+        let unpushed_note = if unpushed > 0 {
+            format!(" — it holds {unpushed} unpushed commit(s)")
+        } else {
+            String::new()
+        };
+        output::info(&format!(
+            "State for '{mount_point}' kept at {}{unpushed_note}; delete it manually once you're sure it isn't needed.",
             state_dir.display()
         ));
     }

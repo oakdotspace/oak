@@ -73,7 +73,7 @@ enum Commands {
         /// With no paths, every change in the working tree is committed.
         paths: Vec<PathBuf>,
 
-        /// Refused compatibility flag: Oak commits are messageless; use `oak desc --file`.
+        /// Refused compatibility flag: Oak commits are messageless; use `oak desc "..."` (or `oak desc --file`).
         #[arg(short = 'm', long = "message", value_name = "TEXT")]
         message: Option<String>,
 
@@ -94,7 +94,17 @@ enum Commands {
         quiet: bool,
     },
 
-    /// Merge a branch into its parent
+    /// Squash-merge a branch into main on the server (local for other parents)
+    ///
+    /// When the parent is main (the normal case) this is a remote mutation,
+    /// not a local-only merge: `oak merge` first pushes BRANCH (default: the
+    /// current branch), then the Oak server squash-merges it into main,
+    /// advancing the remote main and closing the branch; the closed state is
+    /// mirrored locally. There is no later `oak push` step. The branch
+    /// description becomes the squash commit message, and the merge is gated
+    /// by server-side CI. A current branch whose parent is not main is merged
+    /// into that parent locally instead. Use `--dry-run --json` for a
+    /// read-only local prediction first.
     Merge {
         /// Continue a merge after resolving conflicts
         #[arg(long)]
@@ -127,12 +137,14 @@ enum Commands {
         /// every ~20s, with a progress line per poll). Takes an optional
         /// timeout in minutes; a bare `--wait` waits up to 30 minutes. If
         /// CI concludes failure the merge errors, naming the `oak ci
-        /// logs`/`oak ci rerun` follow-ups.
+        /// logs`/`oak ci rerun` follow-ups. Put BRANCH before `--wait`
+        /// (`oak merge BRANCH --wait`), or use `--wait=N`.
         #[arg(
             long,
             value_name = "MINUTES",
             num_args = 0..=1,
-            default_missing_value = "30"
+            default_missing_value = "30",
+            value_parser = parse_merge_wait_minutes
         )]
         wait: Option<u64>,
     },
@@ -158,6 +170,12 @@ enum Commands {
         /// Detach HEAD at the given commit (treat name as commit hash)
         #[arg(short, long)]
         detach: bool,
+
+        /// Accepted for symmetry with `oak branch ... --remote`; behaves
+        /// exactly like plain `oak switch NAME`, which already fetches NAME
+        /// from the configured remote when it is not available locally.
+        #[arg(long, requires = "name", conflicts_with_all = ["create", "detach"])]
+        remote: bool,
     },
 
     /// Close a branch, defaulting to the current branch
@@ -1659,7 +1677,7 @@ enum SkillCommands {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Subcommand)]
 enum MountCommands {
-    /// List active mounts
+    /// List registered mounts, each labeled live, stale, or orphaned
     List {
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -1696,13 +1714,22 @@ enum MountCommands {
     /// Remove a mount's registry entry without unmounting or touching its
     /// on-disk state. For stale registrations left behind by a crash or
     /// reboot; refuses a live mount unless --force is given.
+    ///
+    /// `--orphaned` instead drops every non-live registration whose mount
+    /// directory no longer exists (shown as `[orphaned]` by `oak mount
+    /// list`); their on-disk state is kept and reported.
     Forget {
         /// Mount destination directory.
-        dest: PathBuf,
+        #[arg(required_unless_present = "orphaned", conflicts_with = "orphaned")]
+        dest: Option<PathBuf>,
 
         /// Drop the registration even if the mount looks live.
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "orphaned")]
         force: bool,
+
+        /// Drop all registrations whose mount directory no longer exists.
+        #[arg(long)]
+        orphaned: bool,
     },
 
     /// Internal: run the blocking foreground server for one mount. Spawned
@@ -2183,6 +2210,117 @@ fn positionals_after_double_dash() -> Option<usize> {
     seen.then_some(count)
 }
 
+/// Usage-error text for `oak commit -m`/message-like positionals (fb-98).
+/// Leads with the inline `oak desc "..."` form and says when the current
+/// branch already carries a description (so `oak desc` would replace it).
+/// The description probe is best-effort and strictly read-only.
+fn commit_message_refusal(cwd: &std::path::Path, lead: &str, tail: &str) -> String {
+    let existing = if current_branch_has_description(cwd) {
+        " This branch already has a description; `oak desc` replaces it."
+    } else {
+        ""
+    };
+    format!(
+        "{lead} Oak commits are messageless; write the branch narrative with `oak desc \"<summary>\"` (or `oak desc --file <file>`) before finishing.{existing}{tail}"
+    )
+}
+
+/// Best-effort, strictly read-only open of the native repo at `cwd`, for
+/// diagnostics that must never create or migrate `.oak/oak.db`.
+fn open_repo_read_only(cwd: &std::path::Path) -> Option<oak_core::SqliteRepository> {
+    let ctx = oak_cli::resolve::resolve(cwd).ok()?;
+    let db_path = ctx.db_path().ok()?;
+    oak_core::SqliteRepository::open_read_only(&db_path).ok()
+}
+
+fn current_branch_has_description(cwd: &std::path::Path) -> bool {
+    use oak_core::Repository;
+    let Some(repo) = open_repo_read_only(cwd) else {
+        return false;
+    };
+    repo.get_current_branch_name()
+        .ok()
+        .flatten()
+        .and_then(|name| repo.get_branch(&name).ok().flatten())
+        .and_then(|branch| branch.description)
+        .is_some_and(|description| !description.trim().is_empty())
+}
+
+/// For a local (non-`--remote`) `oak branch show|diff|review NAME`, the exact
+/// `--remote` invocation to recommend if NAME turns out not to exist locally
+/// (fb-83). Returns `(NAME, command)`.
+fn branch_remote_retry_command(command: &Commands) -> Option<(String, String)> {
+    let Commands::Branch {
+        action: Some(action),
+        ..
+    } = command
+    else {
+        return None;
+    };
+    match action {
+        BranchCommands::Show {
+            name,
+            remote: false,
+            ..
+        } => Some((
+            name.clone(),
+            format!("oak branch show {name} --remote --json"),
+        )),
+        BranchCommands::Diff {
+            name,
+            against,
+            diff_mode,
+            paths,
+            remote: false,
+            ..
+        } => {
+            let mut cmd = format!("oak branch diff {name} --remote --json");
+            if against != "main" {
+                cmd.push_str(&format!(" --against {against}"));
+            }
+            if diff_mode != "tree" {
+                cmd.push_str(&format!(" --diff-mode {diff_mode}"));
+            }
+            if !paths.is_empty() {
+                cmd.push_str(" --");
+                for path in paths {
+                    cmd.push_str(&format!(" {}", path.display()));
+                }
+            }
+            Some((name.clone(), cmd))
+        }
+        BranchCommands::Review {
+            name,
+            merge_preview,
+            remote: false,
+            ..
+        } => {
+            let mut cmd = format!("oak branch review {name} --remote --json");
+            if *merge_preview {
+                cmd.push_str(" --merge-preview");
+            }
+            Some((name.clone(), cmd))
+        }
+        _ => None,
+    }
+}
+
+/// Whether this checkout has a remote to retry against: `OAK_REMOTE` or a
+/// stored remote URL (read-only probe).
+fn checkout_has_configured_remote(cwd: &std::path::Path) -> bool {
+    use oak_core::Repository;
+    if commands::push::env_remote_override().is_some() {
+        return true;
+    }
+    open_repo_read_only(cwd)
+        .and_then(|repo| {
+            repo.get_metadata(oak_core::MetadataKey::RemoteUrl)
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|url| !url.trim().is_empty())
+}
+
 fn commit_positional_looks_like_message(cwd: &std::path::Path, paths: &[PathBuf]) -> bool {
     if positionals_after_double_dash().is_some() || paths.len() != 1 {
         return false;
@@ -2239,13 +2377,48 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
     }
 }
 
+/// Inline descriptions are stored verbatim. Shells do not expand `\n` inside
+/// ordinary quotes, so `oak desc "line one\nline two"` stores a literal
+/// backslash-n that later lands in the squash-merge message (fb-177). Warn
+/// (never rewrite) when the text has escape sequences but no real newline.
+fn warn_literal_newline_escapes(command: &str, description: &str) {
+    if description.contains("\\n") && !description.contains('\n') {
+        output::warning(&format!(
+            "{command} description contains literal `\\n` sequences and no real newlines; it is stored verbatim. \
+             For multi-line text use `{command} --{flag} <file>` or $'...\\n...' shell quoting.",
+            flag = if command == "oak finish" { "desc-file" } else { "file" },
+        ));
+    }
+}
+
+/// `--wait` takes an optional value, so `oak merge --wait my-branch` reads
+/// the branch name as the timeout (fb-363). Keep `--wait 15` / `--wait=15`
+/// working, but turn a non-numeric value into a usage error that names the
+/// intended invocation instead of a bare "invalid digit".
+fn parse_merge_wait_minutes(value: &str) -> Result<u64, String> {
+    value.parse::<u64>().map_err(|_| {
+        if value.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '+') {
+            format!("`{value}` is not a whole number of minutes")
+        } else {
+            format!(
+                "`--wait` takes an optional timeout in minutes, so `{value}` was read as the timeout. \
+                 To merge branch `{value}`, put the branch first: `oak merge {value} --wait` \
+                 (or `oak merge {value} --wait=N` for an N-minute timeout)"
+            )
+        }
+    })
+}
+
 fn read_desc_input(
     command: &str,
     description: Option<String>,
     file: Option<String>,
 ) -> oak_core::Result<String> {
     match (description, file) {
-        (Some(description), None) => Ok(description),
+        (Some(description), None) => {
+            warn_literal_newline_escapes(command, &description);
+            Ok(description)
+        }
         (None, Some(file)) if file == "-" => {
             let mut description = String::new();
             std::io::stdin().read_to_string(&mut description)?;
@@ -2329,6 +2502,7 @@ fn main() {
     );
     let skip_version_notice = skip_version_notice || command_outputs_structured(&cli.command);
     let json_error_envelope = command_outputs_json_error_envelope(&cli.command);
+    let branch_remote_retry = branch_remote_retry_command(&cli.command);
     output::configure_activity(command_outputs_structured(&cli.command));
     // The `WorktreeCreate` hook must emit nothing on stdout but the worktree
     // path, and `WorktreeRemove` runs at session teardown — a stray "new
@@ -2361,15 +2535,17 @@ fn main() {
             quiet,
         } => {
             if message.is_some() {
-                Err(oak_core::OakError::InvalidArgument(
-                    "oak commit does not take a message. Oak commits are messageless; write the branch narrative with `oak desc --file <file>` before finishing."
-                        .to_string(),
-                ))
+                Err(oak_core::OakError::InvalidArgument(commit_message_refusal(
+                    &cwd,
+                    "oak commit does not take a message.",
+                    "",
+                )))
             } else if commit_positional_looks_like_message(&cwd, &paths) {
-                Err(oak_core::OakError::InvalidArgument(
-                    "oak commit takes path filters, not a message. Oak commits are messageless; write the branch narrative with `oak desc --file <file>` before finishing. Use `oak commit -- <path>` for a deleted path that no longer exists."
-                        .to_string(),
-                ))
+                Err(oak_core::OakError::InvalidArgument(commit_message_refusal(
+                    &cwd,
+                    "oak commit takes path filters, not a message.",
+                    " Use `oak commit -- <path>` for a deleted path that no longer exists.",
+                )))
             } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 if json || push {
                     Err(oak_core::OakError::InvalidArgument(
@@ -2453,6 +2629,9 @@ fn main() {
             clean,
             discard,
             detach,
+            // fb-116: `--remote` is an explicit spelling of the default
+            // resolution (local branch, else fetched from the remote).
+            remote: _,
         } => {
             // A mount is pinned to its virtual branch for its whole life —
             // there is no working tree to re-materialize, so `oak switch`
@@ -3930,14 +4109,21 @@ fn main() {
                     }
                     None => commands::mount::end_all(force),
                 },
-                Some(MountCommands::Forget { dest, force }) => {
-                    let abs_dest = if dest.is_absolute() {
-                        dest
-                    } else {
-                        cwd.join(dest)
-                    };
-                    commands::mount::forget(&abs_dest, force)
-                }
+                Some(MountCommands::Forget {
+                    dest,
+                    force,
+                    orphaned,
+                }) => match dest {
+                    Some(dest) if !orphaned => {
+                        let abs_dest = if dest.is_absolute() {
+                            dest
+                        } else {
+                            cwd.join(dest)
+                        };
+                        commands::mount::forget(&abs_dest, force)
+                    }
+                    _ => commands::mount::forget_orphaned(),
+                },
                 Some(MountCommands::Serve {
                     remote,
                     spec,
@@ -4080,6 +4266,16 @@ fn main() {
 
     if let Err(e) = result {
         let code = exit_code(&e);
+        // fb-83: a branch missing locally may exist only on the remote.
+        // Recommend the exact `--remote` form instead of a bare not-found.
+        let remote_retry = match (&e, branch_remote_retry) {
+            (oak_core::OakError::BranchNotFound(missing), Some((name, command)))
+                if *missing == name && checkout_has_configured_remote(&cwd) =>
+            {
+                Some(command)
+            }
+            _ => None,
+        };
         // A command that already wrote its full JSON payload (the merge
         // dry-run's verdict document) must not follow it with a second JSON
         // document; its error goes to stderr and the exit code carries the
@@ -4088,7 +4284,16 @@ fn main() {
         // stdout. "Emitted" means the write landed: a payload whose write
         // was lost leaves the marker clear and takes the envelope branch.
         if json_error_envelope && !output::json_payload_emitted() {
-            let envelope = output::JsonErrorEnvelope::from_error_with_path(&e, Some(&cwd));
+            let mut envelope = output::JsonErrorEnvelope::from_error_with_path(&e, Some(&cwd));
+            if let Some(command) = &remote_retry {
+                envelope.error.message.push_str(&format!(
+                    " (not found locally; it may exist only on the remote: `{command}`)"
+                ));
+                envelope
+                    .error
+                    .recommended_next_commands
+                    .insert(0, command.clone());
+            }
             if let Err(print_err) = output::print_json_error_envelope(&envelope) {
                 output::error(&print_err.to_string());
             }
@@ -4111,7 +4316,12 @@ fn main() {
         // stderr.) Re-reporting a recorded stdout error here would also print
         // it twice whenever `e` *is* that error, arriving from the epilogue
         // chain above.
-        output::error(&e.to_string());
+        match &remote_retry {
+            Some(command) => output::error(&format!(
+                "{e} (not found locally; it may exist only on the remote). Try: {command}"
+            )),
+            None => output::error(&e.to_string()),
+        }
         std::process::exit(code);
     }
 
@@ -4325,7 +4535,7 @@ fn print_help() {
     print_cmd(
         "merge",
         "[--wait[=MIN]] [--continue|--abort|--dry-run --json]",
-        "Merge current branch into its parent; --wait rides out the CI gate",
+        "Onto main: server squash-merge (advances remote main, closes branch)",
         YELLOW,
     );
     print_group("Sync with the server", BLUE);
@@ -4397,7 +4607,7 @@ fn print_help() {
             "Mount a repo as a lazy virtual filesystem",
             MAGENTA,
         );
-        print_sub("list", "List active mounts");
+        print_sub("list", "List registered mounts (live/stale/orphaned)");
         print_sub(
             "finish [DEST] --desc-file FILE [--json]",
             "Commit, push, describe, and end",

@@ -119,6 +119,7 @@ pub fn run(
     }
 
     if commits.is_empty() {
+        warn_revision_like_path_filters(&work_path, paths);
         if filtering {
             output::info("No matching commits");
         } else {
@@ -273,6 +274,9 @@ pub fn run_json(
     if let Some(caveat) = pickaxe.as_ref().and_then(Pickaxe::hydration_caveat) {
         output::warning(&caveat);
     }
+    if commits.is_empty() {
+        warn_revision_like_path_filters(path, paths);
+    }
 
     let json: Vec<output::LogCommitJson> = commits
         .iter()
@@ -289,6 +293,25 @@ pub fn run_json(
         .collect();
 
     output::print_json(&json)
+}
+
+/// `oak log` positionals are path filters, not revisions (fb-246). When a
+/// filter that matched nothing looks like a commit hash and names no file,
+/// say so on stderr and point at the commands that do take revisions.
+fn warn_revision_like_path_filters(cwd: &Path, paths: &[String]) {
+    for arg in paths {
+        if looks_like_commit_hash(arg) && !cwd.join(arg).exists() {
+            output::warning(&format!(
+                "`oak log` takes path filters, not revisions: no file named `{arg}` exists, so it was treated as a path. \
+                 To find that commit use `oak log --oneline` or `oak log -v` (files per commit); \
+                 to see its content use `oak diff {arg}` (vs working tree) or `oak diff OLD {arg}` (between commits)."
+            ));
+        }
+    }
+}
+
+fn looks_like_commit_hash(arg: &str) -> bool {
+    (7..=64).contains(&arg.len()) && arg.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Walk the commit graph backward from a branch's effective head, returning

@@ -18,7 +18,22 @@ use crate::output;
 pub fn run(path: &Path, interactive: bool) -> Result<()> {
     let oak_dir = path.join(".oak");
 
-    if oak_dir.exists() {
+    // `$HOME/.oak` is Oak's global state directory (credentials, mounts),
+    // never a repository.
+    if crate::resolve::is_home_dir(path) {
+        return Err(OakError::InvalidArgument(format!(
+            "refusing to initialize a repository in your home directory ({}): its .oak/ is Oak's global state directory. Run `oak init` in a project directory instead.",
+            path.display()
+        )));
+    }
+    // A `.oak/` without its database is an incomplete repository (possibly
+    // holding tracked `.oak/workflows` or `.oak/attributes`), so init may
+    // complete it in place. A database or an interrupted clone means there
+    // is already something to keep.
+    if oak_dir.join("oak.db").exists() || oak_dir.join("CLONE_IN_PROGRESS").exists() {
+        return Err(OakError::RepoAlreadyExists);
+    }
+    if oak_dir.exists() && !oak_dir.is_dir() {
         return Err(OakError::RepoAlreadyExists);
     }
 

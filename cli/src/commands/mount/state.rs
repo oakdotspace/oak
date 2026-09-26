@@ -417,6 +417,37 @@ pub fn register_mount(mount_point: &Path, id: &str) -> Result<()> {
     save_index(&idx)
 }
 
+/// Atomically decide and remove registrations: under the index lock, every
+/// `(mount_point, id)` entry for which `remove` returns true is dropped, and
+/// the removed entries are returned. Keys are matched as stored (a
+/// registration whose directory is gone can no longer canonicalize to its
+/// key), and because the decision is made under the same lock that
+/// `register_mount` takes, a concurrent re-registration of the same key
+/// (new id) is never removed on the strength of an older classification.
+pub fn unregister_mounts_where(
+    mut remove: impl FnMut(&str, &str) -> Result<bool>,
+) -> Result<Vec<(String, String)>> {
+    let _g = acquire_lock(&index_lock_path()?)?;
+    let mut idx = load_index()?;
+    let mut entries: Vec<(String, String)> = idx
+        .mounts
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    entries.sort();
+    let mut removed = Vec::new();
+    for (mount_point, id) in entries {
+        if remove(&mount_point, &id)? {
+            idx.mounts.remove(&mount_point);
+            removed.push((mount_point, id));
+        }
+    }
+    if !removed.is_empty() {
+        save_index(&idx)?;
+    }
+    Ok(removed)
+}
+
 pub fn unregister_mount(mount_point: &Path) -> Result<()> {
     let _g = acquire_lock(&index_lock_path()?)?;
     let mut idx = load_index()?;

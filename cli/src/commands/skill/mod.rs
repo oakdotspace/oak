@@ -160,8 +160,10 @@ mod tests {
     #[test]
     fn install_writes_all_files_and_is_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
-        // Make the temp dir a minimal Oak repo so project-level resolution works.
+        // Make the temp dir a minimal Oak repo so project-level resolution
+        // works. An empty `.oak/` is not a repository; it needs its database.
         fs::create_dir_all(tmp.path().join(".oak")).unwrap();
+        oak_core::SqliteRepository::open(&tmp.path().join(".oak/oak.db")).unwrap();
 
         install(false, tmp.path()).unwrap();
         let dir = tmp.path().join(".claude").join("skills").join(SKILL_NAME);

@@ -1032,7 +1032,8 @@ impl Commit {
 
         let Some(timestamp) = verified_timestamp else {
             return Err(OakError::InvalidHash(format!(
-                "commit hash mismatch: peer claimed {claimed_hash}, canonical fields hash to {exact}"
+                "commit hash mismatch: peer claimed {claimed_hash}, canonical fields hash to {exact}; {}",
+                describe_commit_preimage(&fields)
             )));
         };
 
@@ -1048,6 +1049,45 @@ impl Commit {
             files,
         })
     }
+}
+
+/// Diagnostic rendering of the fields a commit-hash check hashed and the
+/// rules it tried (fb-104), so a mismatch can be attributed to a field
+/// instead of reported as two opaque hashes. The message is summarized by
+/// length and digest rather than echoed, keeping the error bounded.
+fn describe_commit_preimage(fields: &hash_format::CommitFields<'_>) -> String {
+    let optional = |hash: Option<&Hash>| hash.map_or_else(|| "none".to_string(), Hash::to_string);
+    let message = match fields.message {
+        Some(message) => format!(
+            "{} bytes, blake3 {}",
+            message.len(),
+            hash_bytes(message.as_bytes()).short()
+        ),
+        None => "none".to_string(),
+    };
+    let legacy_rule = if fields.merge_parent_hash.is_none() {
+        "v1 6-field pre-merge-parent preimage"
+    } else {
+        "v1 6-field pre-merge-parent preimage (skipped: commit has a merge parent)"
+    };
+    let tail_rule = if fields
+        .timestamp
+        .timestamp_subsec_nanos()
+        .is_multiple_of(1_000)
+    {
+        "v1 with restored nanosecond timestamp tails 1..999"
+    } else {
+        "v1 nanosecond-tail restoration (skipped: timestamp is not microsecond-truncated)"
+    };
+    format!(
+        "hashed fields: branch_name={:?}, parent={}, merge_parent={}, manifest={}, author={:?}, message=[{message}], timestamp={}; rules tried: v1 7-field preimage, {tail_rule}, {legacy_rule}",
+        fields.branch_name,
+        optional(fields.parent_hash),
+        optional(fields.merge_parent_hash),
+        fields.manifest_hash,
+        fields.author,
+        fields.timestamp.to_rfc3339(),
+    )
 }
 
 /// Truncate a timestamp to microsecond precision — the precision of the
@@ -1584,9 +1624,9 @@ mod tests {
         let err = Commit::rehydrate_verified(
             &hash_string("some unrelated hash"),
             "main".to_string(),
-            Some(parent),
+            Some(parent.clone()),
             None,
-            manifest,
+            manifest.clone(),
             "author@example.com".to_string(),
             Some("a legacy commit".to_string()),
             vec![],
@@ -1597,6 +1637,28 @@ mod tests {
             matches!(&err, OakError::InvalidHash(m) if m.contains("commit hash mismatch")),
             "expected a commit hash mismatch, got {err:?}"
         );
+        // fb-104: the mismatch names the hashed field values and the rules
+        // tried, but never echoes the message body.
+        let OakError::InvalidHash(message) = &err else {
+            unreachable!()
+        };
+        for expected in [
+            "branch_name=\"main\"".to_string(),
+            "author=\"author@example.com\"".to_string(),
+            format!("parent={parent}"),
+            "merge_parent=none".to_string(),
+            format!("manifest={manifest}"),
+            format!("timestamp={}", timestamp.to_rfc3339()),
+            "message=[15 bytes, blake3 ".to_string(),
+            "rules tried: v1 7-field preimage".to_string(),
+            "v1 6-field pre-merge-parent preimage".to_string(),
+        ] {
+            assert!(
+                message.contains(&expected),
+                "missing {expected:?} in {message}"
+            );
+        }
+        assert!(!message.contains("a legacy commit"), "{message}");
     }
 
     #[test]

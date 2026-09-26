@@ -1793,69 +1793,105 @@ fn finish_json_preflight_failure_leaves_description_dirty_tree_and_head_unchange
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn finish_json_auth_preflight_leaves_description_dirty_tree_and_head_unchanged() {
-    let temp = fixture_repo();
-    let dir = temp.path();
-    assert!(oak(dir, &["desc", "before auth finish"]).status.success());
+/// A hosted-server double as seen without credentials: anonymous identity
+/// requests are rejected, the repo probe answers `repo_probe_status` (200 for
+/// a public repo, 404 for a private one), and every write is a 401.
+async fn prod_like_anonymous_server(repo_path: &str, repo_probe_status: u16) -> MockServer {
     let server = MockServer::start().await;
-    {
+    Mock::given(method("GET"))
+        .and(path("/api/whoami"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .mount(&server)
+        .await;
+    let probe = if repo_probe_status == 200 {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "agent-json", "description": null, "head": null, "is_public": true
+        }))
+    } else {
+        ResponseTemplate::new(repo_probe_status).set_body_string("not found")
+    };
+    Mock::given(method("GET"))
+        .and(path(repo_path))
+        .respond_with(probe)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_json_without_credentials_refuses_prod_like_server_before_any_mutation() {
+    // QA F2: anonymous GETs succeed on the hosted server (200 public, 404
+    // private), so a read-only probe cannot stand in for a credential.
+    for repo_probe_status in [200u16, 404] {
+        let temp = fixture_repo();
+        let dir = temp.path();
+        assert!(oak(dir, &["desc", "before auth finish"]).status.success());
+        let server = prod_like_anonymous_server("/api/oak/agent-json", repo_probe_status).await;
+        {
+            let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+            repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+                .unwrap();
+            repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+            repo.set_metadata(MetadataKey::RepoName, "agent-json")
+                .unwrap();
+        }
         let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-        repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
-            .unwrap();
-        repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
-        repo.set_metadata(MetadataKey::RepoName, "agent-json")
-            .unwrap();
+        let branch = current_branch(dir);
+        let head_before = repo.get_branch_head(&branch).unwrap().unwrap();
+        let commit_count_before = repo.count_commits_for_branch(&branch).unwrap();
+        std::fs::write(dir.join("tracked.txt"), "dirty before auth failed finish\n").unwrap();
+        let desc_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(desc_file.path(), "SHOULD-NOT-APPLY").unwrap();
+
+        let out = oak(
+            dir,
+            &[
+                "finish",
+                "--desc-file",
+                desc_file.path().to_str().unwrap(),
+                "--json",
+            ],
+        );
+
+        assert_eq!(out.status.code(), Some(6), "probe {repo_probe_status}");
+        assert_eq!(stderr(&out), "");
+        let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+        assert_eq!(json["error"]["code"], "finish_preflight_failed");
+        assert_eq!(json["error"]["finish"]["phase"], "preflight");
+        assert_eq!(json["error"]["finish"]["blocker"], "auth_missing");
+        assert_eq!(
+            json["error"]["finish"]["retry_command"],
+            format!("oak login -r {}", server.uri())
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.method.as_str() == "GET"),
+            "no server write may be attempted without credentials (probe {repo_probe_status})"
+        );
+        let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+        let branch_after = repo.get_branch(&branch).unwrap().unwrap();
+        assert_eq!(
+            branch_after.description.as_deref(),
+            Some("before auth finish")
+        );
+        assert_eq!(repo.get_branch_head(&branch).unwrap().unwrap(), head_before);
+        assert_eq!(
+            repo.count_commits_for_branch(&branch).unwrap(),
+            commit_count_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+            "dirty before auth failed finish\n"
+        );
     }
-    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-    let branch = current_branch(dir);
-    let head_before = repo.get_branch_head(&branch).unwrap().unwrap();
-    let commit_count_before = repo.count_commits_for_branch(&branch).unwrap();
-    std::fs::write(dir.join("tracked.txt"), "dirty before auth failed finish\n").unwrap();
-    let desc_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(desc_file.path(), "new finish description").unwrap();
-
-    let out = oak(
-        dir,
-        &[
-            "finish",
-            "--desc-file",
-            desc_file.path().to_str().unwrap(),
-            "--json",
-        ],
-    );
-
-    assert!(!out.status.success());
-    assert_eq!(out.status.code(), Some(6));
-    assert_eq!(stderr(&out), "");
-    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
-    assert_eq!(json["error"]["code"], "finish_preflight_failed");
-    assert_eq!(json["error"]["finish"]["phase"], "preflight");
-    assert_eq!(json["error"]["finish"]["blocker"], "auth_missing");
-    assert_eq!(
-        json["error"]["finish"]["retry_command"],
-        format!("oak login -r {}", server.uri())
-    );
-    assert_eq!(
-        server.received_requests().await.unwrap().len(),
-        0,
-        "auth preflight must fail before contacting the remote"
-    );
-    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-    let branch_after = repo.get_branch(&branch).unwrap().unwrap();
-    assert_eq!(
-        branch_after.description.as_deref(),
-        Some("before auth finish")
-    );
-    assert_eq!(repo.get_branch_head(&branch).unwrap().unwrap(), head_before);
-    assert_eq!(
-        repo.count_commits_for_branch(&branch).unwrap(),
-        commit_count_before
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
-        "dirty before auth failed finish\n"
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2252,6 +2288,60 @@ async fn commit_push_without_credentials_uses_open_loopback_server() {
     assert!(published
         .to_string()
         .contains(json["head_after"].as_str().unwrap()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finish_without_credentials_uses_open_loopback_server() {
+    // fb-64 residual (D2): `oak finish` must defer authentication to the
+    // push path exactly like `oak commit --push`, so an open loopback
+    // `oak serve` finalizes without `oak login`.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let temp = fixture_repo();
+    let served = tempfile::TempDir::new().unwrap();
+    let remote = oak_cli::commands::serve::spawn_loopback(served.path().to_path_buf())
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("{remote}/api/repos"))
+        .json(&serde_json::json!({"name":"oak", "organization_slug":"oak"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    {
+        let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+        repo.set_metadata(MetadataKey::RemoteUrl, &remote).unwrap();
+        repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+        repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+    }
+    let branch = current_branch(temp.path());
+    std::fs::write(temp.path().join("tracked.txt"), "finished without login\n").unwrap();
+    let out = oak(
+        temp.path(),
+        &["finish", "--desc", "finished on loopback serve", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let head = repo.get_branch_head(&branch).unwrap().unwrap();
+    assert!(!repo.branch_description_pending(&branch).unwrap());
+    let published = reqwest::Client::new()
+        .get(format!("{remote}/api/oak/oak/branches/{branch}"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        published.to_string().contains(head.as_str()),
+        "finish JSON: {json}; published: {published}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2719,6 +2809,24 @@ fn commit_json_quiet_reports_local_checkpoint_without_human_output() {
     assert_eq!(json["paths_sample"], serde_json::json!(["tracked.txt"]));
     assert_eq!(json["unpushed_commit_count"], 2);
     assert_eq!(json["next_commands"][0], "oak push --repo <org>/<repo>");
+}
+
+#[test]
+fn status_json_in_empty_oak_dir_is_repo_not_found_and_creates_nothing() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let oak_dir = temp.path().join(".oak");
+    std::fs::create_dir(&oak_dir).unwrap();
+
+    let out = oak(temp.path(), &["status", "--json"]);
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["error"]["code"], "repo_not_found");
+    assert!(
+        !oak_dir.join("oak.db").exists(),
+        "read-only status must not create .oak/oak.db"
+    );
+    assert_eq!(std::fs::read_dir(&oak_dir).unwrap().count(), 0);
 }
 
 #[test]
@@ -5865,4 +5973,165 @@ fn branch_triage_summary_depth_skips_merge_prediction() {
             .iter()
             .any(|item| item.as_str() == Some("merge_prediction_unavailable"))
     }));
+}
+
+#[test]
+fn local_branch_not_found_recommends_exact_remote_variant_when_remote_configured() {
+    // fb-83: a branch missing locally may exist only on the remote.
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let remote = [("OAK_REMOTE", "http://127.0.0.1:9")];
+
+    for (args, expected) in [
+        (
+            vec![
+                "branch",
+                "review",
+                "remote-only",
+                "--json",
+                "--merge-preview",
+            ],
+            "oak branch review remote-only --remote --json --merge-preview",
+        ),
+        (
+            vec!["branch", "diff", "remote-only", "--json"],
+            "oak branch diff remote-only --remote --json",
+        ),
+        (
+            vec!["branch", "show", "remote-only", "--json"],
+            "oak branch show remote-only --remote --json",
+        ),
+    ] {
+        let out = oak_with_env(dir, &args, &remote);
+        assert!(!out.status.success());
+        let json: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(
+            json["error"]["recommended_next_commands"][0], expected,
+            "{args:?}: {json}"
+        );
+        // Without a configured remote there is nothing to recommend.
+        let out = oak(dir, &args);
+        let json: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert!(
+            !json["error"]["recommended_next_commands"]
+                .to_string()
+                .contains("--remote"),
+            "{args:?}: {json}"
+        );
+    }
+
+    let out = oak_with_env(dir, &["branch", "show", "remote-only"], &remote);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("Try: oak branch show remote-only --remote --json"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn log_with_hash_like_argument_hints_that_log_takes_paths() {
+    // fb-246: `oak log <hash>` silently filtered by a nonexistent path.
+    let temp = fixture_repo();
+    let out = oak(temp.path(), &["log", "deadbeef1234"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("takes path filters, not revisions"), "{err}");
+    assert!(err.contains("oak diff deadbeef1234"), "{err}");
+
+    let out = oak(temp.path(), &["log", "--json", "deadbeef1234"]);
+    assert!(out.status.success());
+    assert_eq!(json_stdout(&out), serde_json::json!([]));
+    assert!(stderr(&out).contains("takes path filters, not revisions"));
+
+    // A real path that matches nothing is not second-guessed.
+    let out = oak(temp.path(), &["log", "tracked.txt"]);
+    assert!(!stderr(&out).contains("not revisions"), "{}", stderr(&out));
+}
+
+#[test]
+fn switch_remote_flag_behaves_like_plain_switch() {
+    // fb-116: `--remote` is accepted as the explicit spelling of plain
+    // switch's local-then-remote resolution.
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let original = current_branch(dir);
+    assert!(oak(dir, &["switch", "-c", "other"]).status.success());
+    assert_eq!(current_branch(dir), "other");
+
+    let out = oak(dir, &["switch", &original, "--remote"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(current_branch(dir), original);
+
+    let out = oak(dir, &["switch", "-c", "x", "--remote"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}
+
+#[test]
+fn incomplete_oak_dir_guidance_is_safe_and_init_completes_it() {
+    // QA F3/F4: a `.oak/` with tracked content but no oak.db must never be
+    // "removed"; `oak init` completes it in place, and the message names the
+    // incomplete ancestor from a subdirectory.
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join(".oak/workflows")).unwrap();
+    std::fs::write(root.join(".oak/workflows/ci.yml"), "x\n").unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let canonical = std::fs::canonicalize(root).unwrap();
+
+    for cwd in [root.to_path_buf(), root.join("sub")] {
+        let out = oak(&cwd, &["status"]);
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(text.contains("incomplete Oak repository"), "{text}");
+        assert!(
+            text.contains(&canonical.join(".oak").display().to_string()),
+            "{text}"
+        );
+        assert!(text.contains("oak init"), "{text}");
+        assert!(!text.to_lowercase().contains("remove"), "{text}");
+        assert!(!root.join(".oak/oak.db").exists());
+    }
+
+    let out = oak(root, &["init", "."]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(root.join(".oak/oak.db").is_file());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".oak/workflows/ci.yml")).unwrap(),
+        "x\n"
+    );
+    let out = oak(root, &["status", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // A complete repository is still refused.
+    let out = oak(root, &["init", "."]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn home_directory_is_never_a_repository_root() {
+    // `$HOME/.oak` is global state; a stray `~/.oak/oak.db` must not make
+    // `$HOME` (or anything below it without its own repo) look like a repo.
+    let home = tempfile::TempDir::new().unwrap();
+    let home_path = home.path();
+    std::fs::create_dir_all(home_path.join(".oak")).unwrap();
+    SqliteRepository::open(&home_path.join(".oak/oak.db")).unwrap();
+    std::fs::create_dir(home_path.join("project")).unwrap();
+    let home_env = home_path.to_str().unwrap();
+
+    for cwd in [home_path.to_path_buf(), home_path.join("project")] {
+        let out = oak_with_env(&cwd, &["status", "--json"], &[("HOME", home_env)]);
+        assert!(!out.status.success(), "{}", stdout(&out));
+        let json: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(json["error"]["code"], "repo_not_found", "{json}");
+    }
+
+    // Removing the stray database leaves an "incomplete" `.oak/` at $HOME,
+    // which must not be offered to (or accepted by) `oak init`.
+    std::fs::remove_file(home_path.join(".oak/oak.db")).unwrap();
+    let out = oak_with_env(home_path, &["status"], &[("HOME", home_env)]);
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!text.contains("incomplete Oak repository"), "{text}");
+    let out = oak_with_env(home_path, &["init", "."], &[("HOME", home_env)]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(!home_path.join(".oak/oak.db").exists());
 }

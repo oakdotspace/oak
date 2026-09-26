@@ -91,6 +91,23 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
                     current.display()
                 )));
             }
+            // A `.oak/` directory without its database is an empty or partial
+            // marker, not a repository. Opening it would *create* `oak.db`,
+            // so even read-only commands like `oak status` would mutate the
+            // directory and then report a healthy-looking empty repo. Treat it
+            // as not-a-repo here (a sibling `.git` still resolves as a
+            // git-backed repo below) and never walk past it to a parent repo.
+            if !oak_dir.join("oak.db").is_file() {
+                if current.join(".git").exists() {
+                    let git_dir = current.join(".git");
+                    return Ok(RepoContext {
+                        oak_dir: git_dir.join("oak"),
+                        work_tree: current.to_path_buf(),
+                        backend: Backend::Git { git_dir },
+                    });
+                }
+                return Err(OakError::RepoNotFound);
+            }
             return Ok(RepoContext {
                 oak_dir,
                 work_tree: current.to_path_buf(),
@@ -113,6 +130,33 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
             _ => return Err(OakError::RepoNotFound),
         }
     }
+}
+
+/// The nearest ancestor of `path` (inclusive) whose `.oak/` exists but has
+/// no `oak.db`, i.e. the incomplete marker that made [`resolve`] stop with
+/// `RepoNotFound`. `$HOME/.oak` (global state) is never reported.
+pub fn incomplete_oak_root(path: &Path) -> Option<PathBuf> {
+    let start = canonical_resolution_start(path).ok()?;
+    let home = dirs::home_dir().and_then(|h| fs::canonicalize(h).ok());
+    for current in start.ancestors() {
+        let oak_dir = current.join(".oak");
+        if oak_dir.is_dir() && home.as_deref() != Some(current) {
+            return (!oak_dir.join("oak.db").is_file()).then(|| current.to_path_buf());
+        }
+        if current.join(".git").exists() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether `path` is the user's home directory, whose `.oak/` is Oak's
+/// global state directory and must never become a repository root.
+pub fn is_home_dir(path: &Path) -> bool {
+    let Some(home) = dirs::home_dir().and_then(|h| fs::canonicalize(h).ok()) else {
+        return false;
+    };
+    fs::canonicalize(path).is_ok_and(|path| path == home)
 }
 
 fn canonical_resolution_start(path: &Path) -> Result<PathBuf> {
@@ -170,6 +214,32 @@ mod tests {
             matches!(err, OakError::RepoNotFound),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn empty_oak_dir_is_not_a_repo_and_is_not_mutated() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        std::fs::create_dir(&oak_dir).unwrap();
+
+        let err = resolve(temp.path()).unwrap_err();
+
+        assert!(
+            matches!(err, OakError::RepoNotFound),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::read_dir(&oak_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn empty_oak_dir_beside_git_resolves_git_backend() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(temp.path().join(".oak")).unwrap();
+        std::fs::create_dir(temp.path().join(".git")).unwrap();
+
+        let ctx = resolve(temp.path()).unwrap();
+
+        assert!(matches!(ctx.backend, super::Backend::Git { .. }));
     }
 
     #[test]

@@ -216,9 +216,11 @@ space root, or `oak space clean <path>` to clean one task.
 
 ## Knowing what's in flight
 
-- `oak mount list` shows every active mount on the machine with its
-  virtual branch name. Run it when you're unsure what tasks/repos are
-  mounted or before ending a session.
+- `oak mount list` shows every registered mount on the machine with its
+  virtual branch name, labeled `[live]`, `[stale]` (remount or
+  `oak mount forget <dest>`), or `[orphaned]` (directory gone; prune with
+  `oak mount forget --orphaned`). Run it when you're unsure what tasks/repos
+  are mounted or before ending a session.
 - `oak mount list --json` shows the same inventory in machine-readable form,
   including dirty overlay and unpushed commit counts.
 - Inside a repo mount, `oak agent state --json --compact` prints the

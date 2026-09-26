@@ -498,6 +498,93 @@ fn forget_removes_stale_entry_but_keeps_state() {
     );
 }
 
+#[test]
+fn mount_list_labels_stale_and_orphaned_and_forget_orphaned_prunes_only_orphans() {
+    // fb-67: registrations are not all live mounts. Label each entry and
+    // offer an explicit prune for registrations whose directory is gone.
+    let stale_mnt = TempDir::new().unwrap();
+    let stale_dest = stale_mnt.path();
+    build_mount(stale_dest);
+    let mounts_root = mount::state::mounts_root().unwrap();
+    let gone_parent = TempDir::new().unwrap();
+    let gone_dest = gone_parent.path().join("gone");
+    fs::create_dir(&gone_dest).unwrap();
+    let gone_key = mount::state::canonical_key(&gone_dest);
+    let gone_state = {
+        // Register in the same isolated root as the stale mount.
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let state_dir = mount::state::state_dir_for(&id).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        mount::state::register_mount(&gone_dest, &id).unwrap();
+        state_dir
+    };
+    fs::remove_dir(&gone_dest).unwrap();
+
+    let cwd = TempDir::new().unwrap();
+    let out = oak_with_mounts_root(cwd.path(), &["mount", "list"], &mounts_root);
+    assert!(out.status.success());
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(!text.contains("Active mounts:"), "{text}");
+    assert!(text.contains("[stale]"), "{text}");
+    assert!(text.contains(&format!("[orphaned] {gone_key}")), "{text}");
+    assert!(text.contains("oak mount forget --orphaned"), "{text}");
+
+    let out = oak_with_mounts_root(cwd.path(), &["mount", "list", "--json"], &mounts_root);
+    assert!(out.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = rows.as_array().unwrap();
+    let gone_row = rows
+        .iter()
+        .find(|row| row["mount_point"] == gone_key.as_str())
+        .unwrap();
+    assert_eq!(gone_row["orphaned"], true);
+    assert_eq!(gone_row["status"], "stale");
+    assert!(rows
+        .iter()
+        .filter(|row| row["mount_point"] != gone_key.as_str())
+        .all(|row| row.get("orphaned").is_none()));
+
+    let out = oak_with_mounts_root(cwd.path(), &["mount", "forget", "--orphaned"], &mounts_root);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let index = mount::state::load_index().unwrap();
+    assert!(!index.mounts.contains_key(&gone_key));
+    assert!(mount::state::lookup_id_for(stale_dest).unwrap().is_some());
+    assert!(gone_state.exists(), "forget --orphaned keeps mount state");
+}
+
+#[cfg(unix)]
+#[test]
+fn forget_orphaned_classifies_the_current_registration_under_the_lock() {
+    // QA F6: the decision is made against the id registered at removal
+    // time. A path re-registered to a live mount is kept even though an
+    // earlier registration at that path was orphaned.
+    isolated_root();
+    let parent = TempDir::new().unwrap();
+    let dest = parent.path().join("remounted");
+    fs::create_dir(&dest).unwrap();
+    let key = mount::state::canonical_key(&dest);
+    let old_id = uuid::Uuid::new_v4().simple().to_string();
+    fs::create_dir_all(mount::state::state_dir_for(&old_id).unwrap()).unwrap();
+    mount::state::register_mount(&dest, &old_id).unwrap();
+    // Remount at the same path with a new, live registration.
+    let new_id = uuid::Uuid::new_v4().simple().to_string();
+    let new_state = mount::state::state_dir_for(&new_id).unwrap();
+    fs::create_dir_all(&new_state).unwrap();
+    mount::state::save_daemon_pid(&new_state, std::process::id()).unwrap();
+    mount::state::register_mount(&dest, &new_id).unwrap();
+    fs::remove_dir(&dest).unwrap();
+
+    mount::forget_orphaned().unwrap();
+
+    let index = mount::state::load_index().unwrap();
+    assert_eq!(index.mounts.get(&key), Some(&new_id));
+}
+
 #[cfg(unix)]
 #[test]
 fn forget_refuses_live_mount_without_force() {
@@ -1028,54 +1115,83 @@ async fn mount_finish_json_remote_preflight_leaves_description_overlay_and_head_
 
 #[tokio::test(flavor = "current_thread")]
 async fn mount_finish_json_auth_preflight_leaves_description_overlay_and_head_unchanged() {
-    let server = MockServer::start().await;
-    let temp_mnt = TempDir::new().unwrap();
-    let dest = temp_mnt.path();
-    let state_dir = build_mount_with_remote_without_auth(dest, &server.uri());
-    dirty_readme(&state_dir);
-    let cfg = mount::state::load_config(&state_dir).unwrap();
-    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
-    let head_before = cache.get_branch_head(&cfg.virtual_branch).unwrap();
-    let branch_before = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
+    // QA F2: without credentials a hosted server answers anonymous reads
+    // with 200 (public) or 404 (private) and rejects writes. Mount finish
+    // must refuse before touching the description, overlay, or remote.
+    for repo_probe_status in [200u16, 404] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/whoami"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/oak/myrepo"))
+            .respond_with(if repo_probe_status == 200 {
+                ResponseTemplate::new(200).set_body_json(json!({"head": null}))
+            } else {
+                ResponseTemplate::new(404).set_body_string("not found")
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+            .mount(&server)
+            .await;
+        let temp_mnt = TempDir::new().unwrap();
+        let dest = temp_mnt.path();
+        let state_dir = build_mount_with_remote_without_auth(dest, &server.uri());
+        dirty_readme(&state_dir);
+        let cfg = mount::state::load_config(&state_dir).unwrap();
+        let cache =
+            SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+        let head_before = cache.get_branch_head(&cfg.virtual_branch).unwrap();
+        let branch_before = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
 
-    let err = mount::finish_json(dest, "new description without login")
-        .await
-        .expect_err("finish should fail auth preflight before mutation");
+        let err = mount::finish_json(dest, "new description without login")
+            .await
+            .expect_err("finish should fail auth preflight before mutation");
 
-    let envelope = output::JsonErrorEnvelope::from_error(&err);
-    assert_eq!(envelope.error.code, "finish_preflight_failed");
-    let finish = envelope.error.finish.expect("finish details");
-    assert_eq!(finish.phase, "preflight");
-    assert_eq!(finish.blocker.as_deref(), Some("auth_missing"));
-    assert_eq!(
-        finish.pending_phases,
-        vec!["description", "commit", "push", "mount_end"]
-    );
-    let expected_login = format!("oak login -r {}", server.uri());
-    assert_eq!(
-        finish.retry_command.as_deref(),
-        Some(expected_login.as_str())
-    );
+        let envelope = output::JsonErrorEnvelope::from_error(&err);
+        assert_eq!(envelope.error.code, "finish_preflight_failed");
+        let finish = envelope.error.finish.expect("finish details");
+        assert_eq!(finish.phase, "preflight");
+        assert_eq!(finish.blocker.as_deref(), Some("auth_missing"));
+        assert_eq!(
+            finish.pending_phases,
+            vec!["description", "commit", "push", "mount_end"]
+        );
+        let expected_login = format!("oak login -r {}", server.uri());
+        assert_eq!(
+            finish.retry_command.as_deref(),
+            Some(expected_login.as_str())
+        );
 
-    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
-    let branch_after = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
-    assert_eq!(branch_after.description, branch_before.description);
-    assert_eq!(
-        cache.get_branch_head(&cfg.virtual_branch).unwrap(),
-        head_before
-    );
-    assert!(
-        mount::state::load_overlay_meta(&state_dir)
-            .unwrap()
-            .dirty
-            .contains_key("README.md"),
-        "dirty overlay must survive auth preflight failure"
-    );
-    assert_eq!(
-        server.received_requests().await.unwrap().len(),
-        0,
-        "auth preflight must fail before contacting the remote"
-    );
+        let cache =
+            SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+        let branch_after = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
+        assert_eq!(branch_after.description, branch_before.description);
+        assert_eq!(
+            cache.get_branch_head(&cfg.virtual_branch).unwrap(),
+            head_before
+        );
+        assert!(
+            mount::state::load_overlay_meta(&state_dir)
+                .unwrap()
+                .dirty
+                .contains_key("README.md"),
+            "dirty overlay must survive auth preflight failure"
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.method.as_str() == "GET"),
+            "no server write may be attempted without credentials (probe {repo_probe_status})"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

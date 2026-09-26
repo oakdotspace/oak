@@ -483,7 +483,27 @@ fn commit_message_flag_explains_branch_descriptions() {
             err.contains("oak desc --file <file>"),
             "stderr should name the branch-description path: {err}"
         );
+        let inline = err.find("oak desc \"").expect("inline desc form first");
+        assert!(
+            inline < err.find("oak desc --file").unwrap(),
+            "inline `oak desc \"...\"` should be suggested before --file: {err}"
+        );
+        assert!(
+            !err.contains("already has a description"),
+            "fresh branch has no description: {err}"
+        );
     }
+
+    assert!(oak(temp.path(), &["desc", "existing narrative"])
+        .status
+        .success());
+    let out = oak(temp.path(), &["commit", "-m", "message"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("This branch already has a description"),
+        "stderr: {}",
+        stderr(&out)
+    );
 
     let log = oak(temp.path(), &["log", "--json"]);
     assert!(log.status.success(), "log failed: {}", stderr(&log));
@@ -493,6 +513,33 @@ fn commit_message_flag_explains_branch_descriptions() {
         commits.as_array().unwrap().len(),
         1,
         "refused commit -m must not create a commit"
+    );
+}
+
+#[test]
+fn desc_warns_on_literal_backslash_n_without_rewriting() {
+    let temp = fixture_repo();
+
+    let out = oak(temp.path(), &["desc", "line one\\nline two"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("literal `\\n`") && err.contains("oak desc --file <file>"),
+        "stderr: {err}"
+    );
+    let status = oak(temp.path(), &["status", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        json["branch_description"], "line one\\nline two",
+        "description must be stored verbatim"
+    );
+
+    let out = oak(temp.path(), &["desc", "line one\nline two"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("literal"),
+        "real newlines must not warn: {}",
+        stderr(&out)
     );
 }
 
