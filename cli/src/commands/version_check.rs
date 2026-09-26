@@ -6,7 +6,8 @@
 //! user actually ran. The network request is only made at most once per
 //! [`CHECK_INTERVAL_SECS`]; in between, the cached timestamp short-circuits it.
 //!
-//! Set `OAK_NO_UPDATE_CHECK` to disable entirely.
+//! Set `OAK_NO_UPDATE_CHECK` to disable entirely. `oak environment --json`
+//! reports the effective state.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,7 +21,10 @@ use crate::output::colors;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How long to wait between network checks (24 hours).
-const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+pub(crate) const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Network timeout for the check (it runs synchronously after the command).
+pub(crate) const TIMEOUT_SECS: u64 = 2;
 
 /// Persisted state at `~/.oak/version_check`. `last_check` is a Unix timestamp
 /// (seconds) of the last *attempt* — written even when the attempt failed, so a
@@ -67,7 +71,7 @@ async fn fetch_latest() -> Option<String> {
     crate::http::ensure_crypto_provider();
     let client = reqwest::Client::builder()
         .user_agent(crate::http::USER_AGENT)
-        .timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(TIMEOUT_SECS))
         // Redirects disabled so `fetch_latest_tag` can read the `Location`
         // header off GitHub's `/releases/latest` 302.
         .redirect(reqwest::redirect::Policy::none())

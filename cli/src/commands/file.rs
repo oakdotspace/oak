@@ -5,7 +5,14 @@ use oak_core::{sqlite::file_inspect::InspectionStatus, OakError, Result, SqliteR
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-pub fn inspect(cwd: &Path, revision: &str, path: &str, max_bytes: u64, json: bool) -> Result<bool> {
+pub fn inspect(
+    cwd: &Path,
+    revision: &str,
+    path: &str,
+    max_bytes: u64,
+    output: Option<&Path>,
+    json: bool,
+) -> Result<bool> {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     if super::mount::mount_dest_for(cwd)?.is_some() {
         return Err(OakError::Unsupported {
@@ -20,8 +27,14 @@ pub fn inspect(cwd: &Path, revision: &str, path: &str, max_bytes: u64, json: boo
             op: "file inspect",
         });
     }
+    let output_path = output
+        .map(|output| prepare_output_path(cwd, &ctx.work_tree, output))
+        .transpose()?;
     let repo = SqliteRepository::open_read_only(&ctx.db_path()?)?;
-    let evidence = repo.inspect_pinned_file(revision, path, max_bytes)?;
+    let (evidence, written) = match output_path.as_deref() {
+        None => (repo.inspect_pinned_file(revision, path, max_bytes)?, None),
+        Some(output_path) => write_verified_output(&repo, revision, path, max_bytes, output_path)?,
+    };
     let verified = evidence.status == InspectionStatus::Verified;
     #[derive(Serialize)]
     struct Output {
@@ -30,8 +43,22 @@ pub fn inspect(cwd: &Path, revision: &str, path: &str, max_bytes: u64, json: boo
         repository_root: PathBuf,
         backend: &'static str,
         evidence: oak_core::sqlite::file_inspect::FileInspection,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<OutputReceipt>,
         recommended_next_commands: Vec<&'static str>,
     }
+    let output_receipt = output_path.map(|path| OutputReceipt {
+        written: written.is_some(),
+        bytes: written,
+        not_written_reason: if written.is_some() {
+            None
+        } else {
+            Some("content was not verified; nothing was created")
+        },
+        path,
+        permissions: "owner_only",
+        represents: "logical_bytes",
+    });
     if json {
         crate::output::print_json(&Output {
             schema_version: 1,
@@ -39,6 +66,7 @@ pub fn inspect(cwd: &Path, revision: &str, path: &str, max_bytes: u64, json: boo
             repository_root: ctx.work_tree,
             backend: "sqlite",
             evidence,
+            output: output_receipt,
             recommended_next_commands: vec!["oak file inspect --help"],
         })?;
     } else {
@@ -51,9 +79,134 @@ pub fn inspect(cwd: &Path, revision: &str, path: &str, max_bytes: u64, json: boo
         if let Some(reason) = evidence.reason {
             crate::output::print_line(&reason);
         }
+        if let Some(receipt) = output_receipt.filter(|receipt| receipt.written) {
+            crate::output::print_line(&format!(
+                "wrote {} verified logical bytes to {}",
+                receipt.bytes.unwrap_or(0),
+                receipt.path.display()
+            ));
+        }
     }
     Ok(verified)
 }
+
+#[derive(Serialize)]
+struct OutputReceipt {
+    path: PathBuf,
+    written: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_written_reason: Option<&'static str>,
+    /// The file is created owner-only (0600 on Unix), never as a symlink or
+    /// with the committed mode; `evidence.mode` records the committed mode.
+    permissions: &'static str,
+    represents: &'static str,
+}
+
+/// Resolve `--output` against the caller's directory and refuse anything
+/// that could clobber or land inside repository metadata. The final create
+/// is still no-clobber, so a path raced into existence is never replaced.
+pub(crate) fn prepare_output_path(cwd: &Path, work_tree: &Path, output: &Path) -> Result<PathBuf> {
+    if output.as_os_str().is_empty() {
+        return Err(OakError::InvalidArgument(
+            "--output must name a new file".into(),
+        ));
+    }
+    let absolute = lexical_absolute(cwd, output);
+    if absolute.file_name().is_none() {
+        return Err(OakError::InvalidArgument(
+            "--output must name a new file".into(),
+        ));
+    }
+    if std::fs::symlink_metadata(&absolute).is_ok() {
+        return Err(OakError::InvalidArgument(format!(
+            "--output {} already exists; refusing to overwrite",
+            absolute.display()
+        )));
+    }
+    let parent = absolute.parent().unwrap_or(Path::new("."));
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
+        OakError::InvalidArgument(format!(
+            "--output parent {} is not an existing directory: {error}",
+            parent.display()
+        ))
+    })?;
+    let metadata = std::fs::canonicalize(work_tree)
+        .unwrap_or_else(|_| work_tree.to_path_buf())
+        .join(".oak");
+    if canonical_parent.starts_with(&metadata) {
+        return Err(OakError::InvalidArgument(
+            "--output must not be inside the repository's .oak metadata directory".into(),
+        ));
+    }
+    Ok(absolute)
+}
+
+/// Join `path` onto `cwd` and resolve `.`/`..` lexically, so the path that
+/// is safety-checked is exactly the path that is written. (`..` above the
+/// root stays at the root.) Symlinked parents are then checked through
+/// `canonicalize` by the callers.
+pub(crate) fn lexical_absolute(cwd: &Path, path: &Path) -> PathBuf {
+    use std::path::Component;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Stage decoded bytes in a private temp file beside `output`, publish it
+/// with a no-clobber rename only when the inspection verified, and discard it
+/// otherwise. Returns the evidence and the published byte count.
+fn write_verified_output(
+    repo: &SqliteRepository,
+    revision: &str,
+    path: &str,
+    max_bytes: u64,
+    output: &Path,
+) -> Result<(oak_core::sqlite::file_inspect::FileInspection, Option<u64>)> {
+    let mut evidence = None;
+    let published = crate::atomic_file::write_atomic_private_noclobber(output, |file| {
+        let mut writer = std::io::BufWriter::new(file);
+        let inspected = repo.inspect_pinned_file_into(revision, path, max_bytes, &mut writer)?;
+        use std::io::Write;
+        writer.flush()?;
+        let verified = inspected.status == InspectionStatus::Verified;
+        let size = inspected.verified_size;
+        evidence = Some(inspected);
+        if verified {
+            Ok(size)
+        } else {
+            Err(OakError::InvalidArgument(UNVERIFIED_SENTINEL.into()))
+        }
+    });
+    match published {
+        Ok(size) => Ok((evidence.expect("inspection ran"), size)),
+        Err(OakError::InvalidArgument(message)) if message == UNVERIFIED_SENTINEL => {
+            Ok((evidence.expect("inspection ran"), None))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+const UNVERIFIED_SENTINEL: &str = "\0oak-file-inspect-unverified";
 
 /// Outcome of one remote file read. Never carries response bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

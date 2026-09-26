@@ -120,6 +120,30 @@ These are interactive without flags and will hang or fail unattended:
 - `OAK_DIFF_TOOL` — replace the interactive diff browser with your own tool
   over two materialized trees. The tool must block until done (the trees are
   temporary), e.g. `OAK_DIFF_TOOL="code --wait --diff"`.
+- `OAK_NO_UPDATE_CHECK` — any value disables the update check. Otherwise, at
+  most once per 24 h and only after a command succeeds without structured
+  output, Oak synchronously asks `https://github.com/<OAK_RELEASE_REPO or
+  oakdotspace/oak>/releases/latest` (2 s timeout) and may print an upgrade
+  hint on stderr. `--json` commands never run it. This is Oak's only
+  background network request.
+- `OAK_PROBE_TIMEOUT_SECS` — per-request bound (1..=300, default 20) for
+  read-only diagnostics (`oak auth status`, `oak repo list`).
+- `OAK_UPLOAD_CONCURRENCY` / `OAK_DOWNLOAD_CONCURRENCY` — chunk transfer
+  concurrency for push / clone and pull.
+- `OAK_ALLOW_PARTIAL_CLONE` — recovery only: skip blobs a broken server failed
+  to ship instead of erroring.
+- `OAK_AUTHOR` — commit author override; `OAK_EMAIL` — `oak feedback` contact.
+- `OAK_VERBOSE` (timings), `OAK_LOG` (tracing filter), `OAK_PROGRESS`
+  (`always`/`never`/auto), `OAK_SPINNER`, `NO_COLOR`, `CLICOLOR_FORCE`, `CI`.
+- `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` (and lowercase
+  forms) are honored by Oak's HTTP client for every remote request.
+- `OAK_SERVE_TOKEN` (`oak serve` token), `OAK_MOUNTS_ROOT`, `OAK_URL` (macOS
+  mounter download base), `OAK_RELEASE_REPO`, `OAK_FEATURES`,
+  `OAK_TRUSTED_REMOTES` (tests).
+
+`oak environment --json` prints this registry from the binary itself, with
+each variable's current state (secrets as presence only) and the update-check
+state — prefer it over this list when versions differ.
 
 ## Paging large diffs
 

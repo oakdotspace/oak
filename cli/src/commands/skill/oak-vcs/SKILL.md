@@ -204,7 +204,8 @@ an absent requested run or a head mismatch fails closed with `6`.)
   refused.
 - [references/json-and-automation.md](references/json-and-automation.md) —
   the machine-readable output contract, `oak agent state`, porcelain output,
-  env vars (`OAK_REMOTE`, `OAK_REPO`, `OAK_DIFF_TOOL`), scripting patterns.
+  env vars (`OAK_REMOTE`, `OAK_API_KEY`, `OAK_NO_UPDATE_CHECK`, ...; `oak environment
+  --json` lists all), scripting patterns.
 - [references/conflicts-and-recovery.md](references/conflicts-and-recovery.md)
   — resolving conflicts, aborting/continuing operations, discarding or
   restoring work, force pull, splitting branches, exporting to git.

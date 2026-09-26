@@ -46,6 +46,37 @@ pub struct FileInspection {
     pub status: InspectionStatus,
     pub reason: Option<String>,
     pub max_bytes: u64,
+    /// SHA-256 of the verified logical bytes (never codec bytes). Present
+    /// only when `status` is `verified`; the Oak identity remains `blob`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    /// How the local store holds this blob — codec and stored byte length.
+    /// Separate from logical identity: `declared_size`/`verified_size` and
+    /// `blob` always describe decoded logical bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageRepresentation>,
+}
+
+/// Local stored representation of one blob, as distinct from its logical
+/// content. `stored_bytes` is the on-disk (possibly compressed) length.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct StorageRepresentation {
+    /// `sqlite_blob_row`, or `implicit_empty` for the canonical empty blob
+    /// that has no stored row.
+    pub representation: &'static str,
+    /// `none` (raw), `zstd`, or `unknown`.
+    pub codec: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec_id: Option<i64>,
+    pub stored_bytes: u64,
+}
+
+/// Result of one streamed, hash-verified blob read.
+#[derive(Debug, Clone)]
+pub(super) struct VerifiedBlob {
+    pub logical_size: u64,
+    pub sha256: String,
+    pub storage: StorageRepresentation,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,12 +86,12 @@ pub struct FileInspectionProofScope {
 }
 
 #[derive(Debug)]
-struct Failure(InspectionStatus, String);
-type Checked<T> = std::result::Result<T, Failure>;
-fn failure(status: InspectionStatus, reason: impl Into<String>) -> Failure {
+pub(super) struct Failure(pub InspectionStatus, pub String);
+pub(super) type Checked<T> = std::result::Result<T, Failure>;
+pub(super) fn failure(status: InspectionStatus, reason: impl Into<String>) -> Failure {
     Failure(status, reason.into())
 }
-fn database(error: rusqlite::Error) -> Failure {
+pub(super) fn database(error: rusqlite::Error) -> Failure {
     use rusqlite::{ffi::ErrorCode, Error};
 
     let malformed = matches!(
@@ -89,10 +120,10 @@ fn database(error: rusqlite::Error) -> Failure {
         error.to_string(),
     )
 }
-fn corrupt(error: impl std::fmt::Display) -> Failure {
+pub(super) fn corrupt(error: impl std::fmt::Display) -> Failure {
     failure(InspectionStatus::Corrupt, error.to_string())
 }
-fn budget(reason: &str) -> Failure {
+pub(super) fn budget(reason: &str) -> Failure {
     failure(InspectionStatus::BudgetExceeded, reason)
 }
 
@@ -106,6 +137,21 @@ impl SqliteRepository {
         revision: &str,
         path: &str,
         max_bytes: u64,
+    ) -> Result<FileInspection> {
+        self.inspect_pinned_file_into(revision, path, max_bytes, &mut std::io::sink())
+    }
+
+    /// [`Self::inspect_pinned_file`], streaming the decoded logical bytes
+    /// into `sink` as they are hashed. The sink sees unverified bytes: a
+    /// caller must discard them unless the returned status is `verified`
+    /// (see `oak file inspect --output`, which stages into a temp file and
+    /// publishes only after verification).
+    pub fn inspect_pinned_file_into(
+        &self,
+        revision: &str,
+        path: &str,
+        max_bytes: u64,
+        sink: &mut dyn std::io::Write,
     ) -> Result<FileInspection> {
         if max_bytes == 0 || max_bytes > MAX_FILE_INSPECTION_BYTES {
             return Err(OakError::InvalidArgument(
@@ -128,20 +174,9 @@ impl SqliteRepository {
                 "PATH exceeds the 128-component inspection budget".into(),
             ));
         }
-        if revision != "HEAD" && (revision.len() != 64 || Hash::from_hex(revision).is_err()) {
-            return Err(OakError::InvalidArgument(
-                "--at requires HEAD or a full 64-character hexadecimal commit hash".into(),
-            ));
-        }
+        validate_revision(revision)?;
         let conn = self.conn.lock().unwrap();
-        if !conn
-            .is_readonly(DatabaseName::Main)
-            .map_err(|e| OakError::Database(e.to_string()))?
-        {
-            return Err(OakError::InvalidArgument(
-                "file inspection requires open_read_only".into(),
-            ));
-        }
+        require_read_only(&conn, "file inspection")?;
         let mut evidence = FileInspection {
             requested_revision: revision.into(),
             commit: None,
@@ -161,8 +196,10 @@ impl SqliteRepository {
             status: InspectionStatus::Verified,
             reason: None,
             max_bytes,
+            content_sha256: None,
+            storage: None,
         };
-        if let Err(Failure(status, reason)) = inspect(&conn, &mut evidence) {
+        if let Err(Failure(status, reason)) = inspect(&conn, &mut evidence, sink) {
             evidence.status = status;
             evidence.reason = Some(reason);
         }
@@ -170,7 +207,32 @@ impl SqliteRepository {
     }
 }
 
-fn inspect(conn: &Connection, out: &mut FileInspection) -> Checked<()> {
+/// Refuse a writable connection: pinned inspections rely on the deferred
+/// read transaction `open_read_only` starts, so every read shares a snapshot.
+pub(super) fn require_read_only(conn: &Connection, what: &str) -> Result<()> {
+    if !conn
+        .is_readonly(DatabaseName::Main)
+        .map_err(|e| OakError::Database(e.to_string()))?
+    {
+        return Err(OakError::InvalidArgument(format!(
+            "{what} requires open_read_only"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the `--at` form shared by pinned inspections.
+pub(super) fn validate_revision(revision: &str) -> Result<()> {
+    if revision != "HEAD" && (revision.len() != 64 || Hash::from_hex(revision).is_err()) {
+        return Err(OakError::InvalidArgument(
+            "--at requires HEAD or a full 64-character hexadecimal commit hash".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Schema/hash-format preconditions shared by pinned object inspections.
+pub(super) fn check_inspectable_schema(conn: &Connection) -> Checked<()> {
     for (table, column) in [("blobs", "codec"), ("trees", "content")] {
         let exists: bool = conn
             .query_row(
@@ -193,6 +255,15 @@ fn inspect(conn: &Connection, out: &mut FileInspection) -> Checked<()> {
             "repository hash format is unsupported by V1 file inspection",
         ));
     }
+    Ok(())
+}
+
+fn inspect(
+    conn: &Connection,
+    out: &mut FileInspection,
+    sink: &mut dyn std::io::Write,
+) -> Checked<()> {
+    check_inspectable_schema(conn)?;
     let revision = resolve_revision(conn, &out.requested_revision)?;
     let hash = Hash::from_hex(&revision).map_err(corrupt)?;
     out.commit = Some(hash.to_string());
@@ -221,7 +292,17 @@ fn inspect(conn: &Connection, out: &mut FileInspection) -> Checked<()> {
             }
             out.blob = Some(entry.hash.to_string());
             out.mode = Some(entry.mode);
-            return verify_blob(conn, &entry.hash, out);
+            let verified = verify_blob_into(
+                conn,
+                &entry.hash,
+                out.max_bytes,
+                &mut out.declared_size,
+                sink,
+            )?;
+            out.verified_size = Some(verified.logical_size);
+            out.content_sha256 = Some(verified.sha256);
+            out.storage = Some(verified.storage);
+            return Ok(());
         }
         if entry.kind != TreeEntryKind::Tree {
             return Err(failure(
@@ -236,7 +317,7 @@ fn inspect(conn: &Connection, out: &mut FileInspection) -> Checked<()> {
 
 /// Resolve HEAD with the same attached/detached semantics as status, commit,
 /// and `oak hash`, while keeping every ref read in this inspection snapshot.
-fn resolve_revision(conn: &Connection, requested: &str) -> Checked<String> {
+pub(super) fn resolve_revision(conn: &Connection, requested: &str) -> Checked<String> {
     if requested != "HEAD" {
         return Ok(requested.to_string());
     }
@@ -269,7 +350,11 @@ fn resolve_revision(conn: &Connection, requested: &str) -> Checked<String> {
     Ok(resolved)
 }
 
-fn bounded_metadata_text(conn: &Connection, key: &str, label: &str) -> Checked<Option<String>> {
+pub(super) fn bounded_metadata_text(
+    conn: &Connection,
+    key: &str,
+    label: &str,
+) -> Checked<Option<String>> {
     bounded_text(
         conn,
         "SELECT length(CAST(value AS BLOB)), \
@@ -280,7 +365,7 @@ fn bounded_metadata_text(conn: &Connection, key: &str, label: &str) -> Checked<O
     )
 }
 
-fn bounded_branch_head(conn: &Connection, branch: &str) -> Checked<Option<String>> {
+pub(super) fn bounded_branch_head(conn: &Connection, branch: &str) -> Checked<Option<String>> {
     bounded_text(
         conn,
         "SELECT length(CAST(head_hash AS BLOB)), \
@@ -291,7 +376,7 @@ fn bounded_branch_head(conn: &Connection, branch: &str) -> Checked<Option<String
     )
 }
 
-fn bounded_parent_branch(conn: &Connection, branch: &str) -> Checked<Option<String>> {
+pub(super) fn bounded_parent_branch(conn: &Connection, branch: &str) -> Checked<Option<String>> {
     bounded_text(
         conn,
         "SELECT coalesce(length(CAST(parent_branch AS BLOB)),0), \
@@ -323,7 +408,7 @@ fn bounded_text(
     }
 }
 
-fn verified_commit_root(conn: &Connection, hash: &Hash) -> Checked<Hash> {
+pub(super) fn verified_commit_root(conn: &Connection, hash: &Hash) -> Checked<Hash> {
     let length: Option<i64> = conn.query_row(
         "SELECT length(CAST(branch_name AS BLOB))+coalesce(length(CAST(parent_hash AS BLOB)),0)+coalesce(length(CAST(merge_parent_hash AS BLOB)),0)+length(CAST(manifest_hash AS BLOB))+length(CAST(author AS BLOB))+coalesce(length(CAST(message AS BLOB)),0)+length(CAST(timestamp AS BLOB)) FROM commits WHERE hash=?1", [hash.as_str()], |r| r.get(0)
     ).optional().map_err(database)?;
@@ -440,7 +525,7 @@ fn decode_error(error: std::io::Error) -> Failure {
     }
 }
 
-fn verified_tree(conn: &Connection, hash: &Hash, remaining: &mut u64) -> Checked<Tree> {
+pub(super) fn verified_tree(conn: &Connection, hash: &Hash, remaining: &mut u64) -> Checked<Tree> {
     if hash == &Tree::empty_hash() {
         return Ok(Tree::empty());
     }
@@ -535,7 +620,18 @@ fn verified_tree(conn: &Connection, hash: &Hash, remaining: &mut u64) -> Checked
     Ok(tree)
 }
 
-fn verify_blob(conn: &Connection, hash: &Hash, out: &mut FileInspection) -> Checked<()> {
+/// Stream one blob's decoded logical bytes into `sink` while hashing them.
+/// Verified only when the byte count equals the declared size and the BLAKE3
+/// digest equals `hash`; the sink may already hold bytes on failure.
+pub(super) fn verify_blob_into(
+    conn: &Connection,
+    hash: &Hash,
+    max_bytes: u64,
+    declared_size: &mut Option<u64>,
+    sink: &mut dyn std::io::Write,
+) -> Checked<VerifiedBlob> {
+    use sha2::Digest;
+
     let row = conn
         .query_row(
             "SELECT rowid,size,codec,length(content) FROM blobs WHERE hash=?1",
@@ -553,9 +649,17 @@ fn verify_blob(conn: &Connection, hash: &Hash, out: &mut FileInspection) -> Chec
         .map_err(database)?;
     let Some((rowid, size, codec, stored)) = row else {
         if hash == &hash_bytes(&[]) {
-            out.declared_size = Some(0);
-            out.verified_size = Some(0);
-            return Ok(());
+            *declared_size = Some(0);
+            return Ok(VerifiedBlob {
+                logical_size: 0,
+                sha256: hex_lower(&sha2::Sha256::digest([])),
+                storage: StorageRepresentation {
+                    representation: "implicit_empty",
+                    codec: "none",
+                    codec_id: None,
+                    stored_bytes: 0,
+                },
+            });
         }
         return Err(failure(
             InspectionStatus::ObjectMissing,
@@ -563,32 +667,50 @@ fn verify_blob(conn: &Connection, hash: &Hash, out: &mut FileInspection) -> Chec
         ));
     };
     let size = u64::try_from(size).map_err(corrupt)?;
-    out.declared_size = Some(size);
-    if size > out.max_bytes || stored > out.max_bytes + 1024 * 1024 {
+    *declared_size = Some(size);
+    if size > max_bytes || stored > max_bytes + 1024 * 1024 {
         return Err(budget(
             "blob exceeds logical or stored-byte verification budget",
         ));
     }
+    let storage = StorageRepresentation {
+        representation: "sqlite_blob_row",
+        codec: match codec {
+            0 => "none",
+            1 => "zstd",
+            _ => "unknown",
+        },
+        codec_id: Some(codec),
+        stored_bytes: stored,
+    };
     let blob = conn
         .blob_open(DatabaseName::Main, "blobs", "content", rowid, true)
         .map_err(database)?;
     let mut reader = decode_reader(blob, codec)?;
     let mut digest = blake3::Hasher::new();
+    let mut sha = sha2::Sha256::new();
     let mut count = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let wanted = buffer.len().min((out.max_bytes - count + 1) as usize);
+        let wanted = buffer.len().min((max_bytes - count + 1) as usize);
         let n = reader.read(&mut buffer[..wanted])?;
         if n == 0 {
             break;
         }
         count += n as u64;
-        if count > out.max_bytes {
+        if count > max_bytes {
             return Err(budget(
                 "decoded blob exceeds logical-byte verification budget",
             ));
         }
         digest.update(&buffer[..n]);
+        sha.update(&buffer[..n]);
+        sink.write_all(&buffer[..n]).map_err(|error| {
+            failure(
+                InspectionStatus::Unavailable,
+                format!("output write failed: {error}"),
+            )
+        })?;
     }
     if count != size {
         return Err(corrupt(format!(
@@ -600,8 +722,20 @@ fn verify_blob(conn: &Connection, hash: &Hash, out: &mut FileInspection) -> Chec
             "blob {hash} logical content hash mismatch"
         )));
     }
-    out.verified_size = Some(count);
-    Ok(())
+    Ok(VerifiedBlob {
+        logical_size: count,
+        sha256: hex_lower(&sha.finalize()),
+        storage,
+    })
+}
+
+pub(super) fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 #[cfg(test)]

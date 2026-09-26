@@ -511,7 +511,7 @@ enum Commands {
 
         /// Optional shared bearer token required on every request. When unset,
         /// the server is open only on loopback.
-        #[arg(long, env = "OAK_SERVE_TOKEN")]
+        #[arg(long, env = "OAK_SERVE_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
 
@@ -644,6 +644,12 @@ enum Commands {
         /// Emit one bounded machine-readable acquisition receipt on success
         #[arg(long)]
         json: bool,
+
+        /// Read-only acquisition: land on a detached HEAD at the default
+        /// branch's head instead of creating a personal branch. `oak commit`
+        /// refuses until you run `oak switch -c`.
+        #[arg(long, conflicts_with_all = ["branch", "expected_head"])]
+        detached: bool,
     },
 
     /// Diagnose remote repository content from reachable commits to bytes.
@@ -687,6 +693,27 @@ enum Commands {
     File {
         #[command(subcommand)]
         action: FileCommands,
+    },
+
+    /// Inspect local refs from one pinned snapshot (read-only)
+    Refs {
+        #[command(subcommand)]
+        action: RefsCommands,
+    },
+
+    /// Inspect one pinned commit's whole tree (read-only, bounded)
+    Tree {
+        #[command(subcommand)]
+        action: TreeCommands,
+    },
+
+    /// List the environment variables Oak itself reads plus known
+    /// dependency-honored ones (proxies, HOME, TMPDIR), their effective values
+    /// (secrets as presence only), and background network behaviour
+    #[command(alias = "env")]
+    Environment {
+        #[arg(long)]
+        json: bool,
     },
 
     /// Capture immutable local objects for uncommitted changes without committing
@@ -762,7 +789,8 @@ enum Commands {
         dest: Option<PathBuf>,
     },
 
-    /// Export this oak repository's history into a fresh git repository.
+    /// Export this oak repository's history into a fresh git repository
+    /// (or, with --tree-only --at HASH, materialize one verified tree).
     ///
     /// Replays the current branch's linear ancestry as git commits, preserving
     /// original author + timestamp. Useful as the documented escape hatch:
@@ -782,8 +810,34 @@ enum Commands {
         git_branch: Option<String>,
 
         /// Write into the destination even if it already contains files.
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "tree_only")]
         force: bool,
+
+        /// Materialize exactly one pinned tree (no history replay, no git):
+        /// every file is hash-verified before the staged directory is renamed
+        /// into DEST. DEST must be absent or an empty directory. Requires --at.
+        #[arg(long, requires = "at", conflicts_with_all = ["branch", "git_branch"])]
+        tree_only: bool,
+
+        /// Commit to materialize with --tree-only: HEAD or a full 64-character hash
+        #[arg(long, requires = "tree_only")]
+        at: Option<String>,
+
+        /// --tree-only: maximum files before refusing (nothing is written)
+        #[arg(long, requires = "tree_only",
+              default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_FILES,
+              value_parser = clap::value_parser!(u64).range(1..=10_000_000))]
+        max_files: u64,
+
+        /// --tree-only: maximum total logical bytes before refusing
+        #[arg(long, requires = "tree_only",
+              default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_BYTES,
+              value_parser = clap::value_parser!(u64).range(0..=1_099_511_627_776))]
+        max_bytes: u64,
+
+        /// --tree-only: emit one machine-readable export receipt
+        #[arg(long, requires = "tree_only")]
+        json: bool,
     },
 
     /// Upgrade oak to the latest version (from GitHub Releases)
@@ -1053,6 +1107,49 @@ enum FileCommands {
         /// Local refs never change.
         #[arg(long)]
         remote: bool,
+        /// Also write the verified logical bytes to this NEW file (owner-only
+        /// permissions). Bytes are staged beside it and published with a
+        /// no-clobber rename only after hash verification; an existing path
+        /// is never overwritten and nothing is created on failure.
+        #[arg(long, value_name = "FILE", conflicts_with = "remote")]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RefsCommands {
+    /// Read current branch, branch heads, parent inheritance, legacy HEAD
+    /// and the effective HEAD from ONE pinned local SQLite snapshot, and
+    /// flag any disagreement between them. Read-only; no network.
+    Inspect {
+        /// List at most this many branches (sorted by name)
+        #[arg(long, default_value_t = oak_core::sqlite::refs_inspect::DEFAULT_REFS_MAX_BRANCHES,
+              value_parser = clap::value_parser!(u64).range(1..=100_000))]
+        max_branches: u64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TreeCommands {
+    /// Verify and list one pinned commit's complete path set: modes, logical
+    /// sizes, BLAKE3 blob ids and SHA-256 of verified bytes. Bounded; a
+    /// budget stop is reported as explicit truncation. Local only.
+    Inspect {
+        /// HEAD or a full 64-character commit hash (resolved once)
+        #[arg(long)]
+        at: String,
+        /// Maximum files to list before truncating
+        #[arg(long, default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_FILES,
+              value_parser = clap::value_parser!(u64).range(1..=10_000_000))]
+        max_files: u64,
+        /// Maximum total logical bytes to verify before truncating
+        #[arg(long, default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_BYTES,
+              value_parser = clap::value_parser!(u64).range(0..=1_099_511_627_776))]
+        max_bytes: u64,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2131,6 +2228,14 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::File {
             action: FileCommands::Inspect { json, .. },
         } => *json,
+        Commands::Refs {
+            action: RefsCommands::Inspect { json, .. },
+        }
+        | Commands::Tree {
+            action: TreeCommands::Inspect { json, .. },
+        }
+        | Commands::Environment { json }
+        | Commands::Export { json, .. } => *json,
         Commands::Space {
             action: SpaceCommands::Inventory { json, .. } | SpaceCommands::Repos { json, .. },
         } => *json,
@@ -2223,7 +2328,15 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         ),
         Commands::File {
             action: FileCommands::Inspect { json: true, .. },
-        } => true,
+        }
+        | Commands::Refs {
+            action: RefsCommands::Inspect { json: true, .. },
+        }
+        | Commands::Tree {
+            action: TreeCommands::Inspect { json: true, .. },
+        }
+        | Commands::Environment { json: true }
+        | Commands::Export { json: true, .. } => true,
         Commands::Space {
             action:
                 SpaceCommands::Inventory { json: true, .. } | SpaceCommands::Repos { json: true, .. },
@@ -2632,6 +2745,9 @@ fn main() {
         Commands::Upgrade { .. }
             | Commands::Completions { .. }
             | Commands::File { .. }
+            | Commands::Refs { .. }
+            | Commands::Tree { .. }
+            | Commands::Environment { .. }
             | Commands::Change { .. }
             | Commands::Branch {
                 action: Some(BranchCommands::Train { .. }),
@@ -3638,6 +3754,7 @@ fn main() {
             allow_legacy_scope,
             paths,
             json,
+            detached,
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
             full: _,
@@ -3675,9 +3792,9 @@ fn main() {
                                 "Destination is ignored when using the interactive clone picker",
                             );
                         }
-                        if json {
+                        if json || detached {
                             Err(oak_core::OakError::InvalidArgument(
-                                "clone --json requires ORG/REPO; the interactive picker is not a machine-readable acquisition target"
+                                "clone --json/--detached requires ORG/REPO; the interactive picker is not a machine-readable acquisition target"
                                     .to_string(),
                             ))
                         } else {
@@ -3701,9 +3818,9 @@ fn main() {
                             Err(oak_core::OakError::InvalidArgument(
                                 "clone --json is only supported for Oak repositories".to_string(),
                             ))
-                        } else if branch.is_some() {
+                        } else if branch.is_some() || detached {
                             Err(oak_core::OakError::Io(std::io::Error::other(
-                                "clone --branch is only supported for Oak repositories",
+                                "clone --branch/--detached is only supported for Oak repositories",
                             )))
                         } else {
                             commands::git_clone::run(&name, dest, &cwd)
@@ -3736,6 +3853,7 @@ fn main() {
                                     allow_unverified_budget: allow_unverified_integrity,
                                 },
                                 json,
+                                detached,
                             ),
                         ) {
                             Ok(()) => Ok(()),
@@ -3790,18 +3908,51 @@ fn main() {
                     max_bytes,
                     json,
                     remote,
+                    output: output_file,
                 },
         } => match if remote {
             rt.block_on(commands::file::inspect_remote(
                 &cwd, &at, &path, max_bytes, json,
             ))
         } else {
-            commands::file::inspect(&cwd, &at, &path, max_bytes, json)
+            commands::file::inspect(&cwd, &at, &path, max_bytes, output_file.as_deref(), json)
         } {
             Ok(true) => Ok(()),
             Ok(false) => output::exit_process(1),
             Err(error) => Err(error),
         },
+
+        Commands::Refs {
+            action: RefsCommands::Inspect { max_branches, json },
+        } => match commands::refs::inspect(&cwd, max_branches, json) {
+            Ok(true) => Ok(()),
+            Ok(false) => output::exit_process(1),
+            Err(error) => Err(error),
+        },
+
+        Commands::Tree {
+            action:
+                TreeCommands::Inspect {
+                    at,
+                    max_files,
+                    max_bytes,
+                    json,
+                },
+        } => match commands::tree::inspect(
+            &cwd,
+            &at,
+            oak_core::sqlite::tree_inspect::TreeInspectionLimits {
+                max_files,
+                max_bytes,
+            },
+            json,
+        ) {
+            Ok(true) => Ok(()),
+            Ok(false) => output::exit_process(1),
+            Err(error) => Err(error),
+        },
+
+        Commands::Environment { json } => commands::environment::run(json),
 
         Commands::Change { action } => match action {
             ChangeCommands::Capture { paths, json } => {
@@ -4011,9 +4162,28 @@ fn main() {
 
         Commands::Export {
             dest,
+            tree_only: true,
+            at,
+            max_files,
+            max_bytes,
+            json,
+            ..
+        } => commands::tree::export(
+            &cwd,
+            at.as_deref().unwrap_or("HEAD"),
+            &dest,
+            oak_core::sqlite::tree_inspect::TreeInspectionLimits {
+                max_files,
+                max_bytes,
+            },
+            json,
+        ),
+        Commands::Export {
+            dest,
             branch,
             git_branch,
             force,
+            ..
         } => commands::export::run(&cwd, &dest, branch.as_deref(), git_branch.as_deref(), force),
 
         Commands::Upgrade { force, canary } => rt.block_on(commands::upgrade::run(force, canary)),
@@ -4692,7 +4862,7 @@ fn print_help() {
     print_cmd("init", "[PATH]", "Initialize a repository", GREEN);
     print_cmd(
         "clone",
-        "[ORG/REPO] [--branch NAME [--expected-head FULL]] [--path PREFIX] [--shallow] [--allow-unverified-integrity] [--allow-legacy-scope]",
+        "[ORG/REPO] [--branch NAME [--expected-head FULL] | --detached] [--path PREFIX] [--shallow] [--allow-unverified-integrity] [--allow-legacy-scope]",
         "Clone a repo, or pick one",
         GREEN,
     );
@@ -4753,8 +4923,20 @@ fn print_help() {
     print_cmd("hash", "", "Print the current HEAD commit hash", CYAN);
     print_cmd(
         "file",
-        "inspect --at HEAD|HASH --json PATH",
+        "inspect --at HEAD|HASH --json PATH [--output FILE]",
         "Verify bounded local committed-file evidence",
+        CYAN,
+    );
+    print_cmd(
+        "tree",
+        "inspect --at HEAD|HASH --json [--max-files N --max-bytes B]",
+        "List a pinned tree's paths, modes, sizes, SHA-256",
+        CYAN,
+    );
+    print_cmd(
+        "refs",
+        "inspect [--json]",
+        "Local refs from one snapshot, disagreements flagged",
         CYAN,
     );
 
@@ -4903,8 +5085,14 @@ fn print_help() {
     print_group("More", WHITE);
     print_cmd(
         "export",
-        "DEST",
-        "Replay history into a fresh git repo",
+        "DEST | --tree-only --at HASH DEST",
+        "Replay history into git, or materialize one verified tree",
+        WHITE,
+    );
+    print_cmd(
+        "environment",
+        "[--json]",
+        "Env vars Oak reads and background network behaviour",
         WHITE,
     );
     print_cmd("archive", "[-o OUTPUT]", "Create a zip archive", WHITE);

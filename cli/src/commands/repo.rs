@@ -555,6 +555,7 @@ pub async fn clone_repo_sparse_on_branch_with_policy(
         expected_head,
         integrity_policy,
         false,
+        false,
     )
     .await
 }
@@ -570,7 +571,13 @@ pub async fn clone_repo_sparse_on_branch_with_policy_and_output(
     expected_head: Option<&str>,
     integrity_policy: super::integrity::CloneIntegrityPolicy,
     json: bool,
+    detached: bool,
 ) -> Result<()> {
+    if detached && branch.is_some() {
+        return Err(OakError::InvalidArgument(
+            "clone --detached cannot be combined with --branch".to_string(),
+        ));
+    }
     // `--branch` means "switch to this working branch after clone". Main is
     // intentionally server-only, so reject it before credentials, network,
     // destination creation, or personal-branch initialization can happen.
@@ -597,6 +604,7 @@ pub async fn clone_repo_sparse_on_branch_with_policy_and_output(
         integrity_policy,
         auth_token: super::integrity::effective_token(remote),
         json,
+        detached,
     };
     match get_single_repo(remote, &owner, &name, dest, options.clone()).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
@@ -620,6 +628,8 @@ struct CloneOptions<'a> {
     /// persisted metadata for the entire clone attempt.
     auth_token: Option<String>,
     json: bool,
+    /// fb-68: land on a detached HEAD (no personal branch is created).
+    detached: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -714,7 +724,9 @@ struct CloneReceiptRepository<'a> {
 
 #[derive(Debug, Serialize)]
 struct CloneReceiptResult {
-    local_branch: String,
+    /// `null` for `--detached` (no branch was created; HEAD is detached).
+    local_branch: Option<String>,
+    detached: bool,
     head: Option<Hash>,
     manifest: Option<Hash>,
     acquisition_profile: &'static str,
@@ -1038,6 +1050,7 @@ async fn get_single_repo(
         integrity_policy,
         auth_token,
         json,
+        detached,
     } = options;
     let client = crate::http::api_client();
 
@@ -1498,6 +1511,10 @@ async fn get_single_repo(
         };
         repo.set_current_branch(branch).inspect_err(|_| cleanup())?;
         head
+    } else if detached {
+        let head = detached_clone_head(&repo).inspect_err(|_| cleanup())?;
+        repo.set_current_branch("").inspect_err(|_| cleanup())?;
+        Some(head)
     } else {
         let chosen_name = super::init::default_local_branch_name();
         let branch = prepare_personal_branch(&repo, &chosen_name).inspect_err(|_| {
@@ -1523,9 +1540,12 @@ async fn get_single_repo(
     fs::remove_file(&clone_marker).inspect_err(|_| cleanup())?;
     destination_guard.disarm();
 
-    let active = repo
-        .get_current_branch_name()?
-        .ok_or_else(|| OakError::Server("clone completed without a current branch".to_string()))?;
+    let active = repo.get_current_branch_name()?;
+    if active.is_none() && !detached {
+        return Err(OakError::Server(
+            "clone completed without a current branch".to_string(),
+        ));
+    }
     if json {
         let mut pull_response_body_bytes_observed = pull_response_body_bytes;
         let mut pull_phase_counters_complete = !legacy_additional_fetch_unmeasured;
@@ -1677,6 +1697,7 @@ async fn get_single_repo(
             },
             result: CloneReceiptResult {
                 local_branch: active,
+                detached,
                 head,
                 manifest,
                 acquisition_profile,
@@ -1712,12 +1733,17 @@ async fn get_single_repo(
             commit_count,
             repo_dir.display(),
         ));
-        output::item(&format!(
-            "Working on branch {}{}{}",
-            output::colors::CYAN,
-            active,
-            output::colors::RESET,
-        ));
+        match active {
+            Some(active) => output::item(&format!(
+                "Working on branch {}{}{}",
+                output::colors::CYAN,
+                active,
+                output::colors::RESET,
+            )),
+            None => output::item(
+                "HEAD is detached at the default branch's head (read-only); run `oak switch -c` before committing",
+            ),
+        }
         if shallow {
             output::item("Shallow clone (recent history only) — re-run without `--shallow` for the complete history");
         }
@@ -1770,6 +1796,23 @@ pub fn prepare_personal_branch(repo: &SqliteRepository, proposed_name: &str) -> 
     }
     repo.set_current_branch(&name)?;
     Ok(name)
+}
+
+/// The commit a `--detached` clone lands on: main's head, else (like
+/// `prepare_personal_branch`) the first open branch with a head.
+fn detached_clone_head(repo: &SqliteRepository) -> Result<Hash> {
+    if let Some(head) = repo.get_branch_head("main")? {
+        return Ok(head);
+    }
+    repo.list_branches()?
+        .into_iter()
+        .filter(|b| b.status == BranchStatus::Open)
+        .find_map(|b| repo.get_branch_head(&b.name).ok().flatten())
+        .ok_or_else(|| {
+            OakError::InvalidArgument(
+                "clone --detached needs a commit to detach at; the repository has none".to_string(),
+            )
+        })
 }
 
 fn regenerate_personal_branch_name(proposed_name: &str) -> String {

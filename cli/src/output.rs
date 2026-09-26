@@ -763,6 +763,16 @@ impl JsonErrorEnvelope {
             oak_core::OakError::ChangeCaptureScopeExcluded { .. } => {
                 ("capture_scope_excluded", Vec::new(), None, None)
             }
+            oak_core::OakError::InvalidArgument(message)
+                if message.starts_with(crate::commands::commit::DETACHED_HEAD_COMMIT_REFUSAL) =>
+            {
+                (
+                    "invalid_argument",
+                    vec!["oak switch -c <name>".to_string()],
+                    None,
+                    None,
+                )
+            }
             oak_core::OakError::InvalidArgument(_) | oak_core::OakError::InvalidPath(_) => {
                 ("invalid_argument", Vec::new(), None, None)
             }

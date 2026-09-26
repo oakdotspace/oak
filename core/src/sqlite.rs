@@ -1,5 +1,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 pub mod file_inspect;
+pub mod refs_inspect;
+pub mod tree_inspect;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

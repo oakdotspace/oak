@@ -10,7 +10,8 @@ Compiled from `oak <command> --help` (v0.101). Global: `oak [--verbose] <command
 - [Branches](#branches): branch, switch, desc, finish, close, split, merge
 - [Sync](#sync): push, pull, fetch
 - [Sparse checkouts](#sparse-checkouts)
-- [More](#more): export, archive, open, feedback, completions, upgrade
+- [More](#more): export, archive, open, feedback, environment, completions, upgrade
+- [Pinned local file evidence](#pinned-local-file-evidence): file inspect, tree inspect, refs inspect
 
 ## Pinned local file evidence
 
@@ -41,7 +42,41 @@ ancestor-closure, and remote-durability exclusions for machine consumers.
 `object_missing`, `corrupt`, `budget_exceeded`, `unsupported` and `unavailable`
 (e.g. database I/O). Only verified exits 0; reported non-verified evidence exits
 1. Usage/backend/open errors use the standard JSON error envelope/exit contract.
-No file content is emitted or exported.
+No file content is emitted unless `--output` is given.
+
+Verified evidence also carries `content_sha256` (SHA-256 of the logical bytes)
+and a separate `storage` object describing the local stored representation
+(`representation`, `codec`: `none`/`zstd`/`unknown`, `stored_bytes`). Sizes and
+`blob` always describe decoded logical bytes, never codec bytes.
+
+`--output FILE` also writes the verified logical bytes to a NEW file (owner-only
+permissions). Bytes are staged in a private temp file beside it and published
+with a no-clobber rename only after hash verification; `..` is resolved
+lexically against the current directory, and an existing path or a path inside
+`.oak` is refused, and nothing is created when the
+file does not verify. The JSON `output` object reports `written` and `bytes`.
+
+### oak tree inspect --at HEAD|FULL_HASH --json [--max-files N] [--max-bytes B]
+
+List one pinned commit's complete path set from the local SQLite snapshot:
+per file `path`, `mode`, `blob`, logical `size`, `sha256` and `status`. Every
+tree is canonical-hash-verified and every listed file's bytes are verified
+against the blob hash. Budgets (default 100000 files / 1 GiB of logical bytes)
+stop the listing at an explicit point: `truncated: true` plus
+`truncation.limit` and `truncation.next_path`, and a larger-budget command in
+`recommended_next_commands`. `complete: true` (exit 0) only when every path was
+listed and verified; missing objects stay listed with their own status.
+
+### oak refs inspect [--json] [--max-branches N]
+
+Every local ref from ONE pinned SQLite read transaction: `current_branch`,
+`attached`, legacy `metadata.head`, every branch's own head, parent
+inheritance (`effective_head`, `inherited_from`) and the effective HEAD with
+its `source` (`current_branch_head`, `parent_inheritance`,
+`detached_legacy_head`, `absent`). `disagreements[]` flags e.g.
+`legacy_head_differs`, `head_commit_missing`, `parent_cycle`,
+`dangling_parent`, `current_branch_unknown`. Exit 0 only when `consistent`.
+Read-only; no network.
 
 ### oak file inspect --remote --at BRANCH|FULL_HASH PATH [--json] [--max-bytes N]
 
@@ -174,6 +209,9 @@ the repo opens an interactive picker — always pass it when unattended.
   chunks, and names transport/disk facts that remain unknown. Legacy fallback
   phases are listed separately, and initial-pull versus final selected-head
   snapshot binding is explicit; no credential value is emitted.
+- `--detached` — read-only acquisition: land on a detached HEAD at the default
+  branch's head without creating a personal branch (`result.local_branch:
+  null`, `result.detached: true`). `oak commit` refuses until `oak switch -c`.
 - `-r, --remote URL` — server URL
 
 ### oak login / logout / whoami [-r URL]
@@ -416,6 +454,28 @@ to a full checkout (`oak pull` hydrates never-downloaded files).
 ### oak export DEST [-b BRANCH] [--git-branch NAME] [-f]
 Replay the branch's linear history into a fresh **git** repo, preserving
 author + timestamp. The documented escape hatch off Oak.
+
+### oak export --tree-only --at HEAD|FULL_HASH DEST [--json] [--max-files N] [--max-bytes B]
+Materialize exactly one pinned tree — no history replay, no git, no `.oak`.
+DEST must be absent or an empty directory. Files are hash-verified and written
+to a private staging directory beside DEST (symlinks last; case/Unicode path
+collisions abort), which is renamed into place only when the whole tree
+verified within budget; otherwise nothing is published and the command exits 1
+(`materialized: false`, with the status/truncation that stopped it). Files are
+streamed (memory stays flat regardless of file size), and durability comes from
+one barrier before the rename (`durability: "synced_before_publish"` on Linux
+and macOS, `not_synced` elsewhere) rather than a flush per file. A staging
+directory `.<DEST>.oak-export-<pid>-XXXX` left by an interrupted export is
+removed by the next export to the same DEST once its process is gone
+(`stale_staging_removed`).
+
+### oak environment [--json]  (alias: oak env)
+Every environment variable Oak itself reads plus the known dependency-honored
+ones (`read_by: "dependency"`: `HTTP(S)_PROXY`, `ALL_PROXY`, `NO_PROXY` and
+lowercase forms, `HOME`, `TMPDIR`), whether each is set, and its effective
+value (secrets such as `OAK_API_KEY` as presence only; URLs and URL lists with
+userinfo/query stripped), plus background network behaviour: the once-per-24h update check
+(endpoint, 2 s timeout, when it is skipped, last check). Local only.
 
 ### oak archive [-o OUTPUT]
 Zip archive of the tree.

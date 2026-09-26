@@ -945,9 +945,14 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     output::vlog("commit: opened repo + acquired workdir lock");
 
     // Get branch name from DB / git HEAD
-    let branch_name = repo
-        .get_current_branch_name()?
-        .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
+    // A detached HEAD (`oak switch --detach`, `oak clone --detached`) has no
+    // branch to advance; name the exact way forward instead of a bare
+    // "branch not found".
+    let branch_name = repo.get_current_branch_name()?.ok_or_else(|| {
+        OakError::InvalidArgument(format!(
+            "{DETACHED_HEAD_COMMIT_REFUSAL} Create a branch first: oak switch -c <name> (it starts from the latest main and keeps your uncommitted edits)"
+        ))
+    })?;
 
     // Verify the branch exists and is open. On the git backend `get_branch` always
     // returns Open (no metadata sidecar yet) so this never trips there.
@@ -1783,6 +1788,11 @@ pub(crate) fn compute_changes_for_status_with_ephemeral(
 ) -> Result<StatusChangesWithBlobs> {
     compute_changes_inner(repo, work_tree, false)
 }
+
+/// Prefix of the detached-HEAD commit refusal; the JSON error envelope keys
+/// its `recommended_next_commands` on it.
+pub(crate) const DETACHED_HEAD_COMMIT_REFUSAL: &str =
+    "HEAD is detached (no current branch), so there is nothing to commit onto.";
 
 fn compute_changes_inner(
     repo: &dyn Repository,

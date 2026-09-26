@@ -440,9 +440,19 @@ fn print_status(
     head: Option<oak_core::Hash>,
     branch_name: Option<String>,
 ) -> Result<()> {
+    let detached_note = || {
+        format!(
+            "HEAD is detached at {} (no current branch); run `oak switch -c <name>` before committing",
+            head.as_ref().map(|hash| hash.as_str()).unwrap_or("(no commit)")
+        )
+    };
     if !std::io::stdout().is_terminal() {
         // No summary header: the per-file rows already carry everything a
         // piped consumer needs, and status is the hottest agent read path.
+        // A detached HEAD is noted on stderr so stdout stays porcelain.
+        if branch_name.is_none() {
+            eprintln!("oak: {}", detached_note());
+        }
         print_status_porcelain(changes);
         return Ok(());
     }
@@ -452,6 +462,10 @@ fn print_status(
     // the parent name is known) and printed afterwards so it reads Head →
     // Unmerged.
     let mut unmerged_note: Option<String> = None;
+
+    if branch_name.is_none() {
+        output::print_line(&detached_note());
+    }
 
     // Show current branch
     if let Some(ref name) = branch_name {

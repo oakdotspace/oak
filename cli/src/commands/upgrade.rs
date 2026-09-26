@@ -47,7 +47,7 @@ pub(crate) fn verify_release_signature(
 /// assets. Overridable via `OAK_RELEASE_REPO` for forks / self-hosting / tests.
 const RELEASE_REPO: &str = "oakdotspace/oak";
 
-fn release_repo() -> String {
+pub(crate) fn release_repo() -> String {
     env::var("OAK_RELEASE_REPO").unwrap_or_else(|_| RELEASE_REPO.to_string())
 }
 
