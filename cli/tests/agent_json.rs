@@ -2370,13 +2370,23 @@ async fn finish_env_remote_overrides_stored_remote_without_rewriting_it() {
             desc_file.path().to_str().unwrap(),
             "--json",
         ],
-        &[("OAK_REMOTE", env_url.as_str())],
+        // The checkout's repository key belongs to the stored remote and is
+        // never sent to the override; give the override its own credential.
+        &[
+            ("OAK_REMOTE", env_url.as_str()),
+            ("OAK_API_KEY", "env-remote-token"),
+        ],
     );
 
     assert!(!out.status.success());
     assert_eq!(out.status.code(), Some(6));
     let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
     assert_eq!(json["error"]["finish"]["blocker"], "remote_unreachable");
+    let env_requests = env_server.received_requests().await.unwrap();
+    assert!(env_requests.iter().all(|request| request
+        .headers
+        .get("authorization")
+        .is_some_and(|value| value == "Bearer env-remote-token")));
     assert_eq!(
         env_server.received_requests().await.unwrap().len(),
         1,

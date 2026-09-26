@@ -269,7 +269,7 @@ pub(crate) const SPARSE_MATERIALIZATION_PROTOCOL: &str = "cone_v1";
 pub(crate) const SELECTED_BRANCH_ACQUISITION: &str = "exact_head_v1";
 
 pub(crate) fn effective_token(remote: &str) -> Option<String> {
-    super::credentials::effective_token(remote, None)
+    super::credentials::effective_token(remote)
 }
 
 async fn fetch_report(

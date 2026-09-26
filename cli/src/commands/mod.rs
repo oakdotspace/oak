@@ -183,7 +183,8 @@ pub(crate) fn follow_remote_move(
     ));
     let ctx = crate::resolve::resolve(path)?;
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
-    repo.set_metadata(MetadataKey::RemoteUrl, origin)?;
+    credentials::rebind_repository_key_for_trusted_move(&repo, old_remote, origin)?;
+    credentials::set_repository_remote(&repo, origin)?;
     if credentials::migrate_server_credential(old_remote, origin)? {
         crate::output::info(&format!("Carried your {old_remote} login over to {origin}"));
     }

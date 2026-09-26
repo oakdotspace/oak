@@ -429,10 +429,7 @@ async fn push_branch_for_merge(
                 .to_string(),
         )
     })?;
-    let api_key = super::credentials::effective_token(
-        &remote,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-    );
+    let api_key = super::credentials::effective_token_for_repository(&remote, &repo);
 
     if suppress_result {
         return super::push::push_async_suppressing_result(
@@ -2082,10 +2079,7 @@ pub(crate) async fn merge_to_main_via_server(
         )
     })?;
 
-    let token = super::credentials::effective_token(
-        &remote,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-    );
+    let token = super::credentials::effective_token_for_repository(&remote, repo);
 
     // Server mounts repo routes directly under `/api` (no `repos/` prefix):
     // see `build_api_routes` in oak-server/src/lib.rs. The trailing-slash trim

@@ -100,7 +100,17 @@ These are interactive without flags and will hang or fail unattended:
 ## Environment variables
 
 - `OAK_REMOTE` — override the stored remote URL for one invocation (same as
-  `-r`).
+  `-r`). A checkout's stored repository key is only sent to the origin
+  (scheme, host, port) that issued it; any other remote gets `OAK_API_KEY`
+  or that remote's own `oak login`, never this checkout's key. Oak API
+  requests never follow redirects. A key from an older client whose stored
+  remote is missing or unparseable is pinned as unbound on the first retarget
+  and never sent again; recover with `oak login -r <remote>` or a fresh
+  `oak clone`.
+- `OAK_API_KEY` — explicit credential for this invocation. It takes
+  precedence over every stored credential and is sent to **whatever server
+  the command targets**, including `-r` / `--remote` / `OAK_REMOTE`
+  overrides. Only set it for the server you intend to authenticate to.
 - `OAK_REPO` — `ORG/REPO` for `oak push --repo` (first-push linking without
   a TTY).
 - `OAK_DIFF_TOOL` — replace the interactive diff browser with your own tool

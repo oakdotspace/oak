@@ -3767,17 +3767,14 @@ async fn run_once(
     let repo = SqliteRepository::open(&db_path)?;
 
     if persist_remote {
-        repo.set_metadata(MetadataKey::RemoteUrl, remote_url)?;
+        super::credentials::set_repository_remote(&repo, remote_url)?;
     }
 
     // Get current branch name
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
     // Get API key from env var, per-repo metadata, or global credentials
-    let api_key = super::credentials::effective_token(
-        remote_url,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-    );
+    let api_key = super::credentials::effective_token_for_repository(remote_url, &repo);
 
     let owner_meta = repo.get_metadata(MetadataKey::RepoOwner)?;
     let (owner, repo_name) = if let Some(owner) = owner_meta {
@@ -6198,7 +6195,11 @@ async fn setup_remote_identity(
         ));
     }
 
-    let token = super::credentials::effective_token(remote, api_key.map(String::from));
+    // `api_key` was already resolved for this remote (process override, then
+    // the origin-bound repository key, then the stored login).
+    let token = api_key
+        .map(String::from)
+        .or_else(|| super::credentials::effective_token(remote));
     let token = match token {
         Some(t) => t,
         None => {
@@ -6215,7 +6216,7 @@ async fn setup_remote_identity(
                 )));
             }
             super::login::login_and_save(remote).await?;
-            super::credentials::effective_token(remote, None).ok_or_else(|| {
+            super::credentials::effective_token(remote).ok_or_else(|| {
                 OakError::Server(
                     "Login completed but no credential was saved. Try `oak login` again."
                         .to_string(),

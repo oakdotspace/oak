@@ -128,6 +128,9 @@ fn fixture_mount(home: &Path, remote: &str) -> (PathBuf, PathBuf) {
 
     let virtual_branch = "credential-test--12345678";
     let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    // Real mounts record the remote on their cache; the cache key is bound
+    // to that origin.
+    cache.set_metadata(MetadataKey::RemoteUrl, remote).unwrap();
     cache.set_metadata(MetadataKey::ApiKey, REPO_TOKEN).unwrap();
     cache
         .store_branch(&Branch::new(

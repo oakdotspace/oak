@@ -49,20 +49,20 @@ use state::{
 
 /// Token / API-key resolution that mirrors the rest of the CLI.
 pub(super) fn token_for(remote: &str) -> Option<String> {
-    super::credentials::effective_token(remote, None)
+    super::credentials::effective_token(remote)
 }
 
 fn token_for_mount(cfg: &MountConfig, state_dir: &Path) -> Option<String> {
     match SqliteRepository::open_relaxed(&cache_db_path(state_dir)) {
         Ok(cache) => super::credentials::effective_token_for_repository(&cfg.remote_url, &cache),
-        Err(_) => super::credentials::effective_token(&cfg.remote_url, None),
+        Err(_) => super::credentials::effective_token(&cfg.remote_url),
     }
 }
 
 fn token_for_mount_remote(remote: &str, state_dir: &Path) -> Option<String> {
     match SqliteRepository::open_relaxed(&cache_db_path(state_dir)) {
         Ok(cache) => super::credentials::effective_token_for_repository(remote, &cache),
-        Err(_) => super::credentials::effective_token(remote, None),
+        Err(_) => super::credentials::effective_token(remote),
     }
 }
 
@@ -1034,7 +1034,7 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
     fs::create_dir_all(overlay_dir(&state_dir))?;
 
     let cache = Arc::new(SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?);
-    cache.set_metadata(MetadataKey::RemoteUrl, remote)?;
+    super::credentials::set_repository_remote(cache.as_ref(), remote)?;
     cache.set_metadata(MetadataKey::RepoOwner, &owner)?;
     cache.set_metadata(MetadataKey::RepoName, &name)?;
 

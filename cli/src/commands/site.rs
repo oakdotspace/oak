@@ -247,7 +247,7 @@ pub async fn list(work_path: &Path, remote_arg: Option<&str>) -> Result<()> {
     let remote = resolve_remote(work_path, remote_arg)?;
     // Listing spans every account-visible organization, so it intentionally
     // uses the account credential rather than a current repository identity.
-    let token = effective_token(&remote, None);
+    let token = effective_token(&remote);
     if token.is_none() {
         return Err(OakError::Server(
             "Not logged in. Run `oak login` first.".to_string(),

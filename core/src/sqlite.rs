@@ -3709,6 +3709,17 @@ impl Repository for SqliteRepository {
         Ok(())
     }
 
+    fn insert_metadata_if_absent(&self, key: MetadataKey, value: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, ?2)",
+                params![key.as_str(), value],
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(inserted > 0)
+    }
+
     // --- Working-tree stat cache ---
 
     fn load_stat_cache(&self) -> Result<HashMap<String, StatCacheEntry>> {

@@ -179,7 +179,7 @@ async fn fetch_repo_rows(remote: &str, token: Option<&str>) -> Result<Vec<RepoLi
 pub async fn list_json(remote: &str, org: Option<&str>, limit: usize) -> Result<RepoListJson> {
     let remote = remote.trim_end_matches('/').to_string();
     let limit = limit.clamp(1, REPO_LIST_MAX_LIMIT);
-    let token = super::credentials::effective_token(&remote, None);
+    let token = super::credentials::effective_token(&remote);
     let rows = fetch_repo_rows(&remote, token.as_deref()).await?;
     // Everything printed uses the remote without any URL userinfo.
     let remote = crate::http::redact_url_userinfo(&remote);
@@ -401,7 +401,7 @@ pub async fn clone_interactive_with_policy(
 
 async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
     let client = crate::http::api_client();
-    let token = super::credentials::effective_token(remote, None);
+    let token = super::credentials::effective_token(remote);
 
     let mut req = client
         .get(format!("{remote}/api/repos"))
@@ -457,7 +457,7 @@ pub async fn create(remote: &str, spec: &str, description: Option<&str>) -> Resu
     let (owner, name) = super::parse_owner_repo(spec)?;
     let client = crate::http::api_client();
 
-    let token = super::credentials::effective_token(remote, None);
+    let token = super::credentials::effective_token(remote);
 
     let mut req = client
         .post(format!("{remote}/api/repos"))
@@ -1105,7 +1105,7 @@ async fn get_single_repo(
     let repo = SqliteRepository::open(&db_path)?;
 
     // Save remote URL, owner, and repo name
-    repo.set_metadata(MetadataKey::RemoteUrl, remote)?;
+    super::credentials::set_repository_remote(&repo, remote)?;
     repo.set_metadata(MetadataKey::RepoOwner, owner)?;
     repo.set_metadata(MetadataKey::RepoName, name)?;
 
@@ -1211,7 +1211,7 @@ async fn get_single_repo(
 
     if preflight.credential_accepted {
         if let Some(ref token) = auth_token {
-            repo.set_metadata(MetadataKey::ApiKey, token)?;
+            super::credentials::store_repository_key(&repo, remote, token)?;
         }
     } else if auth_token.is_some() {
         output::warning(
@@ -2129,7 +2129,7 @@ pub async fn delete(remote: &str, spec: &str, force: bool) -> Result<()> {
     }
 
     let client = crate::http::api_client();
-    let token = super::credentials::effective_token(remote, None);
+    let token = super::credentials::effective_token(remote);
 
     let mut req = client.delete(format!("{remote}/api/{owner}/{name}"));
     if let Some(ref t) = token {
@@ -2171,7 +2171,7 @@ struct TransferResponse {
 /// per DB triggers), the organization wins.
 pub async fn transfer(remote: &str, spec: &str, target: &str) -> Result<()> {
     let (owner, name) = super::parse_owner_repo(spec)?;
-    let token = super::credentials::effective_token(remote, None);
+    let token = super::credentials::effective_token(remote);
 
     let client = crate::http::api_client();
 

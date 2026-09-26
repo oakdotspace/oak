@@ -6,38 +6,196 @@ use std::time::{Duration, Instant};
 
 use oak_core::{MetadataKey, OakError, Repository, Result};
 
-/// Resolve one normalized credential for a remote. Blank/whitespace process
-/// values are unset, and every network command shares this precedence rule so
-/// clone proof, pull, push, mount, and agent workflows cannot act as different
-/// principals accidentally.
-pub fn effective_token(remote: &str, repository_token: Option<String>) -> Option<String> {
-    resolve_token(
-        std::env::var("OAK_API_KEY").ok(),
-        repository_token,
-        get_token_for_server(remote),
-    )
+/// Resolve the account-wide credential for `remote`: `OAK_API_KEY` (an
+/// explicit instruction from the caller), then the login stored for the
+/// remote's origin. Blank/whitespace values are unset.
+///
+/// This never consults a repository key. Commands that operate on a checkout
+/// use [`effective_token_for_repository`] (or [`effective_token_with`] with a
+/// [`RepositoryCredential`]) so the checkout's key is only presented to the
+/// origin that issued it.
+pub fn effective_token(remote: &str) -> Option<String> {
+    effective_token_with(remote, None)
 }
 
 /// Resolve the credential for a command operating on an already-open local
 /// repository. This is the canonical repository-aware seam: process override,
-/// then repository metadata, then the account credential for the remote.
+/// then the repository key **only if it is bound to `remote`'s origin**, then
+/// the account credential for the remote.
 pub fn effective_token_for_repository(remote: &str, repo: &dyn Repository) -> Option<String> {
-    effective_token(
-        remote,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+    effective_token_with(remote, repository_credential(repo).as_ref())
+}
+
+/// Shared precedence with an already-loaded repository credential. The
+/// repository key participates only when its bound origin equals the
+/// normalized origin of `remote` (scheme + host + port); for any other
+/// destination it is skipped, exactly as if the checkout had no key.
+pub fn effective_token_with(
+    remote: &str,
+    repository: Option<&RepositoryCredential>,
+) -> Option<String> {
+    resolve_token(
+        std::env::var("OAK_API_KEY").ok(),
+        repository.and_then(|credential| credential.token_for(remote)),
+        get_token_for_server(remote),
     )
 }
 
 /// Resolve a repository-aware credential when a command starts from a working
-/// path. Non-repository/account-wide commands deliberately keep using
-/// [`effective_token`] with no repository token.
+/// path. Outside a repository this is the account-wide [`effective_token`].
 pub fn effective_token_for_worktree(remote: &str, work_path: &Path) -> Option<String> {
     let repository = crate::resolve::resolve(work_path)
         .ok()
         .and_then(|context| context.open().ok());
     match repository {
         Some(repository) => effective_token_for_repository(remote, repository.as_ref()),
-        None => effective_token(remote, None),
+        None => effective_token(remote),
+    }
+}
+
+/// A checkout's stored API key together with the origin it is valid for.
+/// Constructed only by [`repository_credential`]; the raw token is reachable
+/// only through [`RepositoryCredential::token_for`], which enforces the
+/// origin binding.
+#[derive(Clone)]
+pub struct RepositoryCredential {
+    origin: String,
+    token: String,
+}
+
+impl std::fmt::Debug for RepositoryCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepositoryCredential")
+            .field("origin", &self.origin)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl RepositoryCredential {
+    /// Bind `token` to `remote`'s origin. `None` for an invalid remote or a
+    /// blank token.
+    pub fn bound(remote: &str, token: &str) -> Option<Self> {
+        let token = token.trim();
+        if token.is_empty() {
+            return None;
+        }
+        Some(Self {
+            origin: remote_origin(remote)?,
+            token: token.to_string(),
+        })
+    }
+
+    /// The key, if and only if `remote` is the origin it was issued for.
+    pub fn token_for(&self, remote: &str) -> Option<String> {
+        (remote_origin(remote).as_deref() == Some(self.origin.as_str())).then(|| self.token.clone())
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+}
+
+/// Load the repository key and its bound origin. The binding is
+/// `ApiKeyOrigin` when recorded, else (checkouts written by older clients)
+/// the stored `RemoteUrl`. A key with no parseable binding is never used.
+pub fn repository_credential(repo: &dyn Repository) -> Option<RepositoryCredential> {
+    let token = repo.get_metadata(MetadataKey::ApiKey).ok().flatten()?;
+    let bound = match repo.get_metadata(MetadataKey::ApiKeyOrigin).ok().flatten() {
+        Some(origin) => origin,
+        None => repo.get_metadata(MetadataKey::RemoteUrl).ok().flatten()?,
+    };
+    RepositoryCredential::bound(&bound, &token)
+}
+
+/// Persist a repository key issued by `remote`, bound to its origin.
+pub fn store_repository_key(repo: &dyn Repository, remote: &str, token: &str) -> Result<()> {
+    let origin = remote_origin(remote).ok_or_else(|| {
+        OakError::InvalidArgument(format!(
+            "cannot bind a repository key to invalid remote {remote:?}"
+        ))
+    })?;
+    repo.set_metadata(MetadataKey::ApiKeyOrigin, &origin)?;
+    repo.set_metadata(MetadataKey::ApiKey, token)
+}
+
+/// The single writer for a checkout's `RemoteUrl`. Before the stored remote
+/// changes, a legacy repository key (no `ApiKeyOrigin`) is pinned to the
+/// origin it has been used with so far, so retargeting never silently
+/// re-binds the key to the new server.
+pub fn set_repository_remote(repo: &dyn Repository, remote: &str) -> Result<()> {
+    pin_legacy_repository_key(repo)?;
+    repo.set_metadata(MetadataKey::RemoteUrl, remote)
+}
+
+/// Follow a *trusted* host move (the caller has already checked
+/// `crate::http::is_trusted_origin(new_remote)`): the key issued by the old
+/// origin moves with the remote, mirroring [`migrate_server_credential`].
+/// A key bound to some third origin is left untouched.
+pub fn rebind_repository_key_for_trusted_move(
+    repo: &dyn Repository,
+    old_remote: &str,
+    new_remote: &str,
+) -> Result<()> {
+    pin_legacy_repository_key(repo)?;
+    let (Some(old), Some(new)) = (remote_origin(old_remote), remote_origin(new_remote)) else {
+        return Ok(());
+    };
+    if repo.get_metadata(MetadataKey::ApiKeyOrigin)?.as_deref() == Some(old.as_str()) {
+        repo.set_metadata(MetadataKey::ApiKeyOrigin, &new)?;
+    }
+    Ok(())
+}
+
+/// `ApiKeyOrigin` value for a legacy key whose stored remote is missing or
+/// unparseable. It is not an origin, so the key it guards is never presented
+/// to any server. Recovery: `oak login -r <remote>` (the account login is
+/// used instead) or a fresh `oak clone`, which stores a correctly bound key.
+pub const UNBOUND_REPOSITORY_KEY_ORIGIN: &str = "unbound:";
+
+/// Pin a legacy key (no `ApiKeyOrigin`) to the origin of the stored remote
+/// *before* that remote is rewritten. With no parseable stored remote the
+/// key is pinned to [`UNBOUND_REPOSITORY_KEY_ORIGIN`] — never left unpinned,
+/// or the next `RemoteUrl` write would become its binding. The write is
+/// insert-if-absent, so a concurrent retarget that pinned first wins and is
+/// never overwritten with its own new remote.
+fn pin_legacy_repository_key(repo: &dyn Repository) -> Result<()> {
+    if repo.get_metadata(MetadataKey::ApiKeyOrigin)?.is_some()
+        || repo.get_metadata(MetadataKey::ApiKey)?.is_none()
+    {
+        return Ok(());
+    }
+    let origin = repo
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .as_deref()
+        .and_then(remote_origin)
+        .unwrap_or_else(|| UNBOUND_REPOSITORY_KEY_ORIGIN.to_string());
+    repo.insert_metadata_if_absent(MetadataKey::ApiKeyOrigin, &origin)?;
+    Ok(())
+}
+
+/// Normalized credential origin of a remote URL: lowercase `scheme://host`
+/// plus `:port` whenever the port is not the scheme default. Paths,
+/// userinfo, queries and fragments are not part of the security boundary.
+/// Only `http`/`https` remotes have an origin.
+pub fn remote_origin(remote: &str) -> Option<String> {
+    let url = reqwest::Url::parse(remote.trim()).ok()?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some(match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// Whether two remote URLs share a credential origin.
+pub fn same_remote_origin(a: &str, b: &str) -> bool {
+    match (remote_origin(a), remote_origin(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -288,22 +446,24 @@ static SAVE_CREDENTIAL_PAUSE_MS: std::sync::atomic::AtomicU64 =
 /// Get the token for a given server URL
 pub fn get_token_for_server(server: &str) -> Option<String> {
     let creds = load_credentials().ok()?;
-    // Normalize: strip trailing slash for comparison
+    credential_for_server(&creds, server).map(|c| c.token.clone())
+}
+
+/// The stored login for `server`: an exact (trailing-slash-insensitive)
+/// match first, else the entry whose normalized origin equals `server`'s.
+/// Never a credential for a different origin.
+fn credential_for_server<'a>(creds: &'a [Credential], server: &str) -> Option<&'a Credential> {
     let normalized = server.trim_end_matches('/');
     creds
-        .into_iter()
+        .iter()
         .find(|c| c.server.trim_end_matches('/') == normalized)
-        .map(|c| c.token)
+        .or_else(|| creds.iter().find(|c| same_remote_origin(&c.server, server)))
 }
 
 /// Get the logged-in username for a given server URL
 pub fn get_username_for_server(server: &str) -> Option<String> {
     let creds = load_credentials().ok()?;
-    let normalized = server.trim_end_matches('/');
-    creds
-        .into_iter()
-        .find(|c| c.server.trim_end_matches('/') == normalized)
-        .map(|c| c.username)
+    credential_for_server(&creds, server).map(|c| c.username.clone())
 }
 
 /// Resolve the default author identity for local commits and personal branch
@@ -392,6 +552,220 @@ mod tests {
         remove_credential_from_path, resolve_token, save_credential_to_path, Credential,
         SAVE_CREDENTIAL_PAUSE_MS,
     };
+
+    mod origin_binding {
+        use oak_core::{MetadataKey, Repository, SqliteRepository};
+
+        use super::super::{
+            credential_for_server, rebind_repository_key_for_trusted_move, remote_origin,
+            repository_credential, set_repository_remote, store_repository_key, Credential,
+        };
+
+        pub(super) fn fresh() -> (tempfile::TempDir, SqliteRepository) {
+            repo()
+        }
+
+        fn repo() -> (tempfile::TempDir, SqliteRepository) {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = SqliteRepository::open(&dir.path().join("oak.db")).unwrap();
+            (dir, repo)
+        }
+
+        #[test]
+        fn origin_is_scheme_host_port_only() {
+            assert_eq!(
+                remote_origin("HTTPS://Oak.Space/").as_deref(),
+                Some("https://oak.space")
+            );
+            assert_eq!(
+                remote_origin("https://oak.space:443/api?q=1#f").as_deref(),
+                Some("https://oak.space")
+            );
+            assert_eq!(
+                remote_origin("https://user:pw@oak.space:8443/x").as_deref(),
+                Some("https://oak.space:8443")
+            );
+            assert_ne!(
+                remote_origin("http://oak.space"),
+                remote_origin("https://oak.space")
+            );
+            assert_ne!(
+                remote_origin("http://127.0.0.1:1"),
+                remote_origin("http://127.0.0.1:2")
+            );
+            assert_eq!(remote_origin("file:///tmp/x"), None);
+            assert_eq!(remote_origin("not a url"), None);
+        }
+
+        #[test]
+        fn bound_key_is_only_released_to_its_origin() {
+            let (_dir, repo) = repo();
+            store_repository_key(&repo, "https://a.example/", "k").unwrap();
+            let credential = repository_credential(&repo).unwrap();
+            assert_eq!(
+                credential.token_for("https://A.example").as_deref(),
+                Some("k")
+            );
+            assert_eq!(
+                credential.token_for("https://a.example:443/x").as_deref(),
+                Some("k")
+            );
+            assert_eq!(credential.token_for("https://b.example"), None);
+            assert_eq!(credential.token_for("http://a.example"), None);
+            assert_eq!(credential.token_for("https://a.example:8443"), None);
+            assert_eq!(credential.token_for("https://a.example.evil.test"), None);
+            let (_dir2, other) = super::super::tests::origin_binding::fresh();
+            store_repository_key(&other, "https://a.example", "secret-key-value").unwrap();
+            let debug = format!("{:?}", repository_credential(&other).unwrap());
+            assert!(!debug.contains("secret-key-value"), "{debug}");
+        }
+
+        #[test]
+        fn legacy_key_binds_to_stored_remote_and_is_pinned_before_retarget() {
+            let (_dir, repo) = repo();
+            repo.set_metadata(MetadataKey::RemoteUrl, "https://a.example")
+                .unwrap();
+            repo.set_metadata(MetadataKey::ApiKey, "legacy").unwrap();
+            assert_eq!(
+                repository_credential(&repo)
+                    .unwrap()
+                    .token_for("https://a.example")
+                    .as_deref(),
+                Some("legacy")
+            );
+            set_repository_remote(&repo, "https://b.example").unwrap();
+            assert_eq!(
+                repo.get_metadata(MetadataKey::ApiKeyOrigin)
+                    .unwrap()
+                    .as_deref(),
+                Some("https://a.example")
+            );
+            let credential = repository_credential(&repo).unwrap();
+            assert_eq!(credential.token_for("https://b.example"), None);
+            assert_eq!(
+                credential.token_for("https://a.example").as_deref(),
+                Some("legacy")
+            );
+        }
+
+        #[test]
+        fn legacy_key_without_parseable_remote_is_pinned_unbound_before_retarget() {
+            for stored in [None, Some("oak.space"), Some("not a url")] {
+                let (_dir, repo) = repo();
+                if let Some(stored) = stored {
+                    repo.set_metadata(MetadataKey::RemoteUrl, stored).unwrap();
+                }
+                repo.set_metadata(MetadataKey::ApiKey, "legacy").unwrap();
+                set_repository_remote(&repo, "https://b.example").unwrap();
+                assert_eq!(
+                    repo.get_metadata(MetadataKey::ApiKeyOrigin)
+                        .unwrap()
+                        .as_deref(),
+                    Some(super::super::UNBOUND_REPOSITORY_KEY_ORIGIN),
+                    "{stored:?}"
+                );
+                assert!(repository_credential(&repo).is_none(), "{stored:?}");
+                set_repository_remote(&repo, "https://c.example").unwrap();
+                assert!(repository_credential(&repo).is_none(), "{stored:?}");
+            }
+        }
+
+        #[test]
+        fn pin_never_overwrites_an_existing_binding() {
+            let (_dir, repo) = repo();
+            repo.set_metadata(MetadataKey::RemoteUrl, "https://x.example")
+                .unwrap();
+            repo.set_metadata(MetadataKey::ApiKey, "k").unwrap();
+            // A concurrent retarget pinned first.
+            assert!(repo
+                .insert_metadata_if_absent(MetadataKey::ApiKeyOrigin, "https://a.example")
+                .unwrap());
+            assert!(!repo
+                .insert_metadata_if_absent(MetadataKey::ApiKeyOrigin, "https://x.example")
+                .unwrap());
+            set_repository_remote(&repo, "https://y.example").unwrap();
+            assert_eq!(
+                repo.get_metadata(MetadataKey::ApiKeyOrigin)
+                    .unwrap()
+                    .as_deref(),
+                Some("https://a.example")
+            );
+        }
+
+        #[test]
+        fn key_without_any_binding_is_never_used() {
+            let (_dir, repo) = repo();
+            repo.set_metadata(MetadataKey::ApiKey, "orphan").unwrap();
+            assert!(repository_credential(&repo).is_none());
+        }
+
+        #[test]
+        fn trusted_move_carries_only_a_key_bound_to_the_old_origin() {
+            let (_dir, repo) = repo();
+            repo.set_metadata(MetadataKey::RemoteUrl, "https://old.example")
+                .unwrap();
+            repo.set_metadata(MetadataKey::ApiKey, "k").unwrap();
+            rebind_repository_key_for_trusted_move(
+                &repo,
+                "https://old.example",
+                "https://oak.space",
+            )
+            .unwrap();
+            assert_eq!(
+                repository_credential(&repo)
+                    .unwrap()
+                    .token_for("https://oak.space")
+                    .as_deref(),
+                Some("k")
+            );
+
+            let (_dir, repo) = repo_bound_elsewhere();
+            rebind_repository_key_for_trusted_move(
+                &repo,
+                "https://old.example",
+                "https://oak.space",
+            )
+            .unwrap();
+            assert_eq!(
+                repository_credential(&repo)
+                    .unwrap()
+                    .token_for("https://oak.space"),
+                None
+            );
+        }
+
+        fn repo_bound_elsewhere() -> (tempfile::TempDir, SqliteRepository) {
+            let (dir, repo) = repo();
+            store_repository_key(&repo, "https://third.example", "k").unwrap();
+            repo.set_metadata(MetadataKey::RemoteUrl, "https://old.example")
+                .unwrap();
+            (dir, repo)
+        }
+
+        #[test]
+        fn stored_login_lookup_never_crosses_origins() {
+            let creds = vec![
+                Credential {
+                    server: "https://a.example/".to_string(),
+                    token: "a".to_string(),
+                    username: "u".to_string(),
+                },
+                Credential {
+                    server: "http://127.0.0.1:9000".to_string(),
+                    token: "local".to_string(),
+                    username: "u".to_string(),
+                },
+            ];
+            let token =
+                |server: &str| credential_for_server(&creds, server).map(|c| c.token.clone());
+            assert_eq!(token("https://a.example").as_deref(), Some("a"));
+            assert_eq!(token("HTTPS://A.EXAMPLE:443").as_deref(), Some("a"));
+            assert_eq!(token("http://a.example"), None);
+            assert_eq!(token("https://b.example"), None);
+            assert_eq!(token("http://127.0.0.1:9000/").as_deref(), Some("local"));
+            assert_eq!(token("http://127.0.0.1:9001"), None);
+        }
+    }
 
     fn cred(server: &str, token: &str) -> Credential {
         Credential {

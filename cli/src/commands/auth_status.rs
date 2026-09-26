@@ -156,10 +156,14 @@ fn repository_metadata(cwd: &Path, key: MetadataKey) -> Option<String> {
 /// as states, so the command always yields one JSON document.
 pub async fn status(remote: &str, remote_source: &str, cwd: &Path) -> Result<AuthStatusJson> {
     let remote = remote.trim_end_matches('/').to_string();
-    // A repository key only applies to that repository's own remote.
-    let repository_token = repository_metadata(cwd, MetadataKey::RemoteUrl)
-        .filter(|linked| linked.trim_end_matches('/') == remote)
-        .and_then(|_| repository_metadata(cwd, MetadataKey::ApiKey));
+    // A repository key only applies to the origin that issued it (its
+    // recorded `ApiKeyOrigin`, not whatever `RemoteUrl` currently says) —
+    // the same scoping every network command uses.
+    let repository_token = crate::resolve::resolve(cwd)
+        .ok()
+        .and_then(|ctx| ctx.open().ok())
+        .and_then(|repo| super::credentials::repository_credential(repo.as_ref()))
+        .and_then(|credential| credential.token_for(&remote));
     let (source, token) = credential_source(&remote, repository_token);
     let credential = CredentialJson {
         source,

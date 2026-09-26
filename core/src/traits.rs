@@ -272,6 +272,16 @@ pub trait Repository: Send + Sync {
     // Metadata operations
     fn get_metadata(&self, key: MetadataKey) -> Result<Option<String>>;
     fn set_metadata(&self, key: MetadataKey, value: &str) -> Result<()>;
+    /// Write `value` only when `key` has no value yet; returns whether it was
+    /// written. Backends that can should make this a single atomic statement
+    /// so a concurrent writer's value is never overwritten.
+    fn insert_metadata_if_absent(&self, key: MetadataKey, value: &str) -> Result<bool> {
+        if self.get_metadata(key)?.is_some() {
+            return Ok(false);
+        }
+        self.set_metadata(key, value)?;
+        Ok(true)
+    }
 
     // --- Working-tree stat cache ----------------------------------------------------
     //

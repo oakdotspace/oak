@@ -252,10 +252,7 @@ fn ensure_manifest_blobs_available(
     };
 
     let (owner, repo_name) = super::read_repo_identity(&repo)?;
-    let api_key = super::credentials::effective_token(
-        &remote,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-    );
+    let api_key = super::credentials::effective_token_for_repository(&remote, &repo);
 
     output::info(&format!(
         "Fetching {count} missing blob(s) for '{target}' from {remote}…"
@@ -308,10 +305,7 @@ fn fetch_remote_branch(
         return Ok(false);
     };
     let (owner, repo_name) = super::read_repo_identity(&repo)?;
-    let api_key = super::credentials::effective_token(
-        &remote,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-    );
+    let api_key = super::credentials::effective_token_for_repository(&remote, &repo);
 
     output::info(&format!("Fetching branch '{name}' from {remote}…"));
 

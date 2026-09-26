@@ -1259,6 +1259,14 @@ pub enum MetadataKey {
     RepoOwner,
     CurrentBranch,
     ApiKey,
+    /// Normalized origin (`scheme://host[:port]`) the repository `ApiKey` was
+    /// issued by. A repository key is only ever presented to this origin, so
+    /// retargeting the remote (`oak push -r`, `OAK_REMOTE`, `--remote`) can
+    /// never ship this checkout's key to another server. Absent on
+    /// checkouts written by older clients: consumers then bind the key to the
+    /// stored `RemoteUrl`, and the CLI pins it here before any rewrite of
+    /// `RemoteUrl`.
+    ApiKeyOrigin,
     LastRenameId,
     MainLastCheckedAt,
     /// Non-empty when the last attempted verified fetch of server-owned `main`
@@ -1305,6 +1313,7 @@ impl MetadataKey {
             MetadataKey::RepoOwner => "repo_owner",
             MetadataKey::CurrentBranch => "current_branch",
             MetadataKey::ApiKey => "api_key",
+            MetadataKey::ApiKeyOrigin => "api_key_origin",
             MetadataKey::LastRenameId => "last_rename_id",
             MetadataKey::MainLastCheckedAt => "main_last_checked_at",
             MetadataKey::MainLastFetchIntegrityError => "main_last_fetch_integrity_error",

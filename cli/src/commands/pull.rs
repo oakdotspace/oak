@@ -1210,7 +1210,7 @@ pub async fn fetch_current_branch(
     let repo = SqliteRepository::open(&db_path)?;
 
     if persist_remote {
-        repo.set_metadata(MetadataKey::RemoteUrl, remote_url)?;
+        super::credentials::set_repository_remote(&repo, remote_url)?;
     }
 
     // Get local head
@@ -1222,10 +1222,7 @@ pub async fn fetch_current_branch(
     };
 
     // Get API key from env var, per-repo metadata, or global credentials
-    let api_key = super::credentials::effective_token(
-        remote_url,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-    );
+    let api_key = super::credentials::effective_token_for_repository(remote_url, &repo);
 
     let (owner, repo_name) = super::read_repo_identity(&repo)?;
 

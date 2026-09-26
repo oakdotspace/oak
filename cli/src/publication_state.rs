@@ -149,7 +149,8 @@ pub struct CurrentIdentity {
     pub remote: String,
     pub owner: String,
     pub repo: String,
-    pub repository_token: Option<String>,
+    /// The checkout's origin-bound repository key, if any.
+    pub repository_token: Option<crate::commands::credentials::RepositoryCredential>,
 }
 
 impl AttemptPage {
@@ -215,9 +216,9 @@ async fn observe(
                     && current.repo == row.attempt.repo
             })
             .map(|_| {
-                crate::commands::credentials::effective_token(
+                crate::commands::credentials::effective_token_with(
                     &row.attempt.safe_remote,
-                    current.repository_token.clone(),
+                    current.repository_token.as_ref(),
                 )
             })
     }) {
@@ -1175,7 +1176,10 @@ mod tests {
             remote: server.uri(),
             owner: "owner".to_string(),
             repo: "repo".to_string(),
-            repository_token: Some("test-token".to_string()),
+            repository_token: crate::commands::credentials::RepositoryCredential::bound(
+                &server.uri(),
+                "test-token",
+            ),
         };
         let rows = store
             .page(None, 50)
@@ -1224,7 +1228,10 @@ mod tests {
             remote: server.uri(),
             owner: "owner".to_string(),
             repo: "repo".to_string(),
-            repository_token: Some("test-token".to_string()),
+            repository_token: crate::commands::credentials::RepositoryCredential::bound(
+                &server.uri(),
+                "test-token",
+            ),
         };
         let rows = store
             .page(None, 50)
@@ -1288,10 +1295,13 @@ mod tests {
             .unwrap();
         handle.mark_sent().unwrap();
         let current = CurrentIdentity {
-            remote,
+            remote: remote.clone(),
             owner: "owner".to_string(),
             repo: "repo".to_string(),
-            repository_token: Some("test-token".to_string()),
+            repository_token: crate::commands::credentials::RepositoryCredential::bound(
+                &remote,
+                "test-token",
+            ),
         };
         let rows = store
             .page(None, 50)
@@ -1337,10 +1347,13 @@ mod tests {
             .unwrap();
         handle.mark_sent().unwrap();
         let current = CurrentIdentity {
-            remote,
+            remote: remote.clone(),
             owner: "owner".to_string(),
             repo: "repo".to_string(),
-            repository_token: Some("test-token".to_string()),
+            repository_token: crate::commands::credentials::RepositoryCredential::bound(
+                &remote,
+                "test-token",
+            ),
         };
         let rows = store
             .page(None, 50)
@@ -1396,7 +1409,10 @@ mod tests {
             remote: server.uri(),
             owner: "owner".to_string(),
             repo: "repo".to_string(),
-            repository_token: Some("test-token".to_string()),
+            repository_token: crate::commands::credentials::RepositoryCredential::bound(
+                &server.uri(),
+                "test-token",
+            ),
         };
         let rows = store
             .page(None, 50)
@@ -1446,7 +1462,10 @@ mod tests {
             remote: server.uri(),
             owner: "different-owner".to_string(),
             repo: "different-repo".to_string(),
-            repository_token: Some("must-not-leak".to_string()),
+            repository_token: crate::commands::credentials::RepositoryCredential::bound(
+                &server.uri(),
+                "must-not-leak",
+            ),
         };
         let rows = store
             .page(None, 50)
@@ -1506,7 +1525,10 @@ mod tests {
             remote: recorded.uri(),
             owner: "owner".to_string(),
             repo: "repo".to_string(),
-            repository_token: Some("must-not-leak".to_string()),
+            repository_token: crate::commands::credentials::RepositoryCredential::bound(
+                &recorded.uri(),
+                "must-not-leak",
+            ),
         };
         let page = store.page(None, 50).unwrap();
         assert!(page.pending_publications.is_empty());

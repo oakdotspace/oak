@@ -145,7 +145,7 @@ pub async fn run(work_path: &Path, opts: FeedbackOptions) -> Result<()> {
         .json(&body);
     // Best-effort attribution: send the login token when we have one for
     // this server. The endpoint works anonymously too.
-    if let Some(token) = effective_token(&remote, None) {
+    if let Some(token) = effective_token(&remote) {
         req = req.header("authorization", format!("Bearer {token}"));
     }
 

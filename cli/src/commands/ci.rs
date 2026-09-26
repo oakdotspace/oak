@@ -480,10 +480,7 @@ impl CiClient {
             )
         })?;
         let (owner, name) = super::read_repo_identity(repo)?;
-        let token = super::credentials::effective_token(
-            &remote,
-            repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-        );
+        let token = super::credentials::effective_token_for_repository(&remote, repo);
         Ok(Self {
             remote,
             owner,

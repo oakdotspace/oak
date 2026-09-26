@@ -168,7 +168,6 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
 
     let unpushed = crate::commands::commit::unmerged_commit_count(repo.as_ref(), &branch_name)?;
     let mut pushed = false;
-    let description_synced;
     if unpushed > 0 {
         crate::commands::push::run_resolved(
             &ctx.work_tree,
@@ -212,9 +211,31 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
         })?;
         pushed = true;
         completed_phases.push("push".to_string());
-        description_synced = true;
+        // A push that followed a trusted host move re-targeted the stored
+        // remote; publish the metadata to where the commits went.
+        if remote_preflight.persist_remote {
+            if let Some(moved) = repo
+                .get_metadata(MetadataKey::RemoteUrl)?
+                .and_then(|remote| crate::commands::push::normalize_remote_url(&remote))
+            {
+                remote_preflight.remote = moved;
+            }
+        }
+    }
+
+    // `description_synced` must mean a *confirmed* metadata publication of
+    // the description finish just staged. A push leg is not that proof by
+    // itself: the unmerged-commit count above also counts commits that are
+    // already on the server, and a commit-less push returns "Already up to
+    // date" before it ever sends the branch row. The push counts only when
+    // its receipt acknowledged the staged description (local sync tracking
+    // cleared); otherwise publish the branch metadata explicitly and report
+    // only that receipt.
+    let confirmed_by_push = pushed && description_acknowledged(&ctx, &branch_name);
+    let description_synced = if confirmed_by_push {
+        true
     } else {
-        description_synced = sync_description_to_server(
+        let synced = sync_description_to_server(
             repo.as_ref(),
             &remote_preflight.remote,
             &remote_preflight.owner,
@@ -255,7 +276,8 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
             }
         })?;
         completed_phases.push("metadata_sync".to_string());
-    }
+        synced
+    };
 
     let unpushed_after = if pushed {
         0
@@ -534,11 +556,19 @@ async fn sync_description_to_server(
     Ok(true)
 }
 
+/// Whether local synchronization tracking shows the current description of
+/// `branch_name` as acknowledged by the server. Backends without tracking
+/// (or any read failure) answer `false`, so finish falls back to an explicit,
+/// receipt-checked metadata publication.
+fn description_acknowledged(ctx: &crate::resolve::RepoContext, branch_name: &str) -> bool {
+    ctx.db_path()
+        .and_then(|path| oak_core::SqliteRepository::open(&path))
+        .and_then(|repo| repo.branch_description_pending(branch_name))
+        .is_ok_and(|pending| !pending)
+}
+
 fn finish_auth_token(repo: &dyn Repository, remote: &str) -> Option<String> {
-    crate::commands::credentials::effective_token(
-        remote,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-    )
+    crate::commands::credentials::effective_token_for_repository(remote, repo)
 }
 
 fn finish_preflight_error(

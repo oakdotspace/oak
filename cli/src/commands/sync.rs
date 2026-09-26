@@ -1320,10 +1320,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     };
     let remote = remote.trim_end_matches('/').to_string();
     let (owner, repo_name) = super::read_repo_identity(repo)?;
-    let api_key = super::credentials::effective_token(
-        &remote,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-    );
+    let api_key = super::credentials::effective_token_for_repository(&remote, repo);
 
     let client = crate::http::api_client();
 

@@ -67,12 +67,12 @@ pub fn run(path: &Path, name: Option<String>, local: bool, api_key: Option<Strin
     let repo = SqliteRepository::open(&db_path)?;
 
     // Set metadata
-    repo.set_remote_url(remote_url)?;
+    super::credentials::set_repository_remote(&repo, remote_url)?;
     repo.set_metadata(MetadataKey::RepoName, &name)?;
 
     // Store API key if provided
     if let Some(ref key) = api_key {
-        repo.set_metadata(MetadataKey::ApiKey, key)?;
+        super::credentials::store_repository_key(&repo, remote_url, key)?;
     }
 
     // `main` only exists on the server. Locally users always work on a

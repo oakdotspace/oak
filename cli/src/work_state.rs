@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use oak_core::{BranchStatus, MetadataKey, Repository, Result, SqliteRepository};
+use oak_core::{BranchStatus, MetadataKey, Result, SqliteRepository};
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -289,7 +289,7 @@ pub async fn checkout_agent_state(
             (stored_remote.as_deref(), receipt_remote.as_deref())
         {
             if stored != normalized {
-                repo.set_metadata(MetadataKey::RemoteUrl, normalized)?;
+                commands::credentials::set_repository_remote(repo.as_ref(), normalized)?;
             }
         }
     }
@@ -334,10 +334,8 @@ pub async fn checkout_agent_state(
             repo_name.as_deref(),
             branch_name.as_deref(),
         ) {
-            let token = commands::credentials::effective_token(
-                remote,
-                repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-            );
+            let token =
+                commands::credentials::effective_token_for_repository(remote, repo.as_ref());
             let fetched = commands::push::fetch_remote_branch_head(
                 &crate::http::api_client(),
                 remote,
@@ -383,7 +381,7 @@ pub async fn checkout_agent_state(
                 remote: remote.clone(),
                 owner: owner.clone(),
                 repo: repo_name.clone(),
-                repository_token: repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+                repository_token: commands::credentials::repository_credential(repo.as_ref()),
             },
         );
     let pending_publications = publication_page
@@ -547,7 +545,7 @@ pub async fn mount_agent_state(
         remote: cfg.remote_url.clone(),
         owner: cfg.owner.clone(),
         repo: cfg.repo.clone(),
-        repository_token: cache.get_metadata(MetadataKey::ApiKey).ok().flatten(),
+        repository_token: commands::credentials::repository_credential(&cache),
     };
     let pending_publications = publication_page
         .into_json_rows(refresh, Some(&current_publication_identity))
@@ -956,11 +954,7 @@ fn blocking_reason(
 }
 
 fn finish_auth_configured(repo: &dyn oak_core::Repository, remote: &str) -> bool {
-    commands::credentials::effective_token(
-        remote,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-    )
-    .is_some()
+    commands::credentials::effective_token_for_repository(remote, repo).is_some()
 }
 
 #[derive(Deserialize)]

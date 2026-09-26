@@ -542,12 +542,23 @@ fn close_branch_json_payload(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct RemoteIdentity {
     pub remote_url: String,
     pub owner: String,
     pub repo_name: String,
     pub token: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteIdentity")
+            .field("remote_url", &self.remote_url)
+            .field("owner", &self.owner)
+            .field("repo_name", &self.repo_name)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 pub(crate) struct RemoteWorkspace {
@@ -596,10 +607,7 @@ impl RemoteIdentity {
         let repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
             OakError::Server("Repository metadata is missing remote repo name.".to_string())
         })?;
-        let token = super::credentials::effective_token(
-            &remote_url,
-            repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-        );
+        let token = super::credentials::effective_token_for_repository(&remote_url, repo);
         Ok(Self {
             remote_url: remote_url.trim_end_matches('/').to_string(),
             owner,
@@ -610,12 +618,14 @@ impl RemoteIdentity {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn from_mount(cfg: &super::mount::state::MountConfig, state_dir: &Path) -> Self {
-        let repository_token =
+        let repository_credential =
             SqliteRepository::open_relaxed(&super::mount::state::cache_db_path(state_dir))
                 .ok()
-                .and_then(|cache| cache.get_metadata(MetadataKey::ApiKey).ok().flatten())
-                .filter(|token| !token.trim().is_empty());
-        let token = super::credentials::effective_token(&cfg.remote_url, repository_token);
+                .and_then(|cache| super::credentials::repository_credential(&cache));
+        let token = super::credentials::effective_token_with(
+            &cfg.remote_url,
+            repository_credential.as_ref(),
+        );
         Self {
             remote_url: cfg.remote_url.trim_end_matches('/').to_string(),
             owner: cfg.owner.clone(),
@@ -1076,10 +1086,7 @@ async fn sync_branch_metadata_to_server(
     let Ok(Some(repo_name)) = repo.get_metadata(MetadataKey::RepoName) else {
         return MetadataSyncOutcome::NotLinked;
     };
-    let token = super::credentials::effective_token(
-        &remote,
-        repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-    );
+    let token = super::credentials::effective_token_for_repository(&remote, repo);
 
     match super::push::push_branch_metadata(
         repo,
@@ -1194,10 +1201,7 @@ pub fn rename_branch(path: &Path, old_name: &str, new_name: &str) -> Result<()> 
     let mut remote_branch_missing = false;
     let server_event_id = if let Some(ref remote) = remote_url {
         let (owner, repo_name) = super::read_repo_identity(repo.as_ref())?;
-        let api_key = super::credentials::effective_token(
-            remote,
-            repo.get_metadata(MetadataKey::ApiKey).ok().flatten(),
-        );
+        let api_key = super::credentials::effective_token_for_repository(remote, repo.as_ref());
 
         let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
         match rt.block_on(rename_remote(
