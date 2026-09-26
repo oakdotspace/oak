@@ -286,11 +286,16 @@ async fn close_branch_inner(
         output::success(&format!("Closed branch '{name}'"));
     }
 
+    let close_retry = format!(
+        "Run `oak close --remote --json -- {}` to retry",
+        crate::output::shell_quote(name)
+    );
     sync_branch_metadata_to_server(
         repo.as_ref(),
         name,
         "Branch status synced to server",
         "couldn't sync branch status to server",
+        &close_retry,
         !json,
     )
     .await;
@@ -451,19 +456,40 @@ pub fn show_branch_json(path: &Path, name: &str) -> Result<()> {
         .get_branch(name)?
         .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
     let current = repo.get_current_branch_name()?;
+    let identity =
+        super::RepoIdentityJson::from_repo(repo.as_ref(), Some(&ctx.work_tree), Some(name))?;
     let branch = branch_json_row(repo.as_ref(), branch, current.as_deref())?;
-    output::print_json(&branch)
+    output::print_json(&output::BranchShowJson { branch, identity })
 }
 
 /// Show one branch from the configured remote without switching to it.
 pub async fn show_remote_branch_json(path: &Path, name: &str) -> Result<()> {
-    let remote = RemoteWorkspace::open(path)?.remote;
+    let workspace = RemoteWorkspace::open(path)?;
+    let remote = workspace.remote;
     let branches = fetch_remote_branches(&remote).await?;
     let branch = branches
         .into_iter()
         .find(|branch| branch.name == name)
         .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
-    output::print_json(&RemoteBranchJson::from(branch))
+    let identity = super::RepoIdentityJson::from_parts(
+        Some(remote.remote_url.clone()),
+        Some(remote.owner.clone()),
+        Some(remote.repo_name.clone()),
+        Some(&workspace.work_tree),
+        Some(name),
+    );
+    output::print_json(&RemoteBranchShowJson {
+        branch: RemoteBranchJson::from(branch),
+        identity,
+    })
+}
+
+#[derive(Debug, Serialize)]
+struct RemoteBranchShowJson {
+    #[serde(flatten)]
+    branch: RemoteBranchJson,
+    #[serde(flatten)]
+    identity: super::RepoIdentityJson,
 }
 
 fn branch_json_rows(repo: &dyn oak_core::Repository) -> Result<Vec<output::BranchJson>> {
@@ -806,6 +832,35 @@ pub fn edit_branch(path: &Path, name: &str, description: &str) -> Result<()> {
 
 /// Edit the current branch's description.
 pub async fn edit_current_branch(path: &Path, description: &str) -> Result<()> {
+    edit_current_branch_with_outcome(path, description, true)
+        .await
+        .map(|_| ())
+}
+
+/// `oak desc --json`: save the description locally, attempt the remote sync,
+/// and return a receipt that keeps local and remote truth separate (fb-434).
+/// A local save failure is an error; a remote sync failure is not (the local
+/// save stuck), but it is reported as `remote_synced: false` or `"unknown"`
+/// and never as synced.
+pub async fn edit_current_branch_json(
+    path: &Path,
+    description: &str,
+    retry_command: Option<String>,
+) -> Result<DescReceiptJson> {
+    let (branch, outcome) = edit_current_branch_with_outcome(path, description, false).await?;
+    Ok(DescReceiptJson::new(
+        branch,
+        description,
+        &outcome,
+        retry_command,
+    ))
+}
+
+async fn edit_current_branch_with_outcome(
+    path: &Path,
+    description: &str,
+    human: bool,
+) -> Result<(String, MetadataSyncOutcome)> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let name = repo.get_current_branch_name()?.ok_or_else(|| {
@@ -824,40 +879,202 @@ pub async fn edit_current_branch(path: &Path, description: &str) -> Result<()> {
 
     repo.edit_branch_description(&name, description)?;
 
-    output::success(&format!("Updated description for branch '{name}'"));
+    if human {
+        output::success(&format!("Updated description for branch '{name}'"));
+    }
 
-    sync_branch_metadata_to_server(
+    let outcome = sync_branch_metadata_to_server(
         repo.as_ref(),
         &name,
         "Description synced to server",
         "couldn't sync to server",
-        true,
+        DESC_RETRY_HINT,
+        human,
     )
     .await;
 
-    Ok(())
+    Ok((name, outcome))
 }
+
+/// What happened to a best-effort branch-metadata sync. Callers that print
+/// receipts must keep these distinct: only `Synced` means the server
+/// acknowledged the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataSyncOutcome {
+    /// The server acknowledged the branch row.
+    Synced,
+    /// No remote (or no owner/name) is configured; nothing was sent.
+    NotLinked,
+    /// The sync conclusively failed (explicit rejection, or an error that
+    /// was not an unconfirmed publication). Safe to retry. `login_command`
+    /// is set when the server rejected the credential (HTTP 401/403): a
+    /// retry cannot succeed until the caller logs in.
+    Failed {
+        reason: String,
+        login_command: Option<String>,
+    },
+    /// The request may have committed but no acknowledgement arrived. Inspect
+    /// remote state read-only before retrying.
+    Unconfirmed {
+        reason: String,
+        reconciliation_commands: Vec<String>,
+    },
+}
+
+/// Receipt for `oak desc --json`.
+#[derive(Debug, Serialize)]
+pub struct DescReceiptJson {
+    pub schema_version: u32,
+    pub branch: String,
+    pub description: String,
+    /// The description was saved in the local repository.
+    pub local_saved: bool,
+    /// `true`, `false`, `"unknown"` (sent, outcome unconfirmed), or
+    /// `"not_linked"` (no remote configured; nothing sent).
+    pub remote_synced: serde_json::Value,
+    /// `synced`, `failed`, `unknown`, or `not_linked`.
+    pub remote_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_error: Option<String>,
+    /// Exact command that safely re-attempts the sync; only when the failure
+    /// was conclusive. Absent for an unconfirmed outcome: inspect first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_guidance: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recommended_next_commands: Vec<String>,
+}
+
+impl DescReceiptJson {
+    pub(crate) fn new(
+        branch: String,
+        description: &str,
+        outcome: &MetadataSyncOutcome,
+        retry_command: Option<String>,
+    ) -> Self {
+        let inspect = format!(
+            "oak branch show --remote --json -- {}",
+            crate::output::shell_quote(&branch)
+        );
+        // Re-running `oak desc` is the only retry that sends the description:
+        // a push without new commits returns before sending branch metadata.
+        let retry_text = retry_command.clone().unwrap_or_else(|| {
+            "`oak desc` with the same description (inline text or --file)".to_string()
+        });
+        let (remote_synced, remote_state, remote_error, retry, guidance, next) = match outcome {
+            MetadataSyncOutcome::Synced => (
+                serde_json::Value::Bool(true),
+                "synced",
+                None,
+                None,
+                None,
+                vec![inspect],
+            ),
+            MetadataSyncOutcome::NotLinked => (
+                serde_json::Value::String("not_linked".to_string()),
+                "not_linked",
+                None,
+                None,
+                Some(
+                    "No remote is configured; the description is local only and is sent by the first `oak push --repo <org>/<repo>`."
+                        .to_string(),
+                ),
+                Vec::new(),
+            ),
+            MetadataSyncOutcome::Failed {
+                reason,
+                login_command,
+            } => {
+                let mut next = Vec::new();
+                if let Some(login) = login_command {
+                    next.push(login.clone());
+                }
+                if let Some(retry) = &retry_command {
+                    next.push(retry.clone());
+                }
+                next.push(inspect);
+                let guidance = match login_command {
+                    Some(login) => format!(
+                        "The server rejected the credential; the description is saved locally. Run `{login}`, then re-run {retry_text} to sync it. A push without new commits does not send the description."
+                    ),
+                    None => format!(
+                        "The server did not accept the description; it is saved locally. Re-run {retry_text} to sync it. A push without new commits does not send the description."
+                    ),
+                };
+                (
+                    serde_json::Value::Bool(false),
+                    "failed",
+                    Some(reason.clone()),
+                    retry_command.clone(),
+                    Some(guidance),
+                    next,
+                )
+            }
+            MetadataSyncOutcome::Unconfirmed {
+                reason,
+                reconciliation_commands,
+            } => {
+                // The publication layer already names read-only inspect
+                // commands; add ours only when it named none.
+                let mut next = reconciliation_commands.clone();
+                if next.is_empty() {
+                    next.push(inspect);
+                }
+                (
+                    serde_json::Value::String("unknown".to_string()),
+                    "unknown",
+                    Some(reason.clone()),
+                    None,
+                    Some(format!(
+                        "The sync outcome is unconfirmed; it may have been applied. Inspect remote state with the read-only commands before re-running {retry_text}."
+                    )),
+                    next,
+                )
+            }
+        };
+        Self {
+            schema_version: crate::work_state::SCHEMA_VERSION,
+            branch,
+            description: description.to_string(),
+            local_saved: true,
+            remote_synced,
+            remote_state,
+            remote_error,
+            retry_command: retry,
+            retry_guidance: guidance,
+            recommended_next_commands: next,
+        }
+    }
+}
+
+/// Human retry hint for a failed description sync. Only re-running `oak desc`
+/// resends the description; a push without new commits does not.
+pub(crate) const DESC_RETRY_HINT: &str =
+    "Re-run `oak desc` to retry (a push without new commits does not send the description)";
 
 /// Best-effort sync of a branch's row to the server. Without this, metadata
 /// set after the last push never leaves the machine: a commit-less `oak push`
 /// returns "Already up to date" before sending branch metadata. No-op when
 /// the repo has no remote configured; warns (never errors) on network/auth
-/// failure so the local update always sticks.
+/// failure so the local update always sticks. Returns the outcome so receipt
+/// callers never report a failed or unconfirmed sync as synced.
 async fn sync_branch_metadata_to_server(
     repo: &dyn oak_core::Repository,
     branch_name: &str,
     success_message: &str,
     warning_action: &str,
+    retry_hint: &str,
     emit_success: bool,
-) {
+) -> MetadataSyncOutcome {
     let Ok(Some(remote)) = repo.get_metadata(MetadataKey::RemoteUrl) else {
-        return;
+        return MetadataSyncOutcome::NotLinked;
     };
     let Ok(Some(owner)) = repo.get_metadata(MetadataKey::RepoOwner) else {
-        return;
+        return MetadataSyncOutcome::NotLinked;
     };
     let Ok(Some(repo_name)) = repo.get_metadata(MetadataKey::RepoName) else {
-        return;
+        return MetadataSyncOutcome::NotLinked;
     };
     let token = super::credentials::effective_token(
         &remote,
@@ -874,25 +1091,67 @@ async fn sync_branch_metadata_to_server(
     )
     .await
     {
-        Ok(()) if emit_success => output::success(success_message),
-        Ok(()) => {}
-        Err(e) => {
-            if let OakError::PublicationUnconfirmed {
-                reconciliation_commands,
-                ..
-            } = &e
-            {
-                output::warning(&format!("Saved locally but {warning_action}: {e}"));
-                for command in reconciliation_commands {
-                    output::warning(&format!("Inspect remote state: {command}"));
-                }
-            } else {
-                output::warning(&format!(
-                    "Saved locally but {warning_action}: {e}. Run `oak push` to retry."
-                ));
+        Ok(()) => {
+            if emit_success {
+                output::success(success_message);
             }
+            MetadataSyncOutcome::Synced
         }
+        Err(e) => metadata_sync_failure(e, &remote, warning_action, retry_hint),
     }
+}
+
+/// Classify a failed metadata publication and print the matching warning.
+/// Unconfirmed outcomes get read-only inspect commands, never a retry; an
+/// auth rejection names `oak login` before the retry.
+pub(crate) fn metadata_sync_failure(
+    error: OakError,
+    remote: &str,
+    warning_action: &str,
+    retry_hint: &str,
+) -> MetadataSyncOutcome {
+    if let OakError::PublicationUnconfirmed {
+        reconciliation_commands,
+        ..
+    } = &error
+    {
+        output::warning(&format!("Saved locally but {warning_action}: {error}"));
+        for command in reconciliation_commands {
+            output::warning(&format!("Inspect remote state: {command}"));
+        }
+        return MetadataSyncOutcome::Unconfirmed {
+            reason: error.to_string(),
+            reconciliation_commands: reconciliation_commands.clone(),
+        };
+    }
+    let login_command = metadata_rejection_is_auth(&error).then(|| {
+        format!(
+            "oak login --remote={}",
+            crate::output::shell_quote(&crate::http::redact_url_userinfo(
+                remote.trim_end_matches('/')
+            ))
+        )
+    });
+    match &login_command {
+        Some(login) => output::warning(&format!(
+            "Saved locally but {warning_action}: {error}. Run `{login}`, then: {retry_hint}."
+        )),
+        None => output::warning(&format!(
+            "Saved locally but {warning_action}: {error}. {retry_hint}."
+        )),
+    }
+    MetadataSyncOutcome::Failed {
+        reason: error.to_string(),
+        login_command,
+    }
+}
+
+/// Whether `push_branch_metadata` failed because the server refused the
+/// credential. That function reports a conclusive HTTP rejection as
+/// "... rejected with HTTP <status> ..." (body omitted).
+fn metadata_rejection_is_auth(error: &OakError) -> bool {
+    matches!(error, OakError::Server(message)
+        if message.contains("rejected with HTTP 401") || message.contains("rejected with HTTP 403"))
 }
 
 #[derive(Deserialize)]

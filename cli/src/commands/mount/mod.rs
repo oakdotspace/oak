@@ -1595,6 +1595,8 @@ struct MountStatusJson {
     mount: MountContextJson,
     dirty_overlay: DirtyOverlayJson,
     unpushed_commit_count: usize,
+    #[serde(flatten)]
+    identity: crate::commands::RepoIdentityJson,
 }
 
 #[derive(Debug, Serialize)]
@@ -1621,6 +1623,9 @@ struct MountInfoJson {
     mount: MountContextJson,
     dirty_overlay: DirtyOverlayJson,
     unpushed_commit_count: usize,
+    repository_root: Option<String>,
+    web_url: Option<String>,
+    review_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2048,7 +2053,19 @@ pub fn status_json(dest: &Path) -> Result<()> {
         mount: mount_context_json(&cfg),
         dirty_overlay,
         unpushed_commit_count: state::unpushed_commit_count(&state_dir),
+        identity: mount_identity_json(&cfg, dest),
     })
+}
+
+/// Identity fields for a mount: the virtual branch is the review target.
+fn mount_identity_json(cfg: &MountConfig, dest: &Path) -> crate::commands::RepoIdentityJson {
+    crate::commands::RepoIdentityJson::from_parts(
+        Some(cfg.remote_url.clone()),
+        Some(cfg.owner.clone()),
+        Some(cfg.repo.clone()),
+        Some(dest),
+        Some(&cfg.virtual_branch),
+    )
 }
 
 pub fn status_compact_json(dest: &Path) -> Result<()> {
@@ -2113,6 +2130,7 @@ pub fn info_json(dest: &Path) -> Result<()> {
     let dirty_overlay = dirty_overlay_json(&overlay);
     let progress_state = mount_progress_state(&state_dir)?;
     let (branch, branch_description, parent, head, branch_status) = branch_snapshot(&cache, &cfg)?;
+    let identity = mount_identity_json(&cfg, dest);
     output::print_json(&MountInfoJson {
         branch,
         branch_description,
@@ -2121,13 +2139,16 @@ pub fn info_json(dest: &Path) -> Result<()> {
         branch_status,
         repo_owner: Some(cfg.owner.clone()),
         repo_name: Some(cfg.repo.clone()),
-        remote_url: Some(cfg.remote_url.clone()),
+        remote_url: Some(crate::http::redact_url_userinfo(&cfg.remote_url)),
         merge_in_progress: false,
         sync_in_progress: progress_state.in_progress,
         progress_state,
         mount: mount_context_json(&cfg),
         dirty_overlay,
         unpushed_commit_count: state::unpushed_commit_count(&state_dir),
+        repository_root: identity.repository_root,
+        web_url: identity.web_url,
+        review_url: identity.review_url,
     })
 }
 
@@ -2519,16 +2540,55 @@ pub async fn desc(dest: &Path, description: &str) -> Result<()> {
     // `BranchPushData`; the server's push handler upserts the branch row
     // regardless of whether commits accompany it. We surface a hint instead
     // of erroring on network / auth failures so `oak desc` still succeeds
-    // locally and the next explicit `oak push` can sync.
-    match sync_description_to_server(&cfg, &state_dir).await {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            output::warning(&format!(
-                "Saved locally but couldn't sync to server: {e}. Run `oak push` to retry."
-            ));
-            Ok(())
-        }
+    // locally; re-running `oak desc` is the retry (a commit-less push does
+    // not send the description).
+    if let Err(error) = sync_description_to_server(&cfg, &state_dir).await {
+        super::branch::metadata_sync_failure(
+            error,
+            &cfg.remote_url,
+            "couldn't sync to server",
+            super::branch::DESC_RETRY_HINT,
+        );
     }
+    Ok(())
+}
+
+/// `oak desc --json` inside a mount: same receipt contract as the local
+/// checkout path (`branch::edit_current_branch_json`). Narration stays off
+/// stdout; the receipt never reports a failed or unconfirmed sync as synced.
+pub async fn desc_json(
+    dest: &Path,
+    description: &str,
+    retry_command: Option<String>,
+) -> Result<super::branch::DescReceiptJson> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    cache.edit_branch_description(&cfg.virtual_branch, description)?;
+    let token = token_for_mount(&cfg, &state_dir);
+    let outcome = match super::push::push_branch_metadata(
+        &cache,
+        &cfg.remote_url,
+        &cfg.owner,
+        &cfg.repo,
+        &cfg.virtual_branch,
+        token.as_deref(),
+    )
+    .await
+    {
+        Ok(()) => super::branch::MetadataSyncOutcome::Synced,
+        Err(error) => super::branch::metadata_sync_failure(
+            error,
+            &cfg.remote_url,
+            "couldn't sync to server",
+            super::branch::DESC_RETRY_HINT,
+        ),
+    };
+    Ok(super::branch::DescReceiptJson::new(
+        cfg.virtual_branch.clone(),
+        description,
+        &outcome,
+        retry_command,
+    ))
 }
 
 fn update_description_local(cfg: &MountConfig, state_dir: &Path, description: &str) -> Result<()> {

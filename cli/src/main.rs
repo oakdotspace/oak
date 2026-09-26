@@ -205,6 +205,11 @@ enum Commands {
         /// Read description from a UTF-8 file, or '-' for stdin
         #[arg(long, value_name = "FILE")]
         file: Option<String>,
+
+        /// Emit a JSON receipt: branch, description, local_saved, and
+        /// remote_synced (true/false/"unknown"/"not_linked") with retry guidance
+        #[arg(long)]
+        json: bool,
     },
 
     /// Finalize a branch with preflight, push, and description sync.
@@ -810,8 +815,28 @@ enum Commands {
         remote: Option<String>,
     },
 
+    /// List repositories on an Oak server (read-only)
+    Repo {
+        #[command(subcommand)]
+        action: RepoCommands,
+    },
+
+    /// Inspect credentials and account identity (read-only)
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommands,
+    },
+
     /// Open the project in the web browser
-    Open,
+    Open {
+        /// Print the URL instead of launching a browser
+        #[arg(long, conflicts_with = "json")]
+        print: bool,
+
+        /// Emit the URL and repository identity as JSON without launching a browser
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Send feedback or a feature request to the Oak team
     ///
@@ -1660,6 +1685,10 @@ enum SpaceCommands {
         /// Remote server URL
         #[arg(short, long)]
         remote: Option<String>,
+
+        /// Emit machine-readable JSON (same shape as `oak repo list --json`)
+        #[arg(long)]
+        json: bool,
     },
 
     /// Tear down finished mounts in a space — those whose working tree is
@@ -1672,6 +1701,46 @@ enum SpaceCommands {
         /// Also tear down mounts with uncommitted changes, discarding them.
         #[arg(short, long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RepoCommands {
+    /// List the repositories visible to you on the remote. Without a login
+    /// only public repositories are listed.
+    List {
+        /// Only list repositories owned by this org
+        #[arg(long, value_name = "ORG")]
+        org: Option<String>,
+
+        /// Maximum rows to emit (the payload reports `truncated`)
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=5000))]
+        limit: u32,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Remote server URL
+        #[arg(short, long)]
+        remote: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommands {
+    /// Report the credential source (never the secret), the remote, the
+    /// server-resolved identity, and whether feedback-admin routes answer.
+    /// Exits 0 whenever a report was produced, even when unauthenticated.
+    Status {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Remote server URL (default: OAK_REMOTE, then this checkout's
+        /// remote, then https://oak.space)
+        #[arg(short, long)]
+        remote: Option<String>,
     },
 }
 
@@ -2054,7 +2123,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
             action: FileCommands::Inspect { json, .. },
         } => *json,
         Commands::Space {
-            action: SpaceCommands::Inventory { json, .. },
+            action: SpaceCommands::Inventory { json, .. } | SpaceCommands::Repos { json, .. },
         } => *json,
         Commands::Status {
             json,
@@ -2066,6 +2135,13 @@ fn command_outputs_structured(command: &Commands) -> bool {
         } => *json || *compact || *porcelain || *short,
         Commands::Log { json, .. } | Commands::Info { json } | Commands::Diff { json, .. } => *json,
         Commands::Close { json, .. } => *json,
+        Commands::Desc { json, .. } | Commands::Open { json, .. } => *json,
+        Commands::Repo {
+            action: RepoCommands::List { json, .. },
+        }
+        | Commands::Auth {
+            action: AuthCommands::Status { json, .. },
+        } => *json,
         Commands::Merge { json, .. } => *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
         Commands::Push { json, .. } => *json,
@@ -2140,13 +2216,22 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
             action: FileCommands::Inspect { json: true, .. },
         } => true,
         Commands::Space {
-            action: SpaceCommands::Inventory { json: true, .. },
+            action:
+                SpaceCommands::Inventory { json: true, .. } | SpaceCommands::Repos { json: true, .. },
+        } => true,
+        Commands::Repo {
+            action: RepoCommands::List { json: true, .. },
+        }
+        | Commands::Auth {
+            action: AuthCommands::Status { json: true, .. },
         } => true,
         Commands::Status { json: true, .. }
         | Commands::Log { json: true, .. }
         | Commands::Info { json: true }
         | Commands::Diff { json: true, .. }
         | Commands::Close { json: true, .. }
+        | Commands::Desc { json: true, .. }
+        | Commands::Open { json: true, .. }
         | Commands::Commit { json: true, .. }
         | Commands::Finish { json: true, .. }
         | Commands::Push { json: true, .. }
@@ -2372,6 +2457,7 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         OakError::MergePredictionUncertified(_) => 7,
         OakError::Http(_)
         | OakError::Server(_)
+        | OakError::AuthRequired { .. }
         | OakError::PublicationUnconfirmed { .. }
         | OakError::R2(_)
         | OakError::RemoteRepoNotFound(_)
@@ -2390,6 +2476,30 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         OakError::FinishPreflight(_) => 1,
         _ => 1,
     }
+}
+
+/// The exact command that re-sends the same description, or `None` when it
+/// can't be replayed verbatim (stdin, or inline text too long to quote into a
+/// command line). Never a placeholder: agents may run it literally. User text
+/// always follows `--` (or is attached with `=`), so text that looks like a
+/// flag (`--file=/etc/hosts`, `--help`) is replayed as the description, not
+/// parsed as options.
+fn desc_retry_command(
+    inline: Option<&str>,
+    file: Option<&str>,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    const MAX_INLINE_RETRY_BYTES: usize = 2048;
+    if let Some(text) = inline {
+        return (text.len() <= MAX_INLINE_RETRY_BYTES)
+            .then(|| format!("oak desc --json -- {}", output::shell_quote(text)));
+    }
+    let file = file.filter(|file| *file != "-")?;
+    let path = cwd.join(file);
+    Some(format!(
+        "oak desc --json --file={}",
+        output::shell_quote(&commands::absolute_path_string(&path))
+    ))
 }
 
 /// Inline descriptions are stored verbatim. Shells do not expand `\n` inside
@@ -2727,9 +2837,29 @@ fn main() {
                 }
             }
         }
-        Commands::Desc { description, file } => {
+        Commands::Desc {
+            description,
+            file,
+            json,
+        } => {
+            let retry_command = desc_retry_command(description.as_deref(), file.as_deref(), &cwd);
             read_desc_input("oak desc", description, file).and_then(|description| {
-                if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                if json {
+                    let receipt = if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                        rt.block_on(commands::mount::desc_json(
+                            &dest,
+                            &description,
+                            retry_command,
+                        ))
+                    } else {
+                        rt.block_on(commands::branch::edit_current_branch_json(
+                            &cwd,
+                            &description,
+                            retry_command,
+                        ))
+                    };
+                    receipt.and_then(|receipt| output::print_json(&receipt))
+                } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
                     // Inside a mount, set the description on the virtual branch
                     // in the mount cache db (and best-effort-push it to the
                     // server). The regular `edit_current_branch` path can't see
@@ -3942,7 +4072,81 @@ fn main() {
             commands::whoami::run(&remote)
         })(),
 
-        Commands::Open => commands::open::run(&cwd),
+        Commands::Repo {
+            action:
+                RepoCommands::List {
+                    org,
+                    limit,
+                    json,
+                    remote,
+                },
+        } => (|| {
+            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            let org = org
+                .map(|org| {
+                    let org = org.trim().to_string();
+                    if org.is_empty()
+                        || org
+                            .chars()
+                            .any(|c| c == '/' || c == '\\' || c.is_whitespace() || c.is_control())
+                    {
+                        Err(oak_core::OakError::InvalidArgument(format!(
+                            "Expected an org slug for --org (e.g. `oak`), got '{org}'"
+                        )))
+                    } else {
+                        Ok(org)
+                    }
+                })
+                .transpose()?;
+            if json {
+                rt.block_on(commands::repo::list_json(
+                    &remote,
+                    org.as_deref(),
+                    limit as usize,
+                ))
+                .and_then(|listing| output::print_json(&listing))
+            } else {
+                rt.block_on(commands::repo::list(
+                    &remote,
+                    org.as_deref(),
+                    limit as usize,
+                ))
+            }
+        })(),
+
+        Commands::Auth {
+            action: AuthCommands::Status { json, remote },
+        } => (|| {
+            let explicit = match remote.as_deref() {
+                Some(remote) => Some((
+                    commands::push::normalize_remote_url(remote).ok_or_else(|| {
+                        oak_core::OakError::InvalidArgument(
+                            "remote URL cannot be empty".to_string(),
+                        )
+                    })?,
+                    "argument",
+                )),
+                None => commands::push::env_remote_override().map(|remote| (remote, "env")),
+            };
+            let (remote, source) = commands::auth_status::resolve_remote(explicit, &cwd);
+            let status = rt.block_on(commands::auth_status::status(&remote, &source, &cwd))?;
+            if json {
+                output::print_json(&status)
+            } else {
+                commands::auth_status::print_human(&status);
+                Ok(())
+            }
+        })(),
+
+        Commands::Open { print, json } => {
+            if json {
+                commands::open::run_json(&cwd)
+            } else if print {
+                commands::open::run_print(&cwd)
+            } else {
+                commands::open::run(&cwd)
+            }
+        }
 
         // `--remote`/`--json` are combined from both positions, so
         // `oak feedback --json --remote X link fb-1` and
@@ -4279,9 +4483,14 @@ fn main() {
                 let remote = remote_arg_or_env_or_default(remote.as_deref())?;
                 rt.block_on(commands::spaces::new(&spec, dest.as_deref(), &cwd, &remote))
             })(),
-            SpaceCommands::Repos { org, remote } => (|| {
+            SpaceCommands::Repos { org, remote, json } => (|| {
                 let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                rt.block_on(commands::spaces::repos(org.as_deref(), &cwd, &remote))
+                if json {
+                    rt.block_on(commands::spaces::repos_json(org.as_deref(), &cwd, &remote))
+                        .and_then(|listing| output::print_json(&listing))
+                } else {
+                    rt.block_on(commands::spaces::repos(org.as_deref(), &cwd, &remote))
+                }
             })(),
             SpaceCommands::Clean { dest, force } => {
                 commands::spaces::clean(dest.as_deref(), &cwd, force)
@@ -4578,6 +4787,18 @@ fn print_help() {
     print_cmd("logout", "[-r URL]", "Log out of an Oak server", BLUE);
     print_cmd("whoami", "[-r URL]", "Show the logged-in username", BLUE);
     print_cmd(
+        "auth",
+        "status [-r URL] [--json]",
+        "Credential source, identity, and admin reachability",
+        BLUE,
+    );
+    print_cmd(
+        "repo",
+        "list [--org ORG] [--limit N] [--json]",
+        "List repositories visible to you on the remote",
+        BLUE,
+    );
+    print_cmd(
         "push",
         "[-r URL] [-f] [--repo ORG/REPO] [--json]",
         "Push commits to the remote",
@@ -4654,7 +4875,10 @@ fn print_help() {
             "Scaffold an agent space for an org (one task per dir)",
             MAGENTA,
         );
-        print_sub("repos [ORG]", "List the org's repos to mount for a task");
+        print_sub(
+            "repos [ORG] [--json]",
+            "List the org's repos to mount for a task",
+        );
         print_sub(
             "inventory [ROOT] [--max-entries N --max-depth N --json]",
             "Observe local checkouts and mounts without certifying cleanup",
@@ -4670,7 +4894,12 @@ fn print_help() {
         WHITE,
     );
     print_cmd("archive", "[-o OUTPUT]", "Create a zip archive", WHITE);
-    print_cmd("open", "", "Open the project in a browser", WHITE);
+    print_cmd(
+        "open",
+        "[--print|--json]",
+        "Open the project in a browser (or just print its URL)",
+        WHITE,
+    );
     print_cmd(
         "feedback",
         "[-m TEXT|--file FILE]",

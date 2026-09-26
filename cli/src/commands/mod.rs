@@ -212,9 +212,137 @@ pub fn branch_api_segment(branch: &str) -> String {
     urlencoding::encode(branch).into_owned()
 }
 
+/// Repository identity fields shared by `oak status --json`, `oak info
+/// --json`, and `oak branch show --json` (fb-168, fb-296, fb-371).
+///
+/// `repository_root` is the absolute working-tree root and is informational
+/// only: a path is not a trust boundary, so no classification is derived
+/// from it. The web URLs are present only when the checkout is linked to a
+/// remote (remote URL, owner, and name all known); otherwise they are null.
+/// `review_url` is the branch page (`{remote}/{owner}/{name}/branches/{branch}`)
+/// and is not a claim that the branch has been published.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RepoIdentityJson {
+    pub repo_owner: Option<String>,
+    pub repo_name: Option<String>,
+    pub remote_url: Option<String>,
+    pub repository_root: Option<String>,
+    pub web_url: Option<String>,
+    pub review_url: Option<String>,
+}
+
+impl RepoIdentityJson {
+    /// Build identity from already-known parts.
+    pub fn from_parts(
+        remote_url: Option<String>,
+        repo_owner: Option<String>,
+        repo_name: Option<String>,
+        repository_root: Option<&std::path::Path>,
+        branch: Option<&str>,
+    ) -> Self {
+        // Stored remotes may carry `user:password@`; never print it.
+        let remote_url = remote_url.map(|remote| crate::http::redact_url_userinfo(&remote));
+        let (web_url, review_url) = match (
+            remote_url
+                .as_deref()
+                .filter(|remote| !remote.trim().is_empty()),
+            repo_owner.as_deref().filter(|owner| !owner.is_empty()),
+            repo_name.as_deref().filter(|name| !name.is_empty()),
+        ) {
+            (Some(remote), Some(owner), Some(name)) => {
+                let repo_path = format!("{owner}/{name}");
+                let review_url = branch
+                    .filter(|branch| !branch.is_empty())
+                    .map(|branch| branch_web_url(remote, &repo_path, branch));
+                (Some(repo_web_url(remote, &repo_path)), review_url)
+            }
+            _ => (None, None),
+        };
+        Self {
+            repo_owner,
+            repo_name,
+            remote_url,
+            repository_root: repository_root.map(absolute_path_string),
+            web_url,
+            review_url,
+        }
+    }
+
+    /// Read identity from a local repository's metadata.
+    pub fn from_repo(
+        repo: &dyn Repository,
+        repository_root: Option<&std::path::Path>,
+        branch: Option<&str>,
+    ) -> Result<Self> {
+        Ok(Self::from_parts(
+            repo.get_metadata(MetadataKey::RemoteUrl)?,
+            repo.get_metadata(MetadataKey::RepoOwner)?,
+            repo.get_metadata(MetadataKey::RepoName)?,
+            repository_root,
+            branch,
+        ))
+    }
+}
+
+/// Absolute, lexically normalized path text. Falls back to the input when the
+/// current directory cannot be read (the path is informational only).
+pub fn absolute_path_string(path: &std::path::Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{branch_web_url, parse_owner_repo, repo_web_url};
+    use super::{branch_web_url, parse_owner_repo, repo_web_url, RepoIdentityJson};
+
+    #[test]
+    fn repo_identity_urls_require_a_complete_remote_link() {
+        let linked = RepoIdentityJson::from_parts(
+            Some("https://oak.space/".to_string()),
+            Some("acme".to_string()),
+            Some("web".to_string()),
+            Some(std::path::Path::new("/tmp/checkout")),
+            Some("feature/x"),
+        );
+        assert_eq!(
+            linked.web_url.as_deref(),
+            Some("https://oak.space/acme/web")
+        );
+        assert_eq!(
+            linked.review_url.as_deref(),
+            Some("https://oak.space/acme/web/branches/feature%2Fx")
+        );
+        assert_eq!(linked.repository_root.as_deref(), Some("/tmp/checkout"));
+
+        for (remote, owner, name) in [
+            (None, Some("acme"), Some("web")),
+            (Some("https://oak.space"), None, Some("web")),
+            (Some("https://oak.space"), Some("acme"), None),
+            (Some(" "), Some("acme"), Some("web")),
+        ] {
+            let partial = RepoIdentityJson::from_parts(
+                remote.map(str::to_string),
+                owner.map(str::to_string),
+                name.map(str::to_string),
+                None,
+                Some("b"),
+            );
+            assert_eq!(partial.web_url, None);
+            assert_eq!(partial.review_url, None);
+        }
+
+        let detached = RepoIdentityJson::from_parts(
+            Some("https://oak.space".to_string()),
+            Some("acme".to_string()),
+            Some("web".to_string()),
+            None,
+            Some(""),
+        );
+        assert!(detached.web_url.is_some());
+        assert_eq!(detached.review_url, None);
+    }
 
     #[test]
     fn repo_web_url_trims_slashes() {
@@ -265,6 +393,7 @@ mod tests {
 }
 
 pub mod archive;
+pub mod auth_status;
 pub mod blob_fetch;
 pub mod branch;
 pub mod change;

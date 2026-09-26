@@ -21,9 +21,7 @@ struct RepoListResponse {
 struct RepoInfo {
     name: String,
     description: Option<String>,
-    head: Option<String>,
     owner: Option<String>,
-    updated_at: Option<String>,
 }
 
 /// Format a relative time string from an RFC3339 timestamp
@@ -49,38 +47,218 @@ fn format_relative_time(timestamp: &str) -> String {
     }
 }
 
-/// List repositories on the server
-pub async fn list(remote: &str, sort: &str) -> Result<()> {
+/// Upper bound on the `/api/repos` response body the listing will read.
+const REPO_LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Default and maximum rows `oak repo list` emits.
+pub const REPO_LIST_DEFAULT_LIMIT: usize = 200;
+pub const REPO_LIST_MAX_LIMIT: usize = 5000;
+
+#[derive(Deserialize)]
+struct RepoListWireResponse {
+    repos: Vec<RepoListWireRow>,
+}
+
+#[derive(Deserialize)]
+struct RepoListWireRow {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    head: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    is_public: Option<bool>,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+/// One row of `oak repo list --json` / `oak space repos --json`.
+#[derive(Debug, Serialize)]
+pub struct RepoListEntryJson {
+    /// Null when the server did not report an owner for this row.
+    pub owner: Option<String>,
+    pub name: String,
+    /// `owner/name`, ready for `oak clone`; null when the owner is unknown.
+    pub full_name: Option<String>,
+    /// Head of the repository's default branch as reported by the server.
+    pub default_branch_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_public: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    pub web_url: Option<String>,
+}
+
+/// `oak repo list --json`: read-only listing of the repositories the caller
+/// can see on a remote (fb-165).
+#[derive(Debug, Serialize)]
+pub struct RepoListJson {
+    pub schema_version: u32,
+    pub remote: String,
+    /// Org filter applied client-side; null lists every visible org.
+    pub org: Option<String>,
+    /// Whether a credential was sent. Without one the server lists only
+    /// public repositories.
+    pub authenticated: bool,
+    pub repos: Vec<RepoListEntryJson>,
+    pub count: usize,
+    /// Rows matching the filter before `limit` was applied.
+    pub total_count: usize,
+    pub limit: usize,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recommended_next_commands: Vec<String>,
+}
+
+/// Fetch `GET /api/repos` with the caller's effective credential. The body is
+/// bounded; 401/403 surface as the typed [`OakError::AuthRequired`].
+async fn fetch_repo_rows(remote: &str, token: Option<&str>) -> Result<Vec<RepoListWireRow>> {
     let client = crate::http::api_client();
-
-    let resp = client
+    let timeout = crate::http::read_only_probe_timeout();
+    let mut request = client
         .get(format!("{remote}/api/repos"))
-        .query(&[("sort", sort)])
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+        .query(&[("sort", "name")])
+        .timeout(timeout);
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let transport = |error: reqwest::Error| {
+        OakError::Http(format!(
+            "repository listing from {}: {}",
+            crate::http::redact_url_userinfo(remote),
+            crate::http::transport_failure_reason(&error, timeout)
+        ))
+    };
+    let mut resp = request.send().await.map_err(transport)?;
 
-    if !resp.status().is_success() {
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(OakError::AuthRequired {
+            remote: crate::http::redact_url_userinfo(remote),
+            status: status.as_u16(),
+        });
+    }
+    if status.is_redirection() {
+        // A trusted host move is typed from the Location header alone.
         return Err(crate::http::server_error(resp).await);
     }
+    if !status.is_success() {
+        // Never echo the body: error pages can carry server diagnostics.
+        return Err(OakError::Server(format!(
+            "repository listing failed with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
+        )));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|length| length > REPO_LIST_MAX_BYTES as u64)
+    {
+        return Err(OakError::Server(format!(
+            "repository listing exceeds the {REPO_LIST_MAX_BYTES}-byte client bound"
+        )));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+        if chunk.len() > REPO_LIST_MAX_BYTES.saturating_sub(body.len()) {
+            return Err(OakError::Server(format!(
+                "repository listing exceeds the {REPO_LIST_MAX_BYTES}-byte client bound"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let list: RepoListWireResponse = serde_json::from_slice(&body).map_err(|_| {
+        OakError::Server("the server returned an unreadable repository listing".to_string())
+    })?;
+    Ok(list.repos)
+}
 
-    let list: RepoListResponse = resp
-        .json()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+/// Build the `oak repo list` payload: fetch, filter to `org`, and bound to
+/// `limit` rows (explicitly marked `truncated`).
+pub async fn list_json(remote: &str, org: Option<&str>, limit: usize) -> Result<RepoListJson> {
+    let remote = remote.trim_end_matches('/').to_string();
+    let limit = limit.clamp(1, REPO_LIST_MAX_LIMIT);
+    let token = super::credentials::effective_token(&remote, None);
+    let rows = fetch_repo_rows(&remote, token.as_deref()).await?;
+    // Everything printed uses the remote without any URL userinfo.
+    let remote = crate::http::redact_url_userinfo(&remote);
+    let mut repos: Vec<RepoListEntryJson> = rows
+        .into_iter()
+        .map(|row| {
+            let owner = row.owner.filter(|owner| !owner.is_empty());
+            let full_name = owner.as_ref().map(|owner| format!("{owner}/{}", row.name));
+            let web_url = full_name
+                .as_deref()
+                .map(|full_name| super::repo_web_url(&remote, full_name));
+            RepoListEntryJson {
+                owner,
+                name: row.name,
+                full_name,
+                default_branch_head: row.head,
+                description: row.description.filter(|d| !d.is_empty()),
+                is_public: row.is_public,
+                updated_at: row.updated_at,
+                web_url,
+            }
+        })
+        .filter(|row| org.is_none_or(|org| row.owner.as_deref() == Some(org)))
+        .collect();
+    let total_count = repos.len();
+    let truncated = total_count > limit;
+    repos.truncate(limit);
+    let mut recommended_next_commands = Vec::new();
+    if truncated {
+        let mut command = format!(
+            "oak repo list --json --remote={} --limit {}",
+            crate::output::shell_quote(&remote),
+            total_count.min(REPO_LIST_MAX_LIMIT)
+        );
+        if let Some(org) = org {
+            command.push_str(&format!(" --org={}", crate::output::shell_quote(org)));
+        }
+        recommended_next_commands.push(command);
+    }
+    if let Some(first) = repos.iter().find_map(|row| row.full_name.as_deref()) {
+        // Name the listed remote: without it the clone would target the
+        // default remote (and its credential), not the one listed here.
+        recommended_next_commands.push(format!(
+            "oak clone --shallow --remote={} -- {}",
+            crate::output::shell_quote(&remote),
+            crate::output::shell_quote(first)
+        ));
+    }
+    Ok(RepoListJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        remote,
+        org: org.map(str::to_string),
+        authenticated: token.is_some(),
+        count: repos.len(),
+        repos,
+        total_count,
+        limit,
+        truncated,
+        recommended_next_commands,
+    })
+}
 
-    if list.repos.is_empty() {
+/// List repositories on the server (human-readable).
+pub async fn list(remote: &str, org: Option<&str>, limit: usize) -> Result<()> {
+    let listing = list_json(remote, org, limit).await?;
+
+    if listing.repos.is_empty() {
         output::info("No repositories found");
+        if !listing.authenticated {
+            output::info("Not logged in: only public repositories are listed. Run `oak login`.");
+        }
         return Ok(());
     }
 
-    output::info("Repositories:");
-    output::print_line("");
-
-    for repo in list.repos {
-        let desc = repo.description.unwrap_or_default();
+    for repo in &listing.repos {
+        let label = repo.full_name.clone().unwrap_or_else(|| repo.name.clone());
         let head = repo
-            .head
+            .default_branch_head
+            .as_deref()
             .map(|h| format!(" ({})", &h[..12.min(h.len())]))
             .unwrap_or_default();
         let updated = repo
@@ -88,12 +266,16 @@ pub async fn list(remote: &str, sort: &str) -> Result<()> {
             .as_deref()
             .map(|t| format!(" [{}]", format_relative_time(t)))
             .unwrap_or_default();
-
-        if desc.is_empty() {
-            output::print_line(&format!("  {}{}{}", repo.name, head, updated));
-        } else {
-            output::print_line(&format!("  {}{} - {}{}", repo.name, head, desc, updated));
+        match repo.description.as_deref() {
+            Some(desc) => output::print_line(&format!("{label}{head} - {desc}{updated}")),
+            None => output::print_line(&format!("{label}{head}{updated}")),
         }
+    }
+    if listing.truncated {
+        output::info(&format!(
+            "Showing {} of {} repositories; pass --limit to see more.",
+            listing.count, listing.total_count
+        ));
     }
 
     Ok(())

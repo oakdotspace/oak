@@ -37,6 +37,10 @@ oak switch -c                      # create a generated branch from latest avail
 oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files)
 oak switch -c --clean              # create a clean generated branch, discarding dirty files
 oak desc "what this branch does"   # set the current branch's description
+oak desc --file F --json           # description receipt: local_saved, remote_synced (true/false/"unknown"/"not_linked")
+oak open --print                   # print the branch (or repo) web URL without launching a browser
+oak repo list --json               # repositories visible to you on the remote (owner, name, full_name)
+oak auth status --json             # credential source (never the secret), identity, admin reachability
 oak switch                         # pick a branch interactively
 oak switch my-feature              # switch to an existing branch (fetched from the remote when not local)
 oak merge                          # merge the current branch into main (CI-gated server-side)

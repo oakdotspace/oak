@@ -207,6 +207,32 @@ pub async fn repos(org: Option<&str>, cwd: &Path, remote_url: &str) -> Result<()
     Ok(())
 }
 
+/// `oak space repos [org] --json`: the same payload as `oak repo list --json
+/// --org <org>`, with the org resolved from the `.oak-space` marker when
+/// omitted.
+pub async fn repos_json(
+    org: Option<&str>,
+    cwd: &Path,
+    remote_url: &str,
+) -> Result<crate::commands::repo::RepoListJson> {
+    let org = match org {
+        Some(o) => parse_org(o)?,
+        None => find_space_org(cwd).ok_or_else(|| {
+            OakError::InvalidArgument(
+                "no org given and no .oak-space marker found here; run this inside an Oak space, \
+                 or pass the org explicitly (`oak space repos <org> --json`)."
+                    .to_string(),
+            )
+        })?,
+    };
+    crate::commands::repo::list_json(
+        remote_url,
+        Some(&org),
+        crate::commands::repo::REPO_LIST_MAX_LIMIT,
+    )
+    .await
+}
+
 /// Write `contents` to `path` only if nothing is there yet. Scaffolding should
 /// be additive: re-running `oak space new` on a half-set-up dir fills the gaps
 /// without stomping edits the user (or a previous run) made.

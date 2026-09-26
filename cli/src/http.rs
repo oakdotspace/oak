@@ -217,6 +217,63 @@ async fn bounded_publication_body_with_timeout(
     .map_err(|_| PublicationReceiptReadError::TimedOut)?
 }
 
+/// Default total time bound for read-only diagnostic requests (`oak auth
+/// status`, `oak repo list`). The shared [`api_client`] has no request
+/// timeout so long transfers are never cut off; these small reads opt in per
+/// request instead, so a stalled server yields a typed "timed out" answer.
+pub const READ_ONLY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The per-request bound for read-only diagnostics. `OAK_PROBE_TIMEOUT_SECS`
+/// (1..=300) overrides the default for slow links and tests.
+pub fn read_only_probe_timeout() -> std::time::Duration {
+    std::env::var("OAK_PROBE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| (1..=300).contains(secs))
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(READ_ONLY_PROBE_TIMEOUT)
+}
+
+/// Coarse, secret-free description of a transport failure. reqwest's own
+/// messages can embed URLs, so only the failure class is reported.
+pub fn transport_failure_reason(error: &reqwest::Error, timeout: std::time::Duration) -> String {
+    if error.is_timeout() {
+        format!("timed out after {}s", timeout.as_secs())
+    } else if error.is_connect() {
+        "could not connect".to_string()
+    } else if error.is_body() || error.is_decode() {
+        "the response body could not be read".to_string()
+    } else {
+        "request failed".to_string()
+    }
+}
+
+/// A URL safe to print: any `user:password@` userinfo is removed. A URL
+/// without userinfo is returned byte-for-byte unchanged. Text that does not
+/// parse as a URL is returned with everything up to the last `@` in its
+/// authority dropped, so a credential never survives either way.
+pub fn redact_url_userinfo(url: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(url) {
+        if parsed.username().is_empty() && parsed.password().is_none() {
+            return url.to_string();
+        }
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if scheme.is_empty() {
+        format!("{host}{path}")
+    } else {
+        format!("{scheme}://{host}{path}")
+    }
+}
+
 /// User-Agent sent on every request the CLI makes. reqwest sends no
 /// User-Agent by default, and Cloudflare's bot rules discriminate against
 /// UA-less requests (a byte-identical request with a UA succeeds where the
@@ -462,7 +519,25 @@ fn origin_from_location(location: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::origin_from_location;
+    use super::{origin_from_location, redact_url_userinfo};
+
+    #[test]
+    fn redact_url_userinfo_drops_credentials() {
+        assert_eq!(
+            redact_url_userinfo("https://user:s3cret@oak.example/"),
+            "https://oak.example"
+        );
+        assert_eq!(
+            redact_url_userinfo("http://tok@127.0.0.1:9"),
+            "http://127.0.0.1:9"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://oak.example"),
+            "https://oak.example"
+        );
+        let unparsable = redact_url_userinfo("weird://a:b@[bad/path");
+        assert!(!unparsable.contains("a:b"), "{unparsable}");
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn publication_reply_timeout_starts_after_body_consumption() {

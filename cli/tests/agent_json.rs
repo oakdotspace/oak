@@ -3267,7 +3267,12 @@ fn branch_show_json_matches_list_row_without_requiring_current_branch() {
         &["branch", "show", "feature-show-json", "--json"],
     ));
 
-    assert_eq!(&show, listed);
+    // `show` is the list row plus appended identity fields (repo_owner,
+    // repository_root, web/review URLs); every list-row field must match.
+    for (key, value) in listed.as_object().unwrap() {
+        assert_eq!(&show[key], value, "field {key}");
+    }
+    assert!(show.get("repository_root").is_some());
     assert_eq!(show["current"], false);
     assert!(show["head"].as_str().unwrap().len() >= 40);
 }

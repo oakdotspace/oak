@@ -224,6 +224,11 @@ fn print_status_json(
     // caveat instead of turning an additive field into a new hard failure.
     let branch_changes =
         branch_change_set(repo, branch_name.as_deref(), branch.as_ref(), head.as_ref());
+    let identity = crate::commands::RepoIdentityJson::from_repo(
+        repo,
+        Some(&ctx.work_tree),
+        branch_name.as_deref(),
+    )?;
 
     output::print_json(&output::StatusJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
@@ -240,6 +245,7 @@ fn print_status_json(
         merge_in_progress: progress.merge_in_progress,
         sync_in_progress: progress.sync_in_progress,
         progress_state: progress.json,
+        identity,
     })
 }
 
@@ -397,6 +403,11 @@ fn print_info_json(
         None => None,
     };
     let progress = crate::work_state::checkout_progress_state(ctx);
+    let identity = crate::commands::RepoIdentityJson::from_repo(
+        repo,
+        Some(&ctx.work_tree),
+        branch_name.as_deref(),
+    )?;
 
     output::print_json(&output::InfoJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
@@ -405,12 +416,15 @@ fn print_info_json(
         parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
         head: head.map(|h| h.to_string()),
         branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
-        repo_owner: repo.get_metadata(MetadataKey::RepoOwner)?,
-        repo_name: repo.get_metadata(MetadataKey::RepoName)?,
-        remote_url: repo.get_metadata(MetadataKey::RemoteUrl)?,
+        repo_owner: identity.repo_owner,
+        repo_name: identity.repo_name,
+        remote_url: identity.remote_url,
         merge_in_progress: progress.merge_in_progress,
         sync_in_progress: progress.sync_in_progress,
         progress_state: progress.json,
+        repository_root: identity.repository_root,
+        web_url: identity.web_url,
+        review_url: identity.review_url,
     })
 }
 

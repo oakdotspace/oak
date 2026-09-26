@@ -76,6 +76,8 @@ oak change capture --json         # immutable local change objects; no commit/re
 oak change export CAPTURE_ID --output FILE --json  # local self-contained archive; no overwrite/network
 oak commit                        # local checkpoint (no message, never pushes)
 oak desc "add rate limiting"      # set the branch narrative
+oak desc --file f.md --json       # receipt: local_saved + remote_synced (true/false/"unknown"/"not_linked")
+oak open --print                  # print the branch/repo web URL (no browser); --json adds identity
 oak push                          # publish the branch to the server
 oak push --json                   # publish with exact branch/head receipt
 oak merge --wait                  # squash-merge into main once CI passes

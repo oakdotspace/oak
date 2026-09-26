@@ -230,6 +230,16 @@ pub enum OakError {
         reconciliation_commands: Vec<String>,
     },
 
+    #[error(
+        "The server at {remote} refused the request with HTTP {status}: {}",
+        if *status == 403 {
+            "the credential is not allowed to do this"
+        } else {
+            "authentication is required. Run `oak login` (or set OAK_API_KEY) and retry"
+        }
+    )]
+    AuthRequired { remote: String, status: u16 },
+
     #[error("R2 storage error: {0}")]
     R2(String),
 

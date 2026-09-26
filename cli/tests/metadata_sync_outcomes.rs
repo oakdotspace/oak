@@ -197,6 +197,10 @@ async fn desc_explicit_rejection_preserves_existing_local_save_and_retry_guidanc
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("was rejected with HTTP 403"));
-    assert!(stderr.contains("Run `oak push` to retry"));
+    // A commit-less push does not send the description; only `oak desc`
+    // retries it, after logging in for an auth rejection.
+    assert!(!stderr.contains("oak push"), "{stderr}");
+    assert!(stderr.contains("Re-run `oak desc` to retry"), "{stderr}");
+    assert!(stderr.contains("oak login --remote"), "{stderr}");
     assert!(!stderr.contains("outcome is unconfirmed"));
 }

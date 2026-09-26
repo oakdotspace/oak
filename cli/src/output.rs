@@ -865,6 +865,19 @@ impl JsonErrorEnvelope {
                 None,
                 None,
             ),
+            oak_core::OakError::AuthRequired { remote, status } => (
+                if *status == 403 {
+                    "auth_denied"
+                } else {
+                    "auth_required"
+                },
+                vec![
+                    format!("oak login --remote={}", shell_quote(remote)),
+                    format!("oak whoami --remote={}", shell_quote(remote)),
+                ],
+                None,
+                None,
+            ),
             oak_core::OakError::PublicationUnconfirmed {
                 reconciliation_commands,
                 ..
@@ -960,6 +973,10 @@ pub struct StatusJson {
     pub merge_in_progress: bool,
     pub sync_in_progress: bool,
     pub progress_state: ProgressStateJson,
+    /// Repository identity, working-tree root, and web URLs (null when the
+    /// checkout is not linked to a remote).
+    #[serde(flatten)]
+    pub identity: crate::commands::RepoIdentityJson,
 }
 
 #[derive(Debug, Serialize)]
@@ -1030,6 +1047,12 @@ pub struct InfoJson {
     pub merge_in_progress: bool,
     pub sync_in_progress: bool,
     pub progress_state: ProgressStateJson,
+    /// Absolute working-tree root (informational only).
+    pub repository_root: Option<String>,
+    /// Repository web page; null when no remote is linked.
+    pub web_url: Option<String>,
+    /// Current branch's web page; null when no remote is linked or detached.
+    pub review_url: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Clone)]
@@ -1322,6 +1345,16 @@ pub struct BranchJson {
     pub close_reason: Option<String>,
     pub created_at: String,
     pub current: bool,
+}
+
+/// `oak branch show <name> --json`: the branch row plus repository identity
+/// and web URLs (`review_url` targets the shown branch, not the current one).
+#[derive(Debug, Serialize)]
+pub struct BranchShowJson {
+    #[serde(flatten)]
+    pub branch: BranchJson,
+    #[serde(flatten)]
+    pub identity: crate::commands::RepoIdentityJson,
 }
 
 // ---------------------------------------------------------------------------
@@ -1765,7 +1798,7 @@ pub fn format_log_more_hint_with_mode(
 /// Quote one argument for POSIX shells: plain-safe strings pass through
 /// untouched, anything else is single-quoted (with embedded single quotes
 /// spliced as `'\''`).
-fn shell_quote(arg: &str) -> String {
+pub fn shell_quote(arg: &str) -> String {
     let plain = !arg.is_empty()
         && arg
             .chars()
