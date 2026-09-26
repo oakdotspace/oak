@@ -2089,9 +2089,32 @@ async fn abort_staged_push_v1(
     .await
 }
 
+/// The newest `depth` commits reachable from `branch`'s head through
+/// `parent_hash` only, returned oldest first so the client writes the head
+/// last. Mirrors hosted oakspace `shallow_clone_commits`: the oldest commit's
+/// parent may dangle (the shallow boundary), and a branch without a head
+/// yields nothing.
+fn shallow_commits(repo: &SqliteRepository, branch: &str, depth: u32) -> Result<Vec<Commit>> {
+    let mut walked = Vec::new();
+    let mut current = repo.get_branch_head(branch)?;
+    while let Some(hash) = current {
+        if walked.len() as u64 >= u64::from(depth) {
+            break;
+        }
+        let Some(commit) = repo.get_commit(&hash)? else {
+            break;
+        };
+        current = commit.parent_hash.clone();
+        walked.push(commit);
+    }
+    walked.reverse();
+    Ok(walked)
+}
+
 /// `GET /api/{owner}/{name}/pull` — return commits (+ reachable trees/blobs and
 /// branch heads) on the requested branch since `?since=`. Clone (no
-/// `branch_name`) defaults to the repo's default branch.
+/// `branch_name`) defaults to the repo's default branch. `?depth=N` (N > 0)
+/// returns only the newest N first-parent commits instead (shallow clone).
 async fn pull(
     State(state): State<ServeState>,
     AxPath((owner, name)): AxPath<(String, String)>,
@@ -2108,9 +2131,14 @@ async fn pull(
 
         let since = query.since.as_ref().map(|s| Hash(s.clone()));
         let published = published_object_closure(&repo)?;
-        let mut commits = match &target {
-            Some(b) => repo.get_commits_since(b, since.as_ref())?,
-            None => Vec::new(),
+        // Shallow clone (`oak clone --shallow` sends `depth=1`): mirror hosted
+        // `shallow_clone_commits` — the newest `depth` commits on the target
+        // branch's first-parent chain, oldest first, ignoring `since`. `0`
+        // means "no limit", same as unset.
+        let mut commits = match (query.depth.filter(|depth| *depth > 0), &target) {
+            (Some(depth), Some(b)) => shallow_commits(&repo, b, depth)?,
+            (None, Some(b)) => repo.get_commits_since(b, since.as_ref())?,
+            (_, None) => Vec::new(),
         };
         commits.retain(|commit| published.commits.contains(commit.hash.as_str()));
 
@@ -5761,5 +5789,172 @@ mod tests {
             Some(head),
             "a metadata-only close must not move the branch head"
         );
+    }
+
+    /// Seed `oak/oak` with a first-parent `main` chain of `len` commits (each
+    /// commit's tree holds only its own `f{i}.txt`), a `side` branch commit
+    /// merged into the last `main` commit, and a `feature` branch forked from
+    /// `main`'s head with `feature_len` commits. Returns (main chain oldest
+    /// first, side commit, feature chain oldest first).
+    fn seed_history(root: &Path, len: usize, feature_len: usize) -> (Vec<Hash>, Hash, Vec<Hash>) {
+        let repo = open_for_write(root, "oak", "oak").unwrap();
+        repo.store_branch(&Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&Branch::new(
+            "side".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.store_branch(&Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        let base = Utc::now() - chrono::Duration::hours(1);
+        let mut tick = 0i64;
+        let mut commit_on =
+            |branch: &str, file: &str, parent: Option<Hash>, merge_parent: Option<Hash>| {
+                let blob = repo
+                    .put_blob(format!("{file} content").into_bytes())
+                    .unwrap();
+                let manifest = repo
+                    .put_manifest(vec![oak_core::ManifestEntry {
+                        path: file.to_string(),
+                        blob_hash: blob,
+                        mode: oak_core::FileMode::Regular,
+                    }])
+                    .unwrap();
+                tick += 1;
+                let commit = Commit::with_timestamp(
+                    branch.to_string(),
+                    parent,
+                    merge_parent,
+                    manifest,
+                    "tester".to_string(),
+                    None,
+                    Vec::new(),
+                    base + chrono::Duration::seconds(tick),
+                )
+                .unwrap();
+                repo.store_commit(&commit).unwrap();
+                commit.hash
+            };
+        let mut main = Vec::new();
+        let mut side = None;
+        for i in 0..len {
+            let parent = main.last().cloned();
+            if i + 1 == len {
+                side = Some(commit_on("side", "side.txt", main.first().cloned(), None));
+            }
+            let merge_parent = if i + 1 == len { side.clone() } else { None };
+            main.push(commit_on(
+                "main",
+                &format!("f{i}.txt"),
+                parent,
+                merge_parent,
+            ));
+        }
+        let mut feature = Vec::new();
+        for i in 0..feature_len {
+            let parent = feature.last().or(main.last()).cloned();
+            feature.push(commit_on("feature", &format!("feat{i}.txt"), parent, None));
+        }
+        let side = side.unwrap();
+        repo.set_branch_head("main", main.last().unwrap()).unwrap();
+        repo.set_branch_head("side", &side).unwrap();
+        if let Some(head) = feature.last() {
+            repo.set_branch_head("feature", head).unwrap();
+        }
+        repo.set_head(main.last().unwrap()).unwrap();
+        (main, side, feature)
+    }
+
+    async fn pull_query(base: &str, query: &str) -> PullResponse {
+        let response = test_client()
+            .get(format!("{base}/api/oak/oak/pull{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "pull{query}");
+        response.json().await.unwrap()
+    }
+
+    fn pulled_hashes(response: &PullResponse) -> Vec<String> {
+        response.commits.iter().map(|c| c.hash.clone()).collect()
+    }
+
+    fn hex(hashes: &[Hash]) -> Vec<String> {
+        hashes.iter().map(Hash::to_string).collect()
+    }
+
+    /// Hosted parity (oakspace `repos.rs` `shallow_clone_commits`): `depth=N`
+    /// returns the newest N commits of the first-parent chain from the target
+    /// head, oldest first, with only those commits' trees and blobs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn pull_depth_returns_newest_first_parent_commits_like_hosted() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let (main, side, _) = seed_history(&root, 5, 0);
+        let base = spawn_server(root).await;
+
+        let full = pull_query(&base, "").await;
+        assert_eq!(full.commits.len(), 5, "full clone returns the main chain");
+
+        let shallow = pull_query(&base, "?depth=1").await;
+        assert_eq!(pulled_hashes(&shallow), hex(&main[4..]));
+        assert_eq!(shallow.head.as_deref(), Some(main[4].to_string().as_str()));
+        let blob_count = shallow.blobs.len();
+        assert_eq!(
+            blob_count, 1,
+            "a depth-1 response carries only the head snapshot's blobs"
+        );
+        assert!(
+            shallow.branches.iter().any(|b| b.name == "main"),
+            "branch metadata is unchanged by depth"
+        );
+
+        // First-parent walk: the merged-in side commit is never included,
+        // and the result stays oldest-first so the head is written last.
+        let two = pull_query(&base, "?depth=2").await;
+        assert_eq!(pulled_hashes(&two), hex(&main[3..]));
+        assert!(!pulled_hashes(&two).contains(&side.to_string()));
+
+        // Deeper than history: the whole first-parent chain, nothing more.
+        let deep = pull_query(&base, "?depth=50").await;
+        assert_eq!(pulled_hashes(&deep), hex(&main));
+
+        // depth=0 is "no limit" — identical to an unset depth.
+        let zero = pull_query(&base, "?depth=0").await;
+        assert_eq!(pulled_hashes(&zero), pulled_hashes(&full));
+        assert_eq!(zero.blobs.len(), full.blobs.len());
+        assert_eq!(zero.trees.len(), full.trees.len());
+
+        // Hosted ignores `since` on the shallow path.
+        let since = pull_query(&base, &format!("?depth=1&since={}", main[4])).await;
+        assert_eq!(pulled_hashes(&since), hex(&main[4..]));
+    }
+
+    /// Hosted parity: a branch-selected shallow clone (`oak clone --shallow
+    /// --branch B` sends `depth=1&branch_name=B`) walks from that branch's
+    /// head, following the first parent across the fork into its parent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn pull_depth_with_branch_name_walks_from_that_branch_head() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let (main, _, feature) = seed_history(&root, 3, 2);
+        let base = spawn_server(root).await;
+
+        let one = pull_query(&base, "?depth=1&branch_name=feature").await;
+        assert_eq!(pulled_hashes(&one), hex(&feature[1..]));
+
+        let three = pull_query(&base, "?depth=3&branch_name=feature").await;
+        let mut expected = hex(&main[2..]);
+        expected.extend(hex(&feature));
+        assert_eq!(pulled_hashes(&three), expected);
+
+        let missing = pull_query(&base, "?depth=1&branch_name=nope").await;
+        assert!(missing.commits.is_empty());
     }
 }
