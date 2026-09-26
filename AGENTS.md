@@ -46,6 +46,8 @@ oak ci status                      # CI state for the current branch head — wh
 oak ci wait RUN_ID [RUN_ID...]     # wait read-only for exact runs; add --commit HASH to fence the head
                                    # (exit 0 success, 1 failure/no runs, 3 still running)
 oak ci wait RUN_ID --commit HASH --summary --json # compact metadata; no embedded logs, explicit detail commands
+oak ci wait --current --json --summary # resolve the checkout head once, bind its runs, wait
+                                   # (--events: JSONL step transitions on stderr; stdout stays one document)
 oak ci runs [--limit N]            # list recent CI runs (id, branch, commit, status, duration)
 oak ci logs <run-id>               # a run's step-by-step logs
 oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --json
@@ -53,6 +55,8 @@ oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --js
 oak ci rerun <run-id>              # legacy rerun; reports all IDs, but older servers may use current branch head
 oak ci cancel RUN_ID --commit HASH --json
                                    # exact ordinary push/merge run only; never branch-latest, manual, protected, or release
+oak ci cancel --superseded [--yes] --json
+                                   # dry-run list (or cancel with --yes) older in-flight push runs on this branch
 
 oak feedback show fb-165 --json    # admin-only redacted detail; revision is optional on older servers
 oak feedback transition fb-165 --expected-revision TOKEN --status in_progress --json

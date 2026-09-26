@@ -71,6 +71,14 @@ These are interactive without flags and will hang or fail unattended:
   omitted-detail counts, and read-only detail commands. Legacy JSON is unchanged
   without it; older servers still transfer full run details. Full source hashes
   are required by summary mode. Successful observations are not landing authority.
+- `oak ci wait --current --json [--summary]` — same wait, but it binds once to
+  the checkout head's runs (no run-id lookup). No run yet within
+  `--dispatch-timeout` is state `dispatch_pending`, exit 3. `--events` adds
+  JSONL step transitions on stderr; stdout stays one document. Key on `state`:
+  a `dispatch_pending` document (even with `--summary`) has no observations
+  and omits the summary's `provider`/`execution_backend`/`transfer_scope`.
+  Check `binding`: `other_branch_same_commit` means the runs came from another
+  branch at the same commit. Not publication-aware; not landing authority.
 - Global exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree;
   5 conflicts; 6 network/server/auth.
 - `oak status --porcelain` (alias `-s`) — stable compact changed-path rows.

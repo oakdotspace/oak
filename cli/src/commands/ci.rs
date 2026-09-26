@@ -93,6 +93,31 @@ pub struct CiDispatchReceipt {
     pub run_ids: Vec<u64>,
 }
 
+/// A classified exact-cancel failure. `unknown` means the cancellation POST
+/// may have been recorded (network loss, 408/5xx/redirect/unexpected success,
+/// or an unconfirmed 409); otherwise this request cancelled nothing.
+#[derive(Debug)]
+struct CancelFailure {
+    unknown: bool,
+    error: OakError,
+}
+
+impl CancelFailure {
+    fn refused(error: OakError) -> Self {
+        Self {
+            unknown: false,
+            error,
+        }
+    }
+
+    fn unknown(error: OakError) -> Self {
+        Self {
+            unknown: true,
+            error,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct CancelReceipt {
     pub run_id: u64,
@@ -630,6 +655,19 @@ impl CiClient {
     /// repository authorization remains server-side. This is not an atomic
     /// branch-head comparison and does not advertise a new server capability.
     pub async fn cancel_exact(&self, run_id: u64, expected_commit: &str) -> Result<CancelReceipt> {
+        self.cancel_exact_classified(run_id, expected_commit)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`Self::cancel_exact`] with the failure classified: a known refusal
+    /// (nothing was cancelled by this request) versus an unknown outcome
+    /// (the POST may or may not have been recorded).
+    async fn cancel_exact_classified(
+        &self,
+        run_id: u64,
+        expected_commit: &str,
+    ) -> std::result::Result<CancelReceipt, CancelFailure> {
         if run_id == 0
             || run_id > i64::MAX as u64
             || expected_commit.len() != 64
@@ -637,37 +675,40 @@ impl CiClient {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
-            return Err(OakError::InvalidArgument(
+            return Err(CancelFailure::refused(OakError::InvalidArgument(
                 "CI cancellation requires a positive run id and full lowercase 64-character commit hash"
                     .into(),
-            ));
+            )));
         }
 
-        let run = self.cancel_run_metadata(run_id).await?;
+        let run = self
+            .cancel_run_metadata(run_id)
+            .await
+            .map_err(CancelFailure::refused)?;
         if run.id != run_id || run.commit_hash != expected_commit {
-            return Err(OakError::Server(
+            return Err(CancelFailure::refused(OakError::Server(
                 "CI run identity or commit moved or does not match the requested cancellation; no cancellation request was sent"
                     .into(),
-            ));
+            )));
         }
         if !matches!(run.event.as_str(), "push" | "merge") {
-            return Err(OakError::Server(format!(
+            return Err(CancelFailure::refused(OakError::Server(format!(
                 "CI run {run_id} is not an ordinary push/merge run; manual, protected, release, and unknown events cannot be cancelled by this command. No cancellation request was sent"
-            )));
+            ))));
         }
         if run.status == "completed" {
-            return Err(OakError::Server(format!(
+            return Err(CancelFailure::refused(OakError::Server(format!(
                 "CI run {run_id} is already terminal; no cancellation request was sent"
-            )));
+            ))));
         }
         if !matches!(run.status.as_str(), "queued" | "running")
             || run.conclusion.is_some()
             || run.error.is_some()
             || run.finished_at.is_some()
         {
-            return Err(OakError::Server(format!(
+            return Err(CancelFailure::refused(OakError::Server(format!(
                 "CI run {run_id} has unknown or inconsistent lifecycle metadata; no cancellation request was sent"
-            )));
+            ))));
         }
 
         let client = crate::http::api_client();
@@ -677,9 +718,9 @@ impl CiClient {
             .send()
             .await
             .map_err(|_| {
-                OakError::Server(format!(
+                CancelFailure::unknown(OakError::Server(format!(
                     "CI cancellation outcome is unconfirmed after a network failure. Do not retry blindly; inspect run {run_id} read-only"
-                ))
+                )))
             })?;
         let status = response.status();
         if status == reqwest::StatusCode::NO_CONTENT {
@@ -702,13 +743,13 @@ impl CiClient {
                         && observed.event == run.event
                         && observed.status == "completed" =>
                 {
-                    Err(OakError::Server(format!(
+                    Err(CancelFailure::refused(OakError::Server(format!(
                         "CI cancellation was not accepted because run {run_id} became terminal; terminal no-op confirmed by a read-only exact-run re-fetch"
-                    )))
+                    ))))
                 }
-                _ => Err(OakError::Server(format!(
+                _ => Err(CancelFailure::unknown(OakError::Server(format!(
                     "CI cancellation_not_confirmed: run {run_id} returned HTTP 409, and a bounded read-only re-fetch did not confirm a matching terminal run. No retry was attempted"
-                ))),
+                )))),
             };
         }
         if status == reqwest::StatusCode::REQUEST_TIMEOUT
@@ -716,13 +757,13 @@ impl CiClient {
             || status.is_redirection()
             || status.is_success()
         {
-            return Err(OakError::Server(format!(
+            return Err(CancelFailure::unknown(OakError::Server(format!(
                 "CI cancellation outcome is unconfirmed after HTTP {status}. Do not retry blindly; inspect run {run_id} read-only. The response body and redirect target were omitted"
-            )));
+            ))));
         }
-        Err(OakError::Server(format!(
+        Err(CancelFailure::refused(OakError::Server(format!(
             "CI cancellation was rejected (HTTP {status}); no cancellation was recorded by this request. The response body was omitted because remote diagnostics may contain secrets"
-        )))
+        ))))
     }
 
     /// `POST /ci/runs` — dispatch a manual run of `workflow` at
@@ -1022,6 +1063,8 @@ struct WaitObservation<'a> {
     observed_run_id: u64,
     observed_commit: &'a str,
     state: &'a str,
+    /// Canonical web page for the run (derived from the configured remote).
+    run_url: String,
     run: &'a CiRun,
 }
 
@@ -1034,6 +1077,9 @@ struct WaitJson<'a> {
     /// "success" | "failure" | "timeout"
     state: &'a str,
     observations: Vec<WaitObservation<'a>>,
+    /// Present only for `--current`: how the head was resolved and bound.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    current: Option<CurrentTargetJson>,
     recommended_next_commands: Vec<String>,
 }
 
@@ -1057,6 +1103,10 @@ struct WaitSummaryObservation<'a> {
     failed_steps_omitted: usize,
     log_bytes_returned: usize,
     details_command: String,
+    /// Canonical web page for the run, derived locally from the configured
+    /// remote (credentials, query, and fragment stripped); never a
+    /// server-supplied string.
+    run_url: String,
 }
 
 #[derive(Serialize)]
@@ -1077,6 +1127,8 @@ struct WaitSummaryJson<'a> {
     expected_commit: Option<&'a str>,
     state: &'a str,
     observations: Vec<WaitSummaryObservation<'a>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    current: Option<CurrentTargetJson>,
     recommended_next_commands: Vec<String>,
 }
 
@@ -1088,7 +1140,11 @@ fn summary_failure(status: &str, conclusion: Option<&str>) -> bool {
         || (status == "completed" && conclusion.is_none())
 }
 
-fn wait_summary_observation<'a>(run: &'a CiRun, at: &'a str) -> WaitSummaryObservation<'a> {
+fn wait_summary_observation<'a>(
+    run: &'a CiRun,
+    at: &'a str,
+    run_url: String,
+) -> WaitSummaryObservation<'a> {
     const DETAIL_LIMIT: usize = 8;
     let mut failed_job_ids = Vec::new();
     let mut failed_steps = Vec::new();
@@ -1138,6 +1194,7 @@ fn wait_summary_observation<'a>(run: &'a CiRun, at: &'a str) -> WaitSummaryObser
         failed_steps_total,
         log_bytes_returned: 0,
         details_command: format!("oak ci logs {} --summary --json", run.id),
+        run_url,
     }
 }
 
@@ -1247,15 +1304,273 @@ pub async fn cancel(path: &Path, run_id: u64, expected_commit: &str, json: bool)
     }
 }
 
+/// How many recent runs `cancel --superseded` scans for the current branch.
+pub const SUPERSEDED_SCAN_LIMIT: usize = 100;
+
+#[derive(Serialize)]
+struct SupersededCandidateJson {
+    run_id: u64,
+    commit_hash: String,
+    event: String,
+    status: String,
+    workflow_name: String,
+    run_url: String,
+    /// Whether this run passed every client-side eligibility check.
+    eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip_reason: Option<&'static str>,
+    /// "would_cancel" (dry run) | "cancelled" | "not_cancelled" (refused
+    /// before or by the server; nothing cancelled by this request) |
+    /// "outcome_unknown" (the POST may have been recorded: inspect read-only,
+    /// never retry blindly) | "skipped" (ineligible; nothing sent)
+    action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_stop: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SupersededJson<'a> {
+    schema_version: u32,
+    mode: &'static str,
+    dry_run: bool,
+    branch: &'a str,
+    head: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_branch_head: Option<&'a str>,
+    /// Runs observed for exactly the current head on this branch.
+    head_run_ids: Vec<u64>,
+    runs_scanned: usize,
+    scan_limit: usize,
+    /// Why no cancellation may be sent at all (present only when blocked).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_reason: Option<&'static str>,
+    candidates: Vec<SupersededCandidateJson>,
+    recommended_next_commands: Vec<String>,
+}
+
+/// `oak ci cancel --superseded [--yes] [--json]` (fb-358, client half).
+///
+/// Lists in-flight ordinary `push` runs on the *current branch* whose commit
+/// is not the current head and which are older than the newest run for that
+/// head. Dry run by default; `--yes` cancels each through the existing
+/// exact-run path ([`CiClient::cancel_exact`]), which re-reads the run and
+/// rejects manual/protected/release/terminal/moved runs before any POST.
+///
+/// Fails closed (sends nothing) unless the checkout head is exactly the
+/// published remote branch head and a run for that head is observed: a stale
+/// checkout must never cancel runs for a newer published commit.
+/// Returns the exit code: 0 ok, 1 blocked under `--yes` or any cancellation
+/// not confirmed.
+pub async fn cancel_superseded(path: &Path, execute: bool, json: bool) -> Result<i32> {
+    let (api, branch, head) = {
+        let ctx = crate::resolve::resolve(path)?;
+        let repo = ctx.open()?;
+        let api = CiClient::from_open_repo(repo.as_ref())?;
+        let (branch, head) = checkout_identity(repo.as_ref())?;
+        (api, branch, head)
+    };
+    let remote = remote_branch_head(&api, &branch, CI_MUTATION_TIMEOUT).await;
+    let runs = api.list_runs(SUPERSEDED_SCAN_LIMIT).await?;
+    let mut head_run_ids: Vec<u64> = runs
+        .iter()
+        .filter(|run| run.branch == branch && run.commit_hash == head)
+        .map(|run| run.id)
+        .collect();
+    head_run_ids.sort_unstable();
+    let newest_head_run = head_run_ids.last().copied();
+    let remote_head = match &remote {
+        Ok(Some(remote)) => Some(remote.as_str()),
+        _ => None,
+    };
+    let blocked_reason = match &remote {
+        Err(_) => Some("remote_branch_head_unavailable"),
+        Ok(None) => Some("branch_not_published"),
+        Ok(Some(remote)) if remote != &head => Some("checkout_head_is_not_remote_branch_head"),
+        Ok(Some(_)) if newest_head_run.is_none() => Some("no_run_observed_for_head"),
+        Ok(Some(_)) => None,
+    };
+
+    let mut candidates = Vec::new();
+    let mut any_failed = false;
+    for run in runs.iter().filter(|run| {
+        run.branch == branch
+            && run.event == "push"
+            && run.commit_hash != head
+            && run.gate_state() == CiGateState::Running
+    }) {
+        let skip_reason = if !matches!(run.status.as_str(), "queued" | "running")
+            || run.conclusion.is_some()
+            || run.finished_at.is_some()
+        {
+            Some("lifecycle_not_in_flight")
+        } else if !summary_commit_valid(&run.commit_hash) {
+            Some("commit_hash_not_full")
+        } else if newest_head_run.is_some_and(|newest| run.id > newest) {
+            Some("newer_than_head_run")
+        } else {
+            None
+        };
+        let eligible = skip_reason.is_none() && blocked_reason.is_none();
+        let mut candidate = SupersededCandidateJson {
+            run_id: run.id,
+            commit_hash: run.commit_hash.clone(),
+            event: run.event.clone(),
+            status: run.status.clone(),
+            workflow_name: run.workflow_name.clone(),
+            run_url: api.run_url(run.id)?,
+            eligible,
+            skip_reason,
+            action: if !eligible {
+                "skipped"
+            } else if execute {
+                "not_cancelled"
+            } else {
+                "would_cancel"
+            },
+            execution_stop: None,
+            error: None,
+        };
+        if eligible && execute {
+            match api.cancel_exact_classified(run.id, &run.commit_hash).await {
+                Ok(receipt) => {
+                    candidate.action = "cancelled";
+                    candidate.execution_stop = Some(receipt.execution_stop);
+                }
+                Err(failure) => {
+                    // cancel_exact's errors are redacted by construction; a
+                    // failure is never retried here. An unknown outcome is
+                    // never reported as a known "not cancelled".
+                    any_failed = true;
+                    if failure.unknown {
+                        candidate.action = "outcome_unknown";
+                    }
+                    candidate.error = Some(failure.error.to_string());
+                }
+            }
+        }
+        candidates.push(candidate);
+    }
+    candidates.sort_by_key(|candidate| candidate.run_id);
+
+    let eligible_count = candidates.iter().filter(|c| c.eligible).count();
+    let json_flag = if json { " --json" } else { "" };
+    let mut recommended = Vec::new();
+    if !execute && eligible_count > 0 {
+        recommended.push(format!("oak ci cancel --superseded --yes{json_flag}"));
+    }
+    match blocked_reason {
+        Some("checkout_head_is_not_remote_branch_head" | "branch_not_published") => {
+            recommended.push(format!("oak status{json_flag}"));
+        }
+        Some("no_run_observed_for_head") => {
+            recommended.push(format!("oak ci wait --current{json_flag}"));
+        }
+        _ => {}
+    }
+    for candidate in candidates
+        .iter()
+        .filter(|c| c.action == "cancelled" || c.error.is_some())
+    {
+        recommended.push(format!(
+            "oak ci status --run {} --commit {} --json",
+            candidate.run_id, candidate.commit_hash
+        ));
+    }
+
+    let candidates_empty = candidates.is_empty();
+    if json {
+        output::print_json(&SupersededJson {
+            schema_version: SCHEMA_VERSION,
+            mode: "superseded",
+            dry_run: !execute,
+            branch: &branch,
+            head: &head,
+            remote_branch_head: remote_head,
+            head_run_ids,
+            runs_scanned: runs.len(),
+            scan_limit: SUPERSEDED_SCAN_LIMIT,
+            blocked_reason,
+            candidates,
+            recommended_next_commands: recommended,
+        })?;
+    } else {
+        let short = &head[..head.len().min(12)];
+        if candidates.is_empty() {
+            output::info(&format!(
+                "No superseded in-flight push runs for {branch}@{short} in the {} most recent runs.",
+                runs.len()
+            ));
+        }
+        for candidate in &candidates {
+            let detail = match (&candidate.error, candidate.skip_reason) {
+                (Some(error), _) => format!(" — {error}"),
+                (None, Some(reason)) => format!(" ({reason})"),
+                (None, None) => String::new(),
+            };
+            output::print_line(&format!(
+                "#{:<5} {} {}@{}  {}  {}{detail}",
+                candidate.run_id,
+                candidate.workflow_name,
+                branch,
+                &candidate.commit_hash[..candidate.commit_hash.len().min(12)],
+                candidate.status,
+                candidate.action,
+            ));
+        }
+        if let Some(reason) = blocked_reason {
+            output::warning(&format!(
+                "Nothing will be cancelled: {reason}. The checkout head must be the published branch head with an observed run."
+            ));
+        } else if !execute && eligible_count > 0 {
+            output::info("Dry run: nothing was cancelled. Re-run with --yes to cancel the runs marked would_cancel.");
+        }
+        if candidates.iter().any(|c| c.action == "outcome_unknown") {
+            output::warning(
+                "Some cancellation outcomes are unknown (the request may have been recorded). Inspect those runs read-only; do not retry blindly.",
+            );
+        }
+        if candidates.iter().any(|c| c.action == "cancelled") {
+            output::warning(
+                "Backend execution stop is best effort and is not confirmed by this response.",
+            );
+        }
+        for command in &recommended {
+            output::info(command);
+        }
+    }
+    Ok(
+        if any_failed || (execute && blocked_reason.is_some() && !candidates_empty) {
+            CiGateState::Failure.exit_code()
+        } else {
+            0
+        },
+    )
+}
+
 /// `oak ci runs [--limit N] [--json]` — recent runs for this repo.
 pub async fn runs(path: &Path, limit: usize, json: bool) -> Result<()> {
     let api = CiClient::from_repo(path)?;
     let runs = api.list_runs(limit.max(1)).await?;
 
     if json {
+        // Append `run_url` to each run (append-only schema); a server that
+        // already supplies one keeps its value.
+        let mut with_urls = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let mut run = run.clone();
+            if !run.extra.contains_key("run_url") {
+                run.extra.insert(
+                    "run_url".to_string(),
+                    serde_json::Value::String(api.run_url(run.id)?),
+                );
+            }
+            with_urls.push(run);
+        }
         return output::print_json(&RunsJson {
             schema_version: SCHEMA_VERSION,
-            runs: &runs,
+            runs: &with_urls,
         });
     }
 
@@ -1636,6 +1951,382 @@ pub async fn rerun(path: &Path, run_id: u64, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Opt-in progress reporting for `oak ci wait` (fb-326/352/406/472).
+///
+/// Progress is derived only from the run/job/step metadata the wait already
+/// polls: status and conclusion transitions, never log text, and never test
+/// counts (the server does not report any). Every event goes to stderr so
+/// stdout keeps the single final document `--json` consumers parse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProgressMode {
+    /// No progress output (the legacy contract).
+    #[default]
+    Off,
+    /// Human-readable lines on stderr.
+    Text,
+    /// One JSON object per line (JSONL) on stderr.
+    Jsonl,
+}
+
+/// Knobs shared by exact-run and current-head waits.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitOptions {
+    pub timeout: std::time::Duration,
+    pub json: bool,
+    pub summary: bool,
+    pub progress: ProgressMode,
+}
+
+/// Hard cap on progress events per invocation, heartbeats included. A final
+/// `progress_truncated` event marks the cap so silence is never ambiguous.
+const MAX_PROGRESS_EVENTS: usize = 200;
+/// Minimum quiet interval before a heartbeat restates what is still running.
+const PROGRESS_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Poll interval while waiting for a current-head run to be dispatched. The
+/// runs list is heavier than one run's metadata, so it is polled less often.
+const DISPATCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+/// Default bound on how long `--current` waits for a run to appear.
+pub const DEFAULT_DISPATCH_TIMEOUT_SECS: u64 = 120;
+
+/// Workflow-defined names are shown in progress output, bounded and stripped
+/// of control characters so a hostile name cannot drive the terminal.
+fn progress_name(name: &str) -> String {
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+    if cleaned.is_empty() {
+        "-".to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Serialize)]
+struct ProgressEvent<'a> {
+    schema_version: u32,
+    event: &'a str,
+    /// Whole seconds since this wait started (observation time, not CI time).
+    elapsed_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_ids: Option<&'a [u64]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_name: Option<String>,
+    /// 1-based position of the step within its job, and the job's step count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conclusion: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate_state: Option<&'static str>,
+}
+
+impl<'a> ProgressEvent<'a> {
+    fn new(event: &'a str, elapsed_secs: u64) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            event,
+            elapsed_secs,
+            run_id: None,
+            run_ids: None,
+            commit: None,
+            job_id: None,
+            job_name: None,
+            step_id: None,
+            step_name: None,
+            step_index: None,
+            step_count: None,
+            status: None,
+            conclusion: None,
+            exit_code: None,
+            gate_state: None,
+        }
+    }
+
+    fn text(&self) -> String {
+        let at = format_duration_secs(self.elapsed_secs as i64);
+        let outcome = match (&self.status, &self.conclusion) {
+            (_, Some(conclusion)) => conclusion.clone(),
+            (Some(status), None) => status.clone(),
+            (None, None) => String::new(),
+        };
+        let exit = self
+            .exit_code
+            .map(|code| format!(" (exit {code})"))
+            .unwrap_or_default();
+        match self.event {
+            "step" => format!(
+                "ci progress +{at}: run #{} {} step {}/{} {}: {outcome}{exit}",
+                self.run_id.unwrap_or_default(),
+                self.job_name.as_deref().unwrap_or("-"),
+                self.step_index.unwrap_or_default(),
+                self.step_count.unwrap_or_default(),
+                self.step_name.as_deref().unwrap_or("-"),
+            ),
+            "run" => format!(
+                "ci progress +{at}: run #{} {outcome}",
+                self.run_id.unwrap_or_default()
+            ),
+            "heartbeat" => format!(
+                "ci progress +{at}: still waiting on run #{}{}",
+                self.run_id.unwrap_or_default(),
+                match (&self.job_name, &self.step_name) {
+                    (Some(job), Some(step)) => format!(
+                        " ({job} step {}/{} {step} {outcome})",
+                        self.step_index.unwrap_or_default(),
+                        self.step_count.unwrap_or_default()
+                    ),
+                    _ => format!(" ({outcome})"),
+                }
+            ),
+            "dispatch_pending" => format!(
+                "ci progress +{at}: no CI run observed yet for commit {}; waiting for dispatch",
+                self.commit.map(|c| &c[..c.len().min(12)]).unwrap_or("-")
+            ),
+            "bound" => format!(
+                "ci progress +{at}: bound to run(s) {} for commit {}",
+                self.run_ids
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|id| format!("#{id}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                self.commit.map(|c| &c[..c.len().min(12)]).unwrap_or("-")
+            ),
+            "progress_truncated" => format!(
+                "ci progress +{at}: progress event limit ({MAX_PROGRESS_EVENTS}) reached; further progress suppressed until the final result"
+            ),
+            other => format!("ci progress +{at}: {other}"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RunProgress {
+    state: (String, Option<String>),
+    steps: std::collections::HashMap<(u64, u64), (String, Option<String>)>,
+}
+
+/// Tracks observed run/step state and emits bounded transition events.
+struct ProgressTracker {
+    mode: ProgressMode,
+    started: tokio::time::Instant,
+    last_emit: tokio::time::Instant,
+    emitted: usize,
+    truncated: bool,
+    runs: std::collections::HashMap<u64, RunProgress>,
+}
+
+impl ProgressTracker {
+    fn new(mode: ProgressMode, started: tokio::time::Instant) -> Self {
+        Self {
+            mode,
+            started,
+            last_emit: started,
+            emitted: 0,
+            truncated: false,
+            runs: std::collections::HashMap::new(),
+        }
+    }
+
+    fn elapsed_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    fn emit(&mut self, event: &ProgressEvent<'_>) {
+        if self.mode == ProgressMode::Off || self.truncated {
+            return;
+        }
+        if self.emitted >= MAX_PROGRESS_EVENTS {
+            self.truncated = true;
+            let marker = ProgressEvent::new("progress_truncated", self.elapsed_secs());
+            self.write(&marker);
+            return;
+        }
+        self.emitted += 1;
+        self.last_emit = tokio::time::Instant::now();
+        self.write(event);
+    }
+
+    fn write(&self, event: &ProgressEvent<'_>) {
+        use std::io::Write as _;
+        let line = match self.mode {
+            ProgressMode::Off => return,
+            ProgressMode::Text => event.text(),
+            ProgressMode::Jsonl => match serde_json::to_string(event) {
+                Ok(line) => line,
+                Err(_) => return,
+            },
+        };
+        // Progress is advisory: a closed stderr must not abort the wait or
+        // change its exit code, so write errors are deliberately ignored.
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
+
+    fn dispatch_pending(&mut self, commit: &str) {
+        let mut event = ProgressEvent::new("dispatch_pending", self.elapsed_secs());
+        event.commit = Some(commit);
+        self.emit(&event);
+    }
+
+    fn bound(&mut self, run_ids: &[u64], commit: &str) {
+        let mut event = ProgressEvent::new("bound", self.elapsed_secs());
+        event.run_ids = Some(run_ids);
+        event.commit = Some(commit);
+        self.emit(&event);
+    }
+
+    /// Record one polled observation and emit its transitions. The first
+    /// observation of a run reports the run state plus any step already
+    /// running or concluded non-successfully; later observations report
+    /// every step whose status or conclusion changed.
+    fn observe(&mut self, run: &CiRun) {
+        if self.mode == ProgressMode::Off {
+            return;
+        }
+        let first = !self.runs.contains_key(&run.id);
+        let previous = self.runs.remove(&run.id).unwrap_or_default();
+        let mut next = RunProgress {
+            state: (run.status.clone(), run.conclusion.clone()),
+            steps: std::collections::HashMap::new(),
+        };
+        let elapsed = self.elapsed_secs();
+        let mut events = Vec::new();
+        for job in run.jobs.iter().flatten() {
+            for (index, step) in job.steps.iter().enumerate() {
+                let key = (job.id, step.id);
+                let state = (step.status.clone(), step.conclusion.clone());
+                let changed = match previous.steps.get(&key) {
+                    Some(old) => *old != state,
+                    None if first => {
+                        step.status == "running"
+                            || step
+                                .conclusion
+                                .as_deref()
+                                .is_some_and(|c| !matches!(c, "success" | "skipped"))
+                    }
+                    None => step.status != "queued",
+                };
+                if changed {
+                    let mut event = ProgressEvent::new("step", elapsed);
+                    event.run_id = Some(run.id);
+                    event.job_id = Some(job.id);
+                    event.job_name = Some(progress_name(&job.name));
+                    event.step_id = Some(step.id);
+                    event.step_name = Some(progress_name(&step.name));
+                    event.step_index = Some(index + 1);
+                    event.step_count = Some(job.steps.len());
+                    event.status = Some(progress_name(&step.status));
+                    event.conclusion = step.conclusion.as_deref().map(progress_name);
+                    event.exit_code = step.exit_code;
+                    events.push(event);
+                }
+                next.steps.insert(key, state);
+            }
+        }
+        let run_changed = first || previous.state != next.state;
+        if run_changed {
+            let mut event = ProgressEvent::new("run", elapsed);
+            event.run_id = Some(run.id);
+            event.status = Some(progress_name(&run.status));
+            event.conclusion = run.conclusion.as_deref().map(progress_name);
+            event.gate_state = Some(run.gate_state().as_str());
+            // Run-level state leads on first sight and on start; terminal
+            // conclusions follow the step transitions that caused them.
+            if run.gate_state() == CiGateState::Running {
+                events.insert(0, event);
+            } else {
+                events.push(event);
+            }
+        }
+        self.runs.insert(run.id, next);
+        for event in &events {
+            self.emit(event);
+        }
+    }
+
+    /// Restate what is still running after a quiet interval, so a long step
+    /// is visibly alive without flooding the stream.
+    fn heartbeat(&mut self, runs: &std::collections::BTreeMap<u64, CiRun>) {
+        if self.mode == ProgressMode::Off
+            || self.truncated
+            || self.last_emit.elapsed() < PROGRESS_HEARTBEAT
+        {
+            return;
+        }
+        let elapsed = self.elapsed_secs();
+        let mut events = Vec::new();
+        for run in runs
+            .values()
+            .filter(|run| run.gate_state() == CiGateState::Running)
+        {
+            let mut event = ProgressEvent::new("heartbeat", elapsed);
+            event.run_id = Some(run.id);
+            event.status = Some(progress_name(&run.status));
+            let current = run.jobs.iter().flatten().find_map(|job| {
+                job.steps
+                    .iter()
+                    .enumerate()
+                    .find(|(_, step)| step.status == "running")
+                    .map(|(index, step)| (job, index, step))
+            });
+            if let Some((job, index, step)) = current {
+                event.job_id = Some(job.id);
+                event.job_name = Some(progress_name(&job.name));
+                event.step_id = Some(step.id);
+                event.step_name = Some(progress_name(&step.name));
+                event.step_index = Some(index + 1);
+                event.step_count = Some(job.steps.len());
+                event.status = Some(progress_name(&step.status));
+            }
+            events.push(event);
+        }
+        for event in &events {
+            self.emit(event);
+        }
+        // Even with nothing running, do not re-check every poll.
+        self.last_emit = tokio::time::Instant::now();
+    }
+}
+
+/// How a `--current` wait resolved its target, reported alongside the
+/// normal wait document so the binding is auditable.
+#[derive(Serialize, Clone)]
+struct CurrentTargetJson {
+    /// Always "current_head": the checkout head resolved once at start.
+    subject: &'static str,
+    current_branch: String,
+    /// How the bound runs were chosen, once, never re-resolved:
+    /// "latest_run_per_workflow_for_exact_commit_on_current_branch" (runs
+    /// recorded on this branch) or "other_branch_same_commit" (no run on this
+    /// branch appeared within the dispatch bound; the bound runs are the
+    /// newest per workflow for the same commit on other branches, e.g. a
+    /// fresh branch cut from a main commit). Neither is publication-aware
+    /// like the server merge gate, and a workflow dispatched after binding
+    /// is not included; success is an observation, not landing authority.
+    binding: &'static str,
+    /// Branches the bound runs were recorded on, when any differs from
+    /// `current_branch`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    bound_branches: Vec<String>,
+    dispatch_waited_ms: u64,
+    runs_scanned: usize,
+    scan_limit: usize,
+}
+
 /// Wait for one or more exact run ids to reach a terminal state. A supplied
 /// commit is an additional fence: observing any run at a different commit
 /// fails closed before the command reports a gate result.
@@ -1666,14 +2357,42 @@ pub async fn wait_with_summary(
     json: bool,
     summary: bool,
 ) -> Result<i32> {
-    if summary && (!json || expected_commit.is_some_and(|c| !summary_commit_valid(c))) {
+    wait_with_options(
+        path,
+        requested_run_ids,
+        expected_commit,
+        WaitOptions {
+            timeout,
+            json,
+            summary,
+            progress: ProgressMode::Off,
+        },
+    )
+    .await
+}
+
+fn validate_wait_options(options: &WaitOptions, expected_commit: Option<&str>) -> Result<()> {
+    if options.summary
+        && (!options.json || expected_commit.is_some_and(|c| !summary_commit_valid(c)))
+    {
         return Err(OakError::InvalidArgument(
             "CI wait summary requires --json and, if supplied, a full 64-digit commit hash".into(),
         ));
     }
+    Ok(())
+}
+
+/// Exact-run wait with every option, including opt-in progress.
+pub async fn wait_with_options(
+    path: &Path,
+    requested_run_ids: &[u64],
+    expected_commit: Option<&str>,
+    options: WaitOptions,
+) -> Result<i32> {
+    validate_wait_options(&options, expected_commit)?;
     if requested_run_ids.is_empty() {
         return Err(OakError::InvalidArgument(
-            "oak ci wait requires at least one run id".to_string(),
+            "oak ci wait requires at least one run id (or --current)".to_string(),
         ));
     }
     if requested_run_ids.contains(&0) {
@@ -1681,9 +2400,280 @@ pub async fn wait_with_summary(
             "oak ci wait requires non-zero run ids".to_string(),
         ));
     }
-
     let api = CiClient::from_repo(path)?;
     let started = tokio::time::Instant::now();
+    let mut progress = ProgressTracker::new(options.progress, started);
+    wait_exact(
+        path,
+        &api,
+        requested_run_ids,
+        expected_commit,
+        options,
+        started,
+        &mut progress,
+        None,
+    )
+    .await
+}
+
+pub(crate) const BINDING_CURRENT_BRANCH: &str =
+    "latest_run_per_workflow_for_exact_commit_on_current_branch";
+pub(crate) const BINDING_OTHER_BRANCH: &str = "other_branch_same_commit";
+
+/// Newest run per workflow for exactly `commit`, optionally restricted to
+/// runs recorded on `branch`. Like the server gate's per-workflow query but
+/// NOT publication-aware. Returned ids are sorted.
+fn current_head_run_ids(runs: &[CiRun], commit: &str, branch: Option<&str>) -> Vec<u64> {
+    let mut newest = std::collections::BTreeMap::<&str, u64>::new();
+    for run in runs
+        .iter()
+        .filter(|run| run.commit_hash == commit && branch.is_none_or(|b| run.branch == b))
+    {
+        let workflow = run
+            .workflow_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .unwrap_or(run.workflow_name.as_str());
+        let entry = newest.entry(workflow).or_insert(run.id);
+        *entry = (*entry).max(run.id);
+    }
+    let mut ids: Vec<u64> = newest.into_values().filter(|id| *id > 0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+#[derive(Serialize)]
+struct DispatchPendingJson<'a> {
+    schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projection: Option<&'static str>,
+    requested_run_ids: [u64; 0],
+    expected_commit: &'a str,
+    /// "dispatch_pending": no run for the exact head was observed in time.
+    state: &'static str,
+    observations: [u64; 0],
+    #[serde(flatten)]
+    current: CurrentTargetJson,
+    /// The remote branch head, when it could be read. `head_published`
+    /// false means no run for this head should be expected until a push.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_branch_head: Option<String>,
+    /// true / false when the remote head was read; absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head_published: Option<bool>,
+    note: &'static str,
+    recommended_next_commands: Vec<String>,
+}
+
+/// Best-effort remote branch head: `Ok(None)` means the branch is not on the
+/// remote; an error means the head is unknown.
+async fn remote_branch_head(
+    api: &CiClient,
+    branch: &str,
+    budget: std::time::Duration,
+) -> Result<Option<String>> {
+    let client = crate::http::api_client();
+    let endpoint = format!("{}/{}", api.owner, api.repo);
+    let head = tokio::time::timeout(
+        budget,
+        super::push::fetch_remote_branch_head(
+            &client,
+            api.remote.trim_end_matches('/'),
+            &endpoint,
+            branch,
+            api.token.as_deref(),
+        ),
+    )
+    .await
+    .map_err(|_| OakError::Http("remote branch head request timed out".into()))??;
+    Ok(head.map(|hash| hash.to_string()))
+}
+
+/// `oak ci wait --current`: resolve the checkout's branch head once, bind
+/// to the newest run per workflow for exactly that commit, preferring runs
+/// on this branch (waiting a bounded time for dispatch; other-branch
+/// same-commit runs are bound only after that, and labelled), then wait on
+/// those exact runs with the head as the `--commit` fence. It never
+/// re-resolves the head or follows a newer run. Not publication-aware and
+/// blind to workflows dispatched after binding (see `CurrentTargetJson`).
+pub async fn wait_current(
+    path: &Path,
+    options: WaitOptions,
+    dispatch_timeout: std::time::Duration,
+) -> Result<i32> {
+    validate_wait_options(&options, None)?;
+    let (api, branch, head) = {
+        let ctx = crate::resolve::resolve(path)?;
+        let repo = ctx.open()?;
+        let api = CiClient::from_open_repo(repo.as_ref())?;
+        let (branch, head) = checkout_identity(repo.as_ref())?;
+        (api, branch, head)
+    };
+    let started = tokio::time::Instant::now();
+    let mut progress = ProgressTracker::new(options.progress, started);
+    let one_shot = options.timeout.is_zero() || dispatch_timeout.is_zero();
+    // Overall I/O budget: the same one-second ceiling as a one-shot probe.
+    let overall_deadline = started
+        + if options.timeout.is_zero() {
+            std::time::Duration::from_secs(1)
+        } else {
+            options.timeout
+        };
+    let dispatch_deadline = (started + dispatch_timeout.min(options.timeout)).min(overall_deadline);
+    let mut announced_pending = false;
+    let mut runs_scanned;
+    let mut binding = BINDING_CURRENT_BRANCH;
+    let mut bound_branches = Vec::new();
+    let bound = loop {
+        let runs = match tokio::time::timeout_at(overall_deadline, api.list_runs(STATUS_SCAN_LIMIT))
+            .await
+        {
+            Ok(result) => Some(result?),
+            Err(_) => None,
+        };
+        let list_timed_out = runs.is_none();
+        runs_scanned = runs.as_ref().map_or(0, Vec::len);
+        let runs = runs.unwrap_or_default();
+        // Prefer runs recorded on this branch: a same-commit run on another
+        // branch may be an older publication's (or main's) result.
+        let ids = current_head_run_ids(&runs, &head, Some(&branch));
+        if !ids.is_empty() {
+            break ids;
+        }
+        let now = tokio::time::Instant::now();
+        if list_timed_out || one_shot || now >= dispatch_deadline {
+            // Only after the dispatch bound: bind same-commit runs from other
+            // branches, labelled explicitly, rather than report nothing.
+            let other = current_head_run_ids(&runs, &head, None);
+            if !other.is_empty() {
+                binding = BINDING_OTHER_BRANCH;
+                for run in runs.iter().filter(|run| other.contains(&run.id)) {
+                    if !bound_branches.contains(&run.branch) {
+                        bound_branches.push(run.branch.clone());
+                    }
+                }
+                bound_branches.sort();
+            }
+            break other;
+        }
+        if !announced_pending {
+            progress.dispatch_pending(&head);
+            announced_pending = true;
+        }
+        tokio::time::sleep_until(dispatch_deadline.min(now + DISPATCH_POLL_INTERVAL)).await;
+    };
+    let current = CurrentTargetJson {
+        subject: "current_head",
+        current_branch: branch.clone(),
+        binding,
+        bound_branches,
+        dispatch_waited_ms: started.elapsed().as_millis() as u64,
+        runs_scanned,
+        scan_limit: STATUS_SCAN_LIMIT,
+    };
+
+    if bound.is_empty() {
+        // Diagnostic only: a short, separate budget so an unknown remote
+        // head degrades to `head_published` absent rather than a long stall.
+        // Bounded by what is left of --timeout too, so `--timeout 0` stays a
+        // one-second probe; an exhausted budget reports the head as unknown.
+        let budget = std::time::Duration::from_secs(10)
+            .min(overall_deadline.saturating_duration_since(tokio::time::Instant::now()));
+        let remote = if budget.is_zero() {
+            Err(OakError::Http(
+                "no time left to read the remote branch head".into(),
+            ))
+        } else {
+            remote_branch_head(&api, &branch, budget).await
+        };
+        let (remote_branch_head, head_published) = match &remote {
+            Ok(Some(remote)) => (Some(remote.clone()), Some(remote == &head)),
+            Ok(None) => (None, Some(false)),
+            Err(_) => (None, None),
+        };
+        let json_flag = if options.json { " --json" } else { "" };
+        let summary_flag = if options.summary { " --summary" } else { "" };
+        let mut recommended = Vec::new();
+        if head_published == Some(false) {
+            recommended.push(format!("oak push{json_flag}"));
+        }
+        recommended.push(format!("oak ci wait --current{json_flag}{summary_flag}"));
+        recommended.push(format!("oak ci runs --json --limit {STATUS_SCAN_LIMIT}"));
+        let note = "No run for the exact checkout head was observed within the dispatch bound. This is not a CI result: dispatch may still be pending, the head may be unpublished, or no workflow matched. The wait never binds to a run for another commit.";
+        if options.json {
+            output::print_json(&DispatchPendingJson {
+                schema_version: SCHEMA_VERSION,
+                projection: options.summary.then_some("summary"),
+                requested_run_ids: [],
+                expected_commit: &head,
+                state: "dispatch_pending",
+                observations: [],
+                current,
+                remote_branch_head,
+                head_published,
+                note,
+                recommended_next_commands: recommended,
+            })?;
+        } else {
+            output::warning(&format!(
+                "No CI run observed for {branch}@{} after {}s (scanned the {runs_scanned} most recent runs). {}",
+                &head[..head.len().min(12)],
+                started.elapsed().as_secs(),
+                match head_published {
+                    Some(false) => "The checkout head is not the published branch head; push it first.",
+                    Some(true) => "Dispatch may still be pending, or no workflow matched this head.",
+                    None => "Dispatch may still be pending, the head may be unpublished, or no workflow matched.",
+                }
+            ));
+            for command in &recommended {
+                output::info(command);
+            }
+        }
+        // Not a CI conclusion: report "not yet known", the same retryable
+        // code as a wait timeout.
+        return Ok(CiGateState::Running.exit_code());
+    }
+
+    progress.bound(&bound, &head);
+    let remaining = if options.timeout.is_zero() {
+        std::time::Duration::ZERO
+    } else {
+        options.timeout.saturating_sub(started.elapsed())
+    };
+    wait_exact(
+        path,
+        &api,
+        &bound,
+        Some(&head),
+        WaitOptions {
+            timeout: remaining,
+            ..options
+        },
+        tokio::time::Instant::now(),
+        &mut progress,
+        Some(current),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_exact(
+    path: &Path,
+    api: &CiClient,
+    requested_run_ids: &[u64],
+    expected_commit: Option<&str>,
+    options: WaitOptions,
+    started: tokio::time::Instant,
+    progress: &mut ProgressTracker,
+    current: Option<CurrentTargetJson>,
+) -> Result<i32> {
+    let WaitOptions {
+        timeout,
+        json,
+        summary,
+        ..
+    } = options;
     let poll_once = timeout.is_zero();
     // A zero timeout is the documented one-shot probe. Give that single
     // request a small, finite I/O budget so an immediately available result
@@ -1738,6 +2728,7 @@ pub async fn wait_with_summary(
                     )));
                 }
             }
+            progress.observe(&run);
             observed_at.insert(*requested, chrono::Utc::now().to_rfc3339());
             observed.insert(*requested, run);
         }
@@ -1767,18 +2758,19 @@ pub async fn wait_with_summary(
             } else {
                 CiGateState::Success.exit_code()
             };
-            let observations: Vec<_> = requested_run_ids
-                .iter()
-                .filter_map(|requested| {
-                    observed.get(requested).map(|run| WaitObservation {
+            let mut observations = Vec::new();
+            for requested in requested_run_ids {
+                if let Some(run) = observed.get(requested) {
+                    observations.push(WaitObservation {
                         requested_run_id: *requested,
                         observed_run_id: run.id,
                         observed_commit: &run.commit_hash,
                         state: run.gate_state().as_str(),
+                        run_url: api.run_url(run.id)?,
                         run,
-                    })
-                })
-                .collect();
+                    });
+                }
+            }
             let recommended_next_commands = match state {
                 // Summary never advises a merge; plain text prints no advice.
                 "success" if summary || !json => Vec::new(),
@@ -1814,6 +2806,16 @@ pub async fn wait_with_summary(
             };
 
             if summary {
+                let mut summary_observations = Vec::new();
+                for id in requested_run_ids {
+                    if let (Some(run), Some(at)) = (observed.get(id), observed_at.get(id)) {
+                        summary_observations.push(wait_summary_observation(
+                            run,
+                            at,
+                            api.run_url(run.id)?,
+                        ));
+                    }
+                }
                 output::print_json(&WaitSummaryJson {
                     schema_version: SCHEMA_VERSION,
                     projection: "summary",
@@ -1823,15 +2825,8 @@ pub async fn wait_with_summary(
                     requested_run_ids,
                     expected_commit,
                     state,
-                    observations: requested_run_ids
-                        .iter()
-                        .filter_map(|id| {
-                            Some(wait_summary_observation(
-                                observed.get(id)?,
-                                observed_at.get(id)?,
-                            ))
-                        })
-                        .collect(),
+                    observations: summary_observations,
+                    current,
                     recommended_next_commands,
                 })?;
             } else if json {
@@ -1841,6 +2836,7 @@ pub async fn wait_with_summary(
                     expected_commit,
                     state,
                     observations,
+                    current,
                     recommended_next_commands,
                 })?;
             } else {
@@ -1856,6 +2852,7 @@ pub async fn wait_with_summary(
             return Ok(exit);
         }
 
+        progress.heartbeat(&observed);
         tokio::time::sleep_until(
             deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1)),
         )
@@ -1954,6 +2951,52 @@ mod tests {
         assert_eq!(CiGateState::Success.exit_code(), 0);
         assert_eq!(CiGateState::Failure.exit_code(), 1);
         assert_eq!(CiGateState::Running.exit_code(), 3);
+    }
+
+    #[test]
+    fn current_head_binding_is_newest_run_per_workflow_for_exact_commit() {
+        let mk = |id: u64, workflow: &str, commit: &str| CiRun {
+            id,
+            workflow_name: workflow.to_string(),
+            workflow_path: Some(format!(".oak/workflows/{workflow}.yml")),
+            commit_hash: commit.to_string(),
+            ..CiRun::default()
+        };
+        let runs = vec![
+            mk(9, "ci", "other"),
+            mk(8, "lint", "head"),
+            mk(7, "ci", "head"),
+            mk(5, "ci", "head"),
+        ];
+        assert_eq!(current_head_run_ids(&runs, "head", None), vec![7, 8]);
+        assert!(current_head_run_ids(&runs, "missing", None).is_empty());
+        let mut on_branch = runs.clone();
+        on_branch[1].branch = "feature".into();
+        on_branch[3].branch = "feature".into();
+        assert_eq!(
+            current_head_run_ids(&on_branch, "head", Some("feature")),
+            vec![5, 8]
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_events_are_capped_with_one_truncation_marker() {
+        let mut tracker = ProgressTracker::new(ProgressMode::Jsonl, tokio::time::Instant::now());
+        for _ in 0..(MAX_PROGRESS_EVENTS + 50) {
+            tracker.dispatch_pending(&"a".repeat(64));
+        }
+        assert_eq!(tracker.emitted, MAX_PROGRESS_EVENTS);
+        assert!(tracker.truncated);
+        let mut off = ProgressTracker::new(ProgressMode::Off, tokio::time::Instant::now());
+        off.dispatch_pending("x");
+        assert_eq!(off.emitted, 0);
+    }
+
+    #[test]
+    fn progress_names_are_bounded_and_control_free() {
+        assert_eq!(progress_name("te\u{1b}[31mst"), "te[31mst");
+        assert_eq!(progress_name(&"x".repeat(500)).len(), 80);
+        assert_eq!(progress_name(""), "-");
     }
 
     #[test]

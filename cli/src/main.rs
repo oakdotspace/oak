@@ -1303,11 +1303,27 @@ enum CiCommands {
     },
 
     /// Wait for exact CI run ids to reach terminal states without mutating
-    /// repository or CI state.
+    /// repository or CI state. Exit codes: 0 success, 1 failure, 3 timeout
+    /// (or, with --current, no run dispatched yet: state `dispatch_pending`).
     Wait {
         /// Run ids to wait for (from `oak ci runs`, `status`, or `rerun`).
-        #[arg(required = true, num_args = 1..)]
+        #[arg(required_unless_present = "current", num_args = 1..)]
         run_ids: Vec<u64>,
+
+        /// Wait for the current branch head instead of run ids: resolve the
+        /// head once, bind to the newest run per workflow for exactly that
+        /// commit on this branch (waiting up to --dispatch-timeout; then
+        /// same-commit runs from other branches, labelled), and fence the
+        /// wait with that commit. Never binds to an older head. Not the
+        /// publication-aware merge gate.
+        #[arg(long, conflicts_with_all = ["run_ids", "commit"])]
+        current: bool,
+
+        /// With --current: seconds to wait for a run to be dispatched for the
+        /// head before reporting `dispatch_pending` (bounded by --timeout;
+        /// default 120).
+        #[arg(long, value_name = "SECS", requires = "current")]
+        dispatch_timeout: Option<u64>,
 
         /// Require every observed run to belong to this exact commit hash.
         #[arg(long, value_name = "HASH")]
@@ -1326,6 +1342,16 @@ enum CiCommands {
         /// Full legacy run details may still be downloaded from older servers.
         #[arg(long, requires = "json")]
         summary: bool,
+
+        /// Print bounded step-transition progress on stderr while waiting
+        /// (from run/step metadata only; no logs, no test counts). Stdout
+        /// keeps the single final document.
+        #[arg(long)]
+        progress: bool,
+
+        /// Emit progress as JSON lines on stderr (implies --progress).
+        #[arg(long)]
+        events: bool,
     },
 
     /// Show a run's step-by-step logs.
@@ -1364,13 +1390,30 @@ enum CiCommands {
 
     /// Cancel an exact ordinary push/merge run. Manual, protected, release,
     /// terminal, moved, and unknown runs are rejected before mutation.
+    /// With --superseded, list (dry run) or, with --yes, cancel older
+    /// in-flight push runs on the current branch whose commit is not the head.
     Cancel {
         /// Exact run id to cancel (never inferred from a branch or latest run).
-        run_id: u64,
+        #[arg(required_unless_present = "superseded")]
+        run_id: Option<u64>,
 
         /// Full lowercase commit hash that the run must match.
-        #[arg(long, value_name = "HASH")]
-        commit: String,
+        #[arg(long, value_name = "HASH", required_unless_present = "superseded")]
+        commit: Option<String>,
+
+        /// Target in-flight ordinary push runs on the current branch that an
+        /// exact newer published head superseded. Dry run unless --yes.
+        #[arg(long, conflicts_with_all = ["run_id", "commit"])]
+        superseded: bool,
+
+        /// With --superseded: only list what would be cancelled (default).
+        #[arg(long, requires = "superseded", conflicts_with = "yes")]
+        dry_run: bool,
+
+        /// With --superseded: actually cancel each listed eligible run through
+        /// the exact-run cancel path.
+        #[arg(long, requires = "superseded")]
+        yes: bool,
 
         /// Emit a minimal machine-readable receipt.
         #[arg(long)]
@@ -3502,22 +3545,53 @@ fn main() {
             },
             CiCommands::Wait {
                 run_ids,
+                current,
+                dispatch_timeout,
                 commit,
                 timeout,
                 json,
                 summary,
-            } => match rt.block_on(commands::ci::wait_with_summary(
-                &cwd,
-                &run_ids,
-                commit.as_deref(),
-                std::time::Duration::from_secs(timeout),
-                json,
-                summary,
-            )) {
-                Ok(0) => Ok(()),
-                Ok(code) => output::exit_process(code),
-                Err(e) => Err(e),
-            },
+                progress,
+                events,
+            } => {
+                let options = commands::ci::WaitOptions {
+                    timeout: std::time::Duration::from_secs(timeout),
+                    json,
+                    summary,
+                    progress: if events {
+                        commands::ci::ProgressMode::Jsonl
+                    } else if progress {
+                        commands::ci::ProgressMode::Text
+                    } else {
+                        commands::ci::ProgressMode::Off
+                    },
+                };
+                let result = if dispatch_timeout.is_some() && !current {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "--dispatch-timeout requires --current".into(),
+                    ))
+                } else if current {
+                    rt.block_on(commands::ci::wait_current(
+                        &cwd,
+                        options,
+                        std::time::Duration::from_secs(
+                            dispatch_timeout.unwrap_or(commands::ci::DEFAULT_DISPATCH_TIMEOUT_SECS),
+                        ),
+                    ))
+                } else {
+                    rt.block_on(commands::ci::wait_with_options(
+                        &cwd,
+                        &run_ids,
+                        commit.as_deref(),
+                        options,
+                    ))
+                };
+                match result {
+                    Ok(0) => Ok(()),
+                    Ok(code) => output::exit_process(code),
+                    Err(e) => Err(e),
+                }
+            }
             CiCommands::Logs {
                 run_id,
                 json,
@@ -3538,10 +3612,33 @@ fn main() {
                 rt.block_on(commands::ci::rerun(&cwd, run_id, json))
             }
             CiCommands::Cancel {
+                superseded: true,
+                yes,
+                json,
+                ..
+            } => match rt.block_on(commands::ci::cancel_superseded(&cwd, yes, json)) {
+                Ok(0) => Ok(()),
+                Ok(code) => output::exit_process(code),
+                Err(e) => Err(e),
+            },
+            CiCommands::Cancel {
                 run_id,
                 commit,
                 json,
-            } => rt.block_on(commands::ci::cancel(&cwd, run_id, &commit, json)),
+                dry_run,
+                yes,
+                ..
+            } => match (run_id, commit) {
+                _ if dry_run || yes => Err(oak_core::OakError::InvalidArgument(
+                    "--dry-run and --yes require --superseded".into(),
+                )),
+                (Some(run_id), Some(commit)) => {
+                    rt.block_on(commands::ci::cancel(&cwd, run_id, &commit, json))
+                }
+                _ => Err(oak_core::OakError::InvalidArgument(
+                    "oak ci cancel requires RUN_ID and --commit HASH (or --superseded)".into(),
+                )),
+            },
         },
 
         Commands::CiFetch {
@@ -4268,7 +4365,10 @@ fn print_help() {
     );
     print_sub("runs [--limit N]", "List recent CI runs");
     print_sub("status", "CI state for the current branch head");
-    print_sub("wait RUN_ID...", "Wait for exact runs to finish");
+    print_sub(
+        "wait RUN_ID...|--current",
+        "Wait for exact runs or the head's runs",
+    );
     print_sub("logs RUN_ID", "Show a run's step logs");
     print_sub(
         "trigger --expected-commit HASH --idempotency-key KEY",
@@ -4278,6 +4378,10 @@ fn print_help() {
     print_sub(
         "cancel RUN_ID --commit HASH",
         "Cancel an exact ordinary push/merge run",
+    );
+    print_sub(
+        "cancel --superseded [--yes]",
+        "List/cancel older in-flight runs on this branch",
     );
 
     // Mount (built on macOS, Linux, and Windows). Always advertised — `oak

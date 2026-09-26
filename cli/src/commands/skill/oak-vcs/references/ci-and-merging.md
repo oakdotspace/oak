@@ -37,6 +37,8 @@ oak ci status --run RUN_ID --commit HASH --json # inspect an exact run, independ
 oak ci wait RUN_ID...     # wait read-only for those exact runs to finish
 oak ci wait RUN_ID --commit HASH --json  # also fail closed on head mismatch
 oak ci wait RUN_ID --commit HASH --summary --json # compact, log-free exact-run observations
+oak ci wait --current --json --summary # bind to the checkout head's runs, then wait
+oak ci wait --current --json --events  # same, with JSONL step transitions on stderr
 oak ci runs [--limit N]   # recent runs: id, branch, commit, status, duration
 oak ci logs RUN_ID        # step-by-step logs for a run
 oak ci logs RUN_ID --summary --json # metadata only, no logs or script bodies
@@ -44,6 +46,8 @@ oak ci logs RUN_ID --failed --max-bytes 65536 --json # failed steps with bounded
 oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --json
 oak ci rerun RUN_ID       # legacy request; returns IDs, not an exact-commit guarantee
 oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
+oak ci cancel --superseded --json      # dry run: older in-flight push runs on this branch
+oak ci cancel --superseded --yes --json # cancel those, each via the exact-run path
 ```
 
 All take `--json`.
@@ -101,6 +105,49 @@ bound all polling and response I/O; retry commands retain the supplied
 echoed into an advised command). `--timeout 0` is a one-shot probe whose
 single request has a one-second I/O ceiling.
 
+`oak ci wait --current` removes the separate `ci status` lookup. It resolves
+the checkout branch head **once**, then binds to the newest run per workflow
+for exactly that commit **recorded on the current branch**, and waits on those
+run ids with the head as the `--commit` fence. It never re-resolves the head
+and never binds to a run for another commit. Same-commit runs on other
+branches (an older publication, or main's merge run for a branch cut from
+main) are ignored while this branch's own run may still be dispatched; only
+after `--dispatch-timeout` are they bound, labelled
+`binding: "other_branch_same_commit"` with `bound_branches`. Otherwise
+`binding` is `latest_run_per_workflow_for_exact_commit_on_current_branch`.
+
+Limits: this is **not** the server merge gate. The gate is publication-aware
+(it knows when a republished head's CI delivery is still pending) and the
+client cannot see that, so a republish of the same commit on this branch may
+bind the earlier publication's run. The server exposes no expected-workflow
+set, so with several workflows the command binds whichever runs exist at
+binding time; a workflow dispatched later is not included and success can be
+reported early. Success is an observation about the bound runs, not landing
+authority — the merge gate still decides.
+
+If no run for the head appears within `--dispatch-timeout SECS` (default 120,
+bounded by `--timeout`), it reports state `dispatch_pending` with exit `3`
+(not a CI result; retry later) plus `head_published` when the remote branch
+head could be read within the remaining `--timeout` budget (at most 10 s;
+`--timeout 0` stays a one-second probe), recommending `oak push` first when
+the head is unpublished. JSON adds `subject` (`current_head`),
+`current_branch`, `binding`, `bound_branches` (when other-branch runs were
+bound), `dispatch_waited_ms`, `runs_scanned`, and `scan_limit`; exit codes are
+otherwise identical to an exact-run wait.
+
+`--progress` prints bounded progress lines on stderr while waiting; `--events`
+prints the same events as JSON lines on stderr instead. Stdout still carries
+only the single final document. Events come from run/job/step status and
+conclusion metadata already polled: `dispatch_pending`, `bound`, `run`, `step`
+(one per status/conclusion transition, with 1-based `step_index`/`step_count`),
+and a `heartbeat` after 60 quiet seconds. They never contain log text, scripts,
+or test counts (the server reports none). At most 200 events are printed, then
+one `progress_truncated` marker.
+
+Every wait observation, and every run in `oak ci runs --json`, carries
+`run_url`: the canonical web page, built locally from the configured remote
+with credentials, query, and fragment stripped.
+
 For compact agent gates use `oak ci wait RUN_ID... --summary --json`.
 This opt-in projection preserves the legacy wait payload when omitted. Summary
 mode requires full 64-digit source hashes (including `--commit`, if supplied);
@@ -110,8 +157,8 @@ per-run `observed_at` timestamps, gate state, and failure counts. Runner/backend
 evidence is explicitly unavailable in this projection; the provider field does
 not identify a cloud or execution host.
 
-No logs, commands, arbitrary error text, names, URLs, or unknown server fields are
-embedded. At most eight failed job IDs and eight failed step identities appear
+No logs, commands, arbitrary error text, names, server-supplied URLs, or unknown
+server fields are embedded (the locally derived `run_url` is the one URL). At most eight failed job IDs and eight failed step identities appear
 per run; totals and omitted counts are explicit. `details_command` retrieves the
 complete step metadata using the existing `ci logs --summary --json` surface.
 Failure advice retrieves logs only on explicit request with a 64 KiB log-text
@@ -171,6 +218,25 @@ exact immutable run record, and only sends the existing cancellation POST when
 the ID and commit match, the event is exactly `push` or `merge`, and the run is
 known to be queued or running. It never guesses the latest branch run, performs
 bulk cancellation, or cancels `manual` runs (including protected/release work).
+
+`oak ci cancel --superseded` is the only multi-run form, and it is a dry run
+unless `--yes` is given. It lists in-flight (`queued`/`running`) `push` runs on
+the **current branch** whose commit is not the checkout head and that are older
+than the newest run observed for the head; other branches, `merge`/`manual`
+runs, and newer runs are never candidates. It sends nothing unless the
+checkout head is exactly the published remote branch head and a run for that
+head is observed (`blocked_reason` says why otherwise). First-push runs with
+event `branch.created` are never candidates (only `push` is), which errs on
+the side of not cancelling. With `--yes`, each
+eligible run goes through the same exact-run `cancel RUN_ID --commit HASH`
+preflight and POST described below, one at a time, never retried. Each
+candidate's `action` is `cancelled`, `not_cancelled` (refused before or by the
+server; this request cancelled nothing), `outcome_unknown` (network loss,
+408/5xx/redirect, or an unconfirmed 409 after the POST: the cancellation may
+have been recorded; inspect read-only, never retry blindly), `skipped`, or
+`would_cancel` (dry run). Any `not_cancelled` or `outcome_unknown` exits `1`. Cancelling a
+run another reviewer is waiting on turns their wait into `cancelled`, so use it
+only for your own branch.
 
 The preflight response is limited to 1 MiB and 60 seconds. An older server may
 embed logs in run detail; if that makes the response exceed the limit, the

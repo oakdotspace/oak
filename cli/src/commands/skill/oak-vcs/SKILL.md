@@ -180,7 +180,8 @@ land it.** Pushing makes work reviewable; merging changes main.
 `0` success · `1` generic failure · `2` usage · `3` repo locked ·
 `4` dirty working tree blocked the operation · `5` conflicts ·
 `6` network/server/auth. (`oak ci status`: `0` passed, `1` failed or no runs,
-`3` still running. `oak ci wait`: `0` passed, `1` failed, `3` timed out;
+`3` still running. `oak ci wait`: `0` passed, `1` failed, `3` timed out
+(or, with `--current`, no run dispatched yet for the head);
 an absent requested run or a head mismatch fails closed with `6`.)
 
 ## Reference files — read when the task needs them
