@@ -299,8 +299,10 @@ enum Commands {
         #[arg(long, requires = "hunks")]
         max_bytes: Option<usize>,
 
-        /// Print the diff to stdout instead of opening the interactive browser
-        #[arg(long, conflicts_with = "name_only")]
+        /// Print the diff to stdout instead of opening the interactive
+        /// browser. Combines with --name-only / --stat, which are already
+        /// non-interactive and take precedence over full hunks
+        #[arg(long)]
         print: bool,
 
         /// Show per-file +added/-removed line counts instead of full hunks
@@ -335,6 +337,34 @@ enum Commands {
         /// large-file notice. NUL-containing binary files still stay binary.
         #[arg(short = 'a', long = "text")]
         text: bool,
+
+        /// Check added lines for whitespace errors (trailing whitespace,
+        /// space before tab in indent, new blank lines at EOF) and
+        /// unresolved conflict markers instead of showing the diff. Prints
+        /// `path:line: problem`, or with --json one document listing
+        /// {path, line, kind}. Exits 1 when problems are found, 0 when clean
+        #[arg(
+            long,
+            conflicts_with_all = ["name_only", "stat", "hunks", "word_diff", "fingerprint", "verify_fingerprint", "exit_code"]
+        )]
+        check: bool,
+
+        /// Add a `fingerprint` object to the working-tree --json document:
+        /// {change_id, base_commit, base_tree, result_tree,
+        /// changed_file_count}. `change_id` is the id `oak change capture`
+        /// would record for the same tree and paths; computing it writes
+        /// nothing and needs no linked remote
+        #[arg(long, requires = "json", conflicts_with = "branch")]
+        fingerprint: bool,
+
+        /// Recompute the working-tree fingerprint (optionally scoped to
+        /// paths) and exit 1 unless its change_id equals ID. Writes nothing
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with_all = ["branch", "name_only", "stat", "print", "hunks", "fingerprint"]
+        )]
+        verify_fingerprint: Option<String>,
     },
 
     /// Show the status of the working directory
@@ -358,6 +388,12 @@ enum Commands {
         /// Apply pending remote-merge branch reconciliation before printing
         #[arg(long, conflicts_with_all = ["json", "porcelain", "short"])]
         reconcile: bool,
+
+        /// Add a `fingerprint` object to the --json document — the same
+        /// read-only working-tree identity as `oak diff --json
+        /// --fingerprint` (the id `oak change capture` would record)
+        #[arg(long, requires = "json")]
+        fingerprint: bool,
     },
 
     /// Show repository and branch metadata
@@ -1941,6 +1977,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
             porcelain,
             short,
             reconcile: _,
+            fingerprint: _,
         } => *json || *compact || *porcelain || *short,
         Commands::Log { json, .. } | Commands::Info { json } | Commands::Diff { json, .. } => *json,
         Commands::Close { json, .. } => *json,
@@ -2915,6 +2952,9 @@ fn main() {
             unified,
             word_diff,
             text,
+            check,
+            fingerprint,
+            verify_fingerprint,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 // Mount diffs have no revision-endpoint support yet; a
@@ -2943,9 +2983,12 @@ fn main() {
                     || unified.is_some()
                     || word_diff
                     || text
+                    || check
+                    || fingerprint
+                    || verify_fingerprint.is_some()
                 {
                     Err(oak_core::OakError::InvalidArgument(
-                        "oak diff --exit-code/--against/--mode/--hunks/--unified/--word-diff/--text are not supported inside a mount yet".to_string(),
+                        "oak diff --exit-code/--against/--mode/--hunks/--unified/--word-diff/--text/--check/--fingerprint/--verify-fingerprint are not supported inside a mount yet".to_string(),
                     ))
                 } else if json {
                     commands::mount::diff_json(
@@ -2979,12 +3022,19 @@ fn main() {
                     unified,
                     word_diff,
                     force_text: text,
+                    check,
+                    fingerprint,
+                    verify_fingerprint,
                 };
                 // `--exit-code`: report "differences exist" as exit 1 without
                 // making callers parse any output, matching git's convention.
+                // `--check` / `--verify-fingerprint` repurpose the flag as
+                // "problems found" / "fingerprint mismatch" (also exit 1).
+                let checked_exit =
+                    exit_code || request.check || request.verify_fingerprint.is_some();
                 match commands::diff::dispatch(&cwd, request) {
                     // Checked exit: report any recorded stdout loss first.
-                    Ok(true) if exit_code => output::exit_process(1),
+                    Ok(true) if checked_exit => output::exit_process(1),
                     Ok(_) => Ok(()),
                     Err(e) => Err(e),
                 }
@@ -2997,9 +3047,14 @@ fn main() {
             porcelain,
             short,
             reconcile,
+            fingerprint,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if json && compact {
+                if fingerprint {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "oak status --fingerprint is not supported inside a mount yet".to_string(),
+                    ))
+                } else if json && compact {
                     commands::mount::status_compact_json(&dest)
                 } else if json {
                     commands::mount::status_json(&dest)
@@ -3009,7 +3064,7 @@ fn main() {
                     commands::mount::status(&dest)
                 }
             } else if json {
-                commands::status::run_json(&cwd, compact)
+                commands::status::run_json(&cwd, compact, fingerprint)
             } else if porcelain || short {
                 commands::status::run_porcelain(&cwd)
             } else {

@@ -1616,7 +1616,6 @@ fn diff_name_only_rejects_ambiguous_modes() {
     let temp = fixture_repo();
     for args in [
         ["diff", "--name-only", "--json"].as_slice(),
-        ["diff", "--name-only", "--print"].as_slice(),
         ["diff", "--name-only", "--stat"].as_slice(),
     ] {
         let out = oak(temp.path(), args);
@@ -1627,6 +1626,16 @@ fn diff_name_only_rejects_ambiguous_modes() {
             stderr(&out)
         );
     }
+}
+
+/// `--print` only means "non-interactive", which `--name-only` already is,
+/// so the two combine (fb-97) and print exactly the name-only rows.
+#[test]
+fn diff_name_only_combines_with_print() {
+    let temp = fixture_repo();
+    let out = oak(temp.path(), &["diff", "--name-only", "--print", "src"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "src/a.txt\n");
 }
 
 /// Like [`fixture_repo`], but the branch's work is split across a commit and

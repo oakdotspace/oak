@@ -219,6 +219,22 @@ chars) select endpoints; remaining args (or after `--`) filter paths.
   `--changed-files-limit/-offset` page the summaries
 - `--exit-code` — exit 1 when differences exist (predicted conflicts count)
 - `-U N` context lines; `--word-diff`; `-a/--text` for oversized text files
+- `--name-only` combines with `--print` (paths only, non-interactive)
+- `--check [--json]` — trailing whitespace, space before tab, new blank
+  lines at EOF, and leftover conflict markers on added lines, as
+  `path:line: problem` or `{path,line,kind}` rows; exit 1 when found
+- `--json --fingerprint` — appends `fingerprint` {change_id, base_commit,
+  base_tree, result_tree, changed_file_count}; `change_id` equals the id
+  `oak change capture` would record for the same tree/paths. Read-only, no
+  linked remote needed. Also on `oak status --json --fingerprint`
+- `--verify-fingerprint ID [-- PATHS]` — exit 0 when the working tree still
+  has that change_id, 1 when it does not
+- Printed patches name `/dev/null` (plus `new file mode` / `deleted file
+  mode`) for added/deleted files, so non-empty adds/deletes and edits
+  round-trip through `git apply`. The header is `diff --oak`, not
+  `diff --git`, so `git apply` ignores the mode lines: mode changes,
+  empty-file creates/deletes, and renames do not carry over — use
+  `oak change export` for those
 
 Current-branch JSON uses `kind: current_branch_diff`, `diff_mode: contribution`,
 and local fork/head lineage evidence. Missing ancestry remains an error, never

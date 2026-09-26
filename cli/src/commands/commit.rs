@@ -104,6 +104,28 @@ pub(crate) fn scan_working_dir_for_capture(
     .entries)
 }
 
+/// The capture scan without persistence: identical walk, selection, and
+/// stability checks, but every file is hashed in memory and its bytes are
+/// dropped immediately. Nothing is written — no blobs, no stat-cache rows.
+/// Backs `--fingerprint`, whose id must equal a capture's for the same tree.
+pub(crate) fn scan_working_dir_for_fingerprint(
+    root: &Path,
+    repo: &dyn Repository,
+    ignore: &IgnorePatterns,
+    selected: &dyn Fn(&str) -> bool,
+) -> Result<Vec<ManifestEntry>> {
+    Ok(scan_working_dir_inner(
+        root,
+        root,
+        repo,
+        ignore,
+        ScanPolicy::fingerprint(),
+        None,
+        Some(selected),
+    )?
+    .entries)
+}
+
 #[cfg(test)]
 fn scan_working_dir_for_capture_after_inventory(
     root: &Path,
@@ -129,6 +151,9 @@ struct ScanPolicy {
     store_misses: bool,
     update_cache: bool,
     verify_stable: bool,
+    /// Keep the bytes of unstored misses (status needs them for rename
+    /// scoring). A whole-tree fingerprint must not hold the tree in memory.
+    retain_unstored: bool,
 }
 
 impl ScanPolicy {
@@ -138,6 +163,7 @@ impl ScanPolicy {
             store_misses: true,
             update_cache: true,
             verify_stable: false,
+            retain_unstored: false,
         }
     }
 
@@ -147,6 +173,7 @@ impl ScanPolicy {
             store_misses: true,
             update_cache: true,
             verify_stable: false,
+            retain_unstored: false,
         }
     }
 
@@ -156,6 +183,17 @@ impl ScanPolicy {
             store_misses: false,
             update_cache: true,
             verify_stable: false,
+            retain_unstored: true,
+        }
+    }
+
+    const fn fingerprint() -> Self {
+        Self {
+            use_cache: false,
+            store_misses: false,
+            update_cache: false,
+            verify_stable: true,
+            retain_unstored: false,
         }
     }
 
@@ -165,6 +203,7 @@ impl ScanPolicy {
             store_misses: true,
             update_cache: false,
             verify_stable: true,
+            retain_unstored: false,
         }
     }
 }
@@ -534,7 +573,7 @@ fn scan_working_dir_inner(
     let mut ephemeral_blobs = HashMap::new();
     let hashes: Vec<Hash> = if policy.store_misses {
         repo.put_blob_sources(sources)?
-    } else {
+    } else if policy.retain_unstored {
         sources
             .into_par_iter()
             .map(|source| -> Result<(Hash, Vec<u8>)> {
@@ -549,6 +588,12 @@ fn scan_working_dir_inner(
                 hash
             })
             .collect()
+    } else {
+        // Hash-and-drop: each file's bytes live only while it is hashed.
+        sources
+            .into_par_iter()
+            .map(|source| -> Result<Hash> { Ok(oak_core::hash_bytes(&(source.read)()?)) })
+            .collect::<Result<Vec<_>>>()?
     };
     for (&i, blob_hash) in misses.iter().zip(hashes) {
         let f = &files[i];

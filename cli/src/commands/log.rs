@@ -908,8 +908,13 @@ fn compute_diff_lines(ctx: &RepoContext, commit: &Commit) -> Result<Vec<Line<'st
     // is both useless and pathologically slow — running the line differ over a
     // whole tree of them is what otherwise freezes `oak log` on large repos.
     enum FileBlock {
-        Text(FileDiff),
-        Notice { path: String, notice: String },
+        /// The diff, and whether the old / new side exists (`/dev/null`
+        /// headers for added and deleted files).
+        Text(FileDiff, bool, bool),
+        Notice {
+            path: String,
+            notice: String,
+        },
     }
 
     let read_bytes = |hash: Option<&Hash>| -> Result<Vec<u8>> {
@@ -939,7 +944,11 @@ fn compute_diff_lines(ctx: &RepoContext, commit: &Commit) -> Result<Vec<Line<'st
         let new_content = String::from_utf8_lossy(&new_bytes);
         let diff = FileDiff::new(path, &old_content, &new_content);
         if diff.has_changes {
-            blocks.push(FileBlock::Text(diff));
+            blocks.push(FileBlock::Text(
+                diff,
+                old_hash.is_some(),
+                new_hash.is_some(),
+            ));
         }
     }
 
@@ -954,8 +963,15 @@ fn compute_diff_lines(ctx: &RepoContext, commit: &Commit) -> Result<Vec<Line<'st
 
     for block in &blocks {
         match block {
-            FileBlock::Text(diff) => {
-                for line in diff.to_unified().lines() {
+            FileBlock::Text(diff, old_exists, new_exists) => {
+                for line in diff
+                    .to_unified_with_sides(
+                        oak_core::DEFAULT_CONTEXT_LINES,
+                        *old_exists,
+                        *new_exists,
+                    )
+                    .lines()
+                {
                     lines.push(Line::from(Span::styled(
                         line.to_string(),
                         style_diff_line(line),

@@ -539,12 +539,57 @@ pub fn print_raw(msg: &str) {
 }
 
 /// Print a single compact JSON document to stdout.
+///
+/// While a [`JsonAppendix`] guard is alive, the document (when it is a JSON
+/// object) gains that appendix as one extra trailing top-level field. The
+/// document stays a single object with its existing fields in their
+/// original order.
 pub fn print_json<T: Serialize>(value: &T) -> oak_core::Result<()> {
-    emit_line(&serde_json::to_string(value)?);
+    let mut doc = serde_json::to_string(value)?;
+    if let Some((key, extra)) = JSON_APPENDIX.with(|slot| slot.borrow_mut().take()) {
+        if doc.starts_with('{') && doc.ends_with('}') {
+            doc.pop();
+            if doc.len() > 1 {
+                doc.push(',');
+            }
+            doc.push_str(&serde_json::to_string(key)?);
+            doc.push(':');
+            doc.push_str(&extra);
+            doc.push('}');
+        }
+    }
+    emit_line(&doc);
     Ok(())
 }
 
+thread_local! {
+    static JSON_APPENDIX: RefCell<Option<(&'static str, String)>> = const { RefCell::new(None) };
+}
+
+/// Scoped request that the next [`print_json`] document on this thread carry
+/// one additional top-level field (`--fingerprint` on `oak diff --json` /
+/// `oak status --json`). Consumed by the first document printed; dropped
+/// unused if none is. The key must not already exist in that document.
+#[must_use = "the appendix is removed when the guard drops"]
+pub struct JsonAppendix(());
+
+impl JsonAppendix {
+    pub fn install<T: Serialize>(key: &'static str, value: &T) -> oak_core::Result<Self> {
+        let rendered = serde_json::to_string(value)?;
+        JSON_APPENDIX.with(|slot| *slot.borrow_mut() = Some((key, rendered)));
+        Ok(JsonAppendix(()))
+    }
+}
+
+impl Drop for JsonAppendix {
+    fn drop(&mut self) {
+        JSON_APPENDIX.with(|slot| slot.borrow_mut().take());
+    }
+}
+
 pub fn print_json_error_envelope(value: &JsonErrorEnvelope) -> oak_core::Result<()> {
+    // An error document never carries a success-path appendix.
+    JSON_APPENDIX.with(|slot| slot.borrow_mut().take());
     print_json(value)
 }
 

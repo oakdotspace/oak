@@ -130,6 +130,27 @@ fn split_lines_keep_newline(text: &str) -> Vec<&str> {
     lines
 }
 
+/// The `--- `/`+++ ` file-header pair of a unified diff for `path`.
+///
+/// A side that does not exist is `/dev/null` — `--- /dev/null` for an added
+/// file, `+++ /dev/null` for a deleted one — which is how `git apply` and
+/// `patch` tell a creation or deletion from an edit that empties a file.
+/// Without it, applying a deletion leaves a 0-byte file behind.
+pub fn unified_side_headers(path: &str, old_exists: bool, new_exists: bool) -> [String; 2] {
+    [
+        if old_exists {
+            format!("--- a/{path}")
+        } else {
+            "--- /dev/null".to_string()
+        },
+        if new_exists {
+            format!("+++ b/{path}")
+        } else {
+            "+++ /dev/null".to_string()
+        },
+    ]
+}
+
 /// Result of diffing two files
 ///
 /// Construct with [`FileDiff::new`]; the struct is `#[non_exhaustive]` so
@@ -197,6 +218,19 @@ impl FileDiff {
 
     /// Format the diff as a unified diff string with a custom number of context lines
     pub fn to_unified_with_context(&self, context: usize) -> String {
+        self.to_unified_with_sides(context, true, true)
+    }
+
+    /// Like [`FileDiff::to_unified_with_context`], but naming a side that
+    /// does not exist (an added file's old side, a deleted file's new side)
+    /// as `/dev/null`, so applicators create or delete the file instead of
+    /// leaving an empty one behind. See [`unified_side_headers`].
+    pub fn to_unified_with_sides(
+        &self,
+        context: usize,
+        old_exists: bool,
+        new_exists: bool,
+    ) -> String {
         let mut output = String::new();
 
         if !self.has_changes {
@@ -204,8 +238,10 @@ impl FileDiff {
         }
 
         output.push_str(&format!("diff --oak a/{} b/{}\n", self.path, self.path));
-        output.push_str(&format!("--- a/{}\n", self.path));
-        output.push_str(&format!("+++ b/{}\n", self.path));
+        for header in unified_side_headers(&self.path, old_exists, new_exists) {
+            output.push_str(&header);
+            output.push('\n');
+        }
 
         // Find hunks: groups of changes with their surrounding context
         let hunks = self.compute_hunks(context);
@@ -376,10 +412,24 @@ impl Hunk {
     }
 
     /// The `@@ -a,b +c,d @@` header line (no trailing newline).
+    ///
+    /// An empty range is numbered the way `diff -u` and `git diff` number
+    /// it: by the line *after which* it sits, so an added file's old side
+    /// is `-0,0` and a zero-context insertion after line 3 is `-3,0`. The
+    /// struct fields keep the 1-based position of the next line.
     pub fn header(&self) -> String {
+        let range = |start: usize, count: usize| {
+            let start = if count == 0 {
+                start.saturating_sub(1)
+            } else {
+                start
+            };
+            format!("{start},{count}")
+        };
         format!(
-            "@@ -{},{} +{},{} @@",
-            self.old_start, self.old_count, self.new_start, self.new_count
+            "@@ -{} +{} @@",
+            range(self.old_start, self.old_count),
+            range(self.new_start, self.new_count)
         )
     }
 
@@ -755,21 +805,19 @@ mod tests {
 
     #[test]
     fn added_and_deleted_unterminated_files_are_marked() {
-        // (Empty ranges print `-1,0`/`+1,0` where git prints `0,0`; the
-        // header numbering is a separate, applicator-tolerated concern and
-        // is pinned here only so the marker placement is compared exactly.)
+        // Empty ranges are numbered `0,0`, as git numbers them.
         assert_eq!(
             hunk_body("new.txt", "", "hello\nworld", 3),
-            "@@ -1,0 +1,2 @@\n+hello\n+world\n\\ No newline at end of file\n"
+            "@@ -0,0 +1,2 @@\n+hello\n+world\n\\ No newline at end of file\n"
         );
         assert_eq!(
             hunk_body("gone.txt", "hello\nworld", "", 3),
-            "@@ -1,2 +1,0 @@\n-hello\n-world\n\\ No newline at end of file\n"
+            "@@ -1,2 +0,0 @@\n-hello\n-world\n\\ No newline at end of file\n"
         );
         // Terminated content stays marker-free.
         assert_eq!(
             hunk_body("new.txt", "", "hello\nworld\n", 3),
-            "@@ -1,0 +1,2 @@\n+hello\n+world\n"
+            "@@ -0,0 +1,2 @@\n+hello\n+world\n"
         );
     }
 
@@ -930,5 +978,38 @@ mod tests {
         for r in &new_ranges {
             let _ = &new[r.clone()];
         }
+    }
+
+    #[test]
+    fn empty_ranges_are_numbered_like_git() {
+        // Zero-context insertion after line 2: git prints `-2,0 +3,1`.
+        let diff = FileDiff::new("f.txt", "a\nb\nc\n", "a\nb\nX\nc\n");
+        let hunks = diff.hunks(0);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].header(), "@@ -2,0 +3,1 @@");
+        // Zero-context deletion of line 2: `-2,1 +1,0`.
+        let diff = FileDiff::new("f.txt", "a\nb\nc\n", "a\nc\n");
+        assert_eq!(diff.hunks(0)[0].header(), "@@ -2,1 +1,0 @@");
+    }
+
+    #[test]
+    fn side_headers_name_dev_null_for_absent_sides() {
+        assert_eq!(
+            unified_side_headers("p", true, true),
+            ["--- a/p".to_string(), "+++ b/p".to_string()]
+        );
+        assert_eq!(
+            unified_side_headers("p", false, true),
+            ["--- /dev/null".to_string(), "+++ b/p".to_string()]
+        );
+        assert_eq!(
+            unified_side_headers("p", true, false),
+            ["--- a/p".to_string(), "+++ /dev/null".to_string()]
+        );
+        let added = FileDiff::new("n.txt", "", "hi\n").to_unified_with_sides(3, false, true);
+        assert_eq!(
+            added,
+            "diff --oak a/n.txt b/n.txt\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,1 @@\n+hi\n"
+        );
     }
 }

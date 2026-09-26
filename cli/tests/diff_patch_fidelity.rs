@@ -234,12 +234,12 @@ fn apply_with_git(
     Ok(target.exists().then(|| fs::read(&target).unwrap()))
 }
 
-/// `git apply` turns a hunk that removes every line into an empty file
-/// rather than deleting it when the header does not name `/dev/null`;
-/// deletion-header fidelity is a separate contract. Content bytes are what
-/// this suite verifies, so an absent side is compared as empty content.
-fn content(side: Option<&[u8]>) -> &[u8] {
-    side.unwrap_or(b"")
+/// Printable form of one side for failure messages (`None` = absent).
+fn describe(side: Option<&[u8]>) -> String {
+    match side {
+        Some(bytes) => format!("{:?}", String::from_utf8_lossy(bytes)),
+        None => "<absent>".to_string(),
+    }
 }
 
 fn check_round_trip(case: &Case, patch: &str, surface: &str) -> Vec<String> {
@@ -257,12 +257,14 @@ fn check_round_trip(case: &Case, patch: &str, surface: &str) -> Vec<String> {
     }
     match apply_with_git(patch, case.old, false) {
         Ok(got) => {
-            if got.as_deref().unwrap_or(b"") != content(case.new) {
+            // Existence is part of the contract: an added file must be
+            // created and a deleted one removed, not left as a 0-byte file.
+            if got.as_deref() != case.new {
                 failures.push(format!(
-                    "{}/{surface}: forward apply produced {:?}, wanted {:?}; patch:\n{patch}",
+                    "{}/{surface}: forward apply produced {}, wanted {}; patch:\n{patch}",
                     case.name,
-                    got.as_deref().map(String::from_utf8_lossy),
-                    String::from_utf8_lossy(content(case.new))
+                    describe(got.as_deref()),
+                    describe(case.new)
                 ));
             }
         }
@@ -273,12 +275,12 @@ fn check_round_trip(case: &Case, patch: &str, surface: &str) -> Vec<String> {
     }
     match apply_with_git(patch, case.new, true) {
         Ok(got) => {
-            if got.as_deref().unwrap_or(b"") != content(case.old) {
+            if got.as_deref() != case.old {
                 failures.push(format!(
-                    "{}/{surface}: reverse apply produced {:?}, wanted {:?}; patch:\n{patch}",
+                    "{}/{surface}: reverse apply produced {}, wanted {}; patch:\n{patch}",
                     case.name,
-                    got.as_deref().map(String::from_utf8_lossy),
-                    String::from_utf8_lossy(content(case.old))
+                    describe(got.as_deref()),
+                    describe(case.old)
                 ));
             }
         }
@@ -367,11 +369,15 @@ fn store_backed_branch_patches_apply_with_git_and_reproduce_exact_bytes() {
         return;
     }
     let mut failures = Vec::new();
-    for case in CASES.iter().filter(|c| c.old.is_some() && c.new.is_some()) {
-        // Commit `old`, branch off, commit `new` on the branch.
+    for case in CASES {
+        // Commit `old` (and an anchor file so the base is never empty),
+        // branch off, commit `new` (or the deletion) on the branch.
         let repo = tempfile::TempDir::new().unwrap();
         ok(&oak(repo.path(), &["init"]), "oak init");
-        fs::write(repo.path().join(FILE), case.old.unwrap()).unwrap();
+        fs::write(repo.path().join("anchor.txt"), b"anchor\n").unwrap();
+        if let Some(old) = case.old {
+            fs::write(repo.path().join(FILE), old).unwrap();
+        }
         ok(
             &oak(repo.path(), &["commit", "--json", "--quiet"]),
             "oak commit (base)",
@@ -380,12 +386,29 @@ fn store_backed_branch_patches_apply_with_git_and_reproduce_exact_bytes() {
             &oak(repo.path(), &["switch", "-c", "feat"]),
             "oak switch -c feat",
         );
-        fs::write(repo.path().join(FILE), case.new.unwrap()).unwrap();
+        match case.new {
+            Some(new) => fs::write(repo.path().join(FILE), new).unwrap(),
+            None => fs::remove_file(repo.path().join(FILE)).unwrap(),
+        }
         ok(
             &oak(repo.path(), &["commit", "--json", "--quiet"]),
             "oak commit (branch)",
         );
 
+        let printed = ok(
+            &oak(repo.path(), &["diff", "feat", "--print"]),
+            "oak diff feat --print",
+        );
+        failures.extend(check_round_trip(case, &printed, "diff <branch> --print"));
+
+        // The store-backed JSON surfaces render through `review.rs`'s own
+        // overlay adapter, which does not yet name `/dev/null` for added or
+        // deleted files: their content round-trips, but existence does not.
+        // Until that adapter adopts `oak_core::diff::unified_side_headers`,
+        // only modifications are held to the full contract there.
+        if case.old.is_none() || case.new.is_none() {
+            continue;
+        }
         let endpoint = ok(
             &oak(repo.path(), &["diff", "feat", "--json", "--hunks"]),
             "oak diff feat --json --hunks",
@@ -408,12 +431,6 @@ fn store_backed_branch_patches_apply_with_git_and_reproduce_exact_bytes() {
             &json_patch_for_file(&branch_diff, case.name),
             "branch diff --json --hunks",
         ));
-
-        let printed = ok(
-            &oak(repo.path(), &["diff", "feat", "--print"]),
-            "oak diff feat --print",
-        );
-        failures.extend(check_round_trip(case, &printed, "diff <branch> --print"));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
@@ -492,4 +509,184 @@ fn line_counts_are_unaffected_by_the_marker() {
     let file = &json["changed_files"][0];
     assert_eq!(file["additions"], 1, "{file}");
     assert_eq!(file["deletions"], 1, "{file}");
+}
+
+/// Added and deleted files carry git's lifecycle headers: an extended
+/// `new file mode`/`deleted file mode` line and a `/dev/null` side. Without
+/// the `/dev/null` side `git apply` of a deletion leaves a 0-byte file and
+/// `-R` of an addition leaves one behind.
+#[test]
+fn added_and_deleted_files_use_dev_null_and_lifecycle_headers() {
+    let repo = tempfile::TempDir::new().unwrap();
+    ok(&oak(repo.path(), &["init"]), "oak init");
+    fs::write(repo.path().join("gone.txt"), b"x\ny\n").unwrap();
+    fs::write(repo.path().join("empty.txt"), b"").unwrap();
+    ok(
+        &oak(repo.path(), &["commit", "--json", "--quiet"]),
+        "oak commit",
+    );
+    fs::remove_file(repo.path().join("gone.txt")).unwrap();
+    fs::remove_file(repo.path().join("empty.txt")).unwrap();
+    fs::write(repo.path().join("new.txt"), b"hello\n").unwrap();
+
+    let patch = ok(&oak(repo.path(), &["diff", "--print"]), "oak diff --print");
+    assert!(
+        patch.contains(
+            "diff --oak a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,1 @@\n+hello\n"
+        ),
+        "added-file headers:\n{patch}"
+    );
+    assert!(
+        patch.contains(
+            "diff --oak a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-y\n"
+        ),
+        "deleted-file headers:\n{patch}"
+    );
+    // An empty file has no hunk; its lifecycle header still says what
+    // happened instead of the generic "Files ... differ".
+    assert!(
+        patch.contains("diff --oak a/empty.txt b/empty.txt\ndeleted file mode 100644\n"),
+        "empty deleted file:\n{patch}"
+    );
+    assert!(!patch.contains("Files a/empty.txt"), "{patch}");
+
+    // The JSON hunks carry the identical per-file patch.
+    let json: serde_json::Value = serde_json::from_str(&ok(
+        &oak(repo.path(), &["diff", "--json", "--hunks"]),
+        "oak diff --json --hunks",
+    ))
+    .unwrap();
+    let gone = json["changed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "gone.txt")
+        .unwrap();
+    assert!(
+        gone["patch"].as_str().unwrap().contains("+++ /dev/null\n"),
+        "{gone}"
+    );
+}
+
+/// A mixed patch (add, delete, modify, no-EOL edit, mode change) printed by
+/// `oak diff --print` applies with `git apply` inside a real Git fixture
+/// repository whose tree matches Oak's base, and the result is exactly the
+/// Oak working tree: same paths, same bytes, deleted files gone. Reversing
+/// it restores the base exactly.
+#[test]
+fn mixed_patch_round_trips_through_git_apply_in_a_git_fixture() {
+    if !git_available() {
+        return;
+    }
+    type Tree = &'static [(&'static str, &'static [u8])];
+    const BASE: Tree = &[
+        ("keep.txt", b"a\nb\nc\n"),
+        ("gone.txt", b"bye\nnow\n"),
+        ("noeol.txt", b"x\ny"),
+        ("tool.sh", b"#!/bin/sh\necho hi\n"),
+        ("dir/nested.txt", b"one\n"),
+    ];
+    const RESULT: Tree = &[
+        ("keep.txt", b"a\nB\nc\n"),
+        ("noeol.txt", b"x\nY"),
+        ("tool.sh", b"#!/bin/sh\necho hello\n"),
+        ("dir/nested.txt", b"one\n"),
+        ("dir/added.txt", b"fresh\nfile"),
+    ];
+
+    let write_tree = |root: &Path, tree: Tree| {
+        for (path, bytes) in tree {
+            let target = root.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, bytes).unwrap();
+        }
+    };
+    let assert_tree = |root: &Path, tree: Tree, what: &str| {
+        for (path, bytes) in tree {
+            let got = fs::read(root.join(path))
+                .unwrap_or_else(|e| panic!("{what}: {path} unreadable: {e}"));
+            assert_eq!(&got[..], *bytes, "{what}: {path} bytes");
+        }
+        let all: Vec<&str> = BASE.iter().chain(RESULT).map(|(p, _)| *p).collect();
+        for path in all {
+            let expected = tree.iter().any(|(p, _)| *p == path);
+            assert_eq!(
+                root.join(path).exists(),
+                expected,
+                "{what}: {path} existence"
+            );
+        }
+    };
+
+    // Oak side: commit BASE, then leave RESULT dirty (plus chmod +x).
+    let repo = tempfile::TempDir::new().unwrap();
+    ok(&oak(repo.path(), &["init"]), "oak init");
+    write_tree(repo.path(), BASE);
+    ok(
+        &oak(repo.path(), &["commit", "--json", "--quiet"]),
+        "oak commit",
+    );
+    fs::remove_file(repo.path().join("gone.txt")).unwrap();
+    write_tree(repo.path(), RESULT);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            repo.path().join("tool.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let patch = ok(&oak(repo.path(), &["diff", "--print"]), "oak diff --print");
+    #[cfg(unix)]
+    assert!(
+        patch.contains("diff --oak a/tool.sh b/tool.sh\nold mode 100644\nnew mode 100755\n"),
+        "mode change headers:\n{patch}"
+    );
+
+    // Git fixture: a real repository at BASE.
+    let fixture = tempfile::TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let out = git(fixture.path()).args(args).output().expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    write_tree(fixture.path(), BASE);
+    run(&["add", "-A"]);
+    run(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "base",
+    ]);
+    let patch_path = fixture.path().join("..").join(format!(
+        "oak-{}.patch",
+        fixture.path().file_name().unwrap().to_string_lossy()
+    ));
+    fs::write(&patch_path, &patch).unwrap();
+
+    run(&["apply", "--check", patch_path.to_str().unwrap()]);
+    run(&["apply", patch_path.to_str().unwrap()]);
+    assert_tree(fixture.path(), RESULT, "forward");
+    run(&["apply", "-R", patch_path.to_str().unwrap()]);
+    assert_tree(fixture.path(), BASE, "reverse");
+    // Nothing left over relative to the committed base.
+    let status = git(fixture.path())
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout),
+        "",
+        "reverse apply restored the base exactly"
+    );
+    let _ = fs::remove_file(&patch_path);
 }

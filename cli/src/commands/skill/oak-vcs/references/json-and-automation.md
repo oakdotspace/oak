@@ -59,6 +59,11 @@ These are interactive without flags and will hang or fail unattended:
 
 - `oak diff --exit-code` — exit 1 when differences exist, 0 when none (like
   `git diff --exit-code`); predicted conflicts count as differences.
+- `oak diff --check` — exit 1 when added lines carry whitespace errors or
+  leftover conflict markers, 0 when clean.
+- `oak diff --verify-fingerprint ID` — exit 0 when the working tree's
+  change_id (from `oak diff --json --fingerprint` or `oak change capture`)
+  still equals ID, 1 when it changed.
 - `oak ci status` — exit 0 passed / 1 failed-or-none / 3 still running.
 - `oak ci wait RUN_ID... --commit HASH --json` — one bounded, read-only,
   exact-head wait; exit 0 passed / 1 failed / 3 timed out still running.

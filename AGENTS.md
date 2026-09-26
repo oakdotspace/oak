@@ -21,6 +21,9 @@ oak diff <rev> <rev>          # diff two branches/commits (unique hash prefixes 
 oak diff <branch> --json      # per-file summary JSON; add --hunks for patches, --max-bytes <n> to bound them
 oak branch train A B --against main --json # cumulative read-only sibling preview; validate each candidate
 oak diff --exit-code          # exit 1 when differences exist, 0 when none (like git)
+oak diff --check [--json]     # whitespace errors / conflict markers on added lines; exit 1 when found
+oak diff --json --fingerprint # append read-only change_id (= `oak change capture` id) + base; also on status --json
+oak diff --verify-fingerprint ID # exit 1 unless the working tree still has that change_id
 oak commit          # local checkpoint only (no message — no -m; never pushes)
 oak commit --push   # checkpoint, then publish the branch
 oak commit <paths>  # checkpoint only the changes under the given files/directories

@@ -318,6 +318,13 @@ pub struct DiffRequest {
     /// `-a/--text`: render oversized text blobs instead of emitting the
     /// compact large-file notice. NUL-containing binary data still stays binary.
     pub force_text: bool,
+    /// `--check`: report whitespace errors and conflict markers on added
+    /// lines instead of the diff; `dispatch` returns whether any were found.
+    pub check: bool,
+    /// `--fingerprint`: append the working-tree fingerprint to `--json`.
+    pub fingerprint: bool,
+    /// `--verify-fingerprint ID`: `dispatch` returns whether it mismatched.
+    pub verify_fingerprint: Option<String>,
 }
 
 /// Single entry point for `oak diff` outside a mount: resolves revision
@@ -340,6 +347,16 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
         .map(super::review::DiffMode::parse)
         .transpose()?;
 
+    if (request.fingerprint || request.verify_fingerprint.is_some()) && !endpoints.is_empty() {
+        return Err(OakError::InvalidArgument(
+            "--fingerprint/--verify-fingerprint describe uncommitted working-tree changes; they do not take revision endpoints (use `-- <path>` for a path that looks like a revision)".to_string(),
+        ));
+    }
+    if let Some(expected) = request.verify_fingerprint.as_deref() {
+        drop(repo);
+        return verify_fingerprint(path, &paths, expected, request.json);
+    }
+
     if endpoints.is_empty() {
         if request.against.is_some() || mode.is_some() {
             return Err(OakError::InvalidArgument(
@@ -347,15 +364,25 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
                     .to_string(),
             ));
         }
-        if request.json {
+        if request.json && !request.check {
             drop(repo);
             if request.branch {
                 return super::review::current_branch_diff_json(path, &paths, request.json_options);
             }
+            // Computed before the diff and appended to its one document.
+            let _appendix = if request.fingerprint {
+                let value = super::change::fingerprint(path, &paths)?;
+                Some(output::JsonAppendix::install("fingerprint", &value)?)
+            } else {
+                None
+            };
             return super::review::worktree_diff_json(path, &paths, request.json_options);
         }
         let filters = resolve_filters(path, &work_tree, &paths)?;
         let source = collect_source(repo.as_ref(), &work_tree, request.branch)?;
+        if request.check {
+            return run_check(repo.as_ref(), &work_tree, source, &filters, request.json);
+        }
         return present(
             repo.as_ref(),
             &work_tree,
@@ -375,7 +402,7 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
         ));
     }
 
-    if request.json {
+    if request.json && !request.check {
         drop(repo);
         return super::review::endpoint_diff_json(
             path,
@@ -395,6 +422,9 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
         request.against.as_deref(),
         mode,
     )?;
+    if request.check {
+        return run_check(repo.as_ref(), &work_tree, source, &filters, request.json);
+    }
     present(
         repo.as_ref(),
         &work_tree,
@@ -406,6 +436,277 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
         false,
         render_options(&request),
     )
+}
+
+// ---------------------------------------------------------------------------
+// --verify-fingerprint
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize)]
+struct FingerprintVerificationJson {
+    schema_version: u8,
+    kind: &'static str,
+    matches: bool,
+    expected_change_id: String,
+    fingerprint: super::change::WorkingTreeFingerprint,
+}
+
+/// Recompute the working-tree fingerprint and compare its `change_id` with
+/// `expected`. Returns `true` on mismatch (the caller exits 1). The id binds
+/// the base tree and the result tree, so equal ids mean the same base and
+/// the same changes; nothing is written either way.
+fn verify_fingerprint(
+    cwd: &Path,
+    paths: &[std::path::PathBuf],
+    expected: &str,
+    json: bool,
+) -> Result<bool> {
+    let expected = expected.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(OakError::InvalidArgument(format!(
+            "--verify-fingerprint expects a full 64-hex change_id (from `oak diff --json --fingerprint` or `oak change capture --json`), got {expected:?}"
+        )));
+    }
+    let expected = expected.to_ascii_lowercase();
+    let fingerprint = super::change::fingerprint(cwd, paths)?;
+    let matches = fingerprint.change_id.as_str() == expected;
+    if json {
+        output::print_json(&FingerprintVerificationJson {
+            schema_version: 1,
+            kind: "working_tree_fingerprint_verification",
+            matches,
+            expected_change_id: expected,
+            fingerprint,
+        })?;
+    } else if matches {
+        output::success(&format!(
+            "Fingerprint matches {} ({} changed file(s) on base {})",
+            fingerprint.change_id,
+            fingerprint.changed_file_count,
+            fingerprint
+                .base_commit
+                .as_ref()
+                .map_or("<no commit>", |h| h.short())
+        ));
+    } else {
+        output::error(&format!(
+            "Fingerprint mismatch: expected {expected}, but the working tree is {} ({} changed file(s) on base {}, tree {})",
+            fingerprint.change_id,
+            fingerprint.changed_file_count,
+            fingerprint
+                .base_commit
+                .as_ref()
+                .map_or("<no commit>", |h| h.short()),
+            fingerprint.base_tree.short()
+        ));
+    }
+    Ok(!matches)
+}
+
+// ---------------------------------------------------------------------------
+// --check
+// ---------------------------------------------------------------------------
+
+/// One problem `oak diff --check` reports on an added line.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct CheckProblem {
+    path: String,
+    /// 1-based line number on the new side.
+    line: usize,
+    /// `trailing_whitespace`, `space_before_tab`, `blank_at_eof`, or
+    /// `conflict_marker`.
+    kind: &'static str,
+    /// The offending line's content (no `+` prefix, no line terminator).
+    content: String,
+}
+
+impl CheckProblem {
+    /// git's wording, so `path:line: message` reads like `git diff --check`.
+    fn message(&self) -> &'static str {
+        match self.kind {
+            "trailing_whitespace" => "trailing whitespace.",
+            "space_before_tab" => "space before tab in indent.",
+            "blank_at_eof" => "new blank line at EOF.",
+            _ => "leftover conflict marker",
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct CheckSkippedJson {
+    path: String,
+    reason: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct CheckJson {
+    schema_version: u8,
+    kind: &'static str,
+    clean: bool,
+    problem_count: usize,
+    files_checked: usize,
+    problems: Vec<CheckProblem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped: Vec<CheckSkippedJson>,
+    exit_code_contract: &'static str,
+}
+
+/// Whether `line` (terminator already removed) is a merge conflict marker:
+/// exactly seven `<`, `=`, `>` or `|` (diff3 base) at the start, followed by
+/// end of line or whitespace — the shapes git's `--check` flags (including
+/// `=======` followed by a space or tab).
+fn is_conflict_marker(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !matches!(first, b'<' | b'=' | b'>' | b'|') || bytes.len() < 7 {
+        return false;
+    }
+    if !bytes[..7].iter().all(|&b| b == first) {
+        return false;
+    }
+    match bytes.get(7) {
+        None => true,
+        Some(b' ') | Some(b'\t') => true,
+        Some(b'\r') => bytes.len() == 8,
+        _ => false,
+    }
+}
+
+/// Scan one file's added lines. A trailing `\r` (CRLF line end) is part of
+/// the line ending, not whitespace — unlike git's default, which flags every
+/// CRLF line; git's `cr-at-eol` behaves like this.
+fn check_file(path: &str, old: &str, new: &str) -> Vec<CheckProblem> {
+    let diff = FileDiff::new(path, old, new);
+    let mut problems = Vec::new();
+    let mut new_line = 0usize;
+    // (line number, is added, is blank) for every new-side line, to find a
+    // trailing run of blank lines that this change added.
+    let mut new_side: Vec<(usize, bool, bool)> = Vec::new();
+    for line in &diff.lines {
+        let (text, added) = match line {
+            DiffLine::Removed(_) => continue,
+            DiffLine::Context(text) => (text, false),
+            DiffLine::Added(text) => (text, true),
+        };
+        new_line += 1;
+        let body = text.strip_suffix('\r').unwrap_or(text);
+        new_side.push((new_line, added, body.trim().is_empty()));
+        if !added {
+            continue;
+        }
+        let mut push = |kind| {
+            problems.push(CheckProblem {
+                path: path.to_string(),
+                line: new_line,
+                kind,
+                content: body.to_string(),
+            })
+        };
+        if is_conflict_marker(body) {
+            push("conflict_marker");
+        }
+        if body.ends_with([' ', '\t']) {
+            push("trailing_whitespace");
+        }
+        let indent_end = body
+            .find(|c: char| c != ' ' && c != '\t')
+            .unwrap_or(body.len());
+        if body[..indent_end].contains(" \t") {
+            push("space_before_tab");
+        }
+    }
+    // New blank lines at EOF: the file now ends in blank lines, and at least
+    // one of them was added. Report the first added one (git's position).
+    let trailing_blank = new_side
+        .iter()
+        .rev()
+        .take_while(|(_, _, blank)| *blank)
+        .collect::<Vec<_>>();
+    if let Some((line, _, _)) = trailing_blank.iter().rev().find(|(_, added, _)| *added) {
+        problems.push(CheckProblem {
+            path: path.to_string(),
+            line: *line,
+            kind: "blank_at_eof",
+            content: String::new(),
+        });
+    }
+    problems.sort_by_key(|p| p.line);
+    problems
+}
+
+/// `oak diff --check`: scan the added lines of the same change set the diff
+/// would show (working tree, `--branch`, or revision endpoints). Returns
+/// whether any problem was found; the caller maps that to exit 1.
+fn run_check(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    source: DiffSource,
+    filters: &[String],
+    json: bool,
+) -> Result<bool> {
+    let changes = filter_changes(source.changes, filters);
+    let base_files = manifest_file_map(&source.base_manifest);
+    let mut problems = Vec::new();
+    let mut skipped = Vec::new();
+    let mut files_checked = 0usize;
+    for change in &changes {
+        if change.change_type == ChangeType::Deleted {
+            continue;
+        }
+        let (old_bytes, new_bytes) = change_bytes(
+            repo,
+            work_tree,
+            &base_files,
+            change,
+            BlobSource::Snapshot(&source.worktree_blobs),
+        )?;
+        if oak_core::binary_or_large_notice(&change.path, &old_bytes, &new_bytes).is_some() {
+            skipped.push(CheckSkippedJson {
+                path: change.path.clone(),
+                reason: "binary_or_large",
+            });
+            continue;
+        }
+        files_checked += 1;
+        problems.extend(check_file(
+            &change.path,
+            &String::from_utf8_lossy(&old_bytes),
+            &String::from_utf8_lossy(&new_bytes),
+        ));
+    }
+    let found = !problems.is_empty();
+    if json {
+        output::print_json(&CheckJson {
+            schema_version: 1,
+            kind: "diff_check",
+            clean: !found,
+            problem_count: problems.len(),
+            files_checked,
+            problems,
+            skipped,
+            exit_code_contract: "0 clean; 1 problems found",
+        })?;
+    } else {
+        for problem in &problems {
+            output::print_line(&format!(
+                "{}:{}: {}",
+                problem.path,
+                problem.line,
+                problem.message()
+            ));
+            // Same shape as `git diff --check`: whitespace problems echo
+            // the offending line; markers and EOF blanks are self-evident.
+            if matches!(problem.kind, "trailing_whitespace" | "space_before_tab") {
+                output::print_line(&format!("+{}", problem.content));
+            }
+        }
+        for skip in &skipped {
+            output::info(&format!("{}: binary or large file not checked", skip.path));
+        }
+    }
+    Ok(found)
 }
 
 fn render_options(request: &DiffRequest) -> RenderOptions {
@@ -1432,6 +1733,28 @@ fn render_change_lines_with_options(
         _ => None,
     };
 
+    // Creation/deletion, spelled as git spells it: an extended
+    // `new file mode`/`deleted file mode` line (only when the mode is
+    // actually known — never guessed) and a `/dev/null` side in the
+    // `---`/`+++` pair. The `/dev/null` side is what applicators key on to
+    // create or delete the file rather than leave an empty one.
+    let old_exists = change.change_type != ChangeType::Added;
+    let new_exists = change.change_type != ChangeType::Deleted;
+    let lifecycle_header = match change.change_type {
+        ChangeType::Added => change
+            .new_mode
+            .map(|m| format!("new file mode {}", mode_octal(m))),
+        ChangeType::Deleted => change
+            .old_mode
+            .map(|m| format!("deleted file mode {}", mode_octal(m))),
+        _ => None,
+    };
+    let extended_headers: Vec<&String> = rename_header
+        .iter()
+        .chain(mode_header.iter())
+        .chain(lifecycle_header.iter())
+        .collect();
+
     let mut lines: Vec<String> = Vec::new();
 
     // Binary or very large content can't be shown usefully as an inline text
@@ -1442,10 +1765,7 @@ fn render_change_lines_with_options(
         oak_core::binary_or_oversize_notice(path, &old_bytes, &new_bytes, max_text_bytes)
     {
         lines.push(format!("diff --oak a/{path} b/{path}"));
-        if let Some(h) = &rename_header {
-            lines.extend(h.lines().map(str::to_string));
-        }
-        if let Some(h) = &mode_header {
+        for h in &extended_headers {
             lines.extend(h.lines().map(str::to_string));
         }
         lines.push(notice);
@@ -1463,27 +1783,26 @@ fn render_change_lines_with_options(
         // shared body renderer so prefixes and the no-newline marker cannot
         // drift between surfaces. Line bytes (including any `\r`) are intact.
         lines.push(format!("diff --oak a/{path} b/{path}"));
-        for h in rename_header.iter().chain(mode_header.iter()) {
+        for h in &extended_headers {
             lines.extend(h.lines().map(str::to_string));
         }
-        lines.push(format!("--- a/{path}"));
-        lines.push(format!("+++ b/{path}"));
+        lines.extend(oak_core::diff::unified_side_headers(
+            path, old_exists, new_exists,
+        ));
         for hunk in diff.hunks(options.context) {
             lines.extend(hunk.unified_lines());
         }
     } else {
         // No textual hunk: a pure rename, a mode-only change, or a byte-level
         // change the line differ can't represent (e.g. distinct invalid UTF-8
-        // sequences that decode lossily to the same text). The blob hash
-        // still differs, so emit the header — never drop the path.
+        // sequences that decode lossily to the same text), or an empty
+        // file added or deleted. The blob hash still differs, so emit the
+        // header — never drop the path.
         lines.push(format!("diff --oak a/{path} b/{path}"));
-        if let Some(h) = &rename_header {
+        for h in &extended_headers {
             lines.extend(h.lines().map(str::to_string));
         }
-        if let Some(h) = &mode_header {
-            lines.extend(h.lines().map(str::to_string));
-        }
-        if rename_header.is_none() && mode_header.is_none() {
+        if extended_headers.is_empty() {
             lines.push(format!("Files a/{path} and b/{path} differ"));
         }
     }

@@ -401,16 +401,207 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
 
     let (owner, name) = super::read_repo_identity(&repo)?;
     let origin = sanitize_origin(repo.get_metadata(MetadataKey::RemoteUrl)?);
+    let WorkingTreePlan {
+        branch,
+        base_commit,
+        base_tree,
+        change_set,
+        sparse,
+        restricted_excluded,
+        known_loss_excluded,
+        unavailable_excluded,
+        unavailable_present,
+        selected_working_tree_paths,
+    } = plan_working_tree_change_set(path, &ctx, &repo, paths, PlanStorage::Durable)?;
+
+    let capture_id = format!("capture-{}", uuid::Uuid::new_v4().simple());
+    repo.store_change_capture(
+        &capture_id,
+        &change_set,
+        &owner,
+        &name,
+        origin.as_deref(),
+        &branch,
+        base_commit.as_ref(),
+    )?;
+
+    let receipt = CaptureReceipt {
+        schema_version: 1,
+        kind: "working_tree_change_capture",
+        capture_id: &capture_id,
+        lookup: "durable_local_sqlite",
+        repository: RepositoryAuthority {
+            origin,
+            owner,
+            name,
+        },
+        base: CaptureBase {
+            branch,
+            commit: base_commit,
+            tree: base_tree,
+        },
+        scope: summarize_scope(
+            change_set.scope(),
+            sparse.as_ref(),
+            restricted_excluded,
+            known_loss_excluded,
+            unavailable_excluded,
+            unavailable_present,
+            selected_working_tree_paths,
+        ),
+        change_set: summarize_change_set(&change_set),
+        proof_scope: CaptureProofScope {
+            complete_change_identity: true,
+            selected_new_blob_rows: "content_hash_and_declared_size_verified",
+            result_tree_closure: "read_back_and_canonical_entries_verified",
+            unmodified_inherited_blob_rows: "not_read_not_hydrated_not_verified",
+            inherited_missing_objects_possible: true,
+        },
+        consistency: CaptureConsistency {
+            model: "non_atomic_working_tree_capture",
+            oak_writers_excluded: true,
+            external_writers_excluded: false,
+            stability_checks: "per_file_before_after_and_inventory_recheck",
+        },
+        storage: CaptureStorage {
+            blobs: "durable_local_sqlite",
+            trees: "durable_local_sqlite",
+            refs_changed: false,
+            commits_created: false,
+            worktree_changed: false,
+            remote_contacted: false,
+        },
+        warnings: exclusion_warnings(
+            restricted_excluded,
+            known_loss_excluded,
+            unavailable_present,
+            sparse.is_some(),
+        ),
+    };
+
+    if json {
+        crate::output::print_json(&receipt)?;
+    } else {
+        for warning in &receipt.warnings {
+            crate::output::warning(warning);
+        }
+        crate::output::success(&format!("Captured change set {}", change_set.id()));
+    }
+    Ok(())
+}
+
+/// A read-only identity for the current working-tree changes: the exact
+/// `change_set.id` that `oak change capture` would record for the same tree
+/// and paths, plus the base it is relative to. Computed in memory — no
+/// blobs, trees, capture rows, or stat-cache rows are written, and no
+/// linked remote is required.
+#[derive(Debug, Serialize)]
+pub(crate) struct WorkingTreeFingerprint {
+    pub schema_version: u8,
+    pub kind: &'static str,
+    /// Same value and semantics as a capture receipt's `change_set.id`.
+    pub change_id: Hash,
+    pub object_format: String,
+    pub branch: String,
+    /// `null` on an unborn branch (no commit yet).
+    pub base_commit: Option<Hash>,
+    pub base_tree: Hash,
+    pub result_tree: Hash,
+    pub changed_file_count: usize,
+    pub scope: ChangeScopeV1,
+    pub id_semantics: &'static str,
+    pub consistency_model: &'static str,
+    pub persisted: bool,
+    pub remote_contacted: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Compute [`WorkingTreeFingerprint`] for `paths` (empty = whole tree),
+/// resolving `paths` relative to `cwd` exactly as `oak change capture` does.
+pub(crate) fn fingerprint(cwd: &Path, paths: &[PathBuf]) -> Result<WorkingTreeFingerprint> {
+    let ctx = crate::resolve::resolve(cwd)?;
+    if !matches!(ctx.backend, Backend::Sqlite) {
+        return Err(OakError::Unsupported {
+            backend: "git",
+            op: "working-tree fingerprint",
+        });
+    }
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let format = HashFormat::from_metadata(repo.get_metadata(MetadataKey::HashFormat)?.as_deref())?;
+    if format != HashFormat::V1 {
+        return Err(OakError::UnsupportedChangeCaptureFormat(
+            format.as_str().to_string(),
+        ));
+    }
+    let plan = plan_working_tree_change_set(cwd, &ctx, &repo, paths, PlanStorage::Ephemeral)?;
+    Ok(WorkingTreeFingerprint {
+        schema_version: 1,
+        kind: "working_tree_fingerprint",
+        change_id: plan.change_set.id().clone(),
+        object_format: plan.change_set.object_format().to_string(),
+        branch: plan.branch,
+        base_commit: plan.base_commit,
+        base_tree: plan.base_tree,
+        result_tree: plan.change_set.result_tree().clone(),
+        changed_file_count: plan.change_set.changes().len(),
+        scope: plan.change_set.scope().clone(),
+        id_semantics: "equals_change_capture_change_set_id_for_same_tree_and_paths",
+        consistency_model: "non_atomic_working_tree_snapshot",
+        persisted: false,
+        remote_contacted: false,
+        warnings: exclusion_warnings(
+            plan.restricted_excluded,
+            plan.known_loss_excluded,
+            plan.unavailable_present,
+            plan.sparse.is_some(),
+        ),
+    })
+}
+
+/// Whether planning a working-tree change set may persist objects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanStorage {
+    /// `oak change capture`: store blobs and the result tree durably and
+    /// read them back.
+    Durable,
+    /// `--fingerprint`: hash in memory only; nothing is written.
+    Ephemeral,
+}
+
+/// Everything one working-tree change-set computation yields. Capture and
+/// fingerprint share this single planner, so a fingerprint's `change_id` is
+/// by construction the `change_set.id` a capture of the same tree records.
+struct WorkingTreePlan {
+    branch: String,
+    base_commit: Option<Hash>,
+    base_tree: Hash,
+    change_set: CanonicalChangeSetV1,
+    sparse: Option<SparseCone>,
+    restricted_excluded: usize,
+    known_loss_excluded: usize,
+    unavailable_excluded: usize,
+    unavailable_present: usize,
+    selected_working_tree_paths: usize,
+}
+
+fn plan_working_tree_change_set(
+    cwd: &Path,
+    ctx: &crate::resolve::RepoContext,
+    repo: &SqliteRepository,
+    paths: &[PathBuf],
+    storage: PlanStorage,
+) -> Result<WorkingTreePlan> {
     let branch = repo
         .get_current_branch_name()?
         .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
-    let base_commit = super::commit::resolve_effective_head(&repo, &branch)?;
-    let base_manifest = manifest_for_capture_base(&repo, base_commit.as_ref(), &branch)?;
+    let base_commit = super::commit::resolve_effective_head(repo, &branch)?;
+    let base_manifest = manifest_for_capture_base(repo, base_commit.as_ref(), &branch)?;
 
     // A root selector covers the full tree but remains an explicit request.
     // Do not erase that intent when normalized filters become empty.
     let explicit_selection = !paths.is_empty();
-    let filters = resolve_capture_filters(path, &ctx.work_tree, paths)?;
+    let filters = resolve_capture_filters(cwd, &ctx.work_tree, paths)?;
     let scope = if filters.is_empty() {
         ChangeScopeV1::Full
     } else {
@@ -427,11 +618,11 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
     // selected path happens to have the same content identity.
     let sparse = SparseCone::from_metadata(repo.get_metadata(MetadataKey::SparsePaths)?.as_deref());
     let restricted: HashSet<String> =
-        super::restricted::restricted_paths_in_manifest(&repo, &base_manifest)
+        super::restricted::restricted_paths_in_manifest(repo, &base_manifest)
             .into_iter()
             .collect();
     let known_loss: HashSet<String> =
-        super::known_loss::known_lost_paths_in_manifest(&repo, &base_manifest)
+        super::known_loss::known_lost_paths_in_manifest(repo, &base_manifest)
             .into_iter()
             .collect();
     let unavailable: HashSet<String> = restricted.union(&known_loss).cloned().collect();
@@ -495,9 +686,24 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
     let selected =
         |candidate: &str| requested_and_materialized(candidate) && !unavailable.contains(candidate);
     let ignore = IgnorePatterns::new(&ctx.work_tree)?;
-    let captured_entries =
-        super::commit::scan_working_dir_for_capture(&ctx.work_tree, &repo, &ignore, &selected)?;
-    verify_captured_blobs(&repo, &captured_entries)?;
+    let captured_entries = match storage {
+        PlanStorage::Durable => {
+            let entries = super::commit::scan_working_dir_for_capture(
+                &ctx.work_tree,
+                repo,
+                &ignore,
+                &selected,
+            )?;
+            verify_captured_blobs(repo, &entries)?;
+            entries
+        }
+        PlanStorage::Ephemeral => super::commit::scan_working_dir_for_fingerprint(
+            &ctx.work_tree,
+            repo,
+            &ignore,
+            &selected,
+        )?,
+    };
     let selected_working_tree_paths = captured_entries.len();
     let captured_paths: HashSet<&str> = captured_entries
         .iter()
@@ -518,15 +724,23 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
         result.insert(entry.path.clone(), entry);
     }
     let result_entries: Vec<ManifestEntry> = result.into_values().collect();
-    let result_tree = repo.put_tree(result_entries.clone())?;
-    verify_captured_tree(&repo, &result_tree, &result_entries)?;
+    let result_tree = match storage {
+        PlanStorage::Durable => {
+            let result_tree = repo.put_tree(result_entries.clone())?;
+            verify_captured_tree(repo, &result_tree, &result_entries)?;
+            result_tree
+        }
+        // The same validating tree builder `put_tree` stores through, run
+        // in memory: identical root hash, nothing written.
+        PlanStorage::Ephemeral => oak_core::build_tree(&result_entries)?.root_hash,
+    };
     let result_manifest = Manifest {
         hash: result_tree,
         entries: result_entries,
     };
     let change_set = CanonicalChangeSetV1::from_manifests(&base_manifest, &result_manifest, scope)?;
 
-    let observed_head = super::commit::resolve_effective_head(&repo, &branch)?;
+    let observed_head = super::commit::resolve_effective_head(repo, &branch)?;
     if observed_head != base_commit {
         return Err(OakError::WorktreeCaptureRaced {
             detail: format!(
@@ -537,80 +751,18 @@ pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
         });
     }
 
-    let capture_id = format!("capture-{}", uuid::Uuid::new_v4().simple());
-    repo.store_change_capture(
-        &capture_id,
-        &change_set,
-        &owner,
-        &name,
-        origin.as_deref(),
-        &branch,
-        base_commit.as_ref(),
-    )?;
-
-    let receipt = CaptureReceipt {
-        schema_version: 1,
-        kind: "working_tree_change_capture",
-        capture_id: &capture_id,
-        lookup: "durable_local_sqlite",
-        repository: RepositoryAuthority {
-            origin,
-            owner,
-            name,
-        },
-        base: CaptureBase {
-            branch,
-            commit: base_commit,
-            tree: base_manifest.hash,
-        },
-        scope: summarize_scope(
-            change_set.scope(),
-            sparse.as_ref(),
-            restricted_excluded,
-            known_loss_excluded,
-            unavailable_excluded,
-            unavailable_present,
-            selected_working_tree_paths,
-        ),
-        change_set: summarize_change_set(&change_set),
-        proof_scope: CaptureProofScope {
-            complete_change_identity: true,
-            selected_new_blob_rows: "content_hash_and_declared_size_verified",
-            result_tree_closure: "read_back_and_canonical_entries_verified",
-            unmodified_inherited_blob_rows: "not_read_not_hydrated_not_verified",
-            inherited_missing_objects_possible: true,
-        },
-        consistency: CaptureConsistency {
-            model: "non_atomic_working_tree_capture",
-            oak_writers_excluded: true,
-            external_writers_excluded: false,
-            stability_checks: "per_file_before_after_and_inventory_recheck",
-        },
-        storage: CaptureStorage {
-            blobs: "durable_local_sqlite",
-            trees: "durable_local_sqlite",
-            refs_changed: false,
-            commits_created: false,
-            worktree_changed: false,
-            remote_contacted: false,
-        },
-        warnings: exclusion_warnings(
-            restricted_excluded,
-            known_loss_excluded,
-            unavailable_present,
-            sparse.is_some(),
-        ),
-    };
-
-    if json {
-        crate::output::print_json(&receipt)?;
-    } else {
-        for warning in &receipt.warnings {
-            crate::output::warning(warning);
-        }
-        crate::output::success(&format!("Captured change set {}", change_set.id()));
-    }
-    Ok(())
+    Ok(WorkingTreePlan {
+        branch,
+        base_commit,
+        base_tree: base_manifest.hash,
+        change_set,
+        sparse,
+        restricted_excluded,
+        known_loss_excluded,
+        unavailable_excluded,
+        unavailable_present,
+        selected_working_tree_paths,
+    })
 }
 
 fn manifest_for_capture_base(
