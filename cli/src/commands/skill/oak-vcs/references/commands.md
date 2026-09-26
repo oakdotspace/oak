@@ -1,6 +1,6 @@
 # Oak command reference
 
-Compiled from `oak <command> --help` (v0.101). Global: `oak [--verbose] <command>`.
+First compiled from `oak <command> --help` at v0.101 and updated incrementally since; `oak <command> --help` on your installed version is authoritative. Global: `oak [--verbose] <command>`.
 
 ## Contents
 
