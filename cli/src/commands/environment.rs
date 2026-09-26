@@ -327,6 +327,14 @@ pub(crate) const TEST_ONLY: &[&str] = &[
     "OAK_WDLOCK_CONTENTION_WINNERS",
     "OAK_PUBLICATION_STATE_RESERVE_CHILD",
     "OAK_PUBLICATION_STATE_RESERVE_ROOT",
+    // Multi-process credentials-lock tests (commands::credentials::tests).
+    "OAK_CREDENTIALS_LOCK_CHILD",
+    "OAK_CREDENTIALS_LOCK_INDEX",
+    "OAK_CREDENTIALS_LOCK_PATH",
+    "OAK_CREDENTIALS_LOCK_START",
+    // Round counts for the lock-reaping stress tests.
+    "OAK_TEST_CREDSTALE_ROUNDS",
+    "OAK_TEST_REAP_ROUNDS",
 ];
 
 #[derive(Serialize)]

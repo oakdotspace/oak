@@ -1,7 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use oak_core::{MetadataKey, OakError, Repository, Result};
@@ -216,7 +215,6 @@ use crate::atomic_file;
 
 pub const DEFAULT_REMOTE: &str = "https://oak.space";
 const CREDENTIAL_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-const STALE_CREDENTIAL_LOCK_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Credential {
@@ -319,7 +317,8 @@ impl CredentialFileLock {
             fs::create_dir_all(parent)?;
         }
 
-        let start = Instant::now();
+        let deadline = Instant::now() + CREDENTIAL_LOCK_TIMEOUT;
+        let mut backoff = crate::workdir_lock::LockBackoff::new();
         loop {
             match create_lock_file(&lock_path) {
                 Ok(mut file) => {
@@ -335,20 +334,23 @@ impl CredentialFileLock {
                     return Ok(Self { lock_path });
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if credential_lock_is_stale(&lock_path)? {
-                        match fs::remove_file(&lock_path) {
-                            Ok(()) => continue,
-                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                            Err(e) => return Err(OakError::Io(e)),
-                        }
+                    // Shared with the working-directory lock: only an owner
+                    // proven dead (ESRCH) is reaped, under a reaper mutex so
+                    // concurrent reapers cannot both acquire; unknown
+                    // liveness waits.
+                    if crate::workdir_lock::reap_if_owner_dead(&lock_path)? {
+                        continue;
                     }
-                    if start.elapsed() >= CREDENTIAL_LOCK_TIMEOUT {
+                    if !backoff.sleep_before(deadline) {
                         return Err(OakError::Io(io::Error::new(
                             ErrorKind::TimedOut,
-                            "credentials file is locked by another process",
+                            format!(
+                                "credentials file is locked by another process: lock {} ({}); if no other oak process is using it, remove that file",
+                                lock_path.display(),
+                                crate::workdir_lock::describe_lock_owner(&lock_path)
+                            ),
                         )));
                     }
-                    thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => return Err(OakError::Io(e)),
             }
@@ -387,52 +389,11 @@ fn create_lock_file(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
-fn credential_lock_is_stale(lock_path: &Path) -> Result<bool> {
-    let contents = match fs::read_to_string(lock_path) {
-        Ok(contents) => contents,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(OakError::Io(e)),
-    };
-    let Ok(pid) = contents.trim().parse::<u32>() else {
-        return Ok(lock_age(lock_path).is_some_and(|age| age > STALE_CREDENTIAL_LOCK_AGE));
-    };
-    Ok(!is_process_alive(pid))
-}
-
-fn lock_age(lock_path: &Path) -> Option<Duration> {
-    fs::metadata(lock_path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-}
-
-fn is_process_alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
 #[cfg(test)]
 fn pause_after_credentials_load_for_tests() {
     let pause_ms = SAVE_CREDENTIAL_PAUSE_MS.load(std::sync::atomic::Ordering::SeqCst);
     if pause_ms > 0 {
-        thread::sleep(Duration::from_millis(pause_ms));
+        std::thread::sleep(Duration::from_millis(pause_ms));
     }
 }
 
@@ -543,9 +504,12 @@ fn migrated_credential(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Barrier};
     use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::{
         choose_author_name, credential_lock_path, load_credentials_from_path, migrated_credential,
@@ -927,6 +891,203 @@ mod tests {
         for i in 0..worker_count {
             assert!(servers.contains(&format!("https://server-{i}.example")));
         }
+    }
+
+    const LOCK_CHILD_ENV: &str = "OAK_CREDENTIALS_LOCK_CHILD";
+    const LOCK_PATH_ENV: &str = "OAK_CREDENTIALS_LOCK_PATH";
+    const LOCK_INDEX_ENV: &str = "OAK_CREDENTIALS_LOCK_INDEX";
+    const LOCK_START_ENV: &str = "OAK_CREDENTIALS_LOCK_START";
+
+    /// Run this test binary as a credential-saving child. `PATH` is blanked so
+    /// that nothing the lock does can depend on spawning a helper program: a
+    /// helper that cannot be spawned (as happens under process/fd exhaustion)
+    /// must never be read as "the lock owner is dead".
+    fn spawn_saving_child(test: &str, path: &Path, index: usize, start: &Path) -> Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("PATH", "")
+            .env(LOCK_CHILD_ENV, "1")
+            .env(LOCK_PATH_ENV, path)
+            .env(LOCK_INDEX_ENV, index.to_string())
+            .env(LOCK_START_ENV, start)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Child body: wait for the start file, then save one distinct entry.
+    /// Returns true when running as a child (the caller must return).
+    fn run_saving_child_if_requested() -> bool {
+        if std::env::var_os(LOCK_CHILD_ENV).is_none() {
+            return false;
+        }
+        let path = PathBuf::from(std::env::var_os(LOCK_PATH_ENV).unwrap());
+        let index: usize = std::env::var(LOCK_INDEX_ENV).unwrap().parse().unwrap();
+        let start = PathBuf::from(std::env::var_os(LOCK_START_ENV).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !start.exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for start");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Widen the read-modify-write window so a stolen lock loses an entry.
+        SAVE_CREDENTIAL_PAUSE_MS.store(10, Ordering::SeqCst);
+        save_credential_to_path(
+            &path,
+            Credential {
+                server: format!("https://server-{index}.example"),
+                token: format!("tok-{index}"),
+                username: format!("user-{index}"),
+            },
+        )
+        .unwrap();
+        true
+    }
+
+    #[test]
+    fn live_lock_owner_is_not_displaced_when_liveness_probe_cannot_run() {
+        if run_saving_child_if_requested() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("credentials");
+        let lock_path = credential_lock_path(&path).unwrap();
+        let start = tmp.path().join("start");
+        fs::write(&start, b"go").unwrap();
+        // This (live) test process owns the lock.
+        fs::write(&lock_path, format!("{}\n", std::process::id())).unwrap();
+
+        let mut child = spawn_saving_child(
+            "commands::credentials::tests::live_lock_owner_is_not_displaced_when_liveness_probe_cannot_run",
+            &path,
+            0,
+            &start,
+        );
+        thread::sleep(Duration::from_millis(750));
+        let early_exit = child.try_wait().unwrap();
+        let lock_owner = fs::read_to_string(&lock_path).ok();
+        let saved_while_locked = path.exists();
+        // Release the lock so the child can finish either way.
+        let _ = fs::remove_file(&lock_path);
+        let status = child.wait().unwrap();
+
+        assert!(
+            early_exit.is_none() && !saved_while_locked,
+            "a writer displaced a live lock owner (child exited early: {early_exit:?}, \
+             credentials written while locked: {saved_while_locked})"
+        );
+        assert_eq!(
+            lock_owner.as_deref().map(str::trim),
+            Some(std::process::id().to_string().as_str()),
+            "the live owner's lock file must be left in place"
+        );
+        assert!(status.success(), "child failed after the lock was released");
+        let servers: Vec<_> = load_credentials_from_path(&path)
+            .unwrap()
+            .into_iter()
+            .map(|cred| cred.server)
+            .collect();
+        assert_eq!(servers, vec!["https://server-0.example".to_string()]);
+    }
+
+    #[test]
+    fn concurrent_processes_saving_credentials_preserve_all_entries() {
+        if run_saving_child_if_requested() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("credentials");
+        let start = tmp.path().join("start");
+        let child_count = 16;
+        let children: Vec<_> = (0..child_count)
+            .map(|i| {
+                spawn_saving_child(
+                    "commands::credentials::tests::concurrent_processes_saving_credentials_preserve_all_entries",
+                    &path,
+                    i,
+                    &start,
+                )
+            })
+            .collect();
+        fs::write(&start, b"go").unwrap();
+        for mut child in children {
+            assert!(child.wait().unwrap().success(), "saving child failed");
+        }
+
+        let mut servers: Vec<_> = load_credentials_from_path(&path)
+            .unwrap()
+            .into_iter()
+            .map(|cred| cred.server)
+            .collect();
+        servers.sort();
+        let mut expected: Vec<_> = (0..child_count)
+            .map(|i| format!("https://server-{i}.example"))
+            .collect();
+        expected.sort();
+        assert_eq!(servers, expected, "a concurrent save lost an entry");
+        assert!(
+            !credential_lock_path(&path).unwrap().exists(),
+            "credentials lock should be released"
+        );
+    }
+
+    /// Adopted from independent QA (QA-L8 F1, credstale.sh): 16 processes
+    /// racing to reap the same dead-owner lock and save distinct entries
+    /// must preserve every entry. `OAK_TEST_CREDSTALE_ROUNDS` raises the
+    /// round count for stress runs.
+    #[test]
+    fn concurrent_processes_reaping_a_dead_owner_lock_preserve_all_entries() {
+        if run_saving_child_if_requested() {
+            return;
+        }
+        let rounds: usize = std::env::var("OAK_TEST_CREDSTALE_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let child_count = 16;
+        let mut lost_rounds = Vec::new();
+        for round in 0..rounds {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("credentials");
+            let start = tmp.path().join("start");
+            let mut exited = Command::new(std::env::current_exe().unwrap())
+                .arg("--help")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let dead_pid = exited.id();
+            assert!(exited.wait().unwrap().success());
+            fs::write(
+                credential_lock_path(&path).unwrap(),
+                format!("{dead_pid}\n"),
+            )
+            .unwrap();
+
+            let children: Vec<_> = (0..child_count)
+                .map(|i| {
+                    spawn_saving_child(
+                        "commands::credentials::tests::concurrent_processes_reaping_a_dead_owner_lock_preserve_all_entries",
+                        &path,
+                        i,
+                        &start,
+                    )
+                })
+                .collect();
+            // Let every child reach the start barrier so they race the reap.
+            thread::sleep(Duration::from_millis(300));
+            fs::write(&start, b"go").unwrap();
+            for mut child in children {
+                assert!(child.wait().unwrap().success(), "saving child failed");
+            }
+            let saved = load_credentials_from_path(&path).unwrap().len();
+            if saved != child_count {
+                lost_rounds.push((round, saved));
+            }
+        }
+        assert!(
+            lost_rounds.is_empty(),
+            "rounds that lost entries (round, saved of {child_count}): {lost_rounds:?}"
+        );
     }
 
     #[test]

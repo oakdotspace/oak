@@ -21,6 +21,15 @@ pub const DEFAULT_PAGE_LIMIT: usize = 50;
 pub const MAX_PAGE_BYTES: usize = 48 * 1024;
 const OBSERVATION_MAX_BYTES: usize = 64 * 1024;
 const OBSERVATION_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on waiting for the store's allocation lock. The critical section is
+/// short but fsync-bound (count records, write + fsync one record, fsync the
+/// directory). On macOS under sustained fsync load it measured about 125 ms
+/// per reservation: 40 concurrent publishers against one store took ~5 s and
+/// 120 took ~14-17 s, so the former 2 s budget failed about half of 40 with
+/// `RepoLocked`. 30 s absorbs roughly 240 serialized reservations at that
+/// cost while still surfacing a genuinely wedged live holder as a typed
+/// `RepoLocked`. Holders proven dead are reaped by the lock itself.
+const ALLOCATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -104,6 +113,7 @@ pub struct PublicationAttempt {
 pub struct AttemptStore {
     directory: PathBuf,
     max_records: usize,
+    lock_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -407,6 +417,7 @@ impl AttemptStore {
         Self {
             directory,
             max_records: MAX_RECORDS,
+            lock_timeout: ALLOCATION_LOCK_TIMEOUT,
         }
     }
 
@@ -415,7 +426,12 @@ impl AttemptStore {
         Self {
             directory,
             max_records,
+            lock_timeout: ALLOCATION_LOCK_TIMEOUT,
         }
+    }
+
+    fn allocation_lock(&self) -> Result<crate::workdir_lock::WorkdirLock> {
+        crate::workdir_lock::WorkdirLock::acquire_wait(&self.directory, self.lock_timeout)
     }
 
     pub fn reserve(&self, new: NewAttempt<'_>) -> Result<AttemptHandle> {
@@ -427,10 +443,7 @@ impl AttemptStore {
             }
             sync_dir(&self.directory)?;
         }
-        let _allocation_lock = crate::workdir_lock::WorkdirLock::acquire_wait(
-            &self.directory,
-            Duration::from_secs(2),
-        )?;
+        let _allocation_lock = self.allocation_lock()?;
         if self.record_paths()?.len() >= self.max_records {
             return Err(OakError::InvalidArgument(format!(
                 "publication_state_full: this repository has {} unresolved or retained publication records; inspect `oak agent state --json` and explicitly acknowledge an exact operation before publishing again",
@@ -542,10 +555,7 @@ impl AttemptStore {
 
     pub fn forget(&self, operation_id: &str) -> Result<PublicationAttempt> {
         validate_operation_id(operation_id)?;
-        let _allocation_lock = crate::workdir_lock::WorkdirLock::acquire_wait(
-            &self.directory,
-            Duration::from_secs(2),
-        )?;
+        let _allocation_lock = self.allocation_lock()?;
         let path = self.directory.join(format!("{operation_id}.json"));
         let record = load_record(&path, Some(operation_id))?;
         if record.operation_id != operation_id {
@@ -1085,8 +1095,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let executable = std::env::current_exe().unwrap();
+        let child_count = 8;
         let mut children = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..child_count {
             children.push(
                 std::process::Command::new(&executable)
                     .args([
@@ -1095,20 +1106,71 @@ mod tests {
                     ])
                     .env(CHILD, "1")
                     .env(ROOT, dir.path())
-                    .stdout(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
                     .spawn()
                     .unwrap(),
             );
         }
-        for mut child in children {
-            assert!(child.wait().unwrap().success());
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "reserving child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         let page = AttemptStore::checkout(dir.path()).page(None, 50).unwrap();
-        assert_eq!(page.pending_publication_count, 2);
-        assert_ne!(
-            page.pending_publications[0].operation_id,
-            page.pending_publications[1].operation_id
+        assert_eq!(page.pending_publication_count, child_count);
+        let ids: std::collections::BTreeSet<_> = page
+            .pending_publications
+            .iter()
+            .map(|attempt| attempt.operation_id.clone())
+            .collect();
+        assert_eq!(ids.len(), child_count);
+    }
+
+    #[test]
+    fn allocation_lock_held_by_live_owner_times_out_as_repo_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AttemptStore::checkout(dir.path());
+        store.lock_timeout = Duration::from_millis(300);
+        fs::create_dir_all(&store.directory).unwrap();
+        // This live process holds the allocation lock.
+        let held = crate::workdir_lock::WorkdirLock::acquire(&store.directory).unwrap();
+
+        let started = std::time::Instant::now();
+        let desired = desired();
+        let target = "a".repeat(64);
+        let error = store
+            .reserve(NewAttempt {
+                remote: "https://example.com",
+                owner: "owner",
+                repo: "repo",
+                branch: "topic",
+                expected_predecessor: ExpectedPredecessor::Exact("b".repeat(64)),
+                target_head: &target,
+                desired_branch: &desired,
+                transport: PublicationTransport::Ordinary,
+                request_body: b"{}",
+                endpoint_path: "/api/owner/repo/push",
+            })
+            .expect_err("reserve must not succeed while a live owner holds the lock");
+        let waited = started.elapsed();
+
+        assert!(matches!(error, OakError::RepoLocked), "got {error:?}");
+        assert!(
+            waited >= Duration::from_millis(300),
+            "gave up before the bound: {waited:?}"
         );
+        assert!(
+            waited < Duration::from_secs(5),
+            "wait was not bounded: {waited:?}"
+        );
+        assert!(!store.has_records().unwrap(), "no record may be created");
+        drop(held);
+        reserve(&store);
     }
 
     #[test]

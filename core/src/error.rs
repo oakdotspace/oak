@@ -276,7 +276,7 @@ pub enum OakError {
     CommitPhaseFailed(Box<CommitPhaseError>),
 
     #[error(
-        "Repository is locked by another process. If no other process is running, remove .oak/wdlock"
+        "Repository is locked by another process. If no other oak process is running, remove the lock file (.oak/wdlock, or .oak/publication-attempts/wdlock while publishing)"
     )]
     RepoLocked,
 
