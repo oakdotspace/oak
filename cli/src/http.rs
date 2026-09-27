@@ -315,17 +315,61 @@ pub fn ensure_crypto_provider() {
 }
 
 pub fn api_client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            ensure_crypto_provider();
-            reqwest::Client::builder()
-                .user_agent(USER_AGENT)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("building a reqwest client with a redirect policy cannot fail")
-        })
-        .clone()
+    #[cfg(debug_assertions)]
+    {
+        runtime_scoped_api_client()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        CLIENT.get_or_init(build_api_client).clone()
+    }
+}
+
+fn build_api_client() -> reqwest::Client {
+    ensure_crypto_provider();
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("building a reqwest client with a redirect policy cannot fail")
+}
+
+/// Debug-build (tests: `cargo test`'s default profile) variant of the shared
+/// client: one pool per Tokio runtime instead of one per process.
+///
+/// Under `cargo test` many `#[tokio::test]` runtimes live and die inside one
+/// process and wiremock recycles listener addresses between tests. With a
+/// process-wide pool, a test can check out a keep-alive connection whose
+/// dispatch task belongs to another test's runtime that is shutting down, and
+/// the request fails with hyper's "runtime dropped the dispatch task" before
+/// reaching its fixture. Keying the pool by runtime makes that impossible
+/// while keeping connection reuse within a runtime (i.e. within a command).
+/// Release builds keep the single process-wide client above unchanged; `cfg(test)`
+/// is not used because integration tests link this crate compiled without it.
+/// Outside any runtime a fresh, uncached client is returned, since it cannot be
+/// attributed to one runtime. A bounded cache is enough: evicting a live
+/// runtime's entry only costs that runtime a fresh pool.
+#[cfg(debug_assertions)]
+fn runtime_scoped_api_client() -> reqwest::Client {
+    use std::sync::Mutex;
+    const MAX_RUNTIMES: usize = 64;
+    static CLIENTS: Mutex<Vec<(tokio::runtime::Id, reqwest::Client)>> = Mutex::new(Vec::new());
+
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return build_api_client();
+    };
+    let id = handle.id();
+    let mut clients = CLIENTS.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, client)) = clients.iter().find(|(key, _)| *key == id) {
+        return client.clone();
+    }
+    let client = build_api_client();
+    if clients.len() == MAX_RUNTIMES {
+        clients.remove(0);
+    }
+    clients.push((id, client.clone()));
+    client
 }
 
 const IDEMPOTENT_MAX_ATTEMPTS: usize = 5;
@@ -813,5 +857,84 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    /// Test builds must never hand one runtime a keep-alive connection whose
+    /// dispatch task lives on another runtime: under `cargo test` that other
+    /// runtime may be a finishing test, and the checkout then fails with
+    /// "runtime dropped the dispatch task". Within one runtime the connection
+    /// is still reused. Release builds keep the process-wide client.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_api_client_does_not_share_connections_across_runtimes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/ping", listener.local_addr().unwrap());
+        let server_accepted = Arc::clone(&accepted);
+        let server = tokio::runtime::Runtime::new().unwrap();
+        server.spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                server_accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                        while let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            buffer.drain(..end + 4);
+                            if socket
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let get_twice = |runtime: &tokio::runtime::Runtime| {
+            runtime.block_on(async {
+                for _ in 0..2 {
+                    let response = super::api_client().get(&url).send().await.unwrap();
+                    assert_eq!(response.status(), reqwest::StatusCode::OK);
+                }
+            })
+        };
+        // Both client runtimes stay alive, so a process-wide pool would hand
+        // the first runtime's idle connection to the second runtime.
+        // Multi-thread runtimes keep driving their connection tasks between
+        // `block_on` calls, so reuse would succeed rather than hang.
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (first, second) = (runtime(), runtime());
+        get_twice(&first);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "reuse within a runtime");
+        get_twice(&second);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "a second runtime must dial its own connection"
+        );
     }
 }

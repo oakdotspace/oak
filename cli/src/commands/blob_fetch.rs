@@ -34,11 +34,11 @@ use tokio::task::JoinSet;
 /// keep-alive; creating a fresh one per fetch (as this module used to) forced a
 /// new TLS handshake to the remote on every cold blob read — the dominant cost
 /// of `oak mount` lazy hydration. Sharing one client lets sequential reads reuse
-/// the warmed TLS connection. Cheap to clone (it's `Arc` inside).
+/// the warmed TLS connection. Cheap to clone (it's `Arc` inside). This is the
+/// shared API client itself (not a second cache of it), so it inherits that
+/// client's per-runtime pooling in debug/test builds.
 fn shared_client() -> reqwest::Client {
-    use std::sync::OnceLock;
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(crate::http::api_client).clone()
+    crate::http::api_client()
 }
 
 use super::pull::{download_client, max_concurrent_downloads};
