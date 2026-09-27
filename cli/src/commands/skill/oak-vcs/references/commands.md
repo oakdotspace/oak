@@ -190,6 +190,15 @@ the repo opens an interactive picker — always pass it when unattended.
   local history plus integrity-proof and recovery scope are narrower.
 - `--path PREFIX` — sparse clone: check out only files under these prefixes
   (repeatable or comma-separated); manage later with `oak sparse`
+- `--from LOCAL_CHECKOUT` — seed content from an existing local checkout of
+  the same repository (same owner/name and remote origin; refused otherwise
+  before anything is created). Only content chunks are reused, each re-hashed
+  against the server's descriptors; commits, trees, refs and the head still
+  come from the server, and no credentials, locks, refs, metadata or dirty
+  files are copied. A source that becomes unreadable mid-clone only forfeits
+  reuse (`seed.skipped_reason`); one whose identity changes stops the clone.
+  The `--json` receipt adds a `seed` block whose chunk counters partition the
+  considered chunks, and `observed.chunks.seeded_from_local_unique`.
 - Clone first negotiates a bounded metadata proof. Authentication grants repo
   access but never silently upgrades this to physical object probing; pull
   independently verifies every transferred hash.
@@ -393,6 +402,29 @@ explicitly retired.
 
 ### oak close [NAME]
 Close a branch.
+- `--remote --reason R --json` — close a remote branch without switching to it.
+  A remote close (single or many) only updates branch metadata locally; it
+  never moves a local head that is ahead of or diverged from the remote. The
+  receipt reports `local_head.relation` (`same`, `fast_forwarded`,
+  `local_ahead`, `diverged`, `untracked`), `local_ahead: N`, and
+  `local_only_commits: true` when this checkout holds commits the remote lacks.
+- `NAME@HEX` with a short hex suffix is a branch name when a local branch has
+  that literal name; otherwise it is treated as a malformed pin and refused.
+- `--remote A@FULL_HEAD B@FULL_HEAD ... --json` — close several remote branches
+  checkout-free. Every target must pin its exact head; each branch is closed
+  independently and refused (`refused_head_moved`, nothing sent) when its
+  remote head differs from the pin. Rows are `closed`, `already_closed`,
+  `refused_head_moved`, `not_found`, `rejected`, `read_failed`,
+  `closed_after_head_moved`, or `unknown_outcome` (reconcile with `oak branch
+  list --remote --json`; never retry blindly). The receipt ends with the final
+  open-branch list. The fence is read-then-close (the server close has no
+  expected-head precondition): a push racing the close is not prevented; the
+  final listing reports it as `closed_after_head_moved` (inspect, reopen if
+  needed). Closed rows carry `fence_verified` (`true`, `false`, or
+  `"unchecked"` when the final listing was unavailable). Exit 0 only when every
+  branch is confirmed closed at its pin (or was already closed), 5 on
+  refusals/rejections/lost races, 6 when any outcome or fence re-check is
+  unconfirmed.
 
 ### oak split [--from BRANCH] [--plan FILE|-] [--dry-run]
 Reorder/drop/split a branch's commits (git rebase -i + histedit split).

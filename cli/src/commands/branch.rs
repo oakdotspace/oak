@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use oak_core::{
-    Branch, BranchStatus, CloseReason, MetadataKey, OakError, Repository, Result, SqliteRepository,
+    Branch, BranchStatus, CloseReason, Hash, MetadataKey, OakError, Repository, Result,
+    SqliteRepository,
 };
 use serde::{Deserialize, Serialize};
 
@@ -318,7 +319,7 @@ pub async fn close_remote_branch_json(
     let remote = workspace.remote;
     let observed_generation = repo.description_generation()?;
     let mut branches = fetch_remote_branches(&remote).await?;
-    store_remote_branch_metadata(
+    let relation = store_remote_branch_metadata(
         &repo,
         &mut branches,
         name,
@@ -329,12 +330,38 @@ pub async fn close_remote_branch_json(
 
     push_branch_metadata(&repo, &remote, name, "couldn't close remote branch").await?;
 
-    output::print_json(&close_branch_json_payload(
+    let mut payload = close_branch_json_payload(
         name,
         close_reason.clone(),
         true,
         repo.get_current_branch_name()?,
-    ))
+    );
+    annotate_local_head(&mut payload, name, &relation);
+    output::print_json(&payload)
+}
+
+/// Report (never repair) local-only commits kept on a remotely closed branch.
+pub(crate) fn annotate_local_head(
+    payload: &mut serde_json::Value,
+    name: &str,
+    relation: &LocalHeadRelation,
+) {
+    payload["local_head"] = serde_json::to_value(relation).unwrap_or_default();
+    if let LocalHeadRelation::LocalAhead { local_ahead } = relation {
+        payload["local_ahead"] = (*local_ahead).into();
+    }
+    if relation.has_local_only_commits() {
+        payload["local_only_commits"] = true.into();
+        if let Some(commands) = payload["recommended_next_commands"].as_array_mut() {
+            commands.insert(
+                0,
+                serde_json::Value::String(format!(
+                    "oak branch show {} --json",
+                    crate::output::shell_quote(name)
+                )),
+            );
+        }
+    }
 }
 
 /// Show detailed information about a branch
@@ -719,6 +746,102 @@ pub(crate) async fn fetch_remote_branches(
     Ok(list.branches)
 }
 
+/// How the local head of a branch relates to the remote head observed while
+/// mirroring remote metadata. Mirroring only ever fast-forwards a local head;
+/// it never moves one that is ahead of or diverged from the remote, because
+/// that would orphan local-only commits (their files would then read as
+/// uncommitted changes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "relation")]
+pub(crate) enum LocalHeadRelation {
+    /// No local head, or the remote head is not stored locally: nothing moved.
+    Untracked,
+    Same,
+    /// The local head was an ancestor of the remote head and was advanced.
+    FastForwarded,
+    /// The local head is ahead by `local_ahead` commits; it was kept.
+    LocalAhead {
+        local_ahead: usize,
+    },
+    /// Neither head contains the other (or ancestry could not be proven
+    /// within the walk bound); the local head was kept.
+    Diverged,
+}
+
+impl LocalHeadRelation {
+    /// Local commits the remote does not have, when that is known.
+    pub(crate) fn has_local_only_commits(&self) -> bool {
+        matches!(
+            self,
+            LocalHeadRelation::LocalAhead { .. } | LocalHeadRelation::Diverged
+        )
+    }
+}
+
+/// Bound on commits walked when proving ancestry between two heads.
+const HEAD_ANCESTRY_WALK_LIMIT: usize = 100_000;
+
+/// Distance from `descendant` back to `ancestor` along any parent edge, or
+/// `None` when `ancestor` is not reachable within the walk bound.
+fn ancestry_distance(repo: &SqliteRepository, descendant: &Hash, ancestor: &Hash) -> Option<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from([(descendant.clone(), 0usize)]);
+    while let Some((hash, depth)) = queue.pop_front() {
+        if &hash == ancestor {
+            return Some(depth);
+        }
+        if !seen.insert(hash.clone()) || seen.len() > HEAD_ANCESTRY_WALK_LIMIT {
+            if seen.len() > HEAD_ANCESTRY_WALK_LIMIT {
+                return None;
+            }
+            continue;
+        }
+        let Ok(Some(commit)) = repo.get_commit(&hash) else {
+            continue;
+        };
+        for parent in [commit.parent_hash, commit.merge_parent_hash]
+            .into_iter()
+            .flatten()
+        {
+            queue.push_back((parent, depth + 1));
+        }
+    }
+    None
+}
+
+/// Advance `branch`'s local head to `remote_head` only when that is a
+/// fast-forward; report the relation either way.
+fn reconcile_local_head(
+    repo: &SqliteRepository,
+    branch: &str,
+    remote_head: Option<&str>,
+) -> Result<LocalHeadRelation> {
+    let Some(remote) = remote_head.and_then(|head| Hash::from_hex(head).ok()) else {
+        return Ok(LocalHeadRelation::Untracked);
+    };
+    if repo.get_commit(&remote)?.is_none() {
+        return Ok(LocalHeadRelation::Untracked);
+    }
+    let Some(local) = repo.get_branch_head(branch)? else {
+        repo.set_branch_head(branch, &remote)?;
+        return Ok(LocalHeadRelation::Untracked);
+    };
+    if local == remote {
+        return Ok(LocalHeadRelation::Same);
+    }
+    if ancestry_distance(repo, &remote, &local).is_some() {
+        repo.set_branch_head(branch, &remote)?;
+        return Ok(LocalHeadRelation::FastForwarded);
+    }
+    Ok(match ancestry_distance(repo, &local, &remote) {
+        Some(local_ahead) => LocalHeadRelation::LocalAhead { local_ahead },
+        None => LocalHeadRelation::Diverged,
+    })
+}
+
+/// Mirror the remote rows for `branch_name` (and `main`) into local metadata.
+/// Returns how `branch_name`'s local head relates to the remote head; local
+/// heads are only ever fast-forwarded, never moved backwards or sideways.
 pub(crate) fn store_remote_branch_metadata(
     repo: &SqliteRepository,
     branches: &mut [RemoteBranchData],
@@ -726,7 +849,8 @@ pub(crate) fn store_remote_branch_metadata(
     status_override: Option<BranchStatus>,
     close_reason_override: Option<CloseReason>,
     observed_generation: i64,
-) -> Result<()> {
+) -> Result<LocalHeadRelation> {
+    let mut target_relation = LocalHeadRelation::Untracked;
     branches.sort_by_key(|branch| {
         if branch.name == branch_name {
             1
@@ -787,12 +911,9 @@ pub(crate) fn store_remote_branch_metadata(
             },
             observed_generation,
         )?;
-        if let Some(head) = branch.head.as_deref() {
-            if let Ok(hash) = oak_core::Hash::from_hex(head) {
-                if repo.get_commit(&hash)?.is_some() {
-                    repo.set_branch_head(&branch.name, &hash)?;
-                }
-            }
+        let relation = reconcile_local_head(repo, &branch.name, branch.head.as_deref())?;
+        if branch.name == branch_name {
+            target_relation = relation;
         }
     }
 
@@ -802,7 +923,7 @@ pub(crate) fn store_remote_branch_metadata(
     if status_override == Some(BranchStatus::Closed) {
         repo.close_branch(branch_name, close_reason_override)?;
     }
-    Ok(())
+    Ok(target_relation)
 }
 
 async fn push_branch_metadata(

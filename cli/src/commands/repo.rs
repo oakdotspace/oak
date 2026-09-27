@@ -573,6 +573,38 @@ pub async fn clone_repo_sparse_on_branch_with_policy_and_output(
     json: bool,
     detached: bool,
 ) -> Result<()> {
+    clone_repo_with_seed(
+        remote,
+        spec,
+        dest,
+        shallow,
+        sparse,
+        branch,
+        expected_head,
+        integrity_policy,
+        json,
+        detached,
+        None,
+    )
+    .await
+}
+
+/// Clone, optionally seeding verified content chunks from a local checkout
+/// of the same repository (`--from`, fb-448). See [`super::clone_seed`].
+#[allow(clippy::too_many_arguments)]
+pub async fn clone_repo_with_seed(
+    remote: &str,
+    spec: &str,
+    dest: &Path,
+    shallow: bool,
+    sparse: Option<SparseCone>,
+    branch: Option<&str>,
+    expected_head: Option<&str>,
+    integrity_policy: super::integrity::CloneIntegrityPolicy,
+    json: bool,
+    detached: bool,
+    seed_from: Option<&Path>,
+) -> Result<()> {
     if detached && branch.is_some() {
         return Err(OakError::InvalidArgument(
             "clone --detached cannot be combined with --branch".to_string(),
@@ -592,6 +624,10 @@ pub async fn clone_repo_sparse_on_branch_with_policy_and_output(
 
     let username = super::credentials::get_username_for_server(remote);
     let (owner, name) = resolve_clone_spec(remote, spec, username.as_deref())?;
+    // Validate the seed before any network request or destination mutation.
+    let seed = seed_from
+        .map(|from| super::clone_seed::CloneSeedSource::open(from, remote, &owner, &name, dest))
+        .transpose()?;
 
     // A redirect to a trusted Oak host means the remote has moved; retry
     // once against the new origin. Safe to re-run from scratch: the failed
@@ -605,6 +641,7 @@ pub async fn clone_repo_sparse_on_branch_with_policy_and_output(
         auth_token: super::integrity::effective_token(remote),
         json,
         detached,
+        seed: seed.as_ref(),
     };
     match get_single_repo(remote, &owner, &name, dest, options.clone()).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
@@ -630,6 +667,8 @@ struct CloneOptions<'a> {
     json: bool,
     /// fb-68: land on a detached HEAD (no personal branch is created).
     detached: bool,
+    /// fb-448: verified local content seed (`--from`).
+    seed: Option<&'a super::clone_seed::CloneSeedSource>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -646,6 +685,8 @@ struct CloneChunkCounts {
     downloaded_logical_bytes: u64,
     present_at_clone_start_unique: u64,
     reused_from_prior_phase_unique: u64,
+    /// `--from` only: chunks stored from the local seed (hash-verified).
+    seeded_from_local_unique: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -764,6 +805,9 @@ struct CloneReceipt<'a> {
     result: CloneReceiptResult,
     observed: CloneReceiptObserved,
     unknown: Vec<CloneReceiptUnknown>,
+    /// `--from` only: what was reused from the local seed checkout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<super::clone_seed::CloneSeedReceipt>,
 }
 
 struct ClonePullRequest<'a> {
@@ -1051,6 +1095,7 @@ async fn get_single_repo(
         auth_token,
         json,
         detached,
+        seed,
     } = options;
     let client = crate::http::api_client();
 
@@ -1361,6 +1406,15 @@ async fn get_single_repo(
     // an order the bulk import doesn't guarantee.
     repo.set_foreign_keys(false)?;
     let _fk_guard = super::FkGuard { repo: &repo };
+    let seed_receipt = match seed {
+        Some(seed) => {
+            let mut receipt = seed.receipt();
+            seed.seed_chunks(&repo, &pull_resp.blobs, &mut receipt)
+                .inspect_err(|_| cleanup())?;
+            Some(receipt)
+        }
+        None => None,
+    };
     let initial_blob_stats = super::pull::fetch_and_store_blobs_with_stats(
         &repo,
         &pull_resp.blobs,
@@ -1552,7 +1606,20 @@ async fn get_single_repo(
         let mut required = initial_blob_stats.required.clone();
         let mut downloaded = initial_blob_stats.downloaded.clone();
         let mut downloaded_logical_bytes = initial_blob_stats.downloaded_logical_bytes;
-        let present_at_clone_start_unique = initial_blob_stats.valid_before_fetch.len() as u64;
+        // Seeded chunks were verified before the fetch but were not present
+        // when the clone started; report them separately.
+        let seeded_from_local_unique = seed_receipt
+            .as_ref()
+            .map_or(0, |seed| seed.seeded.len() as u64);
+        let present_at_clone_start_unique = initial_blob_stats
+            .valid_before_fetch
+            .iter()
+            .filter(|hash| {
+                seed_receipt
+                    .as_ref()
+                    .is_none_or(|seed| !seed.seeded.contains(*hash))
+            })
+            .count() as u64;
         let mut reused_from_prior_phase = std::collections::HashSet::new();
         let mut pull_phases = vec![ClonePullPhase {
             name: "initial",
@@ -1720,12 +1787,22 @@ async fn get_single_repo(
                     downloaded_logical_bytes,
                     present_at_clone_start_unique,
                     reused_from_prior_phase_unique: reused_from_prior_phase.len() as u64,
+                    seeded_from_local_unique,
                 },
                 materialization,
             },
             unknown,
+            seed: seed_receipt,
         })?;
     } else {
+        if let Some(seed) = &seed_receipt {
+            output::item(&format!(
+                "Reused {} of {} content chunk(s) from {} (hash-verified; everything else came from the server)",
+                seed.reused_unique(),
+                seed.chunks_considered_unique,
+                seed.source
+            ));
+        }
         output::success(&format!(
             "Cloned '{}/{}' with {} commit(s) into {}",
             owner,

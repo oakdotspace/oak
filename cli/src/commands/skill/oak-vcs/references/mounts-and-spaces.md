@@ -63,6 +63,7 @@ repo the task touches.
 oak space new ORG [DIR]    # scaffold: AGENTS.md, CLAUDE.md, .claude/settings.json, .oak-space
 oak space repos [ORG]      # list the org's repos (reads .oak-space when in a space)
 oak space inventory [DIR] --json  # bounded local checkout/mount observations
+oak space inventory [DIR] --verify-local [--include-ci] --json  # + dirty/unpublished (+ exact-head CI) per checkout
 oak space clean [DIR]      # tear down finished mounts (clean = committed + pushed)
 ```
 
@@ -101,12 +102,30 @@ can use shared-memory sidecars; this is not a raw-filesystem-purity promise.
 An unsupported or unreadable schema remains unavailable. Mount configuration
 is local evidence, and a live recorded PID does not prove process ownership.
 
-Working-tree changes, unpublished commits, ignored/untracked artifacts,
-process ownership, and remote publication remain explicitly unverified.
-The command does not hydrate content, contact servers, delete anything, or
+Without `--verify-local`, working-tree changes and unpublished commits are
+reported `unverified`; ignored/untracked artifacts, process ownership, and
+remote publication always remain explicitly unverified.
+The command does not hydrate content, contact servers (except `--include-ci`), delete anything, or
 certify cleanup safety. Full publication checks, artifact/process accounting,
 and recoverable retirement are later work; inventory alone does not complete
 the broader fb-168 cleanup workflow or the whole fb-371 task-safety request.
+
+`--verify-local` also fills each checkout's `working_tree` (`clean`/`dirty`
+plus `working_tree_change_count`, the same change set `oak status` reports)
+and `unpublished_commits` across **all local branches** of the checkout, not
+just the current one (`none`/`present` plus `unpublished_commit_count`,
+`unpublished_by_branch` rows with per-branch `basis`, and the weakest
+`unpublished_commits_basis` used: `local_push_receipt`, `no_remote_configured`,
+or `unmerged_commits_upper_bound` for any branch without a push receipt).
+Each checkout is inspected while holding its workdir lock (taken without
+waiting and never reaped) through a read-only database, so no Oak writer
+moves it mid-read. A checkout whose lock file exists, or that has a merge or
+parent sync in progress, is reported `local_verification: "unverified"` with
+a reason. Editors can still change files afterwards. `--include-ci` adds a
+`ci` block for each checkout's exact head from one bounded recent-runs
+listing per repository (at most 20 repositories, 60 s total;
+`not_found_in_recent_runs` is not proof of no CI).
+None of this certifies that a directory is safe to delete.
 
 ## Keep build output off the mount
 

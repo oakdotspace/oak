@@ -107,6 +107,20 @@ fn load_checkout_push_receipt(
         })
 }
 
+/// The checkout's local push receipt for `branch`, when it was recorded for
+/// exactly this remote/owner/repo: `(pushed head, receipt source)`. Local
+/// evidence only; it is not a fresh remote observation.
+pub(crate) fn checkout_push_receipt(
+    oak_dir: &Path,
+    remote: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Option<(Option<String>, String)> {
+    load_checkout_push_receipt(oak_dir, remote, owner, repo, branch)
+        .map(|observation| (observation.head, observation.source))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkContext {
     Checkout,

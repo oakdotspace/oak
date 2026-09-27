@@ -187,6 +187,20 @@ impl ScanPolicy {
         }
     }
 
+    /// Status semantics without any database write: reads (but never
+    /// refreshes) the stat cache and keeps dirty bytes only in memory. Used to
+    /// inspect other checkouts through a read-only connection
+    /// (`oak space inventory --verify-local`).
+    const fn inspection() -> Self {
+        Self {
+            use_cache: true,
+            store_misses: false,
+            update_cache: false,
+            verify_stable: false,
+            retain_unstored: true,
+        }
+    }
+
     const fn fingerprint() -> Self {
         Self {
             use_cache: false,
@@ -1847,22 +1861,51 @@ fn scan_changes_vs_manifest(
     old_manifest: &Manifest,
     store_misses: bool,
 ) -> Result<ChangesWithEphemeralBlobs> {
+    // Status hashes dirty cache misses without writing their blobs.
+    let policy = if store_misses {
+        ScanPolicy::commit()
+    } else {
+        ScanPolicy::status()
+    };
+    scan_changes_vs_manifest_with_policy(repo, work_tree, old_manifest, policy)
+}
+
+/// The status change set computed without any database write, for a
+/// read-only connection to another checkout. Same scan, rename, sparse,
+/// restricted and known-loss rules as `oak status`; the stat cache is read
+/// but never refreshed. Returns `(changes, effective_head, branch)`.
+pub(crate) fn compute_changes_read_only(
+    repo: &dyn Repository,
+    work_tree: &Path,
+) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
+    let branch_name = repo.get_current_branch_name().ok().flatten();
+    let head = match &branch_name {
+        Some(name) => resolve_effective_head(repo, name)?,
+        None => repo.get_head()?,
+    };
+    let old_manifest = manifest_for_head_or_empty(
+        repo,
+        head.as_ref(),
+        branch_name.as_deref().unwrap_or("HEAD"),
+    )?;
+    let (changes, _) = scan_changes_vs_manifest_with_policy(
+        repo,
+        work_tree,
+        &old_manifest,
+        ScanPolicy::inspection(),
+    )?;
+    Ok((changes, head, branch_name))
+}
+
+fn scan_changes_vs_manifest_with_policy(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    old_manifest: &Manifest,
+    policy: ScanPolicy,
+) -> Result<ChangesWithEphemeralBlobs> {
     let ignore = IgnorePatterns::new(work_tree)?;
 
-    let scan = if store_misses {
-        scan_working_dir_inner(
-            work_tree,
-            work_tree,
-            repo,
-            &ignore,
-            ScanPolicy::commit(),
-            None,
-            None,
-        )?
-    } else {
-        // Status hashes dirty cache misses without writing their blobs.
-        scan_working_dir_for_changes(work_tree, work_tree, repo, &ignore)?
-    };
+    let scan = scan_working_dir_inner(work_tree, work_tree, repo, &ignore, policy, None, None)?;
 
     // Compute file changes. Same two-pass logic as commit: exact-hash
     // renames, then content-similarity to catch rename-with-edit.

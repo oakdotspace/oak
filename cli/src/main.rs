@@ -181,9 +181,21 @@ enum Commands {
     },
 
     /// Close a branch, defaulting to the current branch
+    ///
+    /// With `--remote --json`, several branches can be closed checkout-free
+    /// in one call by pinning each to its exact head: `oak close --remote
+    /// A@FULL_HEAD B@FULL_HEAD --reason superseded --json`. Each branch is
+    /// closed independently. The fence is read-then-close: a branch whose
+    /// remote head differs from its pin when read is refused and nothing is
+    /// sent, but the server close has no expected-head precondition, so a push
+    /// landing between that read and the close is not prevented. It is
+    /// detected afterwards and reported as `closed_after_head_moved` (exit 5);
+    /// `fence_verified: "unchecked"` (exit 6) means the final re-check could
+    /// not run. Exit 0 only when every branch is confirmed closed at its pin.
     Close {
-        /// Branch name
-        name: Option<String>,
+        /// Branch name, or BRANCH@FULL_HEAD (repeatable with --remote --json)
+        #[arg(value_name = "NAME")]
+        names: Vec<String>,
 
         /// Close the branch on the configured remote without switching to it
         #[arg(long)]
@@ -727,6 +739,15 @@ enum Commands {
         /// refuses until you run `oak switch -c`.
         #[arg(long, conflicts_with_all = ["branch", "expected_head"])]
         detached: bool,
+
+        /// Seed content from an existing local checkout of the same repository
+        /// (same owner/name and remote origin) instead of downloading it. Only
+        /// content chunks are reused, each re-hashed against the server's
+        /// descriptors; commits, trees, refs and the head still come from the
+        /// server, and no credentials, locks, refs or dirty files are copied.
+        /// The receipt's `seed` block reports reuse counts.
+        #[arg(long = "from", value_name = "LOCAL_CHECKOUT")]
+        from: Option<PathBuf>,
     },
 
     /// Diagnose remote repository content from reachable commits to bytes.
@@ -1843,6 +1864,17 @@ enum SpaceCommands {
         max_depth: u8,
         #[arg(long)]
         json: bool,
+        /// Also report each checkout's working tree (clean/dirty + change
+        /// count) and unpublished commit count, observed under that
+        /// checkout's workdir lock through a read-only database; a checkout
+        /// whose lock is held is reported `unverified` with a reason. Local
+        /// evidence only: it never certifies a directory is safe to delete.
+        #[arg(long)]
+        verify_local: bool,
+        /// Also report CI state for each checkout's exact head (one bounded
+        /// recent-runs listing per repository, at most 20 repositories).
+        #[arg(long)]
+        include_ci: bool,
     },
     /// Scaffold a new Oak space for an org. Creates the space directory
     /// (default `./<org>`) with an `AGENTS.md` explaining how to run tasks
@@ -3006,12 +3038,53 @@ fn main() {
             }
         }
         Commands::Close {
-            name,
+            names,
+            remote,
+            json,
+            reason,
+        } if names.len() > 1
+            || names.iter().any(|arg| {
+                commands::branch_close::looks_pinned(arg, |literal| {
+                    commands::branch_close::local_branch_exists(&cwd, literal)
+                })
+            }) =>
+        {
+            // fb-413: exact-head fenced, per-branch atomic close of one or
+            // more remote branches.
+            if !(remote && json) {
+                Err(oak_core::OakError::InvalidArgument(
+                    "closing several branches or BRANCH@HEAD targets requires --remote --json"
+                        .to_string(),
+                ))
+            } else {
+                match commands::branch_close::parse_targets(&names).and_then(|targets| {
+                    let close_reason = reason
+                        .as_deref()
+                        .map(oak_core::CloseReason::parse)
+                        .transpose()?;
+                    Ok((targets, close_reason))
+                }) {
+                    Err(e) => Err(e),
+                    Ok((targets, close_reason)) => {
+                        match rt.block_on(commands::branch_close::close_many_remote_json(
+                            &cwd,
+                            &targets,
+                            close_reason,
+                        )) {
+                            Ok(code) => output::exit_process(code),
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Close {
+            names,
             remote,
             json,
             reason,
         } => {
-            let name = name.unwrap_or_else(|| {
+            let name = names.into_iter().next().unwrap_or_else(|| {
                 if let Ok(ctx) = oak_cli::resolve::resolve(&cwd) {
                     if let Ok(repo) = ctx.open() {
                         if let Ok(Some(n)) = repo.get_current_branch_name() {
@@ -3926,10 +3999,29 @@ fn main() {
             paths,
             json,
             detached,
+            from,
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
             full: _,
         } => (|| {
+            if from.is_some()
+                && (name.is_none()
+                    || name
+                        .as_deref()
+                        .is_some_and(commands::git_clone::looks_like_git_url))
+            {
+                return Err(oak_core::OakError::InvalidArgument(
+                    "clone --from requires an ORG/REPO Oak spec (not the interactive picker or a git URL)"
+                        .to_string(),
+                ));
+            }
+            let from = from.map(|from| {
+                if from.is_absolute() {
+                    from
+                } else {
+                    cwd.join(from)
+                }
+            });
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
             // A `--path a,b --path c` flatten: split each value on commas so
             // both repeatable and comma-separated forms work.
@@ -4010,23 +4102,22 @@ fn main() {
                         } else {
                             cwd.join(dest)
                         };
-                        match rt.block_on(
-                            commands::repo::clone_repo_sparse_on_branch_with_policy_and_output(
-                                &remote,
-                                &name,
-                                &full_dest,
-                                shallow,
-                                sparse.clone(),
-                                branch.as_deref(),
-                                expected_head.as_deref(),
-                                commands::integrity::CloneIntegrityPolicy {
-                                    allow_legacy_scope,
-                                    allow_unverified_budget: allow_unverified_integrity,
-                                },
-                                json,
-                                detached,
-                            ),
-                        ) {
+                        match rt.block_on(commands::repo::clone_repo_with_seed(
+                            &remote,
+                            &name,
+                            &full_dest,
+                            shallow,
+                            sparse.clone(),
+                            branch.as_deref(),
+                            expected_head.as_deref(),
+                            commands::integrity::CloneIntegrityPolicy {
+                                allow_legacy_scope,
+                                allow_unverified_budget: allow_unverified_integrity,
+                            },
+                            json,
+                            detached,
+                            from.as_deref(),
+                        )) {
                             Ok(()) => Ok(()),
                             Err(e) => Err(e),
                         }
@@ -4828,12 +4919,18 @@ fn main() {
                 max_entries,
                 max_depth,
                 json,
-            } => commands::spaces::inventory::run(
+                verify_local,
+                include_ci,
+            } => rt.block_on(commands::spaces::inventory::run_with_options(
                 root.as_deref().unwrap_or(&cwd),
-                max_entries,
-                max_depth,
-                json,
-            ),
+                commands::spaces::inventory::InventoryOptions {
+                    max_entries,
+                    max_depth,
+                    json,
+                    verify_local,
+                    include_ci,
+                },
+            )),
             SpaceCommands::New { spec, dest, remote } => (|| {
                 let remote = remote_arg_or_env_or_default(remote.as_deref())?;
                 rt.block_on(commands::spaces::new(&spec, dest.as_deref(), &cwd, &remote))
@@ -5136,7 +5233,12 @@ fn print_help() {
         "Finalize with preflight, push, and description sync",
         YELLOW,
     );
-    print_cmd("close", "[NAME]", "Close a branch", YELLOW);
+    print_cmd(
+        "close",
+        "[NAME | --remote B@HEAD...]",
+        "Close a branch (or several, exact-head fenced)",
+        YELLOW,
+    );
     print_cmd(
         "split",
         "[--plan FILE|-] [--dry-run]",
@@ -5247,7 +5349,7 @@ fn print_help() {
             "List the org's repos to mount for a task",
         );
         print_sub(
-            "inventory [ROOT] [--max-entries N --max-depth N --json]",
+            "inventory [ROOT] [--max-entries N --max-depth N --verify-local --include-ci --json]",
             "Observe local checkouts and mounts without certifying cleanup",
         );
         print_sub("clean [DIR] [-f]", "Tear down finished mounts in a space");
