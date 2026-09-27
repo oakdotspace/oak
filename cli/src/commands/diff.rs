@@ -325,6 +325,9 @@ pub struct DiffRequest {
     pub fingerprint: bool,
     /// `--verify-fingerprint ID`: `dispatch` returns whether it mismatched.
     pub verify_fingerprint: Option<String>,
+    /// `--line-numbers` (fb-334) for `--print`; `--hunks` JSON reads it from
+    /// `json_options`.
+    pub line_numbers: bool,
 }
 
 /// Single entry point for `oak diff` outside a mount: resolves revision
@@ -714,6 +717,7 @@ fn render_options(request: &DiffRequest) -> RenderOptions {
         context: request.unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
         word_diff: request.word_diff,
         force_text: request.force_text,
+        line_numbers: request.line_numbers,
     }
 }
 
@@ -773,6 +777,9 @@ pub(crate) struct RenderOptions {
     pub context: usize,
     pub word_diff: bool,
     pub force_text: bool,
+    /// `--print --line-numbers` (fb-334): prefix hunk body lines with their
+    /// old/new line numbers.
+    pub line_numbers: bool,
 }
 
 impl Default for RenderOptions {
@@ -781,6 +788,7 @@ impl Default for RenderOptions {
             context: oak_core::DEFAULT_CONTEXT_LINES,
             word_diff: false,
             force_text: false,
+            line_numbers: false,
         }
     }
 }
@@ -1470,14 +1478,23 @@ fn render_change_with_options(
     options: RenderOptions,
 ) -> Result<String> {
     let mut block = String::new();
-    for line in render_change_lines_with_options(
+    let lines = render_change_lines_with_options(
         repo,
         work_tree,
         head_files,
         change,
         worktree_blobs,
         options,
-    )? {
+    )?;
+    let gutters = if options.line_numbers {
+        super::review::hunks::gutters(&lines)
+    } else {
+        vec![None; lines.len()]
+    };
+    for (line, gutter) in lines.into_iter().zip(gutters) {
+        if let Some(gutter) = gutter {
+            block.push_str(&gutter);
+        }
         // Keep a CRLF line's `\r` outside the colour wrap, as git does:
         // `\r` followed by a reset code renders as a visible `^M` in
         // `less -R`, while `\r\n` does not. Bytes are identical when colour
@@ -1671,6 +1688,7 @@ pub(crate) fn render_change_lines_with_context_and_text(
             context,
             word_diff: false,
             force_text,
+            line_numbers: false,
         },
     )
 }
@@ -1695,6 +1713,7 @@ pub(crate) fn render_change_lines_from_snapshot(
             context,
             word_diff: false,
             force_text,
+            line_numbers: false,
         },
     )
 }

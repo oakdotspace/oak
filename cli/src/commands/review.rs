@@ -24,8 +24,12 @@ const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
 const MAX_STAT_BYTES: usize = oak_core::MAX_TEXT_DIFF_BYTES;
 const IDENTICAL_SAMPLE_LIMIT: usize = 50;
 
+pub(crate) mod hunks;
 pub(crate) mod remote_content;
+mod remote_endpoint;
 pub mod train;
+
+pub use remote_endpoint::remote_endpoint_diff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffMode {
@@ -284,6 +288,7 @@ mod tests {
             parent_head: Some("main-head".to_string()),
             prediction_available: true,
             prediction_method: "three_way_manifest",
+            evidence_kind: EVIDENCE_PREDICTED_MERGE,
             clean,
             conflict_file_count: if clean == Some(false) { 1 } else { 0 },
             conflict_files: if clean == Some(false) {
@@ -2539,6 +2544,8 @@ mod tests {
             stats_available: true,
             category: None,
             patch: None,
+            hunks: None,
+            basis: None,
             patch_omitted,
             patch_omitted_reason: patch_omitted.then_some(OMITTED_BYTE_BUDGET),
             merge_safety: None,
@@ -2720,6 +2727,11 @@ struct DiffJson {
     schema_version: u32,
     kind: &'static str,
     diff_mode: &'static str,
+    /// fb-453: what `changed_files` is evidence of — `snapshot`,
+    /// `contribution`, `predicted_merge`, or `unavailable`. Omitted on
+    /// uncommitted working-tree diffs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence_kind: Option<&'static str>,
     branch: Option<String>,
     against: Option<String>,
     branch_head: Option<String>,
@@ -2750,6 +2762,10 @@ struct DiffJson {
     /// Remote diffs only: what this invocation acquired (fb-524).
     #[serde(skip_serializing_if = "Option::is_none")]
     acquisition: Option<AcquisitionJson>,
+    /// fb-470: present when the branch/against ancestry has gaps (or no
+    /// common ancestor); absent when the walk was complete or not computed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ancestry_diagnostic: Option<AncestryDiagnosticJson>,
     caveats: Vec<String>,
     recommended_next_commands: Vec<String>,
 }
@@ -2796,11 +2812,16 @@ struct ReviewJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     dirty_file_count: Option<usize>,
     changed_file_count: usize,
+    /// fb-453: review `changed_files` always compare the two head snapshots.
+    evidence_kind: &'static str,
     changed_files: Vec<FileSummaryJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     changed_files_page: Option<ChangedFilesPageJson>,
     files_identical_to_against: IdenticalFilesJson,
     merge_lineage_evidence: LineageJson,
+    /// fb-470: see [`DiffJson::ancestry_diagnostic`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ancestry_diagnostic: Option<AncestryDiagnosticJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_preview: Option<ReviewMergePreviewJson>,
     recommended_action: RecommendedAction,
@@ -2865,6 +2886,8 @@ struct ReviewMergePreviewJson {
     parent_head: Option<String>,
     prediction_available: bool,
     prediction_method: &'static str,
+    /// fb-453: `predicted_merge` when the prediction ran, else `unavailable`.
+    evidence_kind: &'static str,
     clean: Option<bool>,
     conflict_file_count: usize,
     conflict_files: Vec<ConflictFileJson>,
@@ -2910,6 +2933,11 @@ struct FileSummaryJson {
     /// `--max-bytes`.
     #[serde(skip_serializing_if = "Option::is_none")]
     patch: Option<String>,
+    /// `--hunks --line-numbers` only (fb-334): `patch` as structured hunks
+    /// with per-line `old_line`/`new_line`. Derived from the budgeted
+    /// `patch`, so it is present exactly when `patch` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hunks: Option<Vec<hunks::HunkJson>>,
     /// True when `--hunks` was asked for but this file's patch fell
     /// outside the `--max-bytes` budget; fetch it alone with a path
     /// filter.
@@ -2929,6 +2957,14 @@ struct FileSummaryJson {
     /// merge-preview changed_files; absent elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_safety: Option<&'static str>,
+    /// fb-453: what this row's `status` is evidence of when the document's
+    /// `evidence_kind` is `snapshot` (a tree comparison of two heads, not a
+    /// contribution): `snapshot_absence` (path is absent from the branch
+    /// snapshot but present in the base: not proof the branch deleted it —
+    /// the base may have added it), `snapshot_presence` (the reverse), or
+    /// `snapshot_difference`. Absent on contribution and predicted-merge rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    basis: Option<&'static str>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -3010,6 +3046,7 @@ pub fn branch_diff_json(
         max_bytes,
         context,
         force_text,
+        line_numbers,
     } = options;
     validate_changed_files_window(changed_files_limit)?;
     let ctx = crate::resolve::resolve(path)?;
@@ -3028,6 +3065,9 @@ pub fn branch_diff_json(
             changed_files_offset.saturating_add(limit),
         );
         append_hunk_flags(&mut command, hunks, max_bytes, context, force_text);
+        if hunks && line_numbers {
+            command.push_str(" --line-numbers");
+        }
         command
     });
     let (mut changed_files, changed_files_page) = window_changed_files(
@@ -3048,6 +3088,12 @@ pub fn branch_diff_json(
         &mut changed_files,
     )?;
     let lineage = lineage_json_for_diff(&comparison, &computed);
+    let evidence_kind = evidence_kind_for_source(&computed.lineage_comparison_source);
+    qualify_snapshot_rows(&mut changed_files, evidence_kind);
+    if line_numbers {
+        hunks::attach_line_numbers(&mut changed_files);
+    }
+    let ancestry = ancestry_diagnostic(repo.as_ref(), &comparison)?;
     let mut caveats = comparison.caveats.clone();
     caveats.extend(computed.extra_caveats);
     caveats.push(
@@ -3058,7 +3104,8 @@ pub fn branch_diff_json(
         branch_diff_recommendations(branch, against, false, diff_mode);
     if hunks_truncated {
         let stub = branch_diff_command_stub(branch, against, false, diff_mode);
-        for command in omitted_patch_commands(&stub, &changed_files)
+        let flags = hunk_followup_flags("--json --hunks", line_numbers);
+        for command in omitted_patch_commands_with_flags(&stub, &changed_files, &flags)
             .into_iter()
             .rev()
         {
@@ -3082,6 +3129,7 @@ pub fn branch_diff_json(
         schema_version: SCHEMA_VERSION,
         kind: "branch_diff",
         diff_mode: diff_mode.as_str(),
+        evidence_kind: Some(evidence_kind),
         branch: Some(branch.to_string()),
         against: Some(against.to_string()),
         branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
@@ -3099,6 +3147,7 @@ pub fn branch_diff_json(
         conflict_files: computed.conflict_paths,
         merge_lineage_evidence: Some(lineage),
         acquisition: None,
+        ancestry_diagnostic: ancestry,
         caveats,
         recommended_next_commands,
     })
@@ -3136,6 +3185,9 @@ pub async fn remote_branch_diff_print(
     let mut omitted = Vec::new();
     for file in &diff.changed_files {
         match (&file.patch, file.patch_omitted_reason) {
+            (Some(patch), _) if options.line_numbers => {
+                out.push_str(&hunks::number_patch_text(patch))
+            }
             (Some(patch), _) => out.push_str(patch),
             (None, Some(reason)) => omitted.push(format!("{} ({reason})", file.path)),
             (None, None) => {}
@@ -3176,6 +3228,7 @@ async fn remote_branch_diff(
         max_bytes,
         context,
         force_text,
+        line_numbers,
     } = options;
     validate_changed_files_window(changed_files_limit)?;
     let mut preparation =
@@ -3194,6 +3247,9 @@ async fn remote_branch_diff(
             changed_files_offset.saturating_add(limit),
         );
         append_hunk_flags(&mut command, hunks, max_bytes, context, force_text);
+        if hunks && line_numbers {
+            command.push_str(" --line-numbers");
+        }
         command
     });
     let window = || -> Result<_> {
@@ -3287,6 +3343,12 @@ async fn remote_branch_diff(
         }
     }
     let lineage = lineage_json_for_diff(&comparison, &computed);
+    let evidence_kind = evidence_kind_for_source(&computed.lineage_comparison_source);
+    qualify_snapshot_rows(&mut changed_files, evidence_kind);
+    if line_numbers {
+        hunks::attach_line_numbers(&mut changed_files);
+    }
+    let ancestry = ancestry_diagnostic(repo, &comparison)?;
     let mut caveats = comparison.caveats.clone();
     caveats.extend(computed.extra_caveats);
     caveats.push(
@@ -3306,7 +3368,8 @@ async fn remote_branch_diff(
         // A remote-budget miss is worth a narrower single-path rerun only
         // when this window held more than that one file.
         let narrower = changed_files.len() > 1;
-        for command in per_file_commands(&stub, &changed_files, "--json --hunks", |file| {
+        let flags = hunk_followup_flags("--json --hunks", line_numbers);
+        for command in per_file_commands(&stub, &changed_files, &flags, |file| {
             file.patch_omitted_reason == Some(OMITTED_BYTE_BUDGET)
                 || (narrower && file.patch_omitted_reason == Some(OMITTED_REMOTE_CONTENT_BUDGET))
         })
@@ -3321,6 +3384,7 @@ async fn remote_branch_diff(
         schema_version: SCHEMA_VERSION,
         kind: "remote_branch_diff",
         diff_mode: diff_mode.as_str(),
+        evidence_kind: Some(evidence_kind),
         branch: Some(branch.to_string()),
         against: Some(against.to_string()),
         branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
@@ -3338,6 +3402,7 @@ async fn remote_branch_diff(
         conflict_files: computed.conflict_paths,
         merge_lineage_evidence: Some(lineage),
         acquisition: Some(AcquisitionJson::from_budget(&preparation.budget)),
+        ancestry_diagnostic: ancestry,
         caveats,
         recommended_next_commands,
     })
@@ -3467,7 +3532,7 @@ pub fn branch_review_json(
         }
     }
 
-    output::print_json(&review_json(
+    let mut json = review_json(
         branch,
         against,
         &comparison,
@@ -3481,7 +3546,9 @@ pub fn branch_review_json(
         caveats,
         recommended,
         triage,
-    ))
+    );
+    json.ancestry_diagnostic = ancestry_diagnostic(repo.as_ref(), &comparison)?;
+    output::print_json(&json)
 }
 
 pub async fn remote_branch_review_json(
@@ -3623,6 +3690,7 @@ pub async fn remote_branch_review_json(
         triage,
     );
     json.acquisition = Some(AcquisitionJson::from_budget(&preparation.budget));
+    json.ancestry_diagnostic = ancestry_diagnostic(repo, &comparison)?;
     output::print_json(&json)
 }
 
@@ -3921,6 +3989,9 @@ pub struct DiffJsonOptions {
     /// Force oversized text patches in `--hunks`; NUL-containing binary data
     /// is still omitted as binary.
     pub force_text: bool,
+    /// `--line-numbers` (fb-334): add structured, line-numbered `hunks` next
+    /// to each returned `patch`.
+    pub line_numbers: bool,
 }
 
 impl Default for DiffJsonOptions {
@@ -3932,6 +4003,7 @@ impl Default for DiffJsonOptions {
             max_bytes: None,
             context: oak_core::DEFAULT_CONTEXT_LINES,
             force_text: false,
+            line_numbers: false,
         }
     }
 }
@@ -3953,6 +4025,7 @@ pub(crate) fn endpoint_diff_json(
         max_bytes,
         context,
         force_text,
+        line_numbers,
     } = options;
     validate_changed_files_window(changed_files_limit)?;
     let ctx = crate::resolve::resolve(path)?;
@@ -3972,6 +4045,7 @@ pub(crate) fn endpoint_diff_json(
         caveats,
         conflict_paths,
         stub,
+        evidence_kind,
     ) = match endpoints {
         [Endpoint::Branch(branch)] => {
             let against = match against {
@@ -3986,6 +4060,7 @@ pub(crate) fn endpoint_diff_json(
             let changes =
                 crate::commands::diff::filter_changes(data.changes(repo.as_ref())?, &filters);
             let stub = endpoint_command_stub(endpoints, Some(&against), Some(mode));
+            let evidence_kind = evidence_kind_for_source(&data.base_source);
             (
                 against,
                 branch.clone(),
@@ -3995,6 +4070,7 @@ pub(crate) fn endpoint_diff_json(
                 data.caveats,
                 data.conflict_paths,
                 stub,
+                evidence_kind,
             )
         }
         [Endpoint::Commit(hash)] => {
@@ -4019,6 +4095,7 @@ pub(crate) fn endpoint_diff_json(
                 Vec::new(),
                 Vec::new(),
                 endpoint_command_stub(endpoints, None, None),
+                EVIDENCE_SNAPSHOT,
             )
         }
         [base, target] => {
@@ -4027,45 +4104,47 @@ pub(crate) fn endpoint_diff_json(
                     "--against conflicts with two explicit revisions; the first revision is the base".to_string(),
                 ));
             }
-            let (base_manifest, changes, mode_label, caveats, conflict_paths, stub) = if let (
-                Endpoint::Branch(base_branch),
-                Endpoint::Branch(target_branch),
-            ) =
-                (base, target)
-            {
-                let mode = mode.unwrap_or(DiffMode::Tree);
-                let data = branch_mode_manifests(repo.as_ref(), target_branch, base_branch, mode)?;
-                let changes = data.changes(repo.as_ref())?;
-                (
-                    data.base,
-                    changes,
-                    mode.as_str(),
-                    data.caveats,
-                    data.conflict_paths,
-                    endpoint_command_stub(endpoints, None, Some(mode)),
-                )
-            } else {
-                if mode.is_some_and(|m| m != DiffMode::Tree) {
-                    return Err(OakError::InvalidArgument(
+            let (base_manifest, changes, mode_label, caveats, conflict_paths, stub, evidence_kind) =
+                if let (Endpoint::Branch(base_branch), Endpoint::Branch(target_branch)) =
+                    (base, target)
+                {
+                    let mode = mode.unwrap_or(DiffMode::Tree);
+                    let data =
+                        branch_mode_manifests(repo.as_ref(), target_branch, base_branch, mode)?;
+                    let changes = data.changes(repo.as_ref())?;
+                    let evidence_kind = evidence_kind_for_source(&data.base_source);
+                    (
+                        data.base,
+                        changes,
+                        mode.as_str(),
+                        data.caveats,
+                        data.conflict_paths,
+                        endpoint_command_stub(endpoints, None, Some(mode)),
+                        evidence_kind,
+                    )
+                } else {
+                    if mode.is_some_and(|m| m != DiffMode::Tree) {
+                        return Err(OakError::InvalidArgument(
                             "--mode contribution/net-merge needs two branch endpoints; commit pairs always use a tree diff".to_string(),
                         ));
-                }
-                let base_manifest = endpoint_manifest(repo.as_ref(), base)?;
-                let target_manifest = endpoint_manifest(repo.as_ref(), target)?;
-                let changes = diff_manifests_with_content_renames(
-                    repo.as_ref(),
-                    &base_manifest,
-                    &target_manifest,
-                )?;
-                (
-                    base_manifest,
-                    changes,
-                    "tree",
-                    Vec::new(),
-                    Vec::new(),
-                    endpoint_command_stub(endpoints, None, None),
-                )
-            };
+                    }
+                    let base_manifest = endpoint_manifest(repo.as_ref(), base)?;
+                    let target_manifest = endpoint_manifest(repo.as_ref(), target)?;
+                    let changes = diff_manifests_with_content_renames(
+                        repo.as_ref(),
+                        &base_manifest,
+                        &target_manifest,
+                    )?;
+                    (
+                        base_manifest,
+                        changes,
+                        "tree",
+                        Vec::new(),
+                        Vec::new(),
+                        endpoint_command_stub(endpoints, None, None),
+                        EVIDENCE_SNAPSHOT,
+                    )
+                };
             let changes = crate::commands::diff::filter_changes(changes, &filters);
             (
                 base.display(),
@@ -4076,6 +4155,7 @@ pub(crate) fn endpoint_diff_json(
                 caveats,
                 conflict_paths,
                 stub,
+                evidence_kind,
             )
         }
         _ => {
@@ -4136,6 +4216,10 @@ pub(crate) fn endpoint_diff_json(
     } else {
         false
     };
+    qualify_snapshot_rows(&mut changed_files, evidence_kind);
+    if line_numbers {
+        hunks::attach_line_numbers(&mut changed_files);
+    }
     let mut caveats = caveats;
     caveats.push("No remote fetch was performed; local branch state may be behind.".to_string());
 
@@ -4145,7 +4229,8 @@ pub(crate) fn endpoint_diff_json(
         recommended_next_commands.insert(0, format!("{stub} --json --hunks"));
     }
     if hunks_truncated {
-        for command in omitted_patch_commands(&stub, &changed_files)
+        let flags = hunk_followup_flags("--json --hunks", line_numbers);
+        for command in omitted_patch_commands_with_flags(&stub, &changed_files, &flags)
             .into_iter()
             .rev()
         {
@@ -4157,6 +4242,7 @@ pub(crate) fn endpoint_diff_json(
         schema_version: SCHEMA_VERSION,
         kind: "endpoint_diff",
         diff_mode: mode_label,
+        evidence_kind: Some(evidence_kind),
         branch: Some(target_label),
         against: Some(base_label),
         branch_head: None,
@@ -4173,6 +4259,7 @@ pub(crate) fn endpoint_diff_json(
         // be indistinguishable from real zeros).
         merge_lineage_evidence: None,
         acquisition: None,
+        ancestry_diagnostic: None,
         caveats,
         recommended_next_commands,
     })?;
@@ -4636,6 +4723,7 @@ pub(crate) fn shell_quote_path(path: &str) -> String {
 /// [`OMITTED_PATCH_COMMAND_LIMIT`] of them, plus a pattern note when more
 /// were omitted) — deterministic, so a caller can drain the budget
 /// mechanically instead of re-deriving flags per file.
+#[cfg(test)] // production call sites pass explicit flags (hunk_followup_flags)
 fn omitted_patch_commands(stub: &str, changed_files: &[FileSummaryJson]) -> Vec<String> {
     let output_flags = if stub.contains(" --hunks") {
         "--json"
@@ -4643,6 +4731,17 @@ fn omitted_patch_commands(stub: &str, changed_files: &[FileSummaryJson]) -> Vec<
         "--json --hunks"
     };
     omitted_patch_commands_with_flags(stub, changed_files, output_flags)
+}
+
+/// Output flags for a per-file follow-up of a truncated `--hunks` payload:
+/// the rerun must keep the caller's `--line-numbers` (fb-334) or it would
+/// silently return a different shape than the page it completes.
+fn hunk_followup_flags(base: &str, line_numbers: bool) -> String {
+    if line_numbers {
+        format!("{base} --line-numbers")
+    } else {
+        base.to_string()
+    }
 }
 
 fn omitted_patch_commands_with_flags(
@@ -4770,6 +4869,7 @@ fn worktree_diff_json_with_scope(
         max_bytes,
         context,
         force_text,
+        line_numbers,
     } = options;
     if changed_files_limit == Some(0) {
         return Err(OakError::InvalidArgument(
@@ -4831,6 +4931,9 @@ fn worktree_diff_json_with_scope(
         );
         if whole_branch {
             append_hunk_flags(&mut command, hunks, max_bytes, context, force_text);
+            if hunks && line_numbers {
+                command.push_str(" --line-numbers");
+            }
             command.push_str(&path_suffix);
         }
         command
@@ -4863,6 +4966,9 @@ fn worktree_diff_json_with_scope(
     } else {
         false
     };
+    if line_numbers {
+        hunks::attach_line_numbers(&mut changed_files);
+    }
     let dirty = changed_file_count > 0;
     let mut recommended = Vec::new();
     if changed_files_page
@@ -4877,6 +4983,7 @@ fn worktree_diff_json_with_scope(
             // A single-file retrieval removes the exhausted byte cap, but
             // preserves rendering choices and the exact contribution scope.
             append_hunk_flags(&mut flags, true, None, context, force_text);
+            let flags = hunk_followup_flags(&flags, line_numbers);
             let mut command_files = changed_files.clone();
             if path.canonicalize()? != ctx.work_tree {
                 for file in &mut command_files {
@@ -4893,7 +5000,12 @@ fn worktree_diff_json_with_scope(
                 &flags,
             ));
         } else {
-            recommended.extend(omitted_patch_commands(stub, &changed_files));
+            let flags = hunk_followup_flags("--json --hunks", line_numbers);
+            recommended.extend(omitted_patch_commands_with_flags(
+                stub,
+                &changed_files,
+                &flags,
+            ));
         }
     }
     if dirty {
@@ -4957,6 +5069,7 @@ fn worktree_diff_json_with_scope(
         } else {
             "working_tree"
         },
+        evidence_kind: whole_branch.then_some(EVIDENCE_CONTRIBUTION),
         branch,
         against: Some(
             branch_source
@@ -4975,6 +5088,7 @@ fn worktree_diff_json_with_scope(
         conflict_files: Vec::new(),
         merge_lineage_evidence: Some(lineage),
         acquisition: None,
+        ancestry_diagnostic: None,
         caveats: if whole_branch {
             vec![
                 "Contribution uses the locally available fork and a non-persisting worktree scan; no remote fetch or merge prediction was performed.".to_string(),
@@ -5415,6 +5529,11 @@ fn review_merge_preview_json(
         parent_head: preview.parent_head,
         prediction_available: preview.prediction_available,
         prediction_method: preview.prediction_method,
+        evidence_kind: if preview.prediction_available {
+            EVIDENCE_PREDICTED_MERGE
+        } else {
+            EVIDENCE_UNAVAILABLE
+        },
         clean: preview.clean,
         conflict_file_count: preview.conflict_file_count,
         conflict_files: preview.conflict_files,
@@ -5994,7 +6113,6 @@ pub(crate) struct EndpointManifests {
     pub(crate) conflict_paths: Vec<String>,
     /// Where the base side came from, for lineage/labels (e.g.
     /// "fork_point", "against_head", "predicted_merge_result").
-    #[allow(dead_code)]
     pub(crate) base_source: String,
 }
 
@@ -6782,6 +6900,8 @@ fn file_summary(
             // a false signal about content we never saw. Absent = unknown.
             category: classify_change(&change.path, None, None, false),
             patch: None,
+            hunks: None,
+            basis: None,
             patch_omitted: false,
             patch_omitted_reason: None,
             merge_safety: None,
@@ -6801,6 +6921,8 @@ fn file_summary(
         content_unavailable_reason: None,
         category: classify_change(&change.path, old_bytes, new_bytes, binary_or_large),
         patch: None,
+        hunks: None,
+        basis: None,
         patch_omitted: false,
         patch_omitted_reason: None,
         merge_safety: None,
@@ -7245,6 +7367,152 @@ fn format_missing_hashes(hashes: &[Hash]) -> String {
     missing.join(", ")
 }
 
+/// Document-level evidence kinds (fb-453). `snapshot`: two heads' trees
+/// compared directly — a path absent on one side is not proof either side
+/// removed it. `contribution`: fork point vs branch (what the branch did).
+/// `predicted_merge`: target vs the predicted merge result. `unavailable`:
+/// the requested comparison could not be computed (rows are empty).
+const EVIDENCE_SNAPSHOT: &str = "snapshot";
+const EVIDENCE_CONTRIBUTION: &str = "contribution";
+const EVIDENCE_PREDICTED_MERGE: &str = "predicted_merge";
+const EVIDENCE_UNAVAILABLE: &str = "unavailable";
+
+/// Map the base source a diff was computed from to its evidence kind. Every
+/// base that is not a certified fork point or a predicted merge result is a
+/// snapshot comparison (including the net-merge tree fallback).
+fn evidence_kind_for_source(source: &str) -> &'static str {
+    match source {
+        "fork_point" | "unborn_main_empty_tree" | "working_tree_vs_fork_point" => {
+            EVIDENCE_CONTRIBUTION
+        }
+        "predicted_merge_result" => EVIDENCE_PREDICTED_MERGE,
+        "contribution_unavailable" | "diff_unavailable" => EVIDENCE_UNAVAILABLE,
+        _ => EVIDENCE_SNAPSHOT,
+    }
+}
+
+/// fb-453: qualify each row of snapshot evidence so a snapshot-only absence
+/// is never read as a contribution deletion. Other evidence kinds are left
+/// untouched (their `status` already means what it says).
+fn qualify_snapshot_rows(files: &mut [FileSummaryJson], evidence_kind: &str) {
+    if evidence_kind != EVIDENCE_SNAPSHOT {
+        return;
+    }
+    for file in files {
+        file.basis = Some(match file.status {
+            "deleted" => "snapshot_absence",
+            "added" => "snapshot_presence",
+            _ => "snapshot_difference",
+        });
+    }
+}
+
+/// How many hashes each `ancestry_diagnostic` list names before truncating.
+const ANCESTRY_DIAGNOSTIC_HASH_LIMIT: usize = 64;
+
+/// fb-470: read-only receipt of which ancestry edges the local/cached graph
+/// lacks and whether they can matter for the merge base. Consumes the same
+/// certification the fork point / merge base use; never fetches or repairs.
+#[derive(Debug, Serialize)]
+struct AncestryDiagnosticJson {
+    /// `certified` (a base is proven despite any gaps), `incomplete_ancestry`
+    /// (gaps could hide a nearer base), or `no_common_ancestor` (complete
+    /// histories share no commit).
+    resolution: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proven_base: Option<String>,
+    /// Commits referenced as parents but absent locally. For `certified`,
+    /// the residual gaps of both walks; otherwise the gaps blocking proof.
+    missing: Vec<String>,
+    missing_count: usize,
+    /// The first-parent gap below an uncertified candidate base: fetching it
+    /// lets a retry link deep gaps into the candidate's ancestry.
+    link_gaps: Vec<String>,
+    link_gap_count: usize,
+    /// `true`: every listed gap is irrelevant to the proven base (the
+    /// complete graph would select the same base). `"unknown"`: a gap may
+    /// hide a nearer base. `false`: no base exists and nothing is missing.
+    below_proven_base: serde_json::Value,
+    #[serde(skip_serializing_if = "is_false")]
+    truncated: bool,
+}
+
+fn ancestry_diagnostic(
+    repo: &dyn Repository,
+    comparison: &BranchComparison,
+) -> Result<Option<AncestryDiagnosticJson>> {
+    use crate::commands::merge::CommonAncestorCertificate;
+    let (Some(left), Some(right)) = (
+        comparison.branch_head.as_ref(),
+        comparison.against_head.as_ref(),
+    ) else {
+        return Ok(None);
+    };
+    let (certificate, left_walk, right_walk) =
+        crate::commands::merge::certify_common_ancestor(repo, left, right)?;
+    let mut residual: Vec<Hash> = left_walk
+        .missing_edges()
+        .iter()
+        .chain(right_walk.missing_edges())
+        .cloned()
+        .collect();
+    let (resolution, proven_base, missing, link_gaps, below) = match certificate {
+        CommonAncestorCertificate::Certified(base) => {
+            if residual.is_empty() {
+                return Ok(None);
+            }
+            (
+                "certified",
+                Some(base.to_string()),
+                std::mem::take(&mut residual),
+                Vec::new(),
+                serde_json::Value::Bool(true),
+            )
+        }
+        CommonAncestorCertificate::Uncertified { missing, link_gaps } => (
+            "incomplete_ancestry",
+            None,
+            missing,
+            link_gaps,
+            serde_json::Value::from("unknown"),
+        ),
+        CommonAncestorCertificate::NoCommonAncestor if residual.is_empty() => (
+            "no_common_ancestor",
+            None,
+            Vec::new(),
+            Vec::new(),
+            serde_json::Value::Bool(false),
+        ),
+        CommonAncestorCertificate::NoCommonAncestor => (
+            "incomplete_ancestry",
+            None,
+            std::mem::take(&mut residual),
+            Vec::new(),
+            serde_json::Value::from("unknown"),
+        ),
+    };
+    let listed = |hashes: Vec<Hash>| -> (Vec<String>, usize) {
+        let mut hashes: Vec<String> = hashes.iter().map(ToString::to_string).collect();
+        hashes.sort();
+        hashes.dedup();
+        let count = hashes.len();
+        hashes.truncate(ANCESTRY_DIAGNOSTIC_HASH_LIMIT);
+        (hashes, count)
+    };
+    let (missing, missing_count) = listed(missing);
+    let (link_gaps, link_gap_count) = listed(link_gaps);
+    Ok(Some(AncestryDiagnosticJson {
+        resolution,
+        proven_base,
+        truncated: missing_count > missing.len() || link_gap_count > link_gaps.len(),
+        missing,
+        missing_count,
+        link_gaps,
+        link_gap_count,
+        below_proven_base: below,
+    }))
+}
+
 fn lineage_json(comparison: &BranchComparison) -> LineageJson {
     lineage_json_with_count(comparison, comparison.branch_commit_count)
 }
@@ -7380,6 +7648,8 @@ fn review_json(
     recommended_next_commands: Vec<String>,
     triage: BranchTriageJson,
 ) -> ReviewJson {
+    let mut changed_files = changed_files;
+    qualify_snapshot_rows(&mut changed_files, EVIDENCE_SNAPSHOT);
     ReviewJson {
         schema_version: SCHEMA_VERSION,
         branch: branch.to_string(),
@@ -7389,10 +7659,12 @@ fn review_json(
         worktree_dirty,
         dirty_file_count,
         changed_file_count,
+        evidence_kind: EVIDENCE_SNAPSHOT,
         changed_files,
         changed_files_page,
         files_identical_to_against,
         merge_lineage_evidence: lineage_json(comparison),
+        ancestry_diagnostic: None,
         merge_preview,
         recommended_action: triage.recommended_action,
         recommended_action_detail: triage.recommended_action_detail,

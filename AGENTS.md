@@ -19,6 +19,8 @@ oak diff --branch --json --hunks # same local contribution scope, with bounded/p
 oak diff <branch>   # checkout-free branch diff (contribution view; --mode tree|contribution|net-merge, --against <base>)
 oak diff <rev> <rev>          # diff two branches/commits (unique hash prefixes ok; paths after `--`)
 oak diff <branch> --json      # per-file summary JSON; add --hunks for patches, --max-bytes <n> to bound them
+oak diff <branch> --json --hunks --line-numbers # + structured hunks with old_line/new_line per line (--print --line-numbers numbers text)
+oak diff --remote OLD NEW --json [--hunks]      # two exact remote commits (full hashes), checkout-free; no ref changes
 oak branch train A B --against main --json # cumulative read-only sibling preview; validate each candidate
 oak diff --exit-code          # exit 1 when differences exist, 0 when none (like git)
 oak diff --check [--json]     # whitespace errors / conflict markers on added lines; exit 1 when found
@@ -29,6 +31,7 @@ oak commit --push   # checkpoint, then publish the branch
 oak commit <paths>  # checkpoint only the changes under the given files/directories
 oak change capture --json [paths...] # store immutable local change objects without committing
 oak log             # show commit history
+oak log --remote --json -n 20 # remote main first-parent history (verified; merge_source_branch, feedback_refs; --from continues)
 oak push            # publish the current branch to the remote
 oak push --json     # publish and return the exact branch/head receipt
 oak push --plan --json # read-only: outgoing commits/edges + blobs the server already has, via push's planner

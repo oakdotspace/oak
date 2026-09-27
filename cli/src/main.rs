@@ -400,6 +400,27 @@ enum Commands {
             conflicts_with_all = ["branch", "name_only", "stat", "print", "hunks", "fingerprint"]
         )]
         verify_fingerprint: Option<String>,
+
+        /// Number hunk lines (fb-334). With --json --hunks, each file with a
+        /// patch also gets structured `hunks`:
+        /// [{old_start, old_len, new_start, new_len, lines: [{kind,
+        /// old_line, new_line, text}]}], bounded by the same --max-bytes
+        /// budget. With --print, hunk lines are prefixed with their old/new
+        /// line numbers (the output is then for reading, not `apply`)
+        #[arg(long, conflicts_with_all = ["check", "stat", "name_only"])]
+        line_numbers: bool,
+
+        /// Diff two exact commits read from the configured remote without
+        /// checking them out (fb-410): `oak diff --remote OLD NEW` with full
+        /// commit hashes. Fetches only those two commits' manifests and, with
+        /// --hunks/--print, the returned files' content (bounded,
+        /// hash-verified) into the object cache. Local refs never change.
+        /// Requires --json or --print
+        #[arg(
+            long,
+            conflicts_with_all = ["branch", "against", "mode", "check", "fingerprint", "verify_fingerprint", "stat", "name_only", "word_diff"]
+        )]
+        remote: bool,
     },
 
     /// Show the status of the working directory
@@ -498,6 +519,28 @@ enum Commands {
             conflicts_with = "search"
         )]
         search_regex: Option<String>,
+
+        /// Read the history of a remote branch without fetching it (fb-432):
+        /// a bounded, read-only first-parent walk over `commits/info` from a
+        /// head pinned by one branch listing. Each row is hash-verified and
+        /// carries merge_source_branch (the merge parent's branch) and parsed
+        /// fb-N feedback_refs; truncation is explicit, with a --from
+        /// continuation. Requires --json; -n defaults to 20 (max 200)
+        #[arg(
+            long,
+            requires = "json",
+            conflicts_with_all = ["verbose", "oneline", "paths", "search", "search_regex"]
+        )]
+        remote: bool,
+
+        /// With --remote: the branch to walk (default main)
+        #[arg(long, requires = "remote")]
+        branch: Option<String>,
+
+        /// With --remote: start from this exact full commit hash instead of
+        /// the listed branch head (continuation from next_command)
+        #[arg(long, requires = "remote")]
+        from: Option<String>,
     },
 
     /// Run a minimal self-hosted Oak server backed by SQLite.
@@ -1338,6 +1381,11 @@ enum BranchCommands {
         /// JSON. Files whose patch is omitted are named on stderr with why.
         #[arg(long, requires = "remote", conflicts_with = "json")]
         print: bool,
+
+        /// Number hunk lines (fb-334): structured `hunks` per file with
+        /// --hunks, or old/new line-number gutters with --remote --print
+        #[arg(long)]
+        line_numbers: bool,
 
         /// Limit the diff to these files or directories
         paths: Vec<PathBuf>,
@@ -3153,14 +3201,15 @@ fn main() {
                         text,
                         remote,
                         print,
+                        line_numbers,
                         paths,
                     }) => match commands::review::DiffMode::parse(&diff_mode) {
                         Err(err) => Err(err),
                         Ok(_) if !(hunks || print)
-                            && (max_bytes.is_some() || unified.is_some() || text) =>
+                            && (max_bytes.is_some() || unified.is_some() || text || line_numbers) =>
                         {
                             Err(oak_core::OakError::InvalidArgument(
-                                "--max-bytes, -U/--unified and -a/--text require --hunks (or --remote --print)"
+                                "--max-bytes, -U/--unified, -a/--text and --line-numbers require --hunks (or --remote --print)"
                                     .to_string(),
                             ))
                         }
@@ -3172,6 +3221,7 @@ fn main() {
                                 max_bytes,
                                 context: unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
                                 force_text: text,
+                                line_numbers,
                             };
                             if remote {
                                 if json || diff_json {
@@ -3519,8 +3569,41 @@ fn main() {
             check,
             fingerprint,
             verify_fingerprint,
+            line_numbers,
+            remote,
         } => {
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
+            if line_numbers && !(print || hunks) {
+                Err(oak_core::OakError::InvalidArgument(
+                    "--line-numbers requires --print or --json --hunks".to_string(),
+                ))
+            } else if remote {
+                if !(json || print) {
+                    Err(oak_core::OakError::InvalidArgument(
+                        "`oak diff --remote OLD NEW` requires --json or --print".to_string(),
+                    ))
+                } else {
+                    let options = commands::review::DiffJsonOptions {
+                        changed_files_limit,
+                        changed_files_offset,
+                        hunks: hunks || print,
+                        max_bytes,
+                        context: unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
+                        force_text: text,
+                        line_numbers,
+                    };
+                    match rt.block_on(commands::review::remote_endpoint_diff(
+                        &cwd,
+                        &paths,
+                        positionals_after_double_dash(),
+                        json,
+                        options,
+                    )) {
+                        Ok(true) if exit_code => output::exit_process(1),
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                }
+            } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 // Mount diffs have no revision-endpoint support yet; a
                 // branch name here would silently become an empty path
                 // filter, the exact quiet failure endpoint parsing
@@ -3550,9 +3633,10 @@ fn main() {
                     || check
                     || fingerprint
                     || verify_fingerprint.is_some()
+                    || line_numbers
                 {
                     Err(oak_core::OakError::InvalidArgument(
-                        "oak diff --exit-code/--against/--mode/--hunks/--unified/--word-diff/--text/--check/--fingerprint/--verify-fingerprint are not supported inside a mount yet".to_string(),
+                        "oak diff --exit-code/--against/--mode/--hunks/--unified/--word-diff/--text/--check/--fingerprint/--verify-fingerprint/--line-numbers are not supported inside a mount yet".to_string(),
                     ))
                 } else if json {
                     commands::mount::diff_json(
@@ -3576,6 +3660,7 @@ fn main() {
                         max_bytes,
                         context: unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
                         force_text: text,
+                        line_numbers,
                     },
                     print,
                     stat,
@@ -3589,6 +3674,7 @@ fn main() {
                     check,
                     fingerprint,
                     verify_fingerprint,
+                    line_numbers,
                 };
                 // `--exit-code`: report "differences exist" as exit 1 without
                 // making callers parse any output, matching git's convention.
@@ -3682,8 +3768,18 @@ fn main() {
             paths,
             search,
             search_regex,
+            remote,
+            branch,
+            from,
         } => {
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
+            if remote {
+                rt.block_on(commands::log_remote::run_json(
+                    &cwd,
+                    branch.as_deref(),
+                    from.as_deref(),
+                    limit,
+                ))
+            } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
                 // Checked before the JSON split so `--json` cannot bypass
                 // it: filtering isn't implemented for mounts, and answering
                 // a filtered query with unfiltered history (exit 0) would be

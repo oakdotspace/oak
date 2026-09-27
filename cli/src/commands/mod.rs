@@ -420,6 +420,7 @@ pub mod integrity;
 pub mod keys;
 pub mod known_loss;
 pub mod log;
+pub mod log_remote;
 pub mod login;
 pub mod logout;
 pub mod maintenance;

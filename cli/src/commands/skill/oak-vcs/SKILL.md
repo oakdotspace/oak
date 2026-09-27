@@ -107,8 +107,18 @@ oak branch list                   # branches (--json available)
 oak branch --show-current         # like git branch --show-current
 oak diff <branch>                 # a branch's contribution vs its fork point
 oak diff <rev> <rev> -- <paths>   # any two revisions; unique hash prefixes ok
+oak diff --remote OLD NEW --json  # two exact remote commits (full hashes); --hunks/--print; no ref changes
 oak log -n 10 --oneline           # history; -S/-G search like git log
+oak log --remote --json -n 20     # remote main's first-parent history: merge_source_branch, feedback_refs
 ```
+
+Review evidence: `--json --hunks --line-numbers` adds structured `hunks`
+(`old_line`/`new_line` per line) and `--print --line-numbers` numbers the
+patch. Branch diff/review JSON says what its rows prove with `evidence_kind`
+(`snapshot`, `contribution`, `predicted_merge`); in snapshot rows,
+`basis: "snapshot_absence"` means "absent on the branch", not "the branch
+deleted it". `ancestry_diagnostic` names missing ancestry edges and whether
+they can matter for the merge base (`below_proven_base: true|"unknown"`).
 
 ## git → oak translation
 
