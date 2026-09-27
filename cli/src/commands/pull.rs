@@ -1222,6 +1222,10 @@ struct PullRun {
 pub enum BranchUpdateState {
     UpToDate,
     FastForward,
+    /// The remote head did not contain the local tip but is already in
+    /// local history: the branch did not move and its unpushed commits were
+    /// kept (see `local_commits: kept_ahead`).
+    KeptLocal,
     /// History was re-anchored (409 divergence re-parent, or `--force`).
     Reparented,
     /// `--force` replaced local-only history (parked on an orphan branch).
@@ -1301,9 +1305,10 @@ pub struct PullJson {
     /// error envelope would have carried), e.g. `remote_error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_error_code: Option<String>,
-    /// Summary: `up_to_date`, `fast_forward`, `reparented`, `merged`,
-    /// `reconciled_merged_branch`, `conflict`, `failed`, or
-    /// `parent_not_synced` (`--branch-only`).
+    /// Summary: `up_to_date`, `fast_forward`, `kept_local` (unpushed local
+    /// commits kept; the remote head is behind them), `reparented`,
+    /// `merged`, `reconciled_merged_branch`, `conflict`, `failed`,
+    /// `replaced`, or `parent_not_synced` (`--branch-only`).
     pub convergence: &'static str,
     /// `refreshed`, `unchanged`, `retained_local`, `retained_newer_local`,
     /// or `unknown`.
@@ -1318,6 +1323,19 @@ pub struct PullJson {
     pub conflict_paths: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict_count: Option<usize>,
+    /// Set when the remote head did not contain the local tip: what happened
+    /// to the local-only commits (`kept_ahead`, `reparented`, `conflict`, or
+    /// `parked` under `--force`). Every value means they stay reachable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_commits: Option<LocalCommitsOutcome>,
+    /// The remote head that did not contain the local tip, when the server
+    /// named it (a 409 does not).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub divergent_remote_head: Option<String>,
+    /// `--force`: the ref (`<branch>.orphaned-<ts>`) now holding the replaced
+    /// local tip.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parked_ref: Option<String>,
     /// Fields this receipt could not observe, by name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unknowns: Vec<String>,
@@ -1563,8 +1581,28 @@ async fn run_once(
             Err(error) => return Err(error),
         };
     let after_fetch = observe_pull_state(path)?;
-    let branch_update =
+    let local_commits = match fetch_conflict {
+        Some(_) => Some(LocalCommitsOutcome::Conflict),
+        None => stats.as_ref().and_then(|stats| stats.local_commits),
+    };
+    let divergent_remote_head = stats
+        .as_ref()
+        .and_then(|stats| stats.divergent_remote_head.as_ref())
+        .map(ToString::to_string);
+    let parked_ref = stats.as_ref().and_then(|stats| stats.parked_ref.clone());
+    let mut branch_update =
         classify_branch_update(path, before.head.as_ref(), after_fetch.head.as_ref(), force)?;
+    if local_commits == Some(LocalCommitsOutcome::KeptAhead)
+        && branch_update == BranchUpdateState::UpToDate
+    {
+        branch_update = BranchUpdateState::KeptLocal;
+    }
+    if local_commits == Some(LocalCommitsOutcome::ContainedByRemote)
+        && branch_update == BranchUpdateState::Replaced
+    {
+        // Containment was proven with verified ancestor rows.
+        branch_update = BranchUpdateState::FastForward;
+    }
 
     let mut unknowns = Vec::new();
     let mut replaced_head = None;
@@ -1696,6 +1734,7 @@ async fn run_once(
         ParentSyncState::ReconciledMergedBranch => "reconciled_merged_branch",
         ParentSyncState::Merged | ParentSyncState::Updated => "merged",
         _ if branch_update == BranchUpdateState::Replaced => "replaced",
+        _ if branch_update == BranchUpdateState::KeptLocal => "kept_local",
         _ if matches!(
             branch_update,
             BranchUpdateState::Reparented | BranchUpdateState::Forced
@@ -1726,6 +1765,20 @@ async fn run_once(
         _ => {
             recommended_next_commands.push("oak status --json".to_string());
         }
+    }
+    if branch_update == BranchUpdateState::KeptLocal
+        && matches!(
+            parent_sync,
+            ParentSyncState::UpToDate
+                | ParentSyncState::NoParent
+                | ParentSyncState::ParentEmpty
+                | ParentSyncState::Skipped
+        )
+    {
+        recommended_next_commands.insert(0, "oak push --json".to_string());
+    }
+    if let Some(parked) = parked_ref.as_deref() {
+        recommended_next_commands.insert(0, format!("oak diff {parked} --stat"));
     }
     if let Some(old) = replaced_head.as_deref() {
         recommended_next_commands.insert(0, format!("oak diff {old} --stat"));
@@ -1769,6 +1822,9 @@ async fn run_once(
         pruned,
         conflict_paths: Vec::new(),
         conflict_count,
+        local_commits,
+        divergent_remote_head,
+        parked_ref,
         unknowns,
         recommended_next_commands,
     };
@@ -1970,6 +2026,66 @@ impl Drop for PublishTxn<'_> {
     }
 }
 
+/// Would moving `branch` from `old` to `new` leave `old` — and any local-only
+/// commits behind it — reachable from no local ref?
+///
+/// A pull may only replace a branch head without parking it when the new
+/// head's history contains the old one (a fast-forward), or when the old tip
+/// is still referenced by another local ref (a branch seeded at a `main`
+/// commit with no commits of its own, or a tip already squash-merged into
+/// local `main`). Everything else is a divergence: the old tip may hold
+/// commits the server has never seen, and dropping the ref orphans them
+/// silently. Unknown/missing local ancestry counts as "would strand" — the
+/// caller then converges or refuses instead of discarding.
+fn pull_move_strands_local_tip(
+    repo: &SqliteRepository,
+    branch: Option<&str>,
+    old: &Hash,
+    new: &Hash,
+) -> Result<bool> {
+    if old == new || super::sync::local_history_contains(repo, new, old)? {
+        return Ok(false);
+    }
+    for other in repo.list_branches()? {
+        if Some(other.name.as_str()) == branch {
+            continue;
+        }
+        if repo.get_branch_head(&other.name)?.as_ref() == Some(old) {
+            return Ok(false);
+        }
+    }
+    if branch != Some(oak_core::DEFAULT_BRANCH) {
+        if let Some(main_head) = repo.get_branch_head(oak_core::DEFAULT_BRANCH)? {
+            if super::sync::local_history_contains(repo, &main_head, old)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether publication may move a NON-selected branch's local head to
+/// `new`. A response may carry commits labelled with other branch names;
+/// those must never regress a local head to a commit that does not contain
+/// it. The selected branch is not judged here: its only candidate is the
+/// pull's `new_head`, which [`converge_instead_of_stranding`] checked before
+/// any worktree or ref write, so a refusal can never wedge a half-updated
+/// checkout.
+fn other_ref_move_allowed(repo: &SqliteRepository, name: &str, new: &Hash) -> Result<bool> {
+    let Some(current) = repo.get_branch_head(name)? else {
+        return Ok(true);
+    };
+    if !pull_move_strands_local_tip(repo, Some(name), &current, new)? {
+        return Ok(true);
+    }
+    output::vlog(&format!(
+        "pull: kept local head {} of branch '{name}': the response head {} does not contain it",
+        current.short(),
+        new.short()
+    ));
+    Ok(false)
+}
+
 fn ensure_commit_present(repo: &SqliteRepository, hash: &Hash, context: &str) -> Result<()> {
     if repo.get_commit(hash)?.is_some() {
         return Ok(());
@@ -2160,14 +2276,48 @@ fn publish_pull_refs_at_generation(
         }
     }
 
+    // `branch_heads_seen` is only "the last shipped commit labelled with
+    // this branch" — servers order by timestamp, so it can be a stray
+    // (force-pushed-away tip, clock-skewed ancestor). For the REQUESTED
+    // branch the authoritative candidate is `new_head` (the response head
+    // when present), already containment-checked before materialization.
+    // Only an explicitly requested branch is "selected": a detached-HEAD pull
+    // still gets a response head labelled with some branch, but that
+    // branch's local head was never checked, so it is judged like any other.
+    let selected = branch_name;
     for (br_name, br_head) in branch_heads_seen {
         ensure_commit_present(repo, br_head, &format!("branch '{br_name}' head"))?;
-        repo.set_branch_head(br_name, br_head)?;
+        if Some(br_name.as_str()) == selected {
+            continue;
+        }
+        if response_head.is_some_and(|(name, _)| name == br_name) {
+            // Published below from the response head itself.
+            continue;
+        }
+        if other_ref_move_allowed(repo, br_name, br_head)? {
+            repo.set_branch_head(br_name, br_head)?;
+        }
     }
 
     if let Some((branch, head)) = response_head {
         ensure_commit_present(repo, head, &format!("response head for branch '{branch}'"))?;
-        repo.set_branch_head(branch, head)?;
+        if Some(branch.as_str()) == selected || other_ref_move_allowed(repo, branch, head)? {
+            repo.set_branch_head(branch, head)?;
+        } else if force {
+            // `--force` adopts the remote for the branch the response is
+            // about even when it was not requested — but parks first.
+            if let Some(old) = repo.get_branch_head(branch)? {
+                let parked = park_orphaned_branch_in_txn(repo, branch, &old)?;
+                orphaned_branch.get_or_insert(parked);
+            }
+            repo.set_branch_head(branch, head)?;
+        }
+    } else if let (Some(branch), Some(head)) = (branch_name, new_head) {
+        // Older servers omit the response head; `new_head` then fell back to
+        // the newest shipped commit for the branch (checked pre-materialize).
+        if branch_heads_seen.contains_key(branch) {
+            repo.set_branch_head(branch, head)?;
+        }
     }
 
     if let Some(head) = new_head {
@@ -2241,6 +2391,38 @@ pub(crate) struct PullAcquisitionStats {
     /// response did not carry its row or the pull took the 409 re-parent
     /// path (which does not observe the remote description).
     pub(crate) branch_description: Option<PulledDescription>,
+    /// What happened to local-only commits when the remote head did not
+    /// contain the local tip (409 divergence, or a 200 whose head does not
+    /// descend from it). `None`: no divergence was observed.
+    pub(crate) local_commits: Option<LocalCommitsOutcome>,
+    /// The remote head that did not contain the local tip (200 responses
+    /// only; a 409 does not name it).
+    pub(crate) divergent_remote_head: Option<Hash>,
+    /// `--force` only: the `<branch>.orphaned-<ts>` ref that now holds the
+    /// replaced local tip.
+    pub(crate) parked_ref: Option<String>,
+}
+
+/// Outcome for local-only commits on a divergence. Every variant keeps them
+/// reachable; none is a discard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalCommitsOutcome {
+    /// The server head is already in local history: nothing moved; the
+    /// local commits are simply not pushed yet.
+    KeptAhead,
+    /// One re-parent commit on the server head; the old local tip is its
+    /// `merge_parent_hash`.
+    Reparented,
+    /// The re-parent overlay overlapped; paused in the conflict flow with
+    /// the old tip recorded (`oak pull --continue` / `--abort`).
+    Conflict,
+    /// `--force`: the old tip was parked on `parked_ref`, then replaced.
+    Parked,
+    /// The server rejected `since` (first-parent walk), but its head already
+    /// contains the local tip through a merge parent: fast-forwarded, no
+    /// re-parent commit.
+    ContainedByRemote,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2326,7 +2508,7 @@ pub(crate) async fn pull_async_with_stats(
         // The server doesn't know our `since` commit: this branch's local
         // history isn't anchored on the remote's. Converge by snapshot
         // re-parenting instead of dead-ending (Invariant 2).
-        reparent_after_divergence(
+        let outcome = reparent_after_divergence(
             lock,
             repo,
             remote,
@@ -2338,6 +2520,7 @@ pub(crate) async fn pull_async_with_stats(
         .await?;
         return Ok(PullAcquisitionStats {
             counters_complete: false,
+            local_commits: Some(outcome),
             ..PullAcquisitionStats::default()
         });
     }
@@ -2391,6 +2574,23 @@ pub(crate) async fn pull_async_with_stats(
             .as_ref()
             .map(|(_, head)| head.clone())
             .or_else(|| local_head.cloned());
+        if let Some(outcome) = converge_instead_of_stranding(
+            lock,
+            repo,
+            remote,
+            branch_name,
+            local_head,
+            new_head.as_ref(),
+            force,
+            work_tree,
+            api_key,
+        )
+        .await?
+        {
+            acquisition.local_commits = Some(outcome);
+            acquisition.divergent_remote_head = new_head;
+            return Ok(acquisition);
+        }
         let published = publish_pull_refs_at_generation(
             repo,
             &pull_resp,
@@ -2457,6 +2657,29 @@ pub(crate) async fn pull_async_with_stats(
                 .or_else(|| local_head.cloned())
         });
 
+    // Never replace a local head the response does not descend from: that
+    // orphans unpushed local commits (the loopback `oak serve` and older
+    // servers answer an unknown `since` with 200 + full history instead of
+    // hosted's 409). Converge exactly as a 409 would, before touching the
+    // worktree or any ref.
+    if let Some(outcome) = converge_instead_of_stranding(
+        lock,
+        repo,
+        remote,
+        branch_name,
+        local_head,
+        new_head.as_ref(),
+        force,
+        work_tree,
+        api_key,
+    )
+    .await?
+    {
+        acquisition.local_commits = Some(outcome);
+        acquisition.divergent_remote_head = new_head;
+        return Ok(acquisition);
+    }
+
     // Refuse to materialize over uncommitted work BEFORE moving any pointers,
     // so a refused pull is a clean, retryable no-op. `update_working_dir`
     // (below) rewrites every manifest entry and deletes upstream-removed
@@ -2516,16 +2739,67 @@ pub(crate) async fn pull_async_with_stats(
     if !known_lost_hashes.is_empty() {
         output::warning(&super::known_loss::warning(known_lost_hashes.len()));
     }
-    if emit_human_output {
-        if let Some(orphan) = published.orphaned_branch {
+    if let Some(orphan) = published.orphaned_branch {
+        if emit_human_output {
             output::info(&format!(
                 "Parked local commits as '{orphan}' (recover with `oak switch {orphan}`)"
             ));
         }
+        acquisition.local_commits = Some(LocalCommitsOutcome::Parked);
+        acquisition.parked_ref = Some(orphan);
+    }
+    if emit_human_output {
         output::success(&format!("Pulled {} commit(s)", pull_resp.commits.len()));
     }
 
     Ok(acquisition)
+}
+
+/// Client-side divergence check for a successful (200) pull response. When
+/// adopting `new_head` would strand the local tip, report it and converge
+/// through [`reparent_after_divergence`] — the same path a hosted 409 takes —
+/// so local commits are kept (already-anchored: no movement; diverged: one
+/// re-parent commit whose `merge_parent_hash` is the old tip; overlapping
+/// edits: the normal conflict flow). `--force` keeps its park-then-replace
+/// semantics. Returns the local-commit outcome when the pull was handled
+/// here (a conflict pause is the `MergeConflict` error, as for a 409).
+#[allow(clippy::too_many_arguments)]
+async fn converge_instead_of_stranding(
+    lock: &WorkdirLock,
+    repo: &SqliteRepository,
+    remote: &str,
+    branch_name: Option<&str>,
+    local_head: Option<&Hash>,
+    new_head: Option<&Hash>,
+    force: bool,
+    work_tree: &Path,
+    api_key: Option<&str>,
+) -> Result<Option<LocalCommitsOutcome>> {
+    if force {
+        return Ok(None);
+    }
+    let (Some(old), Some(new)) = (local_head, new_head) else {
+        return Ok(None);
+    };
+    if !pull_move_strands_local_tip(repo, branch_name, old, new)? {
+        return Ok(None);
+    }
+    output::warning(&format!(
+        "Remote head {} does not contain local commit {}; keeping local commits instead of resetting to the remote",
+        new.short(),
+        old.short()
+    ));
+    reparent_after_divergence(
+        lock,
+        repo,
+        remote,
+        branch_name,
+        local_head,
+        work_tree,
+        api_key,
+    )
+    .await
+    .map(Some)
 }
 
 /// Converge a diverged branch after the server rejected our `since` (HTTP
@@ -2542,7 +2816,7 @@ async fn reparent_after_divergence(
     local_head: Option<&Hash>,
     work_tree: &Path,
     api_key: Option<&str>,
-) -> Result<()> {
+) -> Result<LocalCommitsOutcome> {
     let (Some(branch), Some(_old_tip)) = (branch_name, local_head) else {
         return Err(OakError::LocalCommitsNotInRemoteHistory);
     };
@@ -2576,9 +2850,52 @@ async fn reparent_after_divergence(
     match super::sync::prepare_reparent(repo, remote, &owner, &repo_name, branch, api_key).await? {
         super::sync::ReparentCheck::AlreadyAnchored => {
             output::info("Already up to date (local commits not pushed yet)");
-            Ok(())
+            Ok(LocalCommitsOutcome::KeptAhead)
+        }
+        super::sync::ReparentCheck::RemoteContainsTip { seed } => {
+            if !worktree_clean {
+                return Err(OakError::DirtyWorkingTree(
+                    "working tree has uncommitted changes — run `oak commit` to keep them \
+                     (or `oak reset` to discard them) before pulling, or `oak pull --force` \
+                     to overwrite them"
+                        .to_string(),
+                ));
+            }
+            let old_tip = repo.get_branch_head(branch)?;
+            // Tree first, refs last (same crash-safety order as a normal pull).
+            update_working_dir(
+                lock,
+                work_tree,
+                repo,
+                old_tip.as_ref(),
+                &seed,
+                &std::collections::HashSet::new(),
+            )?;
+            let txn = PublishTxn::begin(repo)?;
+            repo.set_branch_head(branch, &seed)?;
+            repo.set_head(&seed)?;
+            txn.commit()?;
+            output::success(&format!(
+                "Fast-forwarded '{branch}' to {} (it already contains your commits)",
+                seed.short()
+            ));
+            Ok(LocalCommitsOutcome::ContainedByRemote)
         }
         super::sync::ReparentCheck::Ready(plan) => {
+            // Converging moves the branch and rewrites the tree. Over
+            // uncommitted edits that would leave the remote side's changes
+            // unmaterialized, and the next `oak commit` would silently revert
+            // them. Refuse before any ref or file write, like a fast-forward
+            // pull does; content-addressed objects fetched above are inert.
+            if !worktree_clean {
+                return Err(OakError::DirtyWorkingTree(format!(
+                    "the remote branch diverged from your local commits and the working tree has \
+                     uncommitted changes — run `oak commit` (or `oak reset` to discard them), then \
+                     `oak pull` again to converge onto {}@{}; nothing was moved",
+                    plan.seed_branch_name,
+                    plan.seed.short()
+                )));
+            }
             if plan.conflict_count() > 0 {
                 let merged = Manifest::new(plan.merged_entries.clone());
                 super::sync::write_sync_conflict_state(
@@ -2612,7 +2929,7 @@ async fn reparent_after_divergence(
             if !result.reset_worktree {
                 output::warning("Preserved uncommitted changes in the working tree.");
             }
-            Ok(())
+            Ok(LocalCommitsOutcome::Reparented)
         }
     }
 }

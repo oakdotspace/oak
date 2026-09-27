@@ -112,7 +112,7 @@ async fn legacy_pull_blob_info(
     .await?;
     if !response.status().is_success() {
         return Err(OakError::Server(format!(
-            "legacy blob hydration pull failed: {}",
+            "legacy blob hydration pull failed: {} — the server may not expose this content to you: check access to the repository and branch, and your credentials (`oak auth status --json`)",
             crate::http::error_text(response).await
         )));
     }

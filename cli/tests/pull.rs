@@ -984,3 +984,581 @@ async fn pull_force_overwrites_dirty_tree() {
         "force pull should have applied the upstream deletion"
     );
 }
+
+/// A server that answers 200 (not 409) with a head that does NOT descend
+/// from the local tip — loopback `oak serve` before the fix, released local
+/// servers, or hosted's permissive deep-history walk — must not strand the
+/// local tip. The unpushed commit stays checked out; nothing is parked
+/// because nothing moved.
+#[tokio::test(flavor = "current_thread")]
+async fn pull_200_ancestor_head_keeps_unpushed_local_commit() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let (repo, pushed) = seed_diverged_workdir(&temp, &server.uri());
+    let pushed_commit = repo.get_commit(&pushed).unwrap().unwrap();
+
+    // One unpushed local commit on top of the pushed one.
+    let local_blob = repo.put_blob(b"local\n".to_vec()).unwrap();
+    let ours_entry = repo
+        .get_manifest(&pushed_commit.manifest_hash)
+        .unwrap()
+        .unwrap()
+        .entries;
+    let mut entries = ours_entry.clone();
+    entries.push(ManifestEntry {
+        path: "local.txt".to_string(),
+        blob_hash: local_blob,
+        mode: FileMode::Regular,
+    });
+    let manifest = repo.put_manifest(entries).unwrap();
+    let local_tip = repo
+        .put_commit(
+            "tester".to_string(),
+            Some(pushed.clone()),
+            None,
+            manifest,
+            "tester".to_string(),
+            None,
+            Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("tester", &local_tip).unwrap();
+    repo.set_head(&local_tip).unwrap();
+    std::fs::write(temp.path().join("local.txt"), "local\n").unwrap();
+
+    // Legacy answer to an unknown `since`: 200 + the branch's full history.
+    let (root, wire_trees) = wire_tree_fixture(ours_entry);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": pushed.as_str(),
+            "branch": {
+                "name": "tester",
+                "description": null,
+                "parent_branch": "main",
+                "status": "open",
+                "created_at": Utc::now().to_rfc3339(),
+            },
+            "branches": [],
+            "commits": [{
+                "hash": pushed.as_str(),
+                "branch_name": "tester",
+                "parent_hash": null,
+                "manifest_hash": root,
+                "author": pushed_commit.author,
+                "timestamp": pushed_commit.timestamp.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                "files": []
+            }],
+            "blobs": [],
+            "trees": wire_trees
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Convergence probe: no main; the server branch head is our ancestor.
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": null
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/branches/tester"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": pushed.to_string()
+        })))
+        .mount(&server)
+        .await;
+
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+    output::begin_capture();
+    oak_cli::commands::pull::pull_async(
+        &lock,
+        &repo,
+        &server.uri(),
+        "oak/oak/pull",
+        Some("tester"),
+        Some(&local_tip),
+        false,
+        temp.path(),
+        None,
+    )
+    .await
+    .expect("an ahead-of-remote pull is benign");
+    let captured = output::end_capture();
+
+    assert_eq!(
+        repo.get_branch_head("tester").unwrap(),
+        Some(local_tip.clone()),
+        "branch must stay on the unpushed commit; got output {captured:?}"
+    );
+    assert_eq!(repo.get_head().unwrap(), Some(local_tip));
+    assert_eq!(
+        std::fs::read(temp.path().join("local.txt")).unwrap(),
+        b"local\n"
+    );
+    assert!(
+        captured.contains("does not contain local commit")
+            && captured.contains("Already up to date (local commits not pushed yet)"),
+        "must explain that local commits were kept: {captured:?}"
+    );
+}
+
+/// Same legacy 200, but the remote branch really moved elsewhere: converge by
+/// re-parenting (old tip kept as merge parent), exactly like a hosted 409.
+#[tokio::test(flavor = "current_thread")]
+async fn pull_200_diverged_head_reparents_instead_of_discarding() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let (repo, old_tip) = seed_diverged_workdir(&temp, &server.uri());
+
+    let theirs_content = b"theirs\n";
+    let theirs_blob = oak_core::hash_bytes(theirs_content);
+    let (root, wire_trees) = wire_tree_fixture(vec![ManifestEntry {
+        path: "theirs.txt".to_string(),
+        blob_hash: theirs_blob,
+        mode: FileMode::Regular,
+    }]);
+    let seed_timestamp = chrono::DateTime::from_timestamp(1_700_000_800, 0).unwrap();
+    let seed = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        Hash(root.clone()),
+        "<remote>".to_string(),
+        Some("merged something".to_string()),
+        Vec::new(),
+        seed_timestamp,
+    )
+    .unwrap()
+    .hash;
+    // The legacy 200: the remote head is unrelated to the local tip.
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": seed.as_str(),
+            "branch": null,
+            "branches": [],
+            "commits": [{
+                "hash": seed.as_str(),
+                "branch_name": "main",
+                "parent_hash": null,
+                "manifest_hash": root,
+                "author": "<remote>",
+                "message": "merged something",
+                "timestamp": seed_timestamp.to_rfc3339(),
+                "files": []
+            }],
+            "blobs": [],
+            "trees": wire_trees
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": seed.as_str()
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/commits/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "commits": [{
+                "hash": seed.as_str(),
+                "branch_name": "main",
+                "parent_hash": null,
+                "manifest_hash": root,
+                "author": "<remote>",
+                "message": "merged something",
+                "timestamp": seed_timestamp.to_rfc3339(),
+                "files": []
+            }],
+            "trees": wire_trees
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/oak/raw/{}/theirs.txt",
+            seed.as_str()
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(theirs_content.to_vec()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/branches/tester"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": seed.as_str()
+        })))
+        .mount(&server)
+        .await;
+
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+    output::begin_capture();
+    oak_cli::commands::pull::pull_async(
+        &lock,
+        &repo,
+        &server.uri(),
+        "oak/oak/pull",
+        Some("tester"),
+        Some(&old_tip),
+        false,
+        temp.path(),
+        None,
+    )
+    .await
+    .expect("diverged 200 must converge");
+    let captured = output::end_capture();
+
+    let new_head = repo.get_branch_head("tester").unwrap().unwrap();
+    assert_ne!(
+        new_head, seed,
+        "must not reset onto the remote head: {captured:?}"
+    );
+    let commit = repo.get_commit(&new_head).unwrap().unwrap();
+    assert_eq!(commit.parent_hash, Some(seed));
+    assert_eq!(commit.merge_parent_hash, Some(old_tip));
+    assert!(temp.path().join("ours.txt").exists());
+    assert!(temp.path().join("theirs.txt").exists());
+    assert!(
+        captured.contains("Re-parented 'tester'"),
+        "got: {captured:?}"
+    );
+}
+
+/// Publication never regresses a NON-selected local branch whose head the
+/// response does not descend from (a response may carry commits labelled
+/// with other branch names).
+#[tokio::test(flavor = "current_thread")]
+async fn pull_does_not_regress_other_local_branch_heads() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let (repo, tip) = seed_diverged_workdir(&temp, &server.uri());
+
+    // Local-only work on another branch.
+    repo.store_branch(&Branch::new(
+        "side".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    let side_blob = repo.put_blob(b"side\n".to_vec()).unwrap();
+    let side_manifest = repo
+        .put_manifest(vec![ManifestEntry {
+            path: "side.txt".to_string(),
+            blob_hash: side_blob,
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
+    let side_tip = repo
+        .put_commit(
+            "side".to_string(),
+            None,
+            None,
+            side_manifest,
+            "tester".to_string(),
+            None,
+            Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("side", &side_tip).unwrap();
+
+    // Response: nothing new for `tester`, plus an unrelated `side` commit.
+    let remote_manifest = oak_core::Tree::empty_hash();
+    let ts = chrono::DateTime::from_timestamp(1_700_000_900, 0).unwrap();
+    let remote_side = Commit::with_timestamp(
+        "side".to_string(),
+        None,
+        None,
+        remote_manifest.clone(),
+        "other".to_string(),
+        None,
+        Vec::new(),
+        ts,
+    )
+    .unwrap()
+    .hash;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": tip.as_str(),
+            "branch": null,
+            "branches": [],
+            "commits": [{
+                "hash": remote_side.as_str(),
+                "branch_name": "side",
+                "parent_hash": null,
+                "manifest_hash": remote_manifest.as_str(),
+                "author": "other",
+                "timestamp": ts.to_rfc3339(),
+                "files": []
+            }],
+            "blobs": [],
+            "trees": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+    output::begin_capture();
+    oak_cli::commands::pull::pull_async(
+        &lock,
+        &repo,
+        &server.uri(),
+        "oak/oak/pull",
+        Some("tester"),
+        Some(&tip),
+        false,
+        temp.path(),
+        None,
+    )
+    .await
+    .expect("pull succeeds");
+    output::end_capture();
+
+    assert_eq!(repo.get_branch_head("side").unwrap(), Some(side_tip));
+    assert_eq!(repo.get_branch_head("tester").unwrap(), Some(tip));
+}
+
+// ---------------------------------------------------------------------------
+// QA-L9-A reviewer tests (not part of the candidate).
+// ---------------------------------------------------------------------------
+
+/// F1: hosted/serve `get_commits_since` ships EVERY commit labeled with the
+/// branch (timestamp-ordered), including a stray one left behind by a
+/// force-push or an ancestor with a skewed clock. The response head is a plain
+/// fast-forward of the local tip, so the pull must succeed and land on it —
+/// the last-seen same-branch commit is not the branch head.
+#[tokio::test(flavor = "current_thread")]
+async fn qa_fast_forward_pull_ignores_stray_same_branch_commit_in_response() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let (repo, local_tip) = seed_diverged_workdir(&temp, &server.uri());
+    let local_commit = repo.get_commit(&local_tip).unwrap().unwrap();
+    let entries = repo
+        .get_manifest(&local_commit.manifest_hash)
+        .unwrap()
+        .unwrap()
+        .entries;
+    let (root, wire_trees) = wire_tree_fixture(entries);
+    let t_ff = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+    let t_stray = chrono::DateTime::from_timestamp(1_900_000_100, 0).unwrap();
+    // Remote head: fast-forward child of the local tip.
+    let ff = Commit::with_timestamp(
+        "tester".to_string(),
+        Some(local_tip.clone()),
+        None,
+        Hash(root.clone()),
+        "other".to_string(),
+        Some("ff".to_string()),
+        Vec::new(),
+        t_ff,
+    )
+    .unwrap()
+    .hash;
+    // Stray commit labeled `tester`, not an ancestor/descendant of the tip,
+    // newer timestamp (e.g. a force-pushed-away tip still in the table).
+    let stray = Commit::with_timestamp(
+        "tester".to_string(),
+        None,
+        None,
+        Hash(root.clone()),
+        "other".to_string(),
+        Some("stray".to_string()),
+        Vec::new(),
+        t_stray,
+    )
+    .unwrap()
+    .hash;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "head": ff.as_str(),
+            "branch": {
+                "name": "tester",
+                "description": null,
+                "parent_branch": "main",
+                "status": "open",
+                "created_at": Utc::now().to_rfc3339(),
+            },
+            "branches": [],
+            "commits": [
+                {
+                    "hash": ff.as_str(), "branch_name": "tester",
+                    "parent_hash": local_tip.as_str(), "manifest_hash": root,
+                    "author": "other", "message": "ff",
+                    "timestamp": t_ff.to_rfc3339(), "files": []
+                },
+                {
+                    "hash": stray.as_str(), "branch_name": "tester",
+                    "parent_hash": null, "manifest_hash": root,
+                    "author": "other", "message": "stray",
+                    "timestamp": t_stray.to_rfc3339(), "files": []
+                }
+            ],
+            "blobs": [],
+            "trees": wire_trees
+        })))
+        .mount(&server)
+        .await;
+
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+    output::begin_capture();
+    let result = oak_cli::commands::pull::pull_async(
+        &lock,
+        &repo,
+        &server.uri(),
+        "oak/oak/pull",
+        Some("tester"),
+        Some(&local_tip),
+        false,
+        temp.path(),
+        None,
+    )
+    .await;
+    let captured = output::end_capture();
+    assert!(
+        result.is_ok(),
+        "fast-forward pull must succeed: {result:?} {captured:?}"
+    );
+    assert_eq!(repo.get_branch_head("tester").unwrap(), Some(ff.clone()));
+    assert_eq!(repo.get_head().unwrap(), Some(ff));
+}
+
+/// Code-owner ask: a 404 from `/blobs/info` caused by access denial must not
+/// become a silent partial hydrate via the branch-scoped legacy fallback. The
+/// legacy pull is denied too (404): the pull fails loudly, no ref moves, the
+/// local commit and worktree are untouched, no sync/conflict state is left.
+#[tokio::test(flavor = "current_thread")]
+async fn qa_diverged_pull_access_denied_blobs_info_404_fails_loudly_without_ref_move() {
+    for first_status in [200u16, 409u16] {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let (repo, old_tip) = seed_diverged_workdir(&temp, &server.uri());
+
+        let theirs_blob = oak_core::hash_bytes(b"theirs\n");
+        let (root, wire_trees) = wire_tree_fixture(vec![ManifestEntry {
+            path: "theirs.txt".to_string(),
+            blob_hash: theirs_blob,
+            mode: FileMode::Regular,
+        }]);
+        let ts = chrono::DateTime::from_timestamp(1_700_000_800, 0).unwrap();
+        let seed = Commit::with_timestamp(
+            "tester".to_string(),
+            None,
+            None,
+            Hash(root.clone()),
+            "<remote>".to_string(),
+            Some("remote work".to_string()),
+            Vec::new(),
+            ts,
+        )
+        .unwrap()
+        .hash;
+        let commit_json = serde_json::json!({
+            "hash": seed.as_str(), "branch_name": "tester", "parent_hash": null,
+            "manifest_hash": root, "author": "<remote>", "message": "remote work",
+            "timestamp": ts.to_rfc3339(), "files": []
+        });
+        let first = if first_status == 200 {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": seed.as_str(),
+                "branch": {"name": "tester", "description": null, "parent_branch": "main",
+                           "status": "open", "created_at": Utc::now().to_rfc3339()},
+                "branches": [], "commits": [commit_json.clone()],
+                "blobs": [], "trees": wire_trees
+            }))
+        } else {
+            ResponseTemplate::new(409)
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/pull"))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        // Every later request the credential is not allowed to make: 404.
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/pull"))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_json(serde_json::json!({"error": "Not found"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/blobs/info"))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_json(serde_json::json!({"error": "Not found"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [commit_json.clone()], "trees": wire_trees
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/branches/tester"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": seed.as_str()
+            })))
+            .mount(&server)
+            .await;
+
+        let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+        output::begin_capture();
+        let result = oak_cli::commands::pull::pull_async(
+            &lock,
+            &repo,
+            &server.uri(),
+            "oak/oak/pull",
+            Some("tester"),
+            Some(&old_tip),
+            false,
+            temp.path(),
+            None,
+        )
+        .await;
+        let captured = output::end_capture();
+        let requests: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        eprintln!("[{first_status}] result={result:?}\n requests={requests:?}\n out={captured:?}");
+        assert!(
+            result.is_err(),
+            "[{first_status}] denied hydration must fail loudly: {captured:?}"
+        );
+        assert_eq!(
+            repo.get_branch_head("tester").unwrap(),
+            Some(old_tip.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(old_tip.clone()));
+        assert!(!repo.has_blob(&oak_core::hash_bytes(b"theirs\n")).unwrap());
+        assert_eq!(
+            std::fs::read(temp.path().join("ours.txt")).unwrap(),
+            b"ours\n"
+        );
+        assert!(!temp.path().join("theirs.txt").exists());
+        assert!(
+            !temp.path().join(".oak/SYNC_HEAD").exists()
+                && !temp.path().join(".oak/SYNC_STATE").exists(),
+            "[{first_status}] no sync state may be left behind"
+        );
+        assert!(
+            requests.iter().any(|r| r.ends_with("/blobs/info")),
+            "[{first_status}] must have attempted /blobs/info: {requests:?}"
+        );
+    }
+}

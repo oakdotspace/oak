@@ -959,6 +959,12 @@ pub(crate) enum ReparentCheck {
     /// Re-parenting is possible; apply with [`complete_reparent`] (or route
     /// the conflicts into the existing `--continue` flow).
     Ready(Box<ReparentPlan>),
+    /// The server's branch head already contains the local tip (e.g. only
+    /// through a merge parent, which the server's first-parent `since` walk
+    /// does not follow): nothing to re-parent — fast-forward to `seed`, whose
+    /// commit, tree, and blobs are now local. Proven with hash-verified
+    /// ancestor rows, never with unverified metadata.
+    RemoteContainsTip { seed: Hash },
 }
 
 pub(crate) struct ReparentPlan {
@@ -1099,6 +1105,13 @@ pub(crate) async fn prepare_reparent(
     super::blob_fetch::ensure_blobs_local(repo, remote, owner, repo_name, api_key, &blob_hashes)
         .await?;
 
+    // A clean fast-forward, not a divergence: the server head already has
+    // the local tip in its (merge-parent) ancestry. Re-parenting here would
+    // mint a spurious empty commit and leave the checkout "ahead".
+    if remote_head_contains_tip(repo, remote, owner, repo_name, &seed, &old_tip, api_key).await? {
+        return Ok(ReparentCheck::RemoteContainsTip { seed });
+    }
+
     // Canonical-main bookkeeping: a moved seed IS a main commit. Record it
     // as local main's head (when main has none yet) and repoint anything
     // still anchored on a synthetic duplicate of it.
@@ -1164,6 +1177,84 @@ pub(crate) struct ReparentResult {
 /// was clean and a workdir lock is held — reset the tree to the overlay.
 /// A dirty tree is left untouched, exactly like `oak switch -c` carrying
 /// dirty files onto a new branch.
+/// Does `seed`'s history contain `tip`? Walks parent and merge-parent
+/// edges, using local rows where present and fetching missing ones from
+/// `/commits/info`. Every fetched row must reproduce its hash
+/// (`Commit::rehydrate_verified`) before its edges are trusted; verified rows
+/// are stored (content-addressed, inert). Bounded; running out of budget or
+/// hitting an unverifiable row answers `false`, which keeps the caller on the
+/// safe re-parent path.
+async fn remote_head_contains_tip(
+    repo: &SqliteRepository,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    seed: &Hash,
+    tip: &Hash,
+    api_key: Option<&str>,
+) -> Result<bool> {
+    const MAX_VISITS: usize = 20_000;
+    const MAX_REMOTE_FETCHES: usize = 256;
+    let client = crate::http::api_client();
+    let mut queue = std::collections::VecDeque::from([seed.clone()]);
+    let mut seen = std::collections::HashSet::new();
+    let mut fetched = 0usize;
+    while let Some(hash) = queue.pop_front() {
+        if &hash == tip {
+            return Ok(true);
+        }
+        if seen.len() >= MAX_VISITS {
+            return Ok(false);
+        }
+        if !seen.insert(hash.0.clone()) {
+            continue;
+        }
+        if let Some(commit) = repo.get_commit(&hash)? {
+            queue.extend(
+                [commit.parent_hash, commit.merge_parent_hash]
+                    .into_iter()
+                    .flatten(),
+            );
+            continue;
+        }
+        if fetched >= MAX_REMOTE_FETCHES {
+            return Ok(false);
+        }
+        fetched += 1;
+        let meta =
+            fetch_commit_metadata(&client, remote, owner, repo_name, &hash, api_key, true).await;
+        let (Some(manifest_hash), Some(files), Some(author), Some(timestamp), Some(branch)) = (
+            meta.manifest_hash,
+            meta.files,
+            meta.author,
+            meta.timestamp,
+            meta.branch_name,
+        ) else {
+            continue;
+        };
+        let Ok(commit) = Commit::rehydrate_verified(
+            &hash,
+            branch,
+            meta.parent_hash,
+            meta.merge_parent_hash,
+            manifest_hash,
+            author,
+            meta.message,
+            files,
+            timestamp,
+        ) else {
+            return Ok(false);
+        };
+        queue.extend(
+            [commit.parent_hash.clone(), commit.merge_parent_hash.clone()]
+                .into_iter()
+                .flatten(),
+        );
+        repo.store_commit(&commit)?;
+    }
+    Ok(false)
+}
+
 pub(crate) fn complete_reparent(
     lock: Option<&WorkdirLock>,
     repo: &SqliteRepository,
@@ -1187,6 +1278,19 @@ pub(crate) fn complete_reparent(
         })
         .collect();
 
+    // Materialize BEFORE publishing the ref. A crash in between leaves the
+    // branch at the old tip with the converged snapshot on disk: `status`
+    // shows it as uncommitted changes and the next pull refuses as dirty, so
+    // nothing reverts the remote side silently. The reverse order (ref
+    // first) left a half-written tree under a head that already claims the
+    // re-parent, and a re-pull reported "up to date" over it.
+    let reset_worktree = worktree_clean && lock.is_some();
+    if reset_worktree {
+        if let Some(lock) = lock {
+            crate::commands::reset::reset_to_manifest(lock, root, repo, &merged)?;
+        }
+    }
+
     let commit_hash = repo.put_commit_and_advance_refs(
         branch_name.to_string(),
         Some(plan.seed.clone()),
@@ -1197,13 +1301,6 @@ pub(crate) fn complete_reparent(
         chrono::Utc::now(),
         file_changes,
     )?;
-
-    let reset_worktree = worktree_clean && lock.is_some();
-    if reset_worktree {
-        if let Some(lock) = lock {
-            crate::commands::reset::reset_to_manifest(lock, root, repo, &merged)?;
-        }
-    }
 
     Ok(ReparentResult {
         commit: commit_hash,
@@ -4751,5 +4848,45 @@ mod canonical_main_tests {
             repo.get_commit(&synthetic).unwrap().is_some(),
             "synthetic row kept"
         );
+    }
+
+    /// QA-L9-A F3: `complete_reparent` materializes before it publishes the
+    /// ref. When materialization fails (standing in for a crash mid-write),
+    /// the branch still points at the old tip — never at a re-parent commit
+    /// the worktree did not reach.
+    #[test]
+    fn complete_reparent_publishes_ref_only_after_materialization() {
+        let temp = TempDir::new().unwrap();
+        let repo = open_linked_worktree_repo(&temp, "http://127.0.0.1:9");
+        let old_tip = seed_empty_topic_at_old_main(&repo, temp.path());
+        let seed_manifest = repo
+            .get_manifest(&repo.get_commit(&old_tip).unwrap().unwrap().manifest_hash)
+            .unwrap()
+            .unwrap();
+        // A merged entry whose blob is not local: materialization errors.
+        let absent = Hash("cd".repeat(32));
+        let plan = ReparentPlan {
+            seed: old_tip.clone(),
+            seed_manifest,
+            seed_branch_name: "main".to_string(),
+            old_tip: old_tip.clone(),
+            merged_entries: vec![ManifestEntry {
+                path: "remote.txt".to_string(),
+                blob_hash: absent,
+                mode: FileMode::Regular,
+            }],
+            conflict_paths: Vec::new(),
+            binary_conflict_paths: Vec::new(),
+        };
+        let lock = WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+        crate::output::begin_capture();
+        let result = complete_reparent(Some(&lock), &repo, temp.path(), "topic", &plan, true);
+        crate::output::end_capture();
+        assert!(result.is_err(), "missing content must fail the reparent");
+        assert_eq!(
+            repo.get_branch_head("topic").unwrap(),
+            Some(old_tip.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(old_tip));
     }
 }

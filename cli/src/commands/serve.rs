@@ -38,13 +38,13 @@ use serde::{Deserialize, Serialize};
 
 use oak_core::protocol::{
     tree_data_to_core, tree_to_wire, validate_staged_closure, BlobCheckRequest, BlobCheckResponse,
-    BlobData, BlobProofChunk, BlobProofDescriptor, BlobProofFinalizeRequest, BlobProofPagesRequest,
-    BlobProofPagesResponse, BlobProofRequest, BlobProofResponse, BranchPullData, BranchPushData,
-    ChunkCheckRequest, ChunkCheckServerResponse, ChunkDownloadInfo, ChunkDownloadRequest,
-    ChunkDownloadResponse, ChunkRefData, ChunkUploadInfo, ChunkUploadedRequest, CommitData,
-    CommitInfoRequest, CommitInfoResponse, CreateRepoRequest, ErrorResponse, FileChangeData,
-    MappingProofJob, PullQuery, PullResponse, PushRequest, PushResponse, RepoResponse,
-    StagedAbortRequest, StagedAbortResponse, StagedPushRequest,
+    BlobData, BlobInfoRequest, BlobInfoResponse, BlobProofChunk, BlobProofDescriptor,
+    BlobProofFinalizeRequest, BlobProofPagesRequest, BlobProofPagesResponse, BlobProofRequest,
+    BlobProofResponse, BranchPullData, BranchPushData, ChunkCheckRequest, ChunkCheckServerResponse,
+    ChunkDownloadInfo, ChunkDownloadRequest, ChunkDownloadResponse, ChunkRefData, ChunkUploadInfo,
+    ChunkUploadedRequest, CommitData, CommitInfoRequest, CommitInfoResponse, CreateRepoRequest,
+    ErrorResponse, FileChangeData, MappingProofJob, PullQuery, PullResponse, PushRequest,
+    PushResponse, RepoResponse, StagedAbortRequest, StagedAbortResponse, StagedPushRequest,
 };
 use oak_core::{
     collect_tree_objects, hash_bytes, Blob, Branch, BranchStatus, ChangeType, ChunkInfo,
@@ -2111,6 +2111,69 @@ fn shallow_commits(repo: &SqliteRepository, branch: &str, depth: u32) -> Result<
     Ok(walked)
 }
 
+/// Divergence check for `?since=` (the loopback counterpart of hosted
+/// oakspace's `pull` 409s). It applies only when the target branch has a head
+/// here — without one there is no server-side branch history to hand back,
+/// so nothing a client adopts could strand its tip:
+/// - a `since` this server never published means the client carries
+///   local-only commits → 409 (the client converges and keeps them);
+/// - a published `since` no longer on the branch's first-parent chain means
+///   the branch was rewritten → 409.
+///
+/// `force=true` skips both (the client parks its old tip first). Before
+/// this, an unknown `since` fell through to `get_commits_since`, which
+/// returns the branch's entire history, and clients reset the branch onto it
+/// — silently orphaning unpushed commits.
+fn pull_since_or_conflict(
+    repo: &SqliteRepository,
+    published: &PublishedObjectClosure,
+    query: &PullQuery,
+    target: Option<&str>,
+) -> std::result::Result<Option<Hash>, ServeError> {
+    const MAX_ANCESTRY_WALK: usize = 100_000;
+    let Some(since) = query.since.as_ref().map(|s| Hash(s.clone())) else {
+        return Ok(None);
+    };
+    let Some(start) = target
+        .map(|b| repo.get_branch_head(b))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(Some(since));
+    };
+    if query.force {
+        return Ok(if published.commits.contains(since.as_str()) {
+            Some(since)
+        } else {
+            None
+        });
+    }
+    if !published.commits.contains(since.as_str()) {
+        return Err(ServeError::new(
+            StatusCode::CONFLICT,
+            "Conflict detected: local has commits not in remote history. Push your changes first.",
+        ));
+    }
+    let mut current = Some(start);
+    let mut steps = 0usize;
+    while let Some(hash) = current {
+        if hash == since || steps >= MAX_ANCESTRY_WALK {
+            // Deep histories stay permissive, like hosted: the client
+            // independently refuses to strand a tip the response does not
+            // descend from.
+            return Ok(Some(since));
+        }
+        steps += 1;
+        current = repo
+            .get_commit(&hash)?
+            .and_then(|commit| commit.parent_hash);
+    }
+    Err(ServeError::new(
+        StatusCode::CONFLICT,
+        "Conflict detected: server history has been rewritten (force-pushed). Use `oak pull --force` to discard local commits and sync.",
+    ))
+}
+
 /// `GET /api/{owner}/{name}/pull` — return commits (+ reachable trees/blobs and
 /// branch heads) on the requested branch since `?since=`. Clone (no
 /// `branch_name`) defaults to the repo's default branch. `?depth=N` (N > 0)
@@ -2129,8 +2192,8 @@ async fn pull(
             None => default_branch_name(&repo)?,
         };
 
-        let since = query.since.as_ref().map(|s| Hash(s.clone()));
         let published = published_object_closure(&repo)?;
+        let since = pull_since_or_conflict(&repo, &published, &query, target.as_deref())?;
         // Shallow clone (`oak clone --shallow` sends `depth=1`): mirror hosted
         // `shallow_clone_commits` — the newest `depth` commits on the target
         // branch's first-parent chain, oldest first, ignoring `since`. `0`
@@ -2167,35 +2230,8 @@ async fn pull(
                 if !seen_blobs.insert(entry.blob_hash.0.clone()) {
                     continue;
                 }
-                match repo.get_blob_chunks(&entry.blob_hash)? {
-                    Some(chunks) if !chunks.is_empty() => {
-                        let size = chunks.iter().map(|c| c.length as u64).sum();
-                        blobs.push(BlobData {
-                            hash: entry.blob_hash.to_string(),
-                            content: Vec::new(),
-                            size,
-                            chunks: chunks
-                                .iter()
-                                .map(|c| ChunkRefData {
-                                    hash: c.hash.to_string(),
-                                    offset: c.offset,
-                                    size: c.length,
-                                })
-                                .collect(),
-                            mapping_proof_token: None,
-                        });
-                    }
-                    _ => {
-                        if let Some(blob) = repo.get_blob(&entry.blob_hash)? {
-                            blobs.push(BlobData {
-                                hash: blob.hash.to_string(),
-                                content: blob.content,
-                                size: blob.size,
-                                chunks: Vec::new(),
-                                mapping_proof_token: None,
-                            });
-                        }
-                    }
+                if let Some(blob) = blob_wire_data(&repo, &entry.blob_hash)? {
+                    blobs.push(blob);
                 }
             }
         }
@@ -2226,6 +2262,82 @@ async fn pull(
             restricted_blobs: Vec::new(),
             // Local Serve never operator-adjudicates content loss.
             missing_content: Vec::new(),
+        }))
+    })
+    .await
+}
+
+/// Wire form of one stored blob, as `pull` and `blobs/info` ship it: chunk
+/// refs when the blob is chunked, otherwise its inline bytes. `None` when the
+/// blob is not stored here.
+fn blob_wire_data(repo: &SqliteRepository, hash: &Hash) -> Result<Option<BlobData>> {
+    match repo.get_blob_chunks(hash)? {
+        Some(chunks) if !chunks.is_empty() => {
+            let size = chunks.iter().map(|c| c.length as u64).sum();
+            Ok(Some(BlobData {
+                hash: hash.to_string(),
+                content: Vec::new(),
+                size,
+                chunks: chunks
+                    .iter()
+                    .map(|c| ChunkRefData {
+                        hash: c.hash.to_string(),
+                        offset: c.offset,
+                        size: c.length,
+                    })
+                    .collect(),
+                mapping_proof_token: None,
+            }))
+        }
+        _ => Ok(repo.get_blob(hash)?.map(|blob| BlobData {
+            hash: blob.hash.to_string(),
+            content: blob.content,
+            size: blob.size,
+            chunks: Vec::new(),
+            mapping_proof_token: None,
+        })),
+    }
+}
+
+/// Upper bound on hashes per `blobs/info` request. Hosted pages its lookups
+/// but has no hard cap; clients send one manifest's missing blobs at once,
+/// so this admits very wide snapshots while bounding one request's work.
+const BLOB_INFO_MAX_HASHES: usize = 250_000;
+
+/// `POST /api/{owner}/{name}/blobs/info` — size + chunk refs (or inline
+/// bytes) for requested blobs this repository has PUBLISHED. Same contract
+/// as hosted oakspace: unknown or unpublished hashes are omitted (callers
+/// diff against the requested set); `oak serve` has no path permissions, so
+/// `restricted` is always empty. Lets bounded hydration (re-parent seeds,
+/// mounts, remote review) work against loopback serve instead of falling
+/// back to a capped whole-branch pull.
+async fn blob_info(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+    Json(req): Json<BlobInfoRequest>,
+) -> std::result::Result<Json<BlobInfoResponse>, ServeError> {
+    let root = state.root.clone();
+    blocking(move || {
+        if req.hashes.len() > BLOB_INFO_MAX_HASHES {
+            return Err(ServeError::bad_request("blob info exceeds admission cap"));
+        }
+        let repo = open_existing(&root, &owner, &name)?;
+        let published = published_object_closure(&repo)?;
+        let mut unique = HashSet::with_capacity(req.hashes.len());
+        let mut blobs = Vec::new();
+        for value in &req.hashes {
+            let hash = Hash::from_hex(value)
+                .map_err(|error| ServeError::bad_request(error.to_string()))?;
+            if !unique.insert(hash.clone()) || !published.blobs.contains(hash.as_str()) {
+                continue;
+            }
+            if let Some(blob) = blob_wire_data(&repo, &hash)? {
+                blobs.push(blob);
+            }
+        }
+        Ok(Json(BlobInfoResponse {
+            blobs,
+            restricted: Vec::new(),
         }))
     })
     .await
@@ -2995,6 +3107,10 @@ fn build_router(state: ServeState) -> Router {
         )
         .route("/api/{owner}/{name}/branches/{branch}", get(get_branch))
         .route(
+            "/api/{owner}/{name}/blobs/info",
+            post(blob_info).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
             "/api/{owner}/{name}/blobs/check",
             post(check_blobs).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
@@ -3156,6 +3272,10 @@ pub async fn run(dir: PathBuf, host: IpAddr, port: u16, token: Option<String>) -
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| OakError::Server(format!("failed to bind {addr}: {e}")))?;
+    // Report the bound address, so `--port 0` (an OS-assigned port, race-free
+    // for tests and scripts) prints the port actually in use.
+    let addr = listener.local_addr().unwrap_or(addr);
+    let port = addr.port();
 
     crate::output::print_line(&format!("oak serve — data dir: {}", root.display()));
     crate::output::print_line(&format!("listening on http://{addr}  (Ctrl-C to stop)"));

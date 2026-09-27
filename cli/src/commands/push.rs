@@ -6380,6 +6380,11 @@ async fn self_heal_diverged_push(
     match check {
         // Raced: the head landed locally in the meantime — push proceeds.
         super::sync::ReparentCheck::AlreadyAnchored => Ok(()),
+        // The remote is simply ahead of this checkout: nothing to heal on
+        // push; `oak pull` fast-forwards.
+        super::sync::ReparentCheck::RemoteContainsTip { .. } => {
+            Err(OakError::RemoteCommitsNotInLocalHistory)
+        }
         super::sync::ReparentCheck::Ready(plan) => {
             // Real foreign commits on the remote branch, or overlapping
             // edits: not trivially safe — one instruction, `oak pull`.

@@ -777,41 +777,103 @@ fn push_plan_requires_json_and_a_linked_repository() {
         .is_none());
 }
 
-/// QA-W3a M1: a pull that moves the branch head to a commit that does not
-/// contain the previous head (here: an unpushed local commit is dropped by
-/// the pre-existing pull/sync behaviour) must never be reported as a benign
-/// re-parent. The receipt says `replaced`, flags the unknown, warns, and
-/// names inspection commands for the old head.
+/// QA-W3a M1 + L9: a remote head that does not contain the local tip never
+/// discards local commits, and the receipt reports what actually happened.
+/// Here the server head is behind an unpushed local commit: nothing moves,
+/// `branch_update: kept_local`, `local_commits: kept_ahead`, and the next
+/// step is to push — never `reparented`, never a silent `up_to_date`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pull_json_reports_non_descendant_head_move_as_replaced() {
-    let fx = published_checkout("pull-replaced").await;
+async fn pull_json_reports_kept_local_commits_when_remote_is_behind() {
+    let fx = published_checkout("pull-kept-local").await;
     std::fs::write(fx.a.join("local.txt"), "unpushed\n").unwrap();
     ok(oak(&fx.home, &fx.a, &["commit"]), "local commit");
     let local_head = branch_head(&fx.a, &fx.a_branch).unwrap();
 
     let output = oak(&fx.home, &fx.a, &["pull", "--json"]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
     let json = one_json_document(&output);
-    assert_eq!(json["head_before"], local_head.as_str());
-    if json["head_after"] == json["head_before"] {
-        // The underlying discard (owned elsewhere) was fixed: nothing moved,
-        // so the receipt has nothing to disclose.
-        assert_eq!(json["branch_update"], "up_to_date");
-        return;
-    }
-    assert_eq!(json["branch_update"], "replaced", "{json}");
-    assert_eq!(json["convergence"], "replaced", "{json}");
-    assert_ne!(json["convergence"], "reparented");
-    assert!(json["unknowns"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|field| field == "local_commits_preserved"));
-    let next = json["recommended_next_commands"].as_array().unwrap();
-    assert_eq!(next[0], format!("oak diff {local_head} --stat").as_str());
+    assert_eq!(json["head_before"], local_head.as_str(), "{json}");
+    assert_eq!(json["head_after"], local_head.as_str(), "{json}");
+    assert_eq!(json["branch_update"], "kept_local", "{json}");
+    assert_eq!(json["local_commits"], "kept_ahead", "{json}");
+    assert_eq!(json["convergence"], "kept_local", "{json}");
+    assert!(json.get("parked_ref").is_none(), "{json}");
+    assert_eq!(json["recommended_next_commands"][0], "oak push --json");
+    assert!(fx.a.join("local.txt").exists());
     assert!(
-        stderr(&output).contains("does not contain it"),
+        stderr(&output).contains("local commits not pushed yet"),
         "stderr: {}",
         stderr(&output)
+    );
+}
+
+/// L9: the remote branch moved elsewhere while a local commit was unpushed.
+/// The pull converges (re-parent commit whose merge parent is the old tip)
+/// and the receipt says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_json_reports_reparent_when_remote_branch_diverged() {
+    let fx = published_checkout("pull-diverged").await;
+    let b = second_checkout_on(&fx, "pull-diverged", "b");
+    std::fs::write(b.join("other.txt"), "other\n").unwrap();
+    ok(oak(&fx.home, &b, &["commit"]), "commit in b");
+    ok(oak(&fx.home, &b, &["push"]), "push from b");
+    let remote_head = branch_head(&b, &fx.a_branch).unwrap();
+
+    std::fs::write(fx.a.join("local.txt"), "unpushed\n").unwrap();
+    ok(oak(&fx.home, &fx.a, &["commit"]), "local commit");
+    let local_head = branch_head(&fx.a, &fx.a_branch).unwrap();
+
+    let output = oak(&fx.home, &fx.a, &["pull", "--json"]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let json = one_json_document(&output);
+    assert_eq!(json["branch_update"], "reparented", "{json}");
+    assert_eq!(json["local_commits"], "reparented", "{json}");
+    assert_eq!(json["convergence"], "reparented", "{json}");
+    // A 409 (fixed serve, hosted) does not name the remote head; a legacy
+    // 200 does.
+    if let Some(named) = json.get("divergent_remote_head") {
+        assert_eq!(named, remote_head.as_str(), "{json}");
+    }
+    let head_after = json["head_after"].as_str().unwrap().to_string();
+    assert_ne!(head_after, remote_head);
+    let repo = SqliteRepository::open(&fx.a.join(".oak/oak.db")).unwrap();
+    let commit = repo
+        .get_commit(&oak_core::Hash(head_after))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        commit.merge_parent_hash.map(|h| h.to_string()),
+        Some(local_head)
+    );
+    assert!(fx.a.join("local.txt").exists() && fx.a.join("other.txt").exists());
+}
+
+/// L9: `--force` replaces the local tip only after parking it, and the JSON
+/// names the parked ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_json_force_names_the_parked_ref() {
+    let fx = published_checkout("pull-force-parked").await;
+    std::fs::write(fx.a.join("local.txt"), "unpushed\n").unwrap();
+    ok(oak(&fx.home, &fx.a, &["commit"]), "local commit");
+    let local_head = branch_head(&fx.a, &fx.a_branch).unwrap();
+
+    let output = oak(&fx.home, &fx.a, &["pull", "--force", "--json"]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let json = one_json_document(&output);
+    assert_eq!(json["branch_update"], "forced", "{json}");
+    assert_eq!(json["local_commits"], "parked", "{json}");
+    let parked = json["parked_ref"].as_str().expect("parked_ref").to_string();
+    assert!(
+        parked.starts_with(&format!("{}.orphaned-", fx.a_branch)),
+        "{json}"
+    );
+    assert_eq!(
+        branch_head(&fx.a, &parked).as_deref(),
+        Some(local_head.as_str())
+    );
+    assert_eq!(
+        json["recommended_next_commands"][0],
+        format!("oak diff {parked} --stat").as_str()
     );
 }
 
