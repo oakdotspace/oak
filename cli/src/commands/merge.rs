@@ -40,6 +40,11 @@ pub async fn run(
     force: bool,
     json: bool,
 ) -> Result<()> {
+    if !continue_merge && !abort_merge {
+        if let Some(ctx) = super::git_remote::git_backend(path) {
+            return super::git_remote::merge(&ctx);
+        }
+    }
     match run_once(path, continue_merge, abort_merge, branch, wait, force, json).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             let old = super::stored_remote_url(path)?.unwrap_or_default();

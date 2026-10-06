@@ -414,6 +414,7 @@ pub mod fetch;
 pub mod file;
 pub mod finish;
 pub mod git_clone;
+pub mod git_remote;
 pub mod hash;
 pub mod hooks;
 pub mod init;

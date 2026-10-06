@@ -63,6 +63,12 @@ enum Commands {
     Init {
         /// Directory to initialize (defaults to current directory)
         path: Option<PathBuf>,
+
+        /// Use git as the storage backend: create a plain git repository
+        /// that oak reads and writes directly, so it can be hosted on GitHub
+        /// or any git server (`oak push` / `oak pull` go through `git`).
+        #[arg(long)]
+        git: bool,
     },
 
     /// Create a local checkpoint within the current branch.
@@ -748,6 +754,13 @@ enum Commands {
         /// The receipt's `seed` block reports reuse counts.
         #[arg(long = "from", value_name = "LOCAL_CHECKOUT")]
         from: Option<PathBuf>,
+
+        /// For a git URL: keep the clone git-backed instead of importing its
+        /// history into Oak storage. Oak commands then work on the clone's
+        /// `.git` directly and `oak push` / `oak pull` talk to the same host
+        /// (GitHub, GitLab, ...).
+        #[arg(long)]
+        git: bool,
     },
 
     /// Diagnose remote repository content from reachable commits to bytes.
@@ -2892,11 +2905,15 @@ fn main() {
         );
 
     let result = match cli.command {
-        Commands::Init { path } => {
+        Commands::Init { path, git } => {
             let target = path
                 .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
                 .unwrap_or_else(|| cwd.clone());
-            commands::init::run(&target, std::io::IsTerminal::is_terminal(&std::io::stdin()))
+            if git {
+                commands::git_remote::init(&target)
+            } else {
+                commands::init::run(&target, std::io::IsTerminal::is_terminal(&std::io::stdin()))
+            }
         }
 
         Commands::Commit {
@@ -4000,6 +4017,7 @@ fn main() {
             json,
             detached,
             from,
+            git,
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
             full: _,
@@ -4076,7 +4094,7 @@ fn main() {
                 Some(name) => {
                     // If `name` looks like a git remote URL, hand off to the git
                     // converter instead of treating it as an oak `owner/repo` spec.
-                    if commands::git_clone::looks_like_git_url(&name) {
+                    if git || commands::git_clone::looks_like_git_url(&name) {
                         if json {
                             Err(oak_core::OakError::InvalidArgument(
                                 "clone --json is only supported for Oak repositories".to_string(),
@@ -4085,6 +4103,8 @@ fn main() {
                             Err(oak_core::OakError::Io(std::io::Error::other(
                                 "clone --branch/--detached is only supported for Oak repositories",
                             )))
+                        } else if git {
+                            commands::git_remote::clone(&name, dest, &cwd)
                         } else {
                             commands::git_clone::run(&name, dest, &cwd)
                         }

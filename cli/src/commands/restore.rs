@@ -4,7 +4,6 @@ use std::io;
 use std::path::Path;
 
 use oak_core::{Hash, IgnorePatterns, OakError, Result};
-use oak_core::{Repository, SqliteRepository};
 
 use crate::materialize::{apply_manifest, ApplyOpts};
 use crate::output;
@@ -24,8 +23,7 @@ pub fn run(
     let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = ctx.work_tree.clone();
     let root = root.as_path();
-    let db_path = ctx.db_path()?;
-    let repo = SqliteRepository::open(&db_path)?;
+    let repo = ctx.open()?;
 
     // Resolve the source commit
     let (commit_hash, commit) = if let Some(src) = source {
@@ -104,7 +102,7 @@ pub fn run(
             files_to_restore.push(format!("  restore: {}", entry.path));
         } else {
             let content = fs::read(&file_path)?;
-            let current_hash = oak_core::hash_bytes(&content);
+            let current_hash = repo.hash_blob_content(&content);
             // Compare mode too, not just content: a chmod-only change leaves
             // the blob hash identical but still differs from the source. Mirror
             // `oak status` (Manifest::diff compares mode) so restore can undo a
@@ -224,7 +222,7 @@ pub fn run(
     apply_manifest(
         &lock,
         root,
-        &repo,
+        repo.as_ref(),
         &manifest,
         ApplyOpts {
             filter: if restore_all {

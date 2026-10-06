@@ -1119,6 +1119,14 @@ pub async fn run_with_options(
     continue_after_conflict: bool,
     abort: bool,
 ) -> Result<()> {
+    if let Some(ctx) = super::git_remote::git_backend(path) {
+        if continue_after_conflict || abort {
+            return Err(OakError::InvalidArgument(
+                "git-backed repo: finish a conflicted pull with `git commit --no-edit`, or cancel it with `git merge --abort`".to_string(),
+            ));
+        }
+        return super::git_remote::pull(&ctx, remote_url, false);
+    }
     let Some(pull) =
         run_resolving_remote(path, remote_url, options, continue_after_conflict, abort).await?
     else {
@@ -1142,6 +1150,9 @@ pub async fn run_with_options(
 /// other parent-sync failure) still prints the receipt, then exits with the
 /// same non-zero code as the human command.
 pub async fn run_json(path: &Path, remote_url: Option<&str>, options: PullOptions) -> Result<()> {
+    if let Some(ctx) = super::git_remote::git_backend(path) {
+        return super::git_remote::pull(&ctx, remote_url, true);
+    }
     output::route_narration_to_stderr();
     let Some(pull) = run_resolving_remote(path, remote_url, options, false, false).await? else {
         return Err(OakError::InvalidArgument(

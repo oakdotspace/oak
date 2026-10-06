@@ -35,7 +35,7 @@ pub fn looks_like_git_url(s: &str) -> bool {
 ///   `git@github.com:user/repo.git`     -> `repo`
 ///   `https://github.com/user/repo.git` -> `repo`
 ///   `https://github.com/user/repo`     -> `repo`
-fn derive_dest_dir_from_git_url(url: &str) -> String {
+pub(crate) fn derive_dest_dir_from_git_url(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     let leaf = trimmed.rsplit(['/', ':']).next().unwrap_or(trimmed);
     leaf.strip_suffix(".git").unwrap_or(leaf).to_string()

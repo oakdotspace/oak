@@ -27,6 +27,9 @@ use crate::output;
 /// stored remote; one-shot explicit/env/default remotes retry without
 /// rewriting an already-linked checkout.
 pub async fn run(path: &Path, remote_url: Option<&str>) -> Result<()> {
+    if let Some(ctx) = super::git_remote::git_backend(path) {
+        return super::git_remote::fetch(&ctx, remote_url);
+    }
     let remote = match super::push::resolve_push_remote(path, remote_url)? {
         resolved if resolved.source == super::push::PushRemoteSource::Stored => None,
         resolved => Some(resolved),

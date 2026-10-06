@@ -80,6 +80,13 @@ pub trait Repository: Send + Sync {
 
     // Blob operations
     fn store_blob(&self, blob: &Blob) -> Result<()>;
+    /// The hash this backend would assign `content` via [`Self::put_blob`],
+    /// computed without storing anything. Read-only paths (`oak status`,
+    /// `restore` previews) compare working files against manifest entries
+    /// with this; BLAKE3 by default, the git blob OID on the git backend.
+    fn hash_blob_content(&self, content: &[u8]) -> Hash {
+        crate::hash_bytes(content)
+    }
     fn get_blob(&self, hash: &Hash) -> Result<Option<Blob>>;
     fn has_blob(&self, hash: &Hash) -> Result<bool>;
     fn get_blob_size(&self, hash: &Hash) -> Result<Option<u64>> {

@@ -32,7 +32,7 @@ oakvcs-core = { version = "0.105.0", default-features = false }
 The crate is published as `oakvcs-core` but imported as `oak_core`.
 
 Add the default `local-repo` feature when you also want the on-disk
-`Repository` (SQLite + read-only git) backends.
+`Repository` (SQLite + git) backends. See [docs/git-backend.md](docs/git-backend.md) for hosting Oak repos on GitHub or any git server.
 
 ## Installing the CLI
 

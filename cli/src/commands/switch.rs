@@ -76,8 +76,11 @@ pub fn run_with_policy(
     let name = name.as_str();
 
     // `main` only exists on the server. Locally users always work on a
-    // feature/personal branch, so reject any attempt to switch to it.
-    if !detach && name == "main" {
+    // feature/personal branch, so reject any attempt to switch to it. A
+    // git-backed repo is the exception: there `main` is an ordinary local
+    // branch that `oak pull` keeps current and the git host merges into.
+    let git_backed = matches!(ctx.backend, crate::resolve::Backend::Git { .. });
+    if !detach && name == "main" && !git_backed {
         return Err(OakError::Io(std::io::Error::other(
             "`main` only exists on the server — work on a personal/feature branch and let the server squash-merge your branch description onto main",
         )));

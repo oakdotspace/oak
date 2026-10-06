@@ -27,10 +27,32 @@ pub struct FinishJson {
 }
 
 pub async fn run(path: &Path, description: &str) -> Result<()> {
+    if let Some(ctx) = super::git_remote::git_backend(path) {
+        let result = super::git_remote::finish(&ctx, description)?;
+        output::success(&format!(
+            "Finished '{}': {} and pushed",
+            result.branch,
+            if result.committed {
+                "checkpointed"
+            } else {
+                "nothing new to checkpoint"
+            }
+        ));
+        if let Some(url) = &result.branch_url {
+            output::item(&format!("Open a pull request: {url}"));
+        }
+        return Ok(());
+    }
     run_inner(path, description).await.map(|_| ())
 }
 
 pub async fn run_json(path: &Path, description: &str) -> Result<FinishJson> {
+    if let Some(ctx) = super::git_remote::git_backend(path) {
+        output::begin_capture();
+        let result = super::git_remote::finish(&ctx, description);
+        let _captured = output::end_capture();
+        return result;
+    }
     output::begin_capture();
     let result = run_inner(path, description).await;
     let _captured = output::end_capture();

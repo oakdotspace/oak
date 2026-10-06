@@ -1,8 +1,13 @@
 //! `Repository` implementation backed by a real `.git` directory.
 //!
-//! Phase 1 is read-only: callers can `oak log` / `status` / `diff` / `switch`
-//! against an existing git repo with no `.oak/` present. Write methods return
-//! [`OakError::Unsupported`] — Phase 2 fills those in.
+//! Like jj's git backend, the repository is *colocated*: commits, trees,
+//! blobs, branches, and HEAD are ordinary git objects and refs, so `git log`,
+//! `git status`, and any git host (GitHub, GitLab, ...) see Oak's work
+//! directly. Oak-only state (branch descriptions, parents, open/closed status)
+//! lives in a sidecar under `<git_dir>/oak/`. Whenever Oak moves HEAD it also
+//! resets git's index to HEAD's tree, so plain `git` commands agree with Oak
+//! about what is committed. Remote operations (push / fetch / pull) are
+//! implemented in the CLI by delegating to the system `git` binary.
 //!
 //! Hash semantics on this backend:
 //! - `Blob.hash` is the git blob OID.
@@ -71,6 +76,158 @@ impl GitRepository {
         self.inner.to_thread_local()
     }
 
+    /// Reset git's index to HEAD's tree (a `git reset --mixed` that never
+    /// touches the working tree). Oak writes commits and moves refs without
+    /// going through git's index, so without this `git status` would report
+    /// every freshly committed change as staged-and-reverted. Bare repos and
+    /// unborn HEADs have nothing to sync.
+    fn sync_index_to_head(&self) -> Result<()> {
+        let repo = self.repo();
+        if repo.workdir().is_none() {
+            return Ok(());
+        }
+        let tree_id = match repo.head_tree_id() {
+            Ok(id) => id.detach(),
+            Err(_) => return Ok(()),
+        };
+        let mut index = repo.index_from_tree(&tree_id).map_err(map_git_err)?;
+        index
+            .write(gix::index::write::Options::default())
+            .map_err(map_git_err)?;
+        Ok(())
+    }
+
+    /// The short name of the branch HEAD points at, if attached.
+    fn head_branch_name(&self) -> Result<Option<String>> {
+        let repo = self.repo();
+        let head = repo.head().map_err(map_git_err)?;
+        Ok(head.referent_name().map(|n| {
+            let full = n.as_bstr().to_string();
+            full.strip_prefix("refs/heads/")
+                .unwrap_or(&full)
+                .to_string()
+        }))
+    }
+
+    /// The commit identity: git's configured `user.name` / `user.email` when
+    /// present (so commits pushed to GitHub attribute to the right account),
+    /// otherwise Oak's author string.
+    fn commit_identity(&self, oak_author: &str) -> (String, String) {
+        // Read the identity explicitly rather than via `repo.author()`: gix
+        // lets the `gitoxide.author.*Fallback` overrides injected in `open`
+        // shadow the user's real `user.name` / `user.email`.
+        let repo = self.repo();
+        let config = repo.config_snapshot();
+        let pick = |env: &str, key: &str| {
+            std::env::var(env)
+                .ok()
+                .or_else(|| config.string(key).map(|v| v.to_string()))
+                .filter(|v| !v.trim().is_empty())
+        };
+        match (
+            pick("GIT_AUTHOR_NAME", "user.name"),
+            pick("GIT_AUTHOR_EMAIL", "user.email"),
+        ) {
+            (Some(name), Some(email)) => (name, email),
+            (None, Some(email)) => (split_author(oak_author).0, email),
+            _ => split_author(oak_author),
+        }
+    }
+
+    /// Build the git commit message for an Oak checkpoint on `branch`.
+    fn checkpoint_message(
+        &self,
+        branch: &str,
+        parent: Option<&Hash>,
+        files: &[FileChange],
+    ) -> Result<String> {
+        let meta = BranchSidecar::load(&self.oak_sidecar_dir)?
+            .branches
+            .get(branch)
+            .cloned();
+        let description = meta
+            .as_ref()
+            .and_then(|m| m.description.clone())
+            .filter(|d| !d.trim().is_empty());
+        let parent_branch = meta.and_then(|m| m.parent_branch);
+        let checkpoint = 1 + parent.map_or(0, |p| self.prior_checkpoints(branch, p));
+        let stats: Vec<FileStat> = files.iter().map(|f| self.file_stat(f)).collect();
+        Ok(format_checkpoint_message(&CheckpointInfo {
+            branch,
+            parent_branch: parent_branch.as_deref(),
+            checkpoint,
+            description: description.as_deref(),
+            files: &stats,
+        }))
+    }
+
+    /// How many consecutive first-parent ancestors (starting at `parent`) are
+    /// Oak checkpoints on `branch`, recognized by their `Oak-Branch` trailer.
+    /// Merge commits in between are skipped, not counted.
+    /// Bounded so a pathological history can't stall a commit.
+    fn prior_checkpoints(&self, branch: &str, parent: &Hash) -> usize {
+        const MAX_WALK: usize = 10_000;
+        let trailer = format!("{TRAILER_BRANCH}: {branch}");
+        let repo = self.repo();
+        let mut count = 0;
+        let mut steps = 0;
+        let mut current = Self::oid(parent).ok();
+        while let Some(oid) = current {
+            steps += 1;
+            if steps > MAX_WALK {
+                break;
+            }
+            let Ok(obj) = repo.find_object(oid) else {
+                break;
+            };
+            let Ok(commit) = obj.try_into_commit() else {
+                break;
+            };
+            let Ok(message) = commit.message_raw() else {
+                break;
+            };
+            let is_checkpoint = message.to_string().lines().any(|l| l.trim_end() == trailer);
+            // Merge commits from `oak pull` interrupt the run of checkpoints
+            // without ending it: step over them along the first parent.
+            let is_merge = commit.parent_ids().nth(1).is_some();
+            if is_checkpoint {
+                count += 1;
+            } else if !is_merge {
+                break;
+            }
+            current = commit.parent_ids().next().map(|p| p.detach());
+        }
+        count
+    }
+
+    /// Line counts for one changed file, read from the git objects.
+    fn file_stat(&self, change: &FileChange) -> FileStat {
+        let read = |hash: &Option<Hash>| -> Option<Vec<u8>> {
+            match hash {
+                None => Some(Vec::new()),
+                Some(h) => self.get_blob(h).ok().flatten().map(|b| b.content),
+            }
+        };
+        let lines = match (read(&change.old_blob_hash), read(&change.new_blob_hash)) {
+            (Some(old), Some(new)) => line_stat(&old, &new),
+            _ => LineStat::Unknown,
+        };
+        FileStat {
+            change_type: change.change_type,
+            path: change.path.clone(),
+            old_path: change.old_path.clone(),
+            // `oak commit` doesn't always carry modes through; a "modified"
+            // file whose content is unchanged can only have changed mode.
+            mode_changed: (change.old_mode.is_some()
+                && change.new_mode.is_some()
+                && change.old_mode != change.new_mode)
+                || (change.change_type == crate::ChangeType::Modified
+                    && change.old_blob_hash.is_some()
+                    && change.old_blob_hash == change.new_blob_hash),
+            lines,
+        }
+    }
+
     fn oid(hash: &Hash) -> Result<ObjectId> {
         ObjectId::from_hex(hash.as_str().as_bytes())
             .map_err(|_| OakError::InvalidHash(hash.as_str().to_string()))
@@ -126,6 +283,385 @@ impl GitRepository {
             files: Vec::<FileChange>::new(),
         })
     }
+}
+
+// --- Checkpoint commit messages ---------------------------------------------
+//
+// Oak commits have no message of their own, but on a git backend every commit
+// shows up in `git log` and on the host (GitHub's commit list, PR timeline,
+// blame). Rather than repeat the branch description on every checkpoint, the
+// message describes the checkpoint itself:
+//
+//     Add greet.txt, update README.md
+//
+//     Checkpoint 2 on feat (parent: main): 2 files changed, +12 -3
+//
+//       A  greet.txt  +1
+//       M  README.md  +11 -3
+//
+//     Branch description:
+//       Add greeting
+//
+//     Oak-Branch: feat
+//     Oak-Checkpoint: 2
+//
+// The trailers are machine-readable (`git interpret-trailers`) and let the
+// next checkpoint number itself by walking first parents.
+
+const TRAILER_BRANCH: &str = "Oak-Branch";
+const TRAILER_CHECKPOINT: &str = "Oak-Checkpoint";
+/// Longest subject line before it's shortened (git's conventional limit).
+const SUBJECT_MAX: usize = 72;
+/// At most this many per-file lines in the body.
+const MAX_LISTED_FILES: usize = 50;
+/// Files larger than this skip the line diff (reported as "large").
+const MAX_STAT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LineStat {
+    Text { added: usize, removed: usize },
+    Binary,
+    Large,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+struct FileStat {
+    change_type: crate::ChangeType,
+    path: String,
+    old_path: Option<String>,
+    mode_changed: bool,
+    lines: LineStat,
+}
+
+struct CheckpointInfo<'a> {
+    branch: &'a str,
+    parent_branch: Option<&'a str>,
+    checkpoint: usize,
+    description: Option<&'a str>,
+    files: &'a [FileStat],
+}
+
+fn line_stat(old: &[u8], new: &[u8]) -> LineStat {
+    if crate::diff::is_binary(old) || crate::diff::is_binary(new) {
+        return LineStat::Binary;
+    }
+    if old.len() > MAX_STAT_BYTES || new.len() > MAX_STAT_BYTES {
+        return LineStat::Large;
+    }
+    let old = String::from_utf8_lossy(old);
+    let new = String::from_utf8_lossy(new);
+    let (mut added, mut removed) = (0, 0);
+    for change in similar::TextDiff::from_lines(old.as_ref(), new.as_ref()).iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Insert => added += 1,
+            similar::ChangeTag::Delete => removed += 1,
+            similar::ChangeTag::Equal => {}
+        }
+    }
+    LineStat::Text { added, removed }
+}
+
+fn verb(change: &crate::ChangeType) -> &'static str {
+    match change {
+        crate::ChangeType::Added => "Add",
+        crate::ChangeType::Modified => "Update",
+        crate::ChangeType::Deleted => "Delete",
+        crate::ChangeType::Renamed => "Rename",
+    }
+}
+
+/// A path for a subject line: the file name alone when `short` (or when the
+/// full path is long), otherwise the full path.
+fn subject_path(path: &str, short: bool) -> &str {
+    if short || path.len() > 40 {
+        path.rsplit('/').next().unwrap_or(path)
+    } else {
+        path
+    }
+}
+
+fn subject_for_file(f: &FileStat, short: bool) -> String {
+    let path = subject_path(&f.path, short);
+    match (&f.change_type, &f.old_path) {
+        (crate::ChangeType::Renamed, Some(old)) => {
+            format!("Rename {} to {path}", subject_path(old, short))
+        }
+        (crate::ChangeType::Modified, _)
+            if f.mode_changed
+                && f.lines
+                    == (LineStat::Text {
+                        added: 0,
+                        removed: 0,
+                    }) =>
+        {
+            format!("Change mode of {path}")
+        }
+        (ct, _) => format!("{} {path}", verb(ct)),
+    }
+}
+
+/// The directory containing every path ("" when they share none).
+fn common_dir(paths: &[&str]) -> String {
+    let mut common: Option<Vec<&str>> = None;
+    for path in paths {
+        let mut parts: Vec<&str> = path.split('/').collect();
+        parts.pop(); // the file name
+        common = Some(match common {
+            None => parts,
+            Some(prev) => prev
+                .iter()
+                .zip(parts.iter())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| *a)
+                .collect(),
+        });
+    }
+    common.unwrap_or_default().join("/")
+}
+
+/// "2 added, 3 modified" — omitted kinds are skipped.
+fn change_breakdown(files: &[FileStat]) -> String {
+    let count = |ct: crate::ChangeType| files.iter().filter(|f| f.change_type == ct).count();
+    [
+        (count(crate::ChangeType::Added), "added"),
+        (count(crate::ChangeType::Modified), "modified"),
+        (count(crate::ChangeType::Deleted), "deleted"),
+        (count(crate::ChangeType::Renamed), "renamed"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, label)| format!("{n} {label}"))
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+fn truncate_subject(subject: String) -> String {
+    if subject.chars().count() <= SUBJECT_MAX {
+        return subject;
+    }
+    let mut cut: String = subject.chars().take(SUBJECT_MAX - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// One-line summary of a checkpoint's changes, e.g. `Add a.rs, update b.rs`
+/// or `Update 7 files in cli/src (2 added, 5 modified)`.
+fn checkpoint_subject(files: &[FileStat], branch: &str) -> String {
+    if files.is_empty() {
+        return format!("Checkpoint on {branch}");
+    }
+    // Same kind of change to a few files: say the verb (and directory) once,
+    // e.g. `Add m1.rs, m2.rs and m3.rs in src/cmd`.
+    let same_kind = files.iter().all(|f| {
+        f.change_type == files[0].change_type
+            && f.change_type != crate::ChangeType::Renamed
+            && !f.mode_changed
+    });
+    if files.len() > 1 && files.len() <= 3 && same_kind {
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        let dir = common_dir(&paths);
+        let names: Vec<&str> = paths
+            .iter()
+            .map(|p| {
+                if dir.is_empty() {
+                    *p
+                } else {
+                    &p[dir.len() + 1..]
+                }
+            })
+            .collect();
+        let (last, rest) = names.split_last().expect("more than one file");
+        let mut subject = format!(
+            "{} {} and {last}",
+            verb(&files[0].change_type),
+            rest.join(", ")
+        );
+        if !dir.is_empty() {
+            subject.push_str(&format!(" in {dir}"));
+        }
+        if subject.chars().count() <= SUBJECT_MAX {
+            return subject;
+        }
+    }
+    if files.len() <= 3 {
+        // Full paths first; if that's too long, bare file names.
+        for short in [false, true] {
+            let parts: Vec<String> = files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let s = subject_for_file(f, short);
+                    if i == 0 {
+                        s
+                    } else {
+                        let mut chars = s.chars();
+                        chars
+                            .next()
+                            .map(|c| c.to_lowercase().chain(chars).collect())
+                            .unwrap_or_default()
+                    }
+                })
+                .collect();
+            let joined = parts.join(", ");
+            if joined.chars().count() <= SUBJECT_MAX {
+                return joined;
+            }
+        }
+    }
+
+    let first = &files[0].change_type;
+    let mixed = files.iter().any(|f| &f.change_type != first);
+    let verb = if mixed { "Update" } else { verb(first) };
+    let n = files.len();
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let dir = common_dir(&paths);
+    let mut subject = if !dir.is_empty() {
+        format!("{verb} {n} files in {dir}")
+    } else {
+        let mut tops: Vec<&str> = paths
+            .iter()
+            .map(|p| match p.split_once('/') {
+                Some((top, _)) => top,
+                None => ".",
+            })
+            .collect();
+        tops.sort_unstable();
+        tops.dedup();
+        if tops.len() <= 3 {
+            // Directories first, then files at the top level.
+            let mut listed: Vec<String> = tops
+                .iter()
+                .filter(|t| **t != ".")
+                .map(|t| format!("{t}/"))
+                .collect();
+            if tops.contains(&".") {
+                listed.push("the top level".to_string());
+            }
+            let listed = match listed.split_last() {
+                Some((last, rest)) if !rest.is_empty() => {
+                    format!("{} and {last}", rest.join(", "))
+                }
+                _ => listed.join(""),
+            };
+            format!("{verb} {n} files in {listed}")
+        } else {
+            format!("{verb} {n} files across {} directories", tops.len())
+        }
+    };
+    if mixed {
+        let with_breakdown = format!("{subject} ({})", change_breakdown(files));
+        if with_breakdown.chars().count() <= SUBJECT_MAX {
+            subject = with_breakdown;
+        }
+    }
+    truncate_subject(subject)
+}
+
+fn format_line_stat(f: &FileStat) -> String {
+    let mut out = match &f.lines {
+        LineStat::Text { added, removed } => match (added, removed) {
+            (0, 0) => String::new(),
+            (a, 0) => format!("+{a}"),
+            (0, r) => format!("-{r}"),
+            (a, r) => format!("+{a} -{r}"),
+        },
+        LineStat::Binary => "binary".to_string(),
+        LineStat::Large => "large".to_string(),
+        LineStat::Unknown => String::new(),
+    };
+    if f.mode_changed {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str("mode changed");
+    }
+    out
+}
+
+fn format_checkpoint_message(info: &CheckpointInfo<'_>) -> String {
+    let files = info.files;
+    let mut msg = checkpoint_subject(files, info.branch);
+    msg.push_str("\n\n");
+
+    // Summary line: where this checkpoint sits, and how big it is.
+    msg.push_str(&format!(
+        "Checkpoint {} on {}",
+        info.checkpoint, info.branch
+    ));
+    if let Some(parent) = info.parent_branch.filter(|p| *p != info.branch) {
+        msg.push_str(&format!(" (parent: {parent})"));
+    }
+    if !files.is_empty() {
+        let (added, removed) = files.iter().fold((0, 0), |(a, r), f| match f.lines {
+            LineStat::Text { added, removed } => (a + added, r + removed),
+            _ => (a, r),
+        });
+        let binary = files
+            .iter()
+            .filter(|f| matches!(f.lines, LineStat::Binary | LineStat::Large))
+            .count();
+        msg.push_str(&format!(
+            ": {} file{} changed, +{added} -{removed}",
+            files.len(),
+            if files.len() == 1 { "" } else { "s" },
+        ));
+        if binary > 0 {
+            msg.push_str(&format!(", {binary} binary"));
+        }
+    }
+    msg.push('\n');
+
+    // Per-file listing, aligned like `git diff --stat`.
+    if !files.is_empty() {
+        msg.push('\n');
+        let display: Vec<String> = files
+            .iter()
+            .take(MAX_LISTED_FILES)
+            .map(|f| match (&f.change_type, &f.old_path) {
+                (crate::ChangeType::Renamed, Some(old)) => format!("{old} → {}", f.path),
+                _ => f.path.clone(),
+            })
+            .collect();
+        let width = display
+            .iter()
+            .map(|d| d.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(48);
+        for (f, path) in files.iter().zip(&display) {
+            let stat = format_line_stat(f);
+            let line = format!("  {}  {path:<width$}  {stat}", f.change_type);
+            msg.push_str(line.trim_end());
+            msg.push('\n');
+        }
+        if files.len() > MAX_LISTED_FILES {
+            msg.push_str(&format!(
+                "  … and {} more files\n",
+                files.len() - MAX_LISTED_FILES
+            ));
+        }
+    }
+
+    // The branch narrative, for context when reading one commit in isolation.
+    if let Some(description) = info.description.map(str::trim).filter(|d| !d.is_empty()) {
+        msg.push_str("\nBranch description:\n");
+        for line in description.lines() {
+            if line.trim().is_empty() {
+                msg.push('\n');
+            } else {
+                msg.push_str("  ");
+                msg.push_str(line);
+                msg.push('\n');
+            }
+        }
+    }
+
+    msg.push_str(&format!(
+        "\n{TRAILER_BRANCH}: {}\n{TRAILER_CHECKPOINT}: {}\n",
+        info.branch, info.checkpoint
+    ));
+    msg
 }
 
 fn map_git_err<E: std::fmt::Display>(e: E) -> OakError {
@@ -427,6 +963,12 @@ impl Repository for GitRepository {
         Err(unsupported("store_blob (use put_blob)"))
     }
 
+    fn hash_blob_content(&self, content: &[u8]) -> Hash {
+        let oid = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::object::Kind::Blob, content)
+            .expect("sha1 hashing of an in-memory buffer cannot fail");
+        Hash(oid.to_string())
+    }
+
     fn put_blob(&self, content: Vec<u8>) -> Result<Hash> {
         let repo = self.repo();
         let id = repo.write_blob(content).map_err(map_git_err)?;
@@ -628,10 +1170,14 @@ impl Repository for GitRepository {
     fn get_branch(&self, name: &str) -> Result<Option<Branch>> {
         let repo = self.repo();
         let refname = format!("refs/heads/{name}");
+        // HEAD's branch in a fresh repo is "unborn": HEAD names it but the ref
+        // doesn't exist until the first commit. It's still the branch the user
+        // is on (and the one `oak commit` creates), so report it.
         if repo
             .try_find_reference(&refname)
             .map_err(map_git_err)?
             .is_none()
+            && self.head_branch_name()?.as_deref() != Some(name)
         {
             return Ok(None);
         }
@@ -741,6 +1287,9 @@ impl Repository for GitRepository {
             BString::from(format!("oak: set head of {name}")),
         )
         .map_err(map_git_err)?;
+        if self.head_branch_name()?.as_deref() == Some(name) {
+            self.sync_index_to_head()?;
+        }
         Ok(())
     }
 
@@ -752,20 +1301,23 @@ impl Repository for GitRepository {
 
     fn put_commit(
         &self,
-        _branch_name: String,
+        branch_name: String,
         parent_hash: Option<Hash>,
         merge_parent_hash: Option<Hash>,
         manifest_hash: Hash,
         author: String,
         message: Option<String>,
         timestamp: chrono::DateTime<chrono::Utc>,
-        _files: Vec<FileChange>,
+        files: Vec<FileChange>,
     ) -> Result<Hash> {
-        // Git commits require a non-empty message string. For oak commits with
-        // no message (the new default), fall back to a single space so gix
-        // accepts it. Real human-written messages only show up on squash-merge
-        // commits to main, which the server creates — not this code path.
-        let message = message.unwrap_or_else(|| " ".to_string());
+        // Oak checkpoints carry no message; the branch description is the
+        // narrative. Git (and every git host) shows one per commit, so
+        // generate it from what this checkpoint actually changed — see
+        // `format_checkpoint_message`.
+        let message = match message {
+            Some(m) => m,
+            None => self.checkpoint_message(&branch_name, parent_hash.as_ref(), &files)?,
+        };
         let repo = self.repo();
         let tree = ObjectId::from_hex(manifest_hash.as_str().as_bytes())
             .map_err(|_| OakError::InvalidHash(manifest_hash.as_str().to_string()))?;
@@ -784,7 +1336,7 @@ impl Repository for GitRepository {
             );
         }
 
-        let (name, email) = split_author(&author);
+        let (name, email) = self.commit_identity(&author);
         let sig = gix::actor::Signature {
             name: name.into(),
             email: email.into(),
@@ -920,6 +1472,7 @@ impl Repository for GitRepository {
                         BString::from("oak: set detached HEAD"),
                     )
                     .map_err(map_git_err)?;
+                    self.sync_index_to_head()?;
                 }
                 Ok(())
             }
@@ -945,6 +1498,8 @@ impl Repository for GitRepository {
                     deref: false,
                 };
                 repo.edit_reference(edit).map_err(map_git_err)?;
+                drop(repo);
+                self.sync_index_to_head()?;
                 Ok(())
             }
             _ => {
@@ -959,8 +1514,19 @@ impl Repository for GitRepository {
 
     // --- Tags ---
 
-    fn create_tag(&self, _name: &str, _commit_hash: &Hash) -> Result<()> {
-        Err(unsupported("create_tag"))
+    /// Tags are lightweight git tags (`refs/tags/<name>`), so `git push --tags`
+    /// and git hosts see them as-is.
+    fn create_tag(&self, name: &str, commit_hash: &Hash) -> Result<()> {
+        let oid = Self::oid(commit_hash)?;
+        self.repo()
+            .reference(
+                format!("refs/tags/{name}").as_str(),
+                oid,
+                gix::refs::transaction::PreviousValue::MustNotExist,
+                BString::from(format!("oak: create tag {name}")),
+            )
+            .map_err(map_git_err)?;
+        Ok(())
     }
 
     fn list_tags(&self) -> Result<Vec<Tag>> {
@@ -983,8 +1549,15 @@ impl Repository for GitRepository {
         Ok(out)
     }
 
-    fn delete_tag(&self, _name: &str) -> Result<()> {
-        Err(unsupported("delete_tag"))
+    fn delete_tag(&self, name: &str) -> Result<()> {
+        let repo = self.repo();
+        if let Some(r) = repo
+            .try_find_reference(format!("refs/tags/{name}").as_str())
+            .map_err(map_git_err)?
+        {
+            r.delete().map_err(map_git_err)?;
+        }
+        Ok(())
     }
 
     // --- Chunks ---
@@ -1041,6 +1614,133 @@ mod tests {
         assert_eq!(
             names.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
             vec!["a.txt", "a", "b.txt", "b"],
+        );
+    }
+
+    fn stat(ct: crate::ChangeType, path: &str, added: usize, removed: usize) -> FileStat {
+        FileStat {
+            change_type: ct,
+            path: path.to_string(),
+            old_path: None,
+            mode_changed: false,
+            lines: LineStat::Text { added, removed },
+        }
+    }
+
+    #[test]
+    fn subject_lists_up_to_three_files_with_lowercased_verbs() {
+        let files = [
+            stat(crate::ChangeType::Modified, "README.md", 2, 1),
+            stat(crate::ChangeType::Added, "greet.txt", 1, 0),
+        ];
+        assert_eq!(
+            checkpoint_subject(&files, "feat"),
+            "Update README.md, add greet.txt"
+        );
+    }
+
+    #[test]
+    fn subject_falls_back_to_file_names_then_directory_summary() {
+        let long = |name: &str| format!("some/deeply/nested/directory/tree/{name}");
+        let files = [
+            stat(crate::ChangeType::Modified, &long("alpha_module.rs"), 1, 1),
+            stat(crate::ChangeType::Modified, &long("beta_module.rs"), 1, 1),
+        ];
+        assert_eq!(
+            checkpoint_subject(&files, "feat"),
+            "Update alpha_module.rs, update beta_module.rs"
+        );
+
+        let many: Vec<FileStat> = (0..5)
+            .map(|i| stat(crate::ChangeType::Added, &format!("src/cmd/m{i}.rs"), 1, 0))
+            .collect();
+        assert_eq!(checkpoint_subject(&many, "feat"), "Add 5 files in src/cmd");
+
+        let mut mixed = many.clone();
+        mixed.push(stat(crate::ChangeType::Deleted, "README.md", 0, 3));
+        assert_eq!(
+            checkpoint_subject(&mixed, "feat"),
+            "Update 6 files in src/ and the top level (5 added, 1 deleted)"
+        );
+    }
+
+    #[test]
+    fn subject_states_a_shared_verb_and_directory_once() {
+        let files: Vec<FileStat> = (1..=3)
+            .map(|i| stat(crate::ChangeType::Added, &format!("src/cmd/m{i}.rs"), 1, 0))
+            .collect();
+        assert_eq!(
+            checkpoint_subject(&files, "feat"),
+            "Add m1.rs, m2.rs and m3.rs in src/cmd"
+        );
+        let top = [
+            stat(crate::ChangeType::Deleted, "a.txt", 0, 1),
+            stat(crate::ChangeType::Deleted, "b.txt", 0, 1),
+        ];
+        assert_eq!(checkpoint_subject(&top, "feat"), "Delete a.txt and b.txt");
+    }
+
+    #[test]
+    fn subject_names_renames_and_mode_changes() {
+        let mut rename = stat(crate::ChangeType::Renamed, "b.txt", 0, 0);
+        rename.old_path = Some("a.txt".to_string());
+        let mut chmod = stat(crate::ChangeType::Modified, "run.sh", 0, 0);
+        chmod.mode_changed = true;
+        assert_eq!(
+            checkpoint_subject(&[rename, chmod], "feat"),
+            "Rename a.txt to b.txt, change mode of run.sh"
+        );
+        assert_eq!(checkpoint_subject(&[], "feat"), "Checkpoint on feat");
+    }
+
+    #[test]
+    fn long_subjects_are_truncated_to_the_git_limit() {
+        let subject = truncate_subject("x".repeat(100));
+        assert_eq!(subject.chars().count(), SUBJECT_MAX);
+        assert!(subject.ends_with('…'));
+    }
+
+    #[test]
+    fn line_stat_counts_lines_and_flags_binary() {
+        assert_eq!(
+            line_stat(b"a\nb\n", b"a\nc\nd\n"),
+            LineStat::Text {
+                added: 2,
+                removed: 1
+            }
+        );
+        assert_eq!(line_stat(b"", b"\0\x01"), LineStat::Binary);
+    }
+
+    #[test]
+    fn message_has_summary_file_table_description_and_trailers() {
+        let files = [
+            stat(crate::ChangeType::Modified, "README.md", 2, 1),
+            stat(crate::ChangeType::Added, "greet.txt", 1, 0),
+        ];
+        let msg = format_checkpoint_message(&CheckpointInfo {
+            branch: "feat",
+            parent_branch: Some("main"),
+            checkpoint: 2,
+            description: Some("Add greeting\n\nDetails here."),
+            files: &files,
+        });
+        assert_eq!(
+            msg,
+            "Update README.md, add greet.txt\n\
+             \n\
+             Checkpoint 2 on feat (parent: main): 2 files changed, +3 -1\n\
+             \n\
+             \x20 M  README.md  +2 -1\n\
+             \x20 A  greet.txt  +1\n\
+             \n\
+             Branch description:\n\
+             \x20 Add greeting\n\
+             \n\
+             \x20 Details here.\n\
+             \n\
+             Oak-Branch: feat\n\
+             Oak-Checkpoint: 2\n"
         );
     }
 

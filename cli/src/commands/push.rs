@@ -3779,6 +3779,9 @@ pub async fn run(
     force: bool,
     repo_spec: Option<&str>,
 ) -> Result<()> {
+    if let Some(ctx) = super::git_remote::git_backend(path) {
+        return super::git_remote::push(&ctx, remote_url, force, false);
+    }
     let remote = resolve_push_remote(path, remote_url)?;
     run_resolved_with_outcome(path, &remote.url, remote.persist, force, repo_spec).await?;
     Ok(())
@@ -3796,6 +3799,9 @@ pub async fn run_json(
     force: bool,
     repo_spec: Option<&str>,
 ) -> Result<()> {
+    if let Some(ctx) = super::git_remote::git_backend(path) {
+        return super::git_remote::push(&ctx, remote_url, force, true);
+    }
     let remote = resolve_push_remote(path, remote_url)?;
     // Resolve every local preflight before capture begins. If resolution
     // fails, main can still emit the single JSON error envelope; starting a
@@ -3912,6 +3918,12 @@ pub struct PushPlanJson {
 /// mutating request. Never persists a remote, links a repository, creates
 /// one, re-parents, or writes local state.
 pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Result<()> {
+    if super::git_remote::git_backend(path).is_some() {
+        return Err(OakError::Unsupported {
+            backend: "git",
+            op: "push --plan",
+        });
+    }
     output::route_narration_to_stderr();
     let remote = resolve_push_remote(path, remote_url)?;
     let remote_url = remote.url;

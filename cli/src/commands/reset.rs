@@ -3,8 +3,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use oak_core::Repository;
 use oak_core::{IgnorePatterns, OakError, Result};
-use oak_core::{Repository, SqliteRepository};
 
 use crate::materialize::{apply_manifest, ApplyOpts};
 use crate::output;
@@ -16,8 +16,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
     let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = ctx.work_tree.clone();
     let root = root.as_path();
-    let db_path = ctx.db_path()?;
-    let repo = SqliteRepository::open(&db_path)?;
+    let repo = ctx.open()?;
 
     // Get current HEAD: prefer DB branch, fallback to legacy head
     let branch_name = repo.get_current_branch_name().ok().flatten();
@@ -80,7 +79,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
             files_to_reset.push(format!("  restore: {}", entry.path));
         } else {
             let content = fs::read(&file_path)?;
-            let current_hash = oak_core::hash_bytes(&content);
+            let current_hash = repo.hash_blob_content(&content);
             // Compare mode too, not just content: a chmod-only change (e.g.
             // `chmod +x`) leaves the blob hash identical but still differs from
             // HEAD. `oak status` flags it (Manifest::diff compares mode), so
@@ -252,7 +251,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
     apply_manifest(
         &lock,
         root,
-        &repo,
+        repo.as_ref(),
         &manifest,
         ApplyOpts {
             filter: target_relative

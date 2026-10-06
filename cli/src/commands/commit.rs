@@ -592,7 +592,7 @@ fn scan_working_dir_inner(
             .into_par_iter()
             .map(|source| -> Result<(Hash, Vec<u8>)> {
                 let content = (source.read)()?;
-                let hash = oak_core::hash_bytes(&content);
+                let hash = repo.hash_blob_content(&content);
                 Ok((hash, content))
             })
             .collect::<Result<Vec<_>>>()?
@@ -606,7 +606,7 @@ fn scan_working_dir_inner(
         // Hash-and-drop: each file's bytes live only while it is hashed.
         sources
             .into_par_iter()
-            .map(|source| -> Result<Hash> { Ok(oak_core::hash_bytes(&(source.read)()?)) })
+            .map(|source| -> Result<Hash> { Ok(repo.hash_blob_content(&(source.read)()?)) })
             .collect::<Result<Vec<_>>>()?
     };
     for (&i, blob_hash) in misses.iter().zip(hashes) {
@@ -1390,6 +1390,9 @@ fn print_commit_human(outcome: &CommitOutcome, unselected: usize) {
 }
 
 fn preflight_push_after_commit(work_tree: &Path, repo: &dyn Repository) -> Result<()> {
+    if let Some(ctx) = super::git_remote::git_backend(work_tree) {
+        return super::git_remote::preflight_push(&ctx);
+    }
     let remote = push::resolve_push_remote(work_tree, None)?;
     if remote.source == push::PushRemoteSource::Default {
         return Err(OakError::Config(format!(
@@ -1428,6 +1431,9 @@ fn push_pending_commits(
     _repo: &dyn Repository,
     suppress_output: bool,
 ) -> Result<()> {
+    if let Some(ctx) = super::git_remote::git_backend(work_tree) {
+        return super::git_remote::push_after_commit(&ctx, suppress_output);
+    }
     let remote = push::resolve_push_remote(work_tree, None)?;
     output::vlog(&format!("commit: --push to {}", remote.url));
     let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
