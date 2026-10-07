@@ -406,6 +406,102 @@ async fn pull_json_parent_conflict_prints_receipt_then_exits_5() {
     );
 }
 
+/// Regression (2026-10-07, oakspace `tailwind.css`): a Tailwind-minified
+/// file — short header line, then one huge line with no trailing newline —
+/// edited differently on the branch and on main. diffy glued `=======` and
+/// `>>>>>>>` onto the unterminated CSS line, the column-0 marker scan missed
+/// them, and `oak pull` printed "Synced", exited 0 and committed the
+/// markered file with no conflict recorded. It must pause instead: exit 5, no
+/// commit, the path listed by `oak conflict status`, markers on lines of
+/// their own, and `oak pull --abort` restoring the branch's bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_parent_conflict_on_unterminated_long_line_pauses_instead_of_committing() {
+    let fx = published_checkout("pull-long-line").await;
+    let root = fx.a.parent().unwrap();
+    let header = "/*! tailwindcss v4.1.0 | MIT License | https://tailwindcss.com */\n";
+    let css = |tag: &str| format!("{header}.a{{x:0}}{}.z{{y:1}}", tag.repeat(40_000));
+
+    std::fs::write(fx.a.join("tailwind.css"), css("b")).unwrap();
+    ok(oak(&fx.home, &fx.a, &["commit"]), "commit a base");
+    ok(oak(&fx.home, &fx.a, &["push", "--json"]), "push a base");
+    ok(
+        oak(
+            &fx.home,
+            root,
+            &["clone", "oak/pull-long-line", "b", "-r", &fx.base],
+        ),
+        "clone",
+    );
+    let b = root.join("b");
+    let b_branch = current_branch(&b);
+    std::fs::write(b.join("tailwind.css"), css("o")).unwrap();
+    ok(oak(&fx.home, &b, &["commit"]), "commit b");
+
+    std::fs::write(fx.a.join("tailwind.css"), css("t")).unwrap();
+    ok(oak(&fx.home, &fx.a, &["commit"]), "commit a");
+    ok(oak(&fx.home, &fx.a, &["push", "--json"]), "push a");
+    // Hydrate A's (= serve "main") new content locally; see the note on
+    // `pull_json_parent_conflict_prints_receipt_then_exits_5`.
+    ok(oak(&fx.home, &b, &["switch", &fx.a_branch]), "switch a");
+    ok(oak(&fx.home, &b, &["pull", "--branch-only"]), "hydrate a");
+    ok(oak(&fx.home, &b, &["switch", &b_branch]), "switch back");
+    let b_head = branch_head(&b, &b_branch);
+
+    let output = oak(&fx.home, &b, &["pull"]);
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "a conflicted sync must stop with exit 5; stderr={}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("Synced branch"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(
+        branch_head(&b, &b_branch),
+        b_head,
+        "a conflicted sync must not commit"
+    );
+
+    let status = one_json_document(&ok(
+        oak(&fx.home, &b, &["conflict", "status", "--json"]),
+        "conflict status",
+    ));
+    assert_eq!(status["in_progress"], true, "{status}");
+    assert_eq!(
+        status["conflict_paths"],
+        serde_json::json!(["tailwind.css"]),
+        "{status}"
+    );
+    let show = one_json_document(&ok(
+        oak(&fx.home, &b, &["conflict", "show", "--json"]),
+        "conflict show",
+    ));
+    assert_eq!(show["conflicts"][0]["has_conflict_markers"], true, "{show}");
+
+    // Every marker is a whole line; the CSS lines carry none.
+    let on_disk = std::fs::read_to_string(b.join("tailwind.css")).unwrap();
+    let lines: Vec<&str> = on_disk.lines().collect();
+    assert_eq!(lines[0], header.trim_end());
+    assert_eq!(lines[1], format!("<<<<<<< {b_branch}"));
+    assert_eq!(lines[2], css("o").strip_prefix(header).unwrap());
+    assert_eq!(lines[3], "||||||| original");
+    assert_eq!(lines[4], css("b").strip_prefix(header).unwrap());
+    assert_eq!(lines[5], "=======");
+    assert_eq!(lines[6], css("t").strip_prefix(header).unwrap());
+    assert_eq!(lines[7], ">>>>>>> main");
+    assert_eq!(lines.len(), 8);
+
+    ok(oak(&fx.home, &b, &["pull", "--abort"]), "pull --abort");
+    assert_eq!(
+        std::fs::read_to_string(b.join("tailwind.css")).unwrap(),
+        css("o")
+    );
+    assert_eq!(branch_head(&b, &b_branch), b_head);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desc_append_extends_verified_description_with_blank_line() {
     let fx = published_checkout("desc-append").await;

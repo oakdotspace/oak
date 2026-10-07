@@ -10,6 +10,7 @@
 //! sync/async traits don't share a generic shape worth the noise. Each
 //! caller still loads the base, branch, and parent manifests itself.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::{FileMode, Hash, Manifest, ManifestEntry};
@@ -160,11 +161,54 @@ pub enum TextMerge {
 /// `base` is the ancestor content (empty string when the file was added on
 /// both sides with no common base — diffy then treats the whole file as the
 /// conflict, which is the correct behavior).
+///
+/// Conflict markers always sit on lines of their own, even when a side's
+/// conflicting content ends in an unterminated last line; that line gains a
+/// newline inside the conflict block. A clean merge keeps the winning side's
+/// missing trailing newline exactly.
 pub fn three_way_merge_text(base: &str, branch: &str, parent: &str) -> TextMerge {
-    match diffy::merge(base, branch, parent) {
-        Ok(clean) => TextMerge::Clean(clean),
-        Err(conflicted) => TextMerge::Conflicted(conflicted),
+    // diffy writes each marker straight after the preceding section, so an
+    // unterminated last line inside a conflict comes out as `…css=======` /
+    // `…css>>>>>>> theirs`: the markers land mid-line, where editors, people
+    // and column-0 marker scans don't see them. Tag every unterminated last
+    // line with `sentinel + '\n'` first. diffy compares whole lines including
+    // their terminator, and the sentinel occurs in no input, so line identity
+    // — and therefore the merge — is exactly what it would have been. Then
+    // drop the tags: the file's final line goes back to unterminated, and any
+    // tagged line inside a conflict block keeps a plain newline so the marker
+    // after it starts a fresh line.
+    let sentinel = unterminated_line_sentinel(&[base, branch, parent]);
+    let tagged_eol = format!("{sentinel}\n");
+    fn tag<'a>(text: &'a str, tagged_eol: &str) -> Cow<'a, str> {
+        if text.is_empty() || text.ends_with('\n') {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(format!("{text}{tagged_eol}"))
+        }
     }
+    let untag = |merged: String| match merged.strip_suffix(&tagged_eol) {
+        Some(body) => body.replace(&tagged_eol, "\n"),
+        None => merged.replace(&tagged_eol, "\n"),
+    };
+    let (base, branch, parent) = (
+        tag(base, &tagged_eol),
+        tag(branch, &tagged_eol),
+        tag(parent, &tagged_eol),
+    );
+    match diffy::merge(&base, &branch, &parent) {
+        Ok(clean) => TextMerge::Clean(untag(clean)),
+        Err(conflicted) => TextMerge::Conflicted(untag(conflicted)),
+    }
+}
+
+/// A marker string that occurs in none of `texts`, used by
+/// [`three_way_merge_text`] to tag unterminated last lines.
+fn unterminated_line_sentinel(texts: &[&str]) -> String {
+    let mut sentinel = String::from("\u{1}oak:no-newline-at-eof\u{1}");
+    while texts.iter().any(|text| text.contains(&sentinel)) {
+        sentinel.push('\u{1}');
+    }
+    sentinel
 }
 
 #[cfg(test)]
@@ -204,6 +248,127 @@ mod tests {
                 assert!(c.contains("PARENT"));
             }
             TextMerge::Clean(s) => panic!("expected conflict, got clean:\n{s}"),
+        }
+    }
+
+    /// Asserts `merged` holds exactly one (diff3-style) conflict block whose
+    /// four markers each sit on a line of their own, wrapping `ours`, the
+    /// `base` and `theirs`, and that no other line carries a marker.
+    fn assert_one_well_formed_conflict(merged: &str, ours: &str, base: &str, theirs: &str) {
+        let lines: Vec<&str> = merged.split('\n').collect();
+        let find = |marker: &str| lines.iter().position(|l| *l == marker);
+        let (Some(open), Some(orig), Some(mid), Some(close)) = (
+            find("<<<<<<< ours"),
+            find("||||||| original"),
+            find("======="),
+            find(">>>>>>> theirs"),
+        ) else {
+            panic!("markers must each be on their own line, got:\n{merged:?}");
+        };
+        assert!(
+            open < orig && orig < mid && mid < close,
+            "marker order: {merged:?}"
+        );
+        let section = |from: usize, to: usize| lines[from + 1..to].join("\n");
+        assert_eq!(section(open, orig), ours.trim_end_matches('\n'));
+        assert_eq!(section(orig, mid), base.trim_end_matches('\n'));
+        assert_eq!(section(mid, close), theirs.trim_end_matches('\n'));
+        for (i, line) in lines.iter().enumerate() {
+            if [open, orig, mid, close].contains(&i) {
+                continue;
+            }
+            assert!(
+                !["<<<<<<<", "|||||||", "=======", ">>>>>>>"]
+                    .iter()
+                    .any(|m| line.contains(m)),
+                "line {i} has a marker glued into content: {:?}",
+                &line[line.len().saturating_sub(40)..]
+            );
+        }
+    }
+
+    /// Minified-asset shape (a tailwind build): a short header line, then a
+    /// single huge line with no trailing newline. diffy writes `=======` and
+    /// `>>>>>>>` straight after each side's content, so without a terminator
+    /// they used to land mid-line — invisible to column-0 conflict scanners,
+    /// which then committed the markered file as a clean merge.
+    #[test]
+    fn text_merge_single_long_line_without_trailing_newline_conflicts_on_own_lines() {
+        let css = |tag: &str| format!(".a{{color:red}}{}.z{{margin:0}}", tag.repeat(20_000));
+        let header = "/*! tailwindcss v4 | MIT License | https://tailwindcss.com */\n";
+        let base = format!("{header}{}", css("b"));
+        let ours = format!("{header}{}", css("o"));
+        let theirs = format!("{header}{}", css("t"));
+        match three_way_merge_text(&base, &ours, &theirs) {
+            TextMerge::Conflicted(merged) => {
+                assert!(merged.starts_with(header), "header merges clean");
+                assert_one_well_formed_conflict(&merged, &css("o"), &css("b"), &css("t"));
+            }
+            TextMerge::Clean(_) => panic!("same line edited differently must conflict"),
+        }
+    }
+
+    /// Every trailing-newline combination of (base, ours, theirs) on a
+    /// single-line file whose one line both sides changed: always a
+    /// conflict, always with markers on their own lines.
+    #[test]
+    fn text_merge_single_line_conflict_for_every_trailing_newline_variant() {
+        let long = |c: &str| c.repeat(80_000);
+        for mask in 0..8u8 {
+            let eol = |bit: u8| if mask & bit != 0 { "\n" } else { "" };
+            let base = format!("{}{}", long("b"), eol(1));
+            let ours = format!("{}{}", long("o"), eol(2));
+            let theirs = format!("{}{}", long("t"), eol(4));
+            match three_way_merge_text(&base, &ours, &theirs) {
+                TextMerge::Conflicted(merged) => {
+                    assert_one_well_formed_conflict(&merged, &ours, &base, &theirs);
+                    assert!(merged.ends_with(">>>>>>> theirs\n"), "mask {mask}");
+                }
+                TextMerge::Clean(_) => panic!("mask {mask}: expected a conflict"),
+            }
+        }
+    }
+
+    /// A conflict in the middle of a file whose (unchanged) last line has no
+    /// terminator: markers on their own lines, and the merged file still
+    /// ends without a newline.
+    #[test]
+    fn text_merge_conflict_keeps_unterminated_unchanged_tail() {
+        let base = "head\nmid\ntail";
+        let ours = "head\nOURS\ntail";
+        let theirs = "head\nTHEIRS\ntail";
+        match three_way_merge_text(base, ours, theirs) {
+            TextMerge::Conflicted(merged) => {
+                assert_eq!(
+                    merged,
+                    "head\n<<<<<<< ours\nOURS\n||||||| original\nmid\n=======\nTHEIRS\n>>>>>>> theirs\ntail"
+                );
+            }
+            TextMerge::Clean(s) => panic!("expected conflict, got clean:\n{s}"),
+        }
+    }
+
+    /// Clean merges must keep a missing trailing newline exactly as the
+    /// winning side had it — the newline handling must not add or drop one.
+    #[test]
+    fn text_merge_clean_preserves_missing_trailing_newline() {
+        let cases = [
+            // ours edits the top, the unterminated tail is untouched.
+            ("a\nb", "A\nb", "a\nb", "A\nb"),
+            // theirs edits the unterminated last line, ours the first.
+            ("a\nb\nc", "A\nb\nc", "a\nb\nC", "A\nb\nC"),
+            // theirs adds the trailing newline; ours edits elsewhere.
+            ("a\nb\nc", "A\nb\nc", "a\nb\nc\n", "A\nb\nc\n"),
+            // ours drops the trailing newline; theirs edits elsewhere.
+            ("a\nb\nc\n", "a\nb\nc", "A\nb\nc\n", "A\nb\nc"),
+            // both sides make the same single-line edit.
+            ("x", "y", "y", "y"),
+        ];
+        for (base, ours, theirs, want) in cases {
+            match three_way_merge_text(base, ours, theirs) {
+                TextMerge::Clean(merged) => assert_eq!(merged, want, "{base:?}"),
+                TextMerge::Conflicted(c) => panic!("{base:?}: expected clean, got:\n{c}"),
+            }
         }
     }
 

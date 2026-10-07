@@ -286,11 +286,11 @@ async fn run_once(
 }
 
 /// Resolution of the per-path conflicts a manifest-level 3-way merge emitted,
-/// using the CLI's policy: text conflicts get diffy conflict markers (and only
-/// count as conflicts when markers actually survive — non-overlapping edits
-/// merge clean), binary conflicts keep the branch version, modify/delete keeps
-/// the surviving side. Shared by `oak merge` and `oak pull`'s sync phase so
-/// the two can't drift.
+/// using the CLI's policy: text conflicts get conflict markers (and only count
+/// as conflicts when the line-level merge actually conflicts — non-overlapping
+/// edits merge clean), binary conflicts keep the branch version, modify/delete
+/// keeps the surviving side. Shared by `oak merge` and `oak pull`'s sync phase
+/// so the two can't drift.
 pub(crate) struct ConflictResolution {
     pub entries: Vec<ManifestEntry>,
     pub conflict_paths: Vec<String>,
@@ -363,16 +363,18 @@ pub(crate) fn resolve_conflicts_with_markers(
                             create_conflict_content(&base_text, &bt, &pt, branch_name, parent_name);
                         // Both sides editing the same file only means the
                         // manifest hashes diverge — NOT that the edits collide.
-                        // diffy reconciles non-overlapping hunks cleanly (no
-                        // markers); only flag a conflict when markers survive.
-                        let had_conflict = content_has_conflict_markers(&merged);
-                        let blob_hash = repo.put_blob(merged.into_bytes())?;
+                        // Non-overlapping hunks merge cleanly; only the merge's
+                        // own conflict verdict makes this a conflict. (Scanning
+                        // the output for markers instead once missed markers
+                        // glued onto an unterminated last line, and the sync
+                        // committed the markered file as clean.)
+                        let blob_hash = repo.put_blob(merged.content.into_bytes())?;
                         entries.push(ManifestEntry {
                             path: path.clone(),
                             blob_hash,
                             mode: be.mode,
                         });
-                        if had_conflict {
+                        if merged.conflicted {
                             conflict_paths.push(path);
                         }
                     }
@@ -463,41 +465,64 @@ async fn push_branch_for_merge(
     .await
 }
 
+/// Output of [`create_conflict_content`].
+pub(crate) struct MergedText {
+    /// The whole merged file: clean, or with conflict markers around the
+    /// diverging hunks.
+    pub content: String,
+    /// Whether the 3-way merge conflicted. This is the merge's own verdict —
+    /// never re-derive it by scanning `content` for markers: a clean merge of
+    /// a file that legitimately contains marker lines is still clean.
+    pub conflicted: bool,
+}
+
 /// 3-way line merge of `branch_text` and `parent_text` against the common
 /// ancestor `base_text`. Non-conflicting hunks come through clean; only the
-/// diverging regions get wrapped in standard conflict markers labelled with
-/// the branch names.
+/// diverging regions get wrapped in standard conflict markers (each on a
+/// line of its own) labelled with the branch names.
 ///
-/// Returns the merged content whether or not it conflicted. Callers must NOT
-/// assume the result is conflicted just because both sides touched the file:
-/// diverging manifest hashes only mean both edited it, and diffy reconciles
-/// non-overlapping edits into clean, marker-free output. Use
-/// [`content_has_conflict_markers`] on the result to decide whether the path
-/// is actually a conflict.
+/// Callers must NOT assume the result is conflicted just because both sides
+/// touched the file: diverging manifest hashes only mean both edited it, and
+/// non-overlapping edits merge into clean, marker-free output. Use
+/// [`MergedText::conflicted`] to decide whether the path is a conflict.
 pub(crate) fn create_conflict_content(
     base_text: &str,
     branch_text: &str,
     parent_text: &str,
     branch_name: &str,
     parent_name: &str,
-) -> String {
-    let merged = match diffy::merge(base_text, branch_text, parent_text) {
-        Ok(clean) => clean,
-        Err(conflicted) => conflicted,
+) -> MergedText {
+    let conflicted = match oak_core::three_way_merge_text(base_text, branch_text, parent_text) {
+        oak_core::TextMerge::Clean(content) => {
+            return MergedText {
+                content,
+                conflicted: false,
+            }
+        }
+        oak_core::TextMerge::Conflicted(content) => content,
     };
     // diffy hardcodes the marker labels "ours" / "theirs" (and "original"
-    // for the diff3 conflict style; we use the default Merge style which
-    // omits it). Rewrite to the actual branch names so the user can tell
-    // which side is which.
-    merged
-        .replace(
-            &format!("{OURS_MARKER} ours"),
-            &format!("{OURS_MARKER} {branch_name}"),
-        )
-        .replace(
-            &format!("{THEIRS_MARKER} theirs"),
-            &format!("{THEIRS_MARKER} {parent_name}"),
-        )
+    // for the base section of its default diff3 conflict style). Rewrite the
+    // side labels to the actual branch names so the user can tell which
+    // side is which.
+    let ours_line = format!("{OURS_MARKER} ours");
+    let theirs_line = format!("{THEIRS_MARKER} theirs");
+    let mut content = String::with_capacity(conflicted.len());
+    for line in conflicted.split_inclusive('\n') {
+        match line.strip_suffix('\n') {
+            Some(marker) if marker == ours_line => {
+                content.push_str(&format!("{OURS_MARKER} {branch_name}\n"));
+            }
+            Some(marker) if marker == theirs_line => {
+                content.push_str(&format!("{THEIRS_MARKER} {parent_name}\n"));
+            }
+            _ => content.push_str(line),
+        }
+    }
+    MergedText {
+        content,
+        conflicted: true,
+    }
 }
 
 // Conflict markers — kept as concat!() of two halves so that this very file
@@ -5077,7 +5102,9 @@ mod tests {
         let ours = "alpha\nour change\nomega\n";
         let theirs = "alpha\ntheir change\nomega\n";
 
-        let out = create_conflict_content(base, ours, theirs, "feature", "main");
+        let merged = create_conflict_content(base, ours, theirs, "feature", "main");
+        assert!(merged.conflicted);
+        let out = merged.content;
 
         // Surrounding unchanged lines stay outside the markers.
         let lines: Vec<&str> = out.lines().collect();
@@ -5115,7 +5142,9 @@ mod tests {
         let base = "alpha\nbeta\ngamma\n";
         let same = "alpha\nbeta changed\ngamma\n";
 
-        let out = create_conflict_content(base, same, same, "feature", "main");
+        let merged = create_conflict_content(base, same, same, "feature", "main");
+        assert!(!merged.conflicted);
+        let out = merged.content;
         assert!(!out.contains(OURS_MARKER), "expected clean merge: {out}");
         assert!(!out.contains(THEIRS_MARKER), "expected clean merge: {out}");
         assert_eq!(out.trim_end(), "alpha\nbeta changed\ngamma");
@@ -5123,8 +5152,8 @@ mod tests {
 
     /// The regression this guards: both sides edit the *same file* but at
     /// distant, non-overlapping lines. diffy reconciles them into one clean
-    /// file with no markers, so `content_has_conflict_markers` is false and the
-    /// merge/sync/mount-pull call sites must NOT report a conflict. Before the
+    /// file with no markers, so `conflicted` is false and the merge/sync/
+    /// mount-pull call sites must NOT report a conflict. Before the
     /// fix, those sites flagged any both-sides-edited file regardless of
     /// overlap.
     #[test]
@@ -5133,15 +5162,94 @@ mod tests {
         let ours = "ALPHA-CHANGED\nbeta\ngamma\ndelta\nepsilon\n";
         let theirs = "alpha\nbeta\ngamma\ndelta\nEPSILON-CHANGED\n";
 
-        let out = create_conflict_content(base, ours, theirs, "feature", "main");
+        let merged = create_conflict_content(base, ours, theirs, "feature", "main");
+        let out = merged.content;
 
         assert!(
-            !content_has_conflict_markers(&out),
+            !merged.conflicted && !content_has_conflict_markers(&out),
             "non-overlapping edits must merge clean, got:\n{out}"
         );
         // Both sides' changes survive in the merged result.
         assert!(out.contains("ALPHA-CHANGED"));
         assert!(out.contains("EPSILON-CHANGED"));
+    }
+
+    /// The `oak pull` regression (tailwind.css, 2026-10-07): a minified file
+    /// whose one long line lacks a trailing newline, edited differently on
+    /// both sides. diffy glued `=======` / `>>>>>>>` onto the unterminated
+    /// line, the column-0 marker scan found only `<<<<<<<`, and the shared
+    /// resolver returned the markered blob as a *clean* merge — which the
+    /// pull sync then auto-committed. It must be reported as a conflict, with
+    /// every marker (relabelled) on a line of its own.
+    #[test]
+    fn resolver_flags_single_long_line_conflict_without_trailing_newline() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let header = "/*! tailwindcss v4.1.0 | MIT License | https://tailwindcss.com */\n";
+        let css = |tag: &str| format!("{header}.a{{x:0}}{}.z{{y:1}}", tag.repeat(40_000));
+        let entry = |content: String| ManifestEntry {
+            path: "assets/tailwind.css".to_string(),
+            blob_hash: repo.put_blob(content.into_bytes()).unwrap(),
+            mode: oak_core::FileMode::Regular,
+        };
+        let base = Manifest::new(vec![entry(css("b"))]);
+        let conflicts = vec![MergeConflict {
+            path: "assets/tailwind.css".to_string(),
+            branch_entry: Some(entry(css("o"))),
+            parent_entry: Some(entry(css("t"))),
+        }];
+
+        let resolution =
+            resolve_conflicts_with_markers(&repo, &base, conflicts, "pin-button", "main").unwrap();
+
+        assert_eq!(resolution.conflict_paths, vec!["assets/tailwind.css"]);
+        assert!(resolution.binary_conflict_paths.is_empty());
+        let blob = repo
+            .get_blob(&resolution.entries[0].blob_hash)
+            .unwrap()
+            .unwrap();
+        let merged = String::from_utf8(blob.content).unwrap();
+        let marker_lines: Vec<&str> = merged
+            .lines()
+            .filter(|l| {
+                [OURS_MARKER, "|||||||", "=======", THEIRS_MARKER]
+                    .iter()
+                    .any(|m| l.contains(m))
+            })
+            .collect();
+        assert_eq!(
+            marker_lines,
+            vec![
+                format!("{OURS_MARKER} pin-button").as_str(),
+                "||||||| original",
+                "=======",
+                format!("{THEIRS_MARKER} main").as_str()
+            ],
+            "markers must be whole lines, not glued onto the CSS"
+        );
+        assert!(content_has_conflict_markers(&merged));
+        assert!(content_has_conflict_marker_delimiter(&merged));
+    }
+
+    /// Conflict-ness comes from the 3-way merge, not from scanning the output:
+    /// a clean merge of a file that legitimately contains column-0 marker
+    /// lines (a conflict fixture, docs about conflicts) is not a conflict, and
+    /// its marker-looking lines are not relabelled.
+    #[test]
+    fn conflict_content_clean_merge_of_marker_fixture_is_not_a_conflict() {
+        let fixture = format!("{OURS_MARKER} ours\nx\n=======\ny\n{THEIRS_MARKER} theirs\n");
+        let base = format!("top\n{fixture}bottom\n");
+        let ours = format!("TOP\n{fixture}bottom\n");
+        let theirs = format!("top\n{fixture}BOTTOM\n");
+
+        let out = create_conflict_content(&base, &ours, &theirs, "feature", "main");
+
+        assert!(
+            !out.conflicted,
+            "non-overlapping edits are clean: {}",
+            out.content
+        );
+        assert_eq!(out.content, format!("TOP\n{fixture}BOTTOM\n"));
     }
 
     /// A real unresolved conflict has both markers at column 0 — flag it.

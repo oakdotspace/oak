@@ -2935,7 +2935,6 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "dialoguer",
- "diffy",
  "dirs",
  "fuser",
  "futures-util",

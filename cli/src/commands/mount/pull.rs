@@ -449,23 +449,20 @@ async fn plan_merge(
                                         parent_name,
                                     );
                                     // Non-overlapping edits to the same file
-                                    // merge cleanly (no markers); only a genuine
-                                    // line-level overlap is a conflict.
-                                    let had_conflict =
-                                        crate::commands::merge::content_has_conflict_markers(
-                                            &merged,
-                                        );
-                                    let blob = Blob::new(merged.clone().into_bytes());
+                                    // merge cleanly; only a genuine line-level
+                                    // overlap (the merge's own verdict) is a
+                                    // conflict.
+                                    let blob = Blob::new(merged.content.clone().into_bytes());
                                     cache.store_blob(&blob)?;
                                     merged_entries.push(ManifestEntry {
                                         path: path.to_string(),
                                         blob_hash: blob.hash,
                                         mode: merged_mode,
                                     });
-                                    if had_conflict {
+                                    if merged.conflicted {
                                         text_conflicts.push((
                                             path.to_string(),
-                                            merged,
+                                            merged.content,
                                             merged_mode,
                                         ));
                                     }

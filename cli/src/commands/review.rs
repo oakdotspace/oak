@@ -7141,7 +7141,7 @@ fn predict_conflicts_with(
                             branch_name,
                             parent_name,
                         );
-                        if crate::commands::merge::content_has_conflict_markers(&merged) {
+                        if merged.conflicted {
                             predicted.push(ConflictFileJson {
                                 path,
                                 conflict_type: "content",
@@ -7150,7 +7150,7 @@ fn predict_conflicts_with(
                             // Clean content merge: this path belongs in the
                             // predicted merged tree with its merged content,
                             // mirroring what `oak merge` would commit.
-                            let content = merged.into_bytes();
+                            let content = merged.content.into_bytes();
                             let blob_hash = oak_core::hash_bytes(&content);
                             // Same one-side-wins rule as the manifest merge:
                             // take the branch's mode when the branch changed
@@ -7263,10 +7263,12 @@ fn conflict_reverts_target(
                 "",
                 "",
             );
-            if crate::commands::merge::content_has_conflict_markers(&merged) {
+            if merged.conflicted {
                 return Ok(None);
             }
-            Ok(Some(merged == branch_text && branch_text != parent_text))
+            Ok(Some(
+                merged.content == branch_text && branch_text != parent_text,
+            ))
         }
     }
 }

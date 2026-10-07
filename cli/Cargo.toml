@@ -58,10 +58,6 @@ dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 # uses it to check the signature on a downloaded release binary against the
 # public key baked into the CLI (RELEASE_PUBKEY in commands/upgrade.rs).
 minisign-verify = "0.2"
-# Line-level 3-way merge. Used by `oak merge` and `oak pull`'s parent-sync
-# phase to produce git-style conflict markers around just the diverging
-# hunks rather than wrapping the entire file.
-diffy = "0.4"
 urlencoding = "2"
 zip.workspace = true
 ratatui.workspace = true
