@@ -8,6 +8,7 @@ use crate::output;
 
 const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
 const OURS_MARKER: &str = crate::commands::merge::OURS_MARKER;
+const BASE_MARKER: &str = crate::commands::merge::BASE_MARKER;
 const SEPARATOR_MARKER: &str = "=======";
 const THEIRS_MARKER: &str = crate::commands::merge::THEIRS_MARKER;
 
@@ -55,6 +56,11 @@ struct ConflictPathJson {
     recorded: bool,
     exists: bool,
     has_conflict_markers: bool,
+    /// Any column-0 `<<<<<<<`, `|||||||`, `=======` or `>>>>>>>` line — what
+    /// `oak pull --continue` / `oak merge --continue` refuse to commit. Can be
+    /// true while `has_conflict_markers` is false (e.g. a stray separator or a
+    /// leftover diff3 base section).
+    has_marker_lines: bool,
     resolution_state: String,
     can_take: bool,
 }
@@ -243,12 +249,15 @@ fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<
 
     fs::write(&file_path, &resolved_content)?;
     warn_if_unbalanced_delimiters(&rel, &resolved_content);
+    warn_if_marker_lines_remain(&rel, &resolved_content);
 
+    // A path still counts while `--continue` would refuse it, not only while
+    // it has a takeable block.
     let remaining_snapshot = checkout_snapshot(cwd)?;
     let remaining_conflict_paths: Vec<String> = remaining_snapshot
         .conflicts
         .iter()
-        .filter(|conflict| conflict.has_conflict_markers)
+        .filter(|conflict| conflict.has_conflict_markers || conflict.has_marker_lines)
         .map(|conflict| conflict.path.clone())
         .collect();
     let recommended_next_commands = if remaining_conflict_paths.is_empty() {
@@ -500,11 +509,15 @@ fn conflict_facts(root: &Path, paths: &[String], recorded: bool) -> Vec<Conflict
             let has_conflict_markers = content
                 .as_deref()
                 .is_some_and(crate::commands::merge::content_has_conflict_markers);
+            let has_marker_lines = content
+                .as_deref()
+                .is_some_and(crate::commands::merge::content_has_conflict_marker_delimiter);
             ConflictPathJson {
                 path: path.clone(),
                 recorded,
                 exists,
                 has_conflict_markers,
+                has_marker_lines,
                 resolution_state: if has_conflict_markers {
                     "unresolved".to_string()
                 } else if exists {
@@ -519,13 +532,26 @@ fn conflict_facts(root: &Path, paths: &[String], recorded: bool) -> Vec<Conflict
 }
 
 fn take_side_from_markers(content: &str, side: TakeSide) -> Option<String> {
-    take_side_from_markers_with_markers(content, side, OURS_MARKER, SEPARATOR_MARKER, THEIRS_MARKER)
+    take_side_from_markers_with_markers(
+        content,
+        side,
+        OURS_MARKER,
+        BASE_MARKER,
+        SEPARATOR_MARKER,
+        THEIRS_MARKER,
+    )
 }
 
+/// Keep one side of every conflict block. Blocks may be two-way
+/// (`<<<<<<<` / `=======` / `>>>>>>>`) or diff3 — diffy's default, which adds
+/// a `|||||||` base section before the separator. The base section belongs to
+/// neither side and is always dropped. Any marker that could be read as more
+/// than one block boundary makes the whole file malformed (`None`).
 fn take_side_from_markers_with_markers(
     content: &str,
     side: TakeSide,
     ours_marker: &str,
+    base_marker: &str,
     separator_marker: &str,
     theirs_marker: &str,
 ) -> Option<String> {
@@ -533,6 +559,7 @@ fn take_side_from_markers_with_markers(
         Normal,
         Ours,
         SkipOurs,
+        Base,
         Theirs,
         SkipTheirs,
     }
@@ -555,6 +582,7 @@ fn take_side_from_markers_with_markers(
             (State::Normal, _)
                 if closed_block
                     && (line.starts_with(theirs_marker)
+                        || line.starts_with(base_marker)
                         || is_separator_line(line, separator_marker)) =>
             {
                 return None;
@@ -563,16 +591,35 @@ fn take_side_from_markers_with_markers(
             (State::Ours, TakeSide::Ours) if is_separator_line(line, separator_marker) => {
                 state = State::SkipTheirs;
             }
+            (State::Ours, TakeSide::Ours) | (State::SkipOurs, TakeSide::Theirs)
+                if line.starts_with(base_marker) =>
+            {
+                state = State::Base;
+            }
             (State::Ours, TakeSide::Ours) => out.push_str(line),
             (State::SkipOurs, TakeSide::Theirs) if is_separator_line(line, separator_marker) => {
                 state = State::Theirs;
             }
             (State::SkipOurs, TakeSide::Theirs) => {}
+            (State::Base, _) if is_separator_line(line, separator_marker) => {
+                state = match side {
+                    TakeSide::Ours => State::SkipTheirs,
+                    TakeSide::Theirs => State::Theirs,
+                };
+            }
+            (State::Base, _)
+                if line.starts_with(base_marker) || line.starts_with(theirs_marker) =>
+            {
+                return None;
+            }
+            (State::Base, _) => {}
             (State::Theirs, TakeSide::Theirs) if line.starts_with(theirs_marker) => {
                 closed_block = true;
                 state = State::Normal;
             }
-            (State::Theirs, TakeSide::Theirs) if is_separator_line(line, separator_marker) => {
+            (State::Theirs, TakeSide::Theirs)
+                if line.starts_with(base_marker) || is_separator_line(line, separator_marker) =>
+            {
                 return None;
             }
             (State::Theirs, TakeSide::Theirs) => out.push_str(line),
@@ -580,7 +627,9 @@ fn take_side_from_markers_with_markers(
                 closed_block = true;
                 state = State::Normal;
             }
-            (State::SkipTheirs, TakeSide::Ours) if is_separator_line(line, separator_marker) => {
+            (State::SkipTheirs, TakeSide::Ours)
+                if line.starts_with(base_marker) || is_separator_line(line, separator_marker) =>
+            {
                 return None;
             }
             (State::SkipTheirs, TakeSide::Ours) => {}
@@ -683,6 +732,9 @@ fn print_show_human(snapshot: &ConflictSnapshot, context: &str) {
                 "    conflict markers: {}",
                 yes_no(conflict.has_conflict_markers)
             ));
+            if conflict.has_marker_lines && !conflict.has_conflict_markers {
+                output::print_line("    stray marker lines: yes (--continue will refuse)");
+            }
             output::print_line(&format!("    can take: {}", yes_no(conflict.can_take)));
         }
     }
@@ -719,6 +771,16 @@ fn warn_if_unbalanced_delimiters(path: &str, content: &str) {
     ));
 }
 
+/// `take` only rewrites the blocks it can parse, so marker lines outside them
+/// (or nested inside a kept side) survive and would block `--continue`.
+fn warn_if_marker_lines_remain(path: &str, content: &str) {
+    if crate::commands::merge::content_has_conflict_marker_delimiter(content) {
+        output::warning(&format!(
+            "'{path}' still has column-0 conflict marker lines after take; remove them before continuing"
+        ));
+    }
+}
+
 fn unbalanced_delimiter_pairs(content: &str) -> Vec<(char, char, usize, usize)> {
     const PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
     PAIRS
@@ -733,7 +795,7 @@ fn unbalanced_delimiter_pairs(content: &str) -> Vec<(char, char, usize, usize)> 
 
 #[cfg(test)]
 mod tests {
-    use super::{take_side_from_markers, unbalanced_delimiter_pairs, TakeSide};
+    use super::{take_side_from_markers, unbalanced_delimiter_pairs, TakeSide, BASE_MARKER};
 
     #[test]
     fn takes_ours_from_multiple_marker_blocks() {
@@ -759,6 +821,139 @@ mod tests {
             "<<<<<<< ours\nours\n=======\n>>>>>>> weird content\nmore theirs\n>>>>>>> main\n";
         assert!(take_side_from_markers(input, TakeSide::Ours).is_none());
         assert!(take_side_from_markers(input, TakeSide::Theirs).is_none());
+    }
+
+    /// diffy's default conflict style is diff3, so every block the CLI
+    /// writes carries a `||||||| original` base section. Neither side may
+    /// keep the base marker or the base lines.
+    #[test]
+    fn takes_each_side_from_diff3_block_dropping_base_section() {
+        let input =
+            "a\n<<<<<<< feature\nours\n||||||| original\nbase\n=======\ntheirs\n>>>>>>> main\nb\n";
+        assert_eq!(
+            take_side_from_markers(input, TakeSide::Ours).unwrap(),
+            "a\nours\nb\n"
+        );
+        assert_eq!(
+            take_side_from_markers(input, TakeSide::Theirs).unwrap(),
+            "a\ntheirs\nb\n"
+        );
+    }
+
+    #[test]
+    fn takes_each_side_from_multiple_diff3_blocks() {
+        let input = concat!(
+            "a\n",
+            "<<<<<<< feature\nours1\nours1b\n||||||| original\nbase1\nbase1b\n=======\ntheirs1\n>>>>>>> main\n",
+            "b\n",
+            "<<<<<<< feature\nours2\n||||||| original\nbase2\n=======\ntheirs2\ntheirs2b\n>>>>>>> main\n",
+            "c\n",
+        );
+        assert_eq!(
+            take_side_from_markers(input, TakeSide::Ours).unwrap(),
+            "a\nours1\nours1b\nb\nours2\nc\n"
+        );
+        assert_eq!(
+            take_side_from_markers(input, TakeSide::Theirs).unwrap(),
+            "a\ntheirs1\nb\ntheirs2\ntheirs2b\nc\n"
+        );
+    }
+
+    #[test]
+    fn takes_each_side_from_crlf_diff3_block() {
+        let input = "a\r\n<<<<<<< feature\r\nours\r\n||||||| original\r\nbase\r\n=======\r\ntheirs\r\n>>>>>>> main\r\nb\r\n";
+        assert_eq!(
+            take_side_from_markers(input, TakeSide::Ours).unwrap(),
+            "a\r\nours\r\nb\r\n"
+        );
+        assert_eq!(
+            take_side_from_markers(input, TakeSide::Theirs).unwrap(),
+            "a\r\ntheirs\r\nb\r\n"
+        );
+    }
+
+    /// Both sides added lines where the base had none: diffy still writes
+    /// the base marker, followed directly by the separator.
+    #[test]
+    fn takes_each_side_from_diff3_block_with_empty_base_section() {
+        let input =
+            "a\n<<<<<<< feature\nours\n||||||| original\n=======\ntheirs\n>>>>>>> main\nb\n";
+        assert_eq!(
+            take_side_from_markers(input, TakeSide::Ours).unwrap(),
+            "a\nours\nb\n"
+        );
+        assert_eq!(
+            take_side_from_markers(input, TakeSide::Theirs).unwrap(),
+            "a\ntheirs\nb\n"
+        );
+    }
+
+    #[test]
+    fn takes_each_side_from_mixed_diff3_and_two_way_blocks() {
+        let input = concat!(
+            "<<<<<<< feature\nours1\n||||||| original\nbase1\n=======\ntheirs1\n>>>>>>> main\n",
+            "mid\n",
+            "<<<<<<< feature\nours2\n=======\ntheirs2\n>>>>>>> main\n",
+        );
+        assert_eq!(
+            take_side_from_markers(input, TakeSide::Ours).unwrap(),
+            "ours1\nmid\nours2\n"
+        );
+        assert_eq!(
+            take_side_from_markers(input, TakeSide::Theirs).unwrap(),
+            "theirs1\nmid\ntheirs2\n"
+        );
+    }
+
+    /// End to end against the merge that actually writes conflict files:
+    /// taking a side of a fully conflicting edit restores that side's text.
+    #[test]
+    fn takes_each_side_from_real_conflict_content() {
+        let base = "head\nshared\nline\ntail\n";
+        let ours = "head\nours edit\ntail\n";
+        let theirs = "head\ntheirs edit\nmore theirs\ntail\n";
+        let merged =
+            crate::commands::merge::create_conflict_content(base, ours, theirs, "feature", "main");
+        assert!(merged.conflicted, "{}", merged.content);
+        assert!(
+            merged.content.lines().any(|l| l.starts_with(BASE_MARKER)),
+            "expected a diff3 base section:\n{}",
+            merged.content
+        );
+        assert_eq!(
+            take_side_from_markers(&merged.content, TakeSide::Ours).unwrap(),
+            ours
+        );
+        assert_eq!(
+            take_side_from_markers(&merged.content, TakeSide::Theirs).unwrap(),
+            theirs
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_place_base_markers() {
+        let malformed = [
+            // A second base marker inside the base section.
+            "<<<<<<< feature\nours\n||||||| original\nbase\n||||||| again\n=======\ntheirs\n>>>>>>> main\n",
+            // A base marker inside the theirs section.
+            "<<<<<<< feature\nours\n=======\ntheirs\n||||||| original\nbase\n>>>>>>> main\n",
+            // A base marker in plain content after a closed block.
+            "<<<<<<< feature\nours\n||||||| original\nbase\n=======\ntheirs\n>>>>>>> main\n||||||| original\n",
+            // A block closed from the base section, with no separator.
+            "<<<<<<< feature\nours\n||||||| original\nbase\n>>>>>>> main\nafter\n",
+            // A file that ends inside the base section.
+            "<<<<<<< feature\nours\n||||||| original\nbase\n",
+        ];
+        for input in malformed {
+            assert!(
+                take_side_from_markers(input, TakeSide::Ours).is_none(),
+                "ours should be rejected:\n{input}"
+            );
+            assert!(
+                take_side_from_markers(input, TakeSide::Theirs).is_none(),
+                "theirs should be rejected:\n{input}"
+            );
+        }
     }
 
     #[test]

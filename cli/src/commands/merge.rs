@@ -529,6 +529,9 @@ pub(crate) fn create_conflict_content(
 // (which contains the find_conflict_markers scanner below) doesn't trip its
 // own naive substring check. The compiler still folds these to constants.
 pub(crate) const OURS_MARKER: &str = concat!("<<<<", "<<<");
+/// Opens the base section of a diff3-style block (diffy's default style):
+/// `<<<<<<< ours` / `||||||| original` / `=======` / `>>>>>>> theirs`.
+pub(crate) const BASE_MARKER: &str = concat!("||||", "|||");
 pub(crate) const THEIRS_MARKER: &str = concat!(">>>>", ">>>");
 
 /// Find the LCA manifest between two branches by walking commit parent chains.
@@ -1978,11 +1981,12 @@ pub(crate) fn content_has_conflict_markers(content: &str) -> bool {
 /// True if `content` contains any conflict marker delimiter at column 0.
 ///
 /// Continue paths use this stricter predicate so a hand-edited file with a
-/// stray `<<<<<<<`, `=======`, or `>>>>>>>` line cannot be committed as a
-/// supposedly resolved conflict.
+/// stray `<<<<<<<`, `|||||||` (diff3 base), `=======`, or `>>>>>>>` line
+/// cannot be committed as a supposedly resolved conflict.
 pub(crate) fn content_has_conflict_marker_delimiter(content: &str) -> bool {
     content.lines().any(|line| {
         line.starts_with(OURS_MARKER)
+            || line.starts_with(BASE_MARKER)
             || line.starts_with("=======")
             || line.starts_with(THEIRS_MARKER)
     })
@@ -5297,6 +5301,29 @@ mod tests {
         assert!(!content_has_conflict_marker_delimiter(&format!(
             "    {OURS_MARKER} in a string\n    =======\n    {THEIRS_MARKER} in a string\n"
         )));
+    }
+
+    /// A diff3 base section left behind by a bad resolution (the old
+    /// `oak conflict take --ours` kept `||||||| original` and the base lines)
+    /// carries no `<<<<<<<` / `=======` / `>>>>>>>`, so the continue gate
+    /// must recognise the base marker on its own.
+    #[test]
+    fn conflict_marker_delimiters_detect_leftover_diff3_base_section() {
+        assert!(content_has_conflict_marker_delimiter(&format!(
+            "ours\n{BASE_MARKER} original\nbase\n"
+        )));
+        assert!(content_has_conflict_marker_delimiter(&format!(
+            "ours\r\n{BASE_MARKER} original\r\nbase\r\n"
+        )));
+        assert!(content_has_conflict_marker_delimiter(&format!(
+            "ours\n{BASE_MARKER}\n"
+        )));
+        assert!(!content_has_conflict_marker_delimiter(&format!(
+            "    {BASE_MARKER} in a string\n"
+        )));
+        assert!(!content_has_conflict_marker_delimiter(
+            "| a | b |\n|---|---|\n"
+        ));
     }
 
     /// `prune_merged_branches` removes exactly the branches whose tips main's

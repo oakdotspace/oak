@@ -813,6 +813,56 @@ fn conflict_show_human_succeeds_without_json() {
 }
 
 #[test]
+fn conflict_show_flags_stray_marker_lines_that_block_continue() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    write_sync_conflict_fixture(dir);
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "before\nours\n||||||| original\nbase\nafter\n",
+    )
+    .unwrap();
+
+    let json = json_stdout(&oak(dir, &["conflict", "show", "--json"]));
+    assert_eq!(json["conflicts"][0]["has_conflict_markers"], false);
+    assert_eq!(json["conflicts"][0]["has_marker_lines"], true);
+    assert_eq!(json["conflicts"][0]["can_take"], false);
+
+    let text = stdout(&oak(dir, &["conflict", "show"]));
+    assert!(text.contains("stray marker lines: yes"), "{text}");
+}
+
+#[test]
+fn conflict_take_warns_when_marker_lines_survive() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    write_sync_conflict_fixture(dir);
+    // The `<<<<<<<` nested inside the kept side is not a block boundary for
+    // take, so it is kept verbatim — and would block `--continue`.
+    std::fs::write(
+        dir.join("tracked.txt"),
+        "before\n<<<<<<< tester-branch\nours\n<<<<<<< nested\n=======\ntheirs\n>>>>>>> main\nafter\n",
+    )
+    .unwrap();
+
+    let out = oak(
+        dir,
+        &["conflict", "take", "tracked.txt", "--ours", "--json"],
+    );
+    let json = json_stdout(&out);
+    assert!(
+        stderr(&out).contains("still has column-0 conflict marker lines"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(json["remaining_conflict_count"], 1, "{json}");
+    assert_eq!(
+        json["recommended_next_commands"][0], "oak conflict show --json",
+        "{json}"
+    );
+}
+
+#[test]
 fn conflict_take_warns_on_unbalanced_delimiters() {
     let temp = fixture_repo();
     let dir = temp.path();

@@ -142,8 +142,9 @@ pub fn three_way_merge_manifests(
 /// `Clean` means diffy reconciled both sides with no overlapping hunks — the
 /// string is the fully merged file, safe to store as-is. `Conflicted` means at
 /// least one region diverged; the string still contains the *whole* file but
-/// with standard `<<<<<<< / ======= / >>>>>>>` markers around the diverging
-/// hunks, so a human (or the web resolver) can pick the right content.
+/// with diff3-style `<<<<<<< / ||||||| original / ======= / >>>>>>>` markers
+/// around the diverging hunks (the `|||||||` section is the base), so a human
+/// (or the web resolver) can pick the right content.
 #[derive(Debug, Clone)]
 pub enum TextMerge {
     Clean(String),
@@ -195,7 +196,11 @@ pub fn three_way_merge_text(base: &str, branch: &str, parent: &str) -> TextMerge
         tag(branch, &tagged_eol),
         tag(parent, &tagged_eol),
     );
-    match diffy::merge(&base, &branch, &parent) {
+    // diff3 is diffy's default; pin it anyway. Conflict files already on disk
+    // use it, and `oak conflict take` / the `--continue` gates parse it.
+    let mut options = diffy::MergeOptions::new();
+    options.set_conflict_style(diffy::ConflictStyle::Diff3);
+    match options.merge(&base, &branch, &parent) {
         Ok(clean) => TextMerge::Clean(untag(clean)),
         Err(conflicted) => TextMerge::Conflicted(untag(conflicted)),
     }
@@ -247,6 +252,23 @@ mod tests {
                 assert!(c.contains("BRANCH"));
                 assert!(c.contains("PARENT"));
             }
+            TextMerge::Clean(s) => panic!("expected conflict, got clean:\n{s}"),
+        }
+    }
+
+    /// Conflicts are diff3-style, and the base section is written even when
+    /// it is empty (both sides inserted at the same spot) — `oak conflict
+    /// take` relies on that shape.
+    #[test]
+    fn text_merge_conflict_is_diff3_with_empty_base_section() {
+        let base = "a\nz\n";
+        let branch = "a\nBRANCH\nz\n";
+        let parent = "a\nPARENT\nz\n";
+        match three_way_merge_text(base, branch, parent) {
+            TextMerge::Conflicted(c) => assert_eq!(
+                c,
+                "a\n<<<<<<< ours\nBRANCH\n||||||| original\n=======\nPARENT\n>>>>>>> theirs\nz\n"
+            ),
             TextMerge::Clean(s) => panic!("expected conflict, got clean:\n{s}"),
         }
     }

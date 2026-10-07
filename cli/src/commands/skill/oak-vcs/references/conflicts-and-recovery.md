@@ -34,6 +34,12 @@ oak merge --abort      # or: oak pull --abort
 `--ours` is always the current branch's side; `--theirs` is the
 parent/remote side.
 
+Blocks are diff3-style: `<<<<<<< <branch>`, ours, `||||||| original`, the
+common base, `=======`, theirs, `>>>>>>> <parent>`. When editing by hand,
+delete the base section along with the markers. Any column-0 marker line
+left behind shows as `has_marker_lines: true` in `oak conflict show --json`,
+and `--continue` refuses it.
+
 ## Discarding and restoring work
 
 ```bash

@@ -502,6 +502,93 @@ async fn pull_parent_conflict_on_unterminated_long_line_pauses_instead_of_commit
     assert_eq!(branch_head(&b, &b_branch), b_head);
 }
 
+/// Pull conflicts are written diff3-style (`||||||| original` plus the base
+/// lines). `oak conflict take --ours` used to keep that base section, and the
+/// `oak pull --continue` gate didn't know `|||||||`, so the "resolved" file
+/// was committed with the base lines inside it. The gate must refuse a
+/// leftover base section, and taking a side must yield exactly that side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_conflict_take_ours_drops_diff3_base_and_continue_rejects_leftover_base() {
+    let fx = published_checkout("pull-diff3-take").await;
+    let root = fx.a.parent().unwrap();
+    ok(
+        oak(
+            &fx.home,
+            root,
+            &["clone", "oak/pull-diff3-take", "b", "-r", &fx.base],
+        ),
+        "clone",
+    );
+    let b = root.join("b");
+    let b_branch = current_branch(&b);
+    std::fs::write(b.join("f.txt"), "ours\n").unwrap();
+    ok(oak(&fx.home, &b, &["commit"]), "commit b");
+
+    std::fs::write(fx.a.join("f.txt"), "theirs\n").unwrap();
+    ok(oak(&fx.home, &fx.a, &["commit"]), "commit a");
+    ok(oak(&fx.home, &fx.a, &["push", "--json"]), "push a");
+    // Hydrate A's (= serve "main") new content locally; see the note on
+    // `pull_json_parent_conflict_prints_receipt_then_exits_5`.
+    ok(oak(&fx.home, &b, &["switch", &fx.a_branch]), "switch a");
+    ok(oak(&fx.home, &b, &["pull", "--branch-only"]), "hydrate a");
+    ok(oak(&fx.home, &b, &["switch", &b_branch]), "switch back");
+    let b_head = branch_head(&b, &b_branch);
+
+    let output = oak(&fx.home, &b, &["pull"]);
+    assert_eq!(output.status.code(), Some(5), "stderr={}", stderr(&output));
+    let conflicted = std::fs::read_to_string(b.join("f.txt")).unwrap();
+    assert_eq!(
+        conflicted,
+        format!(
+            "<<<<<<< {b_branch}\nours\n||||||| original\nbase\n=======\ntheirs\n>>>>>>> main\n"
+        )
+    );
+
+    // What the old `take --ours` wrote: no `<<<<<<<` / `>>>>>>>`, so the
+    // balanced-marker view calls it resolved, but `--continue` must not.
+    std::fs::write(b.join("f.txt"), "ours\n||||||| original\nbase\n").unwrap();
+    let show = one_json_document(&ok(
+        oak(&fx.home, &b, &["conflict", "show", "--json"]),
+        "conflict show",
+    ));
+    assert_eq!(
+        show["conflicts"][0]["has_conflict_markers"], false,
+        "{show}"
+    );
+    assert_eq!(show["conflicts"][0]["has_marker_lines"], true, "{show}");
+    let output = oak(&fx.home, &b, &["pull", "--continue"]);
+    assert!(!output.status.success(), "stderr={}", stderr(&output));
+    assert!(
+        stderr(&output).contains("still have conflict markers"),
+        "stderr={}",
+        stderr(&output)
+    );
+    assert_eq!(branch_head(&b, &b_branch), b_head);
+
+    std::fs::write(b.join("f.txt"), &conflicted).unwrap();
+    let take = one_json_document(&ok(
+        oak(
+            &fx.home,
+            &b,
+            &["conflict", "take", "f.txt", "--ours", "--json"],
+        ),
+        "conflict take",
+    ));
+    assert_eq!(std::fs::read_to_string(b.join("f.txt")).unwrap(), "ours\n");
+    assert_eq!(take["remaining_conflict_count"], 0, "{take}");
+    assert_eq!(
+        take["recommended_next_commands"][0], "oak pull --continue",
+        "{take}"
+    );
+
+    ok(
+        oak(&fx.home, &b, &["pull", "--continue"]),
+        "pull --continue",
+    );
+    assert_ne!(branch_head(&b, &b_branch), b_head);
+    assert_eq!(std::fs::read_to_string(b.join("f.txt")).unwrap(), "ours\n");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desc_append_extends_verified_description_with_blank_line() {
     let fx = published_checkout("desc-append").await;
