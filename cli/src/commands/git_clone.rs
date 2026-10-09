@@ -92,8 +92,11 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     //    inline rather than calling `init::run` so we don't trigger the
     //    interactive `.oakignore` prompt — the user just answered an
     //    interactive `git clone` and another prompt mid-flow is jarring.
+    // The destination was empty before `git clone`, so any `.oak/` here came
+    // from the git tree itself, e.g. a tracked `.oak/workflows`. Apply the
+    // same rule as `oak init` instead of refusing every such repository.
     let oak_dir = full_dest.join(".oak");
-    if oak_dir.exists() {
+    if crate::commands::init::oak_dir_holds_repository(&oak_dir) {
         return Err(OakError::RepoAlreadyExists);
     }
     fs::create_dir_all(&oak_dir)?;
@@ -487,6 +490,80 @@ fn git_file_mode_to_oak(mode: gix::objs::tree::EntryMode) -> Option<FileMode> {
 mod tests {
     use super::*;
     use gix::objs::tree::EntryKind;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Oak Test",
+                "-c",
+                "user.email=test@oak.invalid",
+            ])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn clone_imports_a_git_repo_that_tracks_oak_workflows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir_all(source.join(".oak/workflows")).unwrap();
+        fs::write(source.join(".oak/workflows/ci.yml"), "on: [push]\n").unwrap();
+        fs::write(source.join("README.md"), "hello\n").unwrap();
+        git(tmp.path(), &["init", "-q", source.to_str().unwrap()]);
+        git(&source, &["add", "-A"]);
+        git(&source, &["commit", "-q", "-m", "tracks .oak/workflows"]);
+
+        let dest = tmp.path().join("dest");
+        run(source.to_str().unwrap(), Some(dest.clone()), tmp.path())
+            .expect("a tracked .oak/workflows is not an existing repository");
+
+        assert_eq!(
+            fs::read_to_string(dest.join(".oak/workflows/ci.yml")).unwrap(),
+            "on: [push]\n"
+        );
+        let repo = SqliteRepository::open(&dest.join(".oak/oak.db")).unwrap();
+        let tip = repo
+            .get_branch_head("main")
+            .unwrap()
+            .expect("imported main");
+        let commit = repo.get_commit(&tip).unwrap().expect("tip commit");
+        let manifest = repo
+            .get_manifest(&commit.manifest_hash)
+            .unwrap()
+            .expect("tip manifest");
+        let mut paths: Vec<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, [".oak/workflows/ci.yml", "README.md"]);
+    }
+
+    #[test]
+    fn clone_still_refuses_a_tracked_oak_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir_all(source.join(".oak")).unwrap();
+        fs::write(source.join(".oak/oak.db"), "not a real database").unwrap();
+        git(tmp.path(), &["init", "-q", source.to_str().unwrap()]);
+        git(&source, &["add", "-A"]);
+        git(&source, &["commit", "-q", "-m", "tracks a database"]);
+
+        let error = run(
+            source.to_str().unwrap(),
+            Some(tmp.path().join("dest")),
+            tmp.path(),
+        )
+        .expect_err("a tracked .oak/oak.db must not be adopted as a repository");
+        assert!(matches!(error, OakError::RepoAlreadyExists), "{error}");
+    }
 
     #[test]
     fn git_file_mode_to_oak_preserves_file_modes() {

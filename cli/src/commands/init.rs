@@ -8,6 +8,19 @@ use oak_core::{Repository, SqliteRepository};
 
 use crate::output;
 
+/// Whether `oak_dir` already holds a repository that must not be overwritten.
+///
+/// A `.oak/` without its database is an incomplete repository, or just tracked
+/// content such as `.oak/workflows` or `.oak/attributes`, so it may be
+/// completed in place. A database or an interrupted clone means there is
+/// already something to keep, and a `.oak` that isn't a directory can't hold
+/// one.
+pub(crate) fn oak_dir_holds_repository(oak_dir: &Path) -> bool {
+    oak_dir.join("oak.db").exists()
+        || oak_dir.join("CLONE_IN_PROGRESS").exists()
+        || (oak_dir.exists() && !oak_dir.is_dir())
+}
+
 /// Initialize a new local-only Oak repository.
 ///
 /// `interactive` controls the optional setup prompts (git-history import,
@@ -26,14 +39,7 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
             path.display()
         )));
     }
-    // A `.oak/` without its database is an incomplete repository (possibly
-    // holding tracked `.oak/workflows` or `.oak/attributes`), so init may
-    // complete it in place. A database or an interrupted clone means there
-    // is already something to keep.
-    if oak_dir.join("oak.db").exists() || oak_dir.join("CLONE_IN_PROGRESS").exists() {
-        return Err(OakError::RepoAlreadyExists);
-    }
-    if oak_dir.exists() && !oak_dir.is_dir() {
+    if oak_dir_holds_repository(&oak_dir) {
         return Err(OakError::RepoAlreadyExists);
     }
 
