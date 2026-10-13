@@ -1,43 +1,33 @@
 # Native-CI checks for the oak CLI workspace (oakvcs-core + oakvcs-cli) —
 # the same suite as `make ci` and the GitHub Actions workflow
-# (.github/workflows/ci.yml): fmt -> clippy -> nextest -> doctests, on the
-# linux-x86_64 sandbox. There is no macOS or Windows leg here (Cloudflare
-# containers are Linux-only), so this workflow — and therefore the merge gate,
-# which only reads native-CI runs — covers linux-x86_64 alone.
+# (.github/workflows/ci.yml): fmt -> clippy -> nextest -> doctests, on a
+# self-hosted Linux x86_64 runner carrying the `oak-ci` label. Oak runs this
+# file as GitHub Actions syntax; the runner image is oakspace's
+# infra/ci-runner (Rust 1.94 + rustfmt/clippy + nextest), so the install steps
+# below are `command -v ||` guards that no-op on it and still work on a stale
+# one. This workflow — and therefore the merge gate, which only reads
+# native-CI runs — covers linux-x86_64 alone.
 #
 # The other four shipped targets are covered elsewhere: darwin-arm64 by
 # `make ci` on a laptop, and darwin-x86_64 + windows-x86_64 by the
 # `shipped-targets` matrix in .github/workflows/ci.yml (clippy-only, on GitHub's
 # macOS and Windows runners). Those are NOT part of the merge gate — a Windows
 # break can still land on main; it just gets caught on the PR instead of
-# mid-release. Move them here if native CI ever gains non-Linux runners.
+# mid-release. Move them here by registering runners with those labels.
 #
-# Sizing: the sandbox runs on a standard-4 instance (4 vCPU / 12 GiB / 20 GB
-# disk) with a 60-minute default cap. Two things keep runs warm: the sandbox
-# image bakes in rustup 1.94 + nextest (the install steps below are
-# `command -v ||` guards that no-op on the baked image and still work on a
-# stale one), and the `cache:` block persists cargo registry + git sources
-# between runs as a zstd tarball in R2 (restored before the first step, saved
-# after the last on success; branch-scoped, falling back to main's cache).
-# Target artifacts are deliberately cold: stale target snapshots plus full
-# debug/incremental output exhausted the disk during nextest compilation.
-# The new cache identity also prevents fallback to main's old target archive:
-# restore extracts the whole tarball, regardless of today's declared paths.
-# CI-only debug=0/incremental=0 trades symbolic debug detail and warm compilation
-# for predictable disk use. Test coverage and release profiles are unchanged.
+# Caching: actions/cache keeps the cargo registry + git sources on the
+# runner's own cache server, keyed by Cargo.lock. Target artifacts are
+# deliberately cold, and CI-only debug=0/incremental=0 keeps disk use
+# predictable; test coverage and release profiles are unchanged.
 #
-# Each step is a separate process in /workspace, so cargo steps re-source the
-# rustup env themselves. The toolchain channel + components (1.94, rustfmt,
-# clippy) come from rust-toolchain.toml, which the rustup shim honors on the
-# first cargo call. No system deps are needed: the Linux mount backend
-# (fuser, default-features = false) never links libfuse, and the mount tests
-# exercise MountCore without FUSE — nothing here touches /dev/fuse.
-# `branch.created` is listed alongside `push` on purpose: the server fires
-# `branch.created` — not `push` — for a branch's FIRST push, and trigger
-# matching is exact string equality, so `on: [push]` alone silently skips the
-# opening push of every new branch (no run, no warning). Merges onto main fire
-# `merge`; `manual` is the Run-workflow button / POST .../ci/runs.
-on: [push, branch.created, merge, manual]
+# The toolchain channel + components come from rust-toolchain.toml, which the
+# rustup shim honors on the first cargo call. No system deps are needed: the
+# Linux mount backend (fuser, default-features = false) never links libfuse,
+# and the mount tests exercise MountCore without FUSE — nothing here touches
+# /dev/fuse.
+on:
+  push:
+  workflow_dispatch:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
@@ -45,12 +35,16 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
 jobs:
   check:
-    cache:
-      key: cargo-sources-v2
-      paths:
-        - ~/.cargo/registry
-        - ~/.cargo/git
+    runs-on: oak-ci
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-sources-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-sources-
       - name: disk before build
         run: df -h . && du -sh . "$HOME/.cargo/registry" "$HOME/.cargo/git" 2>/dev/null || true
       - name: install rust
