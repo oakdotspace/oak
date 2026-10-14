@@ -48,6 +48,8 @@ oak ci rerun RUN_ID       # legacy request; returns IDs, not an exact-commit gua
 oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
 oak ci cancel --superseded --json      # dry run: older in-flight push runs on this branch
 oak ci cancel --superseded --yes --json # cancel those, each via the exact-run path
+oak ci deploy -e ENV --dry-run --json  # preview a protected-environment release; never authorizes
+oak ci deploy -e ENV --yes --json      # authorize exactly the previewed values (add --wait[=MIN])
 ```
 
 All take `--json`.
@@ -180,7 +182,8 @@ a stable 1–128 non-space ASCII key; keep the key **and the entire request**
 unchanged on retry. `--branch` defaults to the current branch, so durable agent
 workflows should pass it explicitly. Optional `--workflow STEM` narrows selection;
 omitted selects all ordinary workflows. Protected deployment workflows are excluded
-server-side; this command does not issue release authorizations.
+server-side; this command does not issue release authorizations
+(`oak ci deploy` does).
 
 The server compares the expected head atomically with run creation. JSON reports
 `protocol`, `branch`, `commit_hash`, every `run_ids` value, and `replayed`, plus an
@@ -251,6 +254,45 @@ otherwise the outcome is `cancellation_not_confirmed` and must be inspected,
 not blindly retried. Network errors, HTTP 408, 5xx, redirects, and malformed success
 responses are likewise unconfirmed. Diagnostics never echo response bodies or
 redirect targets because those can contain credentials or private logs.
+
+## oak ci deploy — protected-environment releases
+
+```bash
+oak ci deploy -e ENV [--workflow NAME] [--branch BRANCH] [--yes|--dry-run] [--wait[=MIN]] [--json]
+```
+
+A protected environment (e.g. `production`) runs its release workflow only
+through an explicit release authorization, never on a push. `oak ci deploy`
+first fetches the server's release preview — the branch head commit
+(`--branch`, default `main`), the workflow path and blob hash (`--workflow`,
+default: the one workflow that deploys to ENV), the event, the environment's
+policy version, its reviewers, whether a bound runner is online, and any
+`problems` — then, after confirmation, POSTs those exact values. The server
+refuses (409) if the head, workflow source, or policy moved since the
+preview, so what was shown is what runs. API keys need the explicit `release`
+scope (the server's refusal is surfaced as-is).
+
+- Confirmation is an interactive `[y/N]`. Without a TTY, and always under
+  `--json`, pass `--yes`; otherwise it refuses (exit `2`, outcome
+  `confirmation_required`). `--dry-run` only previews and never POSTs.
+- `--wait[=MIN]` (bare: 30 min) then runs the exact-run, commit-fenced
+  `oak ci wait` on the created run and exits with its status.
+- JSON is one document: `outcome` (`authorized`, `dry_run`, `not_ready`,
+  `cannot_authorize`, `confirmation_required`), the server's `preview`
+  verbatim, `authorization` (`authorization_id`, `run_id`, `run_url`, the
+  exact `request` sent), and with `--wait` the embedded `wait` summary
+  document (or `wait_error`; the authorization still happened).
+- Exit codes: `0` authorized (or a dry run that would proceed); `1` not
+  ready (see `problems`), declined, or the waited run failed; `2`
+  confirmation needed; `3` wait timed out; `6` server/auth refusal, including
+  `can_authorize: false` (the caller is not one of the reviewers).
+- The POST is not idempotent and never retried. A network loss, 408, 5xx
+  (other than the deliberate 503 "no runner online"), redirect, or unreadable
+  receipt is an unconfirmed outcome: inspect `oak ci runs` before deploying
+  again.
+
+**Agent norm: never deploy unless the user explicitly asked for that
+release.** Use `--dry-run --json` to report what would ship.
 
 ## Typical landing sequence (when asked to land)
 

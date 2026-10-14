@@ -874,6 +874,7 @@ enum Commands {
     /// These subcommands are the visibility and recovery surface for that
     /// gate: list runs, check the gate for the current branch head, read
     /// step logs, and re-dispatch a run that failed for infra reasons.
+    /// `oak ci deploy` authorizes a protected-environment release run.
     Ci {
         #[command(subcommand)]
         action: CiCommands,
@@ -1699,6 +1700,58 @@ enum CiCommands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Authorize one run of a protected environment's release workflow.
+    ///
+    /// Previews the exact values the server would authorize (branch head,
+    /// workflow path and hash, policy version), its reviewers, runner
+    /// state, and any problems; asks for confirmation (or --yes); then
+    /// authorizes exactly those values. The server refuses if any of them
+    /// moved since the preview. Exit codes: 0 authorized (or --dry-run would
+    /// proceed); 1 not ready, declined, or with --wait the run failed; 2
+    /// confirmation needed but no --yes (no TTY, or --json); 3 --wait timed
+    /// out; 6 server/auth refusal, including a caller who cannot approve
+    /// this environment.
+    Deploy {
+        /// Protected environment to deploy to (e.g. production).
+        #[arg(short = 'e', long, value_name = "ENV")]
+        environment: String,
+
+        /// Release workflow name or path (default: the one workflow that
+        /// deploys to ENV).
+        #[arg(long, value_name = "NAME")]
+        workflow: Option<String>,
+
+        /// Branch whose head to release (server default: main).
+        #[arg(long)]
+        branch: Option<String>,
+
+        /// Authorize without the interactive confirmation (required without
+        /// a TTY and with --json).
+        #[arg(long)]
+        yes: bool,
+
+        /// Only preview; never authorizes.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// After authorizing, wait for the run to conclude (the exact-run,
+        /// commit-fenced `oak ci wait`) and exit with its status. Takes an
+        /// optional timeout in minutes; a bare `--wait` waits up to 30.
+        #[arg(
+            long,
+            value_name = "MINUTES",
+            num_args = 0..=1,
+            default_missing_value = "30",
+            conflicts_with = "dry_run"
+        )]
+        wait: Option<u64>,
+
+        /// Emit one machine-readable JSON document (preview, authorization,
+        /// and with --wait the run's wait summary). Never prompts.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2414,6 +2467,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
                 | CiCommands::Logs { json: true, .. }
                 | CiCommands::Rerun { json: true, .. }
                 | CiCommands::Cancel { json: true, .. }
+                | CiCommands::Deploy { json: true, .. }
         ),
         Commands::Agent {
             action: AgentCommands::State { json, .. },
@@ -2509,6 +2563,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
                 | CiCommands::Logs { json: true, .. }
                 | CiCommands::Rerun { json: true, .. }
                 | CiCommands::Cancel { json: true, .. }
+                | CiCommands::Deploy { json: true, .. }
         ),
         Commands::Agent {
             action: AgentCommands::State { json: true, .. },
@@ -4430,6 +4485,32 @@ fn main() {
                     "oak ci cancel requires RUN_ID and --commit HASH (or --superseded)".into(),
                 )),
             },
+            CiCommands::Deploy {
+                environment,
+                workflow,
+                branch,
+                yes,
+                dry_run,
+                wait,
+                json,
+            } => match rt.block_on(commands::ci::deploy::deploy(
+                &cwd,
+                &commands::ci::deploy::DeployOptions {
+                    environment,
+                    workflow,
+                    branch,
+                    yes,
+                    dry_run,
+                    wait_minutes: wait,
+                    json,
+                },
+            )) {
+                // The outcome is carried by the exit code (see `oak ci
+                // deploy --help`), so scripts can branch without parsing.
+                Ok(0) => Ok(()),
+                Ok(code) => output::exit_process(code),
+                Err(e) => Err(e),
+            },
         },
 
         Commands::CiFetch {
@@ -5314,7 +5395,7 @@ fn print_help() {
     );
     print_cmd(
         "ci",
-        "runs|status|wait|logs|trigger|rerun|cancel [--json]",
+        "runs|status|wait|logs|trigger|rerun|cancel|deploy [--json]",
         "Inspect and re-run server CI (the merge gate)",
         BLUE,
     );
@@ -5337,6 +5418,10 @@ fn print_help() {
     print_sub(
         "cancel --superseded [--yes]",
         "List/cancel older in-flight runs on this branch",
+    );
+    print_sub(
+        "deploy -e ENV [--workflow W] [--yes|--dry-run] [--wait[=MIN]]",
+        "Authorize a protected-environment release",
     );
 
     // Mount (built on macOS, Linux, and Windows). Always advertised — `oak

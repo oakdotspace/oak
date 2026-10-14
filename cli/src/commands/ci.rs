@@ -15,6 +15,9 @@
 //!   `{"workflow", "branch", "commit", "event": "manual"}`
 //! - `oak ci cancel <id>` → exact-run preflight, then
 //!   `POST /api/:owner/:repo/ci/runs/:id/cancel` for ordinary CI only
+//! - `oak ci deploy -e ENV` → `GET /api/:owner/:repo/ci/environments/:env/
+//!   release-preview`, then `POST /api/:owner/:repo/ci/release-authorizations`
+//!   with the preview's exact values (see [`deploy`])
 //!
 //! ## Defensive JSON parsing (fb-30)
 //!
@@ -32,6 +35,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::output;
+
+pub mod deploy;
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -2409,8 +2414,10 @@ pub async fn wait_with_options(
         started,
         &mut progress,
         None,
+        WaitDelivery::Print,
     )
     .await
+    .map(|(code, _)| code)
 }
 
 pub(crate) const BINDING_CURRENT_BRANCH: &str =
@@ -2650,10 +2657,35 @@ pub async fn wait_current(
         tokio::time::Instant::now(),
         &mut progress,
         Some(current),
+        WaitDelivery::Print,
     )
     .await
+    .map(|(code, _)| code)
 }
 
+/// Where [`wait_exact`] delivers its final `--json` document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitDelivery {
+    /// Print it on stdout (`oak ci wait`).
+    Print,
+    /// Hand it back to a caller that embeds it in its own single `--json`
+    /// document (`oak ci deploy --wait --json`). Text output is unaffected.
+    Return,
+}
+
+/// Print a wait document, or return it as a value for the caller to embed.
+fn deliver_wait_document<T: Serialize>(
+    document: &T,
+    delivery: WaitDelivery,
+) -> Result<Option<serde_json::Value>> {
+    match delivery {
+        WaitDelivery::Print => output::print_json(document).map(|()| None),
+        WaitDelivery::Return => Ok(Some(serde_json::to_value(document)?)),
+    }
+}
+
+/// Returns the exit code plus, with [`WaitDelivery::Return`] and `--json`,
+/// the final document instead of printing it.
 #[allow(clippy::too_many_arguments)]
 async fn wait_exact(
     path: &Path,
@@ -2664,7 +2696,8 @@ async fn wait_exact(
     started: tokio::time::Instant,
     progress: &mut ProgressTracker,
     current: Option<CurrentTargetJson>,
-) -> Result<i32> {
+    delivery: WaitDelivery,
+) -> Result<(i32, Option<serde_json::Value>)> {
     let WaitOptions {
         timeout,
         json,
@@ -2802,7 +2835,7 @@ async fn wait_exact(
                 )],
             };
 
-            if summary {
+            let document = if summary {
                 let mut summary_observations = Vec::new();
                 for id in requested_run_ids {
                     if let (Some(run), Some(at)) = (observed.get(id), observed_at.get(id)) {
@@ -2813,29 +2846,35 @@ async fn wait_exact(
                         ));
                     }
                 }
-                output::print_json(&WaitSummaryJson {
-                    schema_version: SCHEMA_VERSION,
-                    projection: "summary",
-                    provider: "oak_ci",
-                    execution_backend: "unavailable_in_summary",
-                    transfer_scope: "legacy_full_run_details",
-                    requested_run_ids,
-                    expected_commit,
-                    state,
-                    observations: summary_observations,
-                    current,
-                    recommended_next_commands,
-                })?;
+                deliver_wait_document(
+                    &WaitSummaryJson {
+                        schema_version: SCHEMA_VERSION,
+                        projection: "summary",
+                        provider: "oak_ci",
+                        execution_backend: "unavailable_in_summary",
+                        transfer_scope: "legacy_full_run_details",
+                        requested_run_ids,
+                        expected_commit,
+                        state,
+                        observations: summary_observations,
+                        current,
+                        recommended_next_commands,
+                    },
+                    delivery,
+                )?
             } else if json {
-                output::print_json(&WaitJson {
-                    schema_version: SCHEMA_VERSION,
-                    requested_run_ids,
-                    expected_commit,
-                    state,
-                    observations,
-                    current,
-                    recommended_next_commands,
-                })?;
+                deliver_wait_document(
+                    &WaitJson {
+                        schema_version: SCHEMA_VERSION,
+                        requested_run_ids,
+                        expected_commit,
+                        state,
+                        observations,
+                        current,
+                        recommended_next_commands,
+                    },
+                    delivery,
+                )?
             } else {
                 for run in observed.values() {
                     output::print_line(&run.summary_line());
@@ -2845,8 +2884,9 @@ async fn wait_exact(
                     "failure" => output::error("One or more requested CI runs failed."),
                     _ => output::warning("Timed out while requested CI runs were still running."),
                 }
-            }
-            return Ok(exit);
+                None
+            };
+            return Ok((exit, document));
         }
 
         progress.heartbeat(&observed);

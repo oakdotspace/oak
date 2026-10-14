@@ -17,6 +17,8 @@ fn handwritten_top_level_help_exposes_integrity_workflows() {
         "change      capture",
         "export CAPTURE_ID --output FILE",
         "cancel RUN_ID --commit HASH",
+        "runs|status|wait|logs|trigger|rerun|cancel|deploy",
+        "deploy -e ENV",
         "inventory [ROOT]",
         "file        inspect --at HEAD|HASH --json PATH",
     ] {
