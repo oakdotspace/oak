@@ -1,0 +1,226 @@
+# Build and Developer-ID-sign the two darwin `oak` CLI binaries on Oak's own
+# macOS release runner: the native-CI counterpart of the `macos` job in
+# .github/workflows/_build-cli.yml.
+#
+# Scope: one job, darwin only. Linux and Windows can't be built here (the
+# fuser and ProjFS backends don't cross-compile; see the root Makefile),
+# native CI has no artifacts to hand binaries between jobs, and a protected
+# workflow must be a single job. Minisign, SHA256SUMS over all five targets,
+# the GitHub release, and oak.space staging/promotion therefore stay in
+# .github/workflows/release-staging.yml. This workflow's product is the signed
+# darwin pair, delivered to an outbox on the runner (see "Outbox").
+#
+# Trigger: a deploy to this repo's `production` environment, at an exact
+# head someone approved (never a push or an ordinary trigger):
+#   oak ci deploy --environment production --workflow release-macos
+# (or Settings → Environments → Deploy). On a server without environments
+# (oakspace migration 0131), `environment:` is ignored and this is an ordinary
+# manual workflow started with `oak ci trigger --workflow release-macos`.
+#
+# Runner: a host-mode macOS runner carrying `macos` and `arm64` (Apple
+# Silicon; the x86_64 binary cross-compiles with the Apple SDK). It needs
+# rustup (the toolchain comes from rust-toolchain.toml), git, and the Xcode
+# Command Line Tools. No Node: no `uses:` action runs here.
+#
+# Signing: with MACOS_CERT_P12_BASE64 set, the binaries are Developer-ID
+# signed and verified or the job fails; there is no silent ad-hoc fallback.
+# Without it the job is an unsigned smoke build (ad-hoc signatures, nothing
+# delivered), except in a protected-environment run, where a missing
+# certificate fails the job. Secrets, as in _build-cli.yml:
+#   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_KEYCHAIN_PASSWORD
+#   MACOS_SIGN_IDENTITY (optional cross-check against the derived identity)
+#
+# Key hygiene on a persistent host (GitHub's runners are discarded per job;
+# this one is not):
+#   * The build runs first, with no secret in its environment. The P12 is
+#     imported only afterwards, and the signing pass is
+#     `make sign-release-macos`, which never invokes cargo, so no crate build
+#     script or proc macro runs while the key is unlocked.
+#   * The private key is imported non-extractable, and the keychain is deleted
+#     in an `if: always()` step straight after signing
+#     (scripts/macos-signing-keychain.sh, which also clears anything a killed
+#     earlier job left in the keychain search list).
+#   * Secrets are mapped into the one step that uses them, never job env.
+#   * Checkout is inline git, as in oakspace's deploy.yml, so no third-party
+#     action code runs on the machine that receives the key.
+#   * CARGO_HOME is per job and the build is --locked, so a registry cache
+#     some other job wrote can't feed the signed build.
+#
+# Where the secrets live: in the `production` environment (Settings →
+# Environments), never in ordinary CI secrets — those reach every workflow on
+# every branch, so anyone who can push could read the P12. The environment's
+# secrets reach only an approved deploy of this job, on a runner bound to the
+# environment (which takes no other CI). A run in an environment
+# (OAK_CI_ENVIRONMENT_NAME set) without the certificate fails rather than
+# shipping ad-hoc signatures.
+#
+# Outbox: a signed run from `main` writes the two binaries, SHA256SUMS and
+# manifest.json (version, Oak commit, git snapshot SHA, run id, signing
+# identity, per-file SHA-256 and size), read-only, to
+#   ${RELEASE_OUTBOX:-~/oak-runner/releases}/<version>/<oak-commit>-run<id>/
+# one directory per run, created atomically. Branch runs and unsigned runs
+# only print their checksums.
+on: [workflow_dispatch]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  darwin:
+    runs-on: [macos, arm64]
+    environment: production
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The same fetch actions/checkout performs, inline: the job's task token
+      # (GITHUB_TOKEN) authenticates it, and it only works while this job runs.
+      - name: checkout
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c "http.extraheader=AUTHORIZATION: basic $auth" \
+            fetch --no-tags --no-recurse-submodules --depth=1 origin "+$GITHUB_SHA:refs/remotes/origin/main"
+          git checkout -q --force --detach "$GITHUB_SHA"
+
+      - name: prepare
+        run: |
+          set -euo pipefail
+          scratch="${RUNNER_TEMP:-}"
+          [ -n "$scratch" ] || scratch="$(mktemp -d)"
+          VERSION="v$(awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/[" ]/,"");split($0,a,"=");print a[2];exit}' Cargo.toml)"
+          {
+            echo "VERSION=$VERSION"
+            echo "CARGO_HOME=$scratch/cargo-home"
+            echo "SIGNING_KEYCHAIN=$scratch/oak-signing-$OAK_CI_RUN_ID.keychain-db"
+          } >> "$GITHUB_ENV"
+          # rust-toolchain.toml names the channel; install it (no-op when
+          # present) plus both darwin targets.
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+          echo "Building $VERSION at Oak commit $OAK_CI_COMMIT (branch $OAK_CI_BRANCH, run $OAK_CI_RUN_ID)"
+
+      # No secret is in this step's environment: crate build scripts and proc
+      # macros run here, so the signing key must not exist yet. Leaves both
+      # binaries ad-hoc signed in target/releases/.
+      - name: build
+        run: make build-release-macos SIGN_IDENTITY= CARGO="cargo --locked"
+
+      - name: sign
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_CERT_P12_BASE64:-}" ]; then
+            if [ -n "${OAK_CI_ENVIRONMENT_NAME:-}" ]; then
+              echo "::error::Protected run in '$OAK_CI_ENVIRONMENT_NAME' has no MACOS_CERT_P12_BASE64 — refusing to produce ad-hoc-signed release binaries."
+              exit 1
+            fi
+            echo "::warning::MACOS_CERT_P12_BASE64 is not set — unsigned smoke build: the binaries keep their ad-hoc signatures and nothing is delivered."
+            echo "SIGNED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          bash scripts/macos-signing-keychain.sh create "$SIGNING_KEYCHAIN"
+          expect="${MACOS_SIGN_IDENTITY:-}"
+          unset MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_KEYCHAIN_PASSWORD MACOS_SIGN_IDENTITY
+          # Derived from the imported P12 alone (scoped to this keychain), so
+          # the identity can't drift from the certificate; see _build-cli.yml.
+          if [ -n "$expect" ]; then
+            identity="$(bash scripts/derive-sign-identity.sh --keychain "$SIGNING_KEYCHAIN" --expect "$expect")"
+          else
+            identity="$(bash scripts/derive-sign-identity.sh --keychain "$SIGNING_KEYCHAIN")"
+          fi
+          make sign-release-macos SIGN_IDENTITY="$identity"
+          { echo "SIGNED=1"; echo "SIGN_IDENTITY=$identity"; } >> "$GITHUB_ENV"
+
+      # Straight after signing, and whatever happened: the key must not
+      # outlive the one step that needs it.
+      - name: remove signing keychain
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -n "${SIGNING_KEYCHAIN:-}" ] && [ -f scripts/macos-signing-keychain.sh ]; then
+            bash scripts/macos-signing-keychain.sh destroy "$SIGNING_KEYCHAIN"
+          fi
+
+      # Checks the bytes about to be delivered, independently of the Makefile.
+      - name: verify
+        run: |
+          set -euo pipefail
+          cd target/releases
+          [ "$(lipo -archs oak-darwin-arm64)" = arm64 ] || { echo "::error::oak-darwin-arm64 is not an arm64 binary."; exit 1; }
+          [ "$(lipo -archs oak-darwin-x86_64)" = x86_64 ] || { echo "::error::oak-darwin-x86_64 is not an x86_64 binary."; exit 1; }
+          # The tag oak upgrade compares is the binary's CARGO_PKG_VERSION.
+          reported="$(./oak-darwin-arm64 --version)"
+          [ "$reported" = "oak ${VERSION#v}" ] || { echo "::error::oak-darwin-arm64 reports '$reported', expected 'oak ${VERSION#v}'."; exit 1; }
+          if [ "$SIGNED" != 1 ]; then
+            echo "Unsigned smoke build: architectures and version check out."
+            exit 0
+          fi
+          for b in oak-darwin-arm64 oak-darwin-x86_64; do
+            codesign --verify --strict --verbose=2 "$b"
+            info="$(codesign --display --verbose=4 "$b" 2>&1)"
+            grep -q '^Authority=Developer ID Application' <<<"$info" || { echo "::error::$b is not Developer-ID signed."; echo "$info"; exit 1; }
+            grep -q '^Authority=Apple Root CA$' <<<"$info" || { echo "::error::$b's signature does not chain to Apple Root CA."; echo "$info"; exit 1; }
+            grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<<"$info" || { echo "::error::$b lacks the hardened runtime."; echo "$info"; exit 1; }
+            grep -q '^Timestamp=' <<<"$info" || { echo "::error::$b has no secure timestamp."; echo "$info"; exit 1; }
+          done
+          echo "Both darwin binaries are Developer-ID signed with hardened runtime and a secure timestamp."
+
+      - name: deliver
+        run: |
+          set -euo pipefail
+          cd target/releases
+          shasum -a 256 oak-darwin-arm64 oak-darwin-x86_64 | tee SHA256SUMS
+          if [ "$SIGNED" != 1 ]; then
+            echo "Unsigned smoke build: not delivered."
+            exit 0
+          fi
+          if [ "$OAK_CI_BRANCH" != main ]; then
+            echo "Signed dry run from branch '$OAK_CI_BRANCH': only main is delivered."
+            exit 0
+          fi
+          outbox="${RELEASE_OUTBOX:-$HOME/oak-runner/releases}"
+          dest="$outbox/$VERSION/$OAK_CI_COMMIT-run$OAK_CI_RUN_ID"
+          [ ! -e "$dest" ] || { echo "::error::$dest already exists; refusing to overwrite a delivered release."; exit 1; }
+          mkdir -p "$outbox/$VERSION"
+          incoming="$(mktemp -d "$outbox/.incoming.XXXXXX")"
+          trap '[ -z "$incoming" ] || rm -rf "$incoming"' EXIT
+          cp oak-darwin-arm64 oak-darwin-x86_64 SHA256SUMS "$incoming/"
+          authority="$(codesign --display --verbose=2 oak-darwin-arm64 2>&1 | sed -n 's/^Authority=\(Developer ID Application.*\)$/\1/p')"
+          files="$(for b in oak-darwin-arm64 oak-darwin-x86_64; do
+            jq -n --arg name "$b" --arg sha256 "$(shasum -a 256 "$b" | cut -d' ' -f1)" \
+              --argjson size "$(stat -f %z "$b")" '{name: $name, sha256: $sha256, size: $size}'
+          done | jq -s .)"
+          jq -n \
+            --arg version "$VERSION" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg oak_commit "$OAK_CI_COMMIT" \
+            --arg git_sha "$GITHUB_SHA" \
+            --arg branch "$OAK_CI_BRANCH" \
+            --arg run_id "$OAK_CI_RUN_ID" \
+            --arg signing_identity "$SIGN_IDENTITY" \
+            --arg signing_authority "$authority" \
+            --arg rustc "$(rustc --version)" \
+            --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson files "$files" \
+            '{version: $version, repository: $repository, oak_commit: $oak_commit, git_sha: $git_sha,
+              branch: $branch, run_id: $run_id, signing_identity: $signing_identity,
+              signing_authority: $signing_authority, rustc: $rustc, built_at: $built_at, files: $files}' \
+            > "$incoming/manifest.json"
+          chmod 0444 "$incoming"/*
+          # Rename, then lock the directory: macOS refuses to move a
+          # read-only directory to a new parent (its `..` entry must change).
+          mv "$incoming" "$dest"
+          incoming=""
+          chmod 0555 "$dest"
+          echo "Delivered $VERSION to $dest"

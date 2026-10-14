@@ -72,7 +72,7 @@ VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/["
         release-proof test-release-scripts \
         build-release-all build-release-macos build-release-linux \
         build-release-windows \
-        sign-release notarize-mac \
+        sign-release sign-release-macos notarize-mac \
         upload-release promote-release release-preflight-artifacts \
         release-publish release-all
 
@@ -154,6 +154,7 @@ release-proof:
 test-release-scripts:
 	@bash scripts/tests/release-state-test.sh
 	@bash scripts/tests/derive-sign-identity-test.sh
+	@bash scripts/tests/macos-signing-keychain-test.sh
 
 # ----------------------------------------------------------------------------
 # Release binaries
@@ -208,18 +209,29 @@ build-release-macos:
 	@echo "Building darwin-x86_64..."
 	$(CARGO) build --release --target x86_64-apple-darwin
 	cp target/x86_64-apple-darwin/release/oak target/releases/oak-darwin-x86_64
-	# --- Developer ID code signing ------------------------------------------
-	# Hardened runtime (--options runtime) + a trusted timestamp keep the
-	# binaries notarization-ready.
-	#
-	# Two paths only, and NO silent third one (see the SIGN_IDENTITY comment at
-	# the top of this file). SIGN_IDENTITY empty => skip with a warning, so a
-	# machine without the cert can still produce runnable ad-hoc-signed
-	# binaries. SIGN_IDENTITY set => it must be a VALID codesigning identity in
-	# the keychain or this fails hard. The old shape fell back to ad-hoc when a
-	# configured identity was not in the keychain, which is exactly how a
-	# rotated certificate shipped ad-hoc-signed binaries into a stable release
-	# run.
+	@$(MAKE) --no-print-directory sign-release-macos
+
+# Developer ID code signing for the two darwin binaries build-release-macos
+# leaves in target/releases/. Its own target so a signing pass can run without
+# invoking cargo: .oak/workflows/release-macos.yml builds first and imports the
+# certificate only afterwards, so no crate build script ever runs while the
+# signing key is unlocked.
+#
+# Hardened runtime (--options runtime) + a trusted timestamp keep the binaries
+# notarization-ready.
+#
+# Two paths only, and NO silent third one (see the SIGN_IDENTITY comment at the
+# top of this file). SIGN_IDENTITY empty => skip with a warning, so a machine
+# without the cert can still produce runnable ad-hoc-signed binaries.
+# SIGN_IDENTITY set => it must be a VALID codesigning identity in the keychain
+# or this fails hard. The old shape fell back to ad-hoc when a configured
+# identity was not in the keychain, which is exactly how a rotated certificate
+# shipped ad-hoc-signed binaries into a stable release run.
+sign-release-macos:
+	@[ "$$(uname -s)" = "Darwin" ] || { echo "Error: sign-release-macos must run on macOS."; exit 1; }
+	@for b in oak-darwin-arm64 oak-darwin-x86_64; do \
+		[ -f "target/releases/$$b" ] || { echo "Error: target/releases/$$b is missing — run 'make build-release-macos' first."; exit 1; }; \
+	done
 	@if [ -z "$(SIGN_IDENTITY)" ]; then \
 		echo "Warning: SIGN_IDENTITY not set — darwin binaries left ad-hoc signed (they run, but are not Developer-ID signed). Pass SIGN_IDENTITY=<sha1> for a signed build (see 'security find-identity -v -p codesigning')."; \
 	else \
