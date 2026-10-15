@@ -1,5 +1,9 @@
 # Release Readiness
 
+Stable releases build and publish on Oak CI's macOS release runner; see
+[release-on-oak-ci.md](release-on-oak-ci.md). The GitHub `release-staging.yml`
+workflow remains as a fallback.
+
 Run the non-mutating release proof before dispatching release or crate-publish
 workflows:
 

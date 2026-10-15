@@ -643,6 +643,40 @@ fi
 stop_stub
 rm -f target/releases/stage-attestations.json
 
+# ------------------------------------------------- release_mirror_target
+# The GitHub commit an Oak CI release tags: the mirror's snapshot of exactly
+# the Oak commit being released (oakspace server/github_mirror.rs format).
+OAK_COMMIT=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+GIT_SHA=89abcdef0123456789abcdef0123456789abcdef
+snapshot_msg() { # $1 = Oak short hash named in the message
+  printf 'Release 0.106.0\n\nOak backup: snapshot of `main` @ %s (current state, no history; this branch is force-pushed on every change).\n\nOak-Backup-Snapshot: oakdotspace/oak' "$1"
+}
+tip_json() { jq -n --arg sha "$1" --arg msg "$2" '{sha: $sha, commit: {message: $msg}}' > "$TMP/tip.json"; }
+expect_mirror() { # NAME OAK_COMMIT EXPECTED_OUT EXPECTED_RC
+  local out rc
+  out=$(release_mirror_target "$2" "$TMP/tip.json" 2>"$TMP/err.log"); rc=$?
+  if [ "$rc" -eq "$4" ] && [ "$out" = "$3" ]; then
+    ok "mirror: $1"
+  else
+    bad "mirror: $1 (rc=$rc out='$out', want rc=$4 out='$3')"; sed 's/^/    /' "$TMP/err.log" >&2
+  fi
+}
+tip_json "$GIT_SHA" "$(snapshot_msg "${OAK_COMMIT:0:12}")"
+expect_mirror "tip snapshots this commit -> its git SHA" "$OAK_COMMIT" "$GIT_SHA" 0
+tip_json "$GIT_SHA" "$(snapshot_msg fedcba987654)"
+expect_mirror "tip snapshots another commit -> refused" "$OAK_COMMIT" "" 1
+tip_json "$GIT_SHA" "$(snapshot_msg "${OAK_COMMIT:0:12}" | sed '/^Oak-Backup-Snapshot/d')"
+expect_mirror "no snapshot trailer (not oak.space's commit) -> refused" "$OAK_COMMIT" "" 1
+tip_json "$GIT_SHA" "Some human commit naming snapshot of \`main\` @ ${OAK_COMMIT:0:12}0 (x)"
+expect_mirror "human commit, no trailer -> refused" "$OAK_COMMIT" "" 1
+tip_json "not-a-sha" "$(snapshot_msg "${OAK_COMMIT:0:12}")"
+expect_mirror "malformed git SHA -> refused" "$OAK_COMMIT" "" 1
+printf 'not json' > "$TMP/tip.json"
+expect_mirror "unparseable tip JSON -> refused" "$OAK_COMMIT" "" 1
+tip_json "$GIT_SHA" "$(snapshot_msg "${OAK_COMMIT:0:12}")"
+expect_mirror "empty Oak commit -> refused" "" "" 1
+expect_mirror "non-hex Oak commit -> refused" "main" "" 1
+
 echo
 echo "release-state tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

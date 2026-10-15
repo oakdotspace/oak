@@ -284,3 +284,42 @@ release_listing_probe() {
       return 2 ;;
   esac
 }
+
+# release_mirror_target OAK_COMMIT TIP_JSON_FILE
+#
+# The GitHub commit a release built on Oak CI (scripts/release-oak-ci.sh) must
+# tag: the oak.space mirror's snapshot of exactly OAK_COMMIT. oak.space
+# force-pushes one snapshot commit per mirror sync; its message names the Oak
+# head it snapshots ("snapshot of `main` @ <first 12 hex> (") and carries the
+# Oak-Backup-Snapshot trailer (oakspace server/github_mirror.rs).
+# TIP_JSON_FILE is `gh api repos/<repo>/commits/<branch>` for the mirror
+# branch's tip.
+#   stdout   the tip's 40-hex git SHA, when it snapshots OAK_COMMIT
+#   return 1 — the tip snapshots another commit (mirror behind or ahead), is
+#              not an oak.space snapshot, or the JSON is unusable (reason on
+#              stderr). Fail closed: never tag a commit we can't tie to the
+#              build.
+release_mirror_target() {
+  local oak_commit="$1" tip="$2" sha message short
+  if ! [[ "$oak_commit" =~ ^[0-9a-f]{12,}$ ]]; then
+    echo "error: '$oak_commit' is not a full Oak commit hash" >&2
+    return 1
+  fi
+  sha=$(jq -r '.sha // empty' "$tip" 2>/dev/null) || sha=""
+  message=$(jq -r '.commit.message // empty' "$tip" 2>/dev/null) || message=""
+  if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "error: the mirror tip has no usable git SHA (got '$sha')" >&2
+    return 1
+  fi
+  if ! grep -q '^Oak-Backup-Snapshot: ' <<<"$message"; then
+    echo "error: the mirror tip $sha is not an oak.space snapshot (no Oak-Backup-Snapshot trailer)" >&2
+    return 1
+  fi
+  short="${oak_commit:0:12}"
+  if ! grep -qF "snapshot of \`main\` @ $short (" <<<"$message"; then
+    # shellcheck disable=SC2016 # literal backticks: they're in the message
+    echo "error: the mirror tip $sha snapshots $(grep -o 'snapshot of `main` @ [0-9a-f]*' <<<"$message" | head -1 | awk '{print $NF}'), not Oak commit $short" >&2
+    return 1
+  fi
+  echo "$sha"
+}

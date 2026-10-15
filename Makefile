@@ -71,7 +71,7 @@ VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/["
 .PHONY: build install test fmt lint check ci macos-app \
         release-proof test-release-scripts \
         build-release-all build-release-macos build-release-linux \
-        build-release-windows \
+        build-release-windows build-release-windows-xwin \
         sign-release sign-release-macos notarize-mac \
         upload-release promote-release release-preflight-artifacts \
         release-publish release-all
@@ -213,7 +213,7 @@ build-release-macos:
 
 # Developer ID code signing for the two darwin binaries build-release-macos
 # leaves in target/releases/. Its own target so a signing pass can run without
-# invoking cargo: .oak/workflows/release-macos.yml builds first and imports the
+# invoking cargo: .oak/workflows/release.yml builds first and imports the
 # certificate only afterwards, so no crate build script ever runs while the
 # signing key is unlocked.
 #
@@ -287,17 +287,37 @@ build-release-linux:
 # Projected File System" optional feature once per machine (see the README and
 # cli/src/commands/mount/projfs_fs.rs).
 #
-# MUST run on a Windows host with the MSVC toolchain (the ProjFS bindings link
-# against Win32, so this cannot cross-compile from macOS/Linux). reqwest is on
+# MUST run on a Windows host with the MSVC toolchain; to cross-compile from
+# macOS/Linux, use build-release-windows-xwin below. reqwest is on
 # rustls + the `ring` crypto provider (NOT aws-lc-rs), so no NASM/CMake/C
 # toolchain is needed — only the Rust + MSVC linker the runner already has.
 # Invoked through Git Bash on the GitHub windows runner (shell: bash).
 build-release-windows:
-	@[ "$$(uname -s 2>/dev/null | cut -c1-5)" != "Linux" ] && [ "$$(uname -s 2>/dev/null)" != "Darwin" ] || { echo "Error: build-release-windows must run on a Windows host (ProjFS bindings cannot cross-compile)."; exit 1; }
+	@[ "$$(uname -s 2>/dev/null | cut -c1-5)" != "Linux" ] && [ "$$(uname -s 2>/dev/null)" != "Darwin" ] || { echo "Error: build-release-windows must run on a Windows host; use build-release-windows-xwin to cross-compile."; exit 1; }
 	@echo "Building windows-x86_64..."
 	@mkdir -p target/releases
 	@rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-msvc" || { echo "Error: rust target x86_64-pc-windows-msvc not installed. Install with: rustup target add x86_64-pc-windows-msvc"; exit 1; }
 	$(CARGO) build --release --package oakvcs-cli --target x86_64-pc-windows-msvc
+	cp target/x86_64-pc-windows-msvc/release/oak.exe target/releases/oak-windows-x86_64.exe
+
+# The same windows-x86_64 binary cross-compiled from macOS (or Linux) with
+# cargo-xwin, which fetches the MSVC CRT + Windows SDK libraries (accepting
+# Microsoft's license) and links with clang-cl/lld-link. This is how
+# .oak/workflows/release.yml builds Windows on the macOS release runner. The
+# ProjFS bindings link fine this way: the `windows` crate ships its own import
+# libraries, so nothing beyond the CRT and SDK is needed. ring's C code needs
+# llvm-lib, which Homebrew's keg-only llvm provides (on Linux, the distro's
+# llvm/clang). Setup: `cargo install cargo-xwin --locked`, `brew install llvm`,
+# `rustup target add x86_64-pc-windows-msvc`.
+CARGO_XWIN ?= cargo xwin
+LLVM_BIN = $(shell brew --prefix llvm 2>/dev/null)/bin
+build-release-windows-xwin:
+	@$(CARGO_XWIN) --version >/dev/null 2>&1 || { echo "Error: cargo-xwin not found. Install with: cargo install cargo-xwin --locked"; exit 1; }
+	@rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-msvc" || { echo "Error: rust target x86_64-pc-windows-msvc not installed. Install with: rustup target add x86_64-pc-windows-msvc"; exit 1; }
+	@PATH="$(LLVM_BIN):$$PATH" command -v llvm-lib >/dev/null || { echo "Error: llvm-lib not found. Install with: brew install llvm (keg-only; this target adds it to PATH)"; exit 1; }
+	@echo "Building windows-x86_64 (cargo-xwin)..."
+	@mkdir -p target/releases
+	PATH="$(LLVM_BIN):$$PATH" $(CARGO_XWIN) build --release --locked --package oakvcs-cli --target x86_64-pc-windows-msvc
 	cp target/x86_64-pc-windows-msvc/release/oak.exe target/releases/oak-windows-x86_64.exe
 
 # minisign-sign every release artifact in target/releases/ that clients verify

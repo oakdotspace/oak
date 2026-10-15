@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Create or destroy the ephemeral Developer ID signing keychain on a
-# PERSISTENT macOS runner — the one .oak/workflows/release-macos.yml uses.
+# PERSISTENT macOS runner — the one .oak/workflows/release.yml uses.
 #
 # GitHub's hosted macOS runners are thrown away after every job, so
 # .github/workflows/_build-cli.yml can import the P12 and walk away. Oak's
