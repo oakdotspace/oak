@@ -4,7 +4,6 @@ pub mod chunking;
 pub mod diff;
 pub mod engine;
 pub mod error;
-pub mod features;
 pub mod hash;
 pub mod hash_format;
 pub mod ignore;

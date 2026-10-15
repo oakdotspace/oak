@@ -150,13 +150,6 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
-        name: "OAK_FEATURES",
-        category: "features",
-        policy: ValuePolicy::Shown,
-        description: "Unlock feature-gated CLI subcommands (comma-separated slugs, or 1/all).",
-    },
-    EnvVar {
-        read_by: "oak",
         name: "OAK_VERBOSE",
         category: "output",
         policy: ValuePolicy::Shown,

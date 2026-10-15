@@ -963,12 +963,6 @@ enum Commands {
         canary: bool,
     },
 
-    /// Manage GitHub-style releases on the server (notes + downloadable artifacts)
-    Release {
-        #[command(subcommand)]
-        action: ReleaseCommands,
-    },
-
     /// Log in to an Oak server
     Login {
         /// Remote server URL
@@ -2254,97 +2248,6 @@ enum MaintenanceCommands {
     Compact,
 }
 
-#[derive(Subcommand)]
-enum ReleaseCommands {
-    /// Cut a new release
-    New {
-        /// Tag name (e.g. v1.0.0). Free-form — doesn't have to match an oak tag.
-        tag: String,
-
-        /// Human-friendly title (defaults to the tag name)
-        #[arg(short, long)]
-        title: Option<String>,
-
-        /// Markdown release notes
-        #[arg(short, long)]
-        notes: Option<String>,
-
-        /// Source commit hash (defaults to whatever's already implied; optional)
-        #[arg(short, long)]
-        commit: Option<String>,
-
-        /// Create as a draft (hidden from anonymous viewers; not yet published)
-        #[arg(long)]
-        draft: bool,
-
-        /// Mark as a pre-release (excluded from "latest stable" lookups)
-        #[arg(long)]
-        prerelease: bool,
-    },
-
-    /// List releases for this repo
-    List,
-
-    /// Show release details
-    Show {
-        /// Tag name
-        tag: String,
-    },
-
-    /// Edit a release's title / notes / state
-    Edit {
-        /// Tag name
-        tag: String,
-
-        /// New title
-        #[arg(short, long)]
-        title: Option<String>,
-
-        /// New notes (markdown)
-        #[arg(short, long)]
-        notes: Option<String>,
-
-        /// Flip the draft flag
-        #[arg(long)]
-        draft: Option<bool>,
-
-        /// Flip the prerelease flag
-        #[arg(long)]
-        prerelease: Option<bool>,
-    },
-
-    /// Publish a draft release
-    Publish {
-        /// Tag name
-        tag: String,
-    },
-
-    /// Upload one or more artifacts to a release
-    Upload {
-        /// Tag name
-        tag: String,
-
-        /// One or more files to attach
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-    },
-
-    /// Remove an asset from a release
-    DeleteAsset {
-        /// Tag name
-        tag: String,
-
-        /// Asset filename
-        filename: String,
-    },
-
-    /// Delete a release entirely
-    Delete {
-        /// Tag name
-        tag: String,
-    },
-}
-
 /// Detect whether `cwd` lies inside a registered mount point.
 ///
 /// Returns the canonical mount-point path if so, `None` otherwise. The
@@ -2361,27 +2264,6 @@ fn mount_dest_for_cwd(cwd: &std::path::Path) -> Option<PathBuf> {
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn mount_dest_for_cwd(_cwd: &std::path::Path) -> Option<PathBuf> {
     None
-}
-
-/// Gate a CLI subcommand on the feature-flag system. Returns `Err` with a
-/// user-facing message when the feature isn't unlocked, so `main` can print
-/// it via `output::error` and exit nonzero.
-///
-/// The mechanism is the same as the web product (see
-/// [`oak_core::features`]) — but where the web UI keys off the signed-in
-/// user's admin status, the CLI keys off the `OAK_FEATURES` env var. See
-/// `feature_enabled_in_cli` for the parse rules.
-fn require_cli_feature(feature: oak_core::features::Feature) -> Result<(), String> {
-    if oak_core::features::feature_enabled_in_cli(feature) {
-        Ok(())
-    } else {
-        Err(format!(
-            "The `{slug}` feature is gated. Set {env}={slug} (or {env}=1 \
-             to enable all gated features) to use this command.",
-            slug = feature.slug(),
-            env = oak_core::features::CLI_FEATURES_ENV,
-        ))
-    }
 }
 
 fn init_logging(always_enable: bool) {
@@ -4551,59 +4433,6 @@ fn main() {
 
         Commands::Upgrade { force, canary } => rt.block_on(commands::upgrade::run(force, canary)),
 
-        Commands::Release { action } => {
-            if let Err(e) = require_cli_feature(oak_core::features::Feature::Releases) {
-                output::error(&e);
-                std::process::exit(1);
-            }
-            match action {
-                ReleaseCommands::New {
-                    tag,
-                    title,
-                    notes,
-                    commit,
-                    draft,
-                    prerelease,
-                } => rt.block_on(commands::release::new_release(
-                    &cwd,
-                    &tag,
-                    title.as_deref(),
-                    notes.as_deref(),
-                    commit.as_deref(),
-                    draft,
-                    prerelease,
-                )),
-                ReleaseCommands::List => rt.block_on(commands::release::list(&cwd)),
-                ReleaseCommands::Show { tag } => rt.block_on(commands::release::show(&cwd, &tag)),
-                ReleaseCommands::Edit {
-                    tag,
-                    title,
-                    notes,
-                    draft,
-                    prerelease,
-                } => rt.block_on(commands::release::edit(
-                    &cwd,
-                    &tag,
-                    title.as_deref(),
-                    notes.as_deref(),
-                    draft,
-                    prerelease,
-                )),
-                ReleaseCommands::Publish { tag } => {
-                    rt.block_on(commands::release::publish(&cwd, &tag))
-                }
-                ReleaseCommands::Upload { tag, files } => {
-                    rt.block_on(commands::release::upload(&cwd, &tag, &files))
-                }
-                ReleaseCommands::DeleteAsset { tag, filename } => {
-                    rt.block_on(commands::release::delete_asset(&cwd, &tag, &filename))
-                }
-                ReleaseCommands::Delete { tag } => {
-                    rt.block_on(commands::release::delete(&cwd, &tag))
-                }
-            }
-        }
-
         Commands::Login { remote } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
             commands::login::run(&remote)
@@ -4860,8 +4689,6 @@ fn main() {
             remote,
         } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-            // `oak mount` is always available — it is no longer behind the
-            // `OAK_FEATURES=mount` gate.
             match action {
                 Some(MountCommands::List { json }) => commands::mount::list(json),
                 Some(MountCommands::Finish {

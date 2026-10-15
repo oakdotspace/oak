@@ -88,5 +88,5 @@ then `origin`.
 - `oak pull` conflicts leave git's normal merge state. Resolve, then
   `git add <paths> && git commit --no-edit`, or `git merge --abort`.
   `oak pull --json` reports `conflict_paths` and exits non-zero.
-- Not supported: mounts/spaces, Oak CI, releases, chunked storage, `oak push --plan`.
+- Not supported: mounts/spaces, Oak CI, chunked storage, `oak push --plan`.
   Submodules are skipped when reading trees.

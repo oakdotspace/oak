@@ -139,7 +139,7 @@ These are interactive without flags and will hang or fail unattended:
 - `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` (and lowercase
   forms) are honored by Oak's HTTP client for every remote request.
 - `OAK_SERVE_TOKEN` (`oak serve` token), `OAK_MOUNTS_ROOT`, `OAK_URL` (macOS
-  mounter download base), `OAK_RELEASE_REPO`, `OAK_FEATURES`,
+  mounter download base), `OAK_RELEASE_REPO`,
   `OAK_TRUSTED_REMOTES` (tests).
 
 `oak environment --json` prints this registry from the binary itself, with

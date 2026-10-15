@@ -45,40 +45,8 @@ fn oak_command(home: &Path, cwd: &Path) -> tokio::process::Command {
         .current_dir(cwd)
         .env("HOME", home)
         .env("OAK_API_KEY", " \t ")
-        .env("OAK_FEATURES", "all")
         .env("OAK_NO_UPDATE_CHECK", "1");
     command
-}
-
-#[tokio::test]
-async fn release_request_prefers_repo_token_when_environment_is_blank() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/oak/repo/releases"))
-        .and(header("authorization", format!("Bearer {REPO_TOKEN}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "releases": []
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let home = tempfile::tempdir().unwrap();
-    let checkout = home.path().join("repo");
-    std::fs::create_dir_all(&checkout).unwrap();
-    let _repo = fixture_repo(&checkout, &server.uri());
-    write_account_credential(home.path(), &server.uri());
-
-    let output = oak_command(home.path(), &checkout)
-        .args(["release", "list"])
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[tokio::test]

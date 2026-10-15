@@ -14,8 +14,6 @@ pub struct Capabilities {
     pub branch_parents: bool,
     /// Tags: `oak tag ...`.
     pub tags: bool,
-    /// Releases: `oak release ...`.
-    pub releases: bool,
     /// Content-defined chunking exposed at the storage layer.
     /// Used by `oak push` / `oak pull` against an Oak server.
     pub chunks: bool,
@@ -30,7 +28,6 @@ impl Capabilities {
         Self {
             branch_parents: true,
             tags: true,
-            releases: true,
             chunks: true,
             branch_metadata: true,
         }
@@ -41,7 +38,6 @@ impl Capabilities {
         Self {
             branch_parents: false,
             tags: false,
-            releases: false,
             chunks: false,
             branch_metadata: false,
         }

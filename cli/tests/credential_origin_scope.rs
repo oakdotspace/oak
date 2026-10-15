@@ -81,7 +81,6 @@ fn oak_command(home: &Path, cwd: &Path) -> tokio::process::Command {
         .env_remove("OAK_REMOTE")
         .env_remove("OAK_REPO")
         .env_remove("OAK_TRUSTED_REMOTES")
-        .env("OAK_FEATURES", "all")
         .env("OAK_NO_UPDATE_CHECK", "1")
         .env("OAK_AUTHOR", "tester")
         .kill_on_drop(true);
@@ -267,7 +266,6 @@ async fn persisted_foreign_remote_never_receives_repository_key_from_any_family(
             "branch show --remote",
             &["branch", "show", "@branch", "--remote", "--json"],
         ),
-        ("release list", &["release", "list"]),
         ("merge", &["merge", "--json"]),
         ("finish", &["finish", "--desc", "done", "--json"]),
     ];
@@ -419,7 +417,6 @@ async fn authenticated_requests_never_follow_cross_origin_redirects() {
             "branch show --remote",
             &["branch", "show", "@branch", "--remote", "--json"],
         ),
-        ("release list", &["release", "list"]),
     ];
     for (label, args) in families {
         let target = server_answering(200).await;

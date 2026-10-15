@@ -948,7 +948,6 @@ impl Repository for GitRepository {
         Capabilities {
             branch_parents: true, // stored in the sidecar
             tags: true,
-            releases: false,
             chunks: false,
             branch_metadata: true, // stored in the sidecar
         }

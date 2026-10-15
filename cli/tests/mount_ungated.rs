@@ -1,9 +1,9 @@
-//! `oak mount` is not behind a feature flag.
+//! `oak mount` runs with a bare environment.
 //!
-//! It used to be gated behind `OAK_FEATURES=mount`, which — among other things
-//! — wedged the FSKit broker that launchd spawns without that env, hanging
-//! `/sbin/mount`. The gate has been removed; this pins that mount stays usable
-//! with no `OAK_FEATURES` set so the gate can't quietly come back.
+//! It used to be gated behind an `OAK_FEATURES=mount` env var, which — among
+//! other things — wedged the FSKit broker that launchd spawns without that env,
+//! hanging `/sbin/mount`. The CLI no longer has feature gates at all; this pins
+//! that mount stays usable without any opt-in env var.
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
@@ -12,10 +12,9 @@ use std::process::Command;
 const OAK: &str = env!("CARGO_BIN_EXE_oak");
 
 #[test]
-fn mount_command_runs_without_oak_features() {
+fn mount_command_runs_without_opt_in_env() {
     let out = Command::new(OAK)
         .args(["mount", "list"])
-        .env_remove("OAK_FEATURES")
         .output()
         .expect("run oak mount list");
 
@@ -30,7 +29,7 @@ fn mount_command_runs_without_oak_features() {
     );
     assert!(
         out.status.success(),
-        "`oak mount list` should succeed without OAK_FEATURES: {text}"
+        "`oak mount list` should succeed without any opt-in env var: {text}"
     );
 }
 
@@ -42,7 +41,6 @@ fn mount_command_runs_without_oak_features() {
 fn bare_mount_prints_help_without_mounting() {
     let out = Command::new(OAK)
         .args(["mount", "--remote", "http://127.0.0.1:9"])
-        .env_remove("OAK_FEATURES")
         .env("OAK_NO_UPDATE_CHECK", "1")
         .output()
         .expect("run bare oak mount");
@@ -81,7 +79,6 @@ fn bare_mount_prints_help_without_mounting() {
 fn mount_bare_repo_resolves_like_clone() {
     let out = Command::new(OAK)
         .args(["mount", "somerepo", "--remote", "http://127.0.0.1:9"])
-        .env_remove("OAK_FEATURES")
         .env_remove("OAK_AUTHOR")
         .env("OAK_NO_UPDATE_CHECK", "1")
         .output()
