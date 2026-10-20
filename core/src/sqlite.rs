@@ -366,6 +366,51 @@ fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>> {
     zstd::decode_all(data).map_err(|e| OakError::Database(format!("zstd decompress: {e}")))
 }
 
+/// Decompress a stored tree row. A manifest walk reads one row per directory,
+/// and [`zstd_decompress`] builds a fresh decompression context per call,
+/// which costs several times the decode itself on rows this small. Reuse one
+/// context and output buffer per thread. Tree frames don't record their
+/// decoded size, so the buffer grows on demand; rows past `MAX_REUSED` (or
+/// corrupt ones) go through the streaming decoder, which reports the error.
+fn zstd_decompress_tree(data: &[u8]) -> Result<Vec<u8>> {
+    use std::cell::RefCell;
+    const INITIAL: usize = 64 * 1024;
+    const KEEP: usize = 1024 * 1024;
+    const MAX_REUSED: usize = 16 * 1024 * 1024;
+    thread_local! {
+        static TREE_DECODER: RefCell<Option<(zstd::bulk::Decompressor<'static>, Vec<u8>)>> =
+            const { RefCell::new(None) };
+    }
+    // An empty row is an incomplete frame to the streaming decoder but
+    // decodes to nothing in bulk; keep the streaming decoder's error.
+    if data.is_empty() {
+        return zstd_decompress(data);
+    }
+    TREE_DECODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let decoder = zstd::bulk::Decompressor::new()
+                .map_err(|e| OakError::Database(format!("zstd decompress: {e}")))?;
+            *slot = Some((decoder, Vec::with_capacity(INITIAL)));
+        }
+        let (decoder, buf) = slot.as_mut().expect("decoder initialized above");
+        loop {
+            buf.clear();
+            match decoder.decompress_to_buffer(data, buf) {
+                Ok(_) => {
+                    let raw = buf.as_slice().to_vec();
+                    if buf.capacity() > KEEP {
+                        *buf = Vec::with_capacity(INITIAL);
+                    }
+                    return Ok(raw);
+                }
+                Err(_) if buf.capacity() < MAX_REUSED => buf.reserve(buf.capacity() * 4),
+                Err(_) => return zstd_decompress(data),
+            }
+        }
+    })
+}
+
 /// Encode blob content for storage: zstd when it actually shrinks, else raw.
 /// Returns the bytes to store and the codec marker. Hashing is always over the
 /// plaintext, so this choice never affects a blob's content-addressed identity.
@@ -3020,7 +3065,7 @@ impl Repository for SqliteRepository {
         match row {
             None => Ok(None), // no such tree
             Some(Some(content)) => {
-                let raw = zstd_decompress(&content)?;
+                let raw = zstd_decompress_tree(&content)?;
                 let actual = hash_bytes(&raw);
                 if &actual != hash {
                     return Err(OakError::InvalidHash(format!(
@@ -4189,6 +4234,43 @@ impl Repository for SqliteRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_decoder_reuses_context_and_grows_for_large_rows() {
+        let small = b"blob\ta.txt\tabc\tregular".to_vec();
+        // Larger than the initial 64 KiB buffer and poorly compressible.
+        let large: Vec<u8> = (0..300_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for raw in [&small, &large, &small] {
+            let stored = zstd_compress(raw).unwrap();
+            assert_eq!(&zstd_decompress_tree(&stored).unwrap(), raw);
+        }
+        let frame = zstd_compress(&small).unwrap();
+        for bad in [
+            b"not a zstd frame".to_vec(),
+            Vec::new(),
+            [frame.as_slice(), b"trailing"].concat(),
+            frame[..frame.len() - 1].to_vec(),
+        ] {
+            assert_eq!(
+                zstd_decompress_tree(&bad).is_err(),
+                zstd_decompress(&bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        let two = [frame.as_slice(), frame.as_slice()].concat();
+        assert_eq!(
+            zstd_decompress_tree(&two).unwrap(),
+            zstd_decompress(&two).unwrap()
+        );
+        assert!(zstd_decompress_tree(b"not a zstd frame").is_err());
+        // A failed row leaves the per-thread decoder usable.
+        assert_eq!(
+            zstd_decompress_tree(&zstd_compress(&small).unwrap()).unwrap(),
+            small
+        );
+    }
 
     fn delete_migration_row(db_path: &Path, version: &str) {
         let conn = Connection::open(db_path).unwrap();

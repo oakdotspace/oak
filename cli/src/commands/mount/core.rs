@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -197,6 +198,12 @@ pub struct MountCore {
     /// usable; in that case base files without cached metadata stat as size 0
     /// for the mount session.
     base_sizes: HashMap<String, u64>,
+    /// Sizes fetched from the remote the first time a directory whose files
+    /// had no local size was listed (see [`MountCore::prefetch_dir_sizes`]).
+    fetched_sizes: Mutex<HashMap<String, u64>>,
+    /// Set after a remote size lookup fails, so an offline mount doesn't wait
+    /// on the remote again for every new directory.
+    remote_sizes_failed: AtomicBool,
     /// Stable mtime for clean (un-dirtied) files and directories — the
     /// timestamp of the base commit we mounted. Returning a *fresh*
     /// `SystemTime::now()` on every getattr/lookup makes editors like vim
@@ -433,6 +440,8 @@ impl MountCore {
             state_dir,
             cache,
             base_sizes: sizes.clone(),
+            fetched_sizes: Mutex::new(HashMap::new()),
+            remote_sizes_failed: AtomicBool::new(false),
             base_mtime,
             fetch_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
             ignore,
@@ -538,6 +547,68 @@ impl MountCore {
             .map(|n| self.node_attr(n, &inner.overlay))
     }
 
+    /// Size a directory's base files before its children are first
+    /// materialized: any file with no size in the startup map or the local
+    /// cache gets one, from a single batched `blobs/info` request for the
+    /// whole directory. This replaces sizing every blob in the repo before
+    /// the mount serves anything — each directory pays for its own files the
+    /// first time it's listed or looked into. Runs without the inode lock, so
+    /// other operations proceed during the round trip. After a remote failure
+    /// (offline), unknown sizes stat as 0 for the rest of the session, as
+    /// they did when the startup lookup failed.
+    fn prefetch_dir_sizes(&self, ino: u64) {
+        if self.remote_sizes_failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let base_tree = {
+            let inner = self.inner.lock().unwrap();
+            match inner.nodes.get(&ino).map(|n| &n.kind) {
+                Some(NodeKind::Directory {
+                    base_tree: Some(tree),
+                    loaded: false,
+                }) => tree.clone(),
+                _ => return,
+            }
+        };
+        let Ok(Some(tree)) = self.cache.get_tree(&base_tree) else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let missing: Vec<String> = tree
+            .entries
+            .iter()
+            .filter(|e| e.kind == TreeEntryKind::Blob && seen.insert(e.hash.as_str()))
+            .filter(|e| self.base_blob_size(&e.hash).is_none())
+            .map(|e| e.hash.as_str().to_string())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        // Drive the request from a scratch thread so `block_on` never runs on
+        // a runtime worker, whoever calls us (see `load_mount_ignore`).
+        let fetched = std::thread::scope(|s| {
+            s.spawn(|| {
+                self.rt.block_on(super::remote::fetch_blob_sizes(
+                    &self.cache,
+                    &self.cfg.remote_url,
+                    &self.cfg.owner,
+                    &self.cfg.repo,
+                    &missing,
+                    self.token.as_deref(),
+                ))
+            })
+            .join()
+        });
+        match fetched {
+            Ok(Ok(sizes)) => self.fetched_sizes.lock().unwrap().extend(sizes),
+            Ok(Err(e)) => {
+                tracing::warn!(?e, %base_tree, "mount: couldn't fetch blob sizes; unknown sizes stat as 0");
+                self.remote_sizes_failed.store(true, Ordering::Relaxed);
+            }
+            Err(_) => tracing::warn!(%base_tree, "mount: blob-size fetch thread panicked"),
+        }
+    }
+
     fn ensure_dir_loaded(&self, inner: &mut Inner, ino: u64) -> std::result::Result<(), i32> {
         let (base_tree, parent_path) = {
             let node = inner.nodes.get(&ino).ok_or(libc::ENOENT)?;
@@ -626,6 +697,7 @@ impl MountCore {
 
     /// `lookup`: resolve `(parent, name)` to a child's attributes.
     pub fn lookup(&self, parent: u64, name: &OsStr) -> Option<NodeAttr> {
+        self.prefetch_dir_sizes(parent);
         let mut inner = self.inner.lock().unwrap();
         self.ensure_dir_loaded(&mut inner, parent).ok()?;
         let parent_node = inner.nodes.get(&parent)?;
@@ -639,6 +711,7 @@ impl MountCore {
     /// `readdir`: directory contents including `.` and `..`. Errors with
     /// `ENOENT`/`ENOTDIR`.
     pub fn readdir(&self, ino: u64) -> std::result::Result<Vec<DirEntry>, i32> {
+        self.prefetch_dir_sizes(ino);
         let mut inner = self.inner.lock().unwrap();
         self.ensure_dir_loaded(&mut inner, ino)?;
         let node = inner.nodes.get(&ino).ok_or(libc::ENOENT)?;
@@ -760,6 +833,7 @@ impl MountCore {
     /// separate cold fetch per file. The subsequent reads then hit the local
     /// cache. Best-effort: errors are logged, never surfaced.
     pub fn prefetch_dir_children(&self, ino: u64) {
+        self.prefetch_dir_sizes(ino);
         let hashes: Vec<Hash> = {
             let mut inner = self.inner.lock().unwrap();
             if self.ensure_dir_loaded(&mut inner, ino).is_err() {
@@ -1326,14 +1400,17 @@ impl MountCore {
     }
 
     /// Size for a committed base blob when serving attributes. Prefer the
-    /// startup size map, but always fall back to the local cache when a hash is
-    /// missing — including when the whole startup map is empty (a cold lazy
-    /// mount that skipped all-repo blob metadata prefetch). `blob_size` reads
-    /// the chunk-length index (or the blob record) and returns `None` only on a
-    /// genuine cache miss, so a wide-directory listing degrades to a cheap
-    /// indexed probe per file rather than the old hard `size 0`.
+    /// startup size map, then sizes fetched per directory
+    /// ([`Self::prefetch_dir_sizes`]), then the local cache — the startup map
+    /// is empty on a lazy mount. `blob_size` reads the chunk-length index (or
+    /// the blob record) and returns `None` only on a genuine cache miss, so a
+    /// wide-directory listing degrades to a cheap indexed probe per file
+    /// rather than the old hard `size 0`.
     fn base_blob_size(&self, hash: &Hash) -> Option<u64> {
         if let Some(size) = self.base_sizes.get(hash.as_str()) {
+            return Some(*size);
+        }
+        if let Some(size) = self.fetched_sizes.lock().unwrap().get(hash.as_str()) {
             return Some(*size);
         }
         self.blob_size(hash)
@@ -1347,7 +1424,7 @@ impl MountCore {
                 return Some(chunks.iter().map(|c| c.length as u64).sum());
             }
         }
-        self.cache.get_blob(hash).ok().flatten().map(|b| b.size)
+        self.cache.get_blob_size(hash).ok().flatten()
     }
 }
 
@@ -2081,6 +2158,138 @@ mod tests {
             b"hello",
             "content reads still use the cached blob even when size metadata was deferred"
         );
+    }
+
+    /// A fresh lazy mount: the cache holds the tree but no blob rows or chunk
+    /// refs, so every size has to come from `remote_url`'s `blobs/info`.
+    fn build_core_without_blob_metadata(
+        remote_url: &str,
+        files: &[(&str, u64)],
+    ) -> (
+        MountCore,
+        HashMap<String, u64>,
+        tokio::runtime::Runtime,
+        TempDir,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let cache = Arc::new(SqliteRepository::open_relaxed(&state_dir.join("cache.db")).unwrap());
+        let mut remote_sizes = HashMap::new();
+        let entries: Vec<ManifestEntry> = files
+            .iter()
+            .map(|(path, size)| {
+                let blob_hash = oak_core::hash_string(&format!("{path}:{size}"));
+                remote_sizes.insert(blob_hash.as_str().to_string(), *size);
+                ManifestEntry {
+                    path: (*path).to_string(),
+                    blob_hash,
+                    mode: FileMode::Regular,
+                }
+            })
+            .collect();
+        let root = cache.put_tree(entries).unwrap();
+        let cfg = MountConfig {
+            id: "testid".into(),
+            mount_point: state_dir.join("mnt"),
+            remote_url: remote_url.into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            base_branch: "main".into(),
+            base_commit: String::new(),
+            virtual_branch: "vb".into(),
+            mounted_branch: None,
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let manifest = Manifest {
+            hash: root,
+            entries: Vec::new(),
+        };
+        let core = MountCore::new(
+            cfg,
+            cache,
+            &manifest,
+            &HashMap::new(),
+            None,
+            rt.handle().clone(),
+            state_dir,
+            SystemTime::now(),
+        )
+        .unwrap();
+        (core, remote_sizes, rt, dir)
+    }
+
+    /// `blobs/info` stub answering with `sizes` for whatever hashes are asked.
+    fn blobs_info_responder(
+        sizes: HashMap<String, u64>,
+    ) -> impl Fn(&wiremock::Request) -> wiremock::ResponseTemplate {
+        move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let blobs: Vec<serde_json::Value> = body["hashes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| {
+                    let hash = h.as_str().unwrap();
+                    serde_json::json!({ "hash": hash, "size": sizes[hash] })
+                })
+                .collect();
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "blobs": blobs }))
+        }
+    }
+
+    #[test]
+    fn listing_a_directory_fetches_its_sizes_in_one_request() {
+        let server_rt = tokio::runtime::Runtime::new().unwrap();
+        let server = server_rt.block_on(wiremock::MockServer::start());
+        let files = [("src/a.rs", 11), ("src/b.rs", 22), ("docs/c.md", 33)];
+        let (core, remote_sizes, _rt, _dir) =
+            build_core_without_blob_metadata(&server.uri(), &files);
+        server_rt.block_on(
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/api/o/r/blobs/info"))
+                .respond_with(blobs_info_responder(remote_sizes))
+                // One per directory with files; none at startup or for the root.
+                .expect(2)
+                .mount(&server),
+        );
+
+        core.readdir(ROOT_INODE).expect("root readdir");
+        let src = core.lookup(ROOT_INODE, OsStr::new("src")).unwrap();
+        core.readdir(src.ino).expect("src readdir");
+        assert_eq!(core.lookup(src.ino, OsStr::new("a.rs")).unwrap().size, 11);
+        assert_eq!(core.lookup(src.ino, OsStr::new("b.rs")).unwrap().size, 22);
+        let docs = core.lookup(ROOT_INODE, OsStr::new("docs")).unwrap();
+        assert_eq!(core.lookup(docs.ino, OsStr::new("c.md")).unwrap().size, 33);
+        // Looking again doesn't re-fetch.
+        assert_eq!(core.lookup(docs.ino, OsStr::new("c.md")).unwrap().size, 33);
+        server_rt.block_on(server.verify());
+    }
+
+    #[test]
+    fn a_failed_size_lookup_stops_further_remote_size_requests() {
+        let server_rt = tokio::runtime::Runtime::new().unwrap();
+        let server = server_rt.block_on(wiremock::MockServer::start());
+        let files = [("src/a.rs", 11), ("docs/c.md", 33)];
+        let (core, _remote_sizes, _rt, _dir) =
+            build_core_without_blob_metadata(&server.uri(), &files);
+        server_rt.block_on(
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/api/o/r/blobs/info"))
+                .respond_with(wiremock::ResponseTemplate::new(503))
+                .expect(1)
+                .mount(&server),
+        );
+
+        let src = core.lookup(ROOT_INODE, OsStr::new("src")).unwrap();
+        assert_eq!(core.lookup(src.ino, OsStr::new("a.rs")).unwrap().size, 0);
+        let docs = core.lookup(ROOT_INODE, OsStr::new("docs")).unwrap();
+        assert_eq!(core.lookup(docs.ino, OsStr::new("c.md")).unwrap().size, 0);
+        server_rt.block_on(server.verify());
     }
 
     #[test]

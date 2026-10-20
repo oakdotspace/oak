@@ -899,7 +899,11 @@ pub fn switch_unsupported_message(dest: &Path) -> String {
 /// than blocking the mount, which must come up even offline.
 ///
 /// Shared by the fresh `serve` cold path and `serve_resume` so the two can't
-/// drift — both must seed sizes or the mount serves empty files.
+/// drift — both must seed sizes or the mount serves empty files. Windows only:
+/// ProjFS builds its whole tree from the manifest up front, while the FUSE /
+/// FSKit core sizes each directory when it's first listed
+/// (`MountCore::prefetch_dir_sizes`).
+#[cfg(target_os = "windows")]
 async fn rebuild_base_sizes(
     cache: &SqliteRepository,
     manifest_hash: &Hash,
@@ -922,8 +926,8 @@ async fn rebuild_base_sizes(
         if let Some(chunks) = chunks.filter(|c| !c.is_empty()) {
             let total = chunks.iter().map(|c| c.length as u64).sum();
             sizes.insert(entry.blob_hash.as_str().to_string(), total);
-        } else if let Some(blob) = cache.get_blob(&entry.blob_hash)? {
-            sizes.insert(entry.blob_hash.as_str().to_string(), blob.size);
+        } else if let Some(size) = cache.get_blob_size(&entry.blob_hash)? {
+            sizes.insert(entry.blob_hash.as_str().to_string(), size);
         } else {
             missing.push(entry.blob_hash.as_str().to_string());
         }
@@ -1181,13 +1185,14 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         entries: Vec::new(),
     };
 
-    // Seed the stat-size map so `getattr` reports real sizes from the first
-    // listing. The repo-cache fast path already carries them; otherwise derive
-    // them from the just-fetched manifest (local cache first, one `blobs/info`
-    // round trip for the rest). Skipping this left every base file statting as
-    // size 0, which the kernel then serves as an empty file.
+    // The stat-size map `getattr` serves from. The repo-cache fast path
+    // already carries it. Otherwise the FUSE / FSKit core sizes each directory
+    // the first time it's listed (`MountCore::prefetch_dir_sizes`) instead of
+    // sizing every blob in the repo before the mount comes up; ProjFS builds
+    // its whole tree up front, so Windows still derives the map here.
     let sizes: HashMap<String, u64> = match cached_sizes {
         Some(sizes) => sizes,
+        #[cfg(target_os = "windows")]
         None => {
             rebuild_base_sizes(
                 &cache,
@@ -1199,6 +1204,8 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
             )
             .await?
         }
+        #[cfg(not(target_os = "windows"))]
+        None => HashMap::new(),
     };
 
     // Hand off to the FUSE layer (blocks until unmount).
@@ -1272,23 +1279,43 @@ pub async fn serve_resume(dest: &Path) -> Result<()> {
         .get_commit(&head)?
         .ok_or_else(|| OakError::Server("virtual branch head commit missing".into()))?;
     let base_mtime: std::time::SystemTime = head_commit.timestamp.into();
-    let manifest = cache
-        .get_manifest(&head_commit.manifest_hash)?
-        .ok_or_else(|| OakError::Server("head manifest missing".into()))?;
 
-    // Rebuild the stat-size table the backend serves `getattr` from (shared
-    // with the fresh `serve` cold path). Local first, one `blobs/info` round
-    // trip for anything not cached; an offline failure degrades those sizes to
-    // 0 instead of blocking the resume, and reads still hydrate lazily.
-    let sizes = rebuild_base_sizes(
-        &cache,
-        &head_commit.manifest_hash,
-        &cfg.remote_url,
-        &cfg.owner,
-        &cfg.repo,
-        token.as_deref(),
-    )
-    .await?;
+    // ProjFS (Windows) builds its tree from the full manifest and the
+    // stat-size table up front (shared with the fresh `serve` cold path):
+    // local first, one `blobs/info` round trip for anything not cached; an
+    // offline failure degrades those sizes to 0 instead of blocking the
+    // resume, and reads still hydrate lazily.
+    #[cfg(target_os = "windows")]
+    let (manifest, sizes) = {
+        let manifest = cache
+            .get_manifest(&head_commit.manifest_hash)?
+            .ok_or_else(|| OakError::Server("head manifest missing".into()))?;
+        let sizes = rebuild_base_sizes(
+            &cache,
+            &head_commit.manifest_hash,
+            &cfg.remote_url,
+            &cfg.owner,
+            &cfg.repo,
+            token.as_deref(),
+        )
+        .await?;
+        (manifest, sizes)
+    };
+    // The FUSE / FSKit core walks the head tree lazily and sizes each
+    // directory when it's first listed, so the resume doesn't flatten the
+    // manifest or size every blob before serving — the same shape `serve`
+    // hands it.
+    #[cfg(not(target_os = "windows"))]
+    let (manifest, sizes) = {
+        if !cache.has_tree(&head_commit.manifest_hash)? {
+            return Err(OakError::Server("head manifest missing".into()));
+        }
+        let manifest = Manifest {
+            hash: head_commit.manifest_hash.clone(),
+            entries: Vec::new(),
+        };
+        (manifest, HashMap::new())
+    };
 
     output::success(&format!(
         "Resuming mount {}/{} at {} (virtual branch {}).",

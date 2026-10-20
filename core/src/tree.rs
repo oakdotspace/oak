@@ -417,6 +417,38 @@ where
     Ok(out)
 }
 
+/// `prefix/name`, allocated at exactly its final length. `format!` reserves
+/// about twice the prefix length here, and a flattened manifest keeps one of
+/// these per file.
+pub(crate) fn child_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        return name.to_string();
+    }
+    let mut path = String::with_capacity(prefix.len() + 1 + name.len());
+    path.push_str(prefix);
+    path.push('/');
+    path.push_str(name);
+    path
+}
+
+/// Append every blob under the tree `root` to `out`, with paths prefixed by
+/// `prefix` (the tree's own path; empty for a root).
+pub(crate) fn flatten_subtree_into<F>(
+    root: &Hash,
+    prefix: &str,
+    fetch: &mut F,
+    out: &mut Vec<ManifestEntry>,
+) -> Result<()>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    if root == &Tree::empty_hash() {
+        return Ok(());
+    }
+    let tree = fetch(root)?;
+    flatten_recursive(&tree, prefix, fetch, out)
+}
+
 fn flatten_recursive<F>(
     tree: &Tree,
     prefix: &str,
@@ -427,11 +459,7 @@ where
     F: FnMut(&Hash) -> Result<Tree>,
 {
     for entry in &tree.entries {
-        let path = if prefix.is_empty() {
-            entry.name.clone()
-        } else {
-            format!("{}/{}", prefix, entry.name)
-        };
+        let path = child_path(prefix, &entry.name);
         match entry.kind {
             TreeEntryKind::Blob => {
                 out.push(ManifestEntry {
@@ -528,30 +556,303 @@ where
     }
 }
 
-/// Diff two trees, returning file-level changes with rename detection.
+/// Diff two trees, returning file-level changes with exact-hash rename
+/// detection.
 ///
-/// Currently flattens both sides and reuses [`Manifest::diff_with_renames`].
-/// Hash-equal short-circuit at the subtree level is a future optimization.
+/// Walks both trees together and descends only into subtrees whose hashes
+/// differ, so a change touching `k` paths fetches O(k × depth) trees instead
+/// of flattening both sides. The changed entries are then classified by
+/// [`Manifest::diff_entries_with_renames`], so the result — rename pairing
+/// included — is exactly what flattening both trees in name order and
+/// diffing those manifests produces.
 pub fn diff_trees<F>(
     a_root: Option<&Hash>,
     b_root: Option<&Hash>,
     fetch: &mut F,
-    config: &RenameConfig,
+    _config: &RenameConfig,
 ) -> Result<Vec<FileChange>>
 where
     F: FnMut(&Hash) -> Result<Tree>,
 {
-    let a_entries = match a_root {
-        Some(h) => flatten_tree(h, fetch)?,
-        None => Vec::new(),
+    let empty = Tree::empty_hash();
+    let a_root = a_root.unwrap_or(&empty);
+    let b_root = b_root.unwrap_or(&empty);
+    let mut old_side = Vec::new();
+    let mut new_side = Vec::new();
+    diff_subtrees(a_root, b_root, "", fetch, &mut old_side, &mut new_side)?;
+    let old = Manifest {
+        hash: a_root.clone(),
+        entries: old_side,
     };
-    let b_entries = match b_root {
-        Some(h) => flatten_tree(h, fetch)?,
-        None => Vec::new(),
-    };
-    let a = Manifest::new(a_entries);
-    let b = Manifest::new(b_entries);
-    Ok(a.diff_with_renames(&b, config))
+    Ok(old.diff_entries_with_renames(&new_side))
+}
+
+/// Fetch a tree, answering the empty-tree sentinel without a lookup (it is
+/// never stored).
+pub(crate) fn load_tree<F>(hash: &Hash, fetch: &mut F) -> Result<Tree>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    if hash == &Tree::empty_hash() {
+        Ok(Tree::empty())
+    } else {
+        fetch(hash)
+    }
+}
+
+/// A tree's entries in name order. Oak trees are stored sorted, but other
+/// backends (git sorts directories as `name/`) need not be.
+pub(crate) fn entries_by_name(tree: &Tree) -> Vec<&TreeEntry> {
+    let mut entries: Vec<&TreeEntry> = tree.entries.iter().collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+/// Collect the entries that differ between trees `a` and `b` (both rooted at
+/// `prefix`): `old` gets the `a`-side files, `new` the `b`-side files.
+/// Subtrees with equal hashes are skipped without being fetched.
+fn diff_subtrees<F>(
+    a: &Hash,
+    b: &Hash,
+    prefix: &str,
+    fetch: &mut F,
+    old: &mut Vec<ManifestEntry>,
+    new: &mut Vec<ManifestEntry>,
+) -> Result<()>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    if a == b {
+        return Ok(());
+    }
+    let a_tree = load_tree(a, fetch)?;
+    let b_tree = load_tree(b, fetch)?;
+    let a_entries = entries_by_name(&a_tree);
+    let b_entries = entries_by_name(&b_tree);
+    let (mut i, mut j) = (0, 0);
+    while i < a_entries.len() || j < b_entries.len() {
+        let order = match (a_entries.get(i), b_entries.get(j)) {
+            (Some(x), Some(y)) => x.name.cmp(&y.name),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, _) => std::cmp::Ordering::Greater,
+        };
+        match order {
+            std::cmp::Ordering::Less => {
+                push_entry_files(a_entries[i], prefix, fetch, old)?;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                push_entry_files(b_entries[j], prefix, fetch, new)?;
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let (x, y) = (a_entries[i], b_entries[j]);
+                i += 1;
+                j += 1;
+                if x.kind == y.kind && x.hash == y.hash && x.mode == y.mode {
+                    continue;
+                }
+                if x.kind == TreeEntryKind::Tree && y.kind == TreeEntryKind::Tree {
+                    let path = child_path(prefix, &x.name);
+                    diff_subtrees(&x.hash, &y.hash, &path, fetch, old, new)?;
+                } else {
+                    push_entry_files(x, prefix, fetch, old)?;
+                    push_entry_files(y, prefix, fetch, new)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every file at or under `entry` (a direct child of the tree at `prefix`).
+fn push_entry_files<F>(
+    entry: &TreeEntry,
+    prefix: &str,
+    fetch: &mut F,
+    out: &mut Vec<ManifestEntry>,
+) -> Result<()>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    let path = child_path(prefix, &entry.name);
+    match entry.kind {
+        TreeEntryKind::Blob => {
+            out.push(ManifestEntry {
+                path,
+                blob_hash: entry.hash.clone(),
+                mode: entry.mode,
+            });
+            Ok(())
+        }
+        TreeEntryKind::Tree => flatten_subtree_into(&entry.hash, &path, fetch, out),
+    }
+}
+
+/// Random small repos for checking tree-level walks against their flat
+/// equivalents.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::collections::HashMap;
+
+    pub(crate) struct Rng(pub(crate) u64);
+
+    impl Rng {
+        pub(crate) fn below(&mut self, n: u64) -> u64 {
+            // xorshift64*
+            let mut x = self.0 | 1;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
+        }
+    }
+
+    // A tiny alphabet and shallow depth make sides collide on names and on
+    // file-vs-directory positions.
+    const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+
+    fn random_path(rng: &mut Rng) -> String {
+        let depth = 1 + rng.below(3);
+        (0..depth)
+            .map(|_| NAMES[rng.below(NAMES.len() as u64) as usize])
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    // Few distinct contents, so exact-hash renames and duplicate blobs occur.
+    fn random_blob(rng: &mut Rng) -> Hash {
+        hash_string(&format!("content-{}", rng.below(6)))
+    }
+
+    fn random_mode(rng: &mut Rng) -> FileMode {
+        match rng.below(8) {
+            0 => FileMode::Executable,
+            1 => FileMode::Symlink,
+            _ => FileMode::Regular,
+        }
+    }
+
+    fn is_under(path: &str, dir: &str) -> bool {
+        path.len() > dir.len() && path.starts_with(dir) && path.as_bytes()[dir.len()] == b'/'
+    }
+
+    /// Add `entry`, dropping whatever it would clash with: the same path, a
+    /// file at one of its ancestor directories, or files beneath it.
+    fn put(entries: &mut Vec<ManifestEntry>, entry: ManifestEntry) {
+        entries.retain(|e| {
+            e.path != entry.path
+                && !is_under(&entry.path, &e.path)
+                && !is_under(&e.path, &entry.path)
+        });
+        entries.push(entry);
+    }
+
+    pub(crate) fn random_entries(rng: &mut Rng, files: u64) -> Vec<ManifestEntry> {
+        let mut entries = Vec::new();
+        for _ in 0..files {
+            let entry = ManifestEntry {
+                path: random_path(rng),
+                blob_hash: random_blob(rng),
+                mode: random_mode(rng),
+            };
+            put(&mut entries, entry);
+        }
+        entries
+    }
+
+    /// Apply `edits` random edits: content changes, mode flips, deletes,
+    /// adds, renames, and file/directory replacements.
+    pub(crate) fn mutate(rng: &mut Rng, base: &[ManifestEntry], edits: u64) -> Vec<ManifestEntry> {
+        let mut entries = base.to_vec();
+        for _ in 0..edits {
+            let pick = |rng: &mut Rng, entries: &[ManifestEntry]| {
+                (!entries.is_empty()).then(|| rng.below(entries.len() as u64) as usize)
+            };
+            match rng.below(6) {
+                0 => {
+                    if let Some(i) = pick(rng, &entries) {
+                        entries[i].blob_hash = random_blob(rng);
+                    }
+                }
+                1 => {
+                    if let Some(i) = pick(rng, &entries) {
+                        entries[i].mode = random_mode(rng);
+                    }
+                }
+                2 => {
+                    if let Some(i) = pick(rng, &entries) {
+                        entries.remove(i);
+                    }
+                }
+                3 => {
+                    if let Some(i) = pick(rng, &entries) {
+                        let moved = entries.remove(i);
+                        let path = random_path(rng);
+                        put(&mut entries, ManifestEntry { path, ..moved });
+                    }
+                }
+                4 => {
+                    // Replace a directory with a file (or a file with a dir).
+                    if let Some(i) = pick(rng, &entries) {
+                        let path = entries[i].path.clone();
+                        let target = match rng.below(2) {
+                            0 => path.rsplit_once('/').map(|(dir, _)| dir.to_string()),
+                            _ => Some(format!("{path}/{}", NAMES[rng.below(4) as usize])),
+                        };
+                        if let Some(path) = target {
+                            let entry = ManifestEntry {
+                                path,
+                                blob_hash: random_blob(rng),
+                                mode: random_mode(rng),
+                            };
+                            put(&mut entries, entry);
+                        }
+                    }
+                }
+                _ => {
+                    let entry = ManifestEntry {
+                        path: random_path(rng),
+                        blob_hash: random_blob(rng),
+                        mode: random_mode(rng),
+                    };
+                    put(&mut entries, entry);
+                }
+            }
+        }
+        entries
+    }
+
+    /// An in-memory tree store.
+    #[derive(Default)]
+    pub(crate) struct Store {
+        pub(crate) trees: HashMap<Hash, Tree>,
+    }
+
+    impl Store {
+        pub(crate) fn add_entries(&mut self, entries: &[ManifestEntry]) -> Hash {
+            let built = build_tree(entries).expect("random entries are clash-free");
+            for tree in built.trees {
+                self.trees.insert(tree.hash.clone(), tree);
+            }
+            built.root_hash
+        }
+
+        pub(crate) fn add_trees(&mut self, trees: Vec<Tree>) {
+            for tree in trees {
+                self.trees.insert(tree.hash.clone(), tree);
+            }
+        }
+
+        pub(crate) fn fetch(&self, hash: &Hash) -> Result<Tree> {
+            self.trees
+                .get(hash)
+                .cloned()
+                .ok_or_else(|| OakError::Database(format!("tree not found: {hash}")))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -829,6 +1130,86 @@ mod tests {
             .diff_with_renames(&Manifest::new(b_entries), &RenameConfig::default());
 
         assert_eq!(tree_changes.len(), manifest_changes.len());
+    }
+
+    fn change_keys(changes: &[FileChange]) -> Vec<String> {
+        changes.iter().map(|c| format!("{c:?}")).collect()
+    }
+
+    #[test]
+    fn diff_trees_matches_flat_diff_on_random_trees() {
+        use super::test_support::{mutate, random_entries, Rng, Store};
+        for seed in 0..2000u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let files = 1 + rng.below(12);
+            let base = random_entries(&mut rng, files);
+            let edits = rng.below(5);
+            let other = mutate(&mut rng, &base, edits);
+            let mut store = Store::default();
+            let a = store.add_entries(&base);
+            let b = store.add_entries(&other);
+            let mut fetch = |h: &Hash| store.fetch(h);
+
+            let walked =
+                diff_trees(Some(&a), Some(&b), &mut fetch, &RenameConfig::default()).unwrap();
+            let a_flat = flatten_tree(&a, &mut fetch).unwrap();
+            let b_flat = flatten_tree(&b, &mut fetch).unwrap();
+            let flat = Manifest {
+                hash: a.clone(),
+                entries: a_flat,
+            }
+            .diff_entries_with_renames(&b_flat);
+            assert_eq!(change_keys(&walked), change_keys(&flat), "seed {seed}");
+
+            let from_nothing = diff_trees(None, Some(&b), &mut fetch, &RenameConfig::default());
+            assert_eq!(from_nothing.unwrap().len(), b_flat.len(), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn diff_trees_fetches_only_the_changed_path() {
+        // 8 top-level dirs × 8 subdirs × 8 files; change one file.
+        let mut entries = Vec::new();
+        for d in 0..8 {
+            for s in 0..8 {
+                for f in 0..8 {
+                    entries.push(entry(&format!("d{d}/s{s}/f{f}.txt"), &format!("{d}{s}{f}")));
+                }
+            }
+        }
+        let a = build_tree(&entries).unwrap();
+        entries[200].blob_hash = hash_string("changed");
+        let changed_path = entries[200].path.clone();
+        let b = build_tree(&entries).unwrap();
+        let mut all = a.trees;
+        all.extend(b.trees);
+        let mut inner = fetcher(all);
+        let mut fetches = 0;
+        let mut fetch = |h: &Hash| {
+            fetches += 1;
+            inner(h)
+        };
+        let changes = diff_trees(
+            Some(&a.root_hash),
+            Some(&b.root_hash),
+            &mut fetch,
+            &RenameConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, changed_path);
+        assert_eq!(changes[0].change_type, crate::ChangeType::Modified);
+        // root, d*, s* on each side.
+        assert_eq!(fetches, 6);
+    }
+
+    #[test]
+    fn child_paths_are_allocated_exactly() {
+        let entries = vec![entry("some/long/directory/name/file.txt", "x")];
+        let built = build_tree(&entries).unwrap();
+        let mut fetch = fetcher(built.trees);
+        let flat = flatten_tree(&built.root_hash, &mut fetch).unwrap();
+        assert_eq!(flat[0].path.capacity(), flat[0].path.len());
     }
 
     #[test]

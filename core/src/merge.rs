@@ -13,6 +13,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use crate::error::{OakError, Result};
+use crate::tree::{self, Tree, TreeEntry, TreeEntryKind};
 use crate::{FileMode, Hash, Manifest, ManifestEntry};
 
 /// Result of a 3-way merge: the entries that resolved cleanly, plus the
@@ -134,6 +136,251 @@ pub fn three_way_merge_manifests(
     MergeOutcome {
         clean_entries,
         conflicts,
+    }
+}
+
+/// Result of [`three_way_merge_trees`].
+#[derive(Debug, Clone)]
+pub struct TreeMergeOutcome {
+    /// Root of the merged tree: every path that merged cleanly, and no
+    /// conflicting path. For Oak (BLAKE3) trees this is the root
+    /// [`crate::build_tree`] gives [`MergeOutcome::clean_entries`] from
+    /// [`three_way_merge_manifests`] on the same inputs.
+    pub root: Hash,
+    /// Tree objects the merge created. Subtrees taken unchanged from an input
+    /// are referenced by hash and not repeated; callers store these trees
+    /// alongside the inputs' trees.
+    pub trees: Vec<Tree>,
+    /// Per-path conflicts, sorted by path, exactly as
+    /// [`three_way_merge_manifests`] reports them.
+    pub conflicts: Vec<MergeConflict>,
+}
+
+/// Three-way merge of trees: the per-path rules of
+/// [`three_way_merge_manifests`], applied a directory at a time.
+///
+/// A directory that only one side changed (or both changed identically) is
+/// taken whole by hash, so the merge fetches only the directories all three
+/// inputs disagree on — O(changes × depth) instead of O(files). Where the
+/// three sides disagree on whether a name is a file or a directory, that
+/// entry falls back to the flat merge over just the paths beneath it.
+///
+/// Clean results that would put a file and a directory at the same path —
+/// which [`crate::build_tree`] rejects for the flat merge's output too — are
+/// an [`OakError::InvalidPath`] error.
+pub fn three_way_merge_trees<F>(
+    base: &Hash,
+    branch: &Hash,
+    parent: &Hash,
+    fetch: &mut F,
+) -> Result<TreeMergeOutcome>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    let mut trees = Vec::new();
+    let mut conflicts = Vec::new();
+    let root = merge_dirs(
+        dir_hash(base),
+        dir_hash(branch),
+        dir_hash(parent),
+        "",
+        fetch,
+        &mut trees,
+        &mut conflicts,
+    )?
+    .unwrap_or_else(Tree::empty_hash);
+    conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(TreeMergeOutcome {
+        root,
+        trees,
+        conflicts,
+    })
+}
+
+/// A directory hash, with the empty tree normalized to "no directory".
+fn dir_hash(hash: &Hash) -> Option<&Hash> {
+    (hash != &Tree::empty_hash()).then_some(hash)
+}
+
+/// What an entry contributes to the merge identity of its name. A directory
+/// entry pointing at the empty tree is the same as no entry.
+fn entry_sig(entry: Option<&TreeEntry>) -> Option<(TreeEntryKind, &Hash, FileMode)> {
+    entry
+        .filter(|e| !(e.kind == TreeEntryKind::Tree && e.hash == Tree::empty_hash()))
+        .map(|e| (e.kind, &e.hash, e.mode))
+}
+
+/// Merge three versions of one directory (`None` = absent). Returns the
+/// merged directory's hash, or `None` when it ends up empty.
+fn merge_dirs<F>(
+    base: Option<&Hash>,
+    branch: Option<&Hash>,
+    parent: Option<&Hash>,
+    prefix: &str,
+    fetch: &mut F,
+    trees: &mut Vec<Tree>,
+    conflicts: &mut Vec<MergeConflict>,
+) -> Result<Option<Hash>>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    if branch == parent || parent == base {
+        return Ok(branch.cloned());
+    }
+    if branch == base {
+        return Ok(parent.cloned());
+    }
+    let load = |hash: Option<&Hash>, fetch: &mut F| match hash {
+        Some(hash) => tree::load_tree(hash, fetch),
+        None => Ok(Tree::empty()),
+    };
+    let base_tree = load(base, fetch)?;
+    let branch_tree = load(branch, fetch)?;
+    let parent_tree = load(parent, fetch)?;
+    let by_name = |t: &Tree| -> HashMap<String, TreeEntry> {
+        t.entries
+            .iter()
+            .map(|e| (e.name.clone(), e.clone()))
+            .collect()
+    };
+    let (base_map, branch_map, parent_map) = (
+        by_name(&base_tree),
+        by_name(&branch_tree),
+        by_name(&parent_tree),
+    );
+    let mut names: Vec<&String> = base_map
+        .keys()
+        .chain(branch_map.keys())
+        .chain(parent_map.keys())
+        .collect();
+    names.sort();
+    names.dedup();
+
+    let mut merged: Vec<TreeEntry> = Vec::new();
+    for name in names {
+        let (b0, b1, b2) = (
+            base_map.get(name),
+            branch_map.get(name),
+            parent_map.get(name),
+        );
+        let (s0, s1, s2) = (entry_sig(b0), entry_sig(b1), entry_sig(b2));
+        let taken = if s1 == s2 || s2 == s0 {
+            Some(s1.and(b1))
+        } else if s1 == s0 {
+            Some(s2.and(b2))
+        } else {
+            None
+        };
+        if let Some(entry) = taken {
+            merged.extend(entry.cloned());
+            continue;
+        }
+
+        let path = tree::child_path(prefix, name);
+        let is_dir = |s: Option<(TreeEntryKind, &Hash, FileMode)>| {
+            s.is_none_or(|(kind, _, _)| kind == TreeEntryKind::Tree)
+        };
+        if is_dir(s0) && is_dir(s1) && is_dir(s2) {
+            let (h0, h1, h2) = (
+                s0.map(|(_, h, _)| h),
+                s1.map(|(_, h, _)| h),
+                s2.map(|(_, h, _)| h),
+            );
+            if let Some(hash) = merge_dirs(h0, h1, h2, &path, fetch, trees, conflicts)? {
+                merged.push(TreeEntry {
+                    name: name.clone(),
+                    kind: TreeEntryKind::Tree,
+                    hash,
+                    mode: FileMode::Regular,
+                });
+            }
+        } else if let Some(entry) =
+            merge_mixed_entry(name, &path, [b0, b1, b2], fetch, trees, conflicts)?
+        {
+            merged.push(entry);
+        }
+    }
+
+    if merged.is_empty() {
+        return Ok(None);
+    }
+    let tree = Tree::new(merged)?;
+    let hash = tree.hash.clone();
+    if Some(&hash) != base && Some(&hash) != branch && Some(&hash) != parent {
+        trees.push(tree);
+    }
+    Ok(Some(hash))
+}
+
+/// Flat-merge fallback for one name whose sides disagree and don't all agree
+/// it's a directory: flatten each side's files at or under `path`, run
+/// [`three_way_merge_manifests`] on just those, and rebuild the entry.
+fn merge_mixed_entry<F>(
+    name: &str,
+    path: &str,
+    sides: [Option<&TreeEntry>; 3],
+    fetch: &mut F,
+    trees: &mut Vec<Tree>,
+    conflicts: &mut Vec<MergeConflict>,
+) -> Result<Option<TreeEntry>>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    let mut flat: [Manifest; 3] = [Manifest::empty(), Manifest::empty(), Manifest::empty()];
+    for (side, entry) in flat.iter_mut().zip(sides) {
+        let Some(entry) = entry else { continue };
+        match entry.kind {
+            TreeEntryKind::Blob => side.entries.push(ManifestEntry {
+                path: path.to_string(),
+                blob_hash: entry.hash.clone(),
+                mode: entry.mode,
+            }),
+            TreeEntryKind::Tree => {
+                tree::flatten_subtree_into(&entry.hash, path, fetch, &mut side.entries)?
+            }
+        }
+    }
+    let outcome = three_way_merge_manifests(&flat[0], &flat[1], &flat[2]);
+    conflicts.extend(outcome.conflicts);
+
+    let child_prefix = format!("{path}/");
+    let mut file_here: Option<ManifestEntry> = None;
+    let mut children: Vec<ManifestEntry> = Vec::new();
+    for entry in outcome.clean_entries {
+        match entry.path.strip_prefix(&child_prefix) {
+            Some(rest) => children.push(ManifestEntry {
+                path: rest.to_string(),
+                ..entry
+            }),
+            None => file_here = Some(entry),
+        }
+    }
+    match (file_here, children.is_empty()) {
+        (Some(file), true) => Ok(Some(TreeEntry {
+            name: name.to_string(),
+            kind: TreeEntryKind::Blob,
+            hash: file.blob_hash,
+            mode: file.mode,
+        })),
+        (Some(_), false) => {
+            children.sort_by(|a, b| a.path.cmp(&b.path));
+            Err(OakError::InvalidPath(format!(
+                "cannot build tree with both file {path:?} and child path {:?}",
+                format!("{child_prefix}{}", children[0].path)
+            )))
+        }
+        (None, true) => Ok(None),
+        (None, false) => {
+            let built = tree::build_tree(&children)?;
+            let hash = built.root_hash.clone();
+            trees.extend(built.trees);
+            Ok(Some(TreeEntry {
+                name: name.to_string(),
+                kind: TreeEntryKind::Tree,
+                hash,
+                mode: FileMode::Regular,
+            }))
+        }
     }
 }
 
@@ -575,5 +822,162 @@ mod tests {
         let parent = manifest(vec![entry_mode("s.sh", "x", FileMode::Symlink)]);
         let out = three_way_merge_manifests(&base, &branch, &parent);
         assert_eq!(out.conflicts.len(), 1);
+    }
+
+    // --- tree-level merge ---
+
+    fn conflict_keys(conflicts: &[MergeConflict]) -> Vec<String> {
+        let side = |e: &Option<ManifestEntry>| {
+            e.as_ref()
+                .map(|e| format!("{}:{}:{:?}", e.path, e.blob_hash, e.mode))
+        };
+        let mut keys: Vec<String> = conflicts
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {:?} {:?}",
+                    c.path,
+                    side(&c.branch_entry),
+                    side(&c.parent_entry)
+                )
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn tree_merge_matches_flat_merge_on_random_trees() {
+        use crate::tree::test_support::{mutate, random_entries, Rng, Store};
+        let (mut clean, mut conflicted, mut rejected) = (0, 0, 0);
+        for seed in 0..3000u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x5eed);
+            let files = 1 + rng.below(14);
+            let base = random_entries(&mut rng, files);
+            let branch_edits = rng.below(5);
+            let branch = mutate(&mut rng, &base, branch_edits);
+            let parent_edits = rng.below(5);
+            let parent = mutate(&mut rng, &base, parent_edits);
+            let mut store = Store::default();
+            let base_root = store.add_entries(&base);
+            let branch_root = store.add_entries(&branch);
+            let parent_root = store.add_entries(&parent);
+
+            let flat = three_way_merge_manifests(
+                &Manifest::new(base),
+                &Manifest::new(branch),
+                &Manifest::new(parent),
+            );
+            let flat_root = crate::build_tree(&flat.clean_entries);
+            let walked = {
+                let mut fetch = |h: &Hash| store.fetch(h);
+                three_way_merge_trees(&base_root, &branch_root, &parent_root, &mut fetch)
+            };
+            match (flat_root, walked) {
+                (Ok(built), Ok(out)) => {
+                    assert_eq!(out.root, built.root_hash, "seed {seed}");
+                    assert_eq!(
+                        conflict_keys(&out.conflicts),
+                        conflict_keys(&flat.conflicts),
+                        "seed {seed}"
+                    );
+                    // Every tree the result references is an input tree or
+                    // one the merge returned.
+                    store.add_trees(out.trees);
+                    let mut fetch = |h: &Hash| store.fetch(h);
+                    let merged = crate::flatten_tree(&out.root, &mut fetch).unwrap();
+                    assert_eq!(merged.len(), flat.clean_entries.len(), "seed {seed}");
+                    if out.conflicts.is_empty() {
+                        clean += 1;
+                    } else {
+                        conflicted += 1;
+                    }
+                }
+                (Err(_), Err(OakError::InvalidPath(_))) => rejected += 1,
+                (flat, walked) => panic!(
+                    "seed {seed}: flat build {:?} vs tree merge {:?}",
+                    flat.map(|b| b.root_hash),
+                    walked.map(|o| o.root)
+                ),
+            }
+        }
+        // The generator must exercise every outcome.
+        assert!(
+            clean > 100 && conflicted > 100,
+            "{clean} clean, {conflicted} conflicted"
+        );
+        assert!(rejected > 0, "no file/directory clash cases generated");
+    }
+
+    #[test]
+    fn tree_merge_touches_only_disagreeing_directories() {
+        let mut entries = Vec::new();
+        for d in 0..8 {
+            for f in 0..8 {
+                entries.push(entry(&format!("d{d}/f{f}.txt"), &format!("{d}{f}")));
+            }
+        }
+        let base = crate::build_tree(&entries).unwrap();
+        let mut branch_entries = entries.clone();
+        branch_entries[3].blob_hash = hash_string("branch");
+        let mut parent_entries = entries.clone();
+        parent_entries[60].blob_hash = hash_string("parent");
+        let branch = crate::build_tree(&branch_entries).unwrap();
+        let parent = crate::build_tree(&parent_entries).unwrap();
+        let store: HashMap<Hash, Tree> = base
+            .trees
+            .into_iter()
+            .chain(branch.trees)
+            .chain(parent.trees)
+            .map(|t| (t.hash.clone(), t))
+            .collect();
+        let mut fetches = 0;
+        let mut fetch = |h: &Hash| {
+            fetches += 1;
+            Ok(store[h].clone())
+        };
+        let out = three_way_merge_trees(
+            &base.root_hash,
+            &branch.root_hash,
+            &parent.root_hash,
+            &mut fetch,
+        )
+        .unwrap();
+        assert!(out.conflicts.is_empty());
+        // Only the three roots: d0 and d7 each changed on one side only.
+        assert_eq!(fetches, 3);
+        assert_eq!(out.trees.len(), 1);
+        let mut expected = entries;
+        expected[3].blob_hash = hash_string("branch");
+        expected[60].blob_hash = hash_string("parent");
+        assert_eq!(out.root, crate::build_tree(&expected).unwrap().root_hash);
+    }
+
+    #[test]
+    fn tree_merge_reports_conflicts_like_flat_merge() {
+        let base = crate::build_tree(&[entry("src/a.rs", "v1"), entry("src/b.rs", "v1")]).unwrap();
+        let branch = crate::build_tree(&[entry("src/a.rs", "branch")]).unwrap();
+        let parent =
+            crate::build_tree(&[entry("src/a.rs", "parent"), entry("src/b.rs", "v2")]).unwrap();
+        let store: HashMap<Hash, Tree> = base
+            .trees
+            .into_iter()
+            .chain(branch.trees)
+            .chain(parent.trees)
+            .map(|t| (t.hash.clone(), t))
+            .collect();
+        let mut fetch = |h: &Hash| Ok(store[h].clone());
+        let out = three_way_merge_trees(
+            &base.root_hash,
+            &branch.root_hash,
+            &parent.root_hash,
+            &mut fetch,
+        )
+        .unwrap();
+        let paths: Vec<&str> = out.conflicts.iter().map(|c| c.path.as_str()).collect();
+        // a.rs: modified differently; b.rs: deleted on branch, modified on parent.
+        assert_eq!(paths, ["src/a.rs", "src/b.rs"]);
+        assert!(out.conflicts[1].branch_entry.is_none());
+        assert_eq!(out.root, Tree::empty_hash());
     }
 }

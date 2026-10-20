@@ -268,14 +268,13 @@ fn branch_change_set(
         .as_deref()
         .unwrap_or(oak_core::DEFAULT_BRANCH);
     let inspected = (|| -> Result<_> {
-        let (base, base_manifest, caveats) =
-            crate::commands::review::branch_fork_base_snapshot(repo, branch_name, against)?;
-        let head_manifest = crate::commands::review::manifest_for_head(repo, Some(head))?;
-        let committed = crate::commands::review::diff_manifests_with_content_renames(
-            repo,
-            &base_manifest,
-            &head_manifest,
-        )?;
+        // Tree-to-tree: reads only the directories the branch changed, so a
+        // status in a large repo doesn't flatten the fork base and the head.
+        let (base, base_root, caveats) =
+            crate::commands::review::branch_fork_base_root(repo, branch_name, against)?;
+        let head_root = crate::commands::review::root_for_head(repo, Some(head))?;
+        let committed =
+            crate::commands::review::diff_roots_with_content_renames(repo, &base_root, &head_root)?;
         Ok(output::StatusChangeSetJson {
             base: base.map(|hash| hash.to_string()),
             head: Some(head.to_string()),

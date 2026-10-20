@@ -6698,6 +6698,24 @@ pub(crate) fn branch_fork_base_snapshot(
     branch: &str,
     against: &str,
 ) -> Result<(Option<Hash>, Manifest, Vec<String>)> {
+    let (fork, root, caveats) = branch_fork_base_root(repo, branch, against)?;
+    let manifest = match fork {
+        Some(_) => repo
+            .get_manifest(&root)?
+            .ok_or_else(|| OakError::ManifestNotFound(root.to_string()))?,
+        None => Manifest::empty(),
+    };
+    Ok((fork, manifest, caveats))
+}
+
+/// [`branch_fork_base_snapshot`] without loading the manifest: the fork
+/// point's root tree hash (the empty tree for an empty fork), for callers
+/// that diff trees directly.
+pub(crate) fn branch_fork_base_root(
+    repo: &dyn Repository,
+    branch: &str,
+    against: &str,
+) -> Result<(Option<Hash>, Hash, Vec<String>)> {
     let comparison = branch_comparison(repo, branch, against)?;
     match comparison.fork_point.as_ref() {
         Some(fork) => {
@@ -6718,12 +6736,12 @@ pub(crate) fn branch_fork_base_snapshot(
             };
             Ok((
                 Some(fork.clone()),
-                manifest_for_head(repo, Some(fork))?,
+                root_for_head(repo, Some(fork))?,
                 caveats,
             ))
         }
         None if comparison.empty_fork_available => {
-            Ok((None, Manifest::empty(), comparison.caveats))
+            Ok((None, oak_core::Tree::empty_hash(), comparison.caveats))
         }
         None => Err(contribution_unavailable_error(branch, against)),
     }
@@ -6738,6 +6756,18 @@ fn contribution_unavailable_error(branch: &str, against: &str) -> OakError {
         context: format!("contribution diff of '{branch}' against '{against}'"),
         missing: contribution_unavailable_message(branch, against),
     }
+}
+
+/// Root tree hash of `head`'s snapshot (the empty tree for no head), without
+/// loading the manifest.
+pub(crate) fn root_for_head(repo: &dyn Repository, head: Option<&Hash>) -> Result<Hash> {
+    let Some(head) = head else {
+        return Ok(oak_core::Tree::empty_hash());
+    };
+    let commit = repo
+        .get_commit(head)?
+        .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
+    Ok(commit.manifest_hash)
 }
 
 pub(crate) fn manifest_for_head(repo: &dyn Repository, head: Option<&Hash>) -> Result<Manifest> {
@@ -6777,6 +6807,29 @@ pub(crate) fn diff_manifests_with_content_renames(
         |h| Ok(repo.get_blob(h)?.map(|b| b.content)),
         &RenameConfig::default(),
     )
+}
+
+/// [`diff_manifests_with_content_renames`] between two stored trees, walking
+/// only the directories whose hashes differ instead of flattening both
+/// snapshots. Same changes, rename pairing included, as diffing the two
+/// manifests `get_manifest` would load.
+pub(crate) fn diff_roots_with_content_renames(
+    repo: &dyn Repository,
+    old_root: &Hash,
+    new_root: &Hash,
+) -> Result<Vec<FileChange>> {
+    let config = RenameConfig::default();
+    let mut fetch = |h: &Hash| {
+        repo.get_tree(h)?
+            .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
+    };
+    let mut changes = oak_core::diff_trees(Some(old_root), Some(new_root), &mut fetch, &config)?;
+    oak_core::detect_renames_by_content(
+        &mut changes,
+        |h| Ok(repo.get_blob(h)?.map(|b| b.content)),
+        &config,
+    )?;
+    Ok(changes)
 }
 
 /// [`diff_manifests_with_content_renames`], with predicted merged blobs
