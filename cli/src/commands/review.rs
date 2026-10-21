@@ -3,9 +3,8 @@ use std::fs;
 use std::path::Path;
 
 use oak_core::{
-    three_way_merge_manifests, ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash,
-    Manifest, ManifestEntry, MergeConflict, OakError, RenameConfig, Repository, Result,
-    DEFAULT_BRANCH,
+    ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash, Manifest, ManifestEntry,
+    MergeConflict, OakError, RenameConfig, Repository, Result, DEFAULT_BRANCH,
 };
 use serde::Serialize;
 
@@ -5370,7 +5369,13 @@ fn merge_preview_from_evidence(
         }
         Err(err) => return Err(err),
     };
-    let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
+    let outcome = crate::commands::merge_tree::merge_manifests(
+        repo,
+        &HashMap::new(),
+        &base_manifest,
+        &branch_manifest,
+        &parent_manifest,
+    );
     let target_risk =
         target_risk_from_manifest_conflicts(repo, &base_manifest, &outcome.conflicts)?;
     let prediction =
@@ -6351,7 +6356,13 @@ fn predict_merge_against(
         }
         Err(err) => return Err(err),
     };
-    let outcome = three_way_merge_manifests(&base_manifest, branch_manifest, &against_manifest);
+    let outcome = crate::commands::merge_tree::merge_manifests(
+        repo,
+        &HashMap::new(),
+        &base_manifest,
+        branch_manifest,
+        &against_manifest,
+    );
     let prediction = predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, against)?;
     let mut conflict_paths: Vec<String> = prediction
         .conflict_files

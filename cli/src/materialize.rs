@@ -117,7 +117,7 @@ pub fn apply_manifest(
     let matches =
         |p: &str| opts.filter.is_none_or(|f| f(p)) && cone.as_ref().is_none_or(|c| c.covers(p));
     let target_paths: HashSet<&str> = target.entries.iter().map(|e| e.path.as_str()).collect();
-    let replaceable_paths = replaceable_directory_paths(repo, &opts)?;
+    let replaceable_paths = ReplaceablePaths::new(repo, &opts);
 
     let mut report = ApplyReport::default();
 
@@ -131,18 +131,7 @@ pub fn apply_manifest(
     // Fail before touching the working tree. Otherwise a missing blob late in
     // the manifest can leave an abort/reset/switch half-applied.
     if matches!(opts.missing_blobs, MissingBlobs::Error) {
-        let mut missing_blobs = Vec::new();
-        for entry in &target.entries {
-            if matches(&entry.path) && repo.get_blob(&entry.blob_hash)?.is_none() {
-                missing_blobs.push((entry.blob_hash.clone(), entry.path.clone()));
-            }
-        }
-        if !missing_blobs.is_empty() {
-            return Err(OakError::IncompleteBlobData {
-                context: format_missing_blob_context(&missing_blobs),
-                missing: format_missing_blob_hashes(&missing_blobs),
-            });
-        }
+        require_blobs_matching(repo, target, &matches)?;
     }
 
     // Materialize every matching entry, collecting a fresh stat-cache row per
@@ -286,6 +275,41 @@ pub fn apply_manifest(
     Ok(report)
 }
 
+/// Fail with `IncompleteBlobData` unless every entry of `target` that
+/// [`apply_manifest`] would write — inside the sparse cone — has its blob
+/// locally. Lets a caller check before it publishes refs that the tree update
+/// following them can't stop halfway.
+pub(crate) fn require_blobs_for_apply(repo: &dyn Repository, target: &Manifest) -> Result<()> {
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(oak_core::MetadataKey::SparsePaths)?
+            .as_deref(),
+    );
+    oak_core::ensure_empty_blobs_in_manifest(repo, target)?;
+    require_blobs_matching(repo, target, &|p: &str| {
+        cone.as_ref().is_none_or(|c| c.covers(p))
+    })
+}
+
+fn require_blobs_matching(
+    repo: &dyn Repository,
+    target: &Manifest,
+    matches: &dyn Fn(&str) -> bool,
+) -> Result<()> {
+    let mut missing_blobs = Vec::new();
+    for entry in &target.entries {
+        if matches(&entry.path) && repo.get_blob(&entry.blob_hash)?.is_none() {
+            missing_blobs.push((entry.blob_hash.clone(), entry.path.clone()));
+        }
+    }
+    if missing_blobs.is_empty() {
+        return Ok(());
+    }
+    Err(OakError::IncompleteBlobData {
+        context: format_missing_blob_context(&missing_blobs),
+        missing: format_missing_blob_hashes(&missing_blobs),
+    })
+}
+
 fn format_missing_blob_context(missing: &[(oak_core::Hash, String)]) -> String {
     let mut paths: Vec<String> = missing.iter().map(|(_, path)| path.clone()).collect();
     paths.sort();
@@ -401,7 +425,7 @@ fn materialize_path_for_apply(
     file_path: &Path,
     mode: FileMode,
     content: &[u8],
-    replaceable_paths: &HashSet<String>,
+    replaceable_paths: &ReplaceablePaths<'_>,
 ) -> Result<()> {
     materialize_path_inner(file_path, mode, content, Some((root, replaceable_paths)))
 }
@@ -410,17 +434,20 @@ fn materialize_path_inner(
     file_path: &Path,
     mode: FileMode,
     content: &[u8],
-    replaceable_dir_context: Option<(&Path, &HashSet<String>)>,
+    replaceable_dir_context: Option<(&Path, &ReplaceablePaths<'_>)>,
 ) -> Result<()> {
     match fs::symlink_metadata(file_path) {
         Ok(md) if md.file_type().is_dir() => {
             if dir_has_entries(file_path)? {
                 let can_replace = match replaceable_dir_context {
-                    Some((root, replaceable_paths)) => directory_contains_only_replaceable_paths(
-                        file_path,
-                        root,
-                        replaceable_paths,
-                    )?,
+                    Some((root, replaceable_paths)) => {
+                        let relative = file_path.strip_prefix(root).unwrap_or(file_path);
+                        let tracked = match relative.to_str() {
+                            Some(dir) => replaceable_paths.under(dir)?,
+                            None => HashSet::new(),
+                        };
+                        directory_contains_only_replaceable_paths(file_path, root, &tracked)?
+                    }
                     None => false,
                 };
                 if !can_replace {
@@ -467,22 +494,56 @@ fn materialize_path_inner(
     Ok(())
 }
 
-fn replaceable_directory_paths(
-    repo: &dyn Repository,
-    opts: &ApplyOpts<'_>,
-) -> Result<HashSet<String>> {
-    let mut paths = HashSet::new();
-    if let Some(head) = repo.get_head()? {
-        if let Some(commit) = repo.get_commit(&head)? {
-            if let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? {
-                paths.extend(manifest.entries.into_iter().map(|entry| entry.path));
+/// Tracked paths a file may replace a directory over: the files at HEAD plus
+/// `TrackedRemoved`'s old manifest. A directory holding only these is
+/// replaceable; anything else in it (untracked work) refuses the write. Only
+/// consulted when a file lands on a non-empty directory, and then only for
+/// that directory's subtree, so an ordinary materialization never flattens
+/// HEAD.
+struct ReplaceablePaths<'a> {
+    repo: &'a dyn Repository,
+    old: Option<&'a Manifest>,
+}
+
+impl<'a> ReplaceablePaths<'a> {
+    fn new(repo: &'a dyn Repository, opts: &ApplyOpts<'a>) -> Self {
+        let old = match opts.delete {
+            DeleteScope::TrackedRemoved { old } => Some(old),
+            _ => None,
+        };
+        ReplaceablePaths { repo, old }
+    }
+
+    /// The replaceable paths at or under `dir` (repo-relative).
+    fn under(&self, dir: &str) -> Result<HashSet<String>> {
+        let prefix = format!("{dir}/");
+        let mut paths = HashSet::new();
+        if let Some(head) = self.repo.get_head()? {
+            if let Some(commit) = self.repo.get_commit(&head)? {
+                if let Some(subtree) = self.repo.subtree_at_path(&commit.manifest_hash, dir)? {
+                    let mut fetch = |h: &oak_core::Hash| {
+                        self.repo
+                            .get_tree(h)?
+                            .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
+                    };
+                    paths.extend(
+                        oak_core::flatten_tree(&subtree, &mut fetch)?
+                            .into_iter()
+                            .map(|entry| format!("{prefix}{}", entry.path)),
+                    );
+                }
             }
         }
+        if let Some(old) = self.old {
+            paths.extend(
+                old.entries
+                    .iter()
+                    .filter(|entry| entry.path.starts_with(&prefix))
+                    .map(|entry| entry.path.clone()),
+            );
+        }
+        Ok(paths)
     }
-    if let DeleteScope::TrackedRemoved { old } = &opts.delete {
-        paths.extend(old.entries.iter().map(|entry| entry.path.clone()));
-    }
-    Ok(paths)
 }
 
 fn directory_contains_only_replaceable_paths(

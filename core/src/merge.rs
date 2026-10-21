@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{OakError, Result};
-use crate::tree::{self, Tree, TreeEntry, TreeEntryKind};
+use crate::tree::{self, dir_hash, Tree, TreeEntry, TreeEntryKind};
 use crate::{FileMode, Hash, Manifest, ManifestEntry};
 
 /// Result of a 3-way merge: the entries that resolved cleanly, plus the
@@ -195,11 +195,6 @@ where
         trees,
         conflicts,
     })
-}
-
-/// A directory hash, with the empty tree normalized to "no directory".
-fn dir_hash(hash: &Hash) -> Option<&Hash> {
-    (hash != &Tree::empty_hash()).then_some(hash)
 }
 
 /// What an entry contributes to the merge identity of its name. A directory

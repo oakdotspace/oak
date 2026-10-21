@@ -2908,7 +2908,6 @@ async fn reparent_after_divergence(
                 )));
             }
             if plan.conflict_count() > 0 {
-                let merged = Manifest::new(plan.merged_entries.clone());
                 super::sync::write_sync_conflict_state(
                     lock,
                     repo,
@@ -2917,9 +2916,10 @@ async fn reparent_after_divergence(
                     &plan.seed_branch_name,
                     Some(&plan.seed),
                     Some(&plan.old_tip),
-                    &merged,
-                    &plan.conflict_paths,
-                    &plan.binary_conflict_paths,
+                    &plan.old_tip_root,
+                    &plan.merge.merged,
+                    &plan.merge.conflict_paths,
+                    &plan.merge.binary_conflict_paths,
                 )?;
                 return Err(OakError::MergeConflict(plan.conflict_count()));
             }

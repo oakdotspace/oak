@@ -49,9 +49,9 @@ pub use merge::{
 };
 pub use sparse::SparseCone;
 pub use tree::{
-    build_tree, collect_tree_objects, diff_trees, flatten_tree, normalize_path, resolve_path,
-    subtree_at_path, validate_entry_name, validate_tree_path, BuiltTree, Tree, TreeEntry,
-    TreeEntryKind,
+    build_tree, collect_tree_objects, diff_tree_entries, diff_trees, edit_tree, flatten_tree,
+    normalize_path, resolve_path, subtree_at_path, validate_entry_name, validate_tree_path,
+    BuiltTree, Tree, TreeEntry, TreeEntryKind,
 };
 
 // Client-side storage: the synchronous `Repository` trait, its local SQLite
@@ -1323,6 +1323,11 @@ pub enum MetadataKey {
     /// failed integrity checks. Checkout-free review/diff must not silently use
     /// stale local `main` evidence while this is set.
     MainLastFetchIntegrityError,
+    /// The `main` head whose snapshot was last verified to have every blob
+    /// local. Blobs are never deleted, so a later pull at that head skips the
+    /// whole-snapshot check, and a pull to a newer head checks only the blobs
+    /// that changed since this one. Any other head is checked in full.
+    MainHydratedHead,
     /// Repo-level content-addressing format (see [`crate::hash_format`]).
     /// Absent means v1; nothing writes this key yet — v2 is prepared but
     /// cannot be enabled until an explicit migration ships.
@@ -1373,6 +1378,7 @@ impl MetadataKey {
             MetadataKey::LastRenameId => "last_rename_id",
             MetadataKey::MainLastCheckedAt => "main_last_checked_at",
             MetadataKey::MainLastFetchIntegrityError => "main_last_fetch_integrity_error",
+            MetadataKey::MainHydratedHead => "main_hydrated_head",
             MetadataKey::HashFormat => "hash_format",
             MetadataKey::SparsePaths => "sparse_paths",
             MetadataKey::RestrictedBlobs => "restricted_blobs",

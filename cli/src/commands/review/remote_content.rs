@@ -147,7 +147,9 @@ pub(super) async fn prepare(
     // Content prediction and target-risk classification read conflict triples.
     // Never let a missing required base become predict_conflicts' empty default.
     let base_paths: HashMap<_, _> = base.entries.iter().map(|e| (&e.path, e)).collect();
-    for conflict in three_way_merge_manifests(&base, branch, parent).conflicts {
+    let merge =
+        crate::commands::merge_tree::merge_manifests(repo, &HashMap::new(), &base, branch, parent);
+    for conflict in merge.conflicts {
         for (entry, head) in [
             (base_paths.get(&conflict.path).copied(), base_head.as_ref()),
             (conflict.branch_entry.as_ref(), source.head.as_ref()),

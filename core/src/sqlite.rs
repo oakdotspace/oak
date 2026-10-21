@@ -2548,6 +2548,100 @@ impl SqliteRepository {
             .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(())
     }
+
+    /// Store `trees` (skipping ones already present), insert `commit` with
+    /// its file rows, and point the commit's branch and the legacy head at
+    /// it — all in one transaction. With `require_root`, refuses a commit
+    /// whose root tree is neither in `trees` nor already stored.
+    fn publish_commit(&self, commit: &Commit, trees: &[Tree], require_root: bool) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+
+        for tree in trees {
+            let already_present: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM trees WHERE hash = ?1)",
+                    params![tree.hash.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            if already_present {
+                continue;
+            }
+            insert_tree_row(&tx, tree)?;
+        }
+
+        if require_root {
+            let root = &commit.manifest_hash;
+            let root_present: bool = *root == Tree::empty_hash()
+                || tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM trees WHERE hash = ?1)",
+                        params![root.as_str()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+            if !root_present {
+                return Err(OakError::ManifestNotFound(root.to_string()));
+            }
+        }
+
+        let inserted = tx
+            .execute(
+            "INSERT OR IGNORE INTO commits (hash, branch_name, parent_hash, merge_parent_hash, manifest_hash, author, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                commit.hash.as_str(),
+                commit.branch_name.as_str(),
+                commit.parent_hash.as_ref().map(|h| h.as_str()),
+                commit.merge_parent_hash.as_ref().map(|h| h.as_str()),
+                commit.manifest_hash.as_str(),
+                commit.author.as_str(),
+                commit.message.as_deref(),
+                commit.timestamp.to_rfc3339(),
+            ],
+        )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+
+        if inserted != 0 {
+            for file in &commit.files {
+                let change_type_str = match file.change_type {
+                    ChangeType::Added => "added",
+                    ChangeType::Modified => "modified",
+                    ChangeType::Deleted => "deleted",
+                    ChangeType::Renamed => "renamed",
+                };
+                tx.execute(
+                    "INSERT INTO commit_files (commit_hash, path, change_type, old_blob_hash, new_blob_hash, old_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        commit.hash.as_str(),
+                        file.path.as_str(),
+                        change_type_str,
+                        file.old_blob_hash.as_ref().map(|h| h.as_str()),
+                        file.new_blob_hash.as_ref().map(|h| h.as_str()),
+                        file.old_path.as_deref(),
+                    ],
+                )
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            }
+        }
+
+        tx.execute(
+            "INSERT OR REPLACE INTO branch_heads (branch_name, head_hash) VALUES (?1, ?2)",
+            params![commit.branch_name.as_str(), commit.hash.as_str()],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
+            params![MetadataKey::Head.as_str(), commit.hash.as_str()],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+
+        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
 }
 
 /// Outcome of [`SqliteRepository::compact_storage`].
@@ -4156,77 +4250,34 @@ impl Repository for SqliteRepository {
         )?;
         let commit_hash = commit.hash.clone();
 
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        self.publish_commit(&commit, &built.trees, false)?;
+        Ok(commit_hash)
+    }
 
-        for tree in &built.trees {
-            let already_present: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM trees WHERE hash = ?1)",
-                    params![tree.hash.as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            if already_present {
-                continue;
-            }
-            insert_tree_row(&tx, tree)?;
-        }
-
-        let inserted = tx
-            .execute(
-            "INSERT OR IGNORE INTO commits (hash, branch_name, parent_hash, merge_parent_hash, manifest_hash, author, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                commit.hash.as_str(),
-                commit.branch_name.as_str(),
-                commit.parent_hash.as_ref().map(|h| h.as_str()),
-                commit.merge_parent_hash.as_ref().map(|h| h.as_str()),
-                commit.manifest_hash.as_str(),
-                commit.author.as_str(),
-                commit.message.as_deref(),
-                commit.timestamp.to_rfc3339(),
-            ],
-        )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        if inserted != 0 {
-            for file in &commit.files {
-                let change_type_str = match file.change_type {
-                    ChangeType::Added => "added",
-                    ChangeType::Modified => "modified",
-                    ChangeType::Deleted => "deleted",
-                    ChangeType::Renamed => "renamed",
-                };
-                tx.execute(
-                    "INSERT INTO commit_files (commit_hash, path, change_type, old_blob_hash, new_blob_hash, old_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        commit.hash.as_str(),
-                        file.path.as_str(),
-                        change_type_str,
-                        file.old_blob_hash.as_ref().map(|h| h.as_str()),
-                        file.new_blob_hash.as_ref().map(|h| h.as_str()),
-                        file.old_path.as_deref(),
-                    ],
-                )
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            }
-        }
-
-        tx.execute(
-            "INSERT OR REPLACE INTO branch_heads (branch_name, head_hash) VALUES (?1, ?2)",
-            params![commit.branch_name.as_str(), commit.hash.as_str()],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-
-        tx.execute(
-            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
-            params![MetadataKey::Head.as_str(), commit.hash.as_str()],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+    fn put_tree_commit_and_advance_refs(
+        &self,
+        branch_name: String,
+        parent_hash: Option<Hash>,
+        merge_parent_hash: Option<Hash>,
+        root: Hash,
+        trees: &[Tree],
+        author: String,
+        message: Option<String>,
+        timestamp: chrono::DateTime<chrono::Utc>,
+        files: Vec<FileChange>,
+    ) -> Result<Hash> {
+        let commit = Commit::with_timestamp(
+            branch_name,
+            parent_hash,
+            merge_parent_hash,
+            root,
+            author,
+            message,
+            files,
+            timestamp,
+        )?;
+        let commit_hash = commit.hash.clone();
+        self.publish_commit(&commit, trees, true)?;
         Ok(commit_hash)
     }
 }
@@ -4364,6 +4415,74 @@ mod tests {
         let manifest = Manifest::new(entries);
         let walked_manifest = Manifest::new(walked);
         assert_eq!(manifest.hash, walked_manifest.hash);
+    }
+
+    #[test]
+    fn put_tree_commit_stores_new_trees_and_advances_refs() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let entry = |path: &str, content: &str| ManifestEntry {
+            path: path.to_string(),
+            blob_hash: crate::hash_string(content),
+            mode: FileMode::Regular,
+        };
+        let base = crate::build_tree(&[entry("src/a.rs", "a"), entry("docs/x.md", "x")]).unwrap();
+        for tree in &base.trees {
+            repo.store_tree(tree).unwrap();
+        }
+        // An edit that reuses the stored `docs/` subtree by hash.
+        let mut fetch = |h: &Hash| {
+            repo.get_tree(h)?
+                .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
+        };
+        let edited =
+            crate::edit_tree(&base.root_hash, &[entry("src/a.rs", "a2")], &[], &mut fetch).unwrap();
+        assert_eq!(edited.trees.len(), 2, "new root and src/ only");
+
+        let commit = repo
+            .put_tree_commit_and_advance_refs(
+                "feature".to_string(),
+                None,
+                None,
+                edited.root_hash.clone(),
+                &edited.trees,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(
+            repo.get_branch_head("feature").unwrap(),
+            Some(commit.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(commit.clone()));
+        assert_eq!(
+            repo.get_commit(&commit).unwrap().unwrap().manifest_hash,
+            edited.root_hash
+        );
+        let manifest = repo.get_manifest(&edited.root_hash).unwrap().unwrap();
+        assert_eq!(
+            manifest.hash,
+            Manifest::new(vec![entry("src/a.rs", "a2"), entry("docs/x.md", "x")]).hash
+        );
+
+        // A root that is neither passed nor stored is refused, and no ref moves.
+        let dangling = crate::build_tree(&[entry("lost.txt", "lost")]).unwrap();
+        let err = repo
+            .put_tree_commit_and_advance_refs(
+                "feature".to_string(),
+                Some(commit.clone()),
+                None,
+                dangling.root_hash,
+                &[],
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap_err();
+        assert!(matches!(err, OakError::ManifestNotFound(_)), "got {err:?}");
+        assert_eq!(repo.get_branch_head("feature").unwrap(), Some(commit));
     }
 
     #[test]

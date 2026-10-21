@@ -4,14 +4,14 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oak_core::{
-    three_way_merge_manifests, Blob, Commit, FileChange, Hash, IgnorePatterns, Manifest,
-    ManifestEntry, MetadataKey, OakError, Result,
+    Blob, Commit, FileChange, Hash, IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError,
+    Result,
 };
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
 
+use super::merge_tree::{self, MergedTree};
 use crate::atomic_file;
-use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -154,22 +154,17 @@ pub(crate) async fn sync_from_parent_for_pull(
         None
     };
 
-    let parent_manifest = match &parent_commit {
-        Some(c) => super::merge::manifest_for_commit_or_unavailable_in_cone(
-            &repo,
-            c,
-            &branch_name,
-            &parent_name,
-            cone.as_ref(),
-        )?,
-        None => Manifest::empty(),
-    };
+    let parent_root = parent_commit
+        .as_ref()
+        .map(|c| c.manifest_hash.clone())
+        .unwrap_or_else(oak_core::Tree::empty_hash);
+    merge_tree::require_root(&repo, &parent_root, &branch_name, &parent_name)?;
 
     if repo.count_commits_for_branch(&branch_name)? == 0
         && parent_head.as_ref() != branch_head.as_ref()
     {
         let parent_head = parent_head.as_ref().expect("checked as Some above");
-        let branch_seed_manifest = if let Some(branch_head) = &branch_head {
+        let branch_seed_root = if let Some(branch_head) = &branch_head {
             let branch_commit = repo.get_commit(branch_head)?.ok_or_else(|| {
                 missing_branch_head_error(&branch_name, &parent_name, branch_head)
             })?;
@@ -180,13 +175,13 @@ pub(crate) async fn sync_from_parent_for_pull(
                     missing: branch_head.short().to_string(),
                 });
             }
-            Some(super::merge::manifest_for_commit_or_unavailable_in_cone(
+            merge_tree::require_root(
                 &repo,
-                &branch_commit,
+                &branch_commit.manifest_hash,
                 &branch_name,
                 &parent_name,
-                cone.as_ref(),
-            )?)
+            )?;
+            Some(branch_commit.manifest_hash)
         } else {
             None
         };
@@ -197,9 +192,9 @@ pub(crate) async fn sync_from_parent_for_pull(
             &branch_name,
             &parent_name,
             branch_head.as_ref(),
-            branch_seed_manifest.as_ref(),
+            branch_seed_root.as_ref(),
             parent_head,
-            &parent_manifest,
+            &parent_root,
         )?;
         return Ok(None);
     }
@@ -230,57 +225,38 @@ pub(crate) async fn sync_from_parent_for_pull(
         .get_commit(&branch_head)?
         .ok_or_else(|| missing_branch_head_error(&branch_name, &parent_name, &branch_head))?;
 
-    let branch_manifest = super::merge::manifest_for_commit_or_unavailable_in_cone(
+    let branch_root = branch_commit.manifest_hash.clone();
+    merge_tree::require_root(&repo, &branch_root, &branch_name, &parent_name)?;
+
+    // The merge base's root, resolved with the parent head just fetched from
+    // the server: `main` has no local branch row, so the LCA walk needs it.
+    let base_root = super::merge::find_lca_root_with_parent(
         &repo,
-        &branch_commit,
         &branch_name,
         &parent_name,
-        cone.as_ref(),
+        parent_head.as_ref(),
     )?;
 
-    // Find the LCA manifest, passing the parent head that was just fetched from server.
-    // This ensures that even when the parent is "main" (which has no local branch row),
-    // the LCA finder can walk the parent's history correctly.
-    let base_manifest = if cone.is_some() {
-        // The manifest-only resolver proves the same ancestry and tree
-        // identity without requiring every excluded blob up front. Conflict
-        // resolution below still requires every byte it actually reads.
-        super::merge::find_lca_manifest_for_lazy_cache(
-            &repo,
-            &branch_name,
-            &parent_name,
-            parent_head.as_ref(),
-        )?
-    } else {
-        super::merge::find_lca_manifest_with_parent(
-            &repo,
-            &branch_name,
-            &parent_name,
-            parent_head.as_ref(),
-        )?
-    };
-
-    // Path-by-path 3-way merge — the same `three_way_merge_manifests` that
-    // `oak merge` and the server use, so a file's merge identity is
-    // `(content, mode)` everywhere. The previous hand-rolled copy here
-    // compared blob hashes only, which silently reset executable bits on
-    // every pull that followed a squash to main. Conflict policy (markers,
+    // Tree-level 3-way merge with the same per-path rules as `oak merge` and
+    // the server, so a file's merge identity is `(content, mode)` everywhere
+    // (comparing blob hashes alone once reset executable bits on every pull
+    // after a squash to main). An unchanged parent or a one-sided change
+    // costs nothing beyond comparing root hashes. Conflict policy (markers,
     // binary keeps branch, modify/delete keeps the survivor) is the shared
-    // CLI resolver from merge.rs.
-    let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
-    let mut merged_entries = outcome.clean_entries;
-    let resolution = super::merge::resolve_conflicts_with_markers(
+    // CLI resolver. Sparse checkouts keep complete tree identities but only
+    // in-cone bytes: the merge reads blobs only for real content conflicts,
+    // and the working-tree update below only for in-cone files it writes.
+    let merge = merge_tree::merge_roots(
         &repo,
-        &base_manifest,
-        outcome.conflicts,
+        &base_root,
+        &branch_root,
+        &parent_root,
         &branch_name,
         &parent_name,
     )?;
-    merged_entries.extend(resolution.entries);
-    let conflict_paths = resolution.conflict_paths;
-    let binary_conflict_paths = resolution.binary_conflict_paths;
-
-    let total_conflicts = conflict_paths.len() + binary_conflict_paths.len();
+    let conflict_paths = &merge.conflict_paths;
+    let binary_conflict_paths = &merge.binary_conflict_paths;
+    let total_conflicts = merge.conflict_count();
 
     if let Some(cone) = cone.as_ref() {
         let mut hidden_conflicts: Vec<&str> = conflict_paths
@@ -299,7 +275,6 @@ pub(crate) async fn sync_from_parent_for_pull(
     }
 
     if total_conflicts > 0 {
-        let merged_manifest = Manifest::new(merged_entries);
         write_sync_conflict_state(
             &lock,
             &repo,
@@ -308,22 +283,20 @@ pub(crate) async fn sync_from_parent_for_pull(
             &parent_name,
             parent_head.as_ref(),
             None,
-            &merged_manifest,
-            &conflict_paths,
-            &binary_conflict_paths,
+            &branch_root,
+            &merge.merged,
+            conflict_paths,
+            binary_conflict_paths,
         )?;
         return Err(OakError::MergeConflict(total_conflicts));
     }
-
-    // No conflicts - complete the sync
-    let merged_manifest = Manifest::new(merged_entries);
 
     // If the merge result is byte-for-byte the current branch tip, the parent
     // had nothing to contribute — don't manufacture an empty sync commit.
     // Doing so would advance this branch's head past a peer's identical head
     // and break idempotency (`oak pull` twice should be a no-op the second
     // time).
-    if merged_manifest.hash == branch_manifest.hash {
+    if merge.merged.root == branch_root {
         output::info("Already up to date with parent.");
         return Ok(None);
     }
@@ -336,8 +309,8 @@ pub(crate) async fn sync_from_parent_for_pull(
         &parent_name,
         Some(branch_head),
         parent_head.clone(),
-        &merged_manifest,
-        true,
+        &merge.merged,
+        SyncWorktree::Diff(&branch_root),
     )?;
 
     Ok(None)
@@ -351,9 +324,9 @@ fn reseed_empty_branch_from_parent(
     branch_name: &str,
     parent_name: &str,
     branch_head: Option<&Hash>,
-    branch_seed_manifest: Option<&Manifest>,
+    branch_seed_root: Option<&Hash>,
     parent_head: &Hash,
-    parent_manifest: &Manifest,
+    parent_root: &Hash,
 ) -> Result<()> {
     if !empty_branch_worktree_is_clean(repo, root, branch_head)? {
         return Err(OakError::DirtyWorkingTree(format!(
@@ -361,18 +334,20 @@ fn reseed_empty_branch_from_parent(
         )));
     }
 
-    apply_manifest(
+    // The clean tree holds the seed (or nothing, for a headless branch), so
+    // it moves to the parent by the tree diff: only the files the parent
+    // changed since the seed are written or removed.
+    let empty = oak_core::Tree::empty_hash();
+    merge_tree::apply_tree_diff(
         lock,
         root,
         repo,
-        parent_manifest,
-        ApplyOpts {
-            delete: branch_seed_manifest
-                .map(|old| DeleteScope::TrackedRemoved { old })
-                .unwrap_or(DeleteScope::Nothing),
-            clean_empty_dirs: branch_seed_manifest.is_some(),
-            ..ApplyOpts::default()
-        },
+        &[],
+        branch_seed_root.unwrap_or(&empty),
+        parent_root,
+        merge_tree::Removed::Delete,
+        branch_name,
+        parent_name,
     )?;
     repo.set_branch_head(branch_name, parent_head)?;
     repo.set_head(parent_head)?;
@@ -414,6 +389,20 @@ fn missing_branch_head_error(branch_name: &str, parent_name: &str, branch_head: 
     }
 }
 
+/// How [`complete_sync`] updates the working tree.
+pub(crate) enum SyncWorktree<'a> {
+    /// Move a tree that holds this root to the sync result by tree diff —
+    /// the no-conflict path, whose tree still shows pre-merge content.
+    Diff(&'a Hash),
+    /// Reset the whole tree to this manifest (a sync paused by an older
+    /// binary, resolved from a whole-tree snapshot).
+    Reset(&'a Manifest),
+    /// Leave it: after conflict resolution the tree already holds the merge
+    /// write-out plus the user's resolutions, and touching it would clobber
+    /// the unrelated dirty files the scoped commit deliberately left out.
+    Keep,
+}
+
 /// Complete the sync: create commit on the current branch, update head.
 ///
 /// `merge_parent` is the parent branch's HEAD at sync time. Stamping it on
@@ -421,13 +410,6 @@ fn missing_branch_head_error(branch_name: &str, parent_name: &str, branch_head: 
 /// the sync commit into the parent's history when computing future merges,
 /// turning a "both branches modified file X" conflict into a clean
 /// fast-forward of the branch's resolution.
-///
-/// `update_workdir` selects whether the working tree is reset to the merged
-/// manifest afterwards. The no-conflict path needs that (the tree still
-/// shows pre-merge content); the conflict-resolution path must NOT — there
-/// the tree already holds the merge write-out plus the user's resolutions,
-/// and a full reset would clobber the unrelated dirty files the scoped
-/// commit deliberately left uncommitted.
 #[allow(clippy::too_many_arguments)]
 fn complete_sync(
     lock: &WorkdirLock,
@@ -437,44 +419,44 @@ fn complete_sync(
     parent_name: &str,
     branch_head: Option<Hash>,
     merge_parent: Option<Hash>,
-    merged_manifest: &Manifest,
-    update_workdir: bool,
+    merged: &MergedTree,
+    worktree: SyncWorktree<'_>,
 ) -> Result<()> {
-    // Diff against the current branch's manifest to get file changes
-    let current_manifest = if let Some(ref bh) = branch_head {
-        let bc = repo
-            .get_commit(bh)?
-            .ok_or_else(|| OakError::IncompleteCommitData {
-                context: format!("branch head for '{branch_name}'"),
-                missing: bh.short().to_string(),
-            })?;
-        let cone = oak_core::SparseCone::from_metadata(
-            repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
-        );
-        super::merge::manifest_for_commit_or_unavailable_in_cone(
+    // Diff against the current branch's snapshot to get file changes
+    let current_root = match &branch_head {
+        Some(bh) => {
+            repo.get_commit(bh)?
+                .ok_or_else(|| OakError::IncompleteCommitData {
+                    context: format!("branch head for '{branch_name}'"),
+                    missing: bh.short().to_string(),
+                })?
+                .manifest_hash
+        }
+        None => oak_core::Tree::empty_hash(),
+    };
+    let file_changes = merge_tree::commit_file_changes(
+        repo,
+        &merged.trees,
+        &current_root,
+        &merged.root,
+        branch_name,
+        parent_name,
+    )?;
+    // Plan the working-tree update, and check its blobs, before the head
+    // moves: a head past the tree on disk would let the next commit revert
+    // the sync.
+    let diff = match worktree {
+        SyncWorktree::Diff(from) => Some(merge_tree::WorktreeDiff::plan(
             repo,
-            &bc,
+            &merged.trees,
+            from,
+            &merged.root,
+            merge_tree::Removed::Delete,
             branch_name,
             parent_name,
-            cone.as_ref(),
-        )?
-    } else {
-        Manifest::empty()
+        )?),
+        _ => None,
     };
-
-    let changes = current_manifest.diff(merged_manifest);
-    let file_changes: Vec<FileChange> = changes
-        .iter()
-        .map(|c| FileChange {
-            path: c.path.clone(),
-            change_type: c.change_type,
-            old_blob_hash: c.old_blob_hash.clone(),
-            new_blob_hash: c.new_blob_hash.clone(),
-            old_path: c.old_path.clone(),
-            old_mode: None,
-            new_mode: None,
-        })
-        .collect();
 
     let author = super::commit::get_author();
 
@@ -484,11 +466,12 @@ fn complete_sync(
     // later merge of this branch into the parent find a recent LCA
     // (otherwise the LCA finder falls back to the original fork point
     // and any file modified on both sides since then becomes a conflict).
-    let sync_commit_hash = repo.put_commit_and_advance_refs(
+    let sync_commit_hash = repo.put_tree_commit_and_advance_refs(
         branch_name.to_string(),
         branch_head,
         merge_parent,
-        merged_manifest.entries.clone(),
+        merged.root.clone(),
+        &merged.trees,
         author,
         None,
         chrono::Utc::now(),
@@ -496,8 +479,12 @@ fn complete_sync(
     )?;
 
     // Update working directory to synced state
-    if update_workdir {
-        crate::commands::reset::reset_to_manifest(lock, root, repo, merged_manifest)?;
+    match (worktree, diff) {
+        (_, Some(diff)) => diff.apply(lock, root, repo)?,
+        (SyncWorktree::Reset(manifest), _) => {
+            crate::commands::reset::reset_to_manifest(lock, root, repo, manifest)?
+        }
+        _ => {}
     }
 
     output::success(&format!(
@@ -531,23 +518,37 @@ pub(crate) fn write_sync_conflict_state(
     parent_name: &str,
     parent_head: Option<&Hash>,
     reseed_old_tip: Option<&Hash>,
-    merged_manifest: &Manifest,
+    worktree_root: &Hash,
+    merged: &MergedTree,
     conflict_paths: &[String],
     binary_conflict_paths: &[String],
 ) -> Result<()> {
-    super::merge::write_manifest_to_workdir(lock, root, repo, merged_manifest)?;
+    // Persist the merge result itself (its trees plus a SYNC_STATE record
+    // of its root and the conflicted paths). That's what lets
+    // `sync_continue` commit exactly "3-way merge result + the user's
+    // conflict resolutions" instead of snapshotting the whole working tree
+    // — which used to silently sweep every unrelated dirty file into the
+    // sync commit. Written before SYNC_HEAD so a crash between the two
+    // leaves no SYNC_STATE-less half-state behind (SYNC_HEAD is what
+    // `--continue` keys off).
+    merged.store(repo)?;
 
-    // Persist the merge result itself (the manifest object plus a
-    // SYNC_STATE record of its hash and the conflicted paths). That's
-    // what lets `sync_continue` commit exactly "3-way merge result +
-    // the user's conflict resolutions" instead of snapshotting the
-    // whole working tree — which used to silently sweep every
-    // unrelated dirty file into the sync commit. Written before
-    // SYNC_HEAD so a crash between the two leaves no SYNC_STATE-less
-    // half-state behind (SYNC_HEAD is what `--continue` keys off).
-    repo.store_manifest(merged_manifest)?;
+    // Write the files the merge changed relative to the tree on disk
+    // (`worktree_root`); the merge's deletions land at `--continue`.
+    merge_tree::apply_tree_diff(
+        lock,
+        root,
+        repo,
+        &[],
+        worktree_root,
+        &merged.root,
+        merge_tree::Removed::Keep,
+        branch_name,
+        parent_name,
+    )?;
+
     let state = SyncState {
-        merged_manifest_hash: merged_manifest.hash.0.clone(),
+        merged_manifest_hash: merged.root.0.clone(),
         conflict_paths: conflict_paths
             .iter()
             .chain(binary_conflict_paths.iter())
@@ -679,7 +680,7 @@ pub fn sync_continue(path: &Path) -> Result<()> {
     // binary) fall back to the legacy whole-tree snapshot — which sweeps
     // unrelated dirty files into the sync commit, the behavior SYNC_STATE
     // exists to prevent.
-    let (final_manifest, update_workdir) = match &state {
+    let (final_manifest, reset_workdir) = match &state {
         Some(state) => {
             let merged_manifest_hash = Hash(state.merged_manifest_hash.clone());
             let Some(merged) = repo.get_manifest(&merged_manifest_hash)? else {
@@ -724,8 +725,12 @@ pub fn sync_continue(path: &Path) -> Result<()> {
         &parent_name,
         commit_parent,
         commit_merge_parent,
-        &final_manifest,
-        update_workdir,
+        &MergedTree::from_entries(&final_manifest.entries)?,
+        if reset_workdir {
+            SyncWorktree::Reset(&final_manifest)
+        } else {
+            SyncWorktree::Keep
+        },
     )?;
 
     // Clean up sync state files
@@ -970,23 +975,24 @@ pub(crate) enum ReparentCheck {
 pub(crate) struct ReparentPlan {
     /// The server's branch head — the commit the re-seeded branch extends.
     pub seed: Hash,
-    /// `seed`'s snapshot ("theirs" in the 3-way).
-    pub seed_manifest: Manifest,
+    /// `seed`'s root tree ("theirs" in the 3-way).
+    pub seed_root: Hash,
     /// Branch name of the `seed` commit as recorded on the server. `"main"`
     /// for a moved seed (the dominant case); the pushed branch's own name
     /// when the remote branch holds real foreign commits.
     pub seed_branch_name: String,
     /// The branch's local tip before re-parenting (kept reachable).
     pub old_tip: Hash,
-    /// Overlay result: ours applied onto the seed snapshot.
-    pub merged_entries: Vec<ManifestEntry>,
-    pub conflict_paths: Vec<String>,
-    pub binary_conflict_paths: Vec<String>,
+    /// `old_tip`'s root tree — what a clean working tree holds.
+    pub old_tip_root: Hash,
+    /// Overlay result: ours applied onto the seed snapshot, with conflicts
+    /// resolved by the CLI policy.
+    pub merge: merge_tree::TreeMerge,
 }
 
 impl ReparentPlan {
     pub(crate) fn conflict_count(&self) -> usize {
-        self.conflict_paths.len() + self.binary_conflict_paths.len()
+        self.merge.conflict_count()
     }
 }
 
@@ -1094,15 +1100,30 @@ pub(crate) async fn prepare_reparent(
             seed.short()
         ))
     })?;
-    let seed_manifest = repo
-        .get_manifest(&seed_commit.manifest_hash)?
-        .ok_or_else(|| OakError::ManifestNotFound(seed_commit.manifest_hash.to_string()))?;
-    let blob_hashes: Vec<Hash> = seed_manifest
-        .entries
-        .iter()
-        .map(|e| e.blob_hash.clone())
-        .collect();
-    super::blob_fetch::ensure_blobs_local(repo, remote, owner, repo_name, api_key, &blob_hashes)
+    let seed_root = seed_commit.manifest_hash.clone();
+    if !repo.has_tree(&seed_root)? {
+        return Err(OakError::ManifestNotFound(seed_root.to_string()));
+    }
+    let ours_commit = repo
+        .get_commit(&old_tip)?
+        .ok_or_else(|| OakError::IncompleteCommitData {
+            context: format!("branch tip for '{branch_name}' before reparenting"),
+            missing: old_tip.short().to_string(),
+        })?;
+    let old_tip_root = ours_commit.manifest_hash;
+    merge_tree::require_root(repo, &old_tip_root, branch_name, oak_core::DEFAULT_BRANCH)?;
+
+    // Fetch the blobs converging can write: the files the seed has that
+    // differ from the local tip. Files both sides share are already local,
+    // and conflict triples on the seed side are among these.
+    let seed_blobs: Vec<Hash> = {
+        let mut fetch =
+            |hash: &Hash| merge_tree::fetch_tree(repo, hash, branch_name, oak_core::DEFAULT_BRANCH);
+        let (_, seed_side) =
+            oak_core::diff_tree_entries(Some(&old_tip_root), Some(&seed_root), &mut fetch)?;
+        seed_side.into_iter().map(|e| e.blob_hash).collect()
+    };
+    super::blob_fetch::ensure_blobs_local(repo, remote, owner, repo_name, api_key, &seed_blobs)
         .await?;
 
     // A clean fast-forward, not a divergence: the server head already has
@@ -1124,45 +1145,30 @@ pub(crate) async fn prepare_reparent(
     }
 
     // 3-way overlay: base = fork-point snapshot, ours = branch tip, theirs
-    // = the seed snapshot. Same merge + conflict policy as `oak merge` and
-    // the parent-sync phase, so a file's merge identity can't drift.
-    let ours_commit = repo
-        .get_commit(&old_tip)?
-        .ok_or_else(|| OakError::IncompleteCommitData {
-            context: format!("branch tip for '{branch_name}' before reparenting"),
-            missing: old_tip.short().to_string(),
-        })?;
-    let ours = super::merge::manifest_for_commit_or_unavailable(
-        repo,
-        &ours_commit,
-        branch_name,
-        oak_core::DEFAULT_BRANCH,
-    )?;
-    let base = super::merge::find_lca_manifest_with_parent(
+    // = the seed snapshot. Same tree merge + conflict policy as `oak merge`
+    // and the parent-sync phase, so a file's merge identity can't drift.
+    let base_root = super::merge::find_lca_root_with_parent(
         repo,
         branch_name,
         oak_core::DEFAULT_BRANCH,
         Some(&seed),
     )?;
-    let outcome = three_way_merge_manifests(&base, &ours, &seed_manifest);
-    let mut merged_entries = outcome.clean_entries;
-    let resolution = super::merge::resolve_conflicts_with_markers(
+    let merge = merge_tree::merge_roots(
         repo,
-        &base,
-        outcome.conflicts,
+        &base_root,
+        &old_tip_root,
+        &seed_root,
         branch_name,
         &seed_commit.branch_name,
     )?;
-    merged_entries.extend(resolution.entries);
 
     Ok(ReparentCheck::Ready(Box::new(ReparentPlan {
         seed,
-        seed_manifest,
+        seed_root,
         seed_branch_name: seed_commit.branch_name,
         old_tip,
-        merged_entries,
-        conflict_paths: resolution.conflict_paths,
-        binary_conflict_paths: resolution.binary_conflict_paths,
+        old_tip_root,
+        merge,
     })))
 }
 
@@ -1263,20 +1269,15 @@ pub(crate) fn complete_reparent(
     plan: &ReparentPlan,
     worktree_clean: bool,
 ) -> Result<ReparentResult> {
-    let merged = Manifest::new(plan.merged_entries.clone());
-    let changes = plan.seed_manifest.diff(&merged);
-    let file_changes: Vec<FileChange> = changes
-        .iter()
-        .map(|c| FileChange {
-            path: c.path.clone(),
-            change_type: c.change_type,
-            old_blob_hash: c.old_blob_hash.clone(),
-            new_blob_hash: c.new_blob_hash.clone(),
-            old_path: c.old_path.clone(),
-            old_mode: None,
-            new_mode: None,
-        })
-        .collect();
+    let merged = &plan.merge.merged;
+    let file_changes = merge_tree::commit_file_changes(
+        repo,
+        &merged.trees,
+        &plan.seed_root,
+        &merged.root,
+        branch_name,
+        &plan.seed_branch_name,
+    )?;
 
     // Materialize BEFORE publishing the ref. A crash in between leaves the
     // branch at the old tip with the converged snapshot on disk: `status`
@@ -1287,15 +1288,26 @@ pub(crate) fn complete_reparent(
     let reset_worktree = worktree_clean && lock.is_some();
     if reset_worktree {
         if let Some(lock) = lock {
-            crate::commands::reset::reset_to_manifest(lock, root, repo, &merged)?;
+            merge_tree::apply_tree_diff(
+                lock,
+                root,
+                repo,
+                &merged.trees,
+                &plan.old_tip_root,
+                &merged.root,
+                merge_tree::Removed::Delete,
+                branch_name,
+                &plan.seed_branch_name,
+            )?;
         }
     }
 
-    let commit_hash = repo.put_commit_and_advance_refs(
+    let commit_hash = repo.put_tree_commit_and_advance_refs(
         branch_name.to_string(),
         Some(plan.seed.clone()),
         Some(plan.old_tip.clone()),
-        merged.entries.clone(),
+        merged.root.clone(),
+        &merged.trees,
         super::commit::get_author(),
         None,
         chrono::Utc::now(),
@@ -1540,18 +1552,25 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     )
     .await;
 
-    // 3. Resolve the head's manifest entries from the server's canonical tree
-    //    objects. Older servers that omit `/commits/info` trees cannot provide
-    //    enough data to preserve file modes or the server's manifest hash, so
-    //    fail instead of publishing a guessed local main.
-    let canonical: Option<(Hash, Vec<ManifestEntry>)> = meta
-        .manifest_hash
-        .as_ref()
-        .and_then(|mh| entries_from_trees(mh, &meta.trees).map(|entries| (mh.clone(), entries)));
-    let Some((head_manifest_hash, entries)) = canonical else {
-        return Err(OakError::Server(
-            "remote commit metadata did not include canonical tree objects; update the server before syncing this parent branch".to_string(),
-        ));
+    // 3. Check the server shipped the head's canonical tree objects. Older
+    //    servers that omit `/commits/info` trees cannot provide enough data
+    //    to preserve file modes or the server's manifest hash, so fail
+    //    instead of publishing a guessed local main.
+    let head_manifest_hash = match meta.manifest_hash.clone() {
+        Some(root) if trees_complete(&root, &meta.trees) => root,
+        _ => {
+            return Err(OakError::Server(
+                "remote commit metadata did not include canonical tree objects; update the server before syncing this parent branch".to_string(),
+            ));
+        }
+    };
+    // The files whose blobs must be local: those that changed since the last
+    // head verified hydrated (its other blobs are local, and blobs are never
+    // deleted), or every file when there is none.
+    let entries = match changed_since_hydrated_head(repo, &head_manifest_hash, &meta.trees)? {
+        Some(changed) => changed,
+        None => entries_from_trees(&head_manifest_hash, &meta.trees)
+            .expect("trees_complete checked every tree is present"),
     };
 
     // 4. Fetch any blob we don't already have.
@@ -1672,6 +1691,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     ensure_branch_row(repo, parent_name)?;
     repo.set_branch_head(parent_name, &head_hash)?;
     record_parent_checked(repo, parent_name);
+    record_hydrated_head(repo, &head_hash);
 
     Ok(Some(head_hash))
 }
@@ -1814,7 +1834,14 @@ fn report_parent_backfill(parent_name: &str, report: &BackfillReport) {
     }
 }
 
+/// Whether every blob of `head`'s snapshot is local. The head last verified
+/// ([`MetadataKey::MainHydratedHead`]) is answered without reading its
+/// snapshot — so a pull whose parent didn't move stays O(1) — and any other
+/// head is checked in full once, recording a pass.
 fn parent_snapshot_is_hydrated(repo: &dyn Repository, head: &Hash) -> Result<bool> {
+    if repo.get_metadata(MetadataKey::MainHydratedHead)?.as_deref() == Some(head.as_str()) {
+        return Ok(true);
+    }
     let Some(commit) = repo.get_commit(head)? else {
         return Ok(false);
     };
@@ -1826,7 +1853,70 @@ fn parent_snapshot_is_hydrated(repo: &dyn Repository, head: &Hash) -> Result<boo
             return Ok(false);
         }
     }
+    record_hydrated_head(repo, head);
     Ok(true)
+}
+
+/// Record that every blob of `head`'s snapshot is local. Best effort: a
+/// missing record only costs the next pull a full check.
+fn record_hydrated_head(repo: &dyn Repository, head: &Hash) {
+    let _ = repo.set_metadata(MetadataKey::MainHydratedHead, head.as_str());
+}
+
+/// The files of the snapshot `root` that differ from the last snapshot
+/// verified hydrated, read from the server's `trees` and local trees. `None`
+/// when there is no such snapshot or the diff can't be read locally — the
+/// caller then checks every file.
+fn changed_since_hydrated_head(
+    repo: &dyn Repository,
+    root: &Hash,
+    trees: &[oak_core::Tree],
+) -> Result<Option<Vec<ManifestEntry>>> {
+    let Some(hydrated) = repo.get_metadata(MetadataKey::MainHydratedHead)? else {
+        return Ok(None);
+    };
+    let Some(commit) = repo.get_commit(&Hash(hydrated))? else {
+        return Ok(None);
+    };
+    let by_hash: std::collections::HashMap<&Hash, &oak_core::Tree> =
+        trees.iter().map(|t| (&t.hash, t)).collect();
+    let mut fetch = |hash: &Hash| match by_hash.get(hash) {
+        Some(tree) => Ok((*tree).clone()),
+        None => repo
+            .get_tree(hash)?
+            .ok_or_else(|| OakError::ManifestNotFound(hash.to_string())),
+    };
+    Ok(
+        oak_core::diff_tree_entries(Some(&commit.manifest_hash), Some(root), &mut fetch)
+            .ok()
+            .map(|(_, changed)| changed),
+    )
+}
+
+/// Whether `trees` holds the tree `root` and every tree beneath it.
+fn trees_complete(root: &Hash, trees: &[oak_core::Tree]) -> bool {
+    if *root == oak_core::Tree::empty_hash() {
+        return true;
+    }
+    let by_hash: std::collections::HashMap<&Hash, &oak_core::Tree> =
+        trees.iter().map(|t| (&t.hash, t)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(hash) = stack.pop() {
+        if !seen.insert(hash) {
+            continue;
+        }
+        let Some(tree) = by_hash.get(hash) else {
+            return false;
+        };
+        stack.extend(
+            tree.entries
+                .iter()
+                .filter(|e| e.kind == oak_core::TreeEntryKind::Tree)
+                .map(|e| &e.hash),
+        );
+    }
+    true
 }
 
 fn local_ancestry_has_missing_edges(
@@ -2241,6 +2331,86 @@ mod canonical_main_tests {
             .map(|t| serde_json::to_value(oak_core::protocol::tree_to_wire(t)).unwrap())
             .collect();
         (root, wire)
+    }
+
+    /// The hydration check reads a head's snapshot once: a verified head is
+    /// trusted afterwards (blobs are never deleted), any other head is still
+    /// checked in full, and a missing blob fails that check.
+    #[test]
+    fn parent_hydration_is_verified_once_per_head() {
+        let temp = TempDir::new().unwrap();
+        let repo = open_linked_repo(&temp, "http://127.0.0.1:9");
+        let a = repo.put_blob(b"a\n".to_vec()).unwrap();
+        let entry = |path: &str, hash: &Hash| ManifestEntry {
+            path: path.to_string(),
+            blob_hash: hash.clone(),
+            mode: FileMode::Regular,
+        };
+        let root = repo.put_manifest(vec![entry("a.txt", &a)]).unwrap();
+        let head = main_commit_with_manifest(root, None, "one");
+        repo.store_commit(&head).unwrap();
+
+        assert!(parent_snapshot_is_hydrated(&repo, &head.hash).unwrap());
+        assert_eq!(
+            repo.get_metadata(MetadataKey::MainHydratedHead).unwrap(),
+            Some(head.hash.to_string())
+        );
+
+        let absent = oak_core::hash_bytes(b"absent\n");
+        let other_root = repo
+            .put_manifest(vec![entry("a.txt", &a), entry("b.txt", &absent)])
+            .unwrap();
+        let other = main_commit_with_manifest(other_root, Some(head.hash.clone()), "two");
+        repo.store_commit(&other).unwrap();
+        assert!(!parent_snapshot_is_hydrated(&repo, &other.hash).unwrap());
+        assert_eq!(
+            repo.get_metadata(MetadataKey::MainHydratedHead).unwrap(),
+            Some(head.hash.to_string()),
+            "a failed check records nothing"
+        );
+        assert!(parent_snapshot_is_hydrated(&repo, &head.hash).unwrap());
+    }
+
+    /// A moved head checks only the files that changed since the last
+    /// verified head, reading the new trees from the server's response.
+    #[test]
+    fn moved_parent_head_checks_only_files_changed_since_hydrated_head() {
+        let temp = TempDir::new().unwrap();
+        let repo = open_linked_repo(&temp, "http://127.0.0.1:9");
+        let entry = |path: &str, content: &str| ManifestEntry {
+            path: path.to_string(),
+            blob_hash: oak_core::hash_bytes(content.as_bytes()),
+            mode: FileMode::Regular,
+        };
+        let mut entries = Vec::new();
+        for d in 0..4 {
+            for f in 0..4 {
+                entries.push(entry(&format!("d{d}/f{f}.txt"), &format!("{d}{f}")));
+            }
+        }
+        let old_root = repo.put_manifest(entries.clone()).unwrap();
+        let old = main_commit_with_manifest(old_root, None, "old");
+        repo.store_commit(&old).unwrap();
+
+        entries[5] = entry("d1/f1.txt", "changed");
+        entries.push(entry("d4/new.txt", "new"));
+        let built = oak_core::build_tree(&entries).unwrap();
+        assert!(trees_complete(&built.root_hash, &built.trees));
+        assert!(!trees_complete(&built.root_hash, &built.trees[1..]));
+
+        assert!(
+            changed_since_hydrated_head(&repo, &built.root_hash, &built.trees)
+                .unwrap()
+                .is_none(),
+            "no verified head yet: every file is checked"
+        );
+        record_hydrated_head(&repo, &old.hash);
+        let changed = changed_since_hydrated_head(&repo, &built.root_hash, &built.trees)
+            .unwrap()
+            .unwrap();
+        let mut paths: Vec<&str> = changed.iter().map(|e| e.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["d1/f1.txt", "d4/new.txt"]);
     }
 
     fn main_commit_with_manifest(
@@ -4859,24 +5029,26 @@ mod canonical_main_tests {
         let temp = TempDir::new().unwrap();
         let repo = open_linked_worktree_repo(&temp, "http://127.0.0.1:9");
         let old_tip = seed_empty_topic_at_old_main(&repo, temp.path());
-        let seed_manifest = repo
-            .get_manifest(&repo.get_commit(&old_tip).unwrap().unwrap().manifest_hash)
-            .unwrap()
-            .unwrap();
+        let seed_root = repo.get_commit(&old_tip).unwrap().unwrap().manifest_hash;
         // A merged entry whose blob is not local: materialization errors.
         let absent = Hash("cd".repeat(32));
+        let merged = MergedTree::from_entries(&[ManifestEntry {
+            path: "remote.txt".to_string(),
+            blob_hash: absent,
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
         let plan = ReparentPlan {
             seed: old_tip.clone(),
-            seed_manifest,
+            seed_root: seed_root.clone(),
             seed_branch_name: "main".to_string(),
             old_tip: old_tip.clone(),
-            merged_entries: vec![ManifestEntry {
-                path: "remote.txt".to_string(),
-                blob_hash: absent,
-                mode: FileMode::Regular,
-            }],
-            conflict_paths: Vec::new(),
-            binary_conflict_paths: Vec::new(),
+            old_tip_root: seed_root,
+            merge: merge_tree::TreeMerge {
+                merged,
+                conflict_paths: Vec::new(),
+                binary_conflict_paths: Vec::new(),
+            },
         };
         let lock = WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
         crate::output::begin_capture();

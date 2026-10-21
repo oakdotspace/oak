@@ -1,6 +1,6 @@
 //! Read-only cumulative prediction for pinned, independent sibling branches.
 use super::{predict_conflicts_with, RemoteAnalysisBranch};
-use crate::commands::{blob_fetch, branch, merge};
+use crate::commands::{blob_fetch, branch, merge, merge_tree};
 use oak_core::{
     Commit, Hash, Manifest, MetadataKey, OakError, Repository, Result, SqliteRepository,
 };
@@ -338,6 +338,9 @@ fn compute(
     }
     let mut candidate = calculation.manifest(repo, target_head)?;
     preview.initial_tree = Some(candidate.hash.clone());
+    // Trees of the predicted candidates, which are never stored: each step
+    // merges onto the previous step's candidate.
+    let mut candidate_trees: HashMap<Hash, oak_core::Tree> = HashMap::new();
     for source in sources {
         calculation.budget.check_deadline()?;
         let source_pin = pin(source)?;
@@ -380,7 +383,13 @@ fn compute(
                 }
             };
             let source_manifest = calculation.manifest(repo, &step.source.head)?;
-            let outcome = oak_core::three_way_merge_manifests(&base, &source_manifest, &candidate);
+            let outcome = merge_tree::merge_manifests(
+                repo,
+                &candidate_trees,
+                &base,
+                &source_manifest,
+                &candidate,
+            );
             // The legacy helper tolerates a non-text base by treating it as
             // empty. Train evidence cannot certify that fallback: overlapping
             // binary content requires explicit resolution, including a binary
@@ -443,7 +452,8 @@ fn compute(
             }
             let mut entries = outcome.clean_entries;
             entries.extend(prediction.resolved_entries);
-            oak_core::tree::build_tree(&entries)?;
+            let built = oak_core::tree::build_tree(&entries)?;
+            candidate_trees.extend(built.trees.into_iter().map(|t| (t.hash.clone(), t)));
             let merged = Manifest::new(entries);
             step.state = "predicted";
             step.candidate_tree = Some(merged.hash.clone());

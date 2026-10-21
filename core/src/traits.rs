@@ -480,6 +480,43 @@ pub trait Repository: Send + Sync {
         Ok(commit_hash)
     }
 
+    /// [`Self::put_commit_and_advance_refs`] for a snapshot that already
+    /// exists as trees — a tree-level merge's result — so the whole tree is
+    /// never rebuilt from a flat entry list. `root` is the commit's root
+    /// tree; `trees` are the ones not stored yet (every other tree under
+    /// `root` must already be). Backends that can publish the whole
+    /// transition in one transaction should override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn put_tree_commit_and_advance_refs(
+        &self,
+        branch_name: String,
+        parent_hash: Option<Hash>,
+        merge_parent_hash: Option<Hash>,
+        root: Hash,
+        trees: &[Tree],
+        author: String,
+        message: Option<String>,
+        timestamp: chrono::DateTime<chrono::Utc>,
+        files: Vec<FileChange>,
+    ) -> Result<Hash> {
+        for tree in trees {
+            self.store_tree(tree)?;
+        }
+        let commit_hash = self.put_commit(
+            branch_name.clone(),
+            parent_hash,
+            merge_parent_hash,
+            root,
+            author,
+            message,
+            timestamp,
+            files,
+        )?;
+        self.set_branch_head(&branch_name, &commit_hash)?;
+        self.set_head(&commit_hash)?;
+        Ok(commit_hash)
+    }
+
     // Head operations (convenience methods)
     fn get_head(&self) -> Result<Option<Hash>> {
         self.get_metadata(MetadataKey::Head)

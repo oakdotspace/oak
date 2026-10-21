@@ -14,7 +14,7 @@ state is a **merge invariant violation** — a blocking verdict, not a caveat.
 | **FORK BASE** | What the branch forked from | `merge_lineage_evidence.fork_point`: the first common ancestor of the branch head and the target head (`cli/src/commands/review.rs::branch_comparison` → `first_common_ancestor`), resolved independently of the base the merge machinery uses |
 | **BRANCH HEAD** | The branch's contribution | `resolve_effective_head(branch)` and its manifest |
 | **CURRENT TARGET HEAD** | Where the target is *now* | A live remote fetch (checkout-free `--remote` review) **bound to the exact `(target, head)` pair it fetched** — a fetch of a different `--against` branch or of a different head than the one assessed is an authority mismatch and does not certify — or local data verified fresh (`MetadataKey::MainLastCheckedAt` within 60 s). Anything else is *stale local* data: detection still runs, but it must say so and refuse to certify — it never silently classifies against a stale base |
-| **PREDICTED RESULT** | The three-way merge output | `three_way_merge_manifests(base, branch, target)` clean entries + content-merge-resolved entries (`merge_preview_for_branch`) |
+| **PREDICTED RESULT** | The three-way merge output | The three-way merge's clean entries (`merge_tree::merge_manifests`: `three_way_merge_trees(base, branch, target)`, falling back to `three_way_merge_manifests` when the trees aren't stored; the two agree path for path) + content-merge-resolved entries (`merge_preview_for_branch`) |
 
 ## Per-path classification
 

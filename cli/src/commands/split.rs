@@ -26,9 +26,10 @@
 use std::io::Read;
 use std::path::Path;
 
+use std::collections::HashMap;
+
 use oak_core::{
-    three_way_merge_manifests, Branch, Commit, Hash, Manifest, OakError, Repository, Result,
-    DEFAULT_BRANCH,
+    Branch, Commit, Hash, Manifest, OakError, Repository, Result, Tree, DEFAULT_BRANCH,
 };
 
 use crate::output;
@@ -57,12 +58,12 @@ struct Segment {
 // ---------------------------------------------------------------------------
 
 /// The slice of history `split` operates on: the branch's own commits
-/// (oldest first) and the commit/manifest they fork from on `main`.
+/// (oldest first) and the commit/root tree they fork from on `main`.
 struct BranchHistory {
     /// The commit on `main` this branch forked from, if any. `None` for a root
     /// branch with no parent commit.
     base_commit: Option<Hash>,
-    base_manifest: Manifest,
+    base_root: Hash,
     /// The branch's own commits, oldest first.
     commits: Vec<Commit>,
 }
@@ -98,21 +99,30 @@ fn load_history(repo: &dyn Repository, branch: &str) -> Result<BranchHistory> {
         )));
     }
 
-    let base_manifest = match &base_commit {
+    let base_root = match &base_commit {
         Some(h) => {
             let base = repo
                 .get_commit(h)?
                 .ok_or_else(|| OakError::CommitNotFound(h.to_string()))?;
-            repo.get_manifest(&base.manifest_hash)?
-                .unwrap_or_else(Manifest::empty)
+            stored_root_or_empty(repo, base.manifest_hash)?
         }
-        None => Manifest::empty(),
+        None => Tree::empty_hash(),
     };
 
     Ok(BranchHistory {
         base_commit,
-        base_manifest,
+        base_root,
         commits: chain,
+    })
+}
+
+/// `root` when its tree is stored, else the empty tree — a snapshot missing
+/// locally replays as empty, as it always has.
+fn stored_root_or_empty(repo: &dyn Repository, root: Hash) -> Result<Hash> {
+    Ok(if repo.has_tree(&root)? {
+        root
+    } else {
+        Tree::empty_hash()
     })
 }
 
@@ -241,31 +251,53 @@ struct ReplayConflict {
     paths: Vec<String>,
 }
 
-/// Replay a sequence of patches onto `base`. Each patch is
-/// `(original_parent_manifest, commit_manifest)`: the change a commit
-/// introduced relative to *its* parent. We carry that change onto the running
-/// tree with a 3-way merge, so reordered / partial sequences compose correctly
-/// and a dependency that isn't present surfaces as a conflict.
+/// The result of [`replay_onto`]: the root after each step, and the trees
+/// the replay created (not stored yet).
+struct Replay {
+    roots: Vec<Hash>,
+    trees: Vec<Tree>,
+}
+
+/// Replay a sequence of patches onto the tree `base`. Each patch is
+/// `(original_parent_root, commit_root)`: the change a commit introduced
+/// relative to *its* parent. We carry that change onto the running tree with a
+/// tree-level 3-way merge, so reordered / partial sequences compose correctly
+/// and a dependency that isn't present surfaces as a conflict. Each step reads
+/// only the directories the commit changed.
 ///
-/// Returns the resulting manifest after each step (same length as `patches`),
-/// or the first conflict encountered.
-fn replay_onto(
-    base: &Manifest,
-    patches: &[(Manifest, Manifest)],
-) -> std::result::Result<Vec<Manifest>, ReplayConflict> {
+/// `stored` loads trees that already exist. Returns the root after each step
+/// (same length as `patches`), or the first conflict encountered.
+fn replay_onto<F>(
+    base: &Hash,
+    patches: &[(Hash, Hash)],
+    stored: F,
+) -> Result<std::result::Result<Replay, ReplayConflict>>
+where
+    F: Fn(&Hash) -> Result<Option<Tree>>,
+{
+    let mut created: HashMap<Hash, Tree> = HashMap::new();
     let mut running = base.clone();
-    let mut out = Vec::with_capacity(patches.len());
-    for (parent_manifest, commit_manifest) in patches {
-        let outcome = three_way_merge_manifests(parent_manifest, commit_manifest, &running);
+    let mut roots = Vec::with_capacity(patches.len());
+    for (parent_root, commit_root) in patches {
+        let outcome = {
+            let mut fetch = |hash: &Hash| match created.get(hash) {
+                Some(tree) => Ok(tree.clone()),
+                None => stored(hash)?.ok_or_else(|| OakError::ManifestNotFound(hash.to_string())),
+            };
+            oak_core::three_way_merge_trees(parent_root, commit_root, &running, &mut fetch)?
+        };
         if !outcome.conflicts.is_empty() {
-            let mut paths: Vec<String> = outcome.conflicts.iter().map(|c| c.path.clone()).collect();
-            paths.sort();
-            return Err(ReplayConflict { paths });
+            let paths: Vec<String> = outcome.conflicts.into_iter().map(|c| c.path).collect();
+            return Ok(Err(ReplayConflict { paths }));
         }
-        running = Manifest::new(outcome.clean_entries);
-        out.push(running.clone());
+        created.extend(outcome.trees.into_iter().map(|t| (t.hash.clone(), t)));
+        running = outcome.root;
+        roots.push(running.clone());
     }
-    Ok(out)
+    Ok(Ok(Replay {
+        roots,
+        trees: created.into_values().collect(),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -313,37 +345,35 @@ fn apply_plan(
             .clone()
             .unwrap_or_else(|| source_branch.to_string());
 
-        // Build the patch list for this segment from stored manifests.
-        let mut patches: Vec<(Manifest, Manifest)> = Vec::with_capacity(seg.picks.len());
+        // Build the patch list for this segment from stored root trees.
+        let mut patches: Vec<(Hash, Hash)> = Vec::with_capacity(seg.picks.len());
         for h in &seg.picks {
             let commit = repo
                 .get_commit(h)?
                 .ok_or_else(|| OakError::CommitNotFound(h.to_string()))?;
-            let commit_manifest = repo
-                .get_manifest(&commit.manifest_hash)?
-                .unwrap_or_else(Manifest::empty);
-            let parent_manifest = match &commit.parent_hash {
+            let commit_root = stored_root_or_empty(repo, commit.manifest_hash)?;
+            let parent_root = match &commit.parent_hash {
                 Some(ph) => {
                     let p = repo
                         .get_commit(ph)?
                         .ok_or_else(|| OakError::CommitNotFound(ph.to_string()))?;
-                    repo.get_manifest(&p.manifest_hash)?
-                        .unwrap_or_else(Manifest::empty)
+                    stored_root_or_empty(repo, p.manifest_hash)?
                 }
-                None => Manifest::empty(),
+                None => Tree::empty_hash(),
             };
-            patches.push((parent_manifest, commit_manifest));
+            patches.push((parent_root, commit_root));
         }
 
         // Replay onto the branch's original base — independent of other segments.
-        let manifests = replay_onto(&history.base_manifest, &patches).map_err(|c| {
-            OakError::InvalidArgument(format!(
-                "branch '{target}' can't be built independently: replay conflicts on {}. \
-                 These commits depend on changes in another segment — keep dependent commits \
-                 in the same branch, or order them so each builds on its own segment.",
-                c.paths.join(", ")
-            ))
-        })?;
+        let replay =
+            replay_onto(&history.base_root, &patches, |h| repo.get_tree(h))?.map_err(|c| {
+                OakError::InvalidArgument(format!(
+                    "branch '{target}' can't be built independently: replay conflicts on {}. \
+                     These commits depend on changes in another segment — keep dependent commits \
+                     in the same branch, or order them so each builds on its own segment.",
+                    c.paths.join(", ")
+                ))
+            })?;
 
         // Create the branch row for split targets (parented on the trunk).
         if seg.branch.is_some() {
@@ -357,19 +387,30 @@ fn apply_plan(
         }
 
         // Write the rewritten commits, preserving author + timestamp.
-        let mut running = history.base_manifest.clone();
+        for tree in &replay.trees {
+            repo.store_tree(tree)?;
+        }
+        let mut fetch = |h: &Hash| {
+            repo.get_tree(h)?
+                .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
+        };
+        let mut running = history.base_root.clone();
         let mut parent = history.base_commit.clone();
-        for (h, new_manifest) in seg.picks.iter().zip(manifests.iter()) {
+        for (h, new_root) in seg.picks.iter().zip(replay.roots.iter()) {
             let original = repo
                 .get_commit(h)?
                 .ok_or_else(|| OakError::CommitNotFound(h.to_string()))?;
-            let files = running.diff(new_manifest);
-            repo.store_manifest(new_manifest)?;
+            let files = oak_core::diff_trees(
+                Some(&running),
+                Some(new_root),
+                &mut fetch,
+                &oak_core::RenameConfig::default(),
+            )?;
             let commit = Commit::with_timestamp(
                 target.clone(),
                 parent.clone(),
                 None,
-                new_manifest.hash.clone(),
+                new_root.clone(),
                 original.author.clone(),
                 None,
                 files,
@@ -377,7 +418,7 @@ fn apply_plan(
             )?;
             repo.store_commit(&commit)?;
             parent = Some(commit.hash.clone());
-            running = new_manifest.clone();
+            running = new_root.clone();
         }
 
         let tip = parent.expect("segment had >=1 pick, so a tip exists");
@@ -797,31 +838,56 @@ mod tests {
     use super::*;
     use oak_core::{FileMode, ManifestEntry};
 
-    fn man(files: &[(&str, &str)]) -> Manifest {
-        Manifest::new(
-            files
-                .iter()
-                .map(|(p, h)| ManifestEntry {
-                    path: p.to_string(),
-                    blob_hash: Hash(h.to_string()),
-                    mode: FileMode::Regular,
-                })
-                .collect(),
-        )
+    /// Stores `files` as a tree in `store` and returns its root.
+    fn tree(store: &mut HashMap<Hash, Tree>, files: &[(&str, &str)]) -> Hash {
+        let entries: Vec<ManifestEntry> = files
+            .iter()
+            .map(|(p, h)| ManifestEntry {
+                path: p.to_string(),
+                blob_hash: oak_core::hash_string(h),
+                mode: FileMode::Regular,
+            })
+            .collect();
+        let built = oak_core::build_tree(&entries).unwrap();
+        store.extend(built.trees.into_iter().map(|t| (t.hash.clone(), t)));
+        built.root_hash
+    }
+
+    fn replay(
+        store: &HashMap<Hash, Tree>,
+        base: &Hash,
+        patches: &[(Hash, Hash)],
+    ) -> std::result::Result<Vec<Manifest>, ReplayConflict> {
+        let replay = replay_onto(base, patches, |h| Ok(store.get(h).cloned())).unwrap()?;
+        let mut all = store.clone();
+        all.extend(replay.trees.into_iter().map(|t| (t.hash.clone(), t)));
+        let mut fetch = |h: &Hash| Ok(all[h].clone());
+        Ok(replay
+            .roots
+            .iter()
+            .map(|root| Manifest {
+                hash: root.clone(),
+                entries: oak_core::flatten_tree(root, &mut fetch).unwrap(),
+            })
+            .collect())
     }
 
     #[test]
     fn replay_disjoint_segments_compose() {
-        let base = man(&[("a", "1")]);
+        let mut store = HashMap::new();
+        let base = tree(&mut store, &[("a", "1")]);
         // commit1 adds b; commit2 adds c — independent.
         let patches = [
-            (man(&[("a", "1")]), man(&[("a", "1"), ("b", "1")])),
             (
-                man(&[("a", "1"), ("b", "1")]),
-                man(&[("a", "1"), ("b", "1"), ("c", "1")]),
+                tree(&mut store, &[("a", "1")]),
+                tree(&mut store, &[("a", "1"), ("b", "1")]),
+            ),
+            (
+                tree(&mut store, &[("a", "1"), ("b", "1")]),
+                tree(&mut store, &[("a", "1"), ("b", "1"), ("c", "1")]),
             ),
         ];
-        let out = replay_onto(&base, &patches).expect("disjoint patches replay cleanly");
+        let out = replay(&store, &base, &patches).expect("disjoint patches replay cleanly");
         let last = out.last().unwrap();
         assert!(last.get("b").is_some());
         assert!(last.get("c").is_some());
@@ -829,13 +895,14 @@ mod tests {
 
     #[test]
     fn replay_reorder_independent_changes() {
-        let base = man(&[]);
+        let mut store = HashMap::new();
+        let base = tree(&mut store, &[]);
         // Apply commit2 (adds y) before commit1 (adds x): order-independent adds.
         let patches = [
-            (man(&[]), man(&[("y", "1")])),
-            (man(&[]), man(&[("x", "1")])),
+            (tree(&mut store, &[]), tree(&mut store, &[("y", "1")])),
+            (tree(&mut store, &[]), tree(&mut store, &[("x", "1")])),
         ];
-        let out = replay_onto(&base, &patches).expect("independent adds reorder cleanly");
+        let out = replay(&store, &base, &patches).expect("independent adds reorder cleanly");
         let last = out.last().unwrap();
         assert!(last.get("x").is_some() && last.get("y").is_some());
     }
@@ -844,12 +911,13 @@ mod tests {
     fn replay_dependent_segment_conflicts() {
         // A segment that modifies `b` (parent had b=1 → b=2) replayed onto a base
         // where `b` doesn't exist must conflict: it isn't independent off main.
-        let base = man(&[("a", "1")]);
+        let mut store = HashMap::new();
+        let base = tree(&mut store, &[("a", "1")]);
         let patches = [(
-            man(&[("a", "1"), ("b", "1")]),
-            man(&[("a", "1"), ("b", "2")]),
+            tree(&mut store, &[("a", "1"), ("b", "1")]),
+            tree(&mut store, &[("a", "1"), ("b", "2")]),
         )];
-        let err = replay_onto(&base, &patches).expect_err("dependent change conflicts");
+        let err = replay(&store, &base, &patches).expect_err("dependent change conflicts");
         assert!(err.paths.contains(&"b".to_string()));
     }
 }

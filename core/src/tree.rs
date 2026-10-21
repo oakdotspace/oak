@@ -574,17 +574,218 @@ pub fn diff_trees<F>(
 where
     F: FnMut(&Hash) -> Result<Tree>,
 {
-    let empty = Tree::empty_hash();
-    let a_root = a_root.unwrap_or(&empty);
-    let b_root = b_root.unwrap_or(&empty);
-    let mut old_side = Vec::new();
-    let mut new_side = Vec::new();
-    diff_subtrees(a_root, b_root, "", fetch, &mut old_side, &mut new_side)?;
+    let (old_side, new_side) = diff_tree_entries(a_root, b_root, fetch)?;
     let old = Manifest {
-        hash: a_root.clone(),
+        hash: a_root.cloned().unwrap_or_else(Tree::empty_hash),
         entries: old_side,
     };
     Ok(old.diff_entries_with_renames(&new_side))
+}
+
+/// The files that differ between trees `a_root` and `b_root`, unpaired: the
+/// first list holds each differing path's `a`-side entry, the second its
+/// `b`-side entry, so a path present on only one side appears in only one
+/// list and a content or mode change appears in both. Walks only subtrees
+/// whose hashes differ, like [`diff_trees`].
+pub fn diff_tree_entries<F>(
+    a_root: Option<&Hash>,
+    b_root: Option<&Hash>,
+    fetch: &mut F,
+) -> Result<(Vec<ManifestEntry>, Vec<ManifestEntry>)>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    let empty = Tree::empty_hash();
+    let mut old_side = Vec::new();
+    let mut new_side = Vec::new();
+    diff_subtrees(
+        a_root.unwrap_or(&empty),
+        b_root.unwrap_or(&empty),
+        "",
+        fetch,
+        &mut old_side,
+        &mut new_side,
+    )?;
+    Ok((old_side, new_side))
+}
+
+/// Apply file-level edits to the tree at `root` without flattening it: each
+/// path in `removals` drops the file there (a path that holds no file is left
+/// alone), then each entry in `upserts` adds or replaces the file at its path.
+/// Only the directories on edited paths are fetched and rebuilt —
+/// O(edits × depth) instead of O(files).
+///
+/// The root equals [`build_tree`] over the flattened `root` with the same
+/// edits applied, and fails where that would: a file and a child path at one
+/// path, or two upserts of one path, are an [`OakError::InvalidPath`] error.
+/// `trees` holds only the directories the edits created; unchanged subtrees
+/// are referenced by hash.
+pub fn edit_tree<F>(
+    root: &Hash,
+    upserts: &[ManifestEntry],
+    removals: &[String],
+    fetch: &mut F,
+) -> Result<BuiltTree>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    if upserts.is_empty() && removals.is_empty() {
+        return Ok(BuiltTree {
+            root_hash: root.clone(),
+            trees: Vec::new(),
+        });
+    }
+    let mut edits: Vec<(String, Option<&ManifestEntry>)> = Vec::new();
+    for path in removals {
+        let path = normalize_path(path);
+        if !path.is_empty() {
+            edits.push((path, None));
+        }
+    }
+    for entry in upserts {
+        validate_tree_path(&entry.path)?;
+        edits.push((normalize_path(&entry.path), Some(entry)));
+    }
+    let edits: Vec<(&str, Option<&ManifestEntry>)> = edits
+        .iter()
+        .map(|(path, edit)| (path.as_str(), *edit))
+        .collect();
+    let mut trees = Vec::new();
+    let root_hash =
+        edit_dir(dir_hash(root), edits, "", fetch, &mut trees)?.unwrap_or_else(Tree::empty_hash);
+    Ok(BuiltTree { root_hash, trees })
+}
+
+/// A directory hash, with the empty tree normalized to "no directory".
+pub(crate) fn dir_hash(hash: &Hash) -> Option<&Hash> {
+    (hash != &Tree::empty_hash()).then_some(hash)
+}
+
+/// Apply `edits` (paths relative to this directory; `None` removes) to the
+/// directory `dir` at `prefix`. Returns the new directory's hash, or `None`
+/// when it ends up empty.
+fn edit_dir<F>(
+    dir: Option<&Hash>,
+    edits: Vec<(&str, Option<&ManifestEntry>)>,
+    prefix: &str,
+    fetch: &mut F,
+    trees: &mut Vec<Tree>,
+) -> Result<Option<Hash>>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    let tree = match dir {
+        Some(hash) => load_tree(hash, fetch)?,
+        None => Tree::empty(),
+    };
+    let mut entries: BTreeMap<String, TreeEntry> = tree
+        .entries
+        .into_iter()
+        .map(|e| (e.name.clone(), e))
+        .collect();
+    let mut here: BTreeMap<&str, Vec<Option<&ManifestEntry>>> = BTreeMap::new();
+    let mut below: BTreeMap<&str, Vec<(&str, Option<&ManifestEntry>)>> = BTreeMap::new();
+    for (path, edit) in edits {
+        match path.split_once('/') {
+            None => here.entry(path).or_default().push(edit),
+            Some((name, rest)) => below.entry(name).or_default().push((rest, edit)),
+        }
+    }
+    let mut names: Vec<&str> = here.keys().chain(below.keys()).copied().collect();
+    names.sort_unstable();
+    names.dedup();
+
+    for name in names {
+        let path = child_path(prefix, name);
+        let direct = here.remove(name).unwrap_or_default();
+        let puts: Vec<&ManifestEntry> = direct.iter().flatten().copied().collect();
+        if puts.len() > 1 {
+            return Err(OakError::InvalidPath(format!(
+                "cannot build tree with duplicate path {path:?}"
+            )));
+        }
+        let mut node = entries.remove(name);
+        if direct.iter().any(Option::is_none)
+            && node.as_ref().is_some_and(|e| e.kind == TreeEntryKind::Blob)
+        {
+            node = None;
+        }
+        if let Some(nested) = below.remove(name) {
+            match node.as_ref() {
+                // Removing files beneath a file is a no-op; adding one clashes.
+                Some(file) if file.kind == TreeEntryKind::Blob => {
+                    if let Some(child) = nested.iter().find_map(|(_, edit)| *edit) {
+                        return Err(OakError::InvalidPath(format!(
+                            "cannot build tree with both file {path:?} and child path {:?}",
+                            normalize_path(&child.path)
+                        )));
+                    }
+                }
+                _ => {
+                    let sub = node.as_ref().map(|e| e.hash.clone());
+                    node = edit_dir(sub.as_ref().and_then(dir_hash), nested, &path, fetch, trees)?
+                        .map(|hash| TreeEntry {
+                            name: name.to_string(),
+                            kind: TreeEntryKind::Tree,
+                            hash,
+                            mode: FileMode::Regular,
+                        });
+                }
+            }
+        }
+        if let Some(file) = puts.first() {
+            if let Some(dir) = node
+                .as_ref()
+                .filter(|e| e.kind == TreeEntryKind::Tree && e.hash != Tree::empty_hash())
+            {
+                let child = first_file_under(&dir.hash, &path, trees, fetch)?;
+                return Err(OakError::InvalidPath(format!(
+                    "cannot build tree with both file {path:?} and child path {child:?}"
+                )));
+            }
+            node = Some(TreeEntry {
+                name: name.to_string(),
+                kind: TreeEntryKind::Blob,
+                hash: file.blob_hash.clone(),
+                mode: file.mode,
+            });
+        }
+        if let Some(node) = node {
+            entries.insert(name.to_string(), node);
+        }
+    }
+
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let tree = Tree::new(entries.into_values().collect())?;
+    let hash = tree.hash.clone();
+    if Some(&hash) != dir {
+        trees.push(tree);
+    }
+    Ok(Some(hash))
+}
+
+/// Some file path beneath the directory `dir` at `prefix`, for error messages.
+/// `created` holds directories the edit built and hasn't stored.
+fn first_file_under<F>(dir: &Hash, prefix: &str, created: &[Tree], fetch: &mut F) -> Result<String>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    let mut load = |hash: &Hash| match created.iter().find(|t| &t.hash == hash) {
+        Some(tree) => Ok(tree.clone()),
+        None => load_tree(hash, fetch),
+    };
+    let mut path = prefix.to_string();
+    let mut current = load(dir)?;
+    while let Some(entry) = entries_by_name(&current).first().copied().cloned() {
+        path = child_path(&path, &entry.name);
+        if entry.kind == TreeEntryKind::Blob {
+            break;
+        }
+        current = load(&entry.hash)?;
+    }
+    Ok(path)
 }
 
 /// Fetch a tree, answering the empty-tree sentinel without a lookup (it is
@@ -1164,6 +1365,102 @@ mod tests {
             let from_nothing = diff_trees(None, Some(&b), &mut fetch, &RenameConfig::default());
             assert_eq!(from_nothing.unwrap().len(), b_flat.len(), "seed {seed}");
         }
+    }
+
+    #[test]
+    fn edit_tree_matches_flat_rebuild_on_random_trees() {
+        use super::test_support::{mutate, random_entries, Rng, Store};
+        let (mut built, mut rejected) = (0, 0);
+        for seed in 0..2000u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) ^ 0xed17);
+            let files = 1 + rng.below(12);
+            let base = random_entries(&mut rng, files);
+            let mut store = Store::default();
+            let root = store.add_entries(&base);
+            // Upserts from a random mutation (some clash with what stays),
+            // removals from base paths plus a few that hold no file.
+            let edits = rng.below(5);
+            let upserts: Vec<ManifestEntry> = mutate(&mut rng, &base, edits)
+                .into_iter()
+                .filter(|_| rng.below(3) == 0)
+                .collect();
+            let mut removals: Vec<String> = base
+                .iter()
+                .filter(|_| rng.below(4) == 0)
+                .map(|e| e.path.clone())
+                .collect();
+            if rng.below(2) == 0 {
+                removals.push(["a", "b/c", "d/a/b"][rng.below(3) as usize].to_string());
+            }
+
+            let mut flat: Vec<ManifestEntry> = base
+                .iter()
+                .filter(|e| !removals.contains(&e.path))
+                .cloned()
+                .collect();
+            flat.retain(|e| !upserts.iter().any(|u| u.path == e.path));
+            flat.extend(upserts.iter().cloned());
+            let expected = build_tree(&flat);
+            let edited = {
+                let mut fetch = |h: &Hash| store.fetch(h);
+                edit_tree(&root, &upserts, &removals, &mut fetch)
+            };
+            match (expected, edited) {
+                (Ok(expected), Ok(edited)) => {
+                    assert_eq!(edited.root_hash, expected.root_hash, "seed {seed}");
+                    store.add_trees(edited.trees);
+                    let mut fetch = |h: &Hash| store.fetch(h);
+                    let walked = flatten_tree(&edited.root_hash, &mut fetch).unwrap();
+                    assert_eq!(walked.len(), flat.len(), "seed {seed}");
+                    built += 1;
+                }
+                (Err(_), Err(OakError::InvalidPath(_))) => rejected += 1,
+                (expected, edited) => panic!(
+                    "seed {seed}: flat build {:?} vs edit {:?}",
+                    expected.map(|b| b.root_hash),
+                    edited.map(|b| b.root_hash)
+                ),
+            }
+        }
+        assert!(built > 1000, "{built} built");
+        assert!(rejected > 0, "no file/directory clash cases generated");
+    }
+
+    #[test]
+    fn edit_tree_rebuilds_only_the_edited_directories() {
+        let mut entries = Vec::new();
+        for d in 0..8 {
+            for f in 0..8 {
+                entries.push(entry(&format!("d{d}/f{f}.txt"), &format!("{d}{f}")));
+            }
+        }
+        let base = build_tree(&entries).unwrap();
+        let mut inner = fetcher(base.trees);
+        let mut fetches = 0;
+        let mut fetch = |h: &Hash| {
+            fetches += 1;
+            inner(h)
+        };
+        let edited = edit_tree(
+            &base.root_hash,
+            &[entry("d3/f1.txt", "edited"), entry("new/file.txt", "new")],
+            &["d5/f0.txt".to_string(), "d9/missing.txt".to_string()],
+            &mut fetch,
+        )
+        .unwrap();
+        // The root plus d3 and d5; `new/` and `d9/` don't exist yet.
+        assert_eq!(fetches, 3);
+        // New root, d3, d5 and new/.
+        assert_eq!(edited.trees.len(), 4);
+        entries[25].blob_hash = hash_string("edited");
+        entries.remove(40);
+        entries.push(entry("new/file.txt", "new"));
+        assert_eq!(edited.root_hash, build_tree(&entries).unwrap().root_hash);
+
+        let mut no_fetch = |h: &Hash| -> Result<Tree> { panic!("unexpected fetch of {h}") };
+        let unchanged = edit_tree(&edited.root_hash, &[], &[], &mut no_fetch).unwrap();
+        assert_eq!(unchanged.root_hash, edited.root_hash);
+        assert!(unchanged.trees.is_empty());
     }
 
     #[test]

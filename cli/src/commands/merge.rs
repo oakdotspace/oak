@@ -3,12 +3,13 @@ use std::fs;
 use std::path::Path;
 
 use oak_core::{
-    three_way_merge_manifests, BranchStatus, Commit, FileChange, Hash, IgnorePatterns, Manifest,
-    ManifestEntry, MergeConflict, MetadataKey, OakError, Result,
+    BranchStatus, Commit, Hash, IgnorePatterns, Manifest, ManifestEntry, MergeConflict,
+    MetadataKey, OakError, Result,
 };
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
 
+use super::merge_tree::{self, MergedTree};
 use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
@@ -184,62 +185,59 @@ async fn run_once(
         None
     };
 
-    // Get manifests
-    let branch_manifest = manifest_for_commit_or_unavailable(
-        repo.as_ref(),
-        &branch_commit,
-        &branch_name,
-        &parent_name,
-    )?;
-
-    let parent_manifest = match &parent_commit {
-        Some(c) => {
-            manifest_for_commit_or_unavailable(repo.as_ref(), c, &branch_name, &parent_name)?
-        }
-        None => Manifest::empty(),
-    };
-
-    // Find the LCA (Lowest Common Ancestor) manifest
-    let base_manifest = find_lca_manifest_with_parent(
+    // Merge the root trees. Only the directories the three sides disagree
+    // on, and the blobs of conflicting paths, are read; the resolver turns
+    // conflicts into markers (text), the branch side (binary), or the
+    // surviving side (modify/delete).
+    let branch_root = branch_commit.manifest_hash.clone();
+    let parent_root = parent_commit
+        .as_ref()
+        .map(|c| c.manifest_hash.clone())
+        .unwrap_or_else(oak_core::Tree::empty_hash);
+    merge_tree::require_root(repo.as_ref(), &branch_root, &branch_name, &parent_name)?;
+    merge_tree::require_root(repo.as_ref(), &parent_root, &branch_name, &parent_name)?;
+    let base_root = find_lca_root_with_parent(
         repo.as_ref(),
         &branch_name,
         &parent_name,
         parent_head.as_ref(),
     )?;
-
-    // Pure path-by-path merge — emits clean entries plus a list of conflicts
-    // resolved below (text → marker, binary → keep branch, etc.).
-    let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
-
-    let mut merged_entries = outcome.clean_entries;
-    let resolution = resolve_conflicts_with_markers(
+    let merge = merge_tree::merge_roots(
         repo.as_ref(),
-        &base_manifest,
-        outcome.conflicts,
+        &base_root,
+        &branch_root,
+        &parent_root,
         &branch_name,
         &parent_name,
     )?;
-    merged_entries.extend(resolution.entries);
-    let conflict_paths = resolution.conflict_paths;
-    let binary_conflict_paths = resolution.binary_conflict_paths;
-
-    let total_conflicts = conflict_paths.len() + binary_conflict_paths.len();
+    let total_conflicts = merge.conflict_count();
 
     if total_conflicts > 0 {
-        // Write conflicted files to working directory
-        let merged_manifest = Manifest::new(merged_entries);
-        write_manifest_to_workdir(&lock, root, repo.as_ref(), &merged_manifest)?;
+        // Record the merge result, then write the files it changed. The
+        // merge's deletions land at `--continue`.
+        merge.merged.store(repo.as_ref())?;
+        merge_tree::apply_tree_diff(
+            &lock,
+            root,
+            repo.as_ref(),
+            &[],
+            &branch_root,
+            &merge.merged.root,
+            merge_tree::Removed::Keep,
+            &branch_name,
+            &parent_name,
+        )?;
 
         // Save merge state in the backend's sidecar dir.
         let merge_head_path = ctx.oak_dir.join("MERGE_HEAD");
         let merge_msg_path = ctx.oak_dir.join("MERGE_MSG");
         let merge_state_path = ctx.oak_dir.join("MERGE_STATE");
-        repo.store_manifest(&merged_manifest)?;
         let state = MergeState {
-            merged_manifest_hash: merged_manifest.hash.0.clone(),
-            conflict_paths: conflict_paths
+            merged_manifest_hash: merge.merged.root.0.clone(),
+            conflict_paths: merge
+                .conflict_paths
                 .iter()
-                .chain(binary_conflict_paths.iter())
+                .chain(merge.binary_conflict_paths.iter())
                 .cloned()
                 .collect(),
         };
@@ -255,10 +253,10 @@ async fn run_once(
         output::warning(&format!(
             "Merge conflict: {total_conflicts} file(s) need manual resolution"
         ));
-        for p in &conflict_paths {
+        for p in &merge.conflict_paths {
             output::info(&format!("  CONFLICT (content): {p}"));
         }
-        for p in &binary_conflict_paths {
+        for p in &merge.binary_conflict_paths {
             output::info(&format!("  CONFLICT (binary): {p} - kept branch version"));
         }
         output::info("");
@@ -268,8 +266,8 @@ async fn run_once(
         return Err(OakError::MergeConflict(total_conflicts));
     }
 
-    // No conflicts - complete the merge
-    let merged_manifest = Manifest::new(merged_entries);
+    // No conflicts - complete the merge. The working tree holds the branch
+    // head (it was checked clean above), so it moves by the tree diff.
     complete_merge(
         &lock,
         repo.as_ref(),
@@ -278,8 +276,8 @@ async fn run_once(
         &parent_name,
         parent_head,
         Some(branch_head.clone()),
-        &merged_manifest,
-        true,
+        &merge.merged,
+        Some(&branch_root),
     )?;
 
     Ok(())
@@ -303,9 +301,10 @@ struct MergeState {
     conflict_paths: Vec<String>,
 }
 
+/// `base_entry` looks up a conflicting path's entry in the merge base.
 pub(crate) fn resolve_conflicts_with_markers(
     repo: &dyn Repository,
-    base_manifest: &Manifest,
+    base_entry: &mut dyn FnMut(&str) -> Result<Option<ManifestEntry>>,
     conflicts: Vec<MergeConflict>,
     branch_name: &str,
     parent_name: &str,
@@ -323,32 +322,17 @@ pub(crate) fn resolve_conflicts_with_markers(
         match (branch_entry, parent_entry) {
             (Some(be), Some(pe)) => {
                 // Both modified differently
-                let bb = repo.get_blob(&be.blob_hash)?.ok_or_else(|| {
-                    incomplete_blob_error(
-                        &format!("conflict resolution for '{path}'"),
-                        std::slice::from_ref(&be.blob_hash),
-                    )
-                })?;
-                let pb = repo.get_blob(&pe.blob_hash)?.ok_or_else(|| {
-                    incomplete_blob_error(
-                        &format!("conflict resolution for '{path}'"),
-                        std::slice::from_ref(&pe.blob_hash),
-                    )
-                })?;
+                let bb = conflict_blob(repo, &path, &be.blob_hash)?;
+                let pb = conflict_blob(repo, &path, &pe.blob_hash)?;
                 // The base (LCA) version is what makes diffy's 3-way merge
                 // pinpoint just the diverging hunks. If the path didn't
                 // exist in the LCA — added on both sides with different
                 // content — there's no base to diff against, so feed an
                 // empty string and let diffy treat the whole file as the
                 // conflict.
-                let base_text = match base_manifest.entries.iter().find(|e| e.path == path) {
+                let base_text = match base_entry(&path)? {
                     Some(entry) => {
-                        let blob = repo.get_blob(&entry.blob_hash)?.ok_or_else(|| {
-                            incomplete_blob_error(
-                                &format!("conflict resolution for '{path}'"),
-                                std::slice::from_ref(&entry.blob_hash),
-                            )
-                        })?;
+                        let blob = conflict_blob(repo, &path, &entry.blob_hash)?;
                         String::from_utf8(blob.content).unwrap_or_default()
                     }
                     None => String::new(),
@@ -405,6 +389,19 @@ pub(crate) fn resolve_conflicts_with_markers(
         entries,
         conflict_paths,
         binary_conflict_paths,
+    })
+}
+
+/// A blob a conflict resolution reads. The empty blob is implied by its hash,
+/// so it is materialized rather than reported missing (a server once shipped
+/// manifests without it).
+fn conflict_blob(repo: &dyn Repository, path: &str, hash: &Hash) -> Result<oak_core::Blob> {
+    oak_core::ensure_empty_blob(repo, hash)?;
+    repo.get_blob(hash)?.ok_or_else(|| {
+        incomplete_blob_error(
+            &format!("conflict resolution for '{path}'"),
+            std::slice::from_ref(hash),
+        )
     })
 }
 
@@ -534,28 +531,37 @@ pub(crate) const OURS_MARKER: &str = concat!("<<<<", "<<<");
 pub(crate) const BASE_MARKER: &str = concat!("||||", "|||");
 pub(crate) const THEIRS_MARKER: &str = concat!(">>>>", ">>>");
 
-/// Find the LCA manifest between two branches by walking commit parent chains.
-/// When the parent branch is `main` (which has no local branch row), pass its
-/// head hash explicitly to ensure proper ancestor collection.
-pub(crate) fn find_lca_manifest_with_parent(
+/// The merge base's root tree for a tree-level merge of `branch_a` into
+/// `branch_b`, found by walking commit parent chains. When `branch_b` is
+/// `main` (which has no local branch row), pass its head explicitly so its
+/// ancestors are collected. Only the base's root tree is required: the merge
+/// reads the base's subtrees and blobs as it needs them and fails on the
+/// first one missing.
+pub(crate) fn find_lca_root_with_parent(
     repo: &dyn Repository,
     branch_a: &str,
     branch_b: &str,
     branch_b_head: Option<&Hash>,
-) -> Result<Manifest> {
-    match resolve_merge_base(repo, branch_a, branch_b, branch_b_head)? {
-        MergeBaseResolution::CommonAncestor(manifest)
-        | MergeBaseResolution::DeclaredRoot(manifest) => Ok(manifest),
-        MergeBaseResolution::Unavailable(reason) => Err(reason.to_error(branch_a, branch_b)),
+) -> Result<Hash> {
+    match resolve_merge_base_identity(repo, branch_a, branch_b, branch_b_head)? {
+        MergeBaseIdentity::Commit(hash) => {
+            let commit = repo.get_commit(&hash)?.ok_or_else(|| {
+                incomplete_ancestry_error(branch_a, branch_b, std::slice::from_ref(&hash))
+            })?;
+            merge_tree::require_root(repo, &commit.manifest_hash, branch_a, branch_b)?;
+            Ok(commit.manifest_hash)
+        }
+        MergeBaseIdentity::DeclaredRoot => Ok(oak_core::Tree::empty_hash()),
+        MergeBaseIdentity::Unavailable(reason) => Err(reason.to_error(branch_a, branch_b)),
     }
 }
 
-/// Like [`find_lca_manifest_with_parent`], but doesn't require the LCA
-/// manifest's blob *content* to be local. Mount pulls run over a lazy cache
-/// that holds blob metadata (sizes, chunk refs) without content and hydrates
-/// blobs on demand — demanding every base blob up front would force-hydrate
-/// the whole repo (and made `oak pull` in a fresh mount fail outright). The
-/// mount merge planner fetches exactly the blobs the 3-way merge needs (see
+/// The merge base's flattened manifest, without requiring its blob *content*
+/// to be local. Mount pulls run over a lazy cache that holds blob metadata
+/// (sizes, chunk refs) without content and hydrates blobs on demand —
+/// demanding every base blob up front would force-hydrate the whole repo (and
+/// made `oak pull` in a fresh mount fail outright). The mount merge planner
+/// fetches exactly the blobs the 3-way merge needs (see
 /// `mount::pull::plan_merge`), so manifest-level resolution is enough here.
 pub(crate) fn find_lca_manifest_for_lazy_cache(
     repo: &dyn Repository,
@@ -625,17 +631,9 @@ impl MergeBaseUnavailable {
 /// - the only virtual base is the narrow, metadata-declared root-seeded branch
 ///   shape where Oak historically created a branch before its parent was
 ///   materialized locally.
-pub(crate) fn resolve_merge_base(
-    repo: &dyn Repository,
-    branch_a: &str,
-    branch_b: &str,
-    branch_b_head: Option<&Hash>,
-) -> Result<MergeBaseResolution> {
-    resolve_merge_base_impl(repo, branch_a, branch_b, branch_b_head, true)
-}
-
-/// As [`resolve_merge_base`], but takes both heads and the source's declared
-/// parent from an immutable remote snapshot rather than local branch refs.
+///
+/// Takes both heads and the source's declared parent from an immutable
+/// remote snapshot rather than local branch refs.
 pub(crate) fn resolve_merge_base_from_heads(
     repo: &dyn Repository,
     branch_a: &str,
@@ -735,7 +733,6 @@ pub(crate) enum MergeBaseIdentity {
 
 /// Select the same proven base as merge without requiring its object closure.
 /// Preparation may hydrate this identity, never invent one from missing ancestry.
-#[allow(dead_code)] // retained local-ref wrapper for callers outside remote analysis
 pub(crate) fn resolve_merge_base_identity(
     repo: &dyn Repository,
     branch_a: &str,
@@ -1205,33 +1202,11 @@ fn collect_ancestors(repo: &dyn Repository, branch_name: &str) -> Result<Ancesto
     }
 }
 
-/// Write manifest files to the working directory without deleting anything —
-/// the conflict write-out. Untracked files and paths outside the manifest are
-/// left alone (the user resolves conflicts in place and then `--continue`s).
-/// Routed through the shared materializer, which also refreshes the stat
-/// cache for every file written so a `oak status` run between writing the
-/// conflicted tree and `--continue` doesn't trust a stale row.
-pub(crate) fn write_manifest_to_workdir(
-    lock: &WorkdirLock,
-    root: &Path,
-    repo: &dyn Repository,
-    manifest: &Manifest,
-) -> Result<()> {
-    apply_manifest(
-        lock,
-        root,
-        repo,
-        manifest,
-        ApplyOpts {
-            delete: DeleteScope::Nothing,
-            clean_empty_dirs: false,
-            ..ApplyOpts::default()
-        },
-    )
-    .map(|_| ())
-}
-
-/// Complete the merge: create commit, update heads, close branch, switch
+/// Complete the merge: create commit, update heads, close branch, switch.
+///
+/// `worktree_from` is the root the working tree holds when it must move to
+/// the merge result (by tree diff); `None` leaves it alone — after a
+/// conflict resolution it already holds the result.
 #[allow(clippy::too_many_arguments)]
 fn complete_merge(
     lock: &WorkdirLock,
@@ -1241,55 +1216,65 @@ fn complete_merge(
     parent_name: &str,
     parent_head: Option<Hash>,
     branch_head: Option<Hash>,
-    merged_manifest: &Manifest,
-    update_workdir: bool,
+    merged: &MergedTree,
+    worktree_from: Option<&Hash>,
 ) -> Result<()> {
-    let parent_manifest = if let Some(ref ph) = parent_head {
-        let pc = repo
-            .get_commit(ph)?
-            .ok_or_else(|| OakError::IncompleteCommitData {
-                context: format!("parent head for '{parent_name}'"),
-                missing: ph.short().to_string(),
-            })?;
-        manifest_for_commit_or_unavailable(repo, &pc, branch_name, parent_name)?
-    } else {
-        Manifest::empty()
+    let parent_root = match &parent_head {
+        Some(ph) => {
+            repo.get_commit(ph)?
+                .ok_or_else(|| OakError::IncompleteCommitData {
+                    context: format!("parent head for '{parent_name}'"),
+                    missing: ph.short().to_string(),
+                })?
+                .manifest_hash
+        }
+        None => oak_core::Tree::empty_hash(),
     };
-
-    let changes = parent_manifest.diff(merged_manifest);
-    let file_changes: Vec<FileChange> = changes
-        .iter()
-        .map(|c| FileChange {
-            path: c.path.clone(),
-            change_type: c.change_type,
-            old_blob_hash: c.old_blob_hash.clone(),
-            new_blob_hash: c.new_blob_hash.clone(),
-            old_path: c.old_path.clone(),
-            old_mode: None,
-            new_mode: None,
-        })
-        .collect();
+    let file_changes = merge_tree::commit_file_changes(
+        repo,
+        &merged.trees,
+        &parent_root,
+        &merged.root,
+        branch_name,
+        parent_name,
+    )?;
+    // Plan the working-tree update, and check its blobs, before any ref
+    // moves: a head past the tree on disk would let the next commit revert
+    // the merge.
+    let worktree = match worktree_from {
+        Some(from) => Some(merge_tree::WorktreeDiff::plan(
+            repo,
+            &merged.trees,
+            from,
+            &merged.root,
+            merge_tree::Removed::Delete,
+            branch_name,
+            parent_name,
+        )?),
+        None => None,
+    };
 
     let author = super::commit::get_author();
 
     // Local merge commits don't carry messages: a real message only gets
     // attached when the server squash-merges a feature branch onto main,
     // and that path uses the source branch's description.
-    let commit_hash = repo.put_commit_and_advance_refs(
+    let commit_hash = repo.put_tree_commit_and_advance_refs(
         parent_name.to_string(),
         parent_head,
         branch_head,
-        merged_manifest.entries.clone(),
+        merged.root.clone(),
+        &merged.trees,
         author,
         None,
         chrono::Utc::now(),
         file_changes,
     )?;
 
-    if update_workdir {
-        // Reset before removing or closing the source branch. If the worktree
+    if let Some(worktree) = worktree {
+        // Update before removing or closing the source branch. If the worktree
         // update fails, the checkout still points at the branch being resolved.
-        crate::commands::reset::reset_to_manifest(lock, root, repo, merged_manifest)?;
+        worktree.apply(lock, root, repo)?;
     }
 
     repo.set_current_branch(parent_name)?;
@@ -1338,10 +1323,7 @@ fn load_merge_state(repo: &dyn Repository, path: &Path) -> Result<Option<MergeSt
             path.display()
         )))
     })?;
-    if repo
-        .get_manifest(&Hash(state.merged_manifest_hash.clone()))?
-        .is_none()
-    {
+    if !repo.has_tree(&Hash(state.merged_manifest_hash.clone()))? {
         return Err(incomplete_manifest_error(
             "merge state",
             "recorded merge",
@@ -1374,32 +1356,28 @@ fn recompute_merge_state(
                 context: format!("parent head for '{parent_name}'"),
                 missing: parent_head.short().to_string(),
             })?;
-    let branch_manifest =
-        manifest_for_commit_or_unavailable(repo, &branch_commit, branch_name, parent_name)?;
-    let parent_manifest =
-        manifest_for_commit_or_unavailable(repo, &parent_commit, branch_name, parent_name)?;
-    let base_manifest =
-        find_lca_manifest_with_parent(repo, branch_name, parent_name, Some(&parent_head))?;
+    let branch_root = branch_commit.manifest_hash;
+    let parent_root = parent_commit.manifest_hash;
+    merge_tree::require_root(repo, &branch_root, branch_name, parent_name)?;
+    merge_tree::require_root(repo, &parent_root, branch_name, parent_name)?;
+    let base_root = find_lca_root_with_parent(repo, branch_name, parent_name, Some(&parent_head))?;
 
-    let outcome = three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
-    let mut merged_entries = outcome.clean_entries;
-    let resolution = resolve_conflicts_with_markers(
+    let merge = merge_tree::merge_roots(
         repo,
-        &base_manifest,
-        outcome.conflicts,
+        &base_root,
+        &branch_root,
+        &parent_root,
         branch_name,
         parent_name,
     )?;
-    merged_entries.extend(resolution.entries);
-    let merged_manifest = Manifest::new(merged_entries);
-    repo.store_manifest(&merged_manifest)?;
+    merge.merged.store(repo)?;
 
     Ok(MergeState {
-        merged_manifest_hash: merged_manifest.hash.0,
-        conflict_paths: resolution
+        merged_manifest_hash: merge.merged.root.0,
+        conflict_paths: merge
             .conflict_paths
             .into_iter()
-            .chain(resolution.binary_conflict_paths)
+            .chain(merge.binary_conflict_paths)
             .collect(),
     })
 }
@@ -1618,8 +1596,8 @@ fn merge_continue(path: &Path) -> Result<()> {
         &parent_name,
         parent_head,
         branch_head,
-        &merged_manifest,
-        false,
+        &MergedTree::from_entries(&merged_manifest.entries)?,
+        None,
     )?;
 
     // Clean up merge state files
@@ -3019,6 +2997,7 @@ pub(crate) fn next_open_personal_branch_name(repo: &dyn Repository) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oak_core::FileChange;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use wiremock::matchers::{method, path};
@@ -3404,12 +3383,29 @@ mod tests {
             .unwrap();
         repo.set_branch_head("feat", &feat_head).unwrap();
 
-        let err =
-            find_lca_manifest_with_parent(&repo, "feat", "main", Some(&base_head)).unwrap_err();
+        // Review's resolver predicts content merges from the base, so it
+        // demands the base's blobs up front.
+        let strict = resolve_merge_base_from_heads(
+            &repo,
+            "feat",
+            Some(&feat_head),
+            Some("main"),
+            "main",
+            Some(&base_head),
+        )
+        .unwrap();
         assert!(
-            matches!(err, OakError::IncompleteBlobData { .. }),
-            "strict resolver should refuse missing blob content, got {err}"
+            matches!(
+                strict,
+                MergeBaseResolution::Unavailable(MergeBaseUnavailable::IncompleteBlobData { .. })
+            ),
+            "strict resolver should refuse missing blob content"
         );
+
+        // The tree-merge resolver needs only the base's root tree: the merge
+        // reads base blobs per conflict, and fails there if one is missing.
+        let root = find_lca_root_with_parent(&repo, "feat", "main", Some(&base_head)).unwrap();
+        assert_eq!(root, base_manifest_hash);
 
         let manifest =
             find_lca_manifest_for_lazy_cache(&repo, "feat", "main", Some(&base_head)).unwrap();
@@ -3460,8 +3456,7 @@ mod tests {
             .unwrap();
         repo.set_branch_head("right", &right_head).unwrap();
 
-        let err =
-            find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap_err();
+        let err = find_lca_root_with_parent(&repo, "left", "right", Some(&right_head)).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -3536,10 +3531,10 @@ mod tests {
             .unwrap();
         repo.set_branch_head("right", &right_head).unwrap();
 
-        let manifest =
-            find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap();
-        assert!(
-            manifest.entries.is_empty(),
+        let root = find_lca_root_with_parent(&repo, "left", "right", Some(&right_head)).unwrap();
+        assert_eq!(
+            root,
+            oak_core::Tree::empty_hash(),
             "declared root-seeded branch should use the empty repository tree"
         );
     }
@@ -3591,8 +3586,7 @@ mod tests {
             .unwrap();
         repo.set_branch_head("right", &right_head).unwrap();
 
-        let err =
-            find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap_err();
+        let err = find_lca_root_with_parent(&repo, "left", "right", Some(&right_head)).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -3649,8 +3643,7 @@ mod tests {
         repo.set_branch_head("left", &left_head).unwrap();
         repo.set_branch_head("right", &base_head).unwrap();
 
-        let err =
-            find_lca_manifest_with_parent(&repo, "left", "right", Some(&base_head)).unwrap_err();
+        let err = find_lca_root_with_parent(&repo, "left", "right", Some(&base_head)).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -3709,12 +3702,8 @@ mod tests {
         repo.set_branch_head("left", &left_head).unwrap();
         repo.set_branch_head("right", &base_head).unwrap();
 
-        let manifest =
-            find_lca_manifest_with_parent(&repo, "left", "right", Some(&base_head)).unwrap();
-        assert_eq!(manifest.entries.len(), 1);
-        assert_eq!(manifest.entries[0].path, base_entry.path);
-        assert_eq!(manifest.entries[0].blob_hash, base_entry.blob_hash);
-        assert_eq!(manifest.entries[0].mode, base_entry.mode);
+        let root = find_lca_root_with_parent(&repo, "left", "right", Some(&base_head)).unwrap();
+        assert_eq!(root, oak_core::build_tree(&[base_entry]).unwrap().root_hash);
     }
 
     #[test]
@@ -3764,10 +3753,10 @@ mod tests {
             .unwrap();
         repo.set_branch_head("right", &right_head).unwrap();
 
-        let manifest =
-            find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap();
-        assert!(
-            manifest.entries.is_empty(),
+        let root = find_lca_root_with_parent(&repo, "left", "right", Some(&right_head)).unwrap();
+        assert_eq!(
+            root,
+            oak_core::Tree::empty_hash(),
             "declared root-seeded branch should use the empty repository tree"
         );
     }
@@ -3848,8 +3837,7 @@ mod tests {
             .unwrap();
         repo.set_branch_head("right", &right_head).unwrap();
 
-        let err =
-            find_lca_manifest_with_parent(&repo, "left", "right", Some(&right_head)).unwrap_err();
+        let err = find_lca_root_with_parent(&repo, "left", "right", Some(&right_head)).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -5203,8 +5191,14 @@ mod tests {
             parent_entry: Some(entry(css("t"))),
         }];
 
-        let resolution =
-            resolve_conflicts_with_markers(&repo, &base, conflicts, "pin-button", "main").unwrap();
+        let resolution = resolve_conflicts_with_markers(
+            &repo,
+            &mut |path| Ok(base.get(path).cloned()),
+            conflicts,
+            "pin-button",
+            "main",
+        )
+        .unwrap();
 
         assert_eq!(resolution.conflict_paths, vec!["assets/tailwind.css"]);
         assert!(resolution.binary_conflict_paths.is_empty());

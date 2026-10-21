@@ -342,10 +342,16 @@ paths in `flatten_recursive`, an indexed revert loop on the server, and
 
 Still O(files), as follow-ups:
 
-- **CLI merge flows** (`oak merge`, `oak pull`'s parent sync, merge previews)
-  still use the flat merge. Their merge-base resolution checks blob
-  completeness and sparse cones on flattened manifests, so moving them to
-  `three_way_merge_trees` needs those checks redone on trees.
+- **CLI merge flows, the parts still flat.** `oak merge` into a local
+  parent, `oak pull`'s parent sync, re-parenting and `oak split` now merge
+  roots with `three_way_merge_trees` and move the working tree by tree diff
+  (`cli/src/commands/merge_tree.rs`). What still costs O(files): `oak
+  merge`'s dirty-tree guard (the status scan loads HEAD's manifest and checks
+  its blobs), the `--continue` paths (they rescan the working tree and
+  flatten the recorded result), pull's branch fast-forward
+  (`pull::update_working_dir` flattens the old and new heads), and merge
+  previews, whose four-tree safety classifier still takes whole manifests
+  (only the merge inside them is tree-level).
 - **The server squash merge** stays flat until an oak-core release includes
   `three_way_merge_trees` and the server bumps to it.
 - **`oak diff <rev> <rev>`** still flattens: its renderer looks up base
