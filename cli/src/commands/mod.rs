@@ -412,6 +412,7 @@ pub mod export;
 pub mod feedback;
 pub mod fetch;
 pub mod file;
+pub mod findings;
 pub mod finish;
 pub mod git_clone;
 pub mod git_remote;

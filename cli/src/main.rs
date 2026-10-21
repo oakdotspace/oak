@@ -880,6 +880,18 @@ enum Commands {
         action: CiCommands,
     },
 
+    /// Review findings on a branch: what a reviewer posted against it.
+    ///
+    /// When the server enforces findings for the repo, `oak merge` is refused
+    /// (HTTP 412, `findings_open`) while an important finding is open. Fix it
+    /// (a later review round marks it fixed) or resolve it with a reason.
+    /// Run from a checkout or mount, or name the target with --repo and
+    /// --branch (a CI job authenticates with OAK_API_KEY=$GITHUB_TOKEN).
+    Findings {
+        #[command(subcommand)]
+        action: FindingsCommands,
+    },
+
     /// Token-scoped fetch of a single commit's tree (used by native CI).
     ///
     /// Downloads the working tree at the given commit from a CI fetch endpoint
@@ -1749,6 +1761,94 @@ enum CiCommands {
 }
 
 #[derive(Subcommand)]
+enum FindingsCommands {
+    /// List findings on a branch, blocking ones first.
+    List {
+        /// Only findings in this state: open, fixed, or resolved.
+        #[arg(long)]
+        state: Option<String>,
+        /// Branch (default: the current branch).
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        /// Repository as OWNER/NAME, without a checkout (needs --branch).
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        /// Server URL with --repo (default: OAK_REMOTE, then https://oak.space).
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Post one review round from a JSON file ('-' for stdin).
+    ///
+    /// The file is the API body: {"round": N, "findings": [...], "fixed_keys": [...]}.
+    /// Keys already open or resolved are not raised again; listed fixed_keys
+    /// that are open become fixed at --expected-head.
+    Post {
+        #[arg(long, value_name = "FILE")]
+        file: String,
+        /// The exact commit that was reviewed (default: the checkout's branch head).
+        #[arg(long, value_name = "HASH")]
+        expected_head: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a finding without fixing it. Security and approach findings
+    /// are resolved by a person on the branch page.
+    Resolve {
+        /// Finding id: fd-12 or 12.
+        id: String,
+        /// intentional, wrong, or not_worth_it.
+        #[arg(long)]
+        reason: String,
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// Refuse (HTTP 412) unless the finding is still at this revision.
+        #[arg(long, value_name = "N")]
+        expected_revision: Option<i32>,
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put a resolved or fixed finding back to open.
+    Reopen {
+        id: String,
+        #[arg(long, value_name = "N")]
+        expected_revision: Option<i32>,
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl FindingsCommands {
+    fn json(&self) -> bool {
+        match self {
+            FindingsCommands::List { json, .. }
+            | FindingsCommands::Post { json, .. }
+            | FindingsCommands::Resolve { json, .. }
+            | FindingsCommands::Reopen { json, .. } => *json,
+        }
+    }
+}
+
+#[derive(Subcommand)]
 enum FeedbackCommands {
     /// Conditionally edit one ticket using an explicitly observed revision (admin-only).
     ///
@@ -2284,6 +2384,7 @@ fn init_logging(always_enable: bool) {
 
 fn command_outputs_structured(command: &Commands) -> bool {
     match command {
+        Commands::Findings { action } => action.json(),
         Commands::Change { action } => match action {
             ChangeCommands::Capture { json, .. } | ChangeCommands::Export { json, .. } => *json,
         },
@@ -2386,6 +2487,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
 
 fn command_outputs_json_error_envelope(command: &Commands) -> bool {
     match command {
+        Commands::Findings { action } => action.json(),
         Commands::Change { action } => matches!(
             action,
             ChangeCommands::Capture { json: true, .. } | ChangeCommands::Export { json: true, .. }
@@ -4244,6 +4346,82 @@ fn main() {
 
         Commands::Archive { output } => commands::archive::run(&cwd, output.as_deref()),
 
+        Commands::Findings { action } => match action {
+            FindingsCommands::List {
+                state,
+                branch,
+                repo,
+                remote,
+                json,
+            } => rt.block_on(commands::findings::list(
+                &cwd,
+                &commands::findings::TargetArgs {
+                    repo,
+                    branch,
+                    remote,
+                },
+                state.as_deref(),
+                json,
+            )),
+            FindingsCommands::Post {
+                file,
+                expected_head,
+                branch,
+                repo,
+                remote,
+                json,
+            } => rt.block_on(commands::findings::post(
+                &cwd,
+                &commands::findings::TargetArgs {
+                    repo,
+                    branch,
+                    remote,
+                },
+                &file,
+                expected_head.as_deref(),
+                json,
+            )),
+            FindingsCommands::Resolve {
+                id,
+                reason,
+                note,
+                expected_revision,
+                branch,
+                repo,
+                remote,
+                json,
+            } => rt.block_on(commands::findings::resolve(
+                &cwd,
+                &commands::findings::TargetArgs {
+                    repo,
+                    branch,
+                    remote,
+                },
+                &id,
+                &reason,
+                note.as_deref(),
+                expected_revision,
+                json,
+            )),
+            FindingsCommands::Reopen {
+                id,
+                expected_revision,
+                branch,
+                repo,
+                remote,
+                json,
+            } => rt.block_on(commands::findings::reopen(
+                &cwd,
+                &commands::findings::TargetArgs {
+                    repo,
+                    branch,
+                    remote,
+                },
+                &id,
+                expected_revision,
+                json,
+            )),
+        },
         Commands::Ci { action } => match action {
             CiCommands::Trigger {
                 expected_commit,
@@ -5165,6 +5343,12 @@ fn print_help() {
         "close",
         "[NAME | --remote B@HEAD...]",
         "Close a branch (or several, exact-head fenced)",
+        YELLOW,
+    );
+    print_cmd(
+        "findings",
+        "list|post|resolve|reopen [--json]",
+        "Review findings on a branch (they can gate the merge)",
         YELLOW,
     );
     print_cmd(

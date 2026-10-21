@@ -7,7 +7,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Start a repo](#start-a-repo): init, clone, login/logout/whoami
 - [Snapshot changes](#snapshot-changes): status, info, diff, commit, restore, reset
 - [History](#history): log, hash
-- [Branches](#branches): branch, switch, desc, finish, close, split, merge
+- [Branches](#branches): branch, switch, desc, finish, close, split, merge, findings
 - [Sync](#sync): push, pull, fetch
 - [Sparse checkouts](#sparse-checkouts)
 - [More](#more): export, archive, open, feedback, environment, completions, upgrade
@@ -445,6 +445,22 @@ segment conflicts and **nothing is written**. Preview with `--dry-run`.
 Squash-merge into the parent, server-side, CI-gated. See
 [ci-and-merging.md](ci-and-merging.md) for the gate, `--wait`, `--force`,
 `--dry-run --json`, and `--continue`/`--abort`.
+
+### oak findings list|post|resolve|reopen [--json]
+Review findings a reviewer posted on a branch. On servers that enforce them,
+an open `important` finding blocks the merge (see
+[ci-and-merging.md](ci-and-merging.md#review-findings)). Defaults to the current
+branch; `--repo OWNER/NAME --branch NAME [--remote URL]` works without a checkout.
+
+```bash
+oak findings list --state open --json           # blocking findings first
+oak findings post --file round.json --json      # one review round; --expected-head defaults to the branch head
+oak findings resolve fd-12 --reason wrong --note "lock is held by the caller" --expected-revision 1
+oak findings reopen fd-12
+```
+
+`--reason` is `intentional`, `wrong`, or `not_worth_it`. `security` and
+`approach` findings can only be resolved by a person on the branch page.
 
 ## Sync
 

@@ -25,6 +25,22 @@ If CI concludes failure under `--wait`, the merge errors and names the
 inspecting the failed run (`oak ci logs`) and only when the user has asked to
 land despite CI — never as a first response to a 412.
 
+## Review findings
+
+Servers that enforce review findings also refuse a merge (HTTP 412, code
+`findings_open`) while the branch has an open `important` finding. `oak merge`
+says so and does not wait: `--wait` and `--force` never clear it.
+
+```bash
+oak findings list --state open --json   # what blocks the merge, with locations
+```
+
+Fix each finding and push; the next review round reports it fixed. If a
+finding is wrong or intentional, resolve it with a reason instead
+(`oak findings resolve fd-12 --reason wrong --note "..."`) — but only when you
+are sure, and never for `security` or `approach` findings, which a person
+resolves on the branch page.
+
 **Agent norm: don't merge your own branch unless the user explicitly asked
 you to land it.** `oak push` / `oak finish` make work reviewable; `oak merge`
 changes main.
