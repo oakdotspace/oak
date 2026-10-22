@@ -6,7 +6,7 @@ use dialoguer::{Confirm, Select};
 use oak_core::{BranchStatus, Hash, Manifest, MetadataKey, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 
-use crate::commands::commit::get_status;
+use crate::commands::commit::worktree_is_clean_without_storing_blobs;
 use crate::output;
 use crate::resolve::Backend;
 use crate::workdir_lock::WorkdirLock;
@@ -58,9 +58,11 @@ pub fn run_with_policy(
         )));
     }
 
-    // Check for uncommitted changes first
-    let (changes, _, _) = get_status(path)?;
-    if !changes.is_empty() && policy != WorktreePolicy::Discard {
+    // Check for uncommitted changes first (`--clean` discards them). The
+    // clean check proves a clean tree by tree hash, without flattening HEAD.
+    if policy != WorktreePolicy::Discard
+        && !worktree_is_clean_without_storing_blobs(repo.as_ref(), root)?
+    {
         return Err(OakError::UncommittedChanges);
     }
 
@@ -435,17 +437,17 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
         Some(branch) => repo_probe.get_branch_head(&branch)?,
         None => None,
     };
-    drop(repo_probe);
 
     // Dirtiness must be probed BEFORE the main refresh below: fetching can
     // move HEAD, which would make the unchanged worktree read as dirty and
-    // wrongly skip materialization.
+    // wrongly skip materialization. Only the yes/no matters (a dirty tree is
+    // carried as it is), so the clean check proves it by tree hash.
     let dirty = if !discard && (has_remote || local_main_head.is_some()) {
-        let (changes, _, _) = get_status(path)?;
-        !changes.is_empty()
+        !worktree_is_clean_without_storing_blobs(repo_probe.as_ref(), &root)?
     } else {
         false
     };
+    drop(repo_probe);
     let main_head = latest_main_head(&ctx)?;
 
     // `main` can legitimately have no commits: a local-only repo can never
@@ -740,6 +742,34 @@ fn prompt_create_and_switch(
             super::branch::new_branch(path, name, None, Some(head.as_str()), Some("main"))
         }
     }
+}
+
+/// Fail where [`update_working_dir`] would stop on a missing blob, without
+/// touching the working tree: every in-cone file of `manifest` that isn't
+/// withheld (restricted or declared lost) needs its blob stored locally. For
+/// callers that move refs before the working tree, so a missing blob stops
+/// them before anything moves.
+pub(crate) fn require_working_dir_blobs(
+    repo: &dyn Repository,
+    manifest: &oak_core::Manifest,
+) -> Result<()> {
+    let withheld: std::collections::HashSet<String> =
+        super::restricted::restricted_paths_in_manifest(repo, manifest)
+            .into_iter()
+            .chain(super::known_loss::known_lost_paths_in_manifest(
+                repo, manifest,
+            ))
+            .collect();
+    let written = Manifest {
+        hash: manifest.hash.clone(),
+        entries: manifest
+            .entries
+            .iter()
+            .filter(|entry| !withheld.contains(&entry.path))
+            .cloned()
+            .collect(),
+    };
+    crate::materialize::require_blobs_for_apply(repo, &written)
 }
 
 /// Update the working directory to fully match a manifest: write every entry,

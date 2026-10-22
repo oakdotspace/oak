@@ -1773,11 +1773,183 @@ pub(crate) fn compute_changes_for_status(
 /// Check cleanliness using the read-only status scan. This is for callers that
 /// only need a boolean guard before moving refs or resetting the worktree; it
 /// must not populate the blob store with dirty worktree content.
+///
+/// A clean tree is proved by tree hash ([`scan_matches_head_by_tree`]): the
+/// scanned files are hashed into trees in memory and compared with HEAD's,
+/// which never flattens HEAD or reads its blobs. Anything that proof can't
+/// settle runs the full status comparison over the same scan, so a dirty
+/// answer, and every error, is `oak status`'s.
+///
+/// The proof deliberately skips one status check: that every in-cone blob
+/// of HEAD is stored locally. A tree whose files hash to HEAD's holds no
+/// uncommitted work whether or not the store has those bytes, and the
+/// callers read the blobs they need (merge, working-tree update) where they
+/// need them. `oak status` and `oak commit` keep the full check.
 pub fn worktree_is_clean_without_storing_blobs(
     repo: &dyn Repository,
     work_tree: &Path,
 ) -> Result<bool> {
-    Ok(compute_changes_for_status(repo, work_tree)?.0.is_empty())
+    let branch_name = repo.get_current_branch_name().ok().flatten();
+    let head = match &branch_name {
+        Some(name) => resolve_effective_head(repo, name)?,
+        None => repo.get_head()?,
+    };
+    let ignore = IgnorePatterns::new(work_tree)?;
+    let scan = scan_working_dir_inner(
+        work_tree,
+        work_tree,
+        repo,
+        &ignore,
+        ScanPolicy::status(),
+        None,
+        None,
+    )?;
+    if scan_matches_head_by_tree(repo, head.as_ref(), &scan.entries)? {
+        return Ok(true);
+    }
+    let old_manifest = manifest_for_head_or_empty(
+        repo,
+        head.as_ref(),
+        branch_name.as_deref().unwrap_or("HEAD"),
+    )?;
+    Ok(changes_vs_manifest(repo, scan, &old_manifest)?.0.is_empty())
+}
+
+/// Whether the scanned working tree holds exactly HEAD's snapshot within the
+/// sparse cone, decided by tree hashes. The scan's in-cone files are built
+/// into trees in memory; without a cone the roots are compared, and with one
+/// the comparison reads only HEAD's directories on the way to the cone's
+/// prefixes. `false` means "not proved" — a difference, or a HEAD commit or
+/// root tree that isn't stored — never an error, so the caller's full
+/// comparison can report it.
+fn scan_matches_head_by_tree(
+    repo: &dyn Repository,
+    head: Option<&Hash>,
+    scan: &[ManifestEntry],
+) -> Result<bool> {
+    // Trees are compared by Oak's canonical hashes, so the scan must hash
+    // blobs the way those trees do (the git backend uses git object ids).
+    if repo.hash_blob_content(&[]) != oak_core::hash_bytes(&[]) {
+        return Ok(false);
+    }
+    let head_root = match head {
+        Some(head) => match repo.get_commit(head)? {
+            Some(commit) => commit.manifest_hash,
+            None => return Ok(false),
+        },
+        None => oak_core::Tree::empty_hash(),
+    };
+    if !repo.has_tree(&head_root)? {
+        return Ok(false);
+    }
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    );
+    let Some(cone) = cone else {
+        return Ok(Manifest::new(scan.to_vec()).hash == head_root);
+    };
+    let in_cone: Vec<ManifestEntry> = scan
+        .iter()
+        .filter(|entry| cone.covers(&entry.path))
+        .cloned()
+        .collect();
+    let Ok(built) = oak_core::build_tree(&in_cone) else {
+        return Ok(false);
+    };
+    let scanned: HashMap<&Hash, &oak_core::Tree> =
+        built.trees.iter().map(|tree| (&tree.hash, tree)).collect();
+    same_in_cone(
+        repo,
+        &scanned,
+        &cone,
+        tree_dir(&head_root),
+        tree_dir(&built.root_hash),
+        "",
+    )
+}
+
+/// A directory's tree hash, with the empty tree as "no directory".
+fn tree_dir(hash: &Hash) -> Option<&Hash> {
+    (hash != &oak_core::Tree::empty_hash()).then_some(hash)
+}
+
+/// Do HEAD's directory `head` and the scanned directory `scan` at `prefix`
+/// hold the same files inside `cone`? Equal hashes settle it, as does a
+/// directory wholly inside the cone (unequal) or wholly outside it (out of
+/// scope). Only a directory on the way to a cone prefix is read, and its
+/// children compared one by one.
+fn same_in_cone(
+    repo: &dyn Repository,
+    scanned: &HashMap<&Hash, &oak_core::Tree>,
+    cone: &oak_core::SparseCone,
+    head: Option<&Hash>,
+    scan: Option<&Hash>,
+    prefix: &str,
+) -> Result<bool> {
+    if head == scan {
+        return Ok(true);
+    }
+    if !prefix.is_empty() && cone.covers(prefix) {
+        return Ok(false);
+    }
+    let leads_into_cone = |dir: &str| {
+        dir.is_empty()
+            || cone.prefixes().iter().any(|p| {
+                p.len() > dir.len() && p.starts_with(dir) && p.as_bytes()[dir.len()] == b'/'
+            })
+    };
+    if !leads_into_cone(prefix) {
+        return Ok(true);
+    }
+    let head_tree = match head {
+        Some(hash) => match repo.get_tree(hash)? {
+            Some(tree) => tree,
+            None => return Ok(false),
+        },
+        None => oak_core::Tree::empty(),
+    };
+    let empty = oak_core::Tree::empty();
+    let scan_tree: &oak_core::Tree = match scan {
+        Some(hash) => match scanned.get(hash) {
+            Some(tree) => tree,
+            None => return Ok(false),
+        },
+        None => &empty,
+    };
+    let mut names: Vec<&str> = head_tree
+        .entries
+        .iter()
+        .chain(scan_tree.entries.iter())
+        .map(|entry| entry.name.as_str())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let file = |entry: Option<&oak_core::TreeEntry>| {
+        entry
+            .filter(|e| e.kind == oak_core::TreeEntryKind::Blob)
+            .map(|e| (e.hash.clone(), e.mode))
+    };
+    let dir = |entry: Option<&oak_core::TreeEntry>| {
+        entry
+            .filter(|e| e.kind == oak_core::TreeEntryKind::Tree)
+            .and_then(|e| tree_dir(&e.hash))
+            .cloned()
+    };
+    for name in names {
+        let path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let (h, s) = (head_tree.get(name), scan_tree.get(name));
+        if file(h) != file(s) && cone.covers(&path) {
+            return Ok(false);
+        }
+        if !same_in_cone(repo, scanned, cone, dir(h).as_ref(), dir(s).as_ref(), &path)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn worktree_has_no_unignored_files_without_storing_blobs(
@@ -1912,7 +2084,16 @@ fn scan_changes_vs_manifest_with_policy(
     let ignore = IgnorePatterns::new(work_tree)?;
 
     let scan = scan_working_dir_inner(work_tree, work_tree, repo, &ignore, policy, None, None)?;
+    changes_vs_manifest(repo, scan, old_manifest)
+}
 
+/// The status change set of a finished working-tree scan against
+/// `old_manifest`.
+fn changes_vs_manifest(
+    repo: &dyn Repository,
+    scan: WorkingDirScan,
+    old_manifest: &Manifest,
+) -> Result<ChangesWithEphemeralBlobs> {
     // Compute file changes. Same two-pass logic as commit: exact-hash
     // renames, then content-similarity to catch rename-with-edit.
     let activity = output::activity("Comparing snapshots...");

@@ -335,6 +335,7 @@ fn apply_plan(
 
     let mut results: Vec<(String, Hash)> = Vec::new();
     let mut source_tip: Option<Hash> = None;
+    let mut source_manifest: Option<Manifest> = None;
 
     for (idx, seg) in plan.segments.iter().enumerate() {
         if seg.picks.is_empty() {
@@ -390,6 +391,15 @@ fn apply_plan(
         for tree in &replay.trees {
             repo.store_tree(tree)?;
         }
+        // The source branch is the first segment, so no ref has moved yet:
+        // check now that the working-tree move after the refs can't stop on
+        // a missing blob.
+        if update_worktree && idx == 0 && seg.branch.is_none() {
+            let new_root = replay.roots.last().expect("segment had >=1 pick");
+            let manifest = repo.get_manifest(new_root)?.unwrap_or_else(Manifest::empty);
+            super::switch::require_working_dir_blobs(repo, &manifest)?;
+            source_manifest = Some(manifest);
+        }
         let mut fetch = |h: &Hash| {
             repo.get_tree(h)?
                 .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
@@ -431,17 +441,9 @@ fn apply_plan(
 
     // If we rewrote the branch the working tree is on, move the tree to the new
     // tip so it isn't left pointing at orphaned history.
-    if update_worktree {
-        if let Some(tip) = &source_tip {
-            let commit = repo
-                .get_commit(tip)?
-                .ok_or_else(|| OakError::CommitNotFound(tip.to_string()))?;
-            let manifest = repo
-                .get_manifest(&commit.manifest_hash)?
-                .unwrap_or_else(Manifest::empty);
-            super::switch::update_working_dir(lock, root, repo, &manifest)?;
-            repo.set_head(tip)?;
-        }
+    if let (Some(tip), Some(manifest)) = (&source_tip, &source_manifest) {
+        super::switch::update_working_dir(lock, root, repo, manifest)?;
+        repo.set_head(tip)?;
     }
 
     Ok(results)
@@ -507,8 +509,9 @@ pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bo
     }
 
     // History rewrite + working-tree move: refuse to clobber uncommitted work.
-    let (changes, _, _) = super::commit::get_status(path)?;
-    if !changes.is_empty() {
+    // The clean check proves a clean tree by tree hash, without flattening
+    // HEAD; `apply_plan` checks the blobs the working-tree move needs.
+    if !super::commit::worktree_is_clean_without_storing_blobs(repo_ref, &root)? {
         return Err(OakError::UncommittedChanges);
     }
 

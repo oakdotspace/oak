@@ -87,20 +87,20 @@ async fn run_once(
         return Err(OakError::MergeInProgress);
     }
 
-    // Refuse to merge over uncommitted work. Both merge paths end in a
-    // whole-tree reset (to the merged manifest locally, or to main's new
-    // head after a server squash-merge), which would silently wipe any
-    // uncommitted edits.
-    let (changes, _, _) = super::commit::get_status(path)?;
-    if !changes.is_empty() {
+    let repo = ctx.open()?;
+
+    // Refuse to merge over uncommitted work. Both merge paths rewrite the
+    // working tree — by tree diff to the merged root locally, by a reset to
+    // main's new head after a server squash-merge — which would silently
+    // overwrite uncommitted edits. The clean check proves a clean tree by
+    // tree hash, without flattening HEAD.
+    if !super::commit::worktree_is_clean_without_storing_blobs(repo.as_ref(), root)? {
         return Err(OakError::DirtyWorkingTree(
             "working tree has uncommitted changes — run `oak commit` to keep them \
              (or `oak reset` to discard them) before merging"
                 .to_string(),
         ));
     }
-
-    let repo = ctx.open()?;
 
     let current_branch_name = repo
         .get_current_branch_name()?

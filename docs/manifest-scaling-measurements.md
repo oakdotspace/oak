@@ -345,13 +345,17 @@ Still O(files), as follow-ups:
 - **CLI merge flows, the parts still flat.** `oak merge` into a local
   parent, `oak pull`'s parent sync, re-parenting and `oak split` now merge
   roots with `three_way_merge_trees` and move the working tree by tree diff
-  (`cli/src/commands/merge_tree.rs`). What still costs O(files): `oak
-  merge`'s dirty-tree guard (the status scan loads HEAD's manifest and checks
-  its blobs), the `--continue` paths (they rescan the working tree and
-  flatten the recorded result), pull's branch fast-forward
-  (`pull::update_working_dir` flattens the old and new heads), and merge
-  previews, whose four-tree safety classifier still takes whole manifests
-  (only the merge inside them is tree-level).
+  (`cli/src/commands/merge_tree.rs`). Pull's branch fast-forward and the
+  dirty guards followed (see [Pull fast-forward and dirty
+  guards](#pull-fast-forward-and-dirty-guards)). What still costs O(files):
+  the `--continue` paths (they rescan the working tree and flatten the
+  recorded result), `oak pull --force` (it rewrites every file on purpose),
+  the working-tree walk every dirty check makes, the working-tree updates of
+  `oak switch`, `oak switch -c`, in-place `oak split` and `oak branch --from`
+  (they flatten the target and hand every file to the materializer), `oak
+  status` and `oak commit` themselves, and merge previews, whose four-tree
+  safety classifier still takes whole manifests (only the merge inside them
+  is tree-level).
 - **The server squash merge** stays flat until an oak-core release includes
   `three_way_merge_trees` and the server bumps to it.
 - **`oak diff <rev> <rev>`** still flattens: its renderer looks up base
@@ -373,6 +377,96 @@ Validation:
   `.oak/workflows/ci.yml` doesn't have.
 - **oakspace:** all 1,326 nextest tests pass against a local Postgres.
 - **Both repos:** `cargo fmt` and `clippy -D warnings` are clean.
+
+## Pull fast-forward and dirty guards
+
+Measured 2026-10-21, same machine, `--release`, with a scratch bench that
+calls `pull_async` against a mocked server (phase 2 of `oak pull`: clean
+guard, working-tree update, ref publication) and the clean check directly.
+The working tree has 100k or 1M real files, about 10 per directory, about
+50 bytes each, with a warm stat cache. Upstream edits one file. "Before" is
+branch `tree-merge-cli`; "after" is the change described here. Medians of
+3 runs at 100k and the mean of 2 at 1M; the breakdown rows, timed
+separately, give the range over 2 runs.
+
+| | 100k | 1M |
+|---|---|---|
+| `oak pull` phase 2, one-file fast-forward | 10.9 s → **0.36 s** | 126 s → **6.9 s** |
+| Dirty guard (`oak merge`, pull, fetch, sparse) | 1.01 s → **0.31 s** | 15.1 s → **6.4 s** |
+| … the working-tree walk and stat-cache load, both before and after | 0.28–0.54 s | 5.3 s |
+| … hashing the scan into trees in memory (after only) | 0.07 s | 0.71 s |
+| … flattening HEAD (before only) | 0.09–0.12 s | 1.0–1.5 s |
+| … reading every HEAD blob to prove it local (before only) | 0.45–0.60 s | 5.4–6.2 s |
+| `oak status` (unchanged) | 1.0 s | 15–17 s |
+
+What changed:
+
+1. **The fast-forward moves the tree by diff.** `pull::update_working_dir`
+   used to flatten both heads, check every in-cone blob, and hand all 1M
+   entries to the materializer, which read each file back to prove it
+   unchanged. It now diffs the two roots (`WorktreeDiff::between`), runs the
+   same restricted, known-loss and `OAK_ALLOW_PARTIAL_CLONE` preflight, with
+   the same messages, over the changed files only, and writes those. The
+   clean guard before it is what makes that safe: it proved the tree holds
+   the old head. `--force` skips the guard, so it still rewrites every file.
+   A file the old head withheld (restricted, declared lost) whose blob this
+   pull brings in is no exception: the guard runs after the download, sees
+   the absent file as a deletion and refuses, as before; `--force` lands it.
+2. **The dirty guards prove a clean tree by tree hash.**
+   `worktree_is_clean_without_storing_blobs` hashes the scanned files into
+   trees in memory and compares the root with HEAD's. In a sparse checkout
+   it reads only HEAD's directories on the way to the cone's prefixes, so
+   out-of-cone trees and blobs can be missing. When the proof fails (a real
+   change, a withheld file, a foreign hash format like the git backend's),
+   the full status comparison runs over the same scan, so a dirty answer and
+   its errors are `oak status`'s. `oak merge` now uses this check instead of
+   the whole status pipeline. The phase 2 pull above is now dominated by it.
+   `oak switch`, `oak switch -c` (whose yes/no decides between carrying a
+   dirty tree and materializing `main`), `oak split` and `oak branch --from`
+   have since moved to it too; none of them used the change list. Their
+   guard costs what the row above shows. The rest of those commands is
+   unchanged and still O(files) (see the follow-ups above).
+
+The guard still walks every file: finding an edit or an untracked file
+without a filesystem watcher means a stat per file and the whole stat
+cache. That is the 5.3 s left at 1M.
+
+Because the check no longer fails on a missing HEAD blob, it stopped
+standing in for a blob preflight. That matters where refs move before the
+working tree: in-place `oak split` publishes the rewritten branch head
+before writing the new tip, and `oak branch --from` stores the branch row
+before writing the seed. Both now check, before anything moves, the blobs
+that working-tree write needs (`switch::require_working_dir_blobs`, which
+skips withheld files as the write does). The old guard only covered blobs
+HEAD shared with the target, so a split that dropped a commit could already
+move refs and then stop on a blob only the new tip had. `oak switch` and
+`oak switch -c` already wrote the working tree before any ref.
+
+### Why `oak status` and `oak commit` still flatten HEAD
+
+Status and commit fail closed (`IncompleteBlobData`) when any in-cone HEAD
+blob is missing locally, even one whose file sits unchanged on disk. The
+check is there so a partly materialized tree (files never written because
+their blobs never arrived) can't be committed as a mass deletion. A tree
+comparison skips equal subtrees by hash, so it never sees those blobs; keeping
+the check means visiting every entry, which is the O(files) work the
+comparison exists to avoid.
+
+Checking only the blobs of changed paths would keep the partial-tree case:
+a file that was never written reads as deleted, and its blob gets checked.
+It would drop one thing: today every `oak status` reports a blob missing
+under an unchanged file (a damaged store); with the tree comparison only a
+command that reads that blob would. The dirty guards accept that, because
+their callers read and check the blobs they use. For status and commit it is
+a weaker guarantee, so it stays a decision for later, not part of this
+change.
+
+A cheaper step that keeps the guarantee: the status check proves presence
+with `get_blob`, which reads and decompresses every blob (5.4–6.2 s of the
+15 s above, with 50-byte files; real file sizes cost more). An existence
+query would answer the same question without the bytes. It would stop
+catching a stored blob that fails to decode, which `get_blob` notices in
+passing today.
 
 ## Caveats
 
@@ -396,3 +490,10 @@ Build them with `CARGO_TARGET_DIR` outside any mount, then run
 `manifest-bench core <N>` and `manifest-bench mount <N> <scratch-dir>`. The
 after-the-fixes bench is `manifest-bench-after/` beside it (`core <N>` and
 `sqlite <N> <scratch-dir>`), with its output in `results-after/`.
+
+The [pull fast-forward and dirty guard](#pull-fast-forward-and-dirty-guards)
+bench is two `cargo` examples, `ffbench.rs` and `scanbench.rs`, in
+`~/Library/Application Support/Claude/side-session-notes/local_13bcb90f-0d26-4bb7-aca3-0a6d1a4cc10e/worktree-bench/`,
+with a README and the raw output. Copy them into `cli/examples/` of each
+checkout being compared and build with
+`cargo build --release -p oakvcs-cli --example ffbench`.

@@ -49,12 +49,12 @@ pub fn new_branch(
         None => None,
     };
 
-    // Refuse to clobber uncommitted work when we'd be rewriting the tree.
-    if seed_hash.is_some() {
-        let (changes, _, _) = super::commit::get_status(path)?;
-        if !changes.is_empty() {
-            return Err(OakError::UncommittedChanges);
-        }
+    // Refuse to clobber uncommitted work when we'd be rewriting the tree. The
+    // clean check proves a clean tree by tree hash, without flattening HEAD.
+    if seed_hash.is_some()
+        && !super::commit::worktree_is_clean_without_storing_blobs(repo.as_ref(), root)?
+    {
+        return Err(OakError::UncommittedChanges);
     }
 
     // Flat branching model: every branch is parented onto the trunk
@@ -75,6 +75,22 @@ pub fn new_branch(
     }
     let parent = Some(oak_core::DEFAULT_BRANCH.to_string());
 
+    // Load the seed's snapshot and check its blobs before the branch row is
+    // stored, so a missing blob leaves no half-created branch behind.
+    let seed_manifest = match &seed_hash {
+        Some(hash) => {
+            let commit = repo
+                .get_commit(hash)?
+                .ok_or_else(|| OakError::CommitNotFound(hash.to_string()))?;
+            let manifest = repo
+                .get_manifest(&commit.manifest_hash)?
+                .unwrap_or_else(oak_core::Manifest::empty);
+            super::switch::require_working_dir_blobs(repo.as_ref(), &manifest)?;
+            Some(manifest)
+        }
+        None => None,
+    };
+
     let branch = Branch::new(
         name.to_string(),
         description.map(|d| d.to_string()),
@@ -85,16 +101,9 @@ pub fn new_branch(
         repo.edit_branch_description(name, description)?;
     }
 
-    if let Some(ref hash) = seed_hash {
-        let commit = repo
-            .get_commit(hash)?
-            .ok_or_else(|| OakError::CommitNotFound(hash.to_string()))?;
-        let manifest = repo
-            .get_manifest(&commit.manifest_hash)?
-            .unwrap_or_else(oak_core::Manifest::empty);
-
+    if let (Some(hash), Some(manifest)) = (&seed_hash, &seed_manifest) {
         let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
-        super::switch::update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
+        super::switch::update_working_dir(&lock, root, repo.as_ref(), manifest)?;
         repo.set_branch_head(name, hash)?;
         repo.set_head(hash)?;
     }

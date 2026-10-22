@@ -567,3 +567,157 @@ async fn sync_reports_a_missing_tree_it_needs() {
         feature_head
     );
 }
+
+/// `oak merge`'s dirty guard proves a clean tree by tree hash, so the merge
+/// runs when HEAD's untouched directories are missing locally: `d5`'s tree
+/// and the blobs of `d5` and `d6`. `oak status` keeps its stricter check
+/// (every in-cone HEAD blob local) and still refuses that snapshot.
+#[tokio::test(flavor = "current_thread")]
+async fn local_merge_guard_proves_clean_without_reading_head() {
+    let temp = TempDir::new().unwrap();
+    let repo = init_repo(temp.path());
+    let base_entries = wide(&repo);
+    let base = commit(&repo, "dev", None, base_entries.clone());
+    let branch_blob = repo.put_blob(b"branch\n".to_vec()).unwrap();
+    let feature_entries = with(&base_entries, "d1/f0.txt", &branch_blob);
+    let feature_head = commit(&repo, "feature", Some(&base), feature_entries.clone());
+    let parent_blob = repo.put_blob(b"parent\n".to_vec()).unwrap();
+    let dev_head = commit(
+        &repo,
+        "dev",
+        Some(&base),
+        with(&base_entries, "d7/f3.txt", &parent_blob),
+    );
+    check_out_feature(temp.path(), &repo);
+    let d5 = subtree(&repo, &root_of(&repo, &feature_head), "d5");
+    let untouched: Vec<Hash> = base_entries
+        .iter()
+        .filter(|e| e.path.starts_with("d5/") || e.path.starts_with("d6/"))
+        .map(|e| e.blob_hash.clone())
+        .collect();
+    delete_rows(temp.path(), "trees", std::slice::from_ref(&d5));
+    delete_rows(temp.path(), "blobs", &untouched);
+    drop(repo);
+
+    oak_cli::commands::commit::get_status(temp.path())
+        .expect_err("status still requires HEAD complete locally");
+
+    oak_cli::commands::merge::run(temp.path(), false, false, None, None, false, false)
+        .await
+        .unwrap();
+
+    let repo = open_repo(temp.path());
+    let head = repo.get_branch_head("dev").unwrap().unwrap();
+    let merged = repo.get_commit(&head).unwrap().unwrap();
+    assert_eq!(merged.parent_hash.as_ref(), Some(&dev_head));
+    assert_eq!(merged.merge_parent_hash.as_ref(), Some(&feature_head));
+    let expected = with(&feature_entries, "d7/f3.txt", &parent_blob);
+    assert_eq!(
+        merged.manifest_hash,
+        oak_core::build_tree(&expected).unwrap().root_hash
+    );
+    assert_eq!(read(temp.path(), "d7/f3.txt"), "parent\n");
+    assert_eq!(read(temp.path(), "d5/f0.txt"), "d5f0\n");
+    assert!(repo.get_tree(&d5).unwrap().is_none(), "nothing read d5");
+}
+
+/// The guard's tree proof only ever answers "clean"; a difference falls
+/// through to the status comparison, so an untracked file or an edit still
+/// refuses the merge before anything moves.
+#[tokio::test(flavor = "current_thread")]
+async fn local_merge_guard_refuses_untracked_and_edited_files() {
+    let temp = TempDir::new().unwrap();
+    let repo = init_repo(temp.path());
+    let base_entries = wide(&repo);
+    let base = commit(&repo, "dev", None, base_entries.clone());
+    let branch_blob = repo.put_blob(b"branch\n".to_vec()).unwrap();
+    let feature_head = commit(
+        &repo,
+        "feature",
+        Some(&base),
+        with(&base_entries, "d1/f0.txt", &branch_blob),
+    );
+    check_out_feature(temp.path(), &repo);
+    drop(repo);
+
+    for (path, content) in [("scratch.txt", "untracked\n"), ("d3/f1.txt", "edited\n")] {
+        fs::write(temp.path().join(path), content).unwrap();
+        let err =
+            oak_cli::commands::merge::run(temp.path(), false, false, None, None, false, false)
+                .await
+                .expect_err("a dirty tree refuses the merge");
+        assert!(matches!(err, OakError::DirtyWorkingTree(_)), "got {err:?}");
+        let repo = open_repo(temp.path());
+        assert_eq!(
+            repo.get_branch_head("feature").unwrap(),
+            Some(feature_head.clone())
+        );
+        assert_eq!(repo.get_branch_head("dev").unwrap(), Some(base.clone()));
+        assert_eq!(read(temp.path(), path), content);
+        if path == "scratch.txt" {
+            fs::remove_file(temp.path().join(path)).unwrap();
+        }
+    }
+}
+
+/// In a sparse checkout the clean check reads only HEAD's directories on
+/// the way to the cone (here the root and `src`): the out-of-cone `docs`
+/// tree and every out-of-cone blob can be missing, and out-of-cone files on
+/// disk are ignored, as `oak status` ignores them. A difference falls
+/// through to the status comparison, which reads HEAD whole — it reports the
+/// missing tree, then, with the tree back, in-cone edits as dirty.
+#[test]
+fn clean_check_in_a_sparse_cone_reads_only_toward_the_cone() {
+    let temp = TempDir::new().unwrap();
+    let repo = init_repo(temp.path());
+    repo.set_metadata(MetadataKey::SparsePaths, "src/lib")
+        .unwrap();
+    let mut entries = Vec::new();
+    for path in [
+        "src/lib/a.rs",
+        "src/lib/b.rs",
+        "src/main.rs",
+        "docs/x.md",
+        "docs/y/z.md",
+        "README.md",
+    ] {
+        let blob = repo.put_blob(format!("{path}\n").into_bytes()).unwrap();
+        entries.push(entry(path, &blob));
+    }
+    let head = commit(&repo, "feature", None, entries.clone());
+    check_out_feature(temp.path(), &repo);
+    assert!(!temp.path().join("docs").exists());
+    let docs = subtree(&repo, &root_of(&repo, &head), "docs");
+    let docs_tree = repo.get_tree(&docs).unwrap().unwrap();
+    let out_of_cone: Vec<Hash> = entries
+        .iter()
+        .filter(|e| !e.path.starts_with("src/lib/"))
+        .map(|e| e.blob_hash.clone())
+        .collect();
+    delete_rows(temp.path(), "trees", std::slice::from_ref(&docs));
+    delete_rows(temp.path(), "blobs", &out_of_cone);
+
+    let clean = |repo: &SqliteRepository| {
+        oak_cli::commands::commit::worktree_is_clean_without_storing_blobs(repo, temp.path())
+    };
+    assert!(clean(&repo).unwrap());
+    fs::create_dir_all(temp.path().join("docs")).unwrap();
+    fs::write(temp.path().join("docs/new.md"), "outside the cone\n").unwrap();
+    assert!(clean(&repo).unwrap(), "out-of-cone files are out of scope");
+
+    fs::write(temp.path().join("src/lib/a.rs"), "edited\n").unwrap();
+    assert!(
+        matches!(clean(&repo), Err(OakError::ManifestNotFound(_))),
+        "the status comparison reads HEAD whole"
+    );
+
+    repo.store_tree(&docs_tree).unwrap();
+    assert!(!clean(&repo).unwrap());
+    fs::write(temp.path().join("src/lib/a.rs"), "src/lib/a.rs\n").unwrap();
+    assert!(clean(&repo).unwrap(), "restored content is clean again");
+    fs::write(temp.path().join("src/lib/new.rs"), "new\n").unwrap();
+    assert!(!clean(&repo).unwrap());
+    fs::remove_file(temp.path().join("src/lib/new.rs")).unwrap();
+    fs::remove_file(temp.path().join("src/lib/b.rs")).unwrap();
+    assert!(!clean(&repo).unwrap(), "a deleted in-cone file is dirty");
+}

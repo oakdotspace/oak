@@ -2,14 +2,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use oak_core::{
-    reassemble_chunks, Blob, Branch, BranchStatus, ChunkInfo, CloseReason, Commit, Hash, Manifest,
+    reassemble_chunks, Blob, Branch, BranchStatus, ChunkInfo, CloseReason, Commit, Hash,
     MetadataKey, OakError, Result, SparseCone,
 };
 use oak_core::{Repository, SqliteRepository};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope, MissingBlobs};
+use crate::materialize::MissingBlobs;
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -2693,14 +2693,15 @@ pub(crate) async fn pull_async_with_stats(
 
     // Refuse to materialize over uncommitted work BEFORE moving any pointers,
     // so a refused pull is a clean, retryable no-op. `update_working_dir`
-    // (below) rewrites every manifest entry and deletes upstream-removed
-    // tracked files, silently overwriting uncommitted edits — even edits to
-    // files that didn't change upstream. Any pull that reaches the
-    // materialize step (`new_head.is_some()`) touches the tree, so the guard
-    // keys off that, not just on the current branch advancing. `merge`/`switch`
-    // refuse a dirty tree the same way; the 409-divergence path has its own
-    // clean probe. `--force` opts into the overwrite (and parked any
-    // local-only commits just above).
+    // (below) overwrites the files that changed upstream and deletes
+    // upstream-removed tracked files, and it trusts every other file to
+    // already hold the old head — the clean guard is what proves that. Any
+    // pull that reaches the materialize step (`new_head.is_some()`) touches
+    // the tree, so the guard keys off that, not just on the current branch
+    // advancing. `merge`/`switch` refuse a dirty tree the same way; the
+    // 409-divergence path has its own clean probe. `--force` opts into the
+    // overwrite (and parked any local-only commits just above): it rewrites
+    // every file, so uncommitted edits anywhere are replaced.
     if new_head.is_some() && !force && worktree_mode == PullWorktreeMode::Apply {
         let clean = super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree)?;
         if !clean {
@@ -2722,7 +2723,20 @@ pub(crate) async fn pull_async_with_stats(
     // local branch head, so applying here would rewrite the entire tree twice.
     if worktree_mode == PullWorktreeMode::Apply {
         if let Some(ref head) = new_head {
-            update_working_dir(lock, work_tree, repo, local_head, head, &known_lost)?;
+            let rewrite = if force {
+                PullRewrite::Everything
+            } else {
+                PullRewrite::Changed
+            };
+            update_working_dir(
+                lock,
+                work_tree,
+                repo,
+                local_head,
+                head,
+                &known_lost,
+                rewrite,
+            )?;
             acquisition.materialization_passes = 1;
         }
     }
@@ -2874,6 +2888,7 @@ async fn reparent_after_divergence(
             }
             let old_tip = repo.get_branch_head(branch)?;
             // Tree first, refs last (same crash-safety order as a normal pull).
+            // The clean probe above proved the tree holds the old tip.
             update_working_dir(
                 lock,
                 work_tree,
@@ -2881,6 +2896,7 @@ async fn reparent_after_divergence(
                 old_tip.as_ref(),
                 &seed,
                 &std::collections::HashSet::new(),
+                PullRewrite::Changed,
             )?;
             let txn = PublishTxn::begin(repo)?;
             repo.set_branch_head(branch, &seed)?;
@@ -2980,13 +2996,33 @@ fn park_orphaned_branch_in_txn(
     Ok(orphan)
 }
 
+/// How much of the working tree a pull's branch update rewrites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PullRewrite {
+    /// The working tree holds the old head's snapshot — the clean guard
+    /// passed — so only the files that differ between the two heads are
+    /// written. A file the old head withheld (restricted, declared lost)
+    /// whose blob this pull brought in doesn't slip through: the guard runs
+    /// after the download, sees the absent file as a deletion, and refuses.
+    Changed,
+    /// Write every file of the new head: `--force` overwrites uncommitted
+    /// edits wherever they are. O(files).
+    Everything,
+}
+
 /// Update working directory to match the given commit, treating the pull as a
-/// fast-forward from `old_head`: every manifest entry of `head` is written,
-/// and any path tracked at `old_head` but absent from `head` — a deletion
-/// that happened upstream — is removed from disk (and from the stat cache).
+/// fast-forward from `old_head`: files that differ between the two heads are
+/// written (every file of `head` with [`PullRewrite::Everything`]), and any
+/// path tracked at `old_head` but absent from `head` — a deletion that
+/// happened upstream — is removed from disk (and from the stat cache).
 /// The user's untracked files are preserved. Without the deletion pass, a
 /// file deleted upstream stayed on disk and, because Oak commits are
 /// whole-worktree snapshots, silently resurrected on the next `oak commit`.
+///
+/// The two heads are compared by tree diff, which reads only the directories
+/// that differ, so a one-file pull doesn't flatten either snapshot. Every
+/// blob the update writes is checked before the first file is touched, and
+/// callers publish refs only after this returns.
 pub(crate) fn update_working_dir(
     lock: &WorkdirLock,
     path: &Path,
@@ -2994,27 +3030,40 @@ pub(crate) fn update_working_dir(
     old_head: Option<&Hash>,
     head: &Hash,
     declared_known_lost: &std::collections::HashSet<String>,
+    rewrite: PullRewrite,
 ) -> Result<()> {
     let commit = repo
         .get_commit(head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
+    let new_root = commit.manifest_hash;
+    if !repo.has_tree(&new_root)? {
+        return Err(OakError::ManifestNotFound(new_root.to_string()));
+    }
 
-    let manifest = repo
-        .get_manifest(&commit.manifest_hash)?
-        .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))?;
-
-    // The pre-pull head's manifest drives the deletion diff. Tolerant
-    // lookups: a missing old commit/manifest just means no tracked
-    // deletions to apply (e.g. a fresh clone).
-    let old_manifest = match old_head {
+    // The pre-pull head's snapshot drives the diff. Tolerant lookups: a
+    // missing old commit or root tree just means nothing tracked to compare
+    // against (e.g. a fresh clone) — every file is written, none deleted.
+    let old_root = match old_head {
         Some(h) => match repo.get_commit(h)? {
-            Some(c) => repo
-                .get_manifest(&c.manifest_hash)?
-                .unwrap_or_else(Manifest::empty),
-            None => Manifest::empty(),
+            Some(c) if repo.has_tree(&c.manifest_hash)? => c.manifest_hash,
+            _ => oak_core::Tree::empty_hash(),
         },
-        None => Manifest::empty(),
+        None => oak_core::Tree::empty_hash(),
     };
+    let mut fetch = |hash: &Hash| {
+        repo.get_tree(hash)?
+            .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
+    };
+    let mut plan = super::merge_tree::WorktreeDiff::between(
+        &old_root,
+        &new_root,
+        super::merge_tree::Removed::Delete,
+        &mut fetch,
+    )?;
+    if rewrite == PullRewrite::Everything {
+        plan = plan.rewrite_everything(oak_core::flatten_tree(&new_root, &mut fetch)?);
+    }
+    let target = plan.target();
 
     let allow_partial = std::env::var("OAK_ALLOW_PARTIAL_CLONE")
         .ok()
@@ -3033,15 +3082,15 @@ pub(crate) fn update_working_dir(
     // pull as incomplete. (Absence + the recorded restricted marker is what
     // status/commit later use to avoid reporting them as deletions.)
     let restricted: std::collections::HashSet<String> =
-        super::restricted::restricted_paths_in_manifest(repo, &manifest)
+        super::restricted::restricted_paths_in_manifest(repo, target)
             .into_iter()
             .collect();
     let mut known_lost: std::collections::HashSet<String> =
-        super::known_loss::known_lost_paths_in_manifest(repo, &manifest)
+        super::known_loss::known_lost_paths_in_manifest(repo, target)
             .into_iter()
             .collect();
     known_lost.extend(
-        manifest
+        target
             .entries
             .iter()
             .filter(|entry| declared_known_lost.contains(entry.blob_hash.as_str()))
@@ -3052,7 +3101,7 @@ pub(crate) fn update_working_dir(
     // front rather than reporting it as a blob the server failed to ship.
     // (`apply_manifest` does the same for the callers that reach it directly;
     // this pull path has its own preflight below.)
-    oak_core::ensure_empty_blobs_in_manifest(repo, &manifest)?;
+    oak_core::ensure_empty_blobs_in_manifest(repo, target)?;
 
     // Same rationale as `clone_repo`'s `write_working_directory`: a silent
     // skip on a missing blob produces a partial working tree that
@@ -3061,7 +3110,7 @@ pub(crate) fn update_working_dir(
     // with OAK_ALLOW_PARTIAL_CLONE=1 to recover from a server in a broken
     // state. Checked up front so the error fires before any file is touched.
     if !allow_partial {
-        for entry in &manifest.entries {
+        for entry in &target.entries {
             if cone.as_ref().is_some_and(|c| !c.covers(&entry.path)) {
                 continue;
             }
@@ -3083,19 +3132,14 @@ pub(crate) fn update_working_dir(
         }
     }
 
-    let report = apply_manifest(
+    let report = plan.apply_with(
         lock,
         path,
         repo,
-        &manifest,
-        ApplyOpts {
-            delete: DeleteScope::TrackedRemoved { old: &old_manifest },
-            missing_blobs: if allow_partial || !restricted.is_empty() || !known_lost.is_empty() {
-                MissingBlobs::Skip
-            } else {
-                MissingBlobs::Error
-            },
-            ..ApplyOpts::default()
+        if allow_partial || !restricted.is_empty() || !known_lost.is_empty() {
+            MissingBlobs::Skip
+        } else {
+            MissingBlobs::Error
         },
     )?;
 

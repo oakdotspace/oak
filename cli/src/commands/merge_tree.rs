@@ -24,7 +24,7 @@ use oak_core::{
     Result, Tree, TreeEntryKind,
 };
 
-use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
+use crate::materialize::{apply_manifest, ApplyOpts, ApplyReport, DeleteScope, MissingBlobs};
 use crate::workdir_lock::WorkdirLock;
 
 /// A snapshot as trees: its root, plus the tree objects under it that aren't
@@ -274,12 +274,30 @@ impl WorktreeDiff {
         left: &str,
         right: &str,
     ) -> Result<Self> {
+        let index = pending(created);
+        let mut fetch = |hash: &Hash| fetch_pending(repo, &index, hash, left, right);
+        let plan = Self::between(old_root, new_root, removed, &mut fetch)?;
+        crate::materialize::require_blobs_for_apply(repo, &plan.target)?;
+        Ok(plan)
+    }
+
+    /// Plan the move from `old_root` to `new_root` without checking blobs,
+    /// for callers with their own missing-content policy (`oak pull`).
+    /// `fetch` reads both sides' trees and decides how a missing one is
+    /// reported.
+    pub(crate) fn between<F>(
+        old_root: &Hash,
+        new_root: &Hash,
+        removed: Removed,
+        fetch: &mut F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&Hash) -> Result<Tree>,
+    {
         let (old_side, new_side) = if old_root == new_root {
             (Vec::new(), Vec::new())
         } else {
-            let index = pending(created);
-            let mut fetch = |hash: &Hash| fetch_pending(repo, &index, hash, left, right);
-            oak_core::diff_tree_entries(Some(old_root), Some(new_root), &mut fetch)?
+            oak_core::diff_tree_entries(Some(old_root), Some(new_root), fetch)?
         };
         let written: HashSet<&str> = new_side.iter().map(|e| e.path.as_str()).collect();
         let dropped: Vec<ManifestEntry> = old_side
@@ -287,7 +305,7 @@ impl WorktreeDiff {
             .filter(|e| !written.contains(e.path.as_str()))
             .cloned()
             .collect();
-        let plan = WorktreeDiff {
+        Ok(WorktreeDiff {
             target: Manifest {
                 hash: new_root.clone(),
                 entries: new_side,
@@ -297,9 +315,20 @@ impl WorktreeDiff {
                 entries: dropped,
             },
             removed,
-        };
-        crate::materialize::require_blobs_for_apply(repo, &plan.target)?;
-        Ok(plan)
+        })
+    }
+
+    /// Write every file of the new snapshot (`entries`, its flattened form),
+    /// not only the ones that differ, still removing only the dropped paths.
+    /// For a working tree not known to hold the old snapshot: O(files).
+    pub(crate) fn rewrite_everything(mut self, entries: Vec<ManifestEntry>) -> Self {
+        self.target.entries = entries;
+        self
+    }
+
+    /// The files [`Self::apply`] writes.
+    pub(crate) fn target(&self) -> &Manifest {
+        &self.target
     }
 
     /// Write the planned files (and, for [`Removed::Delete`], remove the
@@ -310,22 +339,38 @@ impl WorktreeDiff {
         work_tree: &Path,
         repo: &dyn Repository,
     ) -> Result<()> {
+        self.apply_with(lock, work_tree, repo, MissingBlobs::Error)
+            .map(|_| ())
+    }
+
+    /// [`Self::apply`] with an explicit missing-blob policy: with
+    /// [`MissingBlobs::Skip`], files whose blob isn't local are left out and
+    /// listed in the report.
+    pub(crate) fn apply_with(
+        &self,
+        lock: &WorkdirLock,
+        work_tree: &Path,
+        repo: &dyn Repository,
+        missing_blobs: MissingBlobs,
+    ) -> Result<ApplyReport> {
         if self.target.entries.is_empty() && self.dropped.entries.is_empty() {
-            return Ok(());
+            return Ok(ApplyReport::default());
         }
         let opts = match self.removed {
             Removed::Delete => ApplyOpts {
                 delete: DeleteScope::TrackedRemoved { old: &self.dropped },
+                missing_blobs,
                 clean_empty_dirs: true,
                 ..ApplyOpts::default()
             },
             Removed::Keep => ApplyOpts {
                 delete: DeleteScope::Nothing,
+                missing_blobs,
                 clean_empty_dirs: false,
                 ..ApplyOpts::default()
             },
         };
-        apply_manifest(lock, work_tree, repo, &self.target, opts).map(|_| ())
+        apply_manifest(lock, work_tree, repo, &self.target, opts)
     }
 }
 
