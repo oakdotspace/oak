@@ -3,10 +3,12 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dialoguer::{Confirm, Select};
-use oak_core::{BranchStatus, Hash, Manifest, MetadataKey, OakError, Result};
+use oak_core::{BranchStatus, Hash, Manifest, MetadataKey, OakError, Result, Tree};
 use oak_core::{Repository, SqliteRepository};
 
 use crate::commands::commit::worktree_is_clean_without_storing_blobs;
+use crate::commands::merge_tree::{Removed, WorktreeDiff};
+use crate::materialize::{ApplyReport, MissingBlobs};
 use crate::output;
 use crate::resolve::Backend;
 use crate::workdir_lock::WorkdirLock;
@@ -58,17 +60,24 @@ pub fn run_with_policy(
         )));
     }
 
+    // Every path below that touches the working tree materializes a
+    // manifest; hold the workdir lock for all of them, from the dirty check
+    // on, so no other Oak writer moves the tree between the two.
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+
     // Check for uncommitted changes first (`--clean` discards them). The
     // clean check proves a clean tree by tree hash, without flattening HEAD.
-    if policy != WorktreePolicy::Discard
-        && !worktree_is_clean_without_storing_blobs(repo.as_ref(), root)?
-    {
-        return Err(OakError::UncommittedChanges);
-    }
-
-    // Every path below that touches the working tree materializes a
-    // manifest; hold the workdir lock for all of them.
-    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+    // A clean tree holds the snapshot the check compared against, so the
+    // switch writes only the files that differ from it; `--clean` rewrites
+    // the whole tree.
+    let holds = if policy == WorktreePolicy::Discard {
+        WorktreeHolds::Unknown
+    } else {
+        if !worktree_is_clean_without_storing_blobs(repo.as_ref(), root)? {
+            return Err(OakError::UncommittedChanges);
+        }
+        WorktreeHolds::after_clean_guard(repo.as_ref())?
+    };
 
     let name = match name {
         Some(n) => n.to_string(),
@@ -94,10 +103,15 @@ pub fn run_with_policy(
         let commit = repo
             .get_commit(&hash)?
             .ok_or_else(|| OakError::CommitNotFound(hash.to_string()))?;
-        let manifest = manifest_for_commit(repo.as_ref(), &commit)?;
-
-        ensure_manifest_blobs_available(&ctx, &manifest, name)?;
-        update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
+        switch_working_dir(
+            &ctx,
+            &lock,
+            root,
+            repo.as_ref(),
+            &holds,
+            &commit.manifest_hash,
+            name,
+        )?;
 
         repo.set_current_branch("")?;
         repo.set_head(&hash)?;
@@ -118,7 +132,7 @@ pub fn run_with_policy(
         if repo.get_branch_head(name)?.is_none() {
             fetch_remote_branch(&ctx, &lock, name)?;
         }
-        if try_switch_to_branch(&ctx, &lock, root, repo.as_ref(), name)? {
+        if try_switch_to_branch(&ctx, &lock, root, repo.as_ref(), &holds, name)? {
             return Ok(());
         }
     }
@@ -127,10 +141,15 @@ pub fn run_with_policy(
     let looks_like_hash = Hash::from_hex(name).is_ok();
     if let Ok(hash) = Hash::from_hex(name) {
         if let Some(commit) = repo.get_commit(&hash)? {
-            let manifest = manifest_for_commit(repo.as_ref(), &commit)?;
-
-            ensure_manifest_blobs_available(&ctx, &manifest, name)?;
-            update_working_dir(&lock, root, repo.as_ref(), &manifest)?;
+            switch_working_dir(
+                &ctx,
+                &lock,
+                root,
+                repo.as_ref(),
+                &holds,
+                &commit.manifest_hash,
+                name,
+            )?;
 
             repo.set_current_branch("")?;
             repo.set_head(&hash)?;
@@ -148,7 +167,7 @@ pub fn run_with_policy(
     // so fetch it into local storage and switch onto it when found.
     if !looks_like_hash
         && fetch_remote_branch(&ctx, &lock, name)?
-        && try_switch_to_branch(&ctx, &lock, root, repo.as_ref(), name)?
+        && try_switch_to_branch(&ctx, &lock, root, repo.as_ref(), &holds, name)?
     {
         return Ok(());
     }
@@ -170,14 +189,15 @@ pub fn run_with_policy(
     )))
 }
 
-/// Switch onto an existing local branch: materialize its head manifest and
-/// repoint the current-branch/HEAD metadata. Returns false when no branch
-/// row named `name` exists.
+/// Switch onto an existing local branch: move the working tree to its head's
+/// snapshot and repoint the current-branch/HEAD metadata. Returns false when
+/// no branch row named `name` exists.
 fn try_switch_to_branch(
     ctx: &crate::resolve::RepoContext,
     lock: &WorkdirLock,
     root: &Path,
     repo: &dyn Repository,
+    holds: &WorktreeHolds,
     name: &str,
 ) -> Result<bool> {
     let Some(branch) = repo.get_branch(name)? else {
@@ -185,17 +205,8 @@ fn try_switch_to_branch(
     };
 
     let head_hash = repo.get_branch_head(&branch.name)?;
-    let manifest = if let Some(ref h) = head_hash {
-        let commit = repo
-            .get_commit(h)?
-            .ok_or_else(|| OakError::CommitNotFound(h.to_string()))?;
-        manifest_for_commit(repo, &commit)?
-    } else {
-        oak_core::Manifest::empty()
-    };
-
-    ensure_manifest_blobs_available(ctx, &manifest, &branch.name)?;
-    update_working_dir(lock, root, repo, &manifest)?;
+    let target_root = root_for_head(repo, head_hash.as_ref())?;
+    switch_working_dir(ctx, lock, root, repo, holds, &target_root, &branch.name)?;
 
     repo.set_current_branch(&branch.name)?;
     if let Some(ref h) = head_hash {
@@ -204,6 +215,24 @@ fn try_switch_to_branch(
 
     output::success(&format!("Switched to branch '{}'", branch.name));
     Ok(true)
+}
+
+/// Move the working tree to the snapshot `to` for `oak switch`, first
+/// fetching from the remote the blobs the move writes that aren't local.
+fn switch_working_dir(
+    ctx: &crate::resolve::RepoContext,
+    lock: &WorkdirLock,
+    root: &Path,
+    repo: &dyn Repository,
+    holds: &WorktreeHolds,
+    to: &Hash,
+    target: &str,
+) -> Result<()> {
+    let move_plan = WorkingDirMove::plan(repo, holds, to)?;
+    // Only the files the move writes need their blobs: a file it leaves
+    // alone is already on disk, unchanged.
+    ensure_manifest_blobs_available(ctx, move_plan.files(), target)?;
+    move_plan.apply(lock, root, repo)
 }
 
 fn ensure_manifest_blobs_available(
@@ -440,12 +469,21 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
 
     // Dirtiness must be probed BEFORE the main refresh below: fetching can
     // move HEAD, which would make the unchanged worktree read as dirty and
-    // wrongly skip materialization. Only the yes/no matters (a dirty tree is
-    // carried as it is), so the clean check proves it by tree hash.
-    let dirty = if !discard && (has_remote || local_main_head.is_some()) {
-        !worktree_is_clean_without_storing_blobs(repo_probe.as_ref(), &root)?
+    // wrongly skip materialization. A dirty tree is carried as it is, so the
+    // clean check proves the yes/no by tree hash; a clean tree holds the
+    // snapshot the check compared against, which materializing main then
+    // diffs from.
+    let (dirty, holds) = if !discard && (has_remote || local_main_head.is_some()) {
+        if worktree_is_clean_without_storing_blobs(repo_probe.as_ref(), &root)? {
+            (
+                false,
+                WorktreeHolds::after_clean_guard(repo_probe.as_ref())?,
+            )
+        } else {
+            (true, WorktreeHolds::Unknown)
+        }
     } else {
-        false
+        (false, WorktreeHolds::Unknown)
     };
     drop(repo_probe);
     let main_head = latest_main_head(&ctx)?;
@@ -483,8 +521,12 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
 
     let materialize = discard || (!dirty && !seeded_from_current && seed_head.is_some());
     if materialize {
-        let manifest = manifest_for_head(repo.as_ref(), seed_head.as_ref())?;
-        update_working_dir(&lock, &root, repo.as_ref(), &manifest)?;
+        let seed_root = root_for_head(repo.as_ref(), seed_head.as_ref())?;
+        WorkingDirMove::plan(repo.as_ref(), &holds, &seed_root)?.apply(
+            &lock,
+            &root,
+            repo.as_ref(),
+        )?;
     }
 
     repo.store_branch(&branch)?;
@@ -572,20 +614,15 @@ fn unix_now_secs() -> u64 {
         .unwrap_or_default()
 }
 
-fn manifest_for_head(repo: &dyn Repository, head: Option<&Hash>) -> Result<Manifest> {
+/// The root tree of `head`'s snapshot; the empty tree for no head.
+fn root_for_head(repo: &dyn Repository, head: Option<&Hash>) -> Result<Hash> {
     let Some(head) = head else {
-        return Ok(Manifest::empty());
+        return Ok(Tree::empty_hash());
     };
-
-    let commit = repo
+    Ok(repo
         .get_commit(head)?
-        .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
-    manifest_for_commit(repo, &commit)
-}
-
-fn manifest_for_commit(repo: &dyn Repository, commit: &oak_core::Commit) -> Result<Manifest> {
-    repo.get_manifest(&commit.manifest_hash)?
-        .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))
+        .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?
+        .manifest_hash)
 }
 
 fn is_interactive() -> bool {
@@ -744,15 +781,129 @@ fn prompt_create_and_switch(
     }
 }
 
+/// What a working-tree move may assume is on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeHolds {
+    /// The snapshot with this root tree: the dirty guard passed against it.
+    Snapshot(Hash),
+    /// Unknown: the guard was skipped (`--clean`), or the snapshot it
+    /// compared against isn't stored locally.
+    Unknown,
+}
+
+impl WorktreeHolds {
+    /// What a working tree that just passed
+    /// [`worktree_is_clean_without_storing_blobs`] holds.
+    pub(crate) fn after_clean_guard(repo: &dyn Repository) -> Result<Self> {
+        Ok(match super::commit::clean_worktree_root(repo)? {
+            Some(root) => Self::Snapshot(root),
+            None => Self::Unknown,
+        })
+    }
+}
+
+/// Moving the working tree to another snapshot (`oak switch`, `oak switch
+/// -c`, in-place `oak split`, `oak branch --from`), planned before any ref
+/// moves.
+///
+/// When the tree is known to hold a snapshot, the move writes only the files
+/// that differ from it and removes the ones the target dropped. The two
+/// snapshots are compared by tree diff, so directories they share are never
+/// read, and anything the dirty guard doesn't see (empty directories,
+/// sockets) is left alone. Otherwise the move rewrites the whole tree from
+/// the flattened target and deletes everything else, O(files).
+///
+/// Either way, files whose content the server withheld or declared lost are
+/// skipped with a warning, as [`update_working_dir`] does.
+pub(crate) struct WorkingDirMove {
+    plan: MovePlan,
+}
+
+enum MovePlan {
+    Diff(WorktreeDiff),
+    Full(Manifest),
+}
+
+impl WorkingDirMove {
+    /// Plan the move to the snapshot whose root tree is `to`.
+    pub(crate) fn plan(repo: &dyn Repository, holds: &WorktreeHolds, to: &Hash) -> Result<Self> {
+        let WorktreeHolds::Snapshot(from) = holds else {
+            return Self::rewrite_everything(repo, to);
+        };
+        let mut fetch = |hash: &Hash| {
+            if hash == &Tree::empty_hash() {
+                return Ok(Tree::empty());
+            }
+            repo.get_tree(hash)?
+                .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
+        };
+        match WorktreeDiff::between(from, to, Removed::Delete, &mut fetch) {
+            Ok(diff) => Ok(Self {
+                plan: MovePlan::Diff(diff),
+            }),
+            // A tree on a path the snapshots disagree on is missing locally —
+            // say the current snapshot's, under a directory the target drops,
+            // so the diff can't list the files to remove. Rewriting the whole
+            // tree needs only the target's data, as it always has.
+            Err(OakError::ManifestNotFound(_)) => Self::rewrite_everything(repo, to),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn rewrite_everything(repo: &dyn Repository, to: &Hash) -> Result<Self> {
+        let manifest = if to == &Tree::empty_hash() {
+            Manifest::empty()
+        } else {
+            repo.get_manifest(to)?
+                .ok_or_else(|| OakError::ManifestNotFound(to.to_string()))?
+        };
+        Ok(Self {
+            plan: MovePlan::Full(manifest),
+        })
+    }
+
+    /// The files the move writes: those that differ, or every file of a
+    /// whole-tree rewrite.
+    pub(crate) fn files(&self) -> &Manifest {
+        match &self.plan {
+            MovePlan::Diff(diff) => diff.target(),
+            MovePlan::Full(manifest) => manifest,
+        }
+    }
+
+    /// Fail where [`Self::apply`] would stop on a missing blob, without
+    /// touching the working tree. For callers that move refs first.
+    pub(crate) fn require_blobs(&self, repo: &dyn Repository) -> Result<()> {
+        require_working_dir_blobs(repo, self.files())
+    }
+
+    pub(crate) fn apply(
+        &self,
+        lock: &WorkdirLock,
+        root: &Path,
+        repo: &dyn Repository,
+    ) -> Result<()> {
+        match &self.plan {
+            MovePlan::Full(manifest) => update_working_dir(lock, root, repo, manifest),
+            MovePlan::Diff(diff) => {
+                // Skipping withheld files turns off the materializer's own
+                // up-front blob check, so check here: a missing blob must not
+                // leave the move half-applied.
+                self.require_blobs(repo)?;
+                apply_skipping_withheld(repo, diff.target(), |missing_blobs, known_lost| {
+                    diff.apply_with(lock, root, repo, missing_blobs, Some(known_lost))
+                })
+            }
+        }
+    }
+}
+
 /// Fail where [`update_working_dir`] would stop on a missing blob, without
 /// touching the working tree: every in-cone file of `manifest` that isn't
 /// withheld (restricted or declared lost) needs its blob stored locally. For
 /// callers that move refs before the working tree, so a missing blob stops
 /// them before anything moves.
-pub(crate) fn require_working_dir_blobs(
-    repo: &dyn Repository,
-    manifest: &oak_core::Manifest,
-) -> Result<()> {
+fn require_working_dir_blobs(repo: &dyn Repository, manifest: &oak_core::Manifest) -> Result<()> {
     let withheld: std::collections::HashSet<String> =
         super::restricted::restricted_paths_in_manifest(repo, manifest)
             .into_iter()
@@ -784,33 +935,48 @@ pub fn update_working_dir(
     repo: &dyn Repository,
     manifest: &oak_core::Manifest,
 ) -> Result<()> {
-    // Files the server withheld under path-based permissions can't
-    // materialize — skip exactly those with an access note. Any other
-    // missing blob still fails loudly (`MissingBlobs::Error` is the
-    // default), and when we do run in skip mode, a non-restricted skip is
-    // re-raised as the error it would have been.
+    apply_skipping_withheld(repo, manifest, |missing_blobs, known_lost| {
+        crate::materialize::apply_manifest(
+            lock,
+            root,
+            repo,
+            manifest,
+            crate::materialize::ApplyOpts {
+                missing_blobs,
+                remove_missing_paths: Some(known_lost),
+                ..crate::materialize::ApplyOpts::default()
+            },
+        )
+    })
+}
+
+/// Write `files` with `apply`, skipping the withheld ones. Files the server
+/// withheld under path-based permissions can't materialize — skip exactly
+/// those with an access note, and likewise files whose content was declared
+/// lost (which `apply` also removes from disk: they're passed as its second
+/// argument). Any other missing blob still fails loudly (`apply` gets
+/// `MissingBlobs::Error` when nothing is withheld), and in skip mode, a skip
+/// of anything else is re-raised as the error it would have been.
+fn apply_skipping_withheld(
+    repo: &dyn Repository,
+    files: &Manifest,
+    apply: impl FnOnce(MissingBlobs, &std::collections::HashSet<String>) -> Result<ApplyReport>,
+) -> Result<()> {
     let restricted: std::collections::HashSet<String> =
-        super::restricted::restricted_paths_in_manifest(repo, manifest)
+        super::restricted::restricted_paths_in_manifest(repo, files)
             .into_iter()
             .collect();
     let known_lost: std::collections::HashSet<String> =
-        super::known_loss::known_lost_paths_in_manifest(repo, manifest)
+        super::known_loss::known_lost_paths_in_manifest(repo, files)
             .into_iter()
             .collect();
-    let report = crate::materialize::apply_manifest(
-        lock,
-        root,
-        repo,
-        manifest,
-        crate::materialize::ApplyOpts {
-            missing_blobs: if restricted.is_empty() && known_lost.is_empty() {
-                crate::materialize::MissingBlobs::Error
-            } else {
-                crate::materialize::MissingBlobs::Skip
-            },
-            remove_missing_paths: Some(&known_lost),
-            ..crate::materialize::ApplyOpts::default()
+    let report = apply(
+        if restricted.is_empty() && known_lost.is_empty() {
+            MissingBlobs::Error
+        } else {
+            MissingBlobs::Skip
         },
+        &known_lost,
     )?;
 
     let (restricted_skips, remaining_skips): (Vec<&String>, Vec<&String>) = report

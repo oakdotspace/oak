@@ -3141,6 +3141,7 @@ pub(crate) fn update_working_dir(
         } else {
             MissingBlobs::Error
         },
+        None,
     )?;
 
     // Split the skips: restricted paths get the access message; anything else

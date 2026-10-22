@@ -28,10 +28,9 @@ use std::path::Path;
 
 use std::collections::HashMap;
 
-use oak_core::{
-    Branch, Commit, Hash, Manifest, OakError, Repository, Result, Tree, DEFAULT_BRANCH,
-};
+use oak_core::{Branch, Commit, Hash, OakError, Repository, Result, Tree, DEFAULT_BRANCH};
 
+use super::switch::{WorkingDirMove, WorktreeHolds};
 use crate::output;
 
 // ---------------------------------------------------------------------------
@@ -305,6 +304,8 @@ where
 // ---------------------------------------------------------------------------
 
 /// Result of applying a plan: `(branch_name, new_tip)` per non-empty segment.
+/// `worktree` is what the working tree holds when it's on the source branch
+/// and moves to the rewritten tip; `None` leaves it alone.
 fn apply_plan(
     lock: &crate::workdir_lock::WorkdirLock,
     repo: &dyn Repository,
@@ -312,7 +313,7 @@ fn apply_plan(
     source_branch: &str,
     history: &BranchHistory,
     plan: &Plan,
-    update_worktree: bool,
+    worktree: Option<&WorktreeHolds>,
 ) -> Result<Vec<(String, Hash)>> {
     // Validate split targets up front so we fail before writing anything.
     for seg in &plan.segments {
@@ -335,7 +336,7 @@ fn apply_plan(
 
     let mut results: Vec<(String, Hash)> = Vec::new();
     let mut source_tip: Option<Hash> = None;
-    let mut source_manifest: Option<Manifest> = None;
+    let mut source_move: Option<WorkingDirMove> = None;
 
     for (idx, seg) in plan.segments.iter().enumerate() {
         if seg.picks.is_empty() {
@@ -392,13 +393,13 @@ fn apply_plan(
             repo.store_tree(tree)?;
         }
         // The source branch is the first segment, so no ref has moved yet:
-        // check now that the working-tree move after the refs can't stop on
-        // a missing blob.
-        if update_worktree && idx == 0 && seg.branch.is_none() {
+        // plan the working-tree move now and check that it can't stop on a
+        // missing blob after the refs move.
+        if let (Some(holds), 0, None) = (worktree, idx, &seg.branch) {
             let new_root = replay.roots.last().expect("segment had >=1 pick");
-            let manifest = repo.get_manifest(new_root)?.unwrap_or_else(Manifest::empty);
-            super::switch::require_working_dir_blobs(repo, &manifest)?;
-            source_manifest = Some(manifest);
+            let move_plan = WorkingDirMove::plan(repo, holds, new_root)?;
+            move_plan.require_blobs(repo)?;
+            source_move = Some(move_plan);
         }
         let mut fetch = |h: &Hash| {
             repo.get_tree(h)?
@@ -441,8 +442,8 @@ fn apply_plan(
 
     // If we rewrote the branch the working tree is on, move the tree to the new
     // tip so it isn't left pointing at orphaned history.
-    if let (Some(tip), Some(manifest)) = (&source_tip, &source_manifest) {
-        super::switch::update_working_dir(lock, root, repo, manifest)?;
+    if let (Some(tip), Some(move_plan)) = (&source_tip, &source_move) {
+        move_plan.apply(lock, root, repo)?;
         repo.set_head(tip)?;
     }
 
@@ -510,10 +511,17 @@ pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bo
 
     // History rewrite + working-tree move: refuse to clobber uncommitted work.
     // The clean check proves a clean tree by tree hash, without flattening
-    // HEAD; `apply_plan` checks the blobs the working-tree move needs.
+    // HEAD. The tree then holds the branch's snapshot, so moving it to the
+    // rewritten tip writes only what differs; `apply_plan` checks the blobs
+    // that move needs.
     if !super::commit::worktree_is_clean_without_storing_blobs(repo_ref, &root)? {
         return Err(OakError::UncommittedChanges);
     }
+    let worktree = if editing_current {
+        Some(WorktreeHolds::after_clean_guard(repo_ref)?)
+    } else {
+        None
+    };
 
     let history = load_history(repo_ref, &branch)?;
 
@@ -556,6 +564,15 @@ pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bo
     }
 
     let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+    // The plan editor runs between the dirty check and the lock. If another
+    // Oak writer moved the branch meanwhile, the tree may no longer hold the
+    // snapshot the check proved, so rewrite it whole, as before.
+    let worktree = match worktree {
+        Some(holds) if WorktreeHolds::after_clean_guard(repo_ref)? != holds => {
+            Some(WorktreeHolds::Unknown)
+        }
+        worktree => worktree,
+    };
     let results = apply_plan(
         &lock,
         repo_ref,
@@ -563,7 +580,7 @@ pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bo
         &branch,
         &history,
         &plan,
-        editing_current,
+        worktree.as_ref(),
     )?;
     let split_count = results.len().saturating_sub(1);
     output::success(&format!(
@@ -839,7 +856,7 @@ mod tui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oak_core::{FileMode, ManifestEntry};
+    use oak_core::{FileMode, Manifest, ManifestEntry};
 
     /// Stores `files` as a tree in `store` and returns its root.
     fn tree(store: &mut HashMap<Hash, Tree>, files: &[(&str, &str)]) -> Hash {

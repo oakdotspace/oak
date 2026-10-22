@@ -145,9 +145,6 @@ pub fn apply_manifest(
             continue;
         }
         let file_path = root.join(&entry.path);
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let blob = match repo.get_blob(&entry.blob_hash)? {
             Some(b) => b,
             None => match opts.missing_blobs {
@@ -196,6 +193,11 @@ pub fn apply_manifest(
                 ));
             }
             continue;
+        }
+        // Only now, so a skipped file doesn't leave an empty directory
+        // behind (a tree diff, unlike a full sweep, doesn't prune it).
+        if let Some(parent) = file_path.parent() {
+            fs::create_dir_all(parent)?;
         }
         materialize_path_for_apply(
             root,

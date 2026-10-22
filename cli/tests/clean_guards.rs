@@ -4,7 +4,10 @@
 //!
 //! - the guard reads nothing of HEAD, so a command whose target doesn't
 //!   need HEAD's data runs when HEAD's trees or blobs are missing locally
-//!   (`oak status` still refuses that snapshot);
+//!   (`oak status` still refuses that snapshot). The `legacy` tree these
+//!   tests drop is on the path the move's tree diff walks, so the move falls
+//!   back to rewriting the whole tree from the target, as it used to
+//!   (`worktree_moves.rs` covers the diff itself);
 //! - an edited or untracked file still refuses (or, for `oak switch -c`, is
 //!   carried rather than overwritten);
 //! - with the guard no longer failing on a missing HEAD blob, the commands
@@ -174,16 +177,17 @@ impl Fixture {
             .expect_err("status still requires HEAD complete locally");
     }
 
-    /// Drop the blob of an untouched file every snapshot shares.
-    fn forget_shared_blob(&self) {
-        let shared = self
+    /// Drop `main`'s blob for `d1/f0.txt`, which `feature` edits: a move
+    /// from HEAD to a snapshot holding `main`'s version must write it.
+    fn forget_reverted_blob(&self) {
+        let reverted = self
             .base_entries
             .iter()
-            .find(|e| e.path == "d5/f0.txt")
+            .find(|e| e.path == "d1/f0.txt")
             .unwrap()
             .blob_hash
             .clone();
-        delete_rows(self.dir(), "blobs", &shared);
+        delete_rows(self.dir(), "blobs", &reverted);
     }
 
     /// `topic`: two commits on `main`, editing `d2` then `d3`.
@@ -384,17 +388,19 @@ fn split_guard_refuses_untracked_and_edited_files() {
 }
 
 /// The clean check no longer fails on a missing HEAD blob, and split moves
-/// refs before the working tree. So it checks the new tip's blobs first: a
-/// missing one stops it before any ref, row or file moves.
+/// refs before the working tree. So it checks the blobs the move to the new
+/// tip writes first: a missing one stops it before any ref, row or file
+/// moves. Here the tip keeps only the second commit, so the move reverts
+/// `d1/f0.txt` to `main`'s version, whose blob is gone.
 #[test]
 fn split_in_place_checks_the_new_tips_blobs_before_moving_refs() {
     let fx = Fixture::new();
     let [first, second] = fx.feature.clone();
-    fx.forget_shared_blob();
+    fx.forget_reverted_blob();
     let plans = TempDir::new().unwrap();
     let plan = plan_file(
         &plans,
-        &format!("pick {first}\nsplit part2\npick {second}\n"),
+        &format!("pick {second}\nsplit part2\npick {first}\n"),
     );
 
     let err = oak_cli::commands::split::run(fx.dir(), None, Some(&plan), false)
@@ -411,6 +417,7 @@ fn split_in_place_checks_the_new_tips_blobs_before_moving_refs() {
     );
     assert_eq!(repo.get_head().unwrap(), Some(second));
     assert!(repo.get_branch("part2").unwrap().is_none());
+    assert_eq!(fx.read("d1/f0.txt"), "branch\n");
     assert_eq!(fx.read("legacy/old.txt"), "legacy\n");
 }
 
@@ -447,12 +454,12 @@ fn branch_from_guard_refuses_untracked_and_edited_files() {
 }
 
 /// `oak branch --from` stores the branch row before moving the working
-/// tree, so it checks the seed's blobs first: a missing one leaves no
-/// half-created branch behind.
+/// tree, so it checks the blobs the move to the seed writes first: a missing
+/// one leaves no half-created branch behind.
 #[test]
 fn branch_from_checks_the_seeds_blobs_before_storing_the_branch() {
     let fx = Fixture::new();
-    fx.forget_shared_blob();
+    fx.forget_reverted_blob();
     let base = fx.base.to_string();
 
     let err = oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(&base), None)
@@ -463,5 +470,6 @@ fn branch_from_checks_the_seeds_blobs_before_storing_the_branch() {
     );
     assert!(fx.repo().get_branch("pinned").unwrap().is_none());
     assert_eq!(current_branch(&fx).as_deref(), Some("feature"));
+    assert_eq!(fx.read("d1/f0.txt"), "branch\n");
     assert_eq!(fx.read("legacy/old.txt"), "legacy\n");
 }

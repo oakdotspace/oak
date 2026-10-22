@@ -1790,10 +1790,7 @@ pub fn worktree_is_clean_without_storing_blobs(
     work_tree: &Path,
 ) -> Result<bool> {
     let branch_name = repo.get_current_branch_name().ok().flatten();
-    let head = match &branch_name {
-        Some(name) => resolve_effective_head(repo, name)?,
-        None => repo.get_head()?,
-    };
+    let head = clean_check_head(repo, branch_name.as_deref())?;
     let ignore = IgnorePatterns::new(work_tree)?;
     let scan = scan_working_dir_inner(
         work_tree,
@@ -1813,6 +1810,33 @@ pub fn worktree_is_clean_without_storing_blobs(
         branch_name.as_deref().unwrap_or("HEAD"),
     )?;
     Ok(changes_vs_manifest(repo, scan, &old_manifest)?.0.is_empty())
+}
+
+/// The commit [`worktree_is_clean_without_storing_blobs`] compares the
+/// working tree against: the current branch's effective head, or HEAD when
+/// detached.
+fn clean_check_head(repo: &dyn Repository, branch_name: Option<&str>) -> Result<Option<Hash>> {
+    match branch_name {
+        Some(name) => resolve_effective_head(repo, name),
+        None => repo.get_head(),
+    }
+}
+
+/// The root tree of the snapshot a working tree that passed
+/// [`worktree_is_clean_without_storing_blobs`] holds (the empty tree when
+/// there's no head yet), so a caller can move the tree by diff from it.
+/// `None` when that commit or its root tree isn't stored locally.
+pub(crate) fn clean_worktree_root(repo: &dyn Repository) -> Result<Option<Hash>> {
+    let branch_name = repo.get_current_branch_name().ok().flatten();
+    let Some(head) = clean_check_head(repo, branch_name.as_deref())? else {
+        return Ok(Some(oak_core::Tree::empty_hash()));
+    };
+    let Some(commit) = repo.get_commit(&head)? else {
+        return Ok(None);
+    };
+    Ok(repo
+        .has_tree(&commit.manifest_hash)?
+        .then_some(commit.manifest_hash))
 }
 
 /// Whether the scanned working tree holds exactly HEAD's snapshot within the

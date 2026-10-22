@@ -347,15 +347,15 @@ Still O(files), as follow-ups:
   roots with `three_way_merge_trees` and move the working tree by tree diff
   (`cli/src/commands/merge_tree.rs`). Pull's branch fast-forward and the
   dirty guards followed (see [Pull fast-forward and dirty
-  guards](#pull-fast-forward-and-dirty-guards)). What still costs O(files):
-  the `--continue` paths (they rescan the working tree and flatten the
-  recorded result), `oak pull --force` (it rewrites every file on purpose),
-  the working-tree walk every dirty check makes, the working-tree updates of
-  `oak switch`, `oak switch -c`, in-place `oak split` and `oak branch --from`
-  (they flatten the target and hand every file to the materializer), `oak
-  status` and `oak commit` themselves, and merge previews, whose four-tree
-  safety classifier still takes whole manifests (only the merge inside them
-  is tree-level).
+  guards](#pull-fast-forward-and-dirty-guards)), then the working-tree moves
+  of `oak switch`, `oak switch -c`, in-place `oak split` and `oak branch
+  --from` (see [Branch moves](#branch-moves-switch-split-branch---from)).
+  What still costs O(files): the `--continue` paths (they rescan the working
+  tree and flatten the recorded result), `oak pull --force` and `oak switch
+  --clean` (they rewrite every file on purpose), the working-tree walk every
+  dirty check makes, `oak status` and `oak commit` themselves, and merge
+  previews, whose four-tree safety classifier still takes whole manifests
+  (only the merge inside them is tree-level).
 - **The server squash merge** stays flat until an oak-core release includes
   `three_way_merge_trees` and the server bumps to it.
 - **`oak diff <rev> <rev>`** still flattens: its renderer looks up base
@@ -424,8 +424,9 @@ What changed:
    `oak switch`, `oak switch -c` (whose yes/no decides between carrying a
    dirty tree and materializing `main`), `oak split` and `oak branch --from`
    have since moved to it too; none of them used the change list. Their
-   guard costs what the row above shows. The rest of those commands is
-   unchanged and still O(files) (see the follow-ups above).
+   guard costs what the row above shows, and their working-tree moves have
+   since followed the fast-forward onto tree diffs (see [Branch
+   moves](#branch-moves-switch-split-branch---from)).
 
 The guard still walks every file: finding an edit or an untracked file
 without a filesystem watcher means a stat per file and the whole stat
@@ -436,7 +437,7 @@ standing in for a blob preflight. That matters where refs move before the
 working tree: in-place `oak split` publishes the rewritten branch head
 before writing the new tip, and `oak branch --from` stores the branch row
 before writing the seed. Both now check, before anything moves, the blobs
-that working-tree write needs (`switch::require_working_dir_blobs`, which
+that working-tree write needs (`WorkingDirMove::require_blobs` today, which
 skips withheld files as the write does). The old guard only covered blobs
 HEAD shared with the target, so a split that dropped a commit could already
 move refs and then stop on a blob only the new tip had. `oak switch` and
@@ -468,6 +469,76 @@ query would answer the same question without the bytes. It would stop
 catching a stored blob that fails to decode, which `get_blob` notices in
 passing today.
 
+## Branch moves: switch, split, branch --from
+
+Measured 2026-10-21, same machine and repo shape as the pull bench above
+(`--release`, warm stat cache), with a scratch bench that runs each command
+whole, dirty guard included, against a target that differs from HEAD by one
+file. "Before" is branch `tree-clean-guards`; "after" is the change described
+here. 100k: the median of 3 runs before and the range of 5 after; 1M: the
+mean of 2 runs before and the range of 3 after.
+
+| One-file move, whole command | 100k | 1M |
+|---|---|---|
+| `oak switch NAME` | 5.9 s → **0.34–0.46 s** | 135 s → **6.4–7.0 s** |
+| `oak switch -c` (materializing `main`) | 5.4 s → **0.35–0.43 s** | 128 s → **6.4–9.2 s** |
+| `oak branch --from` (`branch::new_branch` with a seed)¹ | 5.9 s → **0.34–0.44 s** | 139 s → **6.4–7.4 s** |
+| In-place `oak split` (drop a commit) | 5.9 s → **0.34–0.44 s** | 132 s → **6.5–7.6 s** |
+| … of which the dirty guard (from the table above) | 0.31 s | 6.4 s |
+
+¹ Not a CLI flag: `oak switch NAME`'s prompt to create a missing branch off
+the server's `main` reaches it.
+
+What changed: those four commands moved the working tree the way `oak pull`
+used to, through `switch::update_working_dir`: flatten the target, read every
+blob to prove it local, hand every file to the materializer (which reads each
+one back to prove it unchanged), then walk the tree twice to delete untracked
+files and empty directories. Their dirty guard already proves the tree holds
+the snapshot it compared against, so `switch::WorkingDirMove` now diffs that
+root (the current branch's effective head, or HEAD when detached) to the
+target's with `WorktreeDiff::between`, writes the files that differ, deletes
+the tracked files the target drops, and prunes only the directories that
+empties. What remains is the guard's walk.
+
+- **Where the whole-tree rewrite stays.** `oak switch --clean` and `oak
+  switch -c --clean` skip the guard, so they rewrite everything, as `oak pull
+  --force` does. So does a move whose guard snapshot isn't stored locally,
+  and one whose diff reaches a tree missing locally: under a directory the
+  target drops, the diff needs HEAD's tree to list the files to remove, while
+  the rewrite needs only the target's data, as it always has.
+- **Withheld content is unchanged.** Restricted and declared-lost files in
+  the diff are skipped with the same warnings, and a lost one is still
+  removed from disk. Unlike the rewrite, the diff move checks every blob it
+  writes before the first write even when some are withheld, so it can't stop
+  halfway.
+- **Hydration and ordering.** `oak switch` fetches from the remote only the
+  blobs the move writes. In-place `oak split` and `oak branch --from` still
+  plan the move and check its blobs before any ref or branch row moves; the
+  check now covers only the files the move writes. Because the diff trusts
+  the dirty check, `oak switch` and `oak branch --from` now hold the workdir
+  lock from the check on. `oak split` can't (its plan editor runs in
+  between), so it re-reads the snapshot under the lock and rewrites the
+  whole tree if the branch moved meanwhile.
+- **Untracked content the guard doesn't see now survives.** That is empty
+  directories and non-regular files such as sockets and FIFOs: the scan
+  skips them, so the guard passes, and the old rewrite's sweep deleted them.
+  A regular untracked file never reaches the move, because the guard refuses
+  it (`oak switch -c` carries the tree instead of materializing). Git's
+  checkout leaves untracked empty directories alone too, and nothing relied
+  on the sweep. `--clean` still sweeps.
+
+Not changed:
+
+- **Case-only renames on a case-insensitive filesystem** (the macOS
+  default) lose the file under the diff and the old rewrite alike, and in
+  `oak pull` and `oak merge`, which share the materializer: the file on disk
+  keeps its old-case name, which then reads as untracked (rewrite) or matches
+  the dropped path (diff), and is deleted. A pre-existing materializer bug.
+- **`oak switch NAME` for a branch that isn't local yet** first pulls it with
+  no old head to diff from, which writes every file of the fetched head into
+  the working tree. The move after it is exact, but that path is still
+  O(files).
+
 ## Caveats
 
 - These are synthetic repos, and the shape matters. Per-file costs scale with
@@ -497,3 +568,9 @@ bench is two `cargo` examples, `ffbench.rs` and `scanbench.rs`, in
 with a README and the raw output. Copy them into `cli/examples/` of each
 checkout being compared and build with
 `cargo build --release -p oakvcs-cli --example ffbench`.
+
+The [branch move](#branch-moves-switch-split-branch---from) bench is one
+example, `movebench.rs`, in
+`~/Library/Application Support/Claude/side-session-notes/local_c6cd07e7-bc71-4a05-a962-36ddc2f08874/move-bench/`,
+with its raw output. Build it the same way and run `movebench <N>
+<scratch-dir> [runs]`; both builds can share one scratch repo.

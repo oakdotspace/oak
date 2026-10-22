@@ -51,11 +51,18 @@ pub fn new_branch(
 
     // Refuse to clobber uncommitted work when we'd be rewriting the tree. The
     // clean check proves a clean tree by tree hash, without flattening HEAD.
-    if seed_hash.is_some()
-        && !super::commit::worktree_is_clean_without_storing_blobs(repo.as_ref(), root)?
-    {
-        return Err(OakError::UncommittedChanges);
-    }
+    // The workdir lock is held from the check through the move, so no other
+    // Oak writer moves the tree in between.
+    let lock = match seed_hash {
+        Some(_) => {
+            let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+            if !super::commit::worktree_is_clean_without_storing_blobs(repo.as_ref(), root)? {
+                return Err(OakError::UncommittedChanges);
+            }
+            Some(lock)
+        }
+        None => None,
+    };
 
     // Flat branching model: every branch is parented onto the trunk
     // (`main`), never onto another feature branch. We no longer inherit the
@@ -75,18 +82,26 @@ pub fn new_branch(
     }
     let parent = Some(oak_core::DEFAULT_BRANCH.to_string());
 
-    // Load the seed's snapshot and check its blobs before the branch row is
-    // stored, so a missing blob leaves no half-created branch behind.
-    let seed_manifest = match &seed_hash {
+    // Plan the move to the seed's snapshot and check its blobs before the
+    // branch row is stored, so a missing blob leaves no half-created branch
+    // behind. The clean tree holds HEAD's snapshot, so the move writes only
+    // what differs from it.
+    let seed_move = match &seed_hash {
         Some(hash) => {
             let commit = repo
                 .get_commit(hash)?
                 .ok_or_else(|| OakError::CommitNotFound(hash.to_string()))?;
-            let manifest = repo
-                .get_manifest(&commit.manifest_hash)?
-                .unwrap_or_else(oak_core::Manifest::empty);
-            super::switch::require_working_dir_blobs(repo.as_ref(), &manifest)?;
-            Some(manifest)
+            // A seed whose snapshot isn't stored locally materializes as
+            // empty, as it always has.
+            let seed_root = if repo.has_tree(&commit.manifest_hash)? {
+                commit.manifest_hash
+            } else {
+                oak_core::Tree::empty_hash()
+            };
+            let holds = super::switch::WorktreeHolds::after_clean_guard(repo.as_ref())?;
+            let move_plan = super::switch::WorkingDirMove::plan(repo.as_ref(), &holds, &seed_root)?;
+            move_plan.require_blobs(repo.as_ref())?;
+            Some(move_plan)
         }
         None => None,
     };
@@ -101,9 +116,8 @@ pub fn new_branch(
         repo.edit_branch_description(name, description)?;
     }
 
-    if let (Some(hash), Some(manifest)) = (&seed_hash, &seed_manifest) {
-        let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
-        super::switch::update_working_dir(&lock, root, repo.as_ref(), manifest)?;
+    if let (Some(hash), Some(move_plan), Some(lock)) = (&seed_hash, &seed_move, &lock) {
+        move_plan.apply(lock, root, repo.as_ref())?;
         repo.set_branch_head(name, hash)?;
         repo.set_head(hash)?;
     }

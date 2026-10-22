@@ -339,19 +339,21 @@ impl WorktreeDiff {
         work_tree: &Path,
         repo: &dyn Repository,
     ) -> Result<()> {
-        self.apply_with(lock, work_tree, repo, MissingBlobs::Error)
+        self.apply_with(lock, work_tree, repo, MissingBlobs::Error, None)
             .map(|_| ())
     }
 
     /// [`Self::apply`] with an explicit missing-blob policy: with
     /// [`MissingBlobs::Skip`], files whose blob isn't local are left out and
-    /// listed in the report.
+    /// listed in the report, and those in `remove_missing_paths` are also
+    /// removed from disk (see [`ApplyOpts::remove_missing_paths`]).
     pub(crate) fn apply_with(
         &self,
         lock: &WorkdirLock,
         work_tree: &Path,
         repo: &dyn Repository,
         missing_blobs: MissingBlobs,
+        remove_missing_paths: Option<&HashSet<String>>,
     ) -> Result<ApplyReport> {
         if self.target.entries.is_empty() && self.dropped.entries.is_empty() {
             return Ok(ApplyReport::default());
@@ -360,12 +362,14 @@ impl WorktreeDiff {
             Removed::Delete => ApplyOpts {
                 delete: DeleteScope::TrackedRemoved { old: &self.dropped },
                 missing_blobs,
+                remove_missing_paths,
                 clean_empty_dirs: true,
                 ..ApplyOpts::default()
             },
             Removed::Keep => ApplyOpts {
                 delete: DeleteScope::Nothing,
                 missing_blobs,
+                remove_missing_paths,
                 clean_empty_dirs: false,
                 ..ApplyOpts::default()
             },
