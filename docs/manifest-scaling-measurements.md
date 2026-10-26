@@ -526,6 +526,25 @@ empties. What remains is the guard's walk.
   it (`oak switch -c` carries the tree instead of materializing). Git's
   checkout leaves untracked empty directories alone too, and nothing relied
   on the sweep. `--clean` still sweeps.
+- **A branch that isn't local yet.** `oak switch NAME` pulls it first, and
+  that pull had no old head to diff from, so it wrote every file of the
+  fetched head into the working tree (after a second dirty guard) before the
+  move ran. The pull now only fetches (`PullWorktreeMode::DeferToSwitch`):
+  it stores the objects and publishes the branch's row and head, and leaves
+  the working tree, HEAD and the current branch to the move, which writes
+  only what differs from the snapshot the switch's guard proved. Two fixes
+  fall out: a branch the remote already merged is refused before anything
+  moves (the pull used to leave its snapshot in the working tree and HEAD at
+  its head), and `oak switch NAME --clean` over uncommitted work no longer
+  stops at the pull's dirty guard, which surfaced as "not a branch". The pull
+  itself still asks for the branch's whole history (it has no `since`), so
+  its response and staging grow with the branch's trees and blob
+  descriptors; only the working-tree write is gone. At 100k files, against
+  a loopback `oak serve` with the branch one file away from the checkout,
+  the whole command went from 17.0–19.5 s to 10.7–11.9 s (3 runs each).
+  The server answers in 0.85 s (35 MB), and most of the rest is the pull's
+  blob ingest (`fetch_and_store_blobs_with_stats`) checking 100k
+  descriptors for blobs already stored.
 
 Not changed:
 
@@ -534,10 +553,6 @@ Not changed:
   `oak pull` and `oak merge`, which share the materializer: the file on disk
   keeps its old-case name, which then reads as untracked (rewrite) or matches
   the dropped path (diff), and is deleted. A pre-existing materializer bug.
-- **`oak switch NAME` for a branch that isn't local yet** first pulls it with
-  no old head to diff from, which writes every file of the fetched head into
-  the working tree. The move after it is exact, but that path is still
-  O(files).
 
 ## Caveats
 

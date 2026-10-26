@@ -11,15 +11,17 @@
 //!   left alone (the whole-tree rewrite swept it away);
 //! - files whose content was withheld (restricted) or declared lost are
 //!   skipped with a warning, as the whole-tree rewrite skips them;
-//! - `oak switch` fetches from the remote only the blobs the move writes.
+//! - `oak switch` fetches from the remote only the blobs the move writes;
+//!   for a branch only the remote has, the pull just fetches, and the same
+//!   move writes the tree (the pull used to write every file first).
 
 use std::fs;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
 use oak_cli::commands::switch::WorktreePolicy;
-use oak_core::{FileMode, Hash, ManifestEntry, MetadataKey};
+use oak_core::{Commit, FileMode, Hash, ManifestEntry, MetadataKey};
 use oak_core::{Repository, SqliteRepository};
 use serde_json::json;
 use tempfile::TempDir;
@@ -522,5 +524,201 @@ fn switch_fetches_only_the_blobs_the_move_writes() {
 
     assert_eq!(fx.read("d2/f0.txt"), "other\n");
     fx.assert_untouched(&d5);
+    rt.block_on(server.verify());
+}
+
+/// A branch only the remote has: one commit on `main` that edits `d2/f0.txt`
+/// to `"<name>\n"`, adds `d2/new.txt` and deletes `d3/f1.txt`. Its trees
+/// are stored locally, like the ones it shares with local snapshots (the
+/// response ships none); its commit, its row and the edited file's blob
+/// (returned, for the response to ship) are not.
+fn remote_branch(fx: &Fixture, name: &str) -> (Commit, Vec<u8>) {
+    let repo = fx.repo();
+    let content = format!("{name}\n").into_bytes();
+    let entries = without(
+        &with(
+            &with(
+                &fx.base_entries,
+                "d2/f0.txt",
+                &oak_core::hash_bytes(&content),
+            ),
+            "d2/new.txt",
+            &blob(&repo, "new\n"),
+        ),
+        "d3/f1.txt",
+    );
+    let head = Commit::with_timestamp(
+        name.to_string(),
+        Some(fx.base.clone()),
+        None,
+        repo.put_manifest(entries).unwrap(),
+        "peer".to_string(),
+        None,
+        Vec::new(),
+        chrono::DateTime::from_timestamp(1_700_000_500, 0).unwrap(),
+    )
+    .unwrap();
+    (head, content)
+}
+
+/// Answer one pull of branch `name` (`status` "open" or "closed") with its
+/// one commit `head`, shipping `content`'s blob through the chunk endpoint.
+fn serve_remote_branch(
+    rt: &tokio::runtime::Runtime,
+    fx: &Fixture,
+    name: &str,
+    status: &str,
+    head: &Commit,
+    content: &[u8],
+) -> MockServer {
+    let blob = oak_core::hash_bytes(content);
+    let branch = json!({
+        "name": name,
+        "description": null,
+        "parent_branch": "main",
+        "status": status,
+        "created_at": "2026-01-01T00:00:00Z",
+    });
+    let pull = json!({
+        "head": head.hash.as_str(),
+        "branch": branch,
+        "branches": [branch],
+        "commits": [{
+            "hash": head.hash.as_str(),
+            "branch_name": name,
+            "parent_hash": fx.base.as_str(),
+            "manifest_hash": head.manifest_hash.as_str(),
+            "author": head.author,
+            "timestamp": head.timestamp.to_rfc3339(),
+            "files": [],
+        }],
+        "blobs": [{
+            "hash": blob.as_str(),
+            "content": [],
+            "size": content.len(),
+            "chunks": [{ "hash": blob.as_str(), "offset": 0, "size": content.len() }],
+        }],
+        "trees": [],
+    });
+    let chunks = json!({ "chunks": [{ "hash": blob.as_str(), "content": content }] });
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/testowner/demo/pull"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pull))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/testowner/demo/chunks/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chunks))
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    });
+    fx.repo()
+        .set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    server
+}
+
+/// `oak switch NAME` for a branch only the remote has: the pull only fetches,
+/// and the switch's move writes what differs from HEAD's snapshot. The
+/// untouched directories' tree and blobs are missing locally and never read
+/// (the pull used to write every file of the fetched head first, which
+/// needed them all), and a file both snapshots share is left as it was.
+#[test]
+fn switch_to_a_remote_branch_writes_only_what_differs_from_head() {
+    let fx = Fixture::new();
+    let (head, content) = remote_branch(&fx, "remote");
+    let d5 = fx.forget_untouched();
+    let shared = fs::metadata(fx.dir().join("d0/f0.txt")).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = serve_remote_branch(&rt, &fx, "remote", "open", &head, &content);
+
+    oak_cli::commands::switch::run(fx.dir(), Some("remote"), false).unwrap();
+
+    let repo = fx.repo();
+    assert_eq!(fx.current_branch().as_deref(), Some("remote"));
+    assert_eq!(
+        repo.get_branch_head("remote").unwrap(),
+        Some(head.hash.clone())
+    );
+    assert_eq!(repo.get_head().unwrap(), Some(head.hash.clone()));
+    assert_eq!(fx.read("d2/f0.txt"), "remote\n");
+    assert_eq!(fx.read("d2/new.txt"), "new\n");
+    assert!(!fx.exists("d3/f1.txt"));
+    assert_eq!(fx.read("d1/f0.txt"), "d1f0\n");
+    assert!(!fx.exists("legacy"), "the emptied directory is pruned");
+    fx.assert_untouched(&d5);
+    let after = fs::metadata(fx.dir().join("d0/f0.txt")).unwrap();
+    assert_eq!(
+        (after.ino(), after.mtime(), after.mtime_nsec()),
+        (shared.ino(), shared.mtime(), shared.mtime_nsec()),
+        "a file both snapshots share isn't rewritten"
+    );
+    assert!(
+        oak_cli::commands::commit::worktree_is_clean_without_storing_blobs(&repo, fx.dir())
+            .unwrap()
+    );
+    rt.block_on(server.verify());
+}
+
+/// A branch the remote already merged is refused before anything moves. The
+/// pull used to write its snapshot into the working tree and point HEAD at
+/// it first, leaving both there after the refusal.
+#[test]
+fn switch_to_a_branch_merged_on_the_remote_leaves_the_checkout_alone() {
+    let fx = Fixture::new();
+    let (head, content) = remote_branch(&fx, "merged");
+    let before = fx.repo().get_head().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = serve_remote_branch(&rt, &fx, "merged", "closed", &head, &content);
+
+    let err = oak_cli::commands::switch::run(fx.dir(), Some("merged"), false).unwrap_err();
+    assert!(err.to_string().contains("already merged"), "got: {err}");
+
+    let repo = fx.repo();
+    assert!(repo.get_branch("merged").unwrap().is_none());
+    assert_eq!(fx.current_branch().as_deref(), Some("feature"));
+    assert_eq!(repo.get_head().unwrap(), before);
+    assert_eq!(fx.read("d2/f0.txt"), "d2f0\n");
+    assert!(!fx.exists("d2/new.txt"));
+    assert_eq!(fx.read("d3/f1.txt"), "d3f1\n");
+    assert!(
+        oak_cli::commands::commit::worktree_is_clean_without_storing_blobs(&repo, fx.dir())
+            .unwrap()
+    );
+    rt.block_on(server.verify());
+}
+
+/// `oak switch NAME --clean` over uncommitted work, for a branch only the
+/// remote has, discards the work with the switch's whole-tree rewrite. The
+/// pull's own dirty guard used to refuse first, and the switch then reported
+/// the branch missing.
+#[test]
+fn switch_clean_to_a_remote_branch_discards_uncommitted_work() {
+    let fx = Fixture::new();
+    let (head, content) = remote_branch(&fx, "remote");
+    fs::write(fx.dir().join("d0/f0.txt"), "uncommitted\n").unwrap();
+    fs::write(fx.dir().join("notes.txt"), "untracked\n").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = serve_remote_branch(&rt, &fx, "remote", "open", &head, &content);
+
+    oak_cli::commands::switch::run_with_policy(
+        fx.dir(),
+        Some("remote"),
+        false,
+        WorktreePolicy::Discard,
+    )
+    .unwrap();
+
+    assert_eq!(fx.current_branch().as_deref(), Some("remote"));
+    assert_eq!(fx.repo().get_head().unwrap(), Some(head.hash.clone()));
+    assert_eq!(fx.read("d0/f0.txt"), "d0f0\n");
+    assert!(!fx.exists("notes.txt"));
+    assert_eq!(fx.read("d2/f0.txt"), "remote\n");
+    assert!(!fx.exists("legacy"));
     rt.block_on(server.verify());
 }

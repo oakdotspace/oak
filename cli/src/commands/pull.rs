@@ -2208,7 +2208,9 @@ fn publish_pull_refs_at_generation(
     known_lost_hashes: &[String],
     last_rename_id: i64,
     observed_generation: i64,
+    worktree_mode: PullWorktreeMode,
 ) -> Result<PullRefPublication> {
+    let checkout = worktree_mode.publishes_checkout();
     repo.set_foreign_keys(false)?;
     let _fk_guard = super::FkGuard { repo };
     let txn = PublishTxn::begin(repo)?;
@@ -2232,7 +2234,7 @@ fn publish_pull_refs_at_generation(
         reconciled.insert(br_data.name.as_str());
 
         // Set as current if we don't have one.
-        if repo.get_current_branch_name()?.is_none() {
+        if checkout && repo.get_current_branch_name()?.is_none() {
             repo.set_current_branch(&br_data.name)?;
         }
     }
@@ -2264,7 +2266,7 @@ fn publish_pull_refs_at_generation(
     }
 
     // Set current branch from branches vec if not already set.
-    if pull_resp.branch.is_none() && repo.get_current_branch_name()?.is_none() {
+    if checkout && pull_resp.branch.is_none() && repo.get_current_branch_name()?.is_none() {
         if let Some(br_data) = pull_resp.branches.first() {
             repo.set_current_branch(&br_data.name)?;
         }
@@ -2331,7 +2333,7 @@ fn publish_pull_refs_at_generation(
         }
     }
 
-    if let Some(head) = new_head {
+    if let Some(head) = new_head.filter(|_| checkout) {
         ensure_commit_present(repo, head, "HEAD")?;
         repo.set_head(head)?;
     }
@@ -2387,6 +2389,19 @@ pub(crate) enum PullWorktreeMode {
     /// A guarded clone owns the empty destination and will materialize the
     /// selected head once after this fetch publishes its local object graph.
     DeferToClone,
+    /// `oak switch NAME` fetches a branch that isn't checked out. Publish
+    /// its objects, rows and head only: the working tree still holds the
+    /// checked-out snapshot, so HEAD and the current branch stay on it, and
+    /// the switch moves the tree (by diff from that snapshot) and then both.
+    DeferToSwitch,
+}
+
+impl PullWorktreeMode {
+    /// Whether publication may point HEAD (and, when none is set, the current
+    /// branch) at the pulled branch.
+    fn publishes_checkout(self) -> bool {
+        !matches!(self, Self::DeferToSwitch)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2614,6 +2629,7 @@ pub(crate) async fn pull_async_with_stats(
             &known_lost_hashes,
             last_rename_id,
             observed_generation,
+            worktree_mode,
         )?;
         acquisition.branch_description = published.branch_description;
         if emit_human_output && published.renames_applied > 0 {
@@ -2721,6 +2737,9 @@ pub(crate) async fn pull_async_with_stats(
     // A legacy selected-branch clone has an empty, guarded destination. Its
     // caller performs the one final materialization after selecting the exact
     // local branch head, so applying here would rewrite the entire tree twice.
+    // `oak switch` likewise moves the tree itself, by diff from the snapshot
+    // it holds; applying here (with no local head to diff from) would write
+    // every file of the fetched head first.
     if worktree_mode == PullWorktreeMode::Apply {
         if let Some(ref head) = new_head {
             let rewrite = if force {
@@ -2753,6 +2772,7 @@ pub(crate) async fn pull_async_with_stats(
         &known_lost_hashes,
         last_rename_id,
         observed_generation,
+        worktree_mode,
     )?;
     acquisition.branch_description = published.branch_description;
     if emit_human_output && published.renames_applied > 0 {
@@ -3325,6 +3345,7 @@ mod pull_ingest_publish_tests {
             known_lost,
             rename_id,
             repo.description_generation()?,
+            super::PullWorktreeMode::Apply,
         )
     }
 
@@ -3450,6 +3471,7 @@ mod pull_ingest_publish_tests {
             &[],
             0,
             observed,
+            super::PullWorktreeMode::Apply,
         );
         let captured = crate::output::end_capture();
         result.unwrap();

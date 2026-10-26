@@ -317,6 +317,14 @@ fn ensure_manifest_blobs_available(
 /// materializes the local row + head so the normal switch path can take
 /// over.
 ///
+/// The pull only fetches: it leaves the working tree, HEAD and the current
+/// branch alone, and the switch's own move then writes just the files that
+/// differ from the snapshot the dirty guard proved (the pull has no local
+/// head to diff from, so applying it would write every file of the fetched
+/// head). With no local head the pull sends no `since`, so it can't reach
+/// the 409 / divergence re-parent paths, which act only on the checked-out
+/// branch anyway.
+///
 /// Returns false when there's no remote to ask or the remote doesn't know
 /// the branch — including network failures, which degrade to a warning so
 /// the caller can fall through to its create-or-error path. Errors only
@@ -344,7 +352,7 @@ fn fetch_remote_branch(
     output::info(&format!("Fetching branch '{name}' from {remote}…"));
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
-    match rt.block_on(super::pull::pull_async(
+    match rt.block_on(super::pull::pull_async_with_stats(
         lock,
         &repo,
         &remote,
@@ -354,8 +362,10 @@ fn fetch_remote_branch(
         false,
         &ctx.work_tree,
         api_key.as_deref(),
+        true,
+        super::pull::PullWorktreeMode::DeferToSwitch,
     )) {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(OakError::RemoteRepoNotFound(_)) => return Ok(false),
         Err(e) => {
             output::warning(&format!("Could not check the remote for '{name}': {e}"));
