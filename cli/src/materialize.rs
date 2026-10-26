@@ -8,7 +8,7 @@
 //! behavior differences between callers are expressed as [`ApplyOpts`], not
 //! forks.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 #[cfg(unix)]
@@ -16,7 +16,7 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oak_core::{FileMode, IgnorePatterns, Manifest, OakError, Repository, Result};
+use oak_core::{FileMode, IgnorePatterns, Manifest, ManifestEntry, OakError, Repository, Result};
 
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
@@ -83,7 +83,9 @@ pub struct ApplyReport {
     pub skipped: Vec<String>,
     /// Non-UTF-8 paths left in place during untracked deletion.
     pub skipped_non_utf8_deletions: Vec<String>,
-    /// Paths deleted from the working tree.
+    /// Paths deleted from the working tree, including the old spelling of a
+    /// case-only rename on a case-insensitive filesystem (renamed, not
+    /// deleted, since it is the target's file).
     pub deleted: Vec<String>,
 }
 
@@ -217,6 +219,7 @@ pub fn apply_manifest(
         }
     }
 
+    let mut case_renames = CaseRenames::new(target);
     match opts.delete {
         DeleteScope::Untracked => {
             activity.set_message("Removing files no longer tracked...");
@@ -226,9 +229,10 @@ pub fn apply_manifest(
                 &ignore,
                 &target_paths,
                 &matches,
-                &mut report.skipped_non_utf8_deletions,
-                &mut report.deleted,
+                &mut case_renames,
+                &mut report,
             )?;
+            case_renames.respell(root, &mut cache_upserts);
             if opts.clean_empty_dirs {
                 activity.set_message("Pruning empty directories...");
                 clean_empty_dirs(root, &ignore)?;
@@ -243,8 +247,13 @@ pub fn apply_manifest(
                 let file_path = root.join(&entry.path);
                 match fs::symlink_metadata(&file_path) {
                     // lstat: delete the file or symlink itself, never what a
-                    // symlink points at.
-                    Ok(md) if !md.is_dir() => fs::remove_file(&file_path)?,
+                    // symlink points at — unless it is a target file under
+                    // another case spelling.
+                    Ok(md) if !md.is_dir() => {
+                        if !case_renames.claims(root, &entry.path) {
+                            fs::remove_file(&file_path)?;
+                        }
+                    }
                     // Replaced by a real directory, or already gone — leave
                     // it for the next scan to report.
                     _ => {}
@@ -253,6 +262,7 @@ pub fn apply_manifest(
                 // described no longer exists at this path.
                 report.deleted.push(entry.path.clone());
             }
+            case_renames.respell(root, &mut cache_upserts);
             if opts.clean_empty_dirs {
                 activity.set_message("Pruning empty directories...");
                 prune_emptied_dirs(root, &ignore, &report.deleted)?;
@@ -604,15 +614,16 @@ fn temp_sibling(path: &Path) -> Result<PathBuf> {
 }
 
 /// Delete files not in the manifest (and matching the caller's filter),
-/// recording what was removed.
+/// recording what was removed. A file that is a target path under another
+/// case spelling is left for [`CaseRenames::respell`].
 fn delete_untracked(
     dir: &Path,
     root: &Path,
     ignore: &IgnorePatterns,
     target_paths: &HashSet<&str>,
     matches: &dyn Fn(&str) -> bool,
-    skipped_non_utf8: &mut Vec<String>,
-    deleted: &mut Vec<String>,
+    case_renames: &mut CaseRenames<'_>,
+    report: &mut ApplyReport,
 ) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -635,7 +646,7 @@ fn delete_untracked(
             output::warning(&format!(
                 "leaving non-UTF-8 path '{display}' while removing untracked files"
             ));
-            skipped_non_utf8.push(display);
+            report.skipped_non_utf8_deletions.push(display);
             continue;
         };
         if is_real_dir {
@@ -645,17 +656,205 @@ fn delete_untracked(
                 ignore,
                 target_paths,
                 matches,
-                skipped_non_utf8,
-                deleted,
+                case_renames,
+                report,
             )?;
         } else {
             if !target_paths.contains(rel_str) && matches(rel_str) {
-                fs::remove_file(&path)?;
-                deleted.push(rel_str.to_string());
+                if !case_renames.claims(root, rel_str) {
+                    fs::remove_file(&path)?;
+                }
+                report.deleted.push(rel_str.to_string());
             }
         }
     }
     Ok(())
+}
+
+/// Case-only renames between the working tree and the target.
+///
+/// On a case-insensitive filesystem (the macOS default) `Case.txt` and
+/// `case.txt` name one directory entry. Writing the target's `case.txt` lands
+/// in the existing `Case.txt` and keeps that spelling (rename(2) onto an
+/// alias doesn't change its name), and `create_dir_all("dir")` reuses `Dir/`,
+/// so deleting the spelling the target dropped would delete the file the
+/// target just wrote. Before a deletion, [`Self::claims`] checks whether the
+/// path is the very entry a target path differing only in case resolves to;
+/// such a path is kept and [`Self::respell`] renames it, and any parent
+/// directory spelled differently, to the target's spelling. On a
+/// case-sensitive filesystem the two spellings are separate files and the
+/// dropped one is deleted as before. `oak merge --continue` and `oak pull
+/// --continue`, which delete a conflicted merge's dropped paths themselves,
+/// use it the same way through [`Self::rename_kept`].
+pub(crate) struct CaseRenames<'a> {
+    target: &'a Manifest,
+    /// Target entries by lowercased path, built for the first deletion.
+    by_folded: Option<HashMap<String, Vec<&'a ManifestEntry>>>,
+    /// Dropped paths kept, with the target entry each one is.
+    kept: Vec<(String, &'a ManifestEntry)>,
+}
+
+impl<'a> CaseRenames<'a> {
+    pub(crate) fn new(target: &'a Manifest) -> Self {
+        CaseRenames {
+            target,
+            by_folded: None,
+            kept: Vec::new(),
+        }
+    }
+
+    /// Whether the non-directory at `path`, a path the target doesn't track,
+    /// is a target file spelled differently. If so it must not be deleted;
+    /// it is remembered for [`Self::respell`] or [`Self::rename_kept`].
+    pub(crate) fn claims(&mut self, root: &Path, path: &str) -> bool {
+        let target = self.target;
+        let by_folded = self.by_folded.get_or_insert_with(|| {
+            let mut by_folded: HashMap<String, Vec<&ManifestEntry>> = HashMap::new();
+            for entry in &target.entries {
+                by_folded
+                    .entry(entry.path.to_lowercase())
+                    .or_default()
+                    .push(entry);
+            }
+            by_folded
+        });
+        let Some(candidates) = by_folded.get(&path.to_lowercase()) else {
+            return false;
+        };
+        let on_disk = root.join(path);
+        let Some(entry) = candidates
+            .iter()
+            .copied()
+            .find(|entry| entry.path != path && same_file_entry(&on_disk, &root.join(&entry.path)))
+        else {
+            return false;
+        };
+        self.kept.push((path.to_string(), entry));
+        true
+    }
+
+    /// Rename every kept path to its target spelling, then re-stat the
+    /// stat-cache rows the write loop recorded for those files: a rename
+    /// changes ctime.
+    fn respell(self, root: &Path, cache_upserts: &mut [(String, oak_core::StatCacheEntry)]) {
+        let renamed: HashSet<&str> = self
+            .rename_kept(root)
+            .into_iter()
+            .map(|(_, to)| to)
+            .collect();
+        if renamed.is_empty() {
+            return;
+        }
+        for (path, row) in cache_upserts.iter_mut() {
+            if !renamed.contains(path.as_str()) {
+                continue;
+            }
+            if let Some((_, fresh)) = crate::commands::commit::stat_cache_upsert(
+                path,
+                &root.join(path.as_str()),
+                &row.blob_hash,
+            ) {
+                *row = fresh;
+            }
+        }
+    }
+
+    /// Rename every kept path to its target spelling, returning `(kept path,
+    /// target path)` for each one renamed. A failed rename only warns — the
+    /// content is already right, under the old spelling, which the next
+    /// status reports.
+    pub(crate) fn rename_kept(self, root: &Path) -> Vec<(String, &'a str)> {
+        let mut renamed_dirs = HashSet::new();
+        let mut renamed = Vec::new();
+        for (from, entry) in self.kept {
+            match respell_path(root, &from, &entry.path, &mut renamed_dirs) {
+                Ok(()) => renamed.push((from, entry.path.as_str())),
+                Err(error) => output::warning(&format!(
+                    "could not rename '{from}' to '{}': {error}",
+                    entry.path
+                )),
+            }
+        }
+        renamed
+    }
+}
+
+/// Rename `from` to `to`, two spellings of one entry under `root`, one
+/// component at a time so parent directories spelled differently follow.
+/// A component is renamed only when both spellings resolve to the same
+/// directory (or, for the last, the same file); anything else — a symlink,
+/// two distinct directories — ends the walk. `renamed_dirs` holds the target
+/// directory prefixes already renamed by an earlier path.
+fn respell_path(
+    root: &Path,
+    from: &str,
+    to: &str,
+    renamed_dirs: &mut HashSet<String>,
+) -> std::io::Result<()> {
+    let from_parts: Vec<&str> = from.split('/').collect();
+    let to_parts: Vec<&str> = to.split('/').collect();
+    if from_parts.len() != to_parts.len() {
+        return Ok(());
+    }
+    let last = to_parts.len() - 1;
+    let mut dir = root.to_path_buf();
+    for (i, (old, new)) in from_parts.iter().zip(&to_parts).enumerate() {
+        let wanted = dir.join(new);
+        if old != new {
+            let prefix = to_parts[..=i].join("/");
+            if !renamed_dirs.contains(&prefix) {
+                let current = dir.join(old);
+                let same = if i == last {
+                    same_file_entry(&current, &wanted)
+                } else {
+                    same_directory(&current, &wanted)
+                };
+                if !same {
+                    return Ok(());
+                }
+                fs::rename(&current, &wanted)?;
+                if i != last {
+                    renamed_dirs.insert(prefix);
+                }
+            }
+        }
+        dir = wanted;
+    }
+    Ok(())
+}
+
+/// Whether `a` and `b` are one directory entry: the same non-directory inode
+/// (lstat, so a symlink is compared as itself) with a single link, so two
+/// names reaching it are spellings of one name, not hard links.
+#[cfg(unix)]
+fn same_file_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => !a.is_dir() && a.dev() == b.dev() && a.ino() == b.ino() && a.nlink() == 1,
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b` are the same real directory (lstat: a symlink to one
+/// is not). Directories can't be hard-linked, so one inode is one entry.
+#[cfg(unix)]
+fn same_directory(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => a.is_dir() && a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+// No stable inode identity in std off unix: keep deleting dropped paths.
+#[cfg(not(unix))]
+fn same_file_entry(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+fn same_directory(_a: &Path, _b: &Path) -> bool {
+    false
 }
 
 /// Remove empty directories (except ignored ones like .oak)
@@ -1070,6 +1269,120 @@ mod tests {
             fs::read(temp.path().join("tracked/scratch.txt")).unwrap(),
             b"keep me"
         );
+    }
+
+    /// Every file and directory under `root` except `.oak`, sorted, with
+    /// directories suffixed `/`: the spelling actually on disk.
+    fn on_disk(root: &Path) -> Vec<String> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                if rel == ".oak" {
+                    continue;
+                }
+                if fs::symlink_metadata(&path).unwrap().is_dir() {
+                    out.push(format!("{rel}/"));
+                    walk(&path, root, out);
+                } else {
+                    out.push(rel);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A tree holding `Case.txt`, `Same.txt` and `Dir/in.txt`, and a target
+    /// that renames all three by case alone: `case.txt` with new content,
+    /// `same.txt` and `dir/in.txt` unchanged.
+    fn case_rename_fixture() -> (TempDir, SqliteRepository, WorkdirLock, Manifest, Manifest) {
+        let temp = TempDir::new().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        fs::create_dir(&oak_dir).unwrap();
+        let lock = WorkdirLock::acquire(&oak_dir).unwrap();
+        let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+        let entries = |files: [(&str, &[u8]); 3]| {
+            Manifest::new(
+                files
+                    .into_iter()
+                    .map(|(path, content)| ManifestEntry {
+                        path: path.to_string(),
+                        blob_hash: repo.put_blob(content.to_vec()).unwrap(),
+                        mode: FileMode::Regular,
+                    })
+                    .collect(),
+            )
+        };
+        let old = entries([
+            ("Case.txt", b"x\n"),
+            ("Same.txt", b"s\n"),
+            ("Dir/in.txt", b"i\n"),
+        ]);
+        let target = entries([
+            ("case.txt", b"y\n"),
+            ("same.txt", b"s\n"),
+            ("dir/in.txt", b"i\n"),
+        ]);
+        apply_manifest(&lock, temp.path(), &repo, &old, ApplyOpts::default()).unwrap();
+        (temp, repo, lock, old, target)
+    }
+
+    /// A case-only rename leaves the target's files on disk under the
+    /// target's spelling, whether the move rewrites the whole tree or deletes
+    /// only the dropped paths. On a case-insensitive filesystem (the macOS
+    /// default) the old and new spellings are one directory entry, so this is
+    /// a rename, not a write plus a deletion; on a case-sensitive one they are
+    /// two files and the dropped one is deleted. The end state is the same.
+    #[test]
+    fn apply_manifest_keeps_case_only_renames() {
+        for tracked_removed in [false, true] {
+            let (temp, repo, lock, old, target) = case_rename_fixture();
+            let root = temp.path();
+            let delete = if tracked_removed {
+                DeleteScope::TrackedRemoved { old: &old }
+            } else {
+                DeleteScope::Untracked
+            };
+            let opts = ApplyOpts {
+                delete,
+                ..ApplyOpts::default()
+            };
+            apply_manifest(&lock, root, &repo, &target, opts).unwrap();
+
+            assert_eq!(
+                on_disk(root),
+                ["case.txt", "dir/", "dir/in.txt", "same.txt"],
+                "tracked_removed: {tracked_removed}"
+            );
+            assert_eq!(fs::read(root.join("case.txt")).unwrap(), b"y\n");
+            assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"s\n");
+            assert_eq!(fs::read(root.join("dir/in.txt")).unwrap(), b"i\n");
+            // The stat cache describes the files as they now are (a rename
+            // changes ctime), under the target's spelling only.
+            let cache = repo.load_stat_cache().unwrap();
+            let mut cached: Vec<&str> = cache.keys().map(String::as_str).collect();
+            cached.sort_unstable();
+            assert_eq!(cached, ["case.txt", "dir/in.txt", "same.txt"]);
+            for entry in &target.entries {
+                let row = &cache[&entry.path];
+                assert_eq!(row.blob_hash, entry.blob_hash);
+                let md = fs::metadata(root.join(&entry.path)).unwrap();
+                assert_eq!(
+                    (row.size, Some(row.mtime_ns), row.ctime_ns),
+                    crate::commands::commit::file_stat_for_cache(&md),
+                    "{} tracked_removed: {tracked_removed}",
+                    entry.path
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

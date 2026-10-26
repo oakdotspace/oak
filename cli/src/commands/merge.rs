@@ -3,14 +3,14 @@ use std::fs;
 use std::path::Path;
 
 use oak_core::{
-    BranchStatus, Commit, Hash, IgnorePatterns, Manifest, ManifestEntry, MergeConflict,
+    BranchStatus, Commit, FileMode, Hash, IgnorePatterns, Manifest, ManifestEntry, MergeConflict,
     MetadataKey, OakError, Result,
 };
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
 
 use super::merge_tree::{self, MergedTree};
-use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
+use crate::materialize::{apply_manifest, ApplyOpts, CaseRenames, DeleteScope};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -1398,7 +1398,7 @@ fn scope_merge_commit_to_recorded_merge(
     use std::collections::HashMap;
 
     let conflicts: HashSet<&str> = conflict_paths.iter().map(|s| s.as_str()).collect();
-    let disk: HashMap<&str, &ManifestEntry> = scanned
+    let mut disk: HashMap<&str, &ManifestEntry> = scanned
         .entries
         .iter()
         .map(|e| (e.path.as_str(), e))
@@ -1427,6 +1427,7 @@ fn scope_merge_commit_to_recorded_merge(
         .collect();
 
     let mut deleted: HashSet<String> = HashSet::new();
+    let mut case_renames = CaseRenames::new(&final_manifest);
     if let Some(bh) = branch_head {
         let branch_commit = repo
             .get_commit(bh)?
@@ -1443,31 +1444,39 @@ fn scope_merge_commit_to_recorded_merge(
             let Some(on_disk) = disk.get(entry.path.as_str()) else {
                 continue;
             };
+            let file_path = root.join(&entry.path);
+            match fs::symlink_metadata(&file_path) {
+                Ok(md) if !md.is_dir() => {}
+                _ => continue,
+            }
+            // A final file under another case spelling, whatever its
+            // content: renamed below instead.
+            if case_renames.claims(root, &entry.path) {
+                continue;
+            }
             if on_disk.blob_hash != entry.blob_hash || on_disk.mode != entry.mode {
                 continue;
             }
-            let file_path = root.join(&entry.path);
-            match fs::symlink_metadata(&file_path) {
-                Ok(md) if !md.is_dir() => fs::remove_file(&file_path)?,
-                _ => continue,
-            }
+            fs::remove_file(&file_path)?;
             deleted.insert(entry.path.clone());
         }
     }
-    if !deleted.is_empty() {
+    let (respelled, cache_upserts) = respell_dropped_paths(root, case_renames, &mut disk);
+    if !deleted.is_empty() || !respelled.is_empty() {
         let deleted_list: Vec<String> = deleted.iter().cloned().collect();
-        repo.update_stat_cache(&[], &deleted_list)?;
+        let pruned = [deleted_list.as_slice(), &respelled].concat();
+        repo.update_stat_cache(&cache_upserts, &pruned)?;
         crate::materialize::prune_emptied_dirs(root, ignore, &deleted_list)?;
     }
 
     let mut dirty = Vec::new();
-    for entry in &scanned.entries {
-        if conflicts.contains(entry.path.as_str()) || deleted.contains(&entry.path) {
+    for (&path, entry) in &disk {
+        if conflicts.contains(path) || deleted.contains(path) {
             continue;
         }
-        match merged_by_path.get(entry.path.as_str()) {
+        match merged_by_path.get(path) {
             Some(m) if m.blob_hash == entry.blob_hash && m.mode == entry.mode => {}
-            _ => dirty.push(entry.path.clone()),
+            _ => dirty.push(path.to_string()),
         }
     }
     for entry in &merged.entries {
@@ -1493,6 +1502,37 @@ fn scope_merge_commit_to_recorded_merge(
     }
 
     Ok(final_manifest)
+}
+
+/// The conflict write-out deletes nothing, so on a case-insensitive
+/// filesystem a file the merge renamed by case alone is still on disk under
+/// the branch's spelling at `--continue`. Rename the dropped paths
+/// `case_renames` claimed to the final spelling, and re-key `disk` (the scan)
+/// to match so the dirty report compares each file with the merge result
+/// under its final path. Returns the old spellings, whose stat-cache rows are
+/// stale, and fresh rows for the renamed files with their scanned content (a
+/// rename changes ctime; symlinks are never cached).
+pub(crate) fn respell_dropped_paths<'a>(
+    root: &Path,
+    case_renames: CaseRenames<'a>,
+    disk: &mut HashMap<&'a str, &ManifestEntry>,
+) -> (Vec<String>, Vec<(String, oak_core::StatCacheEntry)>) {
+    let mut respelled = Vec::new();
+    let mut cache_upserts = Vec::new();
+    for (from, to) in case_renames.rename_kept(root) {
+        if let Some(scanned) = disk.remove(from.as_str()) {
+            if scanned.mode != FileMode::Symlink {
+                cache_upserts.extend(super::commit::stat_cache_upsert(
+                    to,
+                    &root.join(to),
+                    &scanned.blob_hash,
+                ));
+            }
+            disk.insert(to, scanned);
+        }
+        respelled.push(from);
+    }
+    (respelled, cache_upserts)
 }
 
 /// Continue a merge after conflicts have been resolved

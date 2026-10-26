@@ -786,7 +786,7 @@ fn scope_sync_commit_to_merge(
     use std::collections::{HashMap, HashSet};
 
     let conflicts: HashSet<&str> = conflict_paths.iter().map(|s| s.as_str()).collect();
-    let disk: HashMap<&str, &ManifestEntry> = scanned
+    let mut disk: HashMap<&str, &ManifestEntry> = scanned
         .entries
         .iter()
         .map(|e| (e.path.as_str(), e))
@@ -819,8 +819,12 @@ fn scope_sync_commit_to_merge(
     // dropped from the merge result, and on disk unmodified. These are the
     // parent's deletions landing, not local changes — they must not show up
     // in the dirty-files report below. A dropped path with local
-    // modifications is left on disk and reported instead.
+    // modifications is left on disk and reported instead. A dropped path
+    // that is a final file under another case spelling (a case-insensitive
+    // filesystem keeps the branch's spelling through the conflict write-out)
+    // is renamed to the final spelling, whatever its content.
     let mut deleted: HashSet<String> = HashSet::new();
+    let mut case_renames = crate::materialize::CaseRenames::new(&final_manifest);
     if let Some(bh) = branch_head {
         let branch_commit = repo
             .get_commit(bh)?
@@ -841,25 +845,32 @@ fn scope_sync_commit_to_merge(
             let Some(on_disk) = disk.get(entry.path.as_str()) else {
                 continue; // already gone from disk
             };
-            if on_disk.blob_hash != entry.blob_hash || on_disk.mode != entry.mode {
-                continue; // locally modified — reported as dirty, kept
-            }
             let file_path = root.join(&entry.path);
             match fs::symlink_metadata(&file_path) {
                 // lstat: delete the file or symlink itself, never what a
                 // symlink points at; a directory here means the path was
                 // replaced — leave it for the next scan to report.
-                Ok(md) if !md.is_dir() => fs::remove_file(&file_path)?,
+                Ok(md) if !md.is_dir() => {}
                 _ => continue,
             }
+            if case_renames.claims(root, &entry.path) {
+                continue; // a final file spelled differently — renamed below
+            }
+            if on_disk.blob_hash != entry.blob_hash || on_disk.mode != entry.mode {
+                continue; // locally modified — reported as dirty, kept
+            }
+            fs::remove_file(&file_path)?;
             deleted.insert(entry.path.clone());
         }
     }
-    if !deleted.is_empty() {
+    let (respelled, cache_upserts) =
+        super::merge::respell_dropped_paths(root, case_renames, &mut disk);
+    if !deleted.is_empty() || !respelled.is_empty() {
         // The no-cache scan above seeded rows for these paths; drop them
-        // along with the files.
+        // along with the files, and re-stat the renamed ones.
         let deleted_list: Vec<String> = deleted.iter().cloned().collect();
-        repo.update_stat_cache(&[], &deleted_list)?;
+        let pruned = [deleted_list.as_slice(), &respelled].concat();
+        repo.update_stat_cache(&cache_upserts, &pruned)?;
         crate::materialize::prune_emptied_dirs(root, ignore, &deleted_list)?;
     }
 
@@ -867,13 +878,13 @@ fn scope_sync_commit_to_merge(
     // merge result (modified or brand new), or in the merge result but gone
     // from disk. All stay uncommitted.
     let mut dirty: Vec<String> = Vec::new();
-    for entry in &scanned.entries {
-        if conflicts.contains(entry.path.as_str()) || deleted.contains(&entry.path) {
+    for (&path, entry) in &disk {
+        if conflicts.contains(path) || deleted.contains(path) {
             continue;
         }
-        match merged_by_path.get(entry.path.as_str()) {
+        match merged_by_path.get(path) {
             Some(m) if m.blob_hash == entry.blob_hash && m.mode == entry.mode => {}
-            _ => dirty.push(entry.path.clone()),
+            _ => dirty.push(path.to_string()),
         }
     }
     for entry in &merged.entries {
