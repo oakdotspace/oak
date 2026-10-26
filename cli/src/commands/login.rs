@@ -12,6 +12,10 @@
 //!   The user opens it on any other device, authorizes, and the web shows
 //!   a one-time `username:token` code to paste back into this prompt.
 //!
+//! `OAK_BROWSER`, when set, names the command that opens the URL (run as
+//! `$OAK_BROWSER <url>`, split on whitespace) instead of the system opener;
+//! a command that fails counts as "no browser" and takes the manual path.
+//!
 //! There's no username/password prompt anymore — the browser owns the
 //! authentication step (password, GitHub OAuth, MFA, whatever the web
 //! supports). The CLI just trades a one-time loopback callback (or a
@@ -81,7 +85,7 @@ async fn run_browser_login(remote: &str) -> Result<(String, String)> {
     );
 
     output::info(&format!("Opening browser to authorize this device: {url}"));
-    if let Err(e) = open::that(&url) {
+    if let Err(e) = open_browser(&url) {
         // Headless box: drop the loopback listener and fall through to a
         // manual paste flow. We tear down the listener explicitly so the
         // port doesn't linger while the user is off authorizing on
@@ -106,6 +110,28 @@ async fn run_browser_login(remote: &str) -> Result<(String, String)> {
         .map_err(|e| OakError::Io(std::io::Error::other(format!("accept: {e}"))))?;
 
     handle_callback(stream, &csrf).await
+}
+
+/// Open `url` with `$OAK_BROWSER` when set, else the system default browser.
+/// Like the system opener, the command should return once it has handed the
+/// URL off; a non-zero exit is an error.
+fn open_browser(url: &str) -> std::io::Result<()> {
+    let browser = std::env::var("OAK_BROWSER").unwrap_or_default();
+    let mut words = browser.split_whitespace();
+    let Some(program) = words.next() else {
+        return open::that(url);
+    };
+    let status = std::process::Command::new(program)
+        .args(words)
+        .arg(url)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "OAK_BROWSER `{browser}` exited with {status}"
+        )))
+    }
 }
 
 /// Headless fallback: print the bare /cli-auth URL, ask the user to open

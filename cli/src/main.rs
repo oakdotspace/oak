@@ -563,9 +563,10 @@ enum Commands {
 
     /// Run a minimal self-hosted Oak server backed by SQLite.
     ///
-    /// Serves the push/pull/clone protocol from a local data directory (one
-    /// SQLite file per repo) with no organizations and no auth model. Point a
-    /// CLI at it with `oak clone http://<host>:<port>/<owner>/<name>`.
+    /// Serves clone/push/pull, merge onto main, branch and repo listings,
+    /// rename, and integrity checks from a local data directory (one SQLite
+    /// file per repo) with no organizations, accounts, or CI. Point a CLI at it
+    /// with `oak clone http://<host>:<port>/<owner>/<name>`.
     Serve {
         /// Directory to store repositories in (one `<owner>/<name>.oakdb` each)
         #[arg(short, long, default_value = "./oak-data")]
@@ -581,7 +582,9 @@ enum Commands {
         host: IpAddr,
 
         /// Optional shared bearer token required on every request. When unset,
-        /// the server is open only on loopback.
+        /// the server is open only on loopback. Clients present it per command
+        /// with OAK_API_KEY, or once via `oak login -r <url>` (pasting it in
+        /// the browser page that opens).
         #[arg(long, env = "OAK_SERVE_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
@@ -4079,7 +4082,22 @@ fn main() {
                     cwd.join(from)
                 }
             });
-            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            // `oak clone http://host:8080/acme/demo`: the URL carries both the
+            // server and the spec. An explicit `-r` must agree with it.
+            let (remote, name) = match name.as_deref().map(split_oak_repo_url).transpose()? {
+                Some(Some((url_remote, spec))) => {
+                    if remote.is_some() {
+                        let explicit = remote_arg_or_env_or_default(remote.as_deref())?;
+                        if explicit != url_remote {
+                            return Err(oak_core::OakError::InvalidArgument(format!(
+                                "--remote {explicit} conflicts with the server in the repo URL ({url_remote})"
+                            )));
+                        }
+                    }
+                    (url_remote, Some(spec))
+                }
+                _ => (remote_arg_or_env_or_default(remote.as_deref())?, name),
+            };
             // A `--path a,b --path c` flatten: split each value on commas so
             // both repeatable and comma-separated forms work.
             let sparse = oak_core::SparseCone::new(paths.iter().flat_map(|p| p.split(',')));
@@ -5148,6 +5166,52 @@ fn remote_arg_or_env_or_default(remote: Option<&str>) -> oak_core::Result<String
     Ok(remote_arg_or_env(remote)?.unwrap_or_else(|| commands::push::DEFAULT_REMOTE.to_string()))
 }
 
+/// Split a full Oak repo URL (`http://host:8080/acme/demo`, the form `oak
+/// serve` prints) into its server base and `owner/name` spec. The last two
+/// path segments are the spec; anything before them stays on the base, so a
+/// server behind a path-prefixing proxy still works. Returns `Ok(None)` for
+/// anything that isn't an http(s) URL so ordinary specs pass through.
+fn split_oak_repo_url(name: &str) -> oak_core::Result<Option<(String, String)>> {
+    let trimmed = name.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        || commands::git_clone::looks_like_git_url(trimmed)
+    {
+        return Ok(None);
+    }
+    let invalid = |why: &str| {
+        oak_core::OakError::InvalidArgument(format!(
+            "Invalid Oak repo URL: {why} (expected http(s)://HOST/ORG/REPO)"
+        ))
+    };
+    let mut url = reqwest::Url::parse(trimmed).map_err(|_| invalid("not a valid URL"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(
+            "credentials do not belong in the URL; use OAK_API_KEY or `oak login`",
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid("query strings and fragments are not allowed"));
+    }
+    let segments: Vec<String> = url
+        .path_segments()
+        .map(|segments| {
+            segments
+                .filter(|segment| !segment.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let [prefix @ .., owner, repo] = segments.as_slice() else {
+        return Err(invalid("the path must end in ORG/REPO"));
+    };
+    let spec = format!("{owner}/{repo}");
+    commands::parse_owner_repo(&spec)?;
+    url.set_path(&prefix.join("/"));
+    let base = commands::push::normalize_remote_url(url.as_str())
+        .ok_or_else(|| invalid("not an http(s) server URL"))?;
+    Ok(Some((base, spec)))
+}
+
 fn validate_clone_integrity_override_target(
     name: Option<&str>,
     allow_unverified_integrity: bool,
@@ -5557,6 +5621,35 @@ fn print_sub(args: &str, desc: &str) {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn clone_accepts_the_full_repo_url_that_oak_serve_prints() {
+        let split = |s: &str| split_oak_repo_url(s).unwrap();
+        assert_eq!(
+            split("http://127.0.0.1:8080/acme/demo"),
+            Some(("http://127.0.0.1:8080".to_string(), "acme/demo".to_string()))
+        );
+        assert_eq!(
+            split("https://git.example.com/oak/acme/demo/"),
+            Some((
+                "https://git.example.com/oak".to_string(),
+                "acme/demo".to_string()
+            ))
+        );
+        // Plain specs and git URLs are someone else's job.
+        assert_eq!(split("acme/demo"), None);
+        assert_eq!(split("https://github.com/acme/demo"), None);
+        assert_eq!(split("https://example.com/acme/demo.git"), None);
+        for bad in [
+            "http://127.0.0.1:8080/demo",
+            "http://127.0.0.1:8080/",
+            "http://user:pw@127.0.0.1:8080/acme/demo",
+            "http://127.0.0.1:8080/acme/demo?x=1",
+            "http://127.0.0.1:8080/acme/..",
+        ] {
+            assert!(split_oak_repo_url(bad).is_err(), "{bad} should be rejected");
+        }
+    }
 
     /// Extract the `Clone` variant's `shallow` flag from a parsed arg vector.
     fn parse_clone_shallow(args: &[&str]) -> bool {

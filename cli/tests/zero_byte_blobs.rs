@@ -507,7 +507,9 @@ async fn push_re_sends_the_empty_blob_even_when_the_server_claims_to_have_it() {
 
 /// The other half of the contract: only the empty blob is derivable. A
 /// manifest entry whose blob is genuinely missing must still fail the clone
-/// rather than quietly producing a partial working tree.
+/// rather than quietly producing a partial working tree. `oak serve` proves
+/// content before download, so the refusal names the file and lands before
+/// anything is created.
 #[tokio::test(flavor = "multi_thread")]
 async fn clone_still_refuses_a_blob_it_cannot_derive() {
     let data = TempDir::new().unwrap();
@@ -552,9 +554,12 @@ async fn clone_still_refuses_a_blob_it_cannot_derive() {
             .expect_err("an underivable missing blob must still fail the clone");
     let msg = err.to_string();
     assert!(
-        msg.contains("missing blob") && msg.contains("ghost.txt"),
-        "expected the partial-working-tree refusal, got: {msg}"
+        msg.contains("clone stopped before download")
+            && msg.contains("missing_blob")
+            && msg.contains("ghost.txt"),
+        "expected the pre-download missing-blob refusal, got: {msg}"
     );
+    assert!(!dest.path().join("w").exists(), "nothing is created");
 }
 
 /// `oak mount` and the pinned-dependency reader fetch individual blobs by

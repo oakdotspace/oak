@@ -121,6 +121,9 @@ These are interactive without flags and will hang or fail unattended:
 - `OAK_DIFF_TOOL` — replace the interactive diff browser with your own tool
   over two materialized trees. The tool must block until done (the trees are
   temporary), e.g. `OAK_DIFF_TOOL="code --wait --diff"`.
+- `OAK_BROWSER` — command `oak login` runs as `$OAK_BROWSER <url>` instead of
+  the system browser; a failing command (e.g. `OAK_BROWSER=false`) switches to
+  the manual `username:token` paste flow.
 - `OAK_NO_UPDATE_CHECK` — any value disables the update check. Otherwise, at
   most once per 24 h and only after a command succeeds without structured
   output, Oak synchronously asks `https://github.com/<OAK_RELEASE_REPO or

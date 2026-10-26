@@ -14,11 +14,24 @@
 //!     access control. The server binds loopback by default; widening the bind
 //!     address requires a token.
 //!
-//! Point the CLI at it with `oak clone <host>/<owner>/<name>`, `oak push`,
-//! `oak pull` — unchanged. Because this server never configures R2, every
-//! chunk-check response sets `upload_url: None`, which routes the client onto
-//! the server-mediated `PUT /chunks/{hash}` + inline-download path it already
-//! supports in production. No client changes are required.
+//! Point the CLI at it with `oak clone http://<host>:<port>/<owner>/<name>`;
+//! everything after that is the ordinary CLI. Because this server never
+//! configures R2, every chunk-check response sets `upload_url: None`, which
+//! routes the client onto the server-mediated `PUT /chunks/{hash}` +
+//! inline-download path it already supports in production.
+//!
+//! Beyond push/pull/clone it carries the collaboration surface the CLI
+//! expects of a server: squash-merge onto `main` (`oak merge`), branch
+//! listing/detail/rename (`oak branch list --remote`, `oak close --remote`,
+//! remote review, `oak log --remote`), repo listing, `whoami`, raw file reads
+//! for parent sync, and a local content-integrity proof with snapshot-pinned
+//! clones (`oak doctor`, `oak blob info`, `clone --shallow/--path/
+//! --expected-head`). A token-protected server also serves the `/cli-auth`
+//! page `oak login` opens: the operator pastes the shared token there once and
+//! the CLI stores it, so later commands need no `OAK_API_KEY`. Hosted-only
+//! surfaces stay absent: there is no CI (runs
+//! list is always empty and merges are never gated), no web UI, no feedback,
+//! sites, orgs, or path permissions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -51,14 +64,42 @@ use oak_core::{
     CloseReason, Commit, Hash, MetadataKey, OakError, Repository, Result, SqliteRepository, Tree,
 };
 
-/// Shared server state. Cheap to clone (a path + an `Arc`), as axum requires.
+/// Shared server state. Cheap to clone (a path + `Arc`s), as axum requires.
 #[derive(Clone)]
 struct ServeState {
     /// Directory holding one `<owner>/<name>.oakdb` per repo.
     root: PathBuf,
     /// Optional shared bearer token. When `Some`, every request must send
-    /// `Authorization: Bearer <token>`. When `None`, the server is open.
+    /// `Authorization: Bearer <token>` (except the `oak login` page, which
+    /// takes it as a form field). When `None`, the server is open.
     token: Option<Arc<String>>,
+    /// One writer lock per repo. Merge, rename, and push each read refs and
+    /// then move them; serializing them per repo keeps a merge from landing
+    /// on a branch head a concurrent push just replaced.
+    writers: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>>,
+}
+
+impl ServeState {
+    fn new(root: PathBuf, token: Option<String>) -> Self {
+        Self {
+            root,
+            token: token.map(Arc::new),
+            writers: Arc::default(),
+        }
+    }
+
+    fn writer(&self, owner: &str, name: &str) -> Arc<std::sync::Mutex<()>> {
+        let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        writers
+            .entry(format!("{owner}/{name}"))
+            .or_default()
+            .clone()
+    }
+}
+
+/// Hold a repo's writer lock for the rest of the enclosing blocking closure.
+fn lock_writer(writer: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    writer.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 const STAGED_SESSION_TTL_SECS: i64 = oak_core::protocol::STAGED_ACTIVE_SESSION_TTL_SECS;
@@ -707,6 +748,8 @@ fn validate_staged_mapping_proof_tokens(
 struct ServeError {
     status: StatusCode,
     message: String,
+    /// Set only on merge conflicts, rendered as hosted's `conflict_paths`.
+    conflict_paths: Option<Vec<String>>,
 }
 
 impl ServeError {
@@ -714,6 +757,13 @@ impl ServeError {
         Self {
             status,
             message: message.into(),
+            conflict_paths: None,
+        }
+    }
+    fn conflict(message: impl Into<String>, conflict_paths: Vec<String>) -> Self {
+        Self {
+            conflict_paths: Some(conflict_paths),
+            ..Self::new(StatusCode::CONFLICT, message)
         }
     }
     fn internal(message: impl Into<String>) -> Self {
@@ -729,13 +779,23 @@ impl ServeError {
 
 impl IntoResponse for ServeError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(ErrorResponse {
-                error: self.message,
-            }),
-        )
-            .into_response()
+        match self.conflict_paths {
+            Some(conflict_paths) => (
+                self.status,
+                Json(serde_json::json!({
+                    "error": self.message,
+                    "conflict_paths": conflict_paths,
+                })),
+            )
+                .into_response(),
+            None => (
+                self.status,
+                Json(ErrorResponse {
+                    error: self.message,
+                }),
+            )
+                .into_response(),
+        }
     }
 }
 
@@ -828,10 +888,9 @@ fn open_for_write(
 ///   2. else the first root branch (no parent) with a head;
 ///   3. else *any* branch with a head.
 ///
-/// Step 3 matters for this minimal server: it has no squash-merge-to-`main`
-/// endpoint, so a repo that's only ever had a feature branch pushed to it would
-/// otherwise be un-cloneable. Falling back to the feature branch makes the
-/// plain "push here, clone there" flow work without a merge step.
+/// Steps 2–3 keep a repo that has only ever had feature branches pushed to it
+/// (nothing merged yet) cloneable: the plain "push here, clone there" flow
+/// works before the first `oak merge` bootstraps `main`.
 fn default_branch_name(repo: &SqliteRepository) -> Result<Option<String>> {
     if repo.get_branch_head("main")?.is_some() {
         return Ok(Some("main".to_string()));
@@ -1168,6 +1227,69 @@ async fn commit_info(
     .await
 }
 
+fn repo_summary(
+    repo: &SqliteRepository,
+    owner: String,
+    name: String,
+) -> std::result::Result<RepoResponse, ServeError> {
+    let head = match default_branch_name(repo)? {
+        Some(b) => repo.get_branch_head(&b)?.map(|h| h.to_string()),
+        None => None,
+    };
+    Ok(RepoResponse {
+        name,
+        description: None,
+        head,
+        is_public: true,
+        owner: Some(owner),
+        emoji: None,
+        updated_at: None,
+    })
+}
+
+/// Every `(owner, name)` with a repo file under the data root, sorted.
+fn scan_repos(root: &Path) -> std::result::Result<Vec<(String, String)>, ServeError> {
+    let mut repos = Vec::new();
+    let owners = std::fs::read_dir(root)
+        .map_err(|error| ServeError::internal(format!("scan Serve data root: {error}")))?;
+    for owner_entry in owners.flatten().filter(|entry| entry.path().is_dir()) {
+        let owner = owner_entry.file_name().to_string_lossy().to_string();
+        if check_segment(&owner).is_err() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(owner_entry.path()) else {
+            continue;
+        };
+        for repo_entry in entries.flatten().filter(|entry| entry.path().is_file()) {
+            let filename = repo_entry.file_name().to_string_lossy().to_string();
+            if let Some(name) = filename.strip_suffix(".oakdb") {
+                if check_segment(name).is_ok() {
+                    repos.push((owner.clone(), name.to_string()));
+                }
+            }
+        }
+    }
+    repos.sort();
+    Ok(repos)
+}
+
+/// `GET /api/repos` — every repo under the data dir. There are no
+/// visibility rules here: anyone the server admits sees everything.
+async fn list_repos(
+    State(state): State<ServeState>,
+) -> std::result::Result<Json<serde_json::Value>, ServeError> {
+    let root = state.root.clone();
+    blocking(move || {
+        let mut repos = Vec::new();
+        for (owner, name) in scan_repos(&root)? {
+            let repo = open_existing(&root, &owner, &name)?;
+            repos.push(repo_summary(&repo, owner, name)?);
+        }
+        Ok(Json(serde_json::json!({ "repos": repos })))
+    })
+    .await
+}
+
 /// `GET /api/{owner}/{name}` — repo existence + default-branch head.
 async fn get_repo(
     State(state): State<ServeState>,
@@ -1176,25 +1298,15 @@ async fn get_repo(
     let root = state.root.clone();
     blocking(move || {
         let repo = open_existing(&root, &owner, &name)?;
-        let head = match default_branch_name(&repo)? {
-            Some(b) => repo.get_branch_head(&b)?.map(|h| h.to_string()),
-            None => None,
-        };
-        Ok(Json(RepoResponse {
-            name,
-            description: None,
-            head,
-            is_public: true,
-            owner: Some(owner),
-            emoji: None,
-            updated_at: None,
-        }))
+        Ok(Json(repo_summary(&repo, owner, name)?))
     })
     .await
 }
 
-/// `GET /api/{owner}/{name}/branches/{branch}` — the branch head (the client
-/// reads only `head`). Unknown branch → `{ "head": null }`.
+/// `GET /api/{owner}/{name}/branches/{branch}` — the branch head plus, for a
+/// known branch, the full row hosted's branch detail carries (publication
+/// refresh needs every field to certify a description/close). Unknown
+/// branch → `{ "head": null }`.
 async fn get_branch(
     State(state): State<ServeState>,
     AxPath((owner, name, branch)): AxPath<(String, String, String)>,
@@ -1203,7 +1315,1031 @@ async fn get_branch(
     blocking(move || {
         let repo = open_existing(&root, &owner, &name)?;
         let head = repo.get_branch_head(&branch)?.map(|h| h.to_string());
-        Ok(Json(serde_json::json!({ "head": head })))
+        let Some(row) = repo.get_branch(&branch)? else {
+            return Ok(Json(serde_json::json!({ "head": head })));
+        };
+        let row = branch_to_pull(&row);
+        let mut detail = serde_json::json!({
+            "name": row.name,
+            "head": head,
+            "description": row.description,
+            "parent_branch": row.parent_branch,
+            "status": row.status,
+            "created_at": row.created_at,
+        });
+        if let Some(reason) = row.close_reason {
+            detail["close_reason"] = reason.into();
+        }
+        Ok(Json(detail))
+    })
+    .await
+}
+
+/// `GET /api/{owner}/{name}/branches` — every branch row with its head, the
+/// listing `oak branch list --remote`, `oak close --remote`, and remote review
+/// read. `main` is listed only once it has a head.
+async fn list_branches(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+) -> std::result::Result<Json<serde_json::Value>, ServeError> {
+    let root = state.root.clone();
+    blocking(move || {
+        let repo = open_existing(&root, &owner, &name)?;
+        let mut rows = Vec::new();
+        for branch in repo.list_branches()? {
+            let head = repo.get_branch_head(&branch.name)?;
+            if branch.name == oak_core::DEFAULT_BRANCH && head.is_none() {
+                continue;
+            }
+            let pull = branch_to_pull(&branch);
+            rows.push(serde_json::json!({
+                "name": pull.name,
+                "head": head.map(|h| h.to_string()),
+                "description": pull.description,
+                "parent_branch": pull.parent_branch,
+                "status": pull.status,
+                "created_at": pull.created_at,
+                "close_reason": pull.close_reason,
+            }));
+        }
+        Ok(Json(serde_json::json!({ "branches": rows })))
+    })
+    .await
+}
+
+fn load_branch_renames(
+    repo: &SqliteRepository,
+) -> Result<Vec<oak_core::protocol::BranchRenameData>> {
+    match repo.get_metadata(MetadataKey::ServeBranchRenames)? {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
+            .map_err(|error| OakError::Database(format!("invalid branch rename log: {error}"))),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// The branch-name rules `oak branch rename` enforces client-side, so a
+/// server-side rename can't mint a name that breaks remote paths.
+fn validate_new_branch_name(name: &str) -> std::result::Result<(), ServeError> {
+    if name.is_empty()
+        || name.trim() != name
+        || name == oak_core::DEFAULT_BRANCH
+        || name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '\\')
+    {
+        return Err(ServeError::bad_request(format!(
+            "invalid branch name {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct RenameBranchRequest {
+    new_name: String,
+}
+
+/// `POST /api/{owner}/{name}/branches/{branch}/rename` — rename a branch and
+/// log the event so other clones replay it on their next pull.
+async fn rename_branch(
+    State(state): State<ServeState>,
+    AxPath((owner, name, branch)): AxPath<(String, String, String)>,
+    Json(req): Json<RenameBranchRequest>,
+) -> std::result::Result<Json<oak_core::protocol::BranchRenameData>, ServeError> {
+    let root = state.root.clone();
+    let writer = state.writer(&owner, &name);
+    blocking(move || {
+        let _writer = lock_writer(&writer);
+        let repo = open_existing(&root, &owner, &name)?;
+        if branch == oak_core::DEFAULT_BRANCH {
+            return Err(ServeError::bad_request("main cannot be renamed"));
+        }
+        validate_new_branch_name(&req.new_name)?;
+        if repo.get_branch(&branch)?.is_none() {
+            return Err(ServeError::not_found(format!(
+                "branch '{branch}' not found"
+            )));
+        }
+        if repo.get_branch(&req.new_name)?.is_some()
+            || repo.get_branch_head(&req.new_name)?.is_some()
+        {
+            return Err(ServeError::new(
+                StatusCode::CONFLICT,
+                format!("branch '{}' already exists", req.new_name),
+            ));
+        }
+        let mut renames = load_branch_renames(&repo)?;
+        let event = oak_core::protocol::BranchRenameData {
+            id: renames.last().map_or(1, |last| last.id + 1),
+            old_name: branch.clone(),
+            new_name: req.new_name.clone(),
+            renamed_at: chrono::Utc::now().to_rfc3339(),
+        };
+        // Move the branch row and head only. `SqliteRepository::rename_branch`
+        // also relabels the branch's commits, but a commit's branch name is
+        // part of its hash, so relabelled commits would no longer verify for
+        // anyone who pulls them. `branch_commits_since` finds them instead.
+        let row = repo
+            .get_branch(&branch)?
+            .ok_or_else(|| ServeError::not_found(format!("branch '{branch}' not found")))?;
+        let head = repo.get_branch_head(&branch)?;
+        let txn = crate::commands::BulkTxn::begin(&repo)?;
+        repo.store_branch(&Branch {
+            name: req.new_name.clone(),
+            ..row
+        })?;
+        if let Some(head) = &head {
+            repo.set_branch_head(&req.new_name, head)?;
+        }
+        renames.push(oak_core::protocol::BranchRenameData {
+            id: event.id,
+            old_name: event.old_name.clone(),
+            new_name: event.new_name.clone(),
+            renamed_at: event.renamed_at.clone(),
+        });
+        let encoded = serde_json::to_string(&renames)
+            .map_err(|error| ServeError::internal(format!("encode rename log: {error}")))?;
+        repo.set_metadata(MetadataKey::ServeBranchRenames, &encoded)?;
+        txn.commit()?;
+        // `delete_branch` opens its own transaction, so it runs after the
+        // commit; the new name is already authoritative by then.
+        repo.delete_branch(&branch)?;
+        Ok(Json(event))
+    })
+    .await
+}
+
+/// `GET /api/whoami`. `oak serve` has no accounts, so the identity is the
+/// server itself; reaching this handler at all means the caller passed the
+/// token gate (or the server is open on loopback). `oak finish` requires an
+/// open server not to answer 401/403 here.
+async fn whoami(State(state): State<ServeState>) -> Json<serde_json::Value> {
+    let mode = if state.token.is_some() {
+        "oak serve (shared token)"
+    } else {
+        "oak serve (open, loopback only)"
+    };
+    Json(serde_json::json!({
+        "username": "oak-serve",
+        "email": "",
+        "display_name": mode,
+    }))
+}
+
+/// `GET /api/{owner}/{name}/ci/runs` — always empty: `oak serve` runs no CI,
+/// so `oak ci status` reports no runs and merges are never CI-gated.
+async fn list_ci_runs(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+) -> std::result::Result<Json<Vec<serde_json::Value>>, ServeError> {
+    let root = state.root.clone();
+    blocking(move || {
+        open_existing(&root, &owner, &name)?;
+        Ok(Json(Vec::new()))
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Content integrity: `oak doctor`, `oak blob info`, and the clone preflight
+// ---------------------------------------------------------------------------
+//
+// A small, honest version of hosted's bounded proof. It walks the requested
+// history, checks every commit, tree, blob, and chunk the scope reaches at the
+// requested verification level, and hands clone a snapshot token pinning the
+// branch roots it proved. Pull refuses (412) a token whose roots have moved,
+// so a clone never downloads a snapshot nobody checked.
+
+#[derive(Deserialize, Default)]
+struct IntegrityQuery {
+    verify: Option<String>,
+    depth: Option<u32>,
+    blob: Option<String>,
+    branch: Option<String>,
+    selected_branch: Option<String>,
+    expected_head: Option<String>,
+    paths: Option<String>,
+    max_chunks: Option<usize>,
+    max_bytes: Option<u64>,
+    proof_profile: Option<String>,
+    sparse_materialization_protocol: Option<String>,
+    known_loss_protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SelectedBranchEvidence {
+    name: String,
+    head: String,
+    status: String,
+}
+
+/// What a snapshot token pins: the proved root set plus the exact request
+/// scope, so pull can refuse a token used for a different selection.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct IntegritySnapshot {
+    roots: Vec<String>,
+    head: Option<String>,
+    depth: Option<u32>,
+    branch: Option<String>,
+    paths: Option<String>,
+    selected_branch: Option<SelectedBranchEvidence>,
+    expected_head: Option<String>,
+}
+
+fn encode_integrity_snapshot(snapshot: &IntegritySnapshot) -> String {
+    let bytes = serde_json::to_vec(snapshot).expect("integrity snapshot serializes");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn decode_integrity_snapshot(token: &str) -> std::result::Result<IntegritySnapshot, ServeError> {
+    let invalid = || ServeError::bad_request("invalid integrity snapshot");
+    if !token.len().is_multiple_of(2) || token.len() > 64 * 1024 {
+        return Err(invalid());
+    }
+    let bytes = (0..token.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&token[i..i + 2], 16))
+        .collect::<std::result::Result<Vec<u8>, _>>()
+        .map_err(|_| invalid())?;
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
+struct SnapshotCapture {
+    roots: Vec<String>,
+    head: Option<Hash>,
+    selected: Option<SelectedBranchEvidence>,
+}
+
+/// The current root set for a scope: just the history head when shallow,
+/// every branch head otherwise.
+fn capture_integrity_snapshot(
+    repo: &SqliteRepository,
+    depth: Option<u32>,
+    branch: Option<&str>,
+    selected_branch: Option<&str>,
+) -> Result<SnapshotCapture> {
+    let head_branch = match branch {
+        Some(branch) => Some(branch.to_string()),
+        None => default_branch_name(repo)?,
+    };
+    let head = match &head_branch {
+        Some(branch) => repo.get_branch_head(branch)?,
+        None => None,
+    };
+    let mut roots = Vec::new();
+    let mut selected = None;
+    for row in repo.list_branches()? {
+        let Some(branch_head) = repo.get_branch_head(&row.name)? else {
+            continue;
+        };
+        if Some(row.name.as_str()) == selected_branch {
+            selected = Some(SelectedBranchEvidence {
+                name: row.name.clone(),
+                head: branch_head.to_string(),
+                status: row.status.to_string(),
+            });
+        }
+        if depth.is_none() {
+            roots.push(branch_head.to_string());
+        }
+    }
+    if depth.is_some() {
+        roots.extend(head.iter().map(Hash::to_string));
+    }
+    roots.sort();
+    roots.dedup();
+    Ok(SnapshotCapture {
+        roots,
+        head,
+        selected,
+    })
+}
+
+fn validate_selected_branch_request(
+    selected_branch: Option<&str>,
+    expected_head: Option<&str>,
+) -> std::result::Result<(), ServeError> {
+    if expected_head.is_some() && selected_branch.is_none() {
+        return Err(ServeError::bad_request(
+            "expected_head requires selected_branch",
+        ));
+    }
+    if selected_branch
+        .is_some_and(|branch| branch.is_empty() || branch.chars().any(char::is_control))
+    {
+        return Err(ServeError::bad_request(
+            "selected_branch must be non-empty and contain no control characters",
+        ));
+    }
+    if let Some(expected) = expected_head {
+        if expected.len() != 64
+            || !expected
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(ServeError::bad_request(
+                "expected_head must be a full lowercase 64-character Oak commit hash",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_selected_branch_evidence(
+    selected_branch: Option<&str>,
+    expected_head: Option<&str>,
+    evidence: Option<&SelectedBranchEvidence>,
+) -> std::result::Result<(), ServeError> {
+    let Some(requested) = selected_branch else {
+        return Ok(());
+    };
+    let precondition = |message: String| ServeError::new(StatusCode::PRECONDITION_FAILED, message);
+    let Some(selected) = evidence else {
+        return Err(precondition(format!(
+            "selected branch '{requested}' is missing or has no published head"
+        )));
+    };
+    if selected.status != "open" {
+        return Err(precondition(format!(
+            "selected branch '{requested}' is not open"
+        )));
+    }
+    if expected_head.is_some_and(|expected| expected != selected.head) {
+        return Err(precondition(format!(
+            "selected branch '{requested}' does not match expected_head"
+        )));
+    }
+    Ok(())
+}
+
+/// Running totals and findings for one proof.
+#[derive(Default)]
+struct IntegrityProof {
+    findings: Vec<serde_json::Value>,
+    commit_count: usize,
+    manifest_count: usize,
+    blob_count: usize,
+    chunk_count: usize,
+    verified_chunk_count: usize,
+    verified_byte_count: u64,
+    head_affected: bool,
+    budget_exhausted: bool,
+}
+
+const INTEGRITY_MAX_AFFECTED: usize = 20;
+
+/// `GET /api/{owner}/{name}/integrity/capabilities`
+async fn integrity_capabilities(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+    headers: axum::http::HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, ServeError> {
+    let root = state.root.clone();
+    let presented = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("Bearer "));
+    // The token gate already rejected a wrong token, so a presented one was
+    // accepted exactly when this server has a token to check it against.
+    let accepted = presented && state.token.is_some();
+    blocking(move || {
+        open_existing(&root, &owner, &name)?;
+        Ok(Json(serde_json::json!({
+            "schema_version": 1,
+            "clone_preflight_profile": "bounded_v1",
+            "selected_branch_acquisition": "exact_head_v1",
+            "credential_presented": presented,
+            "credential_accepted": accepted,
+        })))
+    })
+    .await
+}
+
+/// `GET /api/{owner}/{name}/integrity` — prove the requested scope's content.
+async fn content_integrity(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+    Query(query): Query<IntegrityQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ServeError> {
+    let root = state.root.clone();
+    blocking(move || {
+        let repo = open_existing(&root, &owner, &name)?;
+        let verification = query.verify.as_deref().unwrap_or("metadata");
+        if !matches!(verification, "metadata" | "existence" | "bytes") {
+            return Err(ServeError::bad_request(format!(
+                "unsupported verification {verification:?}"
+            )));
+        }
+        let bounded = match query.proof_profile.as_deref() {
+            None | Some("unbounded") => false,
+            Some("bounded_v1") => true,
+            Some(other) => {
+                return Err(ServeError::bad_request(format!(
+                    "unsupported proof_profile {other:?}"
+                )))
+            }
+        };
+        if query.depth == Some(0) {
+            return Err(ServeError::bad_request("depth must be greater than zero"));
+        }
+        validate_selected_branch_request(
+            query.selected_branch.as_deref(),
+            query.expected_head.as_deref(),
+        )?;
+        if !bounded && (query.selected_branch.is_some() || query.known_loss_protocol.is_some()) {
+            return Err(ServeError::bad_request(
+                "selected_branch and known_loss_protocol require proof_profile=bounded_v1",
+            ));
+        }
+        if bounded && query.blob.is_some() {
+            return Err(ServeError::bad_request(
+                "blob evidence is not available under proof_profile=bounded_v1",
+            ));
+        }
+        if query.sparse_materialization_protocol.is_some() {
+            return Err(ServeError::bad_request(
+                "oak serve does not offer a sparse materialization protocol",
+            ));
+        }
+        if let Some(protocol) = query.known_loss_protocol.as_deref() {
+            if protocol != oak_core::protocol::KNOWN_LOSS_PROTOCOL {
+                return Err(ServeError::bad_request(format!(
+                    "unsupported known_loss_protocol {protocol:?}"
+                )));
+            }
+        }
+        if query.depth.is_some()
+            && query.selected_branch.is_some()
+            && query.branch.is_some()
+            && query.branch != query.selected_branch
+        {
+            return Err(ServeError::bad_request(
+                "shallow history branch must match selected_branch",
+            ));
+        }
+        let requested_blob = query
+            .blob
+            .as_deref()
+            .map(Hash::from_hex)
+            .transpose()
+            .map_err(|error| ServeError::bad_request(format!("invalid blob hash: {error}")))?;
+
+        let capture = capture_integrity_snapshot(
+            &repo,
+            query.depth,
+            query.branch.as_deref(),
+            query.selected_branch.as_deref(),
+        )?;
+        validate_selected_branch_evidence(
+            query.selected_branch.as_deref(),
+            query.expected_head.as_deref(),
+            capture.selected.as_ref(),
+        )?;
+
+        // The commits in scope: the newest `depth` first-parent commits of the
+        // history head, or everything reachable from every root.
+        let mut scope: Vec<Hash> = Vec::new();
+        let mut proof = IntegrityProof::default();
+        let mut missing_commits: Vec<Hash> = Vec::new();
+        match query.depth {
+            Some(depth) => {
+                let mut next = capture.head.clone();
+                while let Some(hash) = next {
+                    if scope.len() >= depth as usize {
+                        break;
+                    }
+                    next = repo
+                        .get_commit(&hash)?
+                        .and_then(|commit| commit.parent_hash);
+                    scope.push(hash);
+                }
+            }
+            None => {
+                let mut stack: Vec<Hash> = capture
+                    .roots
+                    .iter()
+                    .map(|root| Hash::from_hex(root))
+                    .collect::<Result<_>>()?;
+                let mut seen = HashSet::new();
+                while let Some(hash) = stack.pop() {
+                    if !seen.insert(hash.clone()) {
+                        continue;
+                    }
+                    if let Some(commit) = repo.get_commit(&hash)? {
+                        stack.extend(commit.parent_hash);
+                        stack.extend(commit.merge_parent_hash);
+                    }
+                    scope.push(hash);
+                }
+            }
+        }
+
+        // blob hash -> where it appears (bounded).
+        let mut blobs: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        let mut manifests = HashSet::new();
+        let mut trees_checked = HashSet::new();
+        for hash in &scope {
+            let Some(commit) = repo.get_commit(hash)? else {
+                missing_commits.push(hash.clone());
+                continue;
+            };
+            proof.commit_count += 1;
+            if !manifests.insert(commit.manifest_hash.clone()) {
+                continue;
+            }
+            let mut tree_stack = vec![(commit.manifest_hash.clone(), String::new())];
+            while let Some((tree_hash, prefix)) = tree_stack.pop() {
+                if tree_hash == Tree::empty_hash() {
+                    continue;
+                }
+                let Some(tree) = repo.get_tree(&tree_hash)? else {
+                    if Some(hash) == capture.head.as_ref() {
+                        proof.head_affected = true;
+                    }
+                    proof.findings.push(serde_json::json!({
+                        "code": "missing_tree",
+                        "commit_hash": hash.to_string(),
+                        "tree_hash": tree_hash.to_string(),
+                        "recoverability": "repush_from_complete_clone",
+                        "detail": format!(
+                            "tree {tree_hash} reachable from commit {hash} is not stored"
+                        ),
+                    }));
+                    continue;
+                };
+                let first_visit = trees_checked.insert(tree_hash.clone());
+                for entry in tree.entries {
+                    let path = if prefix.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{prefix}/{}", entry.name)
+                    };
+                    match entry.kind {
+                        oak_core::TreeEntryKind::Tree => {
+                            if first_visit {
+                                tree_stack.push((entry.hash, path));
+                            }
+                        }
+                        oak_core::TreeEntryKind::Blob => {
+                            let affected = blobs.entry(entry.hash.to_string()).or_default();
+                            if affected.len() < INTEGRITY_MAX_AFFECTED {
+                                affected.push(serde_json::json!({
+                                    "commit": hash.to_string(),
+                                    "path": path,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        proof.manifest_count = manifests.len();
+        for hash in missing_commits {
+            if Some(&hash) == capture.head.as_ref() {
+                proof.head_affected = true;
+            }
+            proof.findings.push(serde_json::json!({
+                "code": "missing_commit",
+                "commit_hash": hash.to_string(),
+                "recoverability": "repush_from_complete_clone",
+                "detail": format!("commit {hash} is referenced but not stored"),
+            }));
+        }
+
+        let head_blobs: HashSet<String> = match &capture.head {
+            Some(head) => match repo.get_commit(head)? {
+                Some(commit) if commit.manifest_hash != Tree::empty_hash() => repo
+                    .walk_tree(&commit.manifest_hash)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|entry| entry.blob_hash.to_string())
+                    .collect(),
+                _ => HashSet::new(),
+            },
+            None => HashSet::new(),
+        };
+        let mut chunks_seen = HashSet::new();
+        let mut blob_evidence = Vec::new();
+        if let Some(requested) = &requested_blob {
+            blobs.entry(requested.to_string()).or_default();
+        }
+        for (blob, affected) in &blobs {
+            let blob_hash = Hash::from_hex(blob)?;
+            let (evidence, problem) = prove_blob(
+                &repo,
+                &blob_hash,
+                verification,
+                &query,
+                &mut proof,
+                &mut chunks_seen,
+            )?;
+            proof.blob_count += 1;
+            if let Some((code, mut detail)) = problem {
+                if head_blobs.contains(blob) {
+                    proof.head_affected = true;
+                }
+                if let Some(path) = affected
+                    .first()
+                    .and_then(|location| location["path"].as_str())
+                {
+                    detail = format!("{detail} (at {path})");
+                }
+                proof.findings.push(serde_json::json!({
+                    "code": code,
+                    "blob_hash": blob,
+                    "affected": affected,
+                    "recoverability": finding_recoverability(code),
+                    "detail": detail,
+                }));
+            }
+            if requested_blob.as_ref() == Some(&blob_hash) {
+                let mut evidence = evidence;
+                evidence["affected"] = serde_json::Value::Array(affected.clone());
+                blob_evidence.push(evidence);
+            }
+            if proof.budget_exhausted {
+                break;
+            }
+        }
+
+        let complete = !proof.budget_exhausted;
+        let healthy = proof.findings.is_empty() && complete;
+        let mut report = serde_json::json!({
+            "schema_version": 1,
+            "repo": format!("{owner}/{name}"),
+            "head": capture.head.as_ref().map(Hash::to_string),
+            "status": if healthy { "healthy" } else { "content_incomplete" },
+            "healthy": healthy,
+            "complete": complete,
+            "truncated": !complete,
+            "verification": verification,
+            "scope": {
+                "depth": query.depth,
+                "commit_count": proof.commit_count,
+                "manifest_count": proof.manifest_count,
+                "blob_count": proof.blob_count,
+                "chunk_count": proof.chunk_count,
+                "verified_chunk_count": proof.verified_chunk_count,
+                "verified_byte_count": proof.verified_byte_count,
+            },
+            "findings": proof.findings,
+            "advisories": [],
+            "blob_evidence": blob_evidence,
+            "head_affected": proof.head_affected,
+            "shallow_recovery_available": !healthy && !proof.head_affected && query.depth.is_none(),
+            "recommended_next_commands": [],
+        });
+        if bounded {
+            report["proof_profile"] = "bounded_v1".into();
+            let snapshot = IntegritySnapshot {
+                roots: capture.roots,
+                head: capture.head.as_ref().map(Hash::to_string),
+                depth: query.depth,
+                branch: query.branch.clone(),
+                paths: query.paths.clone(),
+                selected_branch: capture.selected.clone(),
+                expected_head: query.expected_head.clone(),
+            };
+            report["snapshot_token"] = encode_integrity_snapshot(&snapshot).into();
+            if let Some(selected) = &capture.selected {
+                report["selected_branch"] = serde_json::to_value(selected)
+                    .map_err(|error| ServeError::internal(error.to_string()))?;
+            }
+        }
+        if let Some(protocol) = query.known_loss_protocol {
+            report["known_loss_protocol"] = protocol.into();
+        }
+        Ok(Json(report))
+    })
+    .await
+}
+
+/// A proof finding's `(code, detail)`.
+type ProofProblem = (&'static str, String);
+
+/// Budget exhaustion is inconclusive; anything else needs the bytes re-sent
+/// from a checkout that still has them.
+fn finding_recoverability(code: &str) -> &'static str {
+    if code == "verification_budget_exhausted" {
+        "inconclusive"
+    } else {
+        "repush_from_complete_clone"
+    }
+}
+
+/// Evidence for one blob at `verification`, plus the finding (code, detail)
+/// when it falls short. Byte verification honors the request's chunk and
+/// byte budgets; running out is reported as inconclusive, never as healthy.
+fn prove_blob(
+    repo: &SqliteRepository,
+    hash: &Hash,
+    verification: &str,
+    query: &IntegrityQuery,
+    proof: &mut IntegrityProof,
+    chunks_seen: &mut HashSet<Hash>,
+) -> std::result::Result<(serde_json::Value, Option<ProofProblem>), ServeError> {
+    let chunks = repo.get_blob_chunks(hash)?.unwrap_or_default();
+    let inline = chunks.is_empty() && *hash != Blob::empty_hash();
+    let size = repo.get_blob_size(hash)?;
+    let metadata_present = *hash == Blob::empty_hash() || size.is_some() || !chunks.is_empty();
+    let mapping_present = *hash == Blob::empty_hash() || !chunks.is_empty() || size.is_some();
+    let mut chunk_evidence = Vec::new();
+    let mut problem = None;
+    for chunk in &chunks {
+        if chunks_seen.insert(chunk.hash.clone()) {
+            proof.chunk_count += 1;
+        }
+        let mut evidence = serde_json::json!({
+            "hash": chunk.hash.to_string(),
+            "offset": chunk.offset,
+            "size": chunk.length,
+            "metadata_present": true,
+        });
+        if verification != "metadata" {
+            let present = repo.has_chunk(&chunk.hash)?;
+            evidence["object_present"] = present.into();
+            if !present && problem.is_none() {
+                problem = Some((
+                    "missing_chunk",
+                    format!("chunk {} of blob {hash} is not stored", chunk.hash),
+                ));
+            }
+        }
+        chunk_evidence.push(evidence);
+    }
+    if !metadata_present {
+        problem = Some(("missing_blob", format!("blob {hash} is not stored")));
+    } else if verification == "existence" && inline && repo.get_blob(hash)?.is_none() {
+        problem = Some(("missing_blob", format!("blob {hash} has no stored bytes")));
+    } else if verification == "bytes" && problem.is_none() {
+        let bytes = size.unwrap_or(0);
+        let over_budget = query
+            .max_chunks
+            .is_some_and(|max| proof.verified_chunk_count + chunks.len() > max)
+            || query
+                .max_bytes
+                .is_some_and(|max| proof.verified_byte_count.saturating_add(bytes) > max);
+        if over_budget {
+            proof.budget_exhausted = true;
+            problem = Some((
+                "verification_budget_exhausted",
+                format!("byte verification budget ran out before blob {hash}"),
+            ));
+        } else {
+            let verified = *hash == Blob::empty_hash() || verify_stored_blob(repo, hash)?;
+            proof.verified_chunk_count += chunks.len();
+            proof.verified_byte_count = proof.verified_byte_count.saturating_add(bytes);
+            for evidence in &mut chunk_evidence {
+                evidence["hash_verified"] = verified.into();
+            }
+            if !verified {
+                problem = Some((
+                    "blob_hash_mismatch",
+                    format!("stored bytes for blob {hash} do not hash to {hash}"),
+                ));
+            }
+        }
+    }
+    Ok((
+        serde_json::json!({
+            "hash": hash.to_string(),
+            "metadata_present": metadata_present,
+            "mapping_present": mapping_present,
+            "chunks": chunk_evidence,
+        }),
+        problem,
+    ))
+}
+
+fn manifest_at(repo: &SqliteRepository, commit: &Hash) -> Result<oak_core::Manifest> {
+    let commit = repo
+        .get_commit(commit)?
+        .ok_or_else(|| OakError::Database(format!("published commit {commit} is missing")))?;
+    if commit.manifest_hash == Tree::empty_hash() {
+        return Ok(oak_core::Manifest::empty());
+    }
+    repo.get_manifest(&commit.manifest_hash)?
+        .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))
+}
+
+/// The squash commit's author: the branch's oldest real author, as hosted
+/// picks it. Walks the branch's own first-parent run back to the merge base.
+fn squash_author(repo: &SqliteRepository, head: &Hash, base: Option<&Hash>) -> Result<String> {
+    let mut author = None;
+    let mut next = Some(head.clone());
+    while let Some(hash) = next.filter(|hash| Some(hash) != base) {
+        let Some(commit) = repo.get_commit(&hash)? else {
+            break;
+        };
+        let name = commit.author.trim();
+        if !name.is_empty() && name != "anonymous" {
+            author = Some(name.to_string());
+        }
+        next = commit.parent_hash;
+    }
+    Ok(author.unwrap_or_else(|| "oak-serve".to_string()))
+}
+
+#[derive(Deserialize)]
+struct MergeQuery {
+    /// Accepted for wire compatibility. `--force` only bypasses the CI gate,
+    /// and `oak serve` has no CI, so there is never a gate to bypass.
+    #[serde(default)]
+    #[allow(dead_code)]
+    force: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ServeMergeResponse {
+    message: String,
+    commit_hash: String,
+    manifest_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_hash: Option<String>,
+    merge_parent_hash: String,
+}
+
+/// `POST /api/{owner}/{name}/branches/{branch}/merge` — squash-merge a branch
+/// onto its parent (`main`) and close it, as `oak merge` expects.
+///
+/// Mirrors hosted: three-way merge against the commit-graph merge base, a
+/// line-level text merge where both sides edited the same UTF-8 file, 409 with
+/// `conflict_paths` for anything left over, and a squash commit whose parent is
+/// the old `main` head and whose merge parent is the branch head. The branch
+/// description is the commit message. A `main` with no head yet is
+/// bootstrapped from the branch.
+async fn merge_branch(
+    State(state): State<ServeState>,
+    AxPath((owner, name, branch)): AxPath<(String, String, String)>,
+    Query(_query): Query<MergeQuery>,
+) -> std::result::Result<Json<ServeMergeResponse>, ServeError> {
+    let root = state.root.clone();
+    let writer = state.writer(&owner, &name);
+    blocking(move || {
+        let _writer = lock_writer(&writer);
+        let repo = open_existing(&root, &owner, &name)?;
+        let source = repo
+            .get_branch(&branch)?
+            .ok_or_else(|| ServeError::not_found(format!("Branch '{branch}' not found")))?;
+        if source.status == BranchStatus::Closed {
+            return Err(ServeError::bad_request(format!(
+                "Branch '{branch}' is already closed"
+            )));
+        }
+        let parent = source.parent_branch.clone().ok_or_else(|| {
+            ServeError::bad_request(format!("Branch '{branch}' has no parent to merge into"))
+        })?;
+        let branch_head = repo.get_branch_head(&branch)?.ok_or_else(|| {
+            ServeError::bad_request(format!("Branch '{branch}' has no commits to merge"))
+        })?;
+        let parent_head = repo.get_branch_head(&parent)?;
+
+        let branch_manifest = manifest_at(&repo, &branch_head)?;
+        let parent_manifest = match &parent_head {
+            Some(head) => manifest_at(&repo, head)?,
+            None => oak_core::Manifest::empty(),
+        };
+        let base_commit = match &parent_head {
+            None => None,
+            Some(parent_head) => {
+                use crate::commands::merge::{MergeBaseIdentity, MergeBaseUnavailable};
+                match crate::commands::merge::resolve_merge_base_identity_from_heads(
+                    &repo,
+                    &branch,
+                    Some(&branch_head),
+                    Some(&parent),
+                    &parent,
+                    Some(parent_head),
+                )? {
+                    MergeBaseIdentity::Commit(hash) => Some(hash),
+                    // Disjoint histories merge like hosted: against the empty
+                    // tree, so anything both sides hold differently conflicts.
+                    MergeBaseIdentity::DeclaredRoot
+                    | MergeBaseIdentity::Unavailable(
+                        MergeBaseUnavailable::NoVerifiedCommonAncestor,
+                    ) => None,
+                    MergeBaseIdentity::Unavailable(reason) => {
+                        return Err(ServeError::internal(
+                            reason.to_error(&branch, &parent).to_string(),
+                        ))
+                    }
+                }
+            }
+        };
+        let base_manifest = match &base_commit {
+            Some(hash) => manifest_at(&repo, hash)?,
+            None => oak_core::Manifest::empty(),
+        };
+
+        let outcome =
+            oak_core::three_way_merge_manifests(&base_manifest, &branch_manifest, &parent_manifest);
+        let mut entries = outcome.clean_entries;
+        let mut new_blobs = Vec::new();
+        let mut conflict_paths = Vec::new();
+        for conflict in outcome.conflicts {
+            let (Some(ours), Some(theirs)) = (&conflict.branch_entry, &conflict.parent_entry) else {
+                conflict_paths.push(conflict.path);
+                continue;
+            };
+            let text = |hash: &Hash| -> Result<Option<String>> {
+                Ok(read_blob_content(&repo, hash)?.and_then(|bytes| String::from_utf8(bytes).ok()))
+            };
+            let base_text = match base_manifest.get(&conflict.path) {
+                Some(entry) => text(&entry.blob_hash)?,
+                None => Some(String::new()),
+            };
+            let sides = (text(&ours.blob_hash)?, text(&theirs.blob_hash)?);
+            let merged = match (ours.mode == theirs.mode, base_text, sides) {
+                (true, Some(base), (Some(ours_text), Some(theirs_text))) => {
+                    match oak_core::three_way_merge_text(&base, &ours_text, &theirs_text) {
+                        oak_core::TextMerge::Clean(merged) => Some(merged),
+                        oak_core::TextMerge::Conflicted(_) => None,
+                    }
+                }
+                _ => None,
+            };
+            match merged {
+                Some(merged) => {
+                    let blob = Blob::new(merged.into_bytes());
+                    entries.push(oak_core::ManifestEntry {
+                        path: conflict.path,
+                        blob_hash: blob.hash.clone(),
+                        mode: ours.mode,
+                    });
+                    new_blobs.push(blob);
+                }
+                None => conflict_paths.push(conflict.path),
+            }
+        }
+        if !conflict_paths.is_empty() {
+            conflict_paths.sort();
+            return Err(ServeError::conflict(
+                format!(
+                    "Merge conflict: {} file(s) have overlapping edits on both branches: {}",
+                    conflict_paths.len(),
+                    conflict_paths.join(", ")
+                ),
+                conflict_paths,
+            ));
+        }
+
+        let built = oak_core::build_tree(&entries).map_err(|error| {
+            ServeError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("merged tree is not publishable: {error}"),
+            )
+        })?;
+        if built.root_hash == parent_manifest.hash {
+            return Err(ServeError::bad_request(format!(
+                "Branch '{branch}' has no changes relative to '{parent}'; close it instead of merging."
+            )));
+        }
+        let merged_manifest = oak_core::Manifest::new(entries);
+        let message = source
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|description| !description.is_empty())
+            .unwrap_or(&branch)
+            .to_string();
+        let commit = Commit::new(
+            parent.clone(),
+            parent_head.clone(),
+            Some(branch_head.clone()),
+            built.root_hash.clone(),
+            squash_author(&repo, &branch_head, base_commit.as_ref())?,
+            Some(message.clone()),
+            parent_manifest.diff(&merged_manifest),
+        )?;
+
+        let txn = crate::commands::BulkTxn::begin(&repo)?;
+        for blob in &new_blobs {
+            repo.store_blob(blob)?;
+        }
+        for tree in &built.trees {
+            repo.store_tree(tree)?;
+        }
+        repo.store_commit(&commit)?;
+        if repo.get_branch(&parent)?.is_none() {
+            repo.store_branch(&Branch::new(parent.clone(), None, None))?;
+        }
+        repo.set_branch_head(&parent, &commit.hash)?;
+        repo.update_branch_status(&branch, BranchStatus::Closed)?;
+        record_published_objects(
+            &repo,
+            [commit.hash.to_string()],
+            built.trees.iter().map(|tree| tree.hash.to_string()),
+            new_blobs.iter().map(|blob| blob.hash.to_string()),
+        )?;
+        txn.commit()?;
+
+        Ok(Json(ServeMergeResponse {
+            message,
+            commit_hash: commit.hash.to_string(),
+            manifest_hash: built.root_hash.to_string(),
+            parent_hash: parent_head.map(|hash| hash.to_string()),
+            merge_parent_hash: branch_head.to_string(),
+        }))
     })
     .await
 }
@@ -1220,7 +2356,9 @@ async fn push(
     Json(req): Json<PushRequest>,
 ) -> std::result::Result<Json<PushResponse>, ServeError> {
     let root = state.root.clone();
+    let writer = state.writer(&owner, &name);
     blocking(move || {
+        let _writer = lock_writer(&writer);
         let repo = open_existing(&root, &owner, &name)?;
 
         // Optimistic-concurrency check (skipped on --force). Mirrors the hosted
@@ -1610,7 +2748,9 @@ async fn staged_push_v1(
     Json(req): Json<StagedPushRequest>,
 ) -> std::result::Result<Json<PushResponse>, ServeError> {
     let root = state.root.clone();
+    let writer = state.writer(&owner, &name);
     blocking(move || {
+        let _writer = lock_writer(&writer);
         oak_core::protocol::validate_stage_id(&req.stage_id).map_err(ServeError::bad_request)?;
         let expected = req
             .expected_branch_head
@@ -2094,6 +3234,63 @@ async fn abort_staged_push_v1(
 /// last. Mirrors hosted oakspace `shallow_clone_commits`: the oldest commit's
 /// parent may dangle (the shallow boundary), and a branch without a head
 /// yields nothing.
+/// Every name `branch` has had here, through the rename log (excluding its
+/// current name).
+fn former_branch_names(repo: &SqliteRepository, branch: &str) -> Result<HashSet<String>> {
+    let renames = load_branch_renames(repo)?;
+    let mut names = HashSet::from([branch.to_string()]);
+    for rename in renames.iter().rev() {
+        if names.contains(&rename.new_name) {
+            names.insert(rename.old_name.clone());
+        }
+    }
+    names.remove(branch);
+    Ok(names)
+}
+
+/// The commits on `branch` after `since`, oldest first — what pull ships.
+/// For a branch never renamed here that's exactly the commits labelled with
+/// its name. A renamed branch also carries the commits it made under former
+/// names (their labels can't change: the label is hashed), found by walking
+/// back from its head through commits labelled with any of its names.
+fn branch_commits_since(
+    repo: &SqliteRepository,
+    branch: &str,
+    since: Option<&Hash>,
+) -> Result<Vec<Commit>> {
+    let former = former_branch_names(repo, branch)?;
+    if former.is_empty() {
+        return repo.get_commits_since(branch, since);
+    }
+    let mut commits = repo.get_commits_for_branch(branch)?;
+    let mut seen: HashSet<Hash> = commits.iter().map(|commit| commit.hash.clone()).collect();
+    let mut stack: Vec<Hash> = repo.get_branch_head(branch)?.into_iter().collect();
+    let mut visited = HashSet::new();
+    while let Some(hash) = stack.pop() {
+        if !visited.insert(hash.clone()) {
+            continue;
+        }
+        let Some(commit) = repo.get_commit(&hash)? else {
+            continue;
+        };
+        if commit.branch_name != branch && !former.contains(&commit.branch_name) {
+            continue;
+        }
+        stack.extend(commit.parent_hash.clone());
+        stack.extend(commit.merge_parent_hash.clone());
+        if seen.insert(commit.hash.clone()) {
+            commits.push(commit);
+        }
+    }
+    commits.sort_by_key(|commit| commit.timestamp);
+    // Same `since` contract as `get_commits_since`: everything after it, or
+    // everything when it isn't on this branch.
+    if let Some(position) = since.and_then(|since| commits.iter().position(|c| &c.hash == since)) {
+        commits.drain(..=position);
+    }
+    Ok(commits)
+}
+
 fn shallow_commits(repo: &SqliteRepository, branch: &str, depth: u32) -> Result<Vec<Commit>> {
     let mut walked = Vec::new();
     let mut current = repo.get_branch_head(branch)?;
@@ -2178,14 +3375,87 @@ fn pull_since_or_conflict(
 /// branch heads) on the requested branch since `?since=`. Clone (no
 /// `branch_name`) defaults to the repo's default branch. `?depth=N` (N > 0)
 /// returns only the newest N first-parent commits instead (shallow clone).
+/// Pull parameters beyond the shared [`PullQuery`]: the clone preflight's
+/// snapshot pin and its exact selected-branch acquisition.
+#[derive(Deserialize, Default)]
+struct PullScopeQuery {
+    integrity_snapshot: Option<String>,
+    selected_branch: Option<String>,
+    expected_head: Option<String>,
+    paths: Option<String>,
+}
+
 async fn pull(
     State(state): State<ServeState>,
     AxPath((owner, name)): AxPath<(String, String)>,
     Query(query): Query<PullQuery>,
+    Query(scope): Query<PullScopeQuery>,
 ) -> std::result::Result<Json<PullResponse>, ServeError> {
     let root = state.root.clone();
     blocking(move || {
         let repo = open_existing(&root, &owner, &name)?;
+
+        validate_selected_branch_request(
+            scope.selected_branch.as_deref(),
+            scope.expected_head.as_deref(),
+        )?;
+        if query.depth.is_some()
+            && scope.selected_branch.is_some()
+            && query.branch_name != scope.selected_branch
+        {
+            return Err(ServeError::bad_request(
+                "shallow history branch must match selected_branch",
+            ));
+        }
+        let snapshot = scope
+            .integrity_snapshot
+            .as_deref()
+            .map(decode_integrity_snapshot)
+            .transpose()?;
+        if scope.selected_branch.is_some() && snapshot.is_none() {
+            return Err(ServeError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "selected_branch requires an integrity snapshot precondition",
+            ));
+        }
+        if let Some(snapshot) = &snapshot {
+            let changed = |message: &str| {
+                ServeError::new(
+                    StatusCode::PRECONDITION_FAILED,
+                    format!("{message}; rerun clone preflight"),
+                )
+            };
+            if snapshot.depth != query.depth
+                || snapshot.branch != query.branch_name
+                || snapshot.paths != scope.paths
+                || snapshot.selected_branch.as_ref().map(|s| &s.name)
+                    != scope.selected_branch.as_ref()
+                || snapshot.expected_head != scope.expected_head
+            {
+                return Err(changed(
+                    "integrity snapshot scope does not match pull request",
+                ));
+            }
+            let current = capture_integrity_snapshot(
+                &repo,
+                query.depth,
+                query.branch_name.as_deref(),
+                scope.selected_branch.as_deref(),
+            )?;
+            validate_selected_branch_evidence(
+                scope.selected_branch.as_deref(),
+                scope.expected_head.as_deref(),
+                current.selected.as_ref(),
+            )?;
+            if snapshot.roots != current.roots
+                || snapshot.head != current.head.as_ref().map(Hash::to_string)
+                || snapshot.selected_branch != current.selected
+            {
+                return Err(changed(
+                    "repository branch roots changed after integrity preflight",
+                ));
+            }
+        }
 
         let target = match &query.branch_name {
             Some(b) => Some(b.clone()),
@@ -2200,9 +3470,24 @@ async fn pull(
         // means "no limit", same as unset.
         let mut commits = match (query.depth.filter(|depth| *depth > 0), &target) {
             (Some(depth), Some(b)) => shallow_commits(&repo, b, depth)?,
-            (None, Some(b)) => repo.get_commits_since(b, since.as_ref())?,
+            (None, Some(b)) => branch_commits_since(&repo, b, since.as_ref())?,
             (_, None) => Vec::new(),
         };
+        // A full clone of a selected branch also needs that branch's own
+        // commits, not just the default branch's history.
+        if let Some(selected) = scope.selected_branch.as_deref() {
+            if query.depth.filter(|depth| *depth > 0).is_none()
+                && target.as_deref() != Some(selected)
+            {
+                let mut have: HashSet<Hash> = commits.iter().map(|c| c.hash.clone()).collect();
+                for commit in branch_commits_since(&repo, selected, None)? {
+                    if have.insert(commit.hash.clone()) {
+                        commits.push(commit);
+                    }
+                }
+                commits.sort_by_key(|commit| commit.timestamp);
+            }
+        }
         commits.retain(|commit| published.commits.contains(commit.hash.as_str()));
 
         // Collect every tree object and blob reachable from the returned
@@ -2249,6 +3534,10 @@ async fn pull(
             None => (None, None),
         };
         let commits_wire: Vec<CommitData> = commits.iter().map(commit_to_wire).collect();
+        let renames = load_branch_renames(&repo)?
+            .into_iter()
+            .filter(|rename| rename.id > query.since_rename_id)
+            .collect();
 
         Ok(Json(PullResponse {
             head,
@@ -2257,7 +3546,7 @@ async fn pull(
             commits: commits_wire,
             blobs,
             trees,
-            renames: Vec::new(),
+            renames,
             // `oak serve` has no path permissions — nothing is ever withheld.
             restricted_blobs: Vec::new(),
             // Local Serve never operator-adjudicates content loss.
@@ -2297,6 +3586,75 @@ fn blob_wire_data(repo: &SqliteRepository, hash: &Hash) -> Result<Option<BlobDat
             mapping_proof_token: None,
         })),
     }
+}
+
+/// A stored blob's full bytes, reassembled from its chunks when chunked and
+/// verified against its hash either way. `None` when the bytes aren't all here.
+fn read_blob_content(repo: &SqliteRepository, hash: &Hash) -> Result<Option<Vec<u8>>> {
+    if *hash == Blob::empty_hash() {
+        return Ok(Some(Vec::new()));
+    }
+    let content = match repo.get_blob_chunks(hash)? {
+        Some(mut chunks) if !chunks.is_empty() => {
+            chunks.sort_by_key(|chunk| chunk.offset);
+            let mut content = Vec::new();
+            for chunk in chunks {
+                let Some(bytes) = repo.get_chunk(&chunk.hash)? else {
+                    return Ok(None);
+                };
+                if chunk.offset != content.len() as u64 {
+                    return Ok(None);
+                }
+                content.extend_from_slice(&bytes);
+            }
+            content
+        }
+        _ => match repo.get_blob(hash)? {
+            Some(blob) => blob.content,
+            None => return Ok(None),
+        },
+    };
+    if hash_bytes(&content) != *hash {
+        return Err(OakError::Database(format!(
+            "stored bytes for blob {hash} do not match its hash"
+        )));
+    }
+    Ok(Some(content))
+}
+
+/// `GET /api/{owner}/{name}/raw/{head}/{*path}` — one file's bytes at a
+/// published commit. The CLI's parent sync falls back to this for blobs a
+/// merged `main` references that it has never seen.
+async fn raw_file(
+    State(state): State<ServeState>,
+    AxPath((owner, name, head, path)): AxPath<(String, String, String, String)>,
+) -> std::result::Result<Response, ServeError> {
+    let root = state.root.clone();
+    blocking(move || {
+        let repo = open_existing(&root, &owner, &name)?;
+        let head = Hash::from_hex(&head)
+            .map_err(|error| ServeError::bad_request(format!("invalid commit hash: {error}")))?;
+        let not_found = || ServeError::not_found(format!("'{path}' not found at {head}"));
+        if !published_object_closure(&repo)?
+            .commits
+            .contains(head.as_str())
+        {
+            return Err(not_found());
+        }
+        let commit = repo.get_commit(&head)?.ok_or_else(not_found)?;
+        let entry = repo
+            .resolve_path_in_tree(&commit.manifest_hash, &path)?
+            .filter(|entry| entry.kind == oak_core::TreeEntryKind::Blob)
+            .ok_or_else(not_found)?;
+        let content = read_blob_content(&repo, &entry.hash)?
+            .ok_or_else(|| ServeError::internal(format!("blob {} is incomplete", entry.hash)))?;
+        Ok((
+            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+            content,
+        )
+            .into_response())
+    })
+    .await
 }
 
 /// Upper bound on hashes per `blobs/info` request. Hosted pages its lookups
@@ -3065,11 +4423,18 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 }
 
 /// Optional shared-secret gate. Active only when `--token` is set.
+///
+/// [`CLI_AUTH_PATH`] is the one exemption: a browser loading the `oak login`
+/// page has no bearer header to send, so that page takes the token as a form
+/// field instead and [`cli_auth_submit`] checks it.
 async fn require_token(
     State(state): State<ServeState>,
     request: Request,
     next: Next,
 ) -> std::result::Result<Response, ServeError> {
+    if request.uri().path() == CLI_AUTH_PATH {
+        return Ok(next.run(request).await);
+    }
     if let Some(expected) = &state.token {
         let presented = request
             .headers()
@@ -3086,12 +4451,284 @@ async fn require_token(
     Ok(next.run(request).await)
 }
 
+// ---------------------------------------------------------------------------
+// `oak login` page
+// ---------------------------------------------------------------------------
+
+/// The page `oak login` opens (`{remote}/cli-auth?callback=…&state=…`, or bare
+/// for its manual paste flow). `oak serve` has no accounts, so "signing in"
+/// means pasting the shared `--token` and picking the name `oak whoami` shows;
+/// the CLI then stores that token like any other login.
+const CLI_AUTH_PATH: &str = "/cli-auth";
+
+#[derive(Deserialize)]
+struct CliAuthQuery {
+    #[serde(default)]
+    callback: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct CliAuthForm {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    callback: String,
+    #[serde(default)]
+    state: String,
+}
+
+/// Where an authorized submit sends the token: the `oak login` loopback
+/// listener, or `None` for the manual flow (no callback), which shows a
+/// `username:token` code to paste instead. Only `http://127.0.0.1:<port>` and
+/// `http://localhost:<port>` pass, so this page can never hand the token to
+/// another host. The origin is rebuilt from the parsed parts rather than
+/// echoed back.
+fn cli_auth_callback(
+    callback: &str,
+    state: &str,
+) -> std::result::Result<Option<String>, &'static str> {
+    if callback.is_empty() {
+        return Ok(None);
+    }
+    let invalid = "callback must be http://127.0.0.1:<port> or http://localhost:<port>";
+    let rest = callback.strip_prefix("http://").ok_or(invalid)?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = rest.split_once(':').ok_or(invalid)?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return Err(invalid);
+    }
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid);
+    }
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or(invalid)?;
+    if state.is_empty() {
+        return Err("callback is missing its state; re-run `oak login`");
+    }
+    Ok(Some(format!("http://{host}:{port}")))
+}
+
+/// A display name for the stored credential. `:` is refused because the
+/// manual flow's code is `username:token`, split at the first colon.
+fn cli_auth_username(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    let valid = !name.is_empty()
+        && name.chars().count() <= 64
+        && !name.chars().any(|c| c == ':' || c.is_control());
+    valid.then_some(name)
+}
+
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Headers for every `/cli-auth` response: the pages carry a secret (the form
+/// takes it; the manual code and the redirect echo it), so nothing may cache
+/// or frame them.
+const CLI_AUTH_HEADERS: [(axum::http::HeaderName, &str); 4] = [
+    (axum::http::header::CACHE_CONTROL, "no-store"),
+    (axum::http::header::REFERRER_POLICY, "no-referrer"),
+    (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+    (
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+    ),
+];
+
+const CLI_AUTH_STYLE: &str = r#"<style>
+:root{--bg:255 255 255;--fg:0 0 0}
+@media(prefers-color-scheme:dark){:root{--bg:0 0 0;--fg:255 255 255}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+  background:rgb(var(--bg));color:rgb(var(--fg));padding:24px;
+  font-family:'Geist Mono','JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased}
+main{width:100%;max-width:420px}
+.brand{font-weight:600;letter-spacing:-.02em;margin-bottom:18px}
+h1{margin:0 0 6px;font-size:16px;font-weight:600;letter-spacing:-.01em}
+p{margin:0 0 14px;color:rgb(var(--fg)/.62)}
+code{font-family:inherit;border:1px solid rgb(var(--fg)/.25);padding:0 5px}
+label{display:block;margin:0 0 12px}
+input{display:block;width:100%;margin-top:4px;padding:7px 9px;font:inherit;color:inherit;
+  background:rgb(var(--bg));border:1px solid rgb(var(--fg)/.35);border-radius:0}
+button{font:inherit;font-weight:600;color:rgb(var(--bg));background:rgb(var(--fg));
+  border:1px solid rgb(var(--fg));padding:6px 14px;cursor:pointer}
+.err{color:rgb(var(--fg));font-weight:600}
+pre{margin:0 0 14px;padding:10px;border:1px solid rgb(var(--fg));white-space:pre-wrap;
+  word-break:break-all;user-select:all}
+</style>"#;
+
+fn cli_auth_page(status: StatusCode, title: &str, body: &str) -> Response {
+    let html = format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
+         <title>oak serve · {title}</title>\n{CLI_AUTH_STYLE}</head>\n\
+         <body><main><div class=\"brand\">oak serve</div>\n{body}\n</main></body></html>",
+        title = html_escape(title),
+    );
+    (status, CLI_AUTH_HEADERS, axum::response::Html(html)).into_response()
+}
+
+fn cli_auth_form_page(
+    status: StatusCode,
+    callback: &str,
+    state: &str,
+    username: &str,
+    error: Option<&str>,
+) -> Response {
+    let next = if callback.is_empty() {
+        "you'll get a code to paste back into the terminal running <code>oak login</code>."
+    } else {
+        "your terminal picks the login up as soon as you authorize."
+    };
+    let error = error
+        .map(|error| format!("<p class=\"err\">{}</p>\n", html_escape(error)))
+        .unwrap_or_default();
+    let body = format!(
+        "<h1>authorize the oak cli</h1>\n\
+         <p>paste the token this server was started with (<code>--token</code> or \
+         <code>OAK_SERVE_TOKEN</code>) and pick the name <code>oak whoami</code> \
+         shows. {next}</p>\n{error}\
+         <form method=\"post\" action=\"{CLI_AUTH_PATH}\">\n\
+         <input type=\"hidden\" name=\"callback\" value=\"{callback}\">\n\
+         <input type=\"hidden\" name=\"state\" value=\"{state}\">\n\
+         <label>token<input type=\"password\" name=\"token\" required autofocus \
+         autocomplete=\"current-password\"></label>\n\
+         <label>username<input type=\"text\" name=\"username\" value=\"{username}\" \
+         maxlength=\"64\" required autocomplete=\"username\"></label>\n\
+         <button type=\"submit\">authorize</button>\n</form>",
+        callback = html_escape(callback),
+        state = html_escape(state),
+        username = html_escape(username),
+    );
+    cli_auth_page(status, "authorize", &body)
+}
+
+fn cli_auth_open_page() -> Response {
+    cli_auth_page(
+        StatusCode::OK,
+        "no login needed",
+        "<h1>no login needed</h1>\n\
+         <p>this server runs without <code>--token</code>, so every <code>oak</code> \
+         command already works against it, with no <code>oak login</code> and no \
+         <code>OAK_API_KEY</code>.</p>\n\
+         <p>stop the waiting <code>oak login</code> with ctrl-c.</p>",
+    )
+}
+
+fn cli_auth_bad_callback_page(message: &str) -> Response {
+    cli_auth_page(
+        StatusCode::BAD_REQUEST,
+        "bad login link",
+        &format!(
+            "<h1>bad login link</h1>\n<p>{}.</p>\n\
+             <p>re-run <code>oak login</code> to get a fresh link.</p>",
+            html_escape(message)
+        ),
+    )
+}
+
+/// `GET /cli-auth` — the login form (or, on an open server, a note that no
+/// login is needed). Reachable without the bearer token; see [`require_token`].
+async fn cli_auth(State(state): State<ServeState>, Query(query): Query<CliAuthQuery>) -> Response {
+    if state.token.is_none() {
+        return cli_auth_open_page();
+    }
+    if let Err(message) = cli_auth_callback(&query.callback, &query.state) {
+        return cli_auth_bad_callback_page(message);
+    }
+    cli_auth_form_page(StatusCode::OK, &query.callback, &query.state, "", None)
+}
+
+/// `POST /cli-auth` — check the pasted token, then 303 to the `oak login`
+/// loopback listener with `token`, `username`, and `state` (what its
+/// `handle_callback` parses), or show the `username:token` code for the
+/// manual flow.
+async fn cli_auth_submit(
+    State(state): State<ServeState>,
+    axum::Form(form): axum::Form<CliAuthForm>,
+) -> Response {
+    let Some(expected) = state.token.as_deref() else {
+        return cli_auth_open_page();
+    };
+    let callback = match cli_auth_callback(&form.callback, &form.state) {
+        Ok(callback) => callback,
+        Err(message) => return cli_auth_bad_callback_page(message),
+    };
+    if !constant_time_eq(&form.token, expected) {
+        return cli_auth_form_page(
+            StatusCode::UNAUTHORIZED,
+            &form.callback,
+            &form.state,
+            &form.username,
+            Some("that token doesn't match this server's --token."),
+        );
+    }
+    let Some(username) = cli_auth_username(&form.username) else {
+        return cli_auth_form_page(
+            StatusCode::BAD_REQUEST,
+            &form.callback,
+            &form.state,
+            &form.username,
+            Some("pick a username of 1-64 characters without ':'."),
+        );
+    };
+    match callback {
+        Some(origin) => {
+            let location = format!(
+                "{origin}/?token={token}&username={username}&state={state}",
+                token = urlencoding::encode(expected),
+                username = urlencoding::encode(username),
+                state = urlencoding::encode(&form.state),
+            );
+            (CLI_AUTH_HEADERS, axum::response::Redirect::to(&location)).into_response()
+        }
+        None => cli_auth_page(
+            StatusCode::OK,
+            "authorized",
+            &format!(
+                "<h1>authorized</h1>\n\
+                 <p>paste this code into the terminal running <code>oak login</code>:</p>\n\
+                 <pre>{}</pre>\n<p>then close this tab.</p>",
+                html_escape(&format!("{username}:{expected}"))
+            ),
+        ),
+    }
+}
+
 fn build_router(state: ServeState) -> Router {
     Router::new()
+        .route(
+            CLI_AUTH_PATH,
+            get(cli_auth)
+                .post(cli_auth_submit)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/capabilities", get(capabilities))
+        .route("/api/whoami", get(whoami))
         .route(
             "/api/repos",
-            post(create_repo).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
+            get(list_repos)
+                .post(create_repo)
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
         .route("/api/{owner}/{name}", get(get_repo))
         .route("/api/{owner}/{name}/push", post(push))
@@ -3101,11 +4738,27 @@ fn build_router(state: ServeState) -> Router {
             post(abort_staged_push_v1).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/{owner}/{name}/pull", get(pull))
+        .route("/api/{owner}/{name}/ci/runs", get(list_ci_runs))
+        .route("/api/{owner}/{name}/integrity", get(content_integrity))
+        .route(
+            "/api/{owner}/{name}/integrity/capabilities",
+            get(integrity_capabilities),
+        )
+        .route("/api/{owner}/{name}/raw/{head}/{*path}", get(raw_file))
         .route(
             "/api/{owner}/{name}/commits/info",
             post(commit_info).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
+        .route("/api/{owner}/{name}/branches", get(list_branches))
         .route("/api/{owner}/{name}/branches/{branch}", get(get_branch))
+        .route(
+            "/api/{owner}/{name}/branches/{branch}/merge",
+            post(merge_branch),
+        )
+        .route(
+            "/api/{owner}/{name}/branches/{branch}/rename",
+            post(rename_branch).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route(
             "/api/{owner}/{name}/blobs/info",
             post(blob_info).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
@@ -3165,37 +4818,18 @@ async fn resume_mapping_proof_workers(root: PathBuf) -> Result<()> {
     let scan_root = root.clone();
     let claims = blocking(move || {
         let mut claims = Vec::new();
-        let owners = std::fs::read_dir(&scan_root)
-            .map_err(|error| ServeError::internal(format!("scan Serve data root: {error}")))?;
-        for owner_entry in owners.flatten().filter(|entry| entry.path().is_dir()) {
-            let owner = owner_entry.file_name().to_string_lossy().to_string();
-            if check_segment(&owner).is_err() {
-                continue;
-            }
-            let repos = match std::fs::read_dir(owner_entry.path()) {
-                Ok(repos) => repos,
-                Err(_) => continue,
-            };
-            for repo_entry in repos.flatten().filter(|entry| entry.path().is_file()) {
-                let filename = repo_entry.file_name().to_string_lossy().to_string();
-                let Some(name) = filename.strip_suffix(".oakdb").map(str::to_string) else {
-                    continue;
-                };
-                if check_segment(&name).is_err() {
-                    continue;
-                }
-                let repo = open_existing(&scan_root, &owner, &name)?;
-                let now = chrono::Utc::now().timestamp();
-                for token in repo.list_resumable_serve_mapping_proofs(now)? {
-                    let worker_token = uuid::Uuid::new_v4().simple().to_string();
-                    if repo.claim_serve_mapping_proof(
-                        &token,
-                        &worker_token,
-                        now,
-                        now + MAPPING_PROOF_LEASE_SECS,
-                    )? {
-                        claims.push((owner.clone(), name.clone(), token, worker_token));
-                    }
+        for (owner, name) in scan_repos(&scan_root)? {
+            let repo = open_existing(&scan_root, &owner, &name)?;
+            let now = chrono::Utc::now().timestamp();
+            for token in repo.list_resumable_serve_mapping_proofs(now)? {
+                let worker_token = uuid::Uuid::new_v4().simple().to_string();
+                if repo.claim_serve_mapping_proof(
+                    &token,
+                    &worker_token,
+                    now,
+                    now + MAPPING_PROOF_LEASE_SECS,
+                )? {
+                    claims.push((owner.clone(), name.clone(), token, worker_token));
                 }
             }
         }
@@ -3230,7 +4864,7 @@ pub async fn spawn_loopback(dir: PathBuf) -> Result<String> {
     std::fs::create_dir_all(&dir)?;
     let root = dir.canonicalize().unwrap_or(dir);
     resume_mapping_proof_workers(root.clone()).await?;
-    let app = build_router(ServeState { root, token: None });
+    let app = build_router(ServeState::new(root, None));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| OakError::Server(format!("failed to bind loopback: {e}")))?;
@@ -3261,10 +4895,7 @@ pub async fn run(dir: PathBuf, host: IpAddr, port: u16, token: Option<String>) -
     std::fs::create_dir_all(&dir)?;
     let root = dir.canonicalize().unwrap_or(dir);
     let has_token = token.is_some();
-    let state = ServeState {
-        root: root.clone(),
-        token: token.map(Arc::new),
-    };
+    let state = ServeState::new(root.clone(), token);
     resume_mapping_proof_workers(root.clone()).await?;
     let app = build_router(state);
 
@@ -3291,6 +4922,11 @@ pub async fn run(dir: PathBuf, host: IpAddr, port: u16, token: Option<String>) -
     crate::output::print_line(&format!(
         "clone with:  oak clone http://<host>:{port}/<owner>/<name>"
     ));
+    if has_token {
+        crate::output::print_line(&format!(
+            "log in with: oak login -r http://<host>:{port}  (paste the token in the browser)"
+        ));
+    }
 
     axum::serve(listener, app)
         .await
@@ -3492,8 +5128,12 @@ mod tests {
 
     /// Spin the real router on an ephemeral port; returns its base URL.
     async fn spawn_server(root: PathBuf) -> String {
+        spawn_server_with_token(root, None).await
+    }
+
+    async fn spawn_server_with_token(root: PathBuf, token: Option<&str>) -> String {
         resume_mapping_proof_workers(root.clone()).await.unwrap();
-        let state = ServeState { root, token: None };
+        let state = ServeState::new(root, token.map(str::to_string));
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3501,6 +5141,217 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn cli_auth_callback_allows_only_loopback_origins() {
+        for (callback, origin) in [
+            ("http://127.0.0.1:4321", "http://127.0.0.1:4321"),
+            ("http://127.0.0.1:4321/", "http://127.0.0.1:4321"),
+            ("http://localhost:65535", "http://localhost:65535"),
+        ] {
+            assert_eq!(
+                cli_auth_callback(callback, "st"),
+                Ok(Some(origin.to_string())),
+                "{callback}"
+            );
+        }
+        assert_eq!(cli_auth_callback("", ""), Ok(None), "the manual flow");
+        for callback in [
+            "https://127.0.0.1:4321",
+            "HTTP://127.0.0.1:4321",
+            "//127.0.0.1:4321",
+            "http://127.0.0.1",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:+80",
+            "http://127.0.0.1:4321/steal",
+            "http://127.0.0.1:4321?x=1",
+            "http://127.0.0.1:4321#x",
+            "http://127.0.0.1:4321@evil.example",
+            "http://user@127.0.0.1:4321",
+            "http://127.0.0.1.evil.example:4321",
+            "http://localhost.evil.example:4321",
+            "http://evil.example:4321",
+            "http://[::1]:4321",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                cli_auth_callback(callback, "st").is_err(),
+                "{callback} must be refused"
+            );
+        }
+        assert!(
+            cli_auth_callback("http://127.0.0.1:4321", "").is_err(),
+            "a callback without its state can't complete a login"
+        );
+    }
+
+    /// POST the `oak login` form without following the redirect, so the test
+    /// sees exactly where the server sends the browser.
+    async fn cli_auth_post(base: &str, fields: &[(&str, &str)]) -> reqwest::Response {
+        crate::http::ensure_crypto_provider();
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .post(format!("{base}/cli-auth"))
+            .form(fields)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_auth_redirects_to_loopback_only_with_the_right_token() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (token_root, open_root) = (temp.path().join("token"), temp.path().join("open"));
+        std::fs::create_dir_all(&token_root).unwrap();
+        std::fs::create_dir_all(&open_root).unwrap();
+        let base = spawn_server_with_token(token_root, Some("s3cret")).await;
+        let callback = "http://127.0.0.1:4321";
+        let page_url = |callback: &str| {
+            format!(
+                "{base}/cli-auth?callback={}&state=a%22b",
+                urlencoding::encode(callback)
+            )
+        };
+
+        // The page loads without a bearer token; the API beside it doesn't.
+        let page = test_client().get(page_url(callback)).send().await.unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.headers()["cache-control"], "no-store");
+        let html = page.text().await.unwrap();
+        assert!(
+            html.contains(r#"name="callback" value="http://127.0.0.1:4321""#),
+            "{html}"
+        );
+        assert!(html.contains(r#"name="state" value="a&quot;b""#), "{html}");
+        assert_eq!(
+            get_json(format!("{base}/api/whoami")).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // A wrong token re-renders the form, keeping the name, and goes nowhere.
+        let wrong = cli_auth_post(
+            &base,
+            &[
+                ("token", "s3cre"),
+                ("username", "alice"),
+                ("callback", callback),
+                ("state", "st"),
+            ],
+        )
+        .await;
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        assert!(wrong.headers().get("location").is_none());
+        let html = wrong.text().await.unwrap();
+        assert!(html.contains("match this server"), "{html}");
+        assert!(html.contains(r#"value="alice""#), "{html}");
+        assert!(!html.contains("s3cret"), "{html}");
+
+        // The right token sends the browser back to the CLI's listener with
+        // the three fields `oak login`'s `handle_callback` reads.
+        let redirected = cli_auth_post(
+            &base,
+            &[
+                ("token", "s3cret"),
+                ("username", " alice smith "),
+                ("callback", callback),
+                ("state", "a b&c"),
+            ],
+        )
+        .await;
+        assert_eq!(redirected.status(), StatusCode::SEE_OTHER);
+        assert_eq!(redirected.headers()["cache-control"], "no-store");
+        assert_eq!(
+            redirected.headers()["location"],
+            "http://127.0.0.1:4321/?token=s3cret&username=alice%20smith&state=a%20b%26c"
+        );
+        let localhost = cli_auth_post(
+            &base,
+            &[
+                ("token", "s3cret"),
+                ("username", "bob"),
+                ("callback", "http://localhost:9/"),
+                ("state", "st"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            localhost.headers()["location"],
+            "http://localhost:9/?token=s3cret&username=bob&state=st"
+        );
+
+        // Callbacks off loopback are refused even with the right token, and
+        // the page won't render a form that would post toward them.
+        for evil in [
+            "http://evil.example:4321",
+            "http://127.0.0.1:4321@evil.example",
+            "https://127.0.0.1:4321",
+        ] {
+            let refused = cli_auth_post(
+                &base,
+                &[
+                    ("token", "s3cret"),
+                    ("username", "alice"),
+                    ("callback", evil),
+                    ("state", "st"),
+                ],
+            )
+            .await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{evil}");
+            assert!(refused.headers().get("location").is_none(), "{evil}");
+            assert!(!refused.text().await.unwrap().contains("s3cret"), "{evil}");
+            let page = test_client().get(page_url(evil)).send().await.unwrap();
+            assert_eq!(page.status(), StatusCode::BAD_REQUEST, "{evil}");
+        }
+
+        // A ':' in the name would split the manual code in the wrong place.
+        let bad_name = cli_auth_post(
+            &base,
+            &[
+                ("token", "s3cret"),
+                ("username", "a:b"),
+                ("callback", callback),
+                ("state", "st"),
+            ],
+        )
+        .await;
+        assert_eq!(bad_name.status(), StatusCode::BAD_REQUEST);
+        assert!(bad_name.headers().get("location").is_none());
+
+        // No callback is the manual flow: show the code to paste back.
+        let manual = cli_auth_post(&base, &[("token", "s3cret"), ("username", "alice")]).await;
+        assert_eq!(manual.status(), StatusCode::OK);
+        assert!(manual
+            .text()
+            .await
+            .unwrap()
+            .contains("<pre>alice:s3cret</pre>"));
+
+        // An open server has nothing to log in to.
+        let open = spawn_server(open_root).await;
+        let page = test_client()
+            .get(format!("{open}/cli-auth"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        assert!(page.text().await.unwrap().contains("no login needed"));
+        let submitted = cli_auth_post(
+            &open,
+            &[
+                ("token", "anything"),
+                ("username", "alice"),
+                ("callback", callback),
+                ("state", "st"),
+            ],
+        )
+        .await;
+        assert!(submitted.headers().get("location").is_none());
+        assert!(submitted.text().await.unwrap().contains("no login needed"));
     }
 
     /// Seed `oak/oak` with one branch holding one commit, mirroring a repo
@@ -6076,5 +7927,548 @@ mod tests {
 
         let missing = pull_query(&base, "?depth=1&branch_name=nope").await;
         assert!(missing.commits.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Collaboration surface: merge, rename, listings, integrity, raw
+    // -----------------------------------------------------------------------
+
+    /// Open a feature branch row parented on `main`, as a first push would.
+    fn open_feature(repo: &SqliteRepository, name: &str, description: &str) {
+        repo.store_branch(&Branch::new(
+            name.to_string(),
+            Some(description.to_string()),
+            Some("main".to_string()),
+        ))
+        .unwrap();
+    }
+
+    /// Commit `files` as the whole tree of `branch` on top of `parent` and
+    /// move the branch head there. Returns the commit hash.
+    fn commit_tree(
+        repo: &SqliteRepository,
+        branch: &str,
+        parent: Option<Hash>,
+        files: &[(&str, &str)],
+    ) -> Hash {
+        let entries = files
+            .iter()
+            .map(|(path, content)| oak_core::ManifestEntry {
+                path: path.to_string(),
+                blob_hash: repo.put_blob(content.as_bytes().to_vec()).unwrap(),
+                mode: oak_core::FileMode::Regular,
+            })
+            .collect();
+        let manifest = repo.put_manifest(entries).unwrap();
+        let commit = Commit::new(
+            branch.to_string(),
+            parent,
+            None,
+            manifest,
+            "tester".to_string(),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        repo.store_commit(&commit).unwrap();
+        repo.set_branch_head(branch, &commit.hash).unwrap();
+        commit.hash
+    }
+
+    async fn post_json(
+        url: String,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = test_client().post(url);
+        let request = match body {
+            Some(body) => request.json(&body),
+            None => request,
+        };
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        (
+            status,
+            response.json().await.unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn get_json(url: String) -> (StatusCode, serde_json::Value) {
+        let response = test_client().get(url).send().await.unwrap();
+        let status = response.status();
+        (
+            status,
+            response.json().await.unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn merge(base: &str, branch: &str) -> (StatusCode, serde_json::Value) {
+        post_json(format!("{base}/api/oak/oak/branches/{branch}/merge"), None).await
+    }
+
+    async fn raw(base: &str, commit: &str, path: &str) -> (StatusCode, Vec<u8>) {
+        let response = test_client()
+            .get(format!("{base}/api/oak/oak/raw/{commit}/{path}"))
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.bytes().await.unwrap().to_vec())
+    }
+
+    /// Every commit the server hands out must re-verify against its hash on
+    /// the client, which hashes the branch label too.
+    async fn assert_commits_verify(base: &str, hashes: &[String]) {
+        let (status, info) = post_json(
+            format!("{base}/api/oak/oak/commits/info"),
+            Some(serde_json::json!({ "hashes": hashes })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let info: CommitInfoResponse = serde_json::from_value(info).unwrap();
+        assert_eq!(info.commits.len(), hashes.len());
+        for commit in &info.commits {
+            oak_core::protocol::commit_data_to_core(commit)
+                .unwrap_or_else(|error| panic!("commit {} does not verify: {error}", commit.hash));
+        }
+    }
+
+    /// The first merge bootstraps an empty `main` from the branch; the next
+    /// one squashes onto it. Both match hosted's receipt and commit shape.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merge_bootstraps_main_then_squashes_onto_it() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let first = {
+            let repo = open_for_write(&root, "oak", "oak").unwrap();
+            open_feature(&repo, "first", "  initial import  ");
+            commit_tree(&repo, "first", None, &[("README.md", "hello\n")])
+        };
+        let base = spawn_server(root.clone()).await;
+
+        let (status, receipt) = merge(&base, "first").await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["message"], "initial import");
+        assert_eq!(receipt["merge_parent_hash"], first.to_string());
+        assert!(
+            receipt.get("parent_hash").is_none(),
+            "bootstrap has no parent"
+        );
+        let main1 = receipt["commit_hash"].as_str().unwrap().to_string();
+
+        let second = {
+            let repo = open_existing(&root, "oak", "oak").unwrap();
+            assert_eq!(
+                repo.get_branch_head("main").unwrap().unwrap().as_str(),
+                main1
+            );
+            assert_eq!(
+                repo.get_branch("first").unwrap().unwrap().status,
+                BranchStatus::Closed
+            );
+            let squash = repo.get_commit(&Hash(main1.clone())).unwrap().unwrap();
+            assert_eq!(squash.branch_name, "main");
+            assert_eq!(squash.author, "tester");
+            open_feature(&repo, "second", "");
+            commit_tree(
+                &repo,
+                "second",
+                Some(Hash(main1.clone())),
+                &[("README.md", "hello\n"), ("two.txt", "2\n")],
+            )
+        };
+        let (status, receipt) = merge(&base, "second").await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["parent_hash"], main1);
+        assert_eq!(receipt["merge_parent_hash"], second.to_string());
+        assert_eq!(
+            receipt["message"], "second",
+            "empty description falls back to the name"
+        );
+        // Main hadn't moved since the fork, so the result is the branch tree.
+        let repo = open_existing(&root, "oak", "oak").unwrap();
+        let second_manifest = repo.get_commit(&second).unwrap().unwrap().manifest_hash;
+        assert_eq!(receipt["manifest_hash"], second_manifest.to_string());
+        let main2 = receipt["commit_hash"].as_str().unwrap().to_string();
+        assert_commits_verify(&base, &[main1.clone(), main2.clone()]).await;
+
+        let (status, branches) = get_json(format!("{base}/api/oak/oak/branches")).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = branches["branches"].as_array().unwrap();
+        let row = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap().clone();
+        assert_eq!(row("main")["head"], main2);
+        assert_eq!(row("first")["status"], "closed");
+        assert_eq!(row("second")["status"], "closed");
+        let (_, repo_info) = get_json(format!("{base}/api/oak/oak")).await;
+        assert_eq!(repo_info["head"], main2);
+    }
+
+    /// Edits to different lines of one file merge cleanly server-side (hosted
+    /// runs the same diffy merge); overlapping edits come back as a 409 with
+    /// `conflict_paths` and leave the branch open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merge_text_merges_disjoint_edits_and_refuses_overlaps() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        {
+            let repo = open_for_write(&root, "oak", "oak").unwrap();
+            open_feature(&repo, "seed", "seed");
+            commit_tree(&repo, "seed", None, &[("notes.txt", "a\nb\nc\nd\ne\n")]);
+        }
+        let base = spawn_server(root.clone()).await;
+        let (status, seeded) = merge(&base, "seed").await;
+        assert_eq!(status, StatusCode::OK, "{seeded}");
+        let fork = Hash(seeded["commit_hash"].as_str().unwrap().to_string());
+        {
+            let repo = open_existing(&root, "oak", "oak").unwrap();
+            for (branch, content) in [
+                ("top", "A\nb\nc\nd\ne\n"),
+                ("bottom", "a\nb\nc\nd\nE\n"),
+                ("clash", "a2\nb\nc\nd\ne\n"),
+            ] {
+                open_feature(&repo, branch, branch);
+                commit_tree(&repo, branch, Some(fork.clone()), &[("notes.txt", content)]);
+            }
+        }
+        assert_eq!(merge(&base, "top").await.0, StatusCode::OK);
+        let (status, receipt) = merge(&base, "bottom").await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        let main = receipt["commit_hash"].as_str().unwrap();
+        let (status, bytes) = raw(&base, main, "notes.txt").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(String::from_utf8(bytes).unwrap(), "A\nb\nc\nd\nE\n");
+        // The merged blob is new to the server and must be pullable.
+        let pulled = pull_query(&base, "").await;
+        assert!(pulled.commits.iter().any(|commit| commit.hash == main));
+
+        let (status, conflict) = merge(&base, "clash").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["conflict_paths"], serde_json::json!(["notes.txt"]));
+        assert!(conflict["error"]
+            .as_str()
+            .unwrap()
+            .contains("overlapping edits on both branches: notes.txt"));
+        let repo = open_existing(&root, "oak", "oak").unwrap();
+        assert_eq!(
+            repo.get_branch("clash").unwrap().unwrap().status,
+            BranchStatus::Open
+        );
+        assert_eq!(
+            repo.get_branch_head("main").unwrap().unwrap().as_str(),
+            main
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merge_refuses_unknown_closed_and_empty_branches() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        {
+            let repo = open_for_write(&root, "oak", "oak").unwrap();
+            open_feature(&repo, "work", "work");
+            commit_tree(&repo, "work", None, &[("a.txt", "a\n")]);
+        }
+        let base = spawn_server(root.clone()).await;
+        assert_eq!(merge(&base, "missing").await.0, StatusCode::NOT_FOUND);
+        let (status, receipt) = merge(&base, "work").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, again) = merge(&base, "work").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The CLI recovers from exactly this wording.
+        assert!(again["error"].as_str().unwrap().contains("already closed"));
+
+        {
+            let repo = open_existing(&root, "oak", "oak").unwrap();
+            open_feature(&repo, "noop", "noop");
+            commit_tree(
+                &repo,
+                "noop",
+                Some(Hash(receipt["commit_hash"].as_str().unwrap().to_string())),
+                &[("a.txt", "a\n")],
+            );
+        }
+        let (status, noop) = merge(&base, "noop").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(noop["error"].as_str().unwrap().contains("no changes"));
+        // `force=1` is accepted (it only bypasses a CI gate serve never has).
+        let (status, _) = post_json(
+            format!("{base}/api/oak/oak/branches/noop/merge?force=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A rename moves the branch, never its commits' labels: the label is
+    /// hashed, so relabelled commits would stop verifying for other clones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rename_keeps_commits_verifiable_and_is_replayed_through_pull() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let old_head = {
+            let repo = open_for_write(&root, "oak", "oak").unwrap();
+            open_feature(&repo, "taken", "taken");
+            commit_tree(&repo, "taken", None, &[("t.txt", "t\n")]);
+            open_feature(&repo, "old", "renamed work");
+            commit_tree(&repo, "old", None, &[("o.txt", "o\n")])
+        };
+        let base = spawn_server(root.clone()).await;
+        let rename = |from: &str, to: &str| {
+            post_json(
+                format!("{base}/api/oak/oak/branches/{from}/rename"),
+                Some(serde_json::json!({ "new_name": to })),
+            )
+        };
+        assert_eq!(rename("missing", "x").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(rename("old", "taken").await.0, StatusCode::CONFLICT);
+        assert_eq!(rename("old", "main").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(rename("old", "has/slash").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(rename("main", "x").await.0, StatusCode::BAD_REQUEST);
+
+        let (status, event) = rename("old", "new").await;
+        assert_eq!(status, StatusCode::OK, "{event}");
+        assert_eq!(event["id"], 1);
+        assert_eq!(event["old_name"], "old");
+        assert_eq!(event["new_name"], "new");
+        assert!(event["renamed_at"].is_string());
+
+        let repo = open_existing(&root, "oak", "oak").unwrap();
+        assert!(repo.get_branch("old").unwrap().is_none());
+        let row = repo.get_branch("new").unwrap().unwrap();
+        assert_eq!(row.description.as_deref(), Some("renamed work"));
+        assert_eq!(repo.get_branch_head("new").unwrap(), Some(old_head.clone()));
+        assert_eq!(
+            repo.get_commit(&old_head).unwrap().unwrap().branch_name,
+            "old",
+            "commit labels are immutable"
+        );
+
+        // Pulling the new name still ships the pre-rename commit, verifiably.
+        let pulled = pull_query(&base, "?branch_name=new").await;
+        assert_eq!(pulled_hashes(&pulled), vec![old_head.to_string()]);
+        for commit in &pulled.commits {
+            oak_core::protocol::commit_data_to_core(commit).unwrap();
+        }
+        assert_eq!(pulled.renames.len(), 1);
+        assert!(pull_query(&base, "?branch_name=new&since_rename_id=1")
+            .await
+            .renames
+            .is_empty());
+        // A commit pushed after the rename joins the same history.
+        let next = commit_tree(&repo, "new", Some(old_head.clone()), &[("o.txt", "o2\n")]);
+        record_published_objects(&repo, [next.to_string()], [], []).unwrap();
+        let pulled = pull_query(&base, &format!("?branch_name=new&since={old_head}")).await;
+        assert_eq!(pulled_hashes(&pulled), vec![next.to_string()]);
+        // A second rename chains through the log.
+        assert_eq!(rename("new", "newer").await.0, StatusCode::OK);
+        let pulled = pull_query(&base, "?branch_name=newer").await;
+        assert_eq!(pulled_hashes(&pulled), hex(&[old_head, next]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listings_whoami_and_ci_answer_like_hosted() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        seed_branch(&root, "topic", "topic");
+        open_for_write(&root, "acme", "empty").unwrap();
+        let base = spawn_server(root.clone()).await;
+
+        let (status, repos) = get_json(format!("{base}/api/repos?sort=name")).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<_> = repos["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}/{}",
+                    row["owner"].as_str().unwrap(),
+                    row["name"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(names, vec!["acme/empty", "oak/oak"]);
+
+        let (status, branches) = get_json(format!("{base}/api/oak/oak/branches")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(branches["branches"][0]["name"], "topic");
+        assert_eq!(branches["branches"][0]["status"], "open");
+        assert_eq!(
+            get_json(format!("{base}/api/oak/nope/branches")).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        // An open server must not 401 whoami: `oak finish` reads that as
+        // "credentials required".
+        let (status, me) = get_json(format!("{base}/api/whoami")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(me["username"], "oak-serve");
+
+        let (status, runs) = get_json(format!("{base}/api/oak/oak/ci/runs?limit=50")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(runs, serde_json::json!([]));
+        assert_eq!(
+            get_json(format!("{base}/api/oak/nope/ci/runs")).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_serves_published_files_only() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let (head, orphan) = {
+            let repo = open_for_write(&root, "oak", "oak").unwrap();
+            open_feature(&repo, "docs", "docs");
+            let head = commit_tree(&repo, "docs", None, &[("guide/intro.md", "# Intro\n")]);
+            let orphan = Commit::new(
+                "docs".to_string(),
+                None,
+                None,
+                repo.get_commit(&head).unwrap().unwrap().manifest_hash,
+                "other".to_string(),
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            repo.store_commit(&orphan).unwrap();
+            (head, orphan.hash)
+        };
+        let base = spawn_server(root).await;
+        let (status, bytes) = raw(&base, head.as_str(), "guide/intro.md").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, b"# Intro\n");
+        assert_eq!(
+            raw(&base, head.as_str(), "guide").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            raw(&base, head.as_str(), "nope.md").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            raw(&base, orphan.as_str(), "guide/intro.md").await.0,
+            StatusCode::NOT_FOUND,
+            "a stored but unpublished commit is not served"
+        );
+    }
+
+    /// Doctor-style proofs check every object the scope reaches; a clone's
+    /// bounded proof pins the root set, and pull refuses once it moves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn integrity_proves_scope_and_pull_enforces_the_snapshot() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let (main, side, feature) = seed_history(&root, 3, 2);
+        let base = spawn_server(root.clone()).await;
+        let integrity = |query: &str| get_json(format!("{base}/api/oak/oak/integrity?{query}"));
+
+        let (status, caps) = get_json(format!("{base}/api/oak/oak/integrity/capabilities")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(caps["clone_preflight_profile"], "bounded_v1");
+        assert_eq!(caps["selected_branch_acquisition"], "exact_head_v1");
+        assert_eq!(caps["credential_accepted"], false);
+
+        for verify in ["metadata", "existence", "bytes"] {
+            let (status, report) = integrity(&format!("verify={verify}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(report["healthy"], true, "{verify}: {report}");
+            assert_eq!(report["verification"], verify);
+            assert_eq!(
+                report["scope"]["commit_count"],
+                main.len() + 1 + feature.len()
+            );
+            assert!(report.get("snapshot_token").is_none());
+        }
+        let (_, shallow) = integrity("verify=metadata&depth=2").await;
+        assert_eq!(shallow["scope"]["depth"], 2);
+        assert_eq!(shallow["scope"]["commit_count"], 2);
+        let (_, budget) = integrity("verify=bytes&depth=3&max_bytes=1").await;
+        assert_eq!(budget["healthy"], false);
+        assert_eq!(budget["complete"], false);
+        assert_eq!(
+            budget["findings"][0]["code"],
+            "verification_budget_exhausted"
+        );
+        assert_eq!(
+            integrity("expected_head=00").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            integrity("selected_branch=feature").await.0,
+            StatusCode::BAD_REQUEST,
+            "selected_branch is a bounded_v1 clone parameter"
+        );
+
+        // Exact selected-branch acquisition, pinned by the snapshot.
+        let feature_head = feature.last().unwrap().to_string();
+        let (status, proof) = integrity(&format!(
+            "verify=metadata&proof_profile=bounded_v1&selected_branch=feature&expected_head={feature_head}&known_loss_protocol={}",
+            oak_core::protocol::KNOWN_LOSS_PROTOCOL
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{proof}");
+        assert_eq!(proof["selected_branch"]["head"], feature_head);
+        let token = proof["snapshot_token"].as_str().unwrap().to_string();
+        let pinned = format!(
+            "?selected_branch=feature&expected_head={feature_head}&integrity_snapshot={token}"
+        );
+        let pulled = pull_query(&base, &pinned).await;
+        let hashes = pulled_hashes(&pulled);
+        assert!(hashes.contains(&feature_head), "selected head shipped");
+        assert!(hashes.contains(&main.last().unwrap().to_string()));
+        let (status, _) = integrity(&format!(
+            "proof_profile=bounded_v1&selected_branch=feature&expected_head={}",
+            main[0]
+        ))
+        .await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED, "stale pin");
+        let unpinned = test_client()
+            .get(format!("{base}/api/oak/oak/pull?selected_branch=feature"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unpinned.status(), StatusCode::PRECONDITION_FAILED);
+
+        // Moving any root after the proof invalidates the snapshot.
+        open_existing(&root, "oak", "oak")
+            .unwrap()
+            .set_branch_head("side", &main[0])
+            .unwrap();
+        let moved = test_client()
+            .get(format!("{base}/api/oak/oak/pull{pinned}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(moved.status(), StatusCode::PRECONDITION_FAILED);
+        let _ = side;
+
+        // A head whose tree names a blob the server never received fails the
+        // proof and is attributed to the head.
+        {
+            let repo = open_existing(&root, "oak", "oak").unwrap();
+            let manifest = repo
+                .put_manifest(vec![oak_core::ManifestEntry {
+                    path: "lost.bin".to_string(),
+                    blob_hash: hash_bytes(b"never uploaded"),
+                    mode: oak_core::FileMode::Regular,
+                }])
+                .unwrap();
+            let commit = Commit::new(
+                "main".to_string(),
+                main.last().cloned(),
+                None,
+                manifest,
+                "tester".to_string(),
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            repo.store_commit(&commit).unwrap();
+            repo.set_branch_head("main", &commit.hash).unwrap();
+        }
+        let (_, broken) = integrity("verify=metadata").await;
+        assert_eq!(broken["healthy"], false);
+        assert_eq!(broken["head_affected"], true);
+        assert_eq!(broken["findings"][0]["code"], "missing_blob");
+        assert_eq!(broken["findings"][0]["affected"][0]["path"], "lost.bin");
     }
 }

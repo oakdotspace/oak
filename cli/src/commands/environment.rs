@@ -87,6 +87,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_BROWSER",
+        category: "tooling",
+        policy: ValuePolicy::Shown,
+        description: "Command `oak login` runs as `$OAK_BROWSER <url>` instead of the system browser; a failing command (e.g. `false`) switches to the manual paste flow.",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_NO_UPDATE_CHECK",
         category: "network",
         policy: ValuePolicy::Shown,

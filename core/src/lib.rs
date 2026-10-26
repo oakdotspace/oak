@@ -1377,6 +1377,9 @@ pub enum MetadataKey {
     /// an `oak serve` branch head. A superset is safe because hashes are
     /// immutable; it avoids rescanning all published history on every stage.
     ServePublishedClosure,
+    /// `oak serve`'s append-only branch rename log (JSON array of
+    /// `BranchRenameData`), replayed to other clones through pull.
+    ServeBranchRenames,
     /// JSON marker `{"branch","parent","deferred_at"}` written by
     /// `oak pull --branch-only`: the named branch was refreshed from its
     /// remote without converging with its parent. Cleared (set empty) by the
@@ -1406,6 +1409,7 @@ impl MetadataKey {
             MetadataKey::StagedPushV1Sessions => "staged_push_v1_sessions",
             MetadataKey::ServeMappingProofJobs => "serve_mapping_proof_jobs",
             MetadataKey::ServePublishedClosure => "serve_published_closure",
+            MetadataKey::ServeBranchRenames => "serve_branch_renames",
             MetadataKey::ParentSyncDeferred => "parent_sync_deferred",
         }
     }
