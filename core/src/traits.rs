@@ -261,6 +261,25 @@ pub trait Repository: Send + Sync {
     fn get_commits_since(&self, branch_name: &str, since: Option<&Hash>) -> Result<Vec<Commit>>;
     fn get_all_commits(&self) -> Result<Vec<Commit>>;
 
+    /// Repair the commit row stored under `verified.hash` when its stored
+    /// fields don't reproduce that hash. `store_commit` keeps the first row it
+    /// sees, so a row written with a placeholder author and the client's
+    /// clock (older `oak merge` binaries did this for the server's squash
+    /// commit) would otherwise never self-verify.
+    ///
+    /// `verified` must itself reproduce its hash, and must carry the stored
+    /// row's parents and manifest: only the metadata fields (branch name,
+    /// author, message, timestamp) are rewritten, never graph edges, the
+    /// snapshot or file rows. Returns whether a row changed; a missing row
+    /// or one that already verifies is left alone.
+    fn repair_commit_fields(&self, verified: &Commit) -> Result<bool> {
+        let _ = verified;
+        Err(crate::OakError::Unsupported {
+            backend: "default",
+            op: "repair_commit_fields",
+        })
+    }
+
     /// Fast negative check for "does any local commit claim this commit as its
     /// merge parent?" SQLite backs this with an index on
     /// `commits.merge_parent_hash`; the default implementation is only for

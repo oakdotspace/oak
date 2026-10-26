@@ -2277,8 +2277,8 @@ pub(crate) async fn merge_to_main_via_server(
     // produces a merged tree that is byte-for-byte the manifest this
     // branch already holds (content-addressing). When that manifest is
     // already in local storage we reconstruct main's new HEAD from the
-    // hashes in the merge response — no network round-trips, no re-walking
-    // main's whole tree.
+    // merge response plus one metadata-only request for the fields the
+    // server hashed — no blob fetches, no re-walking main's whole tree.
     //
     // Slow path: only when the merged manifest is new to us (main moved
     // under the branch, so the 3-way merge produced a tree we've never
@@ -2286,7 +2286,10 @@ pub(crate) async fn merge_to_main_via_server(
     // blip, server glitch), the merge still succeeded on the server, so we
     // warn and fall back to pinning the new branch at the old branch tip;
     // `oak pull` recovers once connectivity returns.
-    let new_main_head = match try_ingest_merged_main(repo, &merged)? {
+    let ingested =
+        try_ingest_merged_main(repo, &merged, &remote, &owner, &repo_name, token.as_deref())
+            .await?;
+    let new_main_head = match ingested {
         Some(h) => Some(h),
         None => match super::sync::fetch_parent_from_server(
             repo,
@@ -2998,29 +3001,37 @@ pub(crate) fn print_pruned_branches(pruned: &[String]) {
 }
 
 /// Reconstruct `main`'s new HEAD locally from a merge response, without
-/// any network round-trips, when we already have everything we need.
+/// re-walking main's tree, when we already have the merged snapshot.
 ///
 /// The merge response carries the squash commit's hashes. When its
 /// manifest is already in local storage — true whenever the merged tree
 /// equals a manifest we've stored, i.e. the usual clean merge of an
-/// up-to-date branch — we can synthesize the `main` commit row, ensure the
+/// up-to-date branch — we can store the `main` commit row, ensure the
 /// `main` branch row, and point it at the new head. By our storage
 /// invariant a manifest is only ever stored after the blobs it references,
 /// so holding the manifest means we hold the content too: no blob fetch,
 /// no tree walk.
 ///
-/// Returns `Some(head)` when the fast path applied, or `None` when the
-/// caller should fall back to fetching main's tree from the server — the
-/// merged manifest is new to us (main moved under the branch), or the
-/// response came from an older server that didn't send the manifest hash.
+/// The response does not carry the author or timestamp the server hashed,
+/// so the row comes from one metadata-only `/commits/info` request and is
+/// stored only after `Commit::rehydrate_verified` proves it reproduces the
+/// server's hash, as [`super::sync::fetch_parent_from_server`] does. Older
+/// binaries stored a placeholder author and the client's clock here, which
+/// left a row `oak file inspect` reports as corrupt.
 ///
-/// Mirrors the commit-row synthesis in
-/// [`super::sync::fetch_parent_from_server`]: the row's hash is the
-/// server's authoritative commit hash, and `parent_hash` /
-/// `merge_parent_hash` are carried through so the LCA finder can walk the
-/// chain on later merges. Author / timestamp are placeholders, but message
-/// and file rows are display metadata that keep `oak log` honest.
-fn try_ingest_merged_main(repo: &dyn Repository, merged: &MergeResponse) -> Result<Option<Hash>> {
+/// Returns `Some(head)` when the fast path applied, or `None` when the
+/// caller should fall back to fetching main from the server: the merged
+/// manifest is new to us (main moved under the branch), the response came
+/// from an older server that didn't send the manifest hash, or the server
+/// couldn't describe the commit with fields that verify.
+async fn try_ingest_merged_main(
+    repo: &dyn Repository,
+    merged: &MergeResponse,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    api_key: Option<&str>,
+) -> Result<Option<Hash>> {
     let Some(manifest_hash) = merged.manifest_hash.as_ref() else {
         return Ok(None);
     };
@@ -3030,24 +3041,34 @@ fn try_ingest_merged_main(repo: &dyn Repository, merged: &MergeResponse) -> Resu
     }
 
     let head_hash = Hash(merged.commit_hash.clone());
-    // Idempotent: a retry that already stored this commit just re-points
+    // Idempotent: a retry that already stored a verifying row just re-points
     // the branch row below.
-    if repo.get_commit(&head_hash)?.is_none() {
-        let parent_hash = merged.parent_hash.clone().map(Hash);
-        let files =
-            super::sync::files_for_remote_commit(repo, parent_hash.as_ref(), &manifest_hash)?;
-        let commit = Commit {
-            hash: head_hash.clone(),
-            branch_name: "main".to_string(),
-            parent_hash,
-            merge_parent_hash: merged.merge_parent_hash.clone().map(Hash),
-            manifest_hash,
-            author: "<remote>".to_string(),
-            message: Some(merged.message.clone()),
-            timestamp: chrono::Utc::now(),
-            files,
+    let stored = repo.get_commit(&head_hash)?;
+    if stored.is_none_or(|commit| commit.verify_fields().is_err()) {
+        let client = crate::http::api_client();
+        let Some(mut commit) = super::sync::fetch_verified_commit(
+            &client,
+            remote.trim_end_matches('/'),
+            owner,
+            repo_name,
+            &head_hash,
+            api_key,
+        )
+        .await
+        else {
+            return Ok(None);
         };
-        repo.store_commit(&commit)?;
+        if commit.manifest_hash != manifest_hash {
+            return Ok(None);
+        }
+        if commit.files.is_empty() {
+            commit.files = super::sync::files_for_remote_commit(
+                repo,
+                commit.parent_hash.as_ref(),
+                &manifest_hash,
+            )?;
+        }
+        super::sync::store_verified_commit(repo, &commit)?;
     }
 
     if repo.get_branch("main")?.is_none() {
@@ -3187,9 +3208,24 @@ mod tests {
             .mount(&server)
             .await;
 
+        // The fast path stores main's new head only once `/commits/info`
+        // proves it, so the server mints a real squash commit.
+        let squash = oak_core::Commit::with_timestamp(
+            "main".to_string(),
+            Some(main.hash.clone()),
+            Some(feature.hash.clone()),
+            manifest.clone(),
+            "zach".to_string(),
+            Some("feature".to_string()),
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+        )
+        .unwrap();
+        mount_commit_info(&server, &squash, "zach").await;
+
         let merge_calls = Arc::new(AtomicUsize::new(0));
         let responder_calls = merge_calls.clone();
-        let merged_head = "cd".repeat(32);
+        let merged_head = squash.hash.to_string();
         let response_head = merged_head.clone();
         let response_manifest = manifest.to_string();
         let response_parent = main.hash.to_string();
@@ -3427,11 +3463,12 @@ mod tests {
         assert!(compact_merge_message_subject(" \n\t").is_none());
     }
 
-    #[test]
-    fn ingest_merged_main_preserves_message_and_file_rows() {
-        let temp = tempfile::TempDir::new().unwrap();
+    /// A local `main` at a base commit, plus a merged manifest (base +
+    /// feature.txt) already in storage: the fast path's precondition.
+    fn repo_with_merged_manifest(
+        temp: &tempfile::TempDir,
+    ) -> (oak_core::SqliteRepository, Hash, Hash) {
         let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
-
         let (base_entry, base_blob) = manifest_entry(&repo, "README.md", "base\n");
         let base_manifest_hash = repo.put_manifest(vec![base_entry.clone()]).unwrap();
         let base_head = repo
@@ -3460,29 +3497,142 @@ mod tests {
 
         let (feature_entry, _feature_blob) = manifest_entry(&repo, "feature.txt", "feature\n");
         let merged_manifest_hash = repo.put_manifest(vec![base_entry, feature_entry]).unwrap();
-        let server_head = "ab".repeat(32);
-        let merged = MergeResponse {
-            message: "ship feature".to_string(),
-            commit_hash: server_head.clone(),
-            manifest_hash: Some(merged_manifest_hash.to_string()),
-            parent_hash: Some(base_head.to_string()),
-            merge_parent_hash: Some("cd".repeat(32)),
-        };
+        (repo, base_head, merged_manifest_hash)
+    }
 
-        let ingested = try_ingest_merged_main(&repo, &merged).unwrap();
-        assert_eq!(ingested.map(|h| h.to_string()), Some(server_head.clone()));
-        let commit = repo
-            .get_commit(&Hash(server_head.clone()))
+    /// The squash commit as the server mints it: hashed over the server's
+    /// author and clock, neither of which the merge receipt carries.
+    fn server_squash_commit(manifest_hash: Hash, parent_hash: Hash) -> oak_core::Commit {
+        oak_core::Commit::with_timestamp(
+            "main".to_string(),
+            Some(parent_hash),
+            Some(Hash("cd".repeat(32))),
+            manifest_hash,
+            "zach".to_string(),
+            Some("ship feature".to_string()),
+            Vec::new(),
+            chrono::DateTime::parse_from_rfc3339("2026-10-22T02:14:31.185316+00:00")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        )
+        .unwrap()
+    }
+
+    fn merge_receipt(commit: &oak_core::Commit) -> MergeResponse {
+        MergeResponse {
+            message: commit.message.clone().unwrap(),
+            commit_hash: commit.hash.to_string(),
+            manifest_hash: Some(commit.manifest_hash.to_string()),
+            parent_hash: commit.parent_hash.as_ref().map(Hash::to_string),
+            merge_parent_hash: commit.merge_parent_hash.as_ref().map(Hash::to_string),
+        }
+    }
+
+    async fn mount_commit_info(server: &MockServer, commit: &oak_core::Commit, author: &str) {
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [{
+                    "hash": commit.hash.to_string(),
+                    "branch_name": commit.branch_name,
+                    "parent_hash": commit.parent_hash.as_ref().map(Hash::to_string),
+                    "merge_parent_hash": commit.merge_parent_hash.as_ref().map(Hash::to_string),
+                    "manifest_hash": commit.manifest_hash.to_string(),
+                    "author": author,
+                    "message": commit.message,
+                    "timestamp": commit.timestamp.to_rfc3339(),
+                }],
+                "trees": [],
+            })))
+            .mount(server)
+            .await;
+    }
+
+    async fn ingest(
+        repo: &dyn Repository,
+        merged: &MergeResponse,
+        server: &MockServer,
+    ) -> Option<Hash> {
+        try_ingest_merged_main(repo, merged, &server.uri(), "oak", "oak", None)
+            .await
             .unwrap()
-            .unwrap();
-        assert_eq!(commit.message.as_deref(), Some("ship feature"));
-        assert_eq!(commit.files.len(), 1);
-        assert_eq!(commit.files[0].path, "feature.txt");
-        assert_eq!(commit.files[0].change_type, oak_core::ChangeType::Added);
+    }
+
+    /// zach/nas-monitoring 0b40b5ee: the fast path stored the server's hash
+    /// over a placeholder author and the client's clock, and `oak file
+    /// inspect` then reported main's head as corrupt.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingested_main_row_reproduces_the_server_hash() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (repo, base_head, merged_manifest) = repo_with_merged_manifest(&temp);
+        let squash = server_squash_commit(merged_manifest.clone(), base_head);
+        let server = MockServer::start().await;
+        mount_commit_info(&server, &squash, "zach").await;
+
+        let ingested = ingest(&repo, &merge_receipt(&squash), &server).await;
+        assert_eq!(ingested.as_ref(), Some(&squash.hash));
+        let stored = repo.get_commit(&squash.hash).unwrap().unwrap();
+        stored.verify_fields().unwrap();
+        assert_eq!(stored.author, "zach");
+        assert_eq!(stored.timestamp, squash.timestamp);
+        assert_eq!(stored.message.as_deref(), Some("ship feature"));
+        // No server file rows: the display rows come from the local diff.
+        assert_eq!(stored.files.len(), 1);
+        assert_eq!(stored.files[0].path, "feature.txt");
+        assert_eq!(stored.files[0].change_type, oak_core::ChangeType::Added);
         assert_eq!(
-            repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
-            Some(server_head)
+            repo.get_branch_head("main").unwrap(),
+            Some(squash.hash.clone())
         );
+
+        let snapshot =
+            oak_core::SqliteRepository::open_read_only(&temp.path().join("oak.db")).unwrap();
+        let inspection = snapshot
+            .inspect_pinned_file(squash.hash.as_str(), "feature.txt", 1 << 20)
+            .unwrap();
+        let json = serde_json::to_value(&inspection).unwrap();
+        assert_eq!(json["status"], "verified", "{json}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingest_falls_back_when_the_server_cannot_prove_the_commit() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (repo, base_head, merged_manifest) = repo_with_merged_manifest(&temp);
+        let squash = server_squash_commit(merged_manifest, base_head.clone());
+        let merged = merge_receipt(&squash);
+
+        // No `/commits/info` (older server, network blip): store nothing.
+        let silent = MockServer::start().await;
+        assert_eq!(ingest(&repo, &merged, &silent).await, None);
+
+        // Metadata whose fields don't reproduce the hash: store nothing.
+        let wrong = MockServer::start().await;
+        mount_commit_info(&wrong, &squash, "<remote>").await;
+        assert_eq!(ingest(&repo, &merged, &wrong).await, None);
+
+        assert!(repo.get_commit(&squash.hash).unwrap().is_none());
+        assert_eq!(repo.get_branch_head("main").unwrap(), Some(base_head));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingest_repairs_a_placeholder_row_from_an_older_binary() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (repo, base_head, merged_manifest) = repo_with_merged_manifest(&temp);
+        let squash = server_squash_commit(merged_manifest, base_head);
+        repo.store_commit(&oak_core::Commit {
+            author: "<remote>".to_string(),
+            timestamp: chrono::Utc::now(),
+            ..squash.clone()
+        })
+        .unwrap();
+        let server = MockServer::start().await;
+        mount_commit_info(&server, &squash, "zach").await;
+
+        let ingested = ingest(&repo, &merge_receipt(&squash), &server).await;
+        assert_eq!(ingested.as_ref(), Some(&squash.hash));
+        let stored = repo.get_commit(&squash.hash).unwrap().unwrap();
+        stored.verify_fields().unwrap();
+        assert_eq!(stored.author, "zach");
     }
 
     fn manifest_entry(repo: &dyn Repository, path: &str, content: &str) -> (ManifestEntry, Hash) {

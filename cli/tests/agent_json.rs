@@ -4238,7 +4238,38 @@ async fn merge_force_json_posts_force_query_and_prints_success() {
         .mount(&server)
         .await;
 
-    let squash_hash = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    // `oak merge` stores main's new head only once `/commits/info` proves
+    // it, so the server mints a real squash commit.
+    let squash = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        Some(branch_head.clone()),
+        manifest_hash.clone(),
+        "tester".to_string(),
+        Some("forced squash merge".to_string()),
+        Vec::new(),
+        chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+    )
+    .unwrap();
+    let squash_hash = squash.hash.to_string();
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/commits/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "commits": [{
+                "hash": squash_hash,
+                "branch_name": "main",
+                "parent_hash": null,
+                "merge_parent_hash": branch_head.to_string(),
+                "manifest_hash": manifest_hash.to_string(),
+                "author": "tester",
+                "message": "forced squash merge",
+                "timestamp": squash.timestamp.to_rfc3339(),
+            }],
+            "trees": [],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path(format!("/api/oak/oak/branches/{branch_name}/merge")))
         .and(query_param("force", "1"))

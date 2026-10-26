@@ -747,6 +747,46 @@ async fn merge_refuses_dirty_working_tree() {
     );
 }
 
+/// The squash commit the server mints for a clean merge of `branch_head`,
+/// plus the `/commits/info` mock that describes it. `oak merge` stores
+/// main's new head only once those fields reproduce the hash.
+async fn mount_squash_commit(
+    server: &MockServer,
+    manifest_hash: &Hash,
+    branch_head: &Hash,
+) -> Hash {
+    let squash = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        Some(branch_head.clone()),
+        manifest_hash.clone(),
+        "tester".to_string(),
+        Some("squash-merged".to_string()),
+        Vec::new(),
+        chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+    )
+    .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/api/oak/oak/commits/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "commits": [{
+                "hash": squash.hash.to_string(),
+                "branch_name": "main",
+                "parent_hash": null,
+                "merge_parent_hash": branch_head.to_string(),
+                "manifest_hash": manifest_hash.to_string(),
+                "author": "tester",
+                "message": "squash-merged",
+                "timestamp": squash.timestamp.to_rfc3339(),
+            }],
+            "trees": [],
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+    squash.hash
+}
+
 /// `oak commit && oak merge` without an `oak push` must push the branch to
 /// the server before requesting the squash-merge, so the server never merges
 /// a stale tip. The push mock's `.expect(1)` is the regression assertion —
@@ -803,7 +843,9 @@ async fn merge_pushes_branch_before_server_merge() {
     // Merge leg: the server squash-merges and reports the squash commit's
     // shape; its manifest equals the branch tip's (clean merge), which is
     // already in local storage, so no follow-up fetch happens.
-    let squash_hash = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let squash_hash = mount_squash_commit(&server, &manifest_hash, &branch_head)
+        .await
+        .to_string();
     Mock::given(method("POST"))
         .and(path(format!(
             "/api/oak/oak/branches/{DEFAULT_BRANCH}/merge"
@@ -830,7 +872,7 @@ async fn merge_pushes_branch_before_server_merge() {
     );
     assert_eq!(
         repo.get_branch_head("main").unwrap().unwrap(),
-        Hash(squash_hash.to_string()),
+        Hash(squash_hash.clone()),
         "local main mirrors the server's squash commit"
     );
     assert_eq!(
@@ -892,7 +934,9 @@ async fn merge_explicit_main_child_without_switching_checkout() {
         .mount(&server)
         .await;
 
-    let squash_hash = "0123012301230123012301230123012301230123012301230123012301230123";
+    let squash_hash = mount_squash_commit(&server, &manifest_hash, &branch_head)
+        .await
+        .to_string();
     Mock::given(method("POST"))
         .and(path(format!(
             "/api/oak/oak/branches/{DEFAULT_BRANCH}/merge"
@@ -927,7 +971,7 @@ async fn merge_explicit_main_child_without_switching_checkout() {
     );
     assert_eq!(
         repo.get_branch_head("main").unwrap().unwrap(),
-        Hash(squash_hash.to_string())
+        Hash(squash_hash.clone())
     );
     assert_eq!(
         fs::read_to_string(temp.path().join("file.txt")).unwrap(),

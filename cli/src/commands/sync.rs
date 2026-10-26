@@ -1492,6 +1492,25 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
                     context: format!("parent head for '{parent_name}'"),
                     missing: head_hash.short().to_string(),
                 })?;
+        // Older `oak merge` binaries stored the server's squash commit under
+        // its hash with a placeholder author and the client's clock, so the
+        // row can't reproduce that hash (`oak file inspect` reports it
+        // corrupt). Re-derive it from the server; the repair never touches
+        // edges, so the reads below are unaffected.
+        if local_commit.verify_fields().is_err() {
+            if let Some(verified) = fetch_verified_commit(
+                &client,
+                &remote,
+                &owner,
+                &repo_name,
+                &head_hash,
+                api_key.as_deref(),
+            )
+            .await
+            {
+                store_verified_commit(repo, &verified)?;
+            }
+        }
         let local_parent = local_commit.parent_hash.clone();
         let local_merge_parent = local_commit.merge_parent_hash.clone();
         let parentless_head_with_other_main_commits = local_parent.is_none()
@@ -1673,7 +1692,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
             "remote commit metadata for parent head does not reproduce its hash: {e}"
         ))
     })?;
-    repo.store_commit(&commit)?;
+    store_verified_commit(repo, &commit)?;
 
     // 6b. Backfill the parent commit chain. This runs for every caller,
     //     `HeadOnly` included: the head moved, and the local `main` ref is
@@ -2186,8 +2205,8 @@ struct CommitInfoEntry {
 
 /// Subset of a commit's server-side metadata used to synthesize a
 /// faithful local row for a `main` commit we fetched but didn't author.
-/// Every field is optional so a metadata-fetch failure degrades to
-/// placeholders at the call site rather than erroring.
+/// Every field is optional so a metadata-fetch failure degrades at the call
+/// site (no row is synthesized) rather than erroring.
 #[derive(Default)]
 struct RemoteCommitMeta {
     /// The branch the commit was created on — part of the commit hash
@@ -2213,15 +2232,61 @@ struct RemoteCommitMeta {
     trees: Vec<oak_core::Tree>,
 }
 
+/// Fetch `hash`'s metadata (no trees) from `/commits/info` and return it as a
+/// commit only when its fields reproduce `hash`
+/// (`Commit::rehydrate_verified`). `None` when the server can't describe the
+/// commit or its fields don't verify. `files` is empty when the server sent
+/// no file rows.
+pub(crate) async fn fetch_verified_commit(
+    client: &reqwest::Client,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    hash: &Hash,
+    api_key: Option<&str>,
+) -> Option<Commit> {
+    let meta = fetch_commit_metadata(client, remote, owner, repo_name, hash, api_key, true).await;
+    let verified = Commit::rehydrate_verified(
+        hash,
+        meta.branch_name?,
+        meta.parent_hash,
+        meta.merge_parent_hash,
+        meta.manifest_hash?,
+        meta.author?,
+        meta.message,
+        meta.files.unwrap_or_default(),
+        meta.timestamp?,
+    );
+    verified
+        .map_err(|e| output::vlog(&format!("remote metadata for {}: {e}", hash.short())))
+        .ok()
+}
+
+/// Store a commit `rehydrate_verified` just proved, and repair a row an older
+/// binary already stored under the same hash with fields that can't
+/// reproduce it (`store_commit` keeps the first row it sees). A refused
+/// repair is logged and leaves the stored row as it was.
+pub(crate) fn store_verified_commit(repo: &dyn Repository, commit: &Commit) -> Result<()> {
+    repo.store_commit(commit)?;
+    match repo.repair_commit_fields(commit) {
+        Ok(_) | Err(OakError::Unsupported { .. }) => {}
+        Err(e) => output::vlog(&format!(
+            "left local commit {} unrepaired: {e}",
+            commit.hash.short()
+        )),
+    }
+    Ok(())
+}
+
 /// Best-effort fetch of a single commit's metadata from the server.
 /// Returns `parent_hash` / `merge_parent_hash` (needed by the LCA finder)
 /// plus `branch_name` / `author` / `message` / `timestamp` — all of which are
 /// inputs to the commit content hash (see `Commit::with_timestamp`), so the caller
 /// needs them to synthesize a local row that matches the commit it claims
 /// to be. Returns `RemoteCommitMeta::default()` (all `None`) on any
-/// failure; the caller then falls back to placeholders. Older servers
-/// without `/commits/info` just hit the error branch and degrade
-/// gracefully.
+/// failure; the caller then stores nothing for that commit, never a
+/// placeholder row. Older servers without `/commits/info` just hit the
+/// error branch and degrade gracefully.
 async fn fetch_commit_metadata(
     client: &reqwest::Client,
     remote: &str,
@@ -4475,6 +4540,105 @@ mod canonical_main_tests {
         .expect("complete local chain should not need commit metadata");
 
         assert_eq!(fetched, Some(head));
+    }
+
+    /// Older `oak merge` binaries stored the server's squash commit with a
+    /// placeholder author and the client's clock (zach/nas-monitoring
+    /// 0b40b5ee). With main already at that head, a refresh re-derives the
+    /// row from `/commits/info` and repairs it in place.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_parent_repairs_a_placeholder_head_row_without_moving_main() {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+
+        let root_blob = repo.put_blob(b"root\n".to_vec()).unwrap();
+        let root_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: root_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let root_head = repo
+            .put_commit(
+                "main".to_string(),
+                None,
+                None,
+                root_manifest,
+                "tester".to_string(),
+                Some("root main".to_string()),
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+            .unwrap();
+        let head_blob = repo.put_blob(b"head\n".to_vec()).unwrap();
+        let head_manifest = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "tracked.txt".to_string(),
+                blob_hash: head_blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let squash = Commit::with_timestamp(
+            "main".to_string(),
+            Some(root_head),
+            None,
+            head_manifest,
+            "zach".to_string(),
+            Some("land feature".to_string()),
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_300, 185_316_000).unwrap(),
+        )
+        .unwrap();
+        repo.store_commit(&Commit {
+            author: "<remote>".to_string(),
+            timestamp: chrono::Utc::now(),
+            ..squash.clone()
+        })
+        .unwrap();
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &squash.hash).unwrap();
+        assert!(repo
+            .get_commit(&squash.hash)
+            .unwrap()
+            .unwrap()
+            .verify_fields()
+            .is_err());
+
+        Mock::given(method("GET"))
+            .and(urlpath("/api/oak/oak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "head": squash.hash.to_string()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commits": [commit_info_json(&squash)],
+                "trees": [],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let fetched = fetch_parent_from_server_with_remote(
+            &repo,
+            "main",
+            Some(&server.uri()),
+            AncestryNeed::Complete,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fetched.as_ref(), Some(&squash.hash));
+        let repaired = repo.get_commit(&squash.hash).unwrap().unwrap();
+        repaired.verify_fields().unwrap();
+        assert_eq!(repaired.author, "zach");
+        assert_eq!(repaired.timestamp, squash.timestamp);
+        assert_eq!(repo.get_branch_head("main").unwrap(), Some(squash.hash));
     }
 
     /// Invariant 1, canonical path: with `/commits/info` shipping trees, the

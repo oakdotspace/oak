@@ -1049,6 +1049,26 @@ impl Commit {
             files,
         })
     }
+
+    /// Check that this commit's own fields reproduce its hash, under the
+    /// same rules as [`Commit::rehydrate_verified`]. Most readers trust rows
+    /// from the local store; this is the check for those that must not
+    /// (repair passes, integrity inspection). File rows are not part of the
+    /// v1 preimage, so they are not cloned into the check.
+    pub fn verify_fields(&self) -> Result<()> {
+        Commit::rehydrate_verified(
+            &self.hash,
+            self.branch_name.clone(),
+            self.parent_hash.clone(),
+            self.merge_parent_hash.clone(),
+            self.manifest_hash.clone(),
+            self.author.clone(),
+            self.message.clone(),
+            Vec::new(),
+            self.timestamp,
+        )
+        .map(|_| ())
+    }
 }
 
 /// Diagnostic rendering of the fields a commit-hash check hashed and the

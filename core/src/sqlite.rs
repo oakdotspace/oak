@@ -3745,6 +3745,39 @@ impl Repository for SqliteRepository {
         }))
     }
 
+    fn repair_commit_fields(&self, verified: &Commit) -> Result<bool> {
+        verified.verify_fields()?;
+        let Some(stored) = self.get_commit(&verified.hash)? else {
+            return Ok(false);
+        };
+        if stored.verify_fields().is_ok() {
+            return Ok(false);
+        }
+        if stored.parent_hash != verified.parent_hash
+            || stored.merge_parent_hash != verified.merge_parent_hash
+            || stored.manifest_hash != verified.manifest_hash
+        {
+            return Err(OakError::InvalidHash(format!(
+                "refusing to repair commit {}: the verified fields name different parents or a different manifest than the stored row",
+                verified.hash.short()
+            )));
+        }
+        let conn = self.conn.lock().unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE commits SET branch_name = ?2, author = ?3, message = ?4, timestamp = ?5 WHERE hash = ?1",
+                params![
+                    verified.hash.as_str(),
+                    verified.branch_name,
+                    verified.author,
+                    verified.message,
+                    verified.timestamp.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(changed != 0)
+    }
+
     fn has_commit(&self, hash: &Hash) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let count: i64 = conn
@@ -4950,6 +4983,89 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    /// The server's squash commit, and the row older `oak merge` binaries
+    /// stored for it: the server's hash over a placeholder author and the
+    /// client's clock (zach/nas-monitoring 0b40b5ee).
+    fn squash_commit_and_placeholder_row() -> (Commit, Commit) {
+        let server = Commit::with_timestamp(
+            "main".to_string(),
+            None,
+            Some(Hash("e5".repeat(32))),
+            Tree::empty_hash(),
+            "zach".to_string(),
+            Some("Land the feature".to_string()),
+            Vec::new(),
+            chrono::DateTime::parse_from_rfc3339("2026-10-22T02:14:31.185316+00:00")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        )
+        .unwrap();
+        let placeholder = Commit {
+            author: "<remote>".to_string(),
+            timestamp: server.timestamp + chrono::Duration::microseconds(153_983),
+            ..server.clone()
+        };
+        (server, placeholder)
+    }
+
+    #[test]
+    fn repair_commit_fields_rewrites_a_placeholder_row_to_the_verified_preimage() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let (server, placeholder) = squash_commit_and_placeholder_row();
+        repo.store_commit(&placeholder).unwrap();
+        // `store_commit` keeps the first row, so storing the verified commit
+        // alone can't fix it.
+        repo.store_commit(&server).unwrap();
+        let err = repo
+            .get_commit(&server.hash)
+            .unwrap()
+            .unwrap()
+            .verify_fields()
+            .unwrap_err();
+        assert!(err.to_string().contains("author=\"<remote>\""), "{err}");
+
+        assert!(repo.repair_commit_fields(&server).unwrap());
+        let repaired = repo.get_commit(&server.hash).unwrap().unwrap();
+        repaired.verify_fields().unwrap();
+        assert_eq!(repaired.author, "zach");
+        assert_eq!(repaired.timestamp, server.timestamp);
+
+        // A row that already verifies is left alone.
+        assert!(!repo.repair_commit_fields(&server).unwrap());
+    }
+
+    #[test]
+    fn repair_commit_fields_refuses_unverified_input_and_edge_changes() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let (server, placeholder) = squash_commit_and_placeholder_row();
+        repo.store_commit(&placeholder).unwrap();
+
+        // The "repair" must itself reproduce the hash.
+        assert!(repo.repair_commit_fields(&placeholder).is_err());
+
+        // A verified commit with the same hash but different graph edges
+        // cannot exist without a BLAKE3 collision, so fake one by
+        // rewriting the stored row's parent instead.
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE commits SET merge_parent_hash = ?2 WHERE hash = ?1",
+                rusqlite::params![server.hash.as_str(), "ab".repeat(32)],
+            )
+            .unwrap();
+        let err = repo.repair_commit_fields(&server).unwrap_err();
+        assert!(err.to_string().contains("refusing to repair"), "{err}");
+        assert_eq!(
+            repo.get_commit(&server.hash).unwrap().unwrap().author,
+            "<remote>"
+        );
+
+        // Nothing stored under the hash: nothing to repair.
+        let empty = SqliteRepository::in_memory().unwrap();
+        assert!(!empty.repair_commit_fields(&server).unwrap());
     }
 
     #[test]
