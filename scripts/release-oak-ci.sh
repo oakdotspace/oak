@@ -67,14 +67,19 @@ OAK_URL="${OAK_URL:-https://oak.space}"
 GH_REPO="${GH_REPO:-oakdotspace/oak}"
 export GH_REPO
 APP="macos/OakFS/build/Build/Products/Release/Oak Mount.app"
-# Profile filenames are ours alone, so cleanup never touches profiles the
-# machine's owner installed. Xcode matches profiles by embedded Name.
+# Profiles are installed under Xcode's own name for them, <UUID>.provisionprofile.
+# A running Xcode signed into the team syncs these directories and deleted
+# copies under any other name mid-build (run 1839). Cleanup removes only the
+# files this run created (recorded in $STATE_DIR/profiles_installed), so a
+# copy Xcode or the machine's owner already had stays. Xcode matches profiles
+# by embedded Name.
 PROFILE_DIRS=(
   "$HOME/Library/MobileDevice/Provisioning Profiles"
   "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
 )
-HOST_PROFILE_FILE="oak-release-mount.provisionprofile"
-EXT_PROFILE_FILE="oak-release-oakfsext.provisionprofile"
+# Names earlier versions of this script installed under; cleanup still
+# removes them.
+LEGACY_PROFILE_FILES=(oak-release-mount.provisionprofile oak-release-oakfsext.provisionprofile)
 
 # Every asset of a stable release, and the client-installed subset that
 # SHA256SUMS covers (the sets release-staging.yml uses).
@@ -339,21 +344,30 @@ phase_build_app() {
   fi
   [ -n "${MACOS_HOST_PROFILE_BASE64:-}" ] && [ -n "${MACOS_EXT_PROFILE_BASE64:-}" ] \
     || die "MACOS_HOST_PROFILE_BASE64 / MACOS_EXT_PROFILE_BASE64 are required: the OakFS extension can't be signed without both profiles."
-  local dir
-  for dir in "${PROFILE_DIRS[@]}"; do
-    mkdir -p "$dir"
-    printf '%s' "$MACOS_HOST_PROFILE_BASE64" | base64 --decode > "$dir/$HOST_PROFILE_FILE"
-    printf '%s' "$MACOS_EXT_PROFILE_BASE64" | base64 --decode > "$dir/$EXT_PROFILE_FILE"
-  done
   # A wrong profile decodes fine and fails late in xcodebuild: check the
   # Names project.yml asks for, for the right team.
-  local want_team found="" f plist pname team spec
+  local want_team found="" b64 src plist pname team uuid dir dest spec
   want_team=$(grep -m1 -E '^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*:' macos/OakFS/project.yml | sed -E 's/.*"([^"]+)".*/\1/')
-  for f in "${PROFILE_DIRS[0]}/$HOST_PROFILE_FILE" "${PROFILE_DIRS[0]}/$EXT_PROFILE_FILE"; do
-    plist=$(security cms -D -i "$f")
+  mkdir -p "$STATE_DIR"
+  : > "$STATE_DIR/profiles_installed"
+  for b64 in "$MACOS_HOST_PROFILE_BASE64" "$MACOS_EXT_PROFILE_BASE64"; do
+    src="$STATE_DIR/profile.provisionprofile"
+    printf '%s' "$b64" | base64 --decode > "$src"
+    plist=$(security cms -D -i "$src")
     pname=$(printf '%s' "$plist" | plutil -extract Name raw -)
     team=$(printf '%s' "$plist" | plutil -extract TeamIdentifier.0 raw -)
-    echo "Installed $(basename "$f"): Name='$pname' Team=$team Expires=$(printf '%s' "$plist" | plutil -extract ExpirationDate raw -)"
+    uuid=$(printf '%s' "$plist" | plutil -extract UUID raw -)
+    for dir in "${PROFILE_DIRS[@]}"; do
+      mkdir -p "$dir"
+      dest="$dir/$uuid.provisionprofile"
+      if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
+        continue
+      fi
+      cp "$src" "$dest"
+      printf '%s\n' "$dest" >> "$STATE_DIR/profiles_installed"
+    done
+    rm -f "$src"
+    echo "Installed $uuid.provisionprofile: Name='$pname' Team=$team Expires=$(printf '%s' "$plist" | plutil -extract ExpirationDate raw -)"
     found="$found|$team/$pname"
   done
   for spec in "$want_team/Mount Profile" "$want_team/OakFSExtension"; do
@@ -408,9 +422,17 @@ phase_remove_keychain() {
   if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
     bash scripts/macos-signing-keychain.sh destroy "$SIGNING_KEYCHAIN"
   fi
-  local dir
+  local dir name path
+  if [ -f "$STATE_DIR/profiles_installed" ]; then
+    while IFS= read -r path; do
+      [ -n "$path" ] && rm -f "$path"
+    done < "$STATE_DIR/profiles_installed"
+    rm -f "$STATE_DIR/profiles_installed"
+  fi
   for dir in "${PROFILE_DIRS[@]}"; do
-    rm -f "$dir/$HOST_PROFILE_FILE" "$dir/$EXT_PROFILE_FILE"
+    for name in "${LEGACY_PROFILE_FILES[@]}"; do
+      rm -f "$dir/$name"
+    done
   done
   echo "Signing keychain and provisioning profiles removed."
 }
