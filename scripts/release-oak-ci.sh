@@ -415,8 +415,9 @@ phase_build_linux() {
   stamp_build
   local image="oak-release-linux-toolchain" cid
   # The toolchain image (cached between releases); its context is just the
-  # Dockerfile and rust-toolchain.toml.
-  tar -c rust-toolchain.toml scripts/release-linux.Dockerfile \
+  # Dockerfile and rust-toolchain.toml, without macOS extended attributes
+  # (the daemon can't set com.apple.provenance on the Linux side).
+  COPYFILE_DISABLE=1 tar -c --no-xattrs --no-mac-metadata rust-toolchain.toml scripts/release-linux.Dockerfile \
     | docker build -f scripts/release-linux.Dockerfile -t "$image" -
   # The build runs in a throwaway container, removed with everything it built
   # once the two binaries are out. Zig's linker opens many files at once.
