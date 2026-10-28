@@ -999,20 +999,33 @@ async fn ci_trigger_error_json_and_post_response_budget_are_truthful() {
 }
 
 fn assert_native_ci_build_budget(workflow: &str) {
+    // The actions/cache step, up to the next step.
     let cache = workflow
-        .split("    cache:\n")
+        .split("uses: actions/cache@")
         .nth(1)
-        .unwrap()
-        .split("    steps:\n")
+        .expect("no actions/cache step")
+        .split("\n      - ")
         .next()
         .unwrap();
-    // Restore extracts the complete archive, not the current paths list.
-    // An explicit new key must isolate this from the old default `check`
-    // cache, including its main-branch fallback.
-    assert!(cache.contains("key: cargo-sources-v2"));
+    // Both the key and every restore-key stay in the cargo-sources namespace,
+    // so a restore can never pull in some other cache's target archive.
+    for field in ["key: ", "restore-keys: "] {
+        let value = cache
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(field))
+            .unwrap_or_else(|| panic!("cache step has no {field}"));
+        assert!(
+            value.starts_with("cargo-sources-"),
+            "cache {field}{value} is outside cargo-sources-"
+        );
+    }
     let paths: Vec<_> = cache
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("- "))
+        .skip_while(|line| line.trim() != "path: |")
+        .skip(1)
+        .take_while(|line| !line.contains(':'))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
         .collect();
     assert_eq!(paths, ["~/.cargo/registry", "~/.cargo/git"]);
     for setting in [
@@ -1040,19 +1053,25 @@ fn assert_native_ci_build_budget(workflow: &str) {
     }
 }
 
-const NATIVE_CI_BUDGET_FIXTURE: &str = r#"on: [push, manual]
+const NATIVE_CI_BUDGET_FIXTURE: &str = r#"on:
+  push:
+  workflow_dispatch:
 env:
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
 jobs:
   check:
-    cache:
-      key: cargo-sources-v2
-      paths:
-        - ~/.cargo/registry
-        - ~/.cargo/git
+    runs-on: oak-ci
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-sources-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-sources-
       - name: fmt
         run: . "$HOME/.cargo/env" && cargo fmt --all -- --check
       - name: clippy
@@ -1067,10 +1086,11 @@ jobs:
 fn native_ci_budget_contract_fixture_accepts_sources_and_rejects_regressions() {
     assert_native_ci_build_budget(NATIVE_CI_BUDGET_FIXTURE);
     for (before, after) in [
-        ("key: cargo-sources-v2", "key: check"),
+        ("key: cargo-sources-", "key: check-"),
+        ("restore-keys: cargo-sources-", "restore-keys: check"),
         (
-            "        - ~/.cargo/git",
-            "        - ~/.cargo/git\n        - target",
+            "            ~/.cargo/git",
+            "            ~/.cargo/git\n            target",
         ),
         ("CARGO_INCREMENTAL: '0'", "CARGO_INCREMENTAL: '1'"),
         (
