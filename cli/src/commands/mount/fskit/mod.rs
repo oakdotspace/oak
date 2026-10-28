@@ -540,8 +540,13 @@ pub async fn ensure_mounter_ready() -> Result<()> {
         return Ok(());
     }
 
-    let base = release_base_url();
-    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let base = crate::commands::upgrade::release_base_url();
+    // A nightly's version isn't released yet; it takes the app published with
+    // the nightly builds instead.
+    let version = match crate::commands::update_channel::running_nightly_build() {
+        Some(_) => crate::commands::update_channel::NIGHTLY_VERSION.to_string(),
+        None => format!("v{}", env!("CARGO_PKG_VERSION")),
+    };
     output::info(&format!(
         "First mount on this Mac — installing the Oak Mount app ({version})…"
     ));
@@ -561,17 +566,6 @@ pub async fn ensure_mounter_ready() -> Result<()> {
         dir = app_dir.display(),
         ext = EXTENSION_BUNDLE_ID,
     )))
-}
-
-/// Where to fetch releases from. The app zip rides the same channel the
-/// `curl … | sh` installer uses; default to the public host, overridable for
-/// self-hosted/test servers via `OAK_URL` (the same knob `install.sh` honors).
-#[cfg(target_os = "macos")]
-fn release_base_url() -> String {
-    std::env::var("OAK_URL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://oak.space".to_string())
 }
 
 /// Fetch the app zip from `/api/releases/<version>/darwin-mounter` and verify

@@ -44,7 +44,7 @@ Partial clones:
 #[derive(Parser)]
 #[command(name = "oak")]
 #[command(about = "Oak — Branch freely")]
-#[command(version)]
+#[command(version = commands::update_channel::version_line())]
 #[command(styles = help_styles())]
 #[command(after_help = EXIT_CODE_HELP)]
 struct Cli {
@@ -967,13 +967,22 @@ enum Commands {
         json: bool,
     },
 
-    /// Upgrade oak to the latest version (from GitHub Releases)
+    /// Upgrade oak to the latest version
+    ///
+    /// Downloads from oak.space and follows your update channel: stable
+    /// (tagged releases, the default) or nightly (a build of the tip of main,
+    /// published once a day).
+    /// `--channel` switches channel and remembers the choice for later
+    /// upgrades and the daily update notice.
     Upgrade {
         /// Skip confirmation prompt
         #[arg(short, long)]
         force: bool,
-        /// Track the canary channel (rolling pre-release built from the tip of
-        /// the oak branch) instead of the latest stable release
+        /// Switch to this update channel (remembered), then upgrade on it
+        #[arg(long, value_enum, value_name = "CHANNEL", conflicts_with = "canary")]
+        channel: Option<commands::update_channel::Channel>,
+        /// Install the current nightly build once, without changing your
+        /// update channel (a later `oak upgrade` returns to it)
         #[arg(long)]
         canary: bool,
     },
@@ -4627,7 +4636,11 @@ fn main() {
             ..
         } => commands::export::run(&cwd, &dest, branch.as_deref(), git_branch.as_deref(), force),
 
-        Commands::Upgrade { force, canary } => rt.block_on(commands::upgrade::run(force, canary)),
+        Commands::Upgrade {
+            force,
+            channel,
+            canary,
+        } => rt.block_on(commands::upgrade::run(force, canary, channel)),
 
         Commands::Login { remote } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
@@ -5258,7 +5271,7 @@ fn help_line(s: &str) {
 fn print_help() {
     use output::colors::*;
 
-    let version = env!("CARGO_PKG_VERSION");
+    let version = commands::update_channel::version_line();
 
     // Monochrome wordmark banner. The old green tree-glyph mark is retired
     // — the oak symbol is now the compass mark used on oak.space, which a
@@ -5573,7 +5586,12 @@ fn print_help() {
         "Print a shell-completion script (bash, zsh, …)",
         WHITE,
     );
-    print_cmd("upgrade", "[-f] [--canary]", "Upgrade the Oak CLI", WHITE);
+    print_cmd(
+        "upgrade",
+        "[-f] [--channel stable|nightly | --canary]",
+        "Upgrade the Oak CLI",
+        WHITE,
+    );
 
     help_line(&format!(
         "\nRun {GREEN}oak <command> --help{RESET} for details on any command.\n"

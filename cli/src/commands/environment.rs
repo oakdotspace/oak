@@ -101,17 +101,10 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
-        name: "OAK_RELEASE_REPO",
-        category: "network",
-        policy: ValuePolicy::Shown,
-        description: "GitHub OWNER/REPO used by `oak upgrade` and the update check (default oakdotspace/oak).",
-    },
-    EnvVar {
-        read_by: "oak",
         name: "OAK_URL",
         category: "network",
         policy: ValuePolicy::NormalizedUrl,
-        description: "macOS mount: base URL the FSKit mounter app is downloaded from (default https://oak.space).",
+        description: "Base URL of the oak.space release API that `oak upgrade`, the update check and, on macOS, the FSKit mounter app download read (default https://oak.space).",
     },
     EnvVar {
         read_by: "oak",
@@ -300,7 +293,7 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "HOME",
         category: "paths",
         policy: ValuePolicy::Shown,
-        description: "Locates ~/.oak (credentials, update-check state, mounts).",
+        description: "Locates ~/.oak (credentials, update channel and check state, mounts).",
     },
     EnvVar {
         read_by: "dependency",
@@ -314,6 +307,12 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
 /// Variables Oak sets for child processes rather than reads.
 pub(crate) const EXPORTED: &[(&str, &str)] =
     &[("OAK_HOOK", "Set for hook scripts to the event being run.")];
+
+/// Read by the compiler when a release workflow builds oak (the build's
+/// channel and id, see `update_channel`); never read at runtime. The report
+/// shows their baked-in values as `oak_build_channel` / `oak_build_id`.
+#[cfg(test)]
+pub(crate) const BUILD_TIME: &[&str] = &["OAK_BUILD_CHANNEL", "OAK_BUILD_ID"];
 
 /// Read only by Oak's own test suite; never consulted by user commands.
 #[cfg(test)]
@@ -358,6 +357,10 @@ struct UpdateCheck {
     enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     disabled_by: Option<&'static str>,
+    /// `stable` or `nightly`, as saved by `oak upgrade --channel`.
+    channel: &'static str,
+    /// Where the channel choice is saved (absent file means stable).
+    channel_file: Option<String>,
     endpoint: String,
     interval_secs: u64,
     timeout_secs: u64,
@@ -376,6 +379,13 @@ struct Report {
     schema_version: u32,
     kind: &'static str,
     oak_version: &'static str,
+    /// Channel a release build was stamped with (`OAK_BUILD_CHANNEL` at
+    /// compile time); absent for stable and local builds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oak_build_channel: Option<&'static str>,
+    /// The build's id within that channel, e.g. `20261027.b8d19ad`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oak_build_id: Option<&'static str>,
     /// What `variables` covers: every variable Oak's own code reads, plus
     /// the dependency-honored ones Oak knows about. Not exhaustive for
     /// dependencies.
@@ -471,13 +481,20 @@ fn update_check() -> UpdateCheck {
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|value| value.get("last_check").and_then(|v| v.as_u64()));
     let interval = super::version_check::CHECK_INTERVAL_SECS;
+    let channel = super::update_channel::selected();
     UpdateCheck {
         enabled: !disabled,
         disabled_by: disabled.then_some("OAK_NO_UPDATE_CHECK"),
-        endpoint: format!(
-            "https://github.com/{}/releases/latest",
-            super::upgrade::release_repo()
-        ),
+        channel: channel.as_str(),
+        channel_file: super::update_channel::settings_path().map(|path| path.display().to_string()),
+        endpoint: match channel {
+            super::update_channel::Channel::Stable => {
+                format!("{}/api/releases/latest", super::upgrade::release_base_url())
+            }
+            super::update_channel::Channel::Nightly => super::upgrade::detect_platform()
+                .map(super::update_channel::nightly_signature_url)
+                .unwrap_or_default(),
+        },
         interval_secs: interval,
         timeout_secs: super::version_check::TIMEOUT_SECS,
         blocking_after_success: true,
@@ -501,6 +518,8 @@ pub fn run(json: bool) -> Result<()> {
         schema_version: 1,
         kind: "environment",
         oak_version: env!("CARGO_PKG_VERSION"),
+        oak_build_channel: super::update_channel::build_channel(),
+        oak_build_id: super::update_channel::build_id(),
         coverage: "oak_reads_plus_known_dependency_vars",
         variables: REGISTRY.iter().map(report_variable).collect(),
         exported_to_child_processes: EXPORTED
@@ -529,12 +548,13 @@ pub fn run(json: bool) -> Result<()> {
     let check = &report.background_network.update_check;
     crate::output::print_line("");
     crate::output::print_line(&format!(
-        "Update check: {} — at most once per {} h after a successful command, {} s timeout, {}",
+        "Update check: {} on the {} channel — at most once per {} h after a successful command, {} s timeout, {}",
         if check.enabled {
             "enabled"
         } else {
             "disabled (OAK_NO_UPDATE_CHECK)"
         },
+        check.channel,
         check.interval_secs / 3600,
         check.timeout_secs,
         check.endpoint
@@ -602,6 +622,7 @@ mod tests {
             .map(|var| var.name)
             .chain(EXPORTED.iter().map(|(name, _)| *name))
             .chain(TEST_ONLY.iter().copied())
+            .chain(BUILD_TIME.iter().copied())
             .map(str::to_string)
             .collect();
         let missing: Vec<_> = found.difference(&known).collect();

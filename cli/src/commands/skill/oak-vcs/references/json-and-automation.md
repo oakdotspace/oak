@@ -126,9 +126,10 @@ These are interactive without flags and will hang or fail unattended:
   the manual `username:token` paste flow.
 - `OAK_NO_UPDATE_CHECK` — any value disables the update check. Otherwise, at
   most once per 24 h and only after a command succeeds without structured
-  output, Oak synchronously asks `https://github.com/<OAK_RELEASE_REPO or
-  oakdotspace/oak>/releases/latest` (2 s timeout) and may print an upgrade
-  hint on stderr. `--json` commands never run it. This is Oak's only
+  output, Oak synchronously asks `<OAK_URL or https://oak.space>` for the
+  latest release on the saved update channel (`/api/releases/latest`, or the
+  nightly's signature on the nightly channel; 2 s timeout) and may print an
+  upgrade hint on stderr. `--json` commands never run it. This is Oak's only
   background network request.
 - `OAK_PROBE_TIMEOUT_SECS` — per-request bound (1..=300, default 20) for
   read-only diagnostics (`oak auth status`, `oak repo list`).
@@ -141,9 +142,9 @@ These are interactive without flags and will hang or fail unattended:
   (`always`/`never`/auto), `OAK_SPINNER`, `NO_COLOR`, `CLICOLOR_FORCE`, `CI`.
 - `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` (and lowercase
   forms) are honored by Oak's HTTP client for every remote request.
-- `OAK_SERVE_TOKEN` (`oak serve` token), `OAK_MOUNTS_ROOT`, `OAK_URL` (macOS
-  mounter download base), `OAK_RELEASE_REPO`,
-  `OAK_TRUSTED_REMOTES` (tests).
+- `OAK_SERVE_TOKEN` (`oak serve` token), `OAK_MOUNTS_ROOT`, `OAK_URL` (release
+  API base for `oak upgrade`, the update check and the macOS mounter
+  download), `OAK_TRUSTED_REMOTES` (tests).
 
 `oak environment --json` prints this registry from the binary itself, with
 each variable's current state (secrets as presence only) and the update-check

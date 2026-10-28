@@ -645,8 +645,15 @@ flags or prove that production has deployed that API.
 Exit codes follow feedback's narrow contract: 0 success, 1 server/network or
 ambiguity, 2 usage. Server failures remain on stderr (no success JSON).
 
-### oak completions SHELL / oak upgrade [-f] [--canary]
-Shell completions; self-upgrade.
+### oak completions SHELL / oak upgrade [-f] [--channel stable|nightly | --canary]
+Shell completions; self-upgrade. `oak upgrade` follows the saved update
+channel (stable by default). `--channel nightly` switches to the daily build of
+the tip of `main` and remembers it for later upgrades and the daily notice;
+`--channel stable` switches back. `--canary` installs the current nightly build
+once without changing the channel. Every channel downloads from oak.space
+(`OAK_URL`). `oak environment --json` reports the channel
+(`background_network.update_check.channel`) and a nightly binary's
+`oak_build_channel` / `oak_build_id`.
 
 Mount and space commands: see [mounts-and-spaces.md](mounts-and-spaces.md).
 CI commands: see [ci-and-merging.md](ci-and-merging.md).

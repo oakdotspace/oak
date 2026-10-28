@@ -24,7 +24,7 @@
 #   * registers the runner (with OAK_RUNNER_TOKEN) and runs `gitea-runner
 #     daemon` from a LaunchAgent (space.oak.release-runner) at login
 #   * prints the runner's uuid, which an org owner binds to the `production`
-#     environment (docs/release-on-oak-ci.md)
+#     and `nightly` environments (docs/release-on-oak-ci.md)
 #
 # Variables: RUNNER_DIR (default ~/oak-runner), RUNNER_NAME (default
 # oak-release-<hostname>), OAK_URL (default https://oak.space).
@@ -136,7 +136,7 @@ if [ -f .runner ]; then
   launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
   sleep 3
   tail -5 logs/runner.log || true
-  printf '\nRunner uuid (bind it to the production environment): %s\n' "$(jq -r .uuid .runner)"
+  printf '\nRunner uuid (bind it to the production and nightly environments): %s\n' "$(jq -r .uuid .runner)"
 else
   echo "Wrote $AGENT_PLIST; it starts once the runner is registered (re-run with OAK_RUNNER_TOKEN)."
 fi
@@ -146,6 +146,8 @@ cat <<'NEXT'
 Next (docs/release-on-oak-ci.md):
   * Keep this Mac awake on power, or the runner goes offline and deploys
     can't be approved: System Settings → Energy → "Prevent automatic sleeping".
-  * An org owner binds the runner uuid above to the `production` environment
-    and adds the release secrets there.
+  * An org owner binds the runner uuid above to the `production` and
+    `nightly` environments and adds the release secrets to both.
+  * For nightly builds, install the daily deploy:
+    scripts/nightly-schedule-setup.sh
 NEXT

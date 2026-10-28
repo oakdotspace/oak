@@ -47,6 +47,19 @@ The `sh` installer supports **macOS (Apple Silicon and Intel)** and **Linux
 (x86_64)** — it picks the native binary for the machine it runs on. After
 install, `oak upgrade` updates the binary in place.
 
+To run nightly builds of the tip of `main` instead of tagged releases, switch
+your update channel once:
+
+```bash
+oak upgrade --channel nightly   # remembered: oak upgrade and the update notice now follow nightly
+oak upgrade --channel stable    # back to tagged releases
+```
+
+Nightlies are built on Oak CI and served from oak.space at most once a day
+(only when something landed). They're signed with the same release key as
+stable and identify themselves in `oak --version`
+(`0.106.0 (nightly 20261027.b8d19ad7)`).
+
 Linux ARM64 binaries are published too, but the installer doesn't select them
 yet; grab `oak-linux-arm64` from the [latest GitHub
 release](https://github.com/oakdotspace/oak/releases/latest) for now.

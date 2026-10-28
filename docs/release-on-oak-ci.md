@@ -17,8 +17,46 @@ Publishing follows [`release-staging.yml`](../.github/workflows/release-staging.
 exactly: a draft GitHub release, staging on oak.space, byte-level verification
 of both channels, promotion, confirmation, then the draft goes live. It
 supersedes the GitHub workflow, which stays as a fallback; don't run both for
-the same version at once. crates.io publishing (`publish-crates.yml`) and the
-canary channel (`canary.yml`) are unchanged and still run on GitHub.
+the same version at once. crates.io publishing (`publish-crates.yml`) still
+runs on GitHub. The nightly channel (below) runs on the same Mac.
+
+`oak upgrade`, its daily update check and `install.sh` all read oak.space. The
+GitHub release is only for clients up to 0.106.0, which still read GitHub's
+`/releases/latest`, and for the README's manual-download links. Keep publishing
+it until those clients have upgraded. The same goes for the GitHub canary
+build (`canary.yml`): newer clients' `oak upgrade --canary` installs the
+current nightly from oak.space instead.
+
+## Nightly builds
+
+[`.oak/workflows/nightly.yml`](../.oak/workflows/nightly.yml) builds the head
+of `main` once a day on the release runner, with the same script
+(`RELEASE_CHANNEL=nightly`). It ships every target and the notarized app,
+stamped `OAK_BUILD_CHANNEL=nightly` and
+`OAK_BUILD_ID=YYYYMMDD.<first 8 hex of the Oak commit>`, and minisigned with
+the release key under the trusted comment
+`oak-nightly version=vX.Y.Z build=<id> commit=<Oak commit>`. It stages them on
+oak.space as the release version `nightly`, replacing the previous night's,
+and never promotes it, so `/api/releases/latest`, `install.sh` and stable
+`oak upgrade` never see it. Nothing touches GitHub.
+
+Users opt in with `oak upgrade --channel nightly`. The client fetches
+`/api/releases/nightly/<platform>/minisig`, reads the version and build from
+its trusted comment, and installs the binary only after it verifies against
+that signature. A nightly binary's first `oak mount` on a Mac installs the
+nightly OakMount app.
+
+Oak CI doesn't fire `schedule:` triggers, so a LaunchAgent on the release Mac
+deploys the `nightly` environment every day at 02:17 local time (one-time
+setup step 4). When every platform already serves a nightly of `main`'s head,
+the run stops after the preflight. To publish one now:
+
+```sh
+oak ci deploy -e nightly --workflow nightly --yes
+```
+
+Set the environment variable `NIGHTLY_FORCE=true` to rebuild an unchanged
+`main`, or `RELEASE_DRY_RUN=true` to build and sign without publishing.
 
 ## One-time setup
 
@@ -71,6 +109,33 @@ owner or admin):
 
 None of these may also be an ordinary CI secret: those reach every workflow
 on every branch.
+
+### 3. The `nightly` environment
+
+In the same place, create `nightly`:
+
+- **Branches:** `main`.
+- **Required reviewers:** keep it on and add the account the release Mac's
+  `oak` is logged in as (step 4 deploys as that account).
+- **Runners:** bind the same runner uuid. A runner can serve several
+  environments; it still runs one job at a time.
+- **Secrets:** the same values as `production`, except `GH_RELEASE_TOKEN`,
+  which the nightly doesn't use: `OAK_ADMIN_API_KEY`, `MINISIGN_SECKEY`,
+  `MINISIGN_PASSWORD`, and every `MACOS_*` secret.
+- **Variables** (optional): `NIGHTLY_FORCE`, `RELEASE_DRY_RUN`, `OAK_URL`.
+
+### 4. The nightly schedule
+
+On the release Mac, logged in to oak.space as the reviewer from step 3:
+
+```sh
+scripts/nightly-schedule-setup.sh ~/oak-nightly   # an oak clone of oak/oak
+```
+
+It previews tonight's deploy and installs the `space.oak.nightly-deploy`
+LaunchAgent, which runs `oak ci deploy -e nightly --workflow nightly --yes`
+daily (`NIGHTLY_HOUR` / `NIGHTLY_MINUTE` change the time) and logs to
+`~/oak-runner/logs/nightly-deploy.log`. `--remove` uninstalls it.
 
 ## Each release
 

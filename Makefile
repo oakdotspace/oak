@@ -54,6 +54,10 @@ MINISIGN_SECKEY ?=
 # password from stdin when it isn't a TTY). Leave empty for an interactive
 # prompt locally, or for a passwordless key (`minisign -G -W`).
 MINISIGN_PASSWORD ?=
+# Optional trusted comment for every signature (`minisign -t`); empty keeps
+# minisign's default. Nightly builds put their version and build id here,
+# which `oak upgrade --channel nightly` reads (scripts/release-oak-ci.sh).
+MINISIGN_TRUSTED_COMMENT ?=
 
 # macOS notarization. Requires a stored notarytool credential profile, created
 # once with:
@@ -334,9 +338,9 @@ sign-release:
 			[ -f "target/releases/$$artifact" ] || continue; \
 			echo "Signing $$artifact (minisign)..."; \
 			if [ -n "$(MINISIGN_PASSWORD)" ]; then \
-				printf '%s\n' "$(MINISIGN_PASSWORD)" | $(MINISIGN) -S -s "$(MINISIGN_SECKEY)" -m "target/releases/$$artifact" -x "target/releases/$$artifact.minisig" || exit 1; \
+				printf '%s\n' "$(MINISIGN_PASSWORD)" | $(MINISIGN) -S -s "$(MINISIGN_SECKEY)" -m "target/releases/$$artifact" -x "target/releases/$$artifact.minisig" $(if $(MINISIGN_TRUSTED_COMMENT),-t "$(MINISIGN_TRUSTED_COMMENT)") || exit 1; \
 			else \
-				$(MINISIGN) -S -s "$(MINISIGN_SECKEY)" -m "target/releases/$$artifact" -x "target/releases/$$artifact.minisig" || exit 1; \
+				$(MINISIGN) -S -s "$(MINISIGN_SECKEY)" -m "target/releases/$$artifact" -x "target/releases/$$artifact.minisig" $(if $(MINISIGN_TRUSTED_COMMENT),-t "$(MINISIGN_TRUSTED_COMMENT)") || exit 1; \
 			fi; \
 		done; \
 		echo "minisign signatures written (*.minisig)."; \

@@ -7,22 +7,24 @@ use dialoguer::Confirm;
 use minisign_verify::{PublicKey, Signature};
 use oak_core::{OakError, Result};
 
+use crate::commands::update_channel::{self, Channel};
 use crate::output;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Minisign public key that release binaries are signed against. The matching
 /// secret key signs each binary at release time (the root `Makefile`'s
-/// `sign-release`, driven by the `MINISIGN_SECKEY` GitHub Actions secret) and is
-/// held OFF the distribution channel — it never touches GitHub. So even if the
-/// GitHub Release is tampered with, a forged binary cannot pass this check. This
-/// signature is the integrity AND authenticity check for `oak upgrade`.
+/// `sign-release`, run by the Oak CI release workflows with the
+/// `MINISIGN_SECKEY` environment secret) and is held OFF the distribution
+/// server — it never touches oak.space. So even if a served release is
+/// tampered with, a forged binary cannot pass this check. This signature is the
+/// integrity AND authenticity check for `oak upgrade`.
 ///
 /// Production key, generated passwordless with `minisign -G -W` (its secret half
-/// lives only in the `MINISIGN_SECKEY` GitHub Actions secret). To rotate:
-/// generate a new keypair, update `MINISIGN_SECKEY`, and ship a normal signed
-/// release with the new value here — clients on the old binary keep verifying
-/// against the old key until they upgrade.
+/// lives only in the `MINISIGN_SECKEY` release secret). To rotate: generate a
+/// new keypair, update `MINISIGN_SECKEY`, and ship a normal signed release with
+/// the new value here — clients on the old binary keep verifying against the
+/// old key until they upgrade.
 pub(crate) const RELEASE_PUBKEY: &str = "RWQvvXyHZKQ0v5iV/R3Vb+kNbG+dz2Ttu+OWJ493mIhtaXRequka1FhR";
 
 /// Verify a minisign `signature` over `data` against `pubkey_b64` (the bare
@@ -42,47 +44,25 @@ pub(crate) fn verify_release_signature(
         .map_err(|e| OakError::Server(format!("Release signature verification failed: {e}")))
 }
 
-/// GitHub repo that hosts `oak` releases (`owner/name`). Releases are published
-/// here — the binary, its `.minisig`, and `SHA256SUMS` are attached as release
-/// assets. Overridable via `OAK_RELEASE_REPO` for forks / self-hosting / tests.
-const RELEASE_REPO: &str = "oakdotspace/oak";
-
-pub(crate) fn release_repo() -> String {
-    env::var("OAK_RELEASE_REPO").unwrap_or_else(|_| RELEASE_REPO.to_string())
+/// Base URL of the oak.space release API every `oak upgrade` path, the daily
+/// update check and the macOS mounter download read: `OAK_URL`, default
+/// `https://oak.space` (the knob `install.sh` honors too).
+pub(crate) fn release_base_url() -> String {
+    env::var("OAK_URL")
+        .ok()
+        .map(|url| url.trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| "https://oak.space".to_string())
 }
 
-/// Fixed tag of the rolling canary pre-release. Unlike a stable `vX.Y.Z` tag,
-/// this single tag is force-moved to the tip of the `oak` branch on every push
-/// (see `.github/workflows/canary.yml`), so its assets always hold the latest
-/// canary build. It is published as a GitHub *pre-release*, which is why the
-/// stable path's `/releases/latest` redirect never resolves to it — stable
-/// users only ever see tagged releases. `oak upgrade --canary` opts in by
-/// addressing this tag directly.
-const CANARY_TAG: &str = "canary";
-
-/// Pull the release tag (e.g. `v0.95.0`) out of the `Location` URL that GitHub's
-/// `/releases/latest` redirect points at
-/// (`https://github.com/<repo>/releases/tag/v0.95.0`). Returns `None` if the URL
-/// isn't a release-tag link.
-fn parse_tag_from_location(location: &str) -> Option<String> {
-    // Drop any query/fragment, trim a trailing slash, then take the segment
-    // after `/releases/tag/`.
-    let path = location
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(location)
-        .trim_end_matches('/');
-    let (_, tag) = path.rsplit_once("/releases/tag/")?;
-    if tag.is_empty() || tag.contains('/') {
-        None
-    } else {
-        Some(tag.to_string())
-    }
+/// The `platform` binary of release `version` (`v0.106.0`, or
+/// [`update_channel::NIGHTLY_VERSION`]). Its signature is at `<url>/minisig`.
+pub(crate) fn release_url(version: &str, platform: &str) -> String {
+    format!("{}/api/releases/{version}/{platform}", release_base_url())
 }
 
-/// Redirect-following client for fetching release assets (GitHub serves
-/// them via a redirect to its object store). Carries the standard CLI
-/// User-Agent — Cloudflare's bot rules reject UA-less requests.
+/// Client for the release API. Carries the standard CLI User-Agent —
+/// Cloudflare's bot rules reject UA-less requests.
 fn download_client() -> Result<reqwest::Client> {
     crate::http::ensure_crypto_provider();
     reqwest::Client::builder()
@@ -91,46 +71,53 @@ fn download_client() -> Result<reqwest::Client> {
         .map_err(|e| OakError::Http(e.to_string()))
 }
 
-/// Resolve the latest published release tag by following GitHub's
-/// `/releases/latest` redirect. `client` MUST have redirect-following **disabled**
-/// so the `Location` header (pointing at `.../releases/tag/<tag>`) is readable.
-/// Returns `Ok(None)` when the repo has no published, non-prerelease release.
-///
-/// Uses the web redirect rather than `api.github.com` deliberately: it needs no
-/// auth and doesn't count against the unauthenticated API rate limit, so the
-/// once-a-day version check stays reliable even behind shared/NAT'd IPs.
-pub(crate) async fn fetch_latest_tag(client: &reqwest::Client) -> Result<Option<String>> {
-    let repo = release_repo();
+/// `GET /api/releases/latest`. Unknown fields are ignored.
+#[derive(serde::Deserialize)]
+struct LatestRelease {
+    version: String,
+}
+
+fn parse_latest_version(body: &str) -> Result<String> {
+    let latest: LatestRelease = serde_json::from_str(body)
+        .map_err(|e| OakError::Server(format!("Malformed latest-release response: {e}")))?;
+    if latest.version.is_empty() {
+        return Err(OakError::Server(
+            "Malformed latest-release response: empty version".to_string(),
+        ));
+    }
+    Ok(latest.version)
+}
+
+/// The newest stable release (`v0.106.0`), from oak.space's
+/// `/api/releases/latest`: the lookup `install.sh` makes too, so the
+/// installer, `oak upgrade` and the daily check always agree on "latest". Only
+/// promoted releases count; staged ones and the nightly never show up here.
+/// Returns `Ok(None)` when nothing has been released.
+pub(crate) async fn fetch_latest_version(client: &reqwest::Client) -> Result<Option<String>> {
     let resp = client
-        .get(format!("https://github.com/{repo}/releases/latest"))
+        .get(format!("{}/api/releases/latest", release_base_url()))
         .send()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
     let status = resp.status();
-    if status.is_redirection() {
-        let location = resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                OakError::Server(
-                    "GitHub latest-release redirect had no Location header".to_string(),
-                )
-            })?;
-        Ok(parse_tag_from_location(location))
-    } else if status.as_u16() == 404 {
-        // Repo has no published release yet.
-        Ok(None)
-    } else {
-        Err(OakError::Server(format!(
-            "Unexpected response resolving latest release: HTTP {status}"
-        )))
+    if status.as_u16() == 404 {
+        return Ok(None);
     }
+    if !status.is_success() {
+        return Err(OakError::Server(format!(
+            "Unexpected response resolving latest release: HTTP {status}"
+        )));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    parse_latest_version(&body).map(Some)
 }
 
 /// Detect the current platform string
-fn detect_platform() -> Result<&'static str> {
+pub(crate) fn detect_platform() -> Result<&'static str> {
     let os = env::consts::OS;
     let arch = env::consts::ARCH;
 
@@ -163,58 +150,32 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     latest_v > current_v
 }
 
-/// Download the `oak-<platform>` binary for `tag` and its `.minisig`, verify the
-/// signature against [`RELEASE_PUBKEY`], and return the verified bytes.
+/// Download release `version`'s binary for `platform` and its `.minisig`,
+/// verify the signature against [`RELEASE_PUBKEY`], and return the verified
+/// bytes.
 ///
-/// With the binary and its signature both served from GitHub, this is the
-/// integrity AND authenticity check: the signing key lives off the distribution
-/// channel (it never touches GitHub), so a valid signature is what proves the
-/// bytes are a genuine Oak release. Fails closed — a missing or bad signature
-/// aborts. Used by both the stable and canary paths (the only difference between
-/// them is which `tag` they address).
+/// The signing key lives off the distribution server, so a valid signature is
+/// what proves the bytes are a genuine Oak release. Fails closed — a missing or
+/// bad signature aborts. Used by the stable path; the nightly paths check
+/// against the signature they already read (see [`download_nightly`]).
 async fn download_and_verify(
     client: &reqwest::Client,
-    tag: &str,
+    version: &str,
     platform: &str,
 ) -> Result<Vec<u8>> {
-    let repo = release_repo();
-    // Windows release assets carry a `.exe` suffix (`oak-windows-x86_64.exe`);
-    // every other platform's asset is extensionless. The `.minisig` sidecar is
-    // appended to whatever asset name this produces.
-    let asset = format!("oak-{platform}{}", env::consts::EXE_SUFFIX);
-    let binary_url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
-
-    // Asset downloads follow redirects (GitHub serves release assets via a
-    // redirect to its object store).
-    output::info("Downloading new version...");
-    let download_resp = client
-        .get(&binary_url)
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    if !download_resp.status().is_success() {
-        return Err(OakError::Server(format!(
-            "Failed to download release {tag} for platform {platform} (HTTP {})",
-            download_resp.status()
-        )));
-    }
-
-    let binary_data = download_resp
-        .bytes()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+    let url = release_url(version, platform);
+    let binary_data = download_binary(client, &url, version, platform).await?;
 
     output::info("Verifying signature...");
     let sig_resp = client
-        .get(format!("{binary_url}.minisig"))
+        .get(format!("{url}/minisig"))
         .send()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
     if !sig_resp.status().is_success() {
         return Err(OakError::Server(format!(
-            "Release {tag} for {platform} has no signature — refusing to upgrade."
+            "Release {version} for {platform} has no signature — refusing to upgrade."
         )));
     }
 
@@ -226,7 +187,62 @@ async fn download_and_verify(
     verify_release_signature(RELEASE_PUBKEY, &signature, &binary_data)?;
     output::success("Signature verified!");
 
-    Ok(binary_data.to_vec())
+    Ok(binary_data)
+}
+
+/// Download the current nightly binary for `platform` and verify it against
+/// `signature`, which the caller fetched first to read the build from.
+async fn download_nightly(
+    client: &reqwest::Client,
+    platform: &str,
+    signature: &str,
+) -> Result<Vec<u8>> {
+    let binary_data = download_binary(
+        client,
+        &release_url(update_channel::NIGHTLY_VERSION, platform),
+        update_channel::NIGHTLY_VERSION,
+        platform,
+    )
+    .await?;
+    output::info("Verifying signature...");
+    // The signature was fetched before the binary, so a nightly published in
+    // between fails here too.
+    verify_release_signature(RELEASE_PUBKEY, signature, &binary_data).map_err(|e| match e {
+        OakError::Server(msg) => OakError::Server(format!(
+            "{msg}. If a new nightly was published while this ran, run `oak upgrade` again."
+        )),
+        other => other,
+    })?;
+    output::success("Signature verified!");
+    Ok(binary_data)
+}
+
+/// Download the binary of `release` for `platform` from `url`.
+async fn download_binary(
+    client: &reqwest::Client,
+    url: &str,
+    release: &str,
+    platform: &str,
+) -> Result<Vec<u8>> {
+    output::info("Downloading new version...");
+    let download_resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+
+    if !download_resp.status().is_success() {
+        return Err(OakError::Server(format!(
+            "Failed to download release {release} for platform {platform} (HTTP {})",
+            download_resp.status()
+        )));
+    }
+
+    Ok(download_resp
+        .bytes()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?
+        .to_vec())
 }
 
 /// Atomically swap `binary_data` into place of the currently running executable,
@@ -283,34 +299,54 @@ fn confirm_upgrade(force: bool) -> Result<bool> {
     Ok(confirm)
 }
 
-/// Run the upgrade command. Releases are pulled from GitHub Releases (see
-/// [`RELEASE_REPO`]); the downloaded binary is verified against its `.minisig`
-/// before being swapped into place. With `canary`, tracks the rolling
-/// [`CANARY_TAG`] pre-release instead of the latest stable release.
-pub async fn run(force: bool, canary: bool) -> Result<()> {
+/// Run the upgrade command. Every release comes from oak.space (see
+/// [`release_base_url`]); the downloaded binary is verified against its
+/// `.minisig` before being swapped into place. `channel`, when given, is saved
+/// as the channel to follow from now on (see [`update_channel`]); otherwise
+/// the saved one is used. With `canary`, installs the current nightly build
+/// once, leaving the saved channel alone.
+pub async fn run(force: bool, canary: bool, channel: Option<Channel>) -> Result<()> {
     let platform = detect_platform()?;
     let current_version = format!("v{VERSION}");
 
-    output::info(&format!("Current version: {current_version}"));
+    output::info(&format!(
+        "Current version: {}",
+        update_channel::describe_current()
+    ));
     output::info(&format!("Platform: {platform}"));
 
     if canary {
         return run_canary(platform, force).await;
     }
 
+    let channel = match channel {
+        Some(channel) => {
+            let previous = update_channel::selected();
+            update_channel::select(channel)?;
+            if previous != channel {
+                output::success(&format!(
+                    "Update channel set to {} (`oak upgrade` and the daily update notice follow it from now on).",
+                    channel.as_str()
+                ));
+            }
+            channel
+        }
+        None => update_channel::selected(),
+    };
+    output::info(&format!("Channel: {}", channel.as_str()));
+
+    match channel {
+        Channel::Stable => run_stable(platform, force, &current_version).await,
+        Channel::Nightly => run_nightly(platform, force, &current_version).await,
+    }
+}
+
+async fn run_stable(platform: &str, force: bool, current_version: &str) -> Result<()> {
     output::info("Checking for updates...");
 
-    // Latest-version lookup needs redirects DISABLED so we can read the
-    // `Location` header off GitHub's `/releases/latest` 302.
-    crate::http::ensure_crypto_provider();
-    let latest_client = reqwest::Client::builder()
-        .user_agent(crate::http::USER_AGENT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    let latest_version = match fetch_latest_tag(&latest_client).await? {
-        Some(tag) => tag,
+    let client = download_client()?;
+    let latest_version = match fetch_latest_version(&client).await? {
+        Some(version) => version,
         None => {
             output::info("No releases available.");
             return Ok(());
@@ -319,65 +355,121 @@ pub async fn run(force: bool, canary: bool) -> Result<()> {
 
     output::info(&format!("Latest version: {latest_version}"));
 
-    // Check if upgrade is needed
-    if !is_newer_version(&current_version, &latest_version) {
-        output::success("You are already running the latest version!");
+    let running_nightly = update_channel::running_nightly_build().is_some();
+    if !update_channel::stable_is_update(current_version, running_nightly, &latest_version) {
+        if running_nightly {
+            output::info(&format!(
+                "This nightly build is ahead of the latest stable release; `oak upgrade` moves you to stable once a release newer than {current_version} ships."
+            ));
+        } else {
+            output::success("You are already running the latest version!");
+        }
         return Ok(());
     }
 
+    let current = update_channel::describe_current();
     output::print_line("");
     output::info(&format!(
-        "A new version is available: {current_version} -> {latest_version}"
+        "A new version is available: {current} -> {latest_version}"
     ));
 
     if !confirm_upgrade(force)? {
         return Ok(());
     }
 
-    let client = download_client()?;
     let binary_data = download_and_verify(&client, &latest_version, platform).await?;
     install_in_place(&binary_data)?;
 
     output::print_line("");
     output::success(&format!(
-        "Successfully upgraded oak from {current_version} to {latest_version}!"
+        "Successfully upgraded oak from {current} to {latest_version}!"
     ));
 
     Ok(())
 }
 
-/// Canary path: address the fixed [`CANARY_TAG`] pre-release directly (its
-/// `/releases/latest` exclusion is exactly why stable users never see it). The
-/// tag is rolling, so there's no `vX.Y.Z` to compare — instead we fetch the
-/// current canary binary and short-circuit only if its bytes are identical to
-/// the running executable.
-async fn run_canary(platform: &str, force: bool) -> Result<()> {
-    output::info("Channel: canary (rolling pre-release, tracks the tip of the oak branch)");
+/// Nightly path: the rolling [`update_channel::NIGHTLY_VERSION`] on oak.space.
+/// Its signature names the build, so the up-to-date check needs no binary
+/// download, and the binary is then verified against that same signature.
+async fn run_nightly(platform: &str, force: bool, current_version: &str) -> Result<()> {
+    output::info("Checking for nightly builds...");
 
     let client = download_client()?;
-    let binary_data = download_and_verify(&client, CANARY_TAG, platform).await?;
+    let signature = update_channel::fetch_nightly_signature(&client, platform).await?;
+    let manifest = update_channel::NightlyManifest::from_signature(&signature)?;
+    let latest = manifest.describe();
+    output::info(&format!("Latest nightly: {latest}"));
 
-    // No semver to compare against a rolling tag — compare the bytes instead so
-    // a re-run that's already on the current canary is a clean no-op.
-    let current_exe = env::current_exe().map_err(OakError::Io)?;
-    if let Ok(existing) = fs::read(&current_exe) {
-        if existing.as_slice() == binary_data.as_slice() {
-            output::success("Already running the latest canary build.");
-            return Ok(());
+    let current_build = update_channel::running_nightly_build();
+    if !update_channel::nightly_is_update(current_version, current_build, &manifest) {
+        if current_build == Some(manifest.build.as_str()) {
+            output::success("You are already running the latest nightly build!");
+        } else {
+            output::info(&format!(
+                "{current_version} is newer than the latest nightly build; nothing to install."
+            ));
         }
+        return Ok(());
     }
 
+    let current = update_channel::describe_current();
     output::print_line("");
-    output::info("A newer canary build is available.");
+    output::info(&format!(
+        "A new nightly build is available: {current} -> {latest}"
+    ));
 
     if !confirm_upgrade(force)? {
         return Ok(());
     }
 
+    let binary_data = download_nightly(&client, platform, &signature).await?;
     install_in_place(&binary_data)?;
 
     output::print_line("");
-    output::success("Successfully upgraded oak to the latest canary build!");
+    output::success(&format!(
+        "Successfully upgraded oak from {current} to {latest}!"
+    ));
+
+    Ok(())
+}
+
+/// Canary path: install the current nightly build once, whatever the saved
+/// channel, and leave the channel alone (so a later `oak upgrade` returns to
+/// it). Canary builds used to be a separate GitHub pre-release built on every
+/// push; the nightly is now the only pre-release build, and deploying the
+/// `nightly` environment publishes a fresh one of `main` at any time.
+async fn run_canary(platform: &str, force: bool) -> Result<()> {
+    output::info(
+        "Canary: installing the current nightly build once; your update channel doesn't change.",
+    );
+
+    let client = download_client()?;
+    let signature = update_channel::fetch_nightly_signature(&client, platform).await?;
+    let manifest = update_channel::NightlyManifest::from_signature(&signature)?;
+    let latest = manifest.describe();
+    output::info(&format!("Latest nightly: {latest}"));
+
+    if update_channel::running_nightly_build() == Some(manifest.build.as_str()) {
+        output::success("Already running the latest nightly build.");
+        return Ok(());
+    }
+
+    let current = update_channel::describe_current();
+    output::print_line("");
+    output::info(&format!("Install {latest} (now {current})?"));
+
+    if !confirm_upgrade(force)? {
+        return Ok(());
+    }
+
+    let binary_data = download_nightly(&client, platform, &signature).await?;
+    install_in_place(&binary_data)?;
+
+    output::print_line("");
+    output::success(&format!(
+        "Installed {latest}. `oak upgrade` returns you to the {} channel.",
+        update_channel::selected().as_str()
+    ));
 
     Ok(())
 }
@@ -421,36 +513,23 @@ jxJE7ZGdfjP6hE9SCW/HPmkcGivAlIeMIZLWuQIlhLko+CuS6at3uYq6HeFkYquKaZoZps2P1tjOBwE+
     }
 
     #[test]
-    fn parses_tag_from_release_location() {
+    fn reads_the_latest_version() {
         assert_eq!(
-            parse_tag_from_location("https://github.com/oakdotspace/oak/releases/tag/v0.95.0"),
-            Some("v0.95.0".to_string())
+            parse_latest_version(r#"{"version":"v0.106.0"}"#).unwrap(),
+            "v0.106.0"
         );
-        // Trailing slash, query, and fragment are all tolerated.
+        // Fields a newer server adds are ignored.
         assert_eq!(
-            parse_tag_from_location("https://github.com/oakdotspace/oak/releases/tag/v1.2.3/"),
-            Some("v1.2.3".to_string())
-        );
-        assert_eq!(
-            parse_tag_from_location(
-                "https://github.com/oakdotspace/oak/releases/tag/v1.2.3?foo=bar"
-            ),
-            Some("v1.2.3".to_string())
+            parse_latest_version(r#"{"version":"v0.107.0","promoted_at":"2026-11-01T00:00:00Z"}"#)
+                .unwrap(),
+            "v0.107.0"
         );
     }
 
     #[test]
-    fn rejects_non_release_location() {
-        // A repo with no releases redirects to /releases, not /releases/tag/<tag>.
-        assert_eq!(
-            parse_tag_from_location("https://github.com/oakdotspace/oak/releases"),
-            None
-        );
-        assert_eq!(parse_tag_from_location("https://example.com/"), None);
-        // No tag segment after /tag/.
-        assert_eq!(
-            parse_tag_from_location("https://github.com/oakdotspace/oak/releases/tag/"),
-            None
-        );
+    fn rejects_malformed_latest_responses() {
+        assert!(parse_latest_version("<html>").is_err());
+        assert!(parse_latest_version(r#"{"error":"No releases found"}"#).is_err());
+        assert!(parse_latest_version(r#"{"version":""}"#).is_err());
     }
 }

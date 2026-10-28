@@ -688,6 +688,55 @@ fn environment_reports_presence_of_secrets_never_values() {
     );
 }
 
+// `dirs::home_dir` follows HOME only on unix.
+#[cfg(unix)]
+#[test]
+fn environment_reports_the_saved_update_channel() {
+    let home = tempfile::TempDir::new().unwrap();
+    let env_json = || {
+        json(
+            &Command::new(env!("CARGO_BIN_EXE_oak"))
+                .current_dir(home.path())
+                .env("HOME", home.path())
+                .env("OAK_NO_UPDATE_CHECK", "1")
+                .env("OAK_URL", "https://releases.oak.test/")
+                .args(["environment", "--json"])
+                .output()
+                .unwrap(),
+        )
+    };
+
+    let value = env_json();
+    let check = &value["background_network"]["update_check"];
+    assert_eq!(check["channel"], "stable");
+    // Both channels are served by oak.space (OAK_URL).
+    assert_eq!(
+        check["endpoint"],
+        "https://releases.oak.test/api/releases/latest"
+    );
+    assert!(check["channel_file"]
+        .as_str()
+        .unwrap()
+        .ends_with("update.json"));
+
+    std::fs::create_dir_all(home.path().join(".oak")).unwrap();
+    std::fs::write(
+        home.path().join(".oak/update.json"),
+        r#"{"channel":"nightly"}"#,
+    )
+    .unwrap();
+    let value = env_json();
+    let check = &value["background_network"]["update_check"];
+    assert_eq!(check["channel"], "nightly");
+    // The nightly's check reads one signature per platform.
+    let endpoint = check["endpoint"].as_str().unwrap();
+    assert!(
+        endpoint.starts_with("https://releases.oak.test/api/releases/nightly/")
+            && endpoint.ends_with("/minisig"),
+        "{endpoint}"
+    );
+}
+
 // ---------------------------------------------------------------- fb-68
 
 #[test]
