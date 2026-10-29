@@ -4,7 +4,7 @@
 # and keep writing `use oak_core::...`.
 [package]
 name = "oakvcs-core"
-version = "0.108.0"
+version = "0.108.1"
 edition = "2021"
 authors = ["Oak Contributors"]
 license = "Apache-2.0"
@@ -32,7 +32,7 @@ diffy = "0.5"
 # Local client-side storage (the merged-in oak-storage layer), gated behind
 # the default `local-repo` feature so server-side consumers can take just the
 # data model with `default-features = false`.
-rusqlite = { version = "0.41", features = ["bundled", "blob", "fallible_uint"], optional = true }
+rusqlite = { version = "0.39", features = ["bundled", "blob", "fallible_uint"], optional = true }
 toml = { version = "1.1", optional = true }
 gix = { version = "0.90", default-features = false, features = ["sha1", "max-performance", "index"], optional = true }
 # At-rest compression for the local SQLite store (tree content + blob content).

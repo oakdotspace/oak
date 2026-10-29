@@ -74,7 +74,7 @@ hex = "0.4"
 # Read-only change export distinguishes pre-capture from inconsistent schemas;
 # integrity tests also construct storage states no public API can produce.
 # Same version + features oak-core already links, so this adds no second build.
-rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.39", features = ["bundled", "fallible_uint"] }
 toml = { workspace = true }
 rayon = { workspace = true }
 # `oak log -G <regex>`: compiled once per invocation and matched against the
