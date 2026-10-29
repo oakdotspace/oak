@@ -334,10 +334,10 @@ fn apply_plan(
         }
     }
 
-    let mut results: Vec<(String, Hash)> = Vec::new();
-    let mut source_tip: Option<Hash> = None;
-    let mut source_move: Option<WorkingDirMove> = None;
-
+    // Replay every segment before writing anything: replay is pure, so a
+    // later segment's conflict must not leave earlier ones half-applied (the
+    // source branch rewritten, or some split branches created).
+    let mut replays: Vec<(usize, &Segment, String, Replay)> = Vec::new();
     for (idx, seg) in plan.segments.iter().enumerate() {
         if seg.picks.is_empty() {
             continue;
@@ -376,7 +376,14 @@ fn apply_plan(
                     c.paths.join(", ")
                 ))
             })?;
+        replays.push((idx, seg, target, replay));
+    }
 
+    let mut results: Vec<(String, Hash)> = Vec::new();
+    let mut source_tip: Option<Hash> = None;
+    let mut source_move: Option<WorkingDirMove> = None;
+
+    for (idx, seg, target, replay) in replays {
         // Create the branch row for split targets (parented on the trunk).
         if seg.branch.is_some() {
             let description = format!("Split from {source_branch}");

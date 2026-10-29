@@ -61,10 +61,11 @@ fn is_executable(path: &Path) -> bool {
     )
 }
 
-/// Run the hook for `event` if one is installed. Streams the hook's stdout/
-/// stderr to the user's terminal so failure output is immediately visible —
-/// the whole point is for the developer to see what `cargo clippy` (or
-/// whatever) said.
+/// Run the hook for `event` if one is installed. Streams the hook's output to
+/// the user's terminal so failure output is immediately visible — the whole
+/// point is for the developer to see what `cargo clippy` (or whatever) said.
+/// Like git, the hook's stdout is redirected to our stderr: stdout belongs to
+/// the command's own data (`oak commit --json` must stay one JSON document).
 ///
 /// `blocking` controls what happens on a non-zero exit: `true` returns an
 /// error so the caller can abort, `false` just warns and proceeds. We use
@@ -80,6 +81,7 @@ pub fn run_hook(work_tree: &Path, event: &str, blocking: bool) -> Result<()> {
     let status = Command::new(&path)
         .current_dir(work_tree)
         .env("OAK_HOOK", event)
+        .stdout(std::io::stderr())
         .status()
         .map_err(|e| {
             OakError::Config(format!(
