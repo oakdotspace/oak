@@ -578,8 +578,22 @@ impl CiClient {
     }
 
     async fn get_run_with_redaction(&self, id: u64, redact: bool) -> Result<CiRun> {
+        self.get_run_detail(id, redact, true).await
+    }
+
+    /// `GET /ci/runs/:id`, with `?logs=false` when `with_logs` is false.
+    /// Pollers that only need status pass `false`: otherwise every poll makes
+    /// the server re-read and resend the full log of every job. Servers that
+    /// predate the parameter ignore it and send the logs anyway; servers that
+    /// honor it say so with `"logs_omitted": true`.
+    async fn get_run_detail(&self, id: u64, redact: bool, with_logs: bool) -> Result<CiRun> {
         let client = crate::http::api_client();
-        let req = self.authed(client.get(format!("{}/{id}", self.runs_url())));
+        let url = if with_logs {
+            format!("{}/{id}", self.runs_url())
+        } else {
+            format!("{}/{id}?logs=false", self.runs_url())
+        };
+        let req = self.authed(client.get(url));
         let resp = req.send().await.map_err(|e| {
             if redact {
                 OakError::Http("CI run request failed; remote details omitted".into())
@@ -1746,7 +1760,7 @@ pub async fn status_with_run(
         "current_head"
     };
     let (branch, head, run) = if let Some(id) = run_id {
-        let mut run = api.get_run(id).await?;
+        let mut run = api.get_run_detail(id, false, false).await?;
         if run.id != id
             || expected_commit
                 .is_some_and(|expected| !expected.eq_ignore_ascii_case(&run.commit_hash))
@@ -2867,7 +2881,7 @@ async fn wait_exact(
             }
             let run = match tokio::time::timeout_at(
                 deadline,
-                api.get_run_with_redaction(*requested, summary),
+                api.get_run_detail(*requested, summary, false),
             )
             .await
             {
@@ -2913,6 +2927,9 @@ async fn wait_exact(
         let timed_out = !all_terminal
             && (request_timed_out || poll_once || tokio::time::Instant::now() >= deadline);
         if all_terminal || timed_out {
+            if json && !summary {
+                attach_full_logs(api, &mut observed).await;
+            }
             let state = if timed_out {
                 "timeout"
             } else if any_failure {
@@ -3033,6 +3050,38 @@ async fn wait_exact(
             deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1)),
         )
         .await;
+    }
+}
+
+/// Time allowed for re-reading one run with its logs once a wait settles.
+const FINAL_LOGS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The full `--json` wait document embeds each observed run with its step
+/// logs. The poll loop reads runs without logs, so re-read each one once with
+/// them here. A run whose re-read fails, times out, or comes back different
+/// keeps its log-free observation, which carries the server's `logs_omitted`
+/// marker.
+async fn attach_full_logs(api: &CiClient, observed: &mut std::collections::BTreeMap<u64, CiRun>) {
+    for run in observed.values_mut() {
+        if !run.extra.contains_key("logs_omitted") {
+            continue;
+        }
+        let fetched = tokio::time::timeout(
+            FINAL_LOGS_FETCH_TIMEOUT,
+            api.get_run_detail(run.id, false, true),
+        )
+        .await;
+        if let Ok(Ok(full)) = fetched {
+            // The wait's verdict was computed from the poll; a run that moved
+            // on since then keeps the observation the verdict was based on.
+            if full.id == run.id
+                && full.commit_hash == run.commit_hash
+                && full.status == run.status
+                && full.conclusion == run.conclusion
+            {
+                *run = full;
+            }
+        }
     }
 }
 

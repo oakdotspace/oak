@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use oak_core::{Branch, Hash, MetadataKey, Repository, SqliteRepository};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::matchers::{
+    body_partial_json, header, method, path, query_param, query_param_is_missing,
+};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn ci_command(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -2297,6 +2299,59 @@ async fn ci_wait_reports_terminal_state_for_the_requested_run_and_head() {
     assert_eq!(output["observations"][0]["requested_run_id"], 677);
     assert_eq!(output["observations"][0]["observed_run_id"], 677);
     assert_eq!(output["observations"][0]["observed_commit"], commit);
+}
+
+#[tokio::test]
+async fn ci_wait_polls_without_logs_and_reads_them_once_for_the_json_document() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    let (_, commit) = fixture_repo(temp.path(), &server.uri());
+    let steps = |logs: Option<&str>| {
+        let mut step = serde_json::json!({"id":2,"name":"test","status":"completed",
+            "conclusion":"success"});
+        if let Some(logs) = logs {
+            step["logs"] = serde_json::json!(logs);
+        }
+        serde_json::json!([{"id":1,"name":"build","status":"completed",
+            "conclusion":"success","steps":[step]}])
+    };
+    let mut lean = run_json(677, "tester-ci", &commit, "completed", Some("success"));
+    lean["jobs"] = steps(None);
+    lean["logs_omitted"] = serde_json::json!(true);
+    let mut full = run_json(677, "tester-ci", &commit, "completed", Some("success"));
+    full["jobs"] = steps(Some("all tests passed\n"));
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/677"))
+        .and(query_param("logs", "false"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(lean))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/677"))
+        .and(query_param_is_missing("logs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(full))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    oak_cli::output::begin_capture();
+    let exit = oak_cli::commands::ci::wait(
+        temp.path(),
+        &[677],
+        Some(&commit),
+        std::time::Duration::from_secs(1),
+        true,
+    )
+    .await
+    .unwrap();
+    let output: serde_json::Value = serde_json::from_str(&oak_cli::output::end_capture()).unwrap();
+
+    assert_eq!(exit, 0);
+    assert_eq!(output["state"], "success");
+    let run = &output["observations"][0]["run"];
+    assert_eq!(run["jobs"][0]["steps"][0]["logs"], "all tests passed\n");
+    assert!(run.get("logs_omitted").is_none());
 }
 
 #[tokio::test]
