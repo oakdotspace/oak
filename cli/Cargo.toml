@@ -108,7 +108,7 @@ gix = { workspace = true, features = ["max-performance"] }
 #   - Windows → windows crate's ProjFS bindings (needs the Windows
 #               "Projected File System" optional feature enabled — see README).
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = { version = "0.15", default-features = false }
+fuser = { version = "0.18", default-features = false }
 
 # macOS FSKit XPC broker (`oak __fskit-broker`) vends the `com.oakvcs.mount` mach
 # service the sandboxed OakFS extension connects to. XPC's C API is block-based,

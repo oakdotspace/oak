@@ -1380,7 +1380,7 @@ async fn run_backend(
 
     #[cfg(target_os = "linux")]
     {
-        // fuser's `mount2` blocks the caller's thread; spawn it on a blocking
+        // fuser's `mount` blocks the caller's thread; spawn it on a blocking
         // task so the tokio runtime can keep servicing async fetches inside
         // the FUSE callbacks. It returns when the filesystem is unmounted —
         // externally too — so no extra mountpoint watch is needed here.
