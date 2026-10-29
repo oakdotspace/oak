@@ -23,7 +23,7 @@ license = "Apache-2.0"
 # publishable (crates.io resolves `oakvcs-core` by version); `path` makes local
 # workspace builds resolve to ./core directly, so no `[patch.crates-io]` is
 # needed. This version must track `[workspace.package].version` above on every
-# release — the publish-crates workflow bumps both in lockstep.
+# release — the publish-crates workflow refuses to publish if they differ.
 oak-core = { package = "oakvcs-core", version = "0.108.0", path = "core" }
 
 # Core dependencies

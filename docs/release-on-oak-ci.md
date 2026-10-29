@@ -17,8 +17,9 @@ Publishing follows [`release-staging.yml`](../.github/workflows/release-staging.
 exactly: a draft GitHub release, staging on oak.space, byte-level verification
 of both channels, promotion, confirmation, then the draft goes live. It
 supersedes the GitHub workflow, which stays as a fallback; don't run both for
-the same version at once. crates.io publishing (`publish-crates.yml`) still
-runs on GitHub. The nightly channel (below) runs on the same Mac.
+the same version at once. crates.io publishing
+([`.oak/workflows/publish-crates.yml`](../.oak/workflows/publish-crates.yml))
+and the nightly channel (below) run on the same Mac.
 
 `oak upgrade`, its daily update check and `install.sh` all read oak.space. The
 GitHub release is only for clients up to 0.106.0, which still read GitHub's
@@ -89,7 +90,8 @@ owner or admin):
 - **Branches:** `main`.
 - **Runners:** bind the uuid the setup script printed.
 - **Workflow pins:** if `release-macos.yml` is pinned, replace the pin with
-  `.oak/workflows/release.yml` (re-pin after every change to the file).
+  `.oak/workflows/release.yml`, and pin `.oak/workflows/publish-crates.yml`
+  too (re-pin after every change to either file).
 - **Secrets**, the same values as the GitHub repo's release secrets:
 
   | Secret | Value |
@@ -102,10 +104,12 @@ owner or admin):
   | `MACOS_SIGN_IDENTITY` | Optional: the cert's SHA-1, as a cross-check |
   | `MACOS_HOST_PROFILE_BASE64`, `MACOS_EXT_PROFILE_BASE64` | `base64 -i` of the "Mount Profile" and "OakFSExtension" provisioning profiles |
   | `MACOS_NOTARY_KEY_BASE64`, `MACOS_NOTARY_KEY_ID`, `MACOS_NOTARY_ISSUER_ID` | App Store Connect API key (`base64 -i AuthKey_….p8`), its key id and issuer id |
+  | `CARGO_REGISTRY_TOKEN` | crates.io API token (crates.io → Account Settings → API Tokens) with `publish-update` on `oakvcs-core` and `oakvcs-cli` |
 
 - **Variables** (all optional): `RELEASE_DRY_RUN=true` to build and sign
   without publishing; `GH_MIRROR_BRANCH` if the mirror isn't the GitHub repo's
-  default branch; `OAK_URL`, `GH_REPO`, `RELEASE_OUTBOX`.
+  default branch; `OAK_URL`, `GH_REPO`, `RELEASE_OUTBOX`; `CRATES_DRY_RUN=true`
+  to verify and package the crates without uploading them.
 
 None of these may also be an ordinary CI secret: those reach every workflow
 on every branch.
@@ -161,7 +165,14 @@ daily (`NIGHTLY_HOUR` / `NIGHTLY_MINUTE` change the time) and logs to
 5. **Verify distribution:** `curl -fsSL https://oak.space/install | sh` on a
    clean machine, `oak upgrade` from the previous version, and
    `oak --version`.
-6. **Publish the crates** with GitHub's `publish-crates.yml`, as before.
+6. **Publish the crates:**
+
+   ```sh
+   oak ci deploy -e production --workflow publish-crates --wait 60
+   ```
+
+   It uploads `oakvcs-core`, waits for crates.io's index to show it, then
+   uploads `oakvcs-cli`. A rerun skips a core version that's already up.
 
 ## When a run fails
 

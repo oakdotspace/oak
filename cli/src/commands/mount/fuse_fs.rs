@@ -15,21 +15,14 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
-    BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, LockOwner, MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, SessionACL,
-    TimeOrNow, WriteFlags,
+    FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow,
 };
 use oak_core::{OakError, Result};
 
 use super::core::{EntryKind, MountCore, NodeAttr, ReadSource};
 
 const TTL: Duration = Duration::from_secs(1);
-
-/// `MountCore` reports failures as raw errno values; fuser wants `Errno`.
-fn errno(code: i32) -> Errno {
-    Errno::from_i32(code)
-}
 
 /// fuser wrapper around the shared mount engine.
 pub struct MountFs {
@@ -53,7 +46,7 @@ fn to_file_attr(a: &NodeAttr) -> FileAttr {
         _ => (a.size, a.size.div_ceil(512), 1),
     };
     FileAttr {
-        ino: INodeNo(a.ino),
+        ino: a.ino,
         size,
         blocks,
         atime: a.mtime,
@@ -72,54 +65,53 @@ fn to_file_attr(a: &NodeAttr) -> FileAttr {
 }
 
 impl Filesystem for MountFs {
-    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         self.core.reconcile_if_external_change();
-        match self.core.lookup(parent.0, name) {
-            Ok(attr) => reply.entry(&TTL, &to_file_attr(&attr), Generation(0)),
-            Err(code) => reply.error(errno(code)),
+        match self.core.lookup(parent, name) {
+            Ok(attr) => reply.entry(&TTL, &to_file_attr(&attr), 0),
+            Err(errno) => reply.error(errno),
         }
     }
 
-    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+    fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
         self.core.reconcile_if_external_change();
-        match self.core.attr(ino.0) {
+        match self.core.attr(ino) {
             Ok(attr) => reply.attr(&TTL, &to_file_attr(&attr)),
-            Err(code) => reply.error(errno(code)),
+            Err(errno) => reply.error(errno),
         }
     }
 
     fn readdir(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
         mut reply: ReplyDirectory,
     ) {
         self.core.reconcile_if_external_change();
-        let entries = match self.core.readdir(ino.0) {
+        let entries = match self.core.readdir(ino) {
             Ok(e) => e,
-            Err(code) => {
-                reply.error(errno(code));
+            Err(errno) => {
+                reply.error(errno);
                 return;
             }
         };
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        for (i, e) in entries.into_iter().enumerate().skip(skip) {
+        for (i, e) in entries.into_iter().enumerate().skip(offset as usize) {
             let kind = match e.kind {
                 EntryKind::Dir => FileType::Directory,
                 EntryKind::Symlink => FileType::Symlink,
                 EntryKind::File => FileType::RegularFile,
             };
             // i+1 because offset is the *next* offset to use, not the current.
-            if reply.add(INodeNo(e.ino), (i + 1) as u64, kind, &e.name) {
+            if reply.add(e.ino, (i + 1) as i64, kind, &e.name) {
                 break;
             }
         }
         reply.ok();
     }
 
-    fn open(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&mut self, _req: &Request<'_>, _ino: u64, _flags: i32, reply: ReplyOpen) {
         // No per-fh state; hand back fh=0.
         //
         // FOPEN_DIRECT_IO: bypass the kernel page cache so every read()/write()
@@ -129,36 +121,33 @@ impl Filesystem for MountFs {
         // partial pages on writeback — which corrupted overlay files with
         // scattered NUL bytes. Our read/write handlers operate on whole files
         // anyway, so we gain nothing from page-cache buffering.
-        reply.opened(FileHandle(0), FopenFlags::FOPEN_DIRECT_IO);
+        reply.opened(0, fuser::consts::FOPEN_DIRECT_IO);
     }
 
     fn read(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
         size: u32,
-        _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
+        _flags: i32,
+        _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
         self.core.reconcile_if_external_change();
-        // Kernel offsets are a signed `loff_t`, so this never saturates in
-        // practice; an out-of-range offset just reads as EOF.
-        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
 
-        let source = match self.core.read_source(ino.0) {
+        let source = match self.core.read_source(ino) {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(?e, ino = ino.0, "mount read failed");
-                reply.error(Errno::EIO);
+                tracing::warn!(?e, ino, "mount read failed");
+                reply.error(libc::EIO);
                 return;
             }
         };
 
         match source {
-            ReadSource::Dir => reply.error(Errno::EISDIR),
+            ReadSource::Dir => reply.error(libc::EISDIR),
             ReadSource::Ready(content) => {
                 reply.data(super::core::slice_range(&content, offset, size))
             }
@@ -177,8 +166,8 @@ impl Filesystem for MountFs {
                             // Restricted (permission-withheld) content maps to
                             // EACCES; the message in `e` carries the "ask an
                             // org admin" guidance.
-                            tracing::warn!(%e, ino = ino.0, "mount read fetch failed");
-                            reply.error(errno(super::core::hydrate_errno(&e)));
+                            tracing::warn!(%e, ino, "mount read fetch failed");
+                            reply.error(super::core::hydrate_errno(&e));
                         }
                     }
                 });
@@ -187,31 +176,27 @@ impl Filesystem for MountFs {
     }
 
     fn write(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
         data: &[u8],
-        _write_flags: WriteFlags,
-        _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
+        _write_flags: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
-        let Ok(offset) = i64::try_from(offset) else {
-            reply.error(errno(libc::EFBIG));
-            return;
-        };
-        match self.core.write(ino.0, offset, data) {
+        match self.core.write(ino, offset, data) {
             Ok(n) => reply.written(n),
-            Err(code) => reply.error(errno(code)),
+            Err(errno) => reply.error(errno),
         }
     }
 
     fn create(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
         name: &OsStr,
         mode: u32,
         _umask: u32,
@@ -219,70 +204,70 @@ impl Filesystem for MountFs {
         reply: ReplyCreate,
     ) {
         let exec = (mode & 0o111) != 0;
-        match self.core.create(parent.0, name, exec) {
+        match self.core.create(parent, name, exec) {
             // FOPEN_DIRECT_IO on the freshly-created handle for the same reason
             // as `open` — keep file data off the kernel page cache.
             Ok(attr) => reply.created(
                 &TTL,
                 &to_file_attr(&attr),
-                Generation(0),
-                FileHandle(0),
-                FopenFlags::FOPEN_DIRECT_IO,
+                0,
+                0,
+                fuser::consts::FOPEN_DIRECT_IO,
             ),
-            Err(code) => reply.error(errno(code)),
+            Err(errno) => reply.error(errno),
         }
     }
 
     fn mkdir(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
         name: &OsStr,
         _mode: u32,
         _umask: u32,
         reply: ReplyEntry,
     ) {
-        match self.core.mkdir(parent.0, name) {
-            Ok(attr) => reply.entry(&TTL, &to_file_attr(&attr), Generation(0)),
-            Err(code) => reply.error(errno(code)),
+        match self.core.mkdir(parent, name) {
+            Ok(attr) => reply.entry(&TTL, &to_file_attr(&attr), 0),
+            Err(errno) => reply.error(errno),
         }
     }
 
-    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        match self.core.unlink(parent.0, name) {
+    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        match self.core.unlink(parent, name) {
             Ok(()) => reply.ok(),
-            Err(code) => reply.error(errno(code)),
+            Err(errno) => reply.error(errno),
         }
     }
 
-    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        match self.core.rmdir(parent.0, name) {
+    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        match self.core.rmdir(parent, name) {
             Ok(()) => reply.ok(),
-            Err(code) => reply.error(errno(code)),
+            Err(errno) => reply.error(errno),
         }
     }
 
     fn rename(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
         name: &OsStr,
-        newparent: INodeNo,
+        newparent: u64,
         newname: &OsStr,
-        _flags: RenameFlags,
+        _flags: u32,
         reply: ReplyEmpty,
     ) {
-        match self.core.rename(parent.0, name, newparent.0, newname) {
+        match self.core.rename(parent, name, newparent, newname) {
             Ok(()) => reply.ok(),
-            Err(code) => reply.error(errno(code)),
+            Err(errno) => reply.error(errno),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn setattr(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
         _mode: Option<u32>,
         _uid: Option<u32>,
         _gid: Option<u32>,
@@ -290,25 +275,25 @@ impl Filesystem for MountFs {
         _atime: Option<TimeOrNow>,
         _mtime: Option<TimeOrNow>,
         _ctime: Option<SystemTime>,
-        _fh: Option<FileHandle>,
+        _fh: Option<u64>,
         _crtime: Option<SystemTime>,
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
+        _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
         // Only truncation (a `size` change) is honored; mode/uid/times are
         // read-only in this filesystem.
         if let Some(new_size) = size {
-            match self.core.truncate(ino.0, new_size) {
+            match self.core.truncate(ino, new_size) {
                 Ok(attr) => reply.attr(&TTL, &to_file_attr(&attr)),
-                Err(code) => reply.error(errno(code)),
+                Err(errno) => reply.error(errno),
             }
             return;
         }
-        match self.core.attr(ino.0) {
+        match self.core.attr(ino) {
             Ok(attr) => reply.attr(&TTL, &to_file_attr(&attr)),
-            Err(code) => reply.error(errno(code)),
+            Err(errno) => reply.error(errno),
         }
     }
 }
@@ -316,16 +301,10 @@ impl Filesystem for MountFs {
 /// Mount the FUSE filesystem on the given path and run until interrupted.
 /// Blocks the caller's thread.
 pub fn mount_fs(mount_point: &Path, fs: MountFs) -> Result<()> {
-    let mut config = Config::default();
-    config.mount_options = vec![
-        MountOption::FSName(format!("oak:{}", fs.core.mount_id())),
-        MountOption::AutoUnmount,
-        MountOption::DefaultPermissions,
+    let opts = vec![
+        fuser::MountOption::FSName(format!("oak:{}", fs.core.mount_id())),
+        fuser::MountOption::AutoUnmount,
+        fuser::MountOption::DefaultPermissions,
     ];
-    // fusermount3 only honors `auto_unmount` alongside `allow_other`, and
-    // fuser refuses `AutoUnmount` with the default owner-only ACL. Older fuser
-    // added `allow_other` implicitly and filtered to the owner in userspace;
-    // `RootAndOwner` is the closest explicit equivalent (it also admits root).
-    config.acl = SessionACL::RootAndOwner;
-    fuser::mount(fs, mount_point, &config).map_err(OakError::Io)
+    fuser::mount2(fs, mount_point, &opts).map_err(OakError::Io)
 }

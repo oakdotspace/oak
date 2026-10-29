@@ -139,7 +139,7 @@ ci:
 	$(CARGO) nextest run --workspace
 
 # Non-mutating launch/release readiness proof. This mirrors the source checks
-# and crates.io dry-run semantics in .github/workflows/publish-crates.yml:
+# and crates.io dry-run semantics in .oak/workflows/publish-crates.yml:
 # oakvcs-core can be dry-run-published locally, but oakvcs-cli can only be
 # dry-run-published after that same core version is visible on crates.io.
 release-proof:
