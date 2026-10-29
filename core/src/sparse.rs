@@ -102,6 +102,17 @@ impl SparseCone {
         self.prefixes.iter().any(|p| prefix_covers(p, &path))
     }
 
+    /// Does anything at or under `prefix` fall inside the cone? True when the
+    /// cone covers `prefix` itself or a cone prefix sits underneath it (`oak
+    /// restore src` in a cone of `src/app`). The empty prefix (the repo root)
+    /// always intersects.
+    pub fn intersects(&self, prefix: &str) -> bool {
+        let prefix = normalize_prefix(prefix);
+        prefix.is_empty()
+            || self.covers(&prefix)
+            || self.prefixes.iter().any(|p| prefix_covers(&prefix, p))
+    }
+
     /// A new cone with `additions` unioned in. Returns the merged cone (always
     /// `Some` — adding to a non-empty cone can't empty it).
     pub fn with_added<I, S>(&self, additions: I) -> SparseCone
@@ -167,6 +178,18 @@ mod tests {
         let cone = SparseCone::new(["src"]).unwrap();
         assert!(cone.covers("/src/main.rs"));
         assert!(cone.covers("src\\main.rs"));
+    }
+
+    #[test]
+    fn intersects_covers_ancestors_and_descendants() {
+        let cone = SparseCone::new(["src/app"]).unwrap();
+        assert!(cone.intersects(""));
+        assert!(cone.intersects("src"));
+        assert!(cone.intersects("src/app"));
+        assert!(cone.intersects("src/app/main.rs"));
+        assert!(!cone.intersects("src/lib"));
+        assert!(!cone.intersects("docs"));
+        assert!(!cone.intersects("src/ap"));
     }
 
     #[test]

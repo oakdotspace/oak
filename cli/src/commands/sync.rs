@@ -88,14 +88,6 @@ pub(crate) async fn sync_from_parent_for_pull(
         .get_branch(&branch_name)?
         .ok_or_else(|| OakError::BranchNotFound(branch_name.clone()))?;
 
-    // Sparse repositories retain complete manifest identities while storing
-    // content only for the active cone. Merge planning may therefore compare
-    // out-of-cone hashes, but must load bytes only when resolving a real
-    // content conflict.
-    let cone = oak_core::SparseCone::from_metadata(
-        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
-    );
-
     let parent_name = branch.parent_branch.ok_or_else(|| {
         OakError::BranchNotFound(format!("branch '{branch_name}' has no parent to sync from"))
     })?;
@@ -258,21 +250,10 @@ pub(crate) async fn sync_from_parent_for_pull(
     let binary_conflict_paths = &merge.binary_conflict_paths;
     let total_conflicts = merge.conflict_count();
 
-    if let Some(cone) = cone.as_ref() {
-        let mut hidden_conflicts: Vec<&str> = conflict_paths
-            .iter()
-            .chain(binary_conflict_paths.iter())
-            .map(String::as_str)
-            .filter(|path| !cone.covers(path))
-            .collect();
-        hidden_conflicts.sort_unstable();
-        if !hidden_conflicts.is_empty() {
-            return Err(OakError::MergeFailed(format!(
-                "merge conflict outside the active sparse cone: {}. Widen the cone with `oak sparse add <path>` and retry so the conflict can be materialized and resolved",
-                hidden_conflicts.join(", ")
-            )));
-        }
-    }
+    super::merge::refuse_conflicts_outside_cone(
+        &repo,
+        conflict_paths.iter().chain(binary_conflict_paths.iter()),
+    )?;
 
     if total_conflicts > 0 {
         write_sync_conflict_state(
@@ -832,11 +813,13 @@ fn scope_sync_commit_to_merge(
                 context: format!("branch head for '{branch_name}'"),
                 missing: bh.short().to_string(),
             })?;
-        let branch_manifest = super::merge::manifest_for_commit_or_unavailable(
+        // Hash comparison only: out-of-cone bytes needn't be local.
+        let branch_manifest = super::merge::manifest_for_commit_or_unavailable_in_cone(
             repo,
             &branch_commit,
             branch_name,
             parent_name,
+            super::merge::active_cone(repo)?.as_ref(),
         )?;
         for entry in &branch_manifest.entries {
             if final_paths.contains(entry.path.as_str()) {

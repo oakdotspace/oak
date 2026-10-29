@@ -3,7 +3,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use oak_core::{Hash, IgnorePatterns, OakError, Result};
+use oak_core::{
+    Hash, IgnorePatterns, Manifest, MetadataKey, OakError, Repository, Result, SparseCone,
+};
 
 use crate::materialize::{apply_manifest, ApplyOpts};
 use crate::output;
@@ -85,14 +87,26 @@ pub fn run(
         false
     };
 
+    let scope = RestoreScope::new(repo.as_ref(), &manifest)?;
+    scope.refuse_outside_cone(&target_relatives, "restore")?;
+    // Only paths the materializer will actually write: in the sparse cone.
+    let in_scope = |file_path: &str| matches_target(file_path) && scope.in_cone(file_path);
+
     // Find all changes that would be discarded
     let head_files: HashSet<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
     let mut files_to_restore: Vec<String> = Vec::new();
     let mut files_to_delete: Vec<String> = Vec::new();
+    let mut withheld_skipped: Vec<String> = Vec::new();
 
     // Check for modified/deleted tracked files
     for entry in &manifest.entries {
-        if !matches_target(&entry.path) {
+        if !in_scope(&entry.path) {
+            continue;
+        }
+        if scope.is_withheld(&entry.path) {
+            if !root.join(&entry.path).exists() {
+                withheld_skipped.push(entry.path.clone());
+            }
             continue;
         }
 
@@ -123,7 +137,7 @@ pub fn run(
             &ignore,
             &head_files,
             &mut files_to_delete,
-            &matches_target,
+            &in_scope,
         )?;
     } else {
         for target in &target_relatives {
@@ -135,9 +149,12 @@ pub fn run(
                     &ignore,
                     &head_files,
                     &mut files_to_delete,
-                    &matches_target,
+                    &in_scope,
                 )?;
-            } else if full_target.is_file() && !head_files.contains(target.as_str()) {
+            } else if full_target.is_file()
+                && !head_files.contains(target.as_str())
+                && scope.in_cone(target)
+            {
                 files_to_delete.push(target.clone());
             }
         }
@@ -163,6 +180,7 @@ pub fn run(
     };
 
     if files_to_restore.is_empty() && files_to_delete.is_empty() {
+        scope.report_withheld(&withheld_skipped, !restore_all)?;
         if !now_ignored.is_empty() {
             super::commit::explain_now_ignored_unclearable(&now_ignored, "restore");
         } else if restore_all {
@@ -218,22 +236,27 @@ pub fn run(
 
     // Materialize through the shared materializer: writes every matching
     // entry, deletes untracked files (matching the path filter), prunes
-    // empty dirs on a whole-tree restore, refreshes the stat cache.
-    apply_manifest(
-        &lock,
-        root,
-        repo.as_ref(),
-        &manifest,
-        ApplyOpts {
-            filter: if restore_all {
-                None
-            } else {
-                Some(&matches_target as &dyn Fn(&str) -> bool)
+    // empty dirs on a whole-tree restore, refreshes the stat cache. Withheld
+    // content is skipped with the access note (switch's policy), never
+    // reported as incomplete local data.
+    super::switch::apply_skipping_withheld(repo.as_ref(), &manifest, |missing_blobs, _| {
+        apply_manifest(
+            &lock,
+            root,
+            repo.as_ref(),
+            &manifest,
+            ApplyOpts {
+                filter: if restore_all {
+                    None
+                } else {
+                    Some(&matches_target as &dyn Fn(&str) -> bool)
+                },
+                clean_empty_dirs: restore_all,
+                missing_blobs,
+                ..ApplyOpts::default()
             },
-            clean_empty_dirs: restore_all,
-            ..ApplyOpts::default()
-        },
-    )?;
+        )
+    })?;
 
     if source.is_some() {
         output::success(&format!("Restored to {}", &commit_hash.to_string()[..12]));
@@ -307,4 +330,100 @@ fn find_new_files(
         }
     }
     Ok(())
+}
+
+/// What `oak restore` / `oak reset` may touch: the active sparse cone (the
+/// materializer never writes outside it, so listing out-of-cone paths would
+/// promise changes that never happen) minus withheld content — paths whose
+/// bytes the server withholds under path permissions, or that were declared
+/// lost, and that aren't stored locally. Those can't be restored; they are
+/// skipped with the access note instead of failing as "incomplete data".
+pub(crate) struct RestoreScope {
+    cone: Option<SparseCone>,
+    withheld: HashSet<String>,
+    restricted: bool,
+}
+
+impl RestoreScope {
+    pub(crate) fn new(repo: &dyn Repository, manifest: &Manifest) -> Result<Self> {
+        let cone =
+            SparseCone::from_metadata(repo.get_metadata(MetadataKey::SparsePaths)?.as_deref());
+        let restricted_paths: HashSet<String> =
+            super::restricted::restricted_paths_in_manifest(repo, manifest)
+                .into_iter()
+                .collect();
+        let lost_paths: HashSet<String> =
+            super::known_loss::known_lost_paths_in_manifest(repo, manifest)
+                .into_iter()
+                .collect();
+        let mut withheld = HashSet::new();
+        let mut restricted = false;
+        for entry in &manifest.entries {
+            let is_restricted = restricted_paths.contains(&entry.path);
+            if !(is_restricted || lost_paths.contains(&entry.path))
+                || repo.has_blob(&entry.blob_hash)?
+            {
+                continue;
+            }
+            restricted |= is_restricted;
+            withheld.insert(entry.path.clone());
+        }
+        Ok(RestoreScope {
+            cone,
+            withheld,
+            restricted,
+        })
+    }
+
+    /// Inside the sparse cone (always true for a full checkout).
+    pub(crate) fn in_cone(&self, path: &str) -> bool {
+        self.cone.as_ref().is_none_or(|c| c.covers(path))
+    }
+
+    /// Content for `path` is withheld and can't be restored.
+    pub(crate) fn is_withheld(&self, path: &str) -> bool {
+        self.withheld.contains(path)
+    }
+
+    /// Refuse an explicit target that lies wholly outside the sparse cone:
+    /// nothing there is checked out, so there is nothing to restore.
+    pub(crate) fn refuse_outside_cone(&self, targets: &[String], command: &str) -> Result<()> {
+        let Some(cone) = &self.cone else {
+            return Ok(());
+        };
+        match targets.iter().find(|t| !cone.intersects(t)) {
+            Some(target) => Err(OakError::InvalidArgument(format!(
+                "'{target}' is outside the sparse cone ({}), so it isn't checked out and there is nothing to {command}. Widen the cone with `oak sparse add {target}` first",
+                cone.prefixes().join(", ")
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Report the targeted withheld paths that were skipped. With
+    /// `nothing_else` (explicit paths that are all withheld) this is the
+    /// command's error rather than a warning.
+    pub(crate) fn report_withheld(&self, skipped: &[String], nothing_else: bool) -> Result<()> {
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        let summary = if self.restricted {
+            super::restricted::withheld_summary(skipped.len())
+        } else {
+            super::known_loss::warning(skipped.len())
+        };
+        if nothing_else {
+            let detail = format!("{summary}: {}", skipped.join(", "));
+            return Err(if self.restricted {
+                OakError::RestrictedContent(detail)
+            } else {
+                OakError::InvalidArgument(detail)
+            });
+        }
+        output::warning(&summary);
+        for path in skipped {
+            output::warning(&format!("  - {path}"));
+        }
+        Ok(())
+    }
 }

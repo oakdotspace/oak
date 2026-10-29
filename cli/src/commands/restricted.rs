@@ -9,9 +9,14 @@
 //! ([`MetadataKey::RestrictedBlobs`]) so later commands can tell "restricted,
 //! never materialized" apart from "deleted by the user" or "server data gap".
 //!
-//! Consumers must always pair the recorded set with a local-presence check
-//! (`repo.has_blob`): once access is granted and the content pulled, a stale
-//! recorded hash is inert.
+//! A recorded hash means "withheld, and not yet written to the working tree
+//! under this hash" — not merely "absent from the blob store". Once an admin
+//! grants access the blob can land in the store (a pull, a hydration pass)
+//! before its file is written; until the shared materializer
+//! ([`crate::materialize::apply_manifest`]) actually writes it, the file's
+//! absence still must not read as a deletion. The materializer clears a hash
+//! here as soon as it writes (or finds) that content on disk, after which a
+//! missing file is an ordinary deletion again.
 
 use std::collections::HashSet;
 
@@ -38,6 +43,28 @@ pub fn record_restricted_blobs(repo: &dyn Repository, hashes: &[String]) -> Resu
     repo.set_metadata(MetadataKey::RestrictedBlobs, &list.join("\n"))
 }
 
+/// Forget `hashes` (their content was just written to the working tree).
+/// No-op when none of them is recorded.
+pub fn clear_restricted_blobs<'a>(
+    repo: &dyn Repository,
+    hashes: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let mut set = load_restricted_blobs(repo);
+    if set.is_empty() {
+        return Ok(());
+    }
+    let before = set.len();
+    for hash in hashes {
+        set.remove(hash);
+    }
+    if set.len() == before {
+        return Ok(());
+    }
+    let mut list: Vec<&str> = set.iter().map(String::as_str).collect();
+    list.sort_unstable();
+    repo.set_metadata(MetadataKey::RestrictedBlobs, &list.join("\n"))
+}
+
 /// The recorded restricted blob-hash set. Tolerant: absent metadata (or a
 /// backend without metadata support) reads as empty.
 pub fn load_restricted_blobs(repo: &dyn Repository) -> HashSet<String> {
@@ -53,9 +80,10 @@ pub fn load_restricted_blobs(repo: &dyn Repository) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// Paths in `manifest` whose blob the server withheld as restricted and whose
-/// content is still absent locally — i.e. files that could not materialize
-/// and must not be treated as deleted. Sorted.
+/// Paths in `manifest` whose blob the server withheld as restricted and that
+/// were never written to the working tree under that hash — files whose
+/// absence must not be treated as a deletion. The blob may already be stored
+/// (access granted, file not yet written). Sorted.
 pub fn restricted_paths_in_manifest(repo: &dyn Repository, manifest: &Manifest) -> Vec<String> {
     let set = load_restricted_blobs(repo);
     if set.is_empty() {
@@ -64,9 +92,7 @@ pub fn restricted_paths_in_manifest(repo: &dyn Repository, manifest: &Manifest) 
     let mut out: Vec<String> = manifest
         .entries
         .iter()
-        .filter(|e| {
-            set.contains(e.blob_hash.as_str()) && !repo.has_blob(&e.blob_hash).unwrap_or(false)
-        })
+        .filter(|e| set.contains(e.blob_hash.as_str()))
         .map(|e| e.path.clone())
         .collect();
     out.sort();
@@ -108,7 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn restricted_paths_skip_locally_present_blobs() {
+    fn restricted_paths_cover_unwritten_blobs_until_cleared() {
         let (_t, repo) = test_repo();
         let withheld = Hash("11".repeat(32));
         let granted_content = b"granted later".to_vec();
@@ -143,8 +169,19 @@ mod tests {
             },
         ]);
 
-        // Only the still-absent recorded blob's path is restricted: the
-        // granted one has local content, and README was never recorded.
+        // A granted blob that is stored but not yet written still counts:
+        // its file's absence is not a deletion. README was never recorded.
+        assert_eq!(
+            restricted_paths_in_manifest(&repo, &manifest),
+            vec![
+                "secret/granted.md".to_string(),
+                "secret/plan.md".to_string()
+            ]
+        );
+
+        // Writing the granted file clears its marker.
+        let granted_hash = oak_core::hash_bytes(b"granted later");
+        clear_restricted_blobs(&repo, [granted_hash.as_str()]).unwrap();
         assert_eq!(
             restricted_paths_in_manifest(&repo, &manifest),
             vec!["secret/plan.md".to_string()]

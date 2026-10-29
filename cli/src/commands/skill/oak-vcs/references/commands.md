@@ -493,11 +493,48 @@ Refresh local `main` only; never touches the working tree or merges.
 
 ## Sparse checkouts
 
+A Perforce-style partial checkout: the cone is your client view, and the
+server's path permissions (`.oak/PERMISSIONS`) play the part of protections.
+
+```bash
+oak clone acme/monorepo --path services/billing,libs/shared  # download only these
+oak sparse add docs/api        # widen: downloads + writes docs/api, then re-syncs
+oak sparse set services/billing # narrow: removes the other paths from disk
+oak sparse disable             # full checkout (downloads everything)
+oak sparse list --json         # {"sparse":true,"paths":[...]}
+```
+
 ### oak sparse [list|set|add|disable] [--json]
 Scope the working tree to path prefixes (the "cone"). Out-of-cone files stay
-in the repo and ride along in commits, but aren't downloaded or written.
-`set` replaces the cone, `add` extends it (both re-sync), `disable` returns
-to a full checkout (`oak pull` hydrates never-downloaded files).
+in the repo and are carried forward verbatim by commits, but aren't
+downloaded or written. `set` replaces the cone, `add` extends it, `disable`
+returns to a full checkout; each re-syncs the working tree in place.
+
+- A cone change **refuses** (and changes nothing) while uncommitted or
+  untracked files sit in the old *or* new cone — the re-sync would overwrite
+  or delete them. Commit, `oak reset`, or move them first.
+- Content entering the cone is downloaded during the command. If it can't be
+  (offline, no remote), the command refuses and the cone stays as it was.
+- Work only inside the cone: `oak status`/`oak commit` ignore out-of-cone
+  files (both warn when such files exist on disk), and `oak commit <path>`
+  outside the cone is an error — `oak sparse add <path>` first.
+- `oak restore`/`oak reset` stay inside the cone. A merge/sync conflict on an
+  out-of-cone path stops with "widen the cone with `oak sparse add <path>`".
+
+### Restricted (server-withheld) content
+Files under a path you aren't granted on keep their names and hashes (so
+clone/pull verify) but their content is withheld. Clone, pull and switch
+skip them with `N file(s) are under restricted paths — content withheld by
+the server (ask an org admin for access)`; status and commit never treat
+them as deleted, and commits carry them forward unchanged. Restoring one, or
+a merge conflict on one, fails with the same access message. Changes you
+make under a restricted path warn at commit time — the server will likely
+refuse the push.
+
+Recovery is an access grant, not a repair: once an admin grants access,
+plain `oak pull` (even with nothing new upstream) downloads and writes the
+newly readable files. Never `oak pull --force` or `oak reset` to "fix"
+withheld files.
 
 ## More
 

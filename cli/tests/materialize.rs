@@ -623,14 +623,17 @@ async fn sparse_sync_fails_explicitly_when_out_of_cone_conflict_needs_missing_by
     let err = oak_cli::commands::sync::sync_from_parent(temp.path())
         .await
         .expect_err("content-dependent conflict with missing bytes must fail");
+    // The bytes are missing because the path is outside the cone, so the
+    // actionable error is "widen the cone", not generic incomplete data.
     assert!(
-        matches!(err, oak_core::OakError::IncompleteBlobData { .. }),
-        "expected explicit incomplete content, got: {err}"
+        matches!(err, oak_core::OakError::MergeFailed(_)),
+        "expected the out-of-cone conflict refusal, got: {err}"
     );
     assert!(
         err.to_string()
-            .contains("conflict resolution for 'docs/guide.md'"),
-        "failure must identify the content-dependent conflict, got: {err}"
+            .contains("outside the active sparse cone: docs/guide.md")
+            && err.to_string().contains("oak sparse add docs/guide.md"),
+        "failure must name the out-of-cone conflict and the fix, got: {err}"
     );
     let repo = open_repo(temp.path());
     assert_eq!(repo.get_branch_head("feature").unwrap().unwrap(), feature);

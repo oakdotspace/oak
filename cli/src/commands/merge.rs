@@ -211,6 +211,13 @@ async fn run_once(
         &parent_name,
     )?;
     let total_conflicts = merge.conflict_count();
+    refuse_conflicts_outside_cone(
+        repo.as_ref(),
+        merge
+            .conflict_paths
+            .iter()
+            .chain(merge.binary_conflict_paths.iter()),
+    )?;
 
     if total_conflicts > 0 {
         // Record the merge result, then write the files it changed. The
@@ -397,12 +404,62 @@ pub(crate) fn resolve_conflicts_with_markers(
 /// manifests without it).
 fn conflict_blob(repo: &dyn Repository, path: &str, hash: &Hash) -> Result<oak_core::Blob> {
     oak_core::ensure_empty_blob(repo, hash)?;
-    repo.get_blob(hash)?.ok_or_else(|| {
-        incomplete_blob_error(
-            &format!("conflict resolution for '{path}'"),
-            std::slice::from_ref(hash),
-        )
-    })
+    if let Some(blob) = repo.get_blob(hash)? {
+        return Ok(blob);
+    }
+    Err(unreadable_conflict_error(repo, path, hash)?)
+}
+
+/// Why a conflicting file's content is absent, as the error the user can act
+/// on: content withheld under path permissions needs an access grant, and a
+/// conflict outside the sparse cone needs the cone widened (so the content is
+/// downloaded and the conflict can be written and resolved). Anything else is
+/// genuinely incomplete local data.
+fn unreadable_conflict_error(repo: &dyn Repository, path: &str, hash: &Hash) -> Result<OakError> {
+    if super::restricted::load_restricted_blobs(repo).contains(hash.as_str()) {
+        return Ok(OakError::RestrictedContent(format!(
+            "merge conflict on '{path}', whose content is under a restricted path and withheld by the server; it can't be merged locally ({})",
+            super::restricted::ACCESS_HINT
+        )));
+    }
+    if active_cone(repo)?.is_some_and(|cone| !cone.covers(path)) {
+        return Ok(sparse_conflict_error(&[path]));
+    }
+    Ok(incomplete_blob_error(
+        &format!("conflict resolution for '{path}'"),
+        std::slice::from_ref(hash),
+    ))
+}
+
+/// Conflicts outside the sparse cone can't be written to the working tree.
+pub(crate) fn sparse_conflict_error(paths: &[&str]) -> OakError {
+    let first = paths.first().copied().unwrap_or_default();
+    OakError::MergeFailed(format!(
+        "merge conflict outside the active sparse cone: {}. Widen the cone with `oak sparse add {first}` and retry so the conflict can be materialized and resolved",
+        paths.join(", ")
+    ))
+}
+
+/// Refuse a conflicted merge whose conflicts lie outside the sparse cone:
+/// the conflict write-out skips them, so they could never be resolved.
+pub(crate) fn refuse_conflicts_outside_cone<'a>(
+    repo: &dyn Repository,
+    conflicts: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    let Some(cone) = active_cone(repo)? else {
+        return Ok(());
+    };
+    let mut hidden: Vec<&str> = conflicts
+        .into_iter()
+        .map(String::as_str)
+        .filter(|path| !cone.covers(path))
+        .collect();
+    if hidden.is_empty() {
+        return Ok(());
+    }
+    hidden.sort_unstable();
+    hidden.dedup();
+    Err(sparse_conflict_error(&hidden))
 }
 
 /// Push the current branch before a server-side squash-merge, so the server
@@ -862,18 +919,17 @@ fn format_missing_hashes(hashes: &[Hash]) -> String {
     missing.join(", ")
 }
 
-pub(crate) fn manifest_for_commit_or_unavailable(
-    repo: &dyn Repository,
-    commit: &Commit,
-    left: &str,
-    right: &str,
-) -> Result<Manifest> {
-    manifest_for_commit_or_unavailable_in_cone(repo, commit, left, right, None)
+/// The active sparse cone, `None` for a full checkout.
+pub(crate) fn active_cone(repo: &dyn Repository) -> Result<Option<oak_core::SparseCone>> {
+    Ok(oak_core::SparseCone::from_metadata(
+        repo.get_metadata(oak_core::MetadataKey::SparsePaths)?
+            .as_deref(),
+    ))
 }
 
 /// Resolve a commit manifest for a sparse working-tree operation. The manifest
 /// itself remains complete; only blob-byte completeness is scoped to the
-/// materialized cone. Three-way merge callers use the strict wrapper above.
+/// materialized cone (pass the [`active_cone`]; `None` requires every byte).
 pub(crate) fn manifest_for_commit_or_unavailable_in_cone(
     repo: &dyn Repository,
     commit: &Commit,
@@ -1435,8 +1491,15 @@ fn scope_merge_commit_to_recorded_merge(
                 context: format!("branch head for '{branch_name}'"),
                 missing: bh.short().to_string(),
             })?;
-        let branch_manifest =
-            manifest_for_commit_or_unavailable(repo, &branch_commit, branch_name, parent_name)?;
+        // Sparse checkouts hold bytes only for the cone; this pass only
+        // compares hashes, so out-of-cone content needn't be local.
+        let branch_manifest = manifest_for_commit_or_unavailable_in_cone(
+            repo,
+            &branch_commit,
+            branch_name,
+            parent_name,
+            active_cone(repo)?.as_ref(),
+        )?;
         for entry in &branch_manifest.entries {
             if final_paths.contains(entry.path.as_str()) {
                 continue;
@@ -1776,8 +1839,22 @@ fn restore_abort_worktree(
             return AbortRestoreStatus::LeftUnchanged;
         }
     };
-    let manifest = match manifest_for_commit_or_unavailable(repo, &commit, branch_name, parent_name)
-    {
+    let cone = match active_cone(repo) {
+        Ok(cone) => cone,
+        Err(err) => {
+            output::warning(&format!(
+                "Could not read the sparse cone; state was cleared, but the working tree was left unchanged: {err}"
+            ));
+            return AbortRestoreStatus::LeftUnchanged;
+        }
+    };
+    let manifest = match manifest_for_commit_or_unavailable_in_cone(
+        repo,
+        &commit,
+        branch_name,
+        parent_name,
+        cone.as_ref(),
+    ) {
         Ok(manifest) => manifest,
         Err(
             err @ (OakError::IncompleteManifestData { .. }
@@ -1803,6 +1880,10 @@ fn restore_abort_worktree(
         .as_ref()
         .map(|old| DeleteScope::TrackedRemoved { old })
         .unwrap_or(DeleteScope::Nothing);
+    // Every non-withheld in-cone blob was proved local above; withheld
+    // (restricted, declared lost) files are the only ones that may skip.
+    let withheld = !super::restricted::restricted_paths_in_manifest(repo, &manifest).is_empty()
+        || !super::known_loss::known_lost_paths_in_manifest(repo, &manifest).is_empty();
     match apply_manifest(
         lock,
         root,
@@ -1810,6 +1891,11 @@ fn restore_abort_worktree(
         &manifest,
         ApplyOpts {
             delete,
+            missing_blobs: if withheld {
+                crate::materialize::MissingBlobs::Skip
+            } else {
+                crate::materialize::MissingBlobs::Error
+            },
             ..ApplyOpts::default()
         },
     ) {

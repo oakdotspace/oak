@@ -2391,15 +2391,18 @@ enum SparseCommands {
         paths: Vec<String>,
     },
 
-    /// Add path prefixes to the existing cone, then re-sync the working tree.
+    /// Add path prefixes to the existing cone, then re-sync the working tree,
+    /// downloading the files that enter it. Refuses (changing nothing) while
+    /// uncommitted or untracked files sit in the old or new cone.
     Add {
         /// Path prefixes to include (e.g. `libs/shared`).
         #[arg(value_name = "PREFIX", required = true)]
         paths: Vec<String>,
     },
 
-    /// Drop the cone and return to a full checkout. Files whose content was
-    /// never downloaded are reported — run `oak pull` to hydrate them.
+    /// Drop the cone and return to a full checkout, downloading every file
+    /// that was outside it. Refuses (changing nothing) while uncommitted or
+    /// untracked files sit anywhere in the working tree.
     Disable,
 }
 

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,6 +13,37 @@ use tokio::task::JoinSet;
 use crate::materialize::MissingBlobs;
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
+
+/// The `t` capability-token query parameter of a per-chunk CDN download URL
+/// (`{base}/ws/{org}/chunks/{hash}?t={org}.{exp}.{hash}.{sig}`).
+fn chunk_url_token(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()?
+        .query_pairs()
+        .find(|(key, _)| key == "t")
+        .map(|(_, value)| value.into_owned())
+        .filter(|token| !token.is_empty())
+}
+
+/// Request body for one chunk-batch POST: `{"hashes": [...]}`, plus a
+/// parallel `"tokens"` array — each chunk's own per-chunk token, taken from
+/// its download URL — when every hash in the group has one. Scoped servers
+/// mint the batch URL without a `?t=`, so the Worker authorizes each chunk
+/// from these; if any hash lacks a token the field is omitted and the batch
+/// URL's own token (older servers) applies. Old Workers ignore the field.
+fn chunk_batch_body(
+    group: &[String],
+    urls: &std::collections::HashMap<String, String>,
+) -> serde_json::Value {
+    let tokens: Option<Vec<String>> = group
+        .iter()
+        .map(|hash| urls.get(hash).and_then(|url| chunk_url_token(url)))
+        .collect();
+    match tokens {
+        Some(tokens) => serde_json::json!({ "hashes": group, "tokens": tokens }),
+        None => serde_json::json!({ "hashes": group }),
+    }
+}
 
 /// Default number of concurrent chunk downloads.
 ///
@@ -734,13 +766,15 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                             .acquire_owned()
                             .await
                             .map_err(|e| OakError::Http(e.to_string()))?;
-                        // The batch URL already carries the capability token in
-                        // `?t=`; the Worker authorizes on that, no API key.
+                        // The Worker authorizes on capability tokens, no API
+                        // key: per-chunk tokens in the body when every chunk's
+                        // own URL carries one, else the batch URL's `?t=`.
                         let t = std::time::Instant::now();
+                        let body = chunk_batch_body(&group, &urls);
                         let batch_result = async {
                             let resp = client
                                 .post(&url)
-                                .json(&serde_json::json!({ "hashes": group }))
+                                .json(&body)
                                 .send()
                                 .await
                                 .map_err(|e| OakError::Http(e.to_string()))?;
@@ -2641,6 +2675,24 @@ pub(crate) async fn pull_async_with_stats(
         if !known_lost_hashes.is_empty() {
             output::warning(&super::known_loss::warning(known_lost_hashes.len()));
         }
+        // Nothing new upstream, but the working tree may still be missing
+        // files by design: in-cone content a sparse checkout never downloaded,
+        // or content withheld under path permissions that an admin has since
+        // granted. Ask again and write whatever is now readable.
+        if worktree_mode == PullWorktreeMode::Apply && new_head.as_ref() == local_head {
+            if let Some(head) = local_head {
+                hydrate_unwritten_files(
+                    lock,
+                    repo,
+                    work_tree,
+                    head,
+                    remote,
+                    api_key,
+                    emit_human_output,
+                )
+                .await;
+            }
+        }
         if emit_human_output {
             output::info("Already up to date");
         }
@@ -3016,14 +3068,108 @@ fn park_orphaned_branch_in_txn(
     Ok(orphan)
 }
 
+/// Best-effort hydration pass for a pull that brought nothing new: fetch the
+/// in-cone blobs of `head` that were never downloaded (previously withheld
+/// ones included, so a fresh grant is picked up), then write the files that
+/// are still absent on disk. Never fails the pull — a hydration problem is a
+/// warning, and the next pull retries.
+async fn hydrate_unwritten_files(
+    lock: &WorkdirLock,
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    head: &Hash,
+    remote: &str,
+    api_key: Option<&str>,
+    emit_human_output: bool,
+) {
+    if let Err(error) = hydrate_unwritten_files_inner(
+        lock,
+        repo,
+        work_tree,
+        head,
+        remote,
+        api_key,
+        emit_human_output,
+    )
+    .await
+    {
+        output::warning(&format!(
+            "Could not hydrate files missing from the working tree: {error}"
+        ));
+    }
+}
+
+async fn hydrate_unwritten_files_inner(
+    lock: &WorkdirLock,
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    head: &Hash,
+    remote: &str,
+    api_key: Option<&str>,
+    emit_human_output: bool,
+) -> Result<()> {
+    let cone = SparseCone::from_metadata(repo.get_metadata(MetadataKey::SparsePaths)?.as_deref());
+    // A full checkout with nothing withheld already holds every blob; skip
+    // the O(files) scan on the common no-op pull.
+    if cone.is_none() && super::restricted::load_restricted_blobs(repo).is_empty() {
+        return Ok(());
+    }
+    let Some(commit) = repo.get_commit(head)? else {
+        return Ok(());
+    };
+    let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? else {
+        return Ok(());
+    };
+    let in_scope = |path: &str| cone.as_ref().is_none_or(|c| c.covers(path));
+    let to_fetch = super::hydrate::unhydrated_blobs(repo, &manifest, &in_scope)?;
+    let withheld: HashSet<String> = if to_fetch.is_empty() {
+        HashSet::new()
+    } else {
+        let (owner, name) = super::read_repo_identity(repo)?;
+        let source = super::hydrate::FetchSource {
+            remote: remote.to_string(),
+            owner,
+            name,
+            api_key: api_key.map(str::to_string),
+        };
+        super::hydrate::fetch_blobs(repo, &source, &to_fetch)
+            .await?
+            .into_iter()
+            .map(|h| h.0)
+            .collect()
+    };
+    let fetched: HashSet<&str> = to_fetch
+        .iter()
+        .map(Hash::as_str)
+        .filter(|h| !withheld.contains(*h))
+        .collect();
+    let written =
+        super::hydrate::write_unwritten_files(lock, work_tree, repo, &manifest, &fetched)?;
+    if emit_human_output && !written.is_empty() {
+        output::info(&format!(
+            "Hydrated {} file(s) missing from the working tree",
+            written.len()
+        ));
+    }
+    let still_withheld = manifest
+        .entries
+        .iter()
+        .filter(|e| in_scope(&e.path) && withheld.contains(e.blob_hash.as_str()))
+        .count();
+    if emit_human_output && still_withheld > 0 {
+        output::warning(&super::restricted::withheld_summary(still_withheld));
+    }
+    Ok(())
+}
+
 /// How much of the working tree a pull's branch update rewrites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PullRewrite {
     /// The working tree holds the old head's snapshot — the clean guard
     /// passed — so only the files that differ between the two heads are
-    /// written. A file the old head withheld (restricted, declared lost)
-    /// whose blob this pull brought in doesn't slip through: the guard runs
-    /// after the download, sees the absent file as a deletion, and refuses.
+    /// written, plus any file the old head withheld (restricted) whose blob
+    /// this pull brought in: its marker keeps the absent file from reading as
+    /// a deletion, and [`update_working_dir`] writes it once the bytes land.
     Changed,
     /// Write every file of the new head: `--force` overwrites uncommitted
     /// edits wherever they are. O(files).
@@ -3164,6 +3310,17 @@ pub(crate) fn update_working_dir(
         None,
     )?;
 
+    // Files the old head withheld whose content this pull brought in are the
+    // same in both heads, so the tree diff above never writes them. Their
+    // restricted marker kept the clean guard from reading them as deleted;
+    // write them now that the bytes are here (only where nothing is on disk).
+    if rewrite == PullRewrite::Changed && !super::restricted::load_restricted_blobs(repo).is_empty()
+    {
+        if let Some(full) = repo.get_manifest(&new_root)? {
+            super::hydrate::write_unwritten_files(lock, path, repo, &full, &HashSet::new())?;
+        }
+    }
+
     // Split the skips: restricted paths get the access message; anything else
     // only ever skips under OAK_ALLOW_PARTIAL_CLONE (the preflight above hard
     // errors otherwise).
@@ -3197,6 +3354,57 @@ pub(crate) fn update_working_dir(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod chunk_batch_body_tests {
+    use super::{chunk_batch_body, chunk_url_token};
+    use std::collections::HashMap;
+
+    fn url(hash: &str) -> String {
+        format!("https://cdn.example/ws/acme/chunks/{hash}?t=acme.1700000000.{hash}.c2ln")
+    }
+
+    #[test]
+    fn extracts_the_t_query_param() {
+        assert_eq!(
+            chunk_url_token(&url("ab12")).as_deref(),
+            Some("acme.1700000000.ab12.c2ln")
+        );
+        assert_eq!(
+            chunk_url_token("https://cdn.example/ws/acme/chunks/ab12?x=1&t=tok%2E1").as_deref(),
+            Some("tok.1")
+        );
+        assert_eq!(chunk_url_token("https://cdn.example/chunks/ab12"), None);
+        assert_eq!(chunk_url_token("https://cdn.example/chunks/ab12?t="), None);
+        assert_eq!(chunk_url_token("not a url"), None);
+    }
+
+    #[test]
+    fn body_carries_parallel_tokens_when_every_hash_has_one() {
+        let group = vec!["aa".to_string(), "bb".to_string()];
+        let urls: HashMap<String, String> = group.iter().map(|h| (h.clone(), url(h))).collect();
+        assert_eq!(
+            chunk_batch_body(&group, &urls),
+            serde_json::json!({
+                "hashes": ["aa", "bb"],
+                "tokens": ["acme.1700000000.aa.c2ln", "acme.1700000000.bb.c2ln"],
+            })
+        );
+    }
+
+    #[test]
+    fn body_omits_tokens_when_any_hash_lacks_one() {
+        let group = vec!["aa".to_string(), "bb".to_string(), "cc".to_string()];
+        let mut urls: HashMap<String, String> = HashMap::new();
+        urls.insert("aa".into(), url("aa"));
+        urls.insert("bb".into(), "https://cdn.example/ws/acme/chunks/bb".into());
+        // "cc" has no per-chunk URL at all.
+        assert_eq!(
+            chunk_batch_body(&group, &urls),
+            serde_json::json!({ "hashes": ["aa", "bb", "cc"] })
+        );
+    }
 }
 
 #[cfg(test)]

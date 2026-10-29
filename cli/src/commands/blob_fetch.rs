@@ -613,6 +613,35 @@ pub async fn ensure_blobs_local(
         api_key,
         blob_hashes,
         None,
+        false,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Like [`ensure_blobs_local`], but content the server withholds under
+/// path-based permissions doesn't fail the fetch: every permitted blob is
+/// stored and the withheld hashes are returned (and recorded as restricted).
+/// Callers that hydrate a whole working tree — `oak sparse add`, `oak pull`'s
+/// hydration pass — use this so one restricted file can't block the rest, and
+/// so re-asking about previously withheld hashes picks up a fresh grant.
+pub async fn ensure_blobs_local_allowing_restricted(
+    repo: &SqliteRepository,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    api_key: Option<&str>,
+    blob_hashes: &[Hash],
+) -> Result<Vec<Hash>> {
+    ensure_blobs_local_with_legacy_branch(
+        repo,
+        remote_url,
+        owner,
+        repo_name,
+        api_key,
+        blob_hashes,
+        None,
+        true,
     )
     .await
 }
@@ -638,10 +667,13 @@ pub async fn ensure_blobs_local_for_legacy_push(
         api_key,
         blob_hashes,
         Some(branch_name),
+        false,
     )
     .await
+    .map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ensure_blobs_local_with_legacy_branch(
     repo: &SqliteRepository,
     remote_url: &str,
@@ -650,7 +682,8 @@ async fn ensure_blobs_local_with_legacy_branch(
     api_key: Option<&str>,
     blob_hashes: &[Hash],
     legacy_branch_name: Option<&str>,
-) -> Result<()> {
+    allow_restricted: bool,
+) -> Result<Vec<Hash>> {
     // Filter to blobs that aren't already present locally. The empty blob
     // never needs the network: its bytes are implied by its hash, so
     // reconstruct it here rather than asking a server that may not have it
@@ -663,7 +696,7 @@ async fn ensure_blobs_local_with_legacy_branch(
         }
     }
     if missing.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // Deduplicate — the same blob can appear multiple times in a manifest.
     missing.sort();
@@ -679,6 +712,8 @@ async fn ensure_blobs_local_with_legacy_branch(
     // locally cost an info request.
     let mut info_blobs: Vec<BlobData> = Vec::new();
     let mut need_info: Vec<String> = Vec::new();
+    // Hashes the server withheld under path permissions (`allow_restricted`).
+    let mut withheld: Vec<String> = Vec::new();
     for hash in &missing {
         match repo.get_blob_chunks(&Hash(hash.clone()))? {
             Some(chunks) if !chunks.is_empty() => {
@@ -752,7 +787,15 @@ async fn ensure_blobs_local_with_legacy_branch(
         // status/clone can explain the gap) and fail with the actual cause
         // instead of the generic missing-blob error below. Best-effort on the
         // record — the error itself is what matters here.
-        if !info.restricted.is_empty() {
+        if !info.restricted.is_empty() && allow_restricted {
+            super::restricted::record_restricted_blobs(repo, &info.restricted)?;
+            let restricted: std::collections::HashSet<&str> =
+                info.restricted.iter().map(String::as_str).collect();
+            need_info.retain(|hash| !restricted.contains(hash.as_str()));
+            info.blobs
+                .retain(|blob| !restricted.contains(blob.hash.as_str()));
+            withheld.extend(info.restricted.iter().cloned());
+        } else if !info.restricted.is_empty() {
             super::restricted::record_restricted_blobs(repo, &info.restricted).ok();
             let mut restricted = info.restricted.clone();
             restricted.sort();
@@ -786,7 +829,7 @@ async fn ensure_blobs_local_with_legacy_branch(
         info_blobs.extend(info.blobs);
     }
 
-    let validated_mappings: Vec<(Hash, Vec<ChunkInfo>)> = info_blobs
+    let mut validated_mappings: Vec<(Hash, Vec<ChunkInfo>)> = info_blobs
         .iter()
         .map(|blob| {
             if blob.chunks.is_empty() && !blob.content.is_empty() {
@@ -878,7 +921,28 @@ async fn ensure_blobs_local_with_legacy_branch(
         // Defense-in-depth mirror of the blobs/info check: chunk refs can be
         // cached locally (skipping blobs/info entirely), so the withheld
         // marker may first appear here.
-        if !dl.restricted.is_empty() {
+        if !dl.restricted.is_empty() && allow_restricted {
+            // Drop every blob that needs a withheld chunk; the rest still land.
+            let chunks: std::collections::HashSet<&str> =
+                dl.restricted.iter().map(String::as_str).collect();
+            let mut kept_blobs = Vec::with_capacity(info_blobs.len());
+            let mut kept_mappings = Vec::with_capacity(validated_mappings.len());
+            let mut newly_withheld = Vec::new();
+            for (blob, mapping) in info_blobs.drain(..).zip(validated_mappings.drain(..)) {
+                if mapping.1.iter().any(|c| chunks.contains(c.hash.as_str())) {
+                    newly_withheld.push(blob.hash.clone());
+                } else {
+                    kept_blobs.push(blob);
+                    kept_mappings.push(mapping);
+                }
+            }
+            info_blobs = kept_blobs;
+            validated_mappings = kept_mappings;
+            super::restricted::record_restricted_blobs(repo, &newly_withheld)?;
+            withheld.extend(newly_withheld);
+            dl.chunks
+                .retain(|chunk| !chunks.contains(chunk.hash.as_str()));
+        } else if !dl.restricted.is_empty() {
             return Err(OakError::RestrictedContent(format!(
                 "{} chunk(s) belong to a file under a restricted path — content withheld by \
                  the server; {}",
@@ -1012,7 +1076,9 @@ async fn ensure_blobs_local_with_legacy_branch(
         info_blobs.iter().map(|blob| blob.hash.clone()),
     )?;
 
-    Ok(())
+    withheld.sort();
+    withheld.dedup();
+    Ok(withheld.into_iter().map(Hash).collect())
 }
 
 #[cfg(test)]
@@ -1239,6 +1305,47 @@ mod tests {
             super::super::restricted::load_restricted_blobs(&repo).contains(withheld.as_str()),
             "withheld hash must be recorded for status/clone messaging"
         );
+    }
+
+    /// The tolerant variant stores every permitted blob and returns (and
+    /// records) the withheld ones instead of failing the whole fetch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn allowing_restricted_stores_permitted_blobs_and_returns_withheld() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let server = MockServer::start().await;
+        let permitted = b"granted\n".to_vec();
+        let permitted_hash = oak_core::hash_bytes(&permitted);
+        let withheld = Hash("cd".repeat(32));
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/blobs/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "blobs": [{
+                    "hash": permitted_hash.as_str(),
+                    "content": permitted,
+                    "size": permitted.len(),
+                    "chunks": [],
+                }],
+                "restricted": [withheld.as_str()],
+            })))
+            .mount(&server)
+            .await;
+
+        let returned = ensure_blobs_local_allowing_restricted(
+            &repo,
+            &server.uri(),
+            "oak",
+            "oak",
+            None,
+            &[permitted_hash.clone(), withheld.clone()],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(returned, vec![withheld.clone()]);
+        assert!(repo.has_blob(&permitted_hash).unwrap());
+        assert!(!repo.has_blob(&withheld).unwrap());
+        assert!(super::super::restricted::load_restricted_blobs(&repo).contains(withheld.as_str()));
     }
 
     #[tokio::test(flavor = "current_thread")]

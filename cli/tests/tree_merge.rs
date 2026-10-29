@@ -721,3 +721,91 @@ fn clean_check_in_a_sparse_cone_reads_only_toward_the_cone() {
     fs::remove_file(temp.path().join("src/lib/b.rs")).unwrap();
     assert!(!clean(&repo).unwrap(), "a deleted in-cone file is dirty");
 }
+
+/// A sparse sync that pauses on an in-cone conflict must be continuable even
+/// though out-of-cone bytes were never downloaded: the `--continue` deletion
+/// pass compares hashes only, so it scopes its completeness check to the cone
+/// (it used to demand every out-of-cone blob and fail as incomplete data).
+#[tokio::test(flavor = "current_thread")]
+async fn sparse_sync_conflict_continues_without_out_of_cone_bytes() {
+    let temp = TempDir::new().unwrap();
+    let repo = init_repo(temp.path());
+    repo.set_metadata(MetadataKey::SparsePaths, "src").unwrap();
+    let app = repo.put_blob(b"a\nb\nc\n".to_vec()).unwrap();
+    let x = repo.put_blob(b"x docs\n".to_vec()).unwrap();
+    let base_entries = vec![entry("src/app.rs", &app), entry("docs/x.md", &x)];
+    let base = commit(&repo, "dev", None, base_entries.clone());
+    let ours = repo.put_blob(b"a\nB1\nc\n".to_vec()).unwrap();
+    commit(
+        &repo,
+        "feature",
+        Some(&base),
+        with(&base_entries, "src/app.rs", &ours),
+    );
+    let theirs = repo.put_blob(b"a\nB2\nc\n".to_vec()).unwrap();
+    let dev_head = commit(
+        &repo,
+        "dev",
+        Some(&base),
+        with(&base_entries, "src/app.rs", &theirs),
+    );
+    check_out_feature(temp.path(), &repo);
+    delete_rows(temp.path(), "blobs", std::slice::from_ref(&x));
+    drop(repo);
+
+    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");
+    fs::write(temp.path().join("src/app.rs"), "a\nB\nc\n").unwrap();
+    oak_cli::commands::sync::sync_continue(temp.path()).unwrap();
+
+    let repo = open_repo(temp.path());
+    let head = repo.get_branch_head("feature").unwrap().unwrap();
+    let resolved = repo.get_commit(&head).unwrap().unwrap();
+    assert_eq!(resolved.merge_parent_hash.as_ref(), Some(&dev_head));
+    let files = files_at(&repo, &resolved.manifest_hash);
+    assert_eq!(files["docs/x.md"], x, "out-of-cone entry carried forward");
+    assert!(!temp.path().join("docs").exists());
+}
+
+/// A conflict on a file whose content the server withholds can't be merged
+/// locally; the error says so with the access hint instead of reporting
+/// "incomplete blob data" (which invites a pointless repair).
+#[tokio::test(flavor = "current_thread")]
+async fn sync_conflict_on_restricted_content_names_the_access_problem() {
+    let temp = TempDir::new().unwrap();
+    let repo = init_repo(temp.path());
+    let secret = repo.put_blob(b"s\n".to_vec()).unwrap();
+    let base_entries = vec![entry("secret/s.txt", &secret)];
+    let base = commit(&repo, "dev", None, base_entries.clone());
+    let ours = oak_core::hash_bytes(b"ours\n");
+    commit(
+        &repo,
+        "feature",
+        Some(&base),
+        with(&base_entries, "secret/s.txt", &ours),
+    );
+    let theirs = oak_core::hash_bytes(b"theirs\n");
+    commit(
+        &repo,
+        "dev",
+        Some(&base),
+        with(&base_entries, "secret/s.txt", &theirs),
+    );
+    oak_cli::commands::restricted::record_restricted_blobs(
+        &repo,
+        &[ours.to_string(), theirs.to_string(), secret.to_string()],
+    )
+    .unwrap();
+    check_out_feature(temp.path(), &repo);
+    delete_rows(temp.path(), "blobs", std::slice::from_ref(&secret));
+    drop(repo);
+
+    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OakError::RestrictedContent(_)), "got {err:?}");
+    assert!(err.to_string().contains("secret/s.txt"), "{err}");
+    assert!(err.to_string().contains("ask an org admin"), "{err}");
+}

@@ -6,8 +6,8 @@
 //!   so a pull succeeds when untouched trees and blobs are missing locally;
 //! - `--force` still rewrites every file, so it still overwrites uncommitted
 //!   edits to files the pull didn't change;
-//! - content withheld earlier that arrives still can't be skipped: the
-//!   guard refuses, and `--force` lands it;
+//! - content withheld earlier that arrives lands on a plain pull, even though
+//!   the tree diff never touches the unchanged file;
 //! - a missing blob the update must write still fails, with the pull's own
 //!   message, before any file or ref moves; restricted content is skipped.
 
@@ -294,12 +294,17 @@ async fn force_rewrites_files_the_pull_did_not_change() {
 }
 
 /// A file whose content the server withheld (restricted) was never written.
-/// A pull that brings its blob can't land it by tree diff — the file is the
-/// same in both heads — and doesn't need to: the clean guard runs after the
-/// download, sees the absent file as a deletion, and refuses, as the
-/// flattened pull did. `--force` rewrites every file and lands it.
+/// A pull that brings its blob (access granted) must land it, even though
+/// the file is the same in both heads and the tree diff never touches it.
+///
+/// This used to refuse with DirtyWorkingTree: the clean guard ran after the
+/// download and, with the blob now stored, read the absent file as a
+/// deletion. That left a trap — `oak status` showed `D secret/key.txt` and a
+/// plain `oak commit` deleted the file from the branch. The restricted marker
+/// now means "never written under this hash" and survives until the file is
+/// materialized, so the guard passes and the pull writes the file.
 #[tokio::test(flavor = "current_thread")]
-async fn withheld_content_that_arrives_lands_with_force() {
+async fn withheld_content_that_arrives_lands_on_plain_pull() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
     write_file(temp.path(), "a.txt", "a\n");
@@ -338,20 +343,62 @@ async fn withheld_content_that_arrives_lands_with_force() {
         "size": 7,
         "chunks": [{"hash": secret.as_str(), "offset": 0, "size": 7}],
     });
-    let plain = serve(&up, vec![blob.clone()], Vec::new()).await;
-    let err = pull(temp.path(), &plain, &old_head, false)
-        .await
-        .expect_err("the arrived file reads as deleted");
-    assert!(matches!(err, OakError::DirtyWorkingTree(_)), "got {err:?}");
-    assert_eq!(
-        open_repo(temp.path()).get_branch_head(BRANCH).unwrap(),
-        Some(old_head.clone())
-    );
-
-    let forced = serve(&up, vec![blob], Vec::new()).await;
-    pull(temp.path(), &forced, &old_head, true).await.unwrap();
+    let plain = serve(&up, vec![blob], Vec::new()).await;
+    pull(temp.path(), &plain, &old_head, false).await.unwrap();
     assert_eq!(read(temp.path(), "a.txt"), "upstream a\n");
     assert_eq!(read(temp.path(), "secret/key.txt"), "s3cret\n");
+    assert!(
+        oak_cli::commands::commit::get_status(temp.path())
+            .unwrap()
+            .0
+            .is_empty(),
+        "the landed file is clean"
+    );
+
+    // Written means the marker is spent: deleting the file is now a real
+    // deletion again, not a hidden withheld path.
+    let repo = open_repo(temp.path());
+    assert!(oak_cli::commands::restricted::load_restricted_blobs(&repo).is_empty());
+    drop(repo);
+    fs::remove_file(temp.path().join("secret/key.txt")).unwrap();
+    let changes = oak_cli::commands::commit::get_status(temp.path())
+        .unwrap()
+        .0;
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].path, "secret/key.txt");
+}
+
+/// Before the bytes land, a granted-but-unwritten file still isn't a
+/// deletion: status and commit carry it forward instead of erasing it.
+#[test]
+fn stored_but_unwritten_restricted_file_is_not_a_deletion() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    write_file(temp.path(), "a.txt", "a\n");
+    write_file(temp.path(), "secret/key.txt", "s3cret\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = open_repo(temp.path());
+    let secret = oak_core::hash_bytes(b"s3cret\n");
+    repo.set_metadata(MetadataKey::RestrictedBlobs, secret.as_str())
+        .unwrap();
+    let head = repo.get_branch_head(BRANCH).unwrap().unwrap();
+    drop(repo);
+    // The blob stays stored (as after a grant + download); the file is gone.
+    fs::remove_file(temp.path().join("secret/key.txt")).unwrap();
+    assert!(oak_cli::commands::commit::get_status(temp.path())
+        .unwrap()
+        .0
+        .is_empty());
+    write_file(temp.path(), "a.txt", "edited\n");
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = open_repo(temp.path());
+    assert_ne!(repo.get_branch_head(BRANCH).unwrap().unwrap(), head);
+    assert!(
+        head_entries(&repo)
+            .iter()
+            .any(|e| e.path == "secret/key.txt"),
+        "commit must carry the unwritten restricted file forward"
+    );
 }
 
 /// An upstream file the server withholds as restricted is skipped, not a

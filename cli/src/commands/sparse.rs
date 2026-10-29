@@ -7,10 +7,12 @@
 //! checkout never deletes the paths it drops from the server's history.
 //!
 //! Subcommands re-sync the working tree to the new cone in place: paths that
-//! leave the cone are removed from disk, paths that enter it are materialized
-//! from whatever blobs are already local. Newly-included files whose content
-//! was never downloaded (a fresh sparse clone never fetched them) are reported
-//! so the user can run `oak pull` to hydrate them.
+//! leave the cone are removed from disk, and paths that enter it are
+//! downloaded (when a sparse clone never fetched them) and written. A change
+//! refuses, leaving everything as it was, when uncommitted or untracked work
+//! sits in the old or new cone, or when entering content can't be downloaded.
+//! Content the server withholds under path permissions is skipped with an
+//! access note, never treated as a failure.
 
 use std::path::Path;
 
@@ -101,7 +103,14 @@ fn list(current: &Option<SparseCone>, json: bool) -> Result<()> {
 }
 
 /// Persist `next` and re-sync the working tree from HEAD to match it: delete
-/// tracked files that leave the cone, then materialize what's now in it.
+/// tracked files that leave the cone, hydrate and write what enters it.
+///
+/// Refuses (changing nothing) when the old or new cone holds uncommitted or
+/// untracked work — a re-sync rewrites and deletes paths on both sides, so a
+/// guard scoped to the old cone alone would silently overwrite edits under a
+/// newly added prefix — and when content entering the cone can't be
+/// downloaded (other than content the server withholds under path
+/// permissions, which is skipped with an access note).
 fn apply_cone(
     oak_dir: &Path,
     root: &Path,
@@ -110,16 +119,6 @@ fn apply_cone(
     next: Option<SparseCone>,
 ) -> Result<()> {
     let lock = WorkdirLock::acquire(oak_dir)?;
-
-    // Refuse to silently discard in-flight work: a re-sync rewrites the working
-    // tree, so require a clean tree first (within the *current* cone — that's
-    // all `oak status` reports anyway).
-    if !crate::commands::commit::worktree_is_clean_without_storing_blobs(repo, root)? {
-        return Err(OakError::DirtyWorkingTree(
-            "working tree has uncommitted changes; commit or reset before changing the sparse cone"
-                .to_string(),
-        ));
-    }
 
     let head = match repo.get_current_branch_name().ok().flatten() {
         Some(name) => repo.get_branch_head(&name)?,
@@ -140,15 +139,27 @@ fn apply_cone(
         .get_manifest(&commit.manifest_hash)?
         .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))?;
 
+    let in_current = |path: &str| current.as_ref().is_none_or(|c| c.covers(path));
+    let in_next = |path: &str| next.as_ref().is_none_or(|c| c.covers(path));
+    refuse_dirty_union(repo, root, &manifest, &in_current, &in_next)?;
+
+    // Download what enters the cone before touching anything, so a failure
+    // leaves the old cone and working tree exactly as they were. Previously
+    // withheld hashes are asked about again: a fresh grant lands here.
+    let entering = |path: &str| in_next(path) && !in_current(path);
+    let to_fetch = super::hydrate::unhydrated_blobs(repo, &manifest, &|path| in_next(path))?;
+    if !to_fetch.is_empty() {
+        hydrate_or_refuse(repo, &manifest, &to_fetch, &entering)?;
+    }
+
     // Remove tracked files that are leaving the cone. `apply_manifest` won't do
     // this — once the new (narrower) cone is stored it treats those paths as
     // out of scope and never touches them — so delete them here, before storing
-    // the new cone. Only manifest (tracked) paths are removed; untracked user
-    // files are left alone.
+    // the new cone. Only manifest (tracked) paths are removed; the dirty guard
+    // above proved each one still holds HEAD's content.
     let mut removed: Vec<String> = Vec::new();
     for entry in &manifest.entries {
-        let in_next = next.as_ref().is_none_or(|c| c.covers(&entry.path));
-        if in_next {
+        if in_next(&entry.path) {
             continue;
         }
         let file_path = root.join(&entry.path);
@@ -160,14 +171,15 @@ fn apply_cone(
     }
     if !removed.is_empty() {
         repo.update_stat_cache(&[], &removed)?;
+        let ignore = oak_core::IgnorePatterns::new(root)?;
+        crate::materialize::prune_emptied_dirs(root, &ignore, &removed)?;
     }
 
     // Store the new cone so `apply_manifest` scopes materialization to it.
     write_cone_metadata(repo, &next)?;
 
-    // Materialize what's now in the cone. Newly-included files whose blobs were
-    // never downloaded (a sparse clone skipped them) are skipped with a notice
-    // rather than failing — `oak pull` hydrates them.
+    // Materialize what's now in the cone. Only withheld content (restricted
+    // or declared lost) can still be missing here; it is skipped with a note.
     let report = apply_manifest(
         &lock,
         root,
@@ -187,15 +199,129 @@ fn apply_cone(
         ));
     }
     if !report.skipped.is_empty() {
-        output::warning(&format!(
-            "{} newly-included file(s) aren't downloaded yet — run `oak pull` to hydrate them:",
-            report.skipped.len()
-        ));
-        for p in &report.skipped {
-            output::warning(&format!("  - {p}"));
+        let restricted: std::collections::HashSet<String> =
+            super::restricted::restricted_paths_in_manifest(repo, &manifest)
+                .into_iter()
+                .collect();
+        let (withheld, other): (Vec<&String>, Vec<&String>) = report
+            .skipped
+            .iter()
+            .partition(|p| restricted.contains(p.as_str()));
+        if !withheld.is_empty() {
+            output::warning(&super::restricted::withheld_summary(withheld.len()));
+            for p in &withheld {
+                output::warning(&format!("  - {p}"));
+            }
+        }
+        if !other.is_empty() {
+            output::warning(&format!(
+                "{} file(s) in the cone have no local content (declared lost, or never downloaded — run `oak pull`):",
+                other.len()
+            ));
+            for p in &other {
+                output::warning(&format!("  - {p}"));
+            }
         }
     }
     Ok(())
+}
+
+/// Refuse a cone change while uncommitted or untracked work sits anywhere in
+/// the old or new cone. A tracked file missing from disk counts only where
+/// the old cone should have written it.
+fn refuse_dirty_union(
+    repo: &SqliteRepository,
+    root: &Path,
+    manifest: &oak_core::Manifest,
+    in_current: &dyn Fn(&str) -> bool,
+    in_next: &dyn Fn(&str) -> bool,
+) -> Result<()> {
+    let withheld: std::collections::HashSet<String> =
+        super::restricted::restricted_paths_in_manifest(repo, manifest)
+            .into_iter()
+            .chain(super::known_loss::known_lost_paths_in_manifest(
+                repo, manifest,
+            ))
+            .collect();
+    let expected_on_disk = |entry: &oak_core::ManifestEntry| {
+        in_current(&entry.path)
+            && !withheld.contains(&entry.path)
+            && repo.has_blob(&entry.blob_hash).unwrap_or(false)
+    };
+    let dirty = crate::commands::commit::dirty_paths_in_scope(
+        repo,
+        root,
+        manifest,
+        &|path| in_current(path) || in_next(path),
+        &expected_on_disk,
+    )?;
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    const SHOWN: usize = 10;
+    let mut list = dirty
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if dirty.len() > SHOWN {
+        list.push_str(&format!(" (+{} more)", dirty.len() - SHOWN));
+    }
+    Err(OakError::DirtyWorkingTree(format!(
+        "{} uncommitted or untracked file(s) inside the old or new sparse cone would be overwritten or deleted by the re-sync: {list}. Commit them (widen the cone first if they're outside it), reset them, or move them out of the repo before changing the cone",
+        dirty.len()
+    )))
+}
+
+/// Fetch `to_fetch` from the linked remote. Content the server withholds is
+/// recorded and skipped; anything else that stays missing for a path
+/// entering the cone refuses the change.
+fn hydrate_or_refuse(
+    repo: &SqliteRepository,
+    manifest: &oak_core::Manifest,
+    to_fetch: &[oak_core::Hash],
+    entering: &dyn Fn(&str) -> bool,
+) -> Result<()> {
+    let fetch_error = match super::hydrate::FetchSource::linked(repo)? {
+        Some(source) => {
+            output::info(&format!(
+                "Downloading {} file(s) for the new cone from {}…",
+                to_fetch.len(),
+                source.remote
+            ));
+            let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
+            rt.block_on(super::hydrate::fetch_blobs(repo, &source, to_fetch))
+                .err()
+        }
+        None => None,
+    };
+    let restricted = super::restricted::load_restricted_blobs(repo);
+    let wanted: std::collections::HashSet<&str> = to_fetch.iter().map(|h| h.as_str()).collect();
+    let mut missing: Vec<&str> = manifest
+        .entries
+        .iter()
+        .filter(|e| {
+            entering(&e.path)
+                && wanted.contains(e.blob_hash.as_str())
+                && !restricted.contains(e.blob_hash.as_str())
+                && !repo.has_blob(&e.blob_hash).unwrap_or(false)
+        })
+        .map(|e| e.path.as_str())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort_unstable();
+    let first = missing[0];
+    let cause = match fetch_error {
+        Some(error) => format!("download failed: {error}"),
+        None => "no remote is configured to download them from".to_string(),
+    };
+    Err(OakError::Server(format!(
+        "{} file(s) entering the sparse cone have no local content ({cause}); the cone was not changed. First: {first}",
+        missing.len()
+    )))
 }
 
 /// Persist the cone (empty value == full checkout, since there's no

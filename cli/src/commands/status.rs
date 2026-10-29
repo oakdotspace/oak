@@ -64,6 +64,11 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
         &ctx.work_tree,
         "will be removed from the branch by the next commit",
     );
+    // A sparse checkout hides everything outside its cone; files someone put
+    // there would otherwise vanish from view and never be committed.
+    crate::commands::commit::warn_ignored_outside_cone(
+        &crate::commands::commit::files_outside_cone(repo.as_ref(), &ctx.work_tree)?,
+    );
     Ok(())
 }
 

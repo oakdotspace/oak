@@ -967,7 +967,7 @@ pub fn update_working_dir(
 /// argument). Any other missing blob still fails loudly (`apply` gets
 /// `MissingBlobs::Error` when nothing is withheld), and in skip mode, a skip
 /// of anything else is re-raised as the error it would have been.
-fn apply_skipping_withheld(
+pub(crate) fn apply_skipping_withheld(
     repo: &dyn Repository,
     files: &Manifest,
     apply: impl FnOnce(MissingBlobs, &std::collections::HashSet<String>) -> Result<ApplyReport>,

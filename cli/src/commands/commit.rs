@@ -1017,6 +1017,15 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     let cone = oak_core::SparseCone::from_metadata(
         repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
     );
+    if let Some(c) = &cone {
+        let filters = super::diff::resolve_filters(path, &work_tree, &opts.paths)?;
+        if let Some(outside) = filters.iter().find(|f| !c.intersects(f)) {
+            return Err(OakError::InvalidArgument(format!(
+                "'{outside}' is outside the sparse cone ({}); sparse commits carry out-of-cone paths forward unchanged, so changes there can't be committed. Widen the cone with `oak sparse add {outside}` first",
+                c.prefixes().join(", ")
+            )));
+        }
+    }
 
     // Get old manifest for comparison. A sparse working tree deliberately has
     // no bytes outside its cone, but the full manifest identity is retained so
@@ -1027,6 +1036,9 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     let new_manifest = Manifest::new(entries);
     let comparison_old = manifest_in_cone(&old_manifest, cone.as_ref());
     let comparison_new = manifest_in_cone(&new_manifest, cone.as_ref());
+    if let Some(c) = &cone {
+        warn_ignored_outside_cone(&changes_outside_cone(&new_manifest, &old_manifest, c));
+    }
 
     // Compute file changes. The manifest-level diff catches exact-hash
     // renames (pure moves with no edit); content-similarity promotes any
@@ -1117,6 +1129,8 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         });
         unselected += total - changes.len();
     }
+
+    warn_changes_under_restricted_paths(&changes, &restricted_paths);
 
     if changes.is_empty() {
         let mut outcome = CommitOutcome {
@@ -1814,6 +1828,61 @@ pub fn worktree_is_clean_without_storing_blobs(
     Ok(changes_vs_manifest(repo, scan, &old_manifest)?.0.is_empty())
 }
 
+/// Working-tree paths that differ from HEAD anywhere `in_scope` covers,
+/// *regardless of the active sparse cone* — the guard for changing the cone,
+/// which rewrites paths on both sides of it. Reports modified tracked files,
+/// untracked (unignored) files, and tracked files missing from disk that
+/// `expected_on_disk` says should be there (a path the old cone never wrote,
+/// or whose content was withheld, is absent by design). Nothing is stored.
+/// Sorted.
+pub(crate) fn dirty_paths_in_scope(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    head_manifest: &Manifest,
+    in_scope: &dyn Fn(&str) -> bool,
+    expected_on_disk: &dyn Fn(&ManifestEntry) -> bool,
+) -> Result<Vec<String>> {
+    let ignore = IgnorePatterns::new(work_tree)?;
+    let scan = scan_working_dir_inner(
+        work_tree,
+        work_tree,
+        repo,
+        &ignore,
+        ScanPolicy::status(),
+        None,
+        None,
+    )?;
+    let on_disk: HashMap<&str, &ManifestEntry> = scan
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let mut dirty = Vec::new();
+    let mut tracked: HashSet<&str> = HashSet::new();
+    for entry in &head_manifest.entries {
+        tracked.insert(entry.path.as_str());
+        if !in_scope(&entry.path) {
+            continue;
+        }
+        match on_disk.get(entry.path.as_str()) {
+            Some(disk) if disk.blob_hash != entry.blob_hash || disk.mode != entry.mode => {
+                dirty.push(entry.path.clone());
+            }
+            Some(_) => {}
+            None if expected_on_disk(entry) => dirty.push(entry.path.clone()),
+            None => {}
+        }
+    }
+    for entry in &scan.entries {
+        if in_scope(&entry.path) && !tracked.contains(entry.path.as_str()) {
+            dirty.push(entry.path.clone());
+        }
+    }
+    dirty.sort();
+    dirty.dedup();
+    Ok(dirty)
+}
+
 /// The commit [`worktree_is_clean_without_storing_blobs`] compares the
 /// working tree against: the current branch's effective head, or HEAD when
 /// detached.
@@ -2241,6 +2310,137 @@ fn manifest_for_head_or_empty(
         "HEAD",
         cone.as_ref(),
     )
+}
+
+/// Paths outside `cone` whose working-tree file differs from `old` (edited,
+/// or created). Sparse commits carry the out-of-cone tree forward verbatim,
+/// so these edits are never recorded. Sorted.
+fn changes_outside_cone(
+    scanned: &Manifest,
+    old: &Manifest,
+    cone: &oak_core::SparseCone,
+) -> Vec<String> {
+    let old_entries: HashMap<&str, &ManifestEntry> =
+        old.entries.iter().map(|e| (e.path.as_str(), e)).collect();
+    let mut out: Vec<String> = scanned
+        .entries
+        .iter()
+        .filter(|e| !cone.covers(&e.path))
+        .filter(|e| {
+            old_entries
+                .get(e.path.as_str())
+                .is_none_or(|o| o.blob_hash != e.blob_hash || o.mode != e.mode)
+        })
+        .map(|e| e.path.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Files on disk outside the active sparse cone. Status and commit scope
+/// themselves to the cone, so anything here is invisible to them. Walks only
+/// directories that lead out of the cone (never one wholly inside it), and
+/// reads no file content. Sorted; empty for a full checkout.
+pub(crate) fn files_outside_cone(repo: &dyn Repository, work_tree: &Path) -> Result<Vec<String>> {
+    let Some(cone) = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let ignore = IgnorePatterns::new(work_tree)?;
+    let mut out = Vec::new();
+    let mut stack = vec![(work_tree.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let child = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let is_dir = entry.file_type()?.is_dir();
+            if ignore.is_ignored(Path::new(&child), is_dir) || cone.covers(&child) {
+                continue;
+            }
+            if is_dir {
+                stack.push((entry.path(), child));
+            } else {
+                out.push(child);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Warn that `paths` — outside the sparse cone — are ignored by status and
+/// commit. No-op when empty.
+pub(crate) fn warn_ignored_outside_cone(paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    const SHOWN: usize = 5;
+    let mut list = paths
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > SHOWN {
+        list.push_str(&format!(" (+{} more)", paths.len() - SHOWN));
+    }
+    output::warning(&format!(
+        "{} file(s) outside the sparse cone are ignored by status and commit: {list}. Widen the cone with `oak sparse add <path>` to track them",
+        paths.len()
+    ));
+}
+
+/// Warn when a commit touches paths whose content the server withholds from
+/// this user: path permissions usually deny writes there too, so the push is
+/// likely to be refused. Heuristic: the path itself is restricted, or sits in
+/// a directory holding a restricted file.
+fn warn_changes_under_restricted_paths(changes: &[FileChange], restricted_paths: &[String]) {
+    if restricted_paths.is_empty() || changes.is_empty() {
+        return;
+    }
+    let restricted: HashSet<&str> = restricted_paths.iter().map(String::as_str).collect();
+    let dirs: HashSet<&str> = restricted_paths
+        .iter()
+        .filter_map(|p| p.rsplit_once('/').map(|(dir, _)| dir))
+        .collect();
+    let touched: Vec<&str> = changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .filter(|p| {
+            restricted.contains(p)
+                || p.rsplit_once('/')
+                    .is_some_and(|(dir, _)| dirs.contains(dir))
+        })
+        .collect();
+    if touched.is_empty() {
+        return;
+    }
+    const SHOWN: usize = 5;
+    let mut list = touched
+        .iter()
+        .take(SHOWN)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if touched.len() > SHOWN {
+        list.push_str(&format!(" (+{} more)", touched.len() - SHOWN));
+    }
+    output::warning(&format!(
+        "{} change(s) are under restricted paths whose content the server withholds from you ({list}); the server will likely refuse to publish them unless you're granted access ({})",
+        touched.len(),
+        super::restricted::ACCESS_HINT
+    ));
 }
 
 fn manifest_in_cone(manifest: &Manifest, cone: Option<&oak_core::SparseCone>) -> Manifest {

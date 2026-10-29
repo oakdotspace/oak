@@ -67,9 +67,21 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
         }
     };
 
+    let scope = super::restore::RestoreScope::new(repo.as_ref(), &manifest)?;
+    scope.refuse_outside_cone(target_relative.as_slice(), "reset")?;
+    // Only paths the materializer will actually write: in the sparse cone.
+    let in_scope = |file_path: &str| matches_target(file_path) && scope.in_cone(file_path);
+    let mut withheld_skipped: Vec<String> = Vec::new();
+
     // Check for modified/deleted tracked files
     for entry in &manifest.entries {
-        if !matches_target(&entry.path) {
+        if !in_scope(&entry.path) {
+            continue;
+        }
+        if scope.is_withheld(&entry.path) {
+            if !root.join(&entry.path).exists() {
+                withheld_skipped.push(entry.path.clone());
+            }
             continue;
         }
 
@@ -145,7 +157,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
             if full_target.is_dir() {
                 full_target
             } else if full_target.is_file() {
-                if !head_files.contains(target.as_str()) {
+                if !head_files.contains(target.as_str()) && scope.in_cone(target) {
                     files_to_delete.push(target.clone());
                 }
                 root.to_path_buf()
@@ -174,7 +186,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
             &ignore,
             &head_files,
             &mut files_to_delete,
-            &matches_target,
+            &in_scope,
         )?;
     }
 
@@ -192,6 +204,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
         .collect();
 
     if files_to_reset.is_empty() && files_to_delete.is_empty() {
+        scope.report_withheld(&withheld_skipped, target_relative.is_some())?;
         if !now_ignored.is_empty() {
             super::commit::explain_now_ignored_unclearable(&now_ignored, "reset");
         } else if target_relative.is_some() {
@@ -248,19 +261,22 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
     // Materialize through the shared materializer: writes every matching
     // entry, deletes untracked files (matching the target filter), prunes
     // empty dirs on a whole-tree reset, refreshes the stat cache.
-    apply_manifest(
-        &lock,
-        root,
-        repo.as_ref(),
-        &manifest,
-        ApplyOpts {
-            filter: target_relative
-                .as_ref()
-                .map(|_| &matches_target as &dyn Fn(&str) -> bool),
-            clean_empty_dirs: target_relative.is_none(),
-            ..ApplyOpts::default()
-        },
-    )?;
+    super::switch::apply_skipping_withheld(repo.as_ref(), &manifest, |missing_blobs, _| {
+        apply_manifest(
+            &lock,
+            root,
+            repo.as_ref(),
+            &manifest,
+            ApplyOpts {
+                filter: target_relative
+                    .as_ref()
+                    .map(|_| &matches_target as &dyn Fn(&str) -> bool),
+                clean_empty_dirs: target_relative.is_none(),
+                missing_blobs,
+                ..ApplyOpts::default()
+            },
+        )
+    })?;
 
     if let Some(target) = target_path {
         output::success(&format!("Reset '{}'", target.display()));

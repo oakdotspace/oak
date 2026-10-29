@@ -418,6 +418,7 @@ pub mod git_clone;
 pub mod git_remote;
 pub mod hash;
 pub mod hooks;
+pub mod hydrate;
 pub mod init;
 pub mod integrity;
 // Shared key bindings for the full-screen viewers (`oak log`, `oak diff`).

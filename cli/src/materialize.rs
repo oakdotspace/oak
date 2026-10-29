@@ -142,6 +142,11 @@ pub fn apply_manifest(
     // version of a path would otherwise be trusted on the next scan and
     // silently record a foreign blob. Symlinks are never cached.
     let mut cache_upserts = Vec::new();
+    // Restricted markers mean "never written under this hash"; every hash this
+    // pass writes (or finds already on disk) is cleared below, so a later
+    // missing file reads as an ordinary deletion again.
+    let restricted = crate::commands::restricted::load_restricted_blobs(repo);
+    let mut materialized_restricted: Vec<&str> = Vec::new();
     for entry in &target.entries {
         if !matches(&entry.path) {
             continue;
@@ -179,6 +184,9 @@ pub fn apply_manifest(
                 }
             },
         };
+        if restricted.contains(entry.blob_hash.as_str()) {
+            materialized_restricted.push(entry.blob_hash.as_str());
+        }
         if let Some(md) = matching_regular_file(&file_path, entry.mode, &blob.content) {
             // Cache the metadata that was checked with these bytes, not a new
             // path stat that might already describe an external writer's edit.
@@ -218,6 +226,8 @@ pub fn apply_manifest(
             }
         }
     }
+
+    crate::commands::restricted::clear_restricted_blobs(repo, materialized_restricted)?;
 
     let mut case_renames = CaseRenames::new(target);
     match opts.delete {
