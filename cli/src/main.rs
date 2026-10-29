@@ -1510,6 +1510,56 @@ enum BranchCommands {
         /// New branch name
         new_name: String,
     },
+
+    /// Close a branch, defaulting to the current branch (same as `oak close`)
+    ///
+    /// Takes exactly the arguments of `oak close`, and runs it: see `oak
+    /// close --help` for closing several remote branches pinned to exact
+    /// heads.
+    Close {
+        /// Branch name, or BRANCH@FULL_HEAD (repeatable with --remote --json)
+        #[arg(value_name = "NAME")]
+        names: Vec<String>,
+
+        /// Close the branch on the configured remote without switching to it
+        #[arg(long)]
+        remote: bool,
+
+        /// Explicit audit reason for closing the branch
+        #[arg(long, value_name = "REASON")]
+        reason: Option<String>,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl Commands {
+    /// Rewrite `oak branch close ...` into the `oak close ...` it aliases, so
+    /// dispatch, JSON error envelopes and exit codes are the same for both.
+    /// `--show-current` is left alone for the branch handler to refuse.
+    fn resolve_aliases(self) -> Self {
+        match self {
+            Commands::Branch {
+                json: branch_json,
+                show_current: false,
+                action:
+                    Some(BranchCommands::Close {
+                        names,
+                        remote,
+                        reason,
+                        json,
+                    }),
+            } => Commands::Close {
+                names,
+                remote,
+                reason,
+                json: json || branch_json,
+            },
+            command => command,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -2886,7 +2936,7 @@ fn main() {
     // exit through the checked path instead; the ANSI-vs-plain choice comes
     // from the repository's one color policy (see `output::clap_message_text`).
     // Usage errors keep clap's stderr rendering and exit code 2.
-    let cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => match err.kind() {
             clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
@@ -2899,6 +2949,7 @@ fn main() {
             _ => err.exit(),
         },
     };
+    cli.command = cli.command.resolve_aliases();
 
     // reqwest uses rustls with no built-in crypto provider (we keep aws-lc-sys
     // out of the build — see Cargo.toml). Install `ring` as the process-default
@@ -3460,6 +3511,9 @@ fn main() {
                         } else {
                             commands::branch::rename_branch(&cwd, &old_name, &new_name)
                         }
+                    }
+                    Some(BranchCommands::Close { .. }) => {
+                        unreachable!("`oak branch close` is rewritten by Commands::resolve_aliases")
                     }
                     Some(BranchCommands::Triage {
                         remote,
@@ -5966,6 +6020,63 @@ mod tests {
             parse_switch_policy(&["oak", "switch", "feature", "--clean"]),
             (false, true, false)
         );
+    }
+
+    fn parse_close(args: &[&str]) -> (Vec<String>, bool, Option<String>, bool) {
+        match Cli::try_parse_from(args)
+            .expect("args should parse")
+            .command
+            .resolve_aliases()
+        {
+            Commands::Close {
+                names,
+                remote,
+                reason,
+                json,
+            } => (names, remote, reason, json),
+            _ => panic!("expected the Close subcommand"),
+        }
+    }
+
+    #[test]
+    fn branch_close_resolves_to_close() {
+        let args = ["--remote", "a", "b@x", "--reason", "superseded", "--json"];
+        let close = parse_close(&[&["oak", "close"], &args[..]].concat());
+        assert_eq!(
+            close,
+            (
+                vec!["a".to_string(), "b@x".to_string()],
+                true,
+                Some("superseded".to_string()),
+                true
+            )
+        );
+        assert_eq!(
+            parse_close(&[&["oak", "branch", "close"], &args[..]].concat()),
+            close
+        );
+        // `oak branch --json close` is `--json` too, and no name means the
+        // current branch.
+        assert_eq!(
+            parse_close(&["oak", "branch", "--json", "close"]),
+            (vec![], false, None, true)
+        );
+    }
+
+    #[test]
+    fn branch_show_current_close_is_not_resolved() {
+        let command = Cli::try_parse_from(["oak", "branch", "--show-current", "close"])
+            .expect("args should parse")
+            .command
+            .resolve_aliases();
+        assert!(matches!(
+            command,
+            Commands::Branch {
+                show_current: true,
+                action: Some(BranchCommands::Close { .. }),
+                ..
+            }
+        ));
     }
 
     #[test]

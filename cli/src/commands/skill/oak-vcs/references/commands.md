@@ -347,7 +347,7 @@ Print the current HEAD commit hash.
 
 ## Branches
 
-### oak branch [list|show|diff|review|triage|rename] [--json]
+### oak branch [list|show|diff|review|triage|rename|close] [--json]
 - bare / `list` — list branches; `--show-current` prints the current name
 - `show NAME` — one branch
 - `diff NAME` — checkout-free diff summary; `--remote` pins the remote heads,
@@ -360,6 +360,8 @@ Print the current HEAD commit hash.
 - `triage` — batch analysis over many branches (`--against`, `--status`,
   `--only BUCKET`, `--limit`, `--analysis-depth`)
 - `rename OLD NEW`
+- `close [NAME]` — alias for `oak close` with the same arguments, output and
+  exit codes
 
 Remote review and triage prepare source/target trees and the exact verified
 merge-base tree closure through the existing commit-info endpoint. Shared bases
@@ -401,7 +403,7 @@ operation blocks further push/finish advice until it is reconciled and
 explicitly retired.
 
 ### oak close [NAME]
-Close a branch.
+Close a branch (also available as `oak branch close`).
 - `--remote --reason R --json` — close a remote branch without switching to it.
   A remote close (single or many) only updates branch metadata locally; it
   never moves a local head that is ahead of or diverged from the remote. The
