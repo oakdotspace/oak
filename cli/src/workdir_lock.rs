@@ -374,13 +374,13 @@ pub(crate) fn process_liveness(pid: u32) -> ProcessLiveness {
     }
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FALSE};
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
         use windows::Win32::System::Threading::{
             GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
         const STILL_ACTIVE: u32 = 259;
         unsafe {
-            let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) {
+            let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                 Ok(handle) => handle,
                 Err(error) => {
                     // ERROR_INVALID_PARAMETER is Windows' documented result

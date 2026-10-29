@@ -71,7 +71,7 @@ use oak_core::{Repository, SqliteRepository};
 use tokio::runtime::Handle;
 use windows::core::{GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOLEAN, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, S_OK,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, S_OK,
 };
 use windows::Win32::Storage::ProjectedFileSystem::{
     PrjAllocateAlignedBuffer, PrjFileNameCompare, PrjFileNameMatch, PrjFillDirEntryBuffer,
@@ -572,11 +572,10 @@ extern "system" fn get_directory_enumeration_cb(
     while session.cursor < session.entries.len() {
         let entry = &session.entries[session.cursor];
         let name_w = wide_from(&entry.name);
-        // Filter by search expression if present. PrjFileNameMatch returns
-        // BOOLEAN — `as_bool()` converts to Rust bool.
+        // Filter by search expression if present.
         if let Some(ref pat) = session.search {
             let m = unsafe { PrjFileNameMatch(PCWSTR(name_w.as_ptr()), PCWSTR(pat.as_ptr())) };
-            if !m.as_bool() {
+            if !m {
                 session.cursor += 1;
                 continue;
             }
@@ -760,7 +759,7 @@ extern "system" fn query_file_name_cb(callback_data: *const PRJ_CALLBACK_DATA) -
 
 extern "system" fn notification_cb(
     callback_data: *const PRJ_CALLBACK_DATA,
-    is_directory: BOOLEAN,
+    is_directory: bool,
     notification: PRJ_NOTIFICATION,
     destination_file_name: PCWSTR,
     _operation_parameters: *mut PRJ_NOTIFICATION_PARAMETERS,
@@ -783,7 +782,7 @@ extern "system" fn notification_cb(
     // arrive (mkdir / rmdir) but the user-facing model is files;
     // directories are derived from manifest entries, so we leave dir
     // events to be reflected on commit by the new file paths.
-    if is_directory.as_bool() {
+    if is_directory {
         return S_OK;
     }
 
@@ -822,7 +821,7 @@ extern "system" fn notification_cb(
 
 fn build_file_basic_info(entry: &ChildEntry) -> PRJ_FILE_BASIC_INFO {
     let mut info: PRJ_FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
-    info.IsDirectory = BOOLEAN::from(entry.is_dir);
+    info.IsDirectory = entry.is_dir;
     info.FileSize = entry.size as i64;
     // Timestamps left zero: NTFS will pick up real mtimes once files
     // hydrate. Setting fake creation dates would only mislead users.
@@ -839,7 +838,7 @@ fn build_file_basic_info(entry: &ChildEntry) -> PRJ_FILE_BASIC_INFO {
 
 fn make_placeholder(size: u64, is_dir: bool) -> PRJ_PLACEHOLDER_INFO {
     let mut info: PRJ_PLACEHOLDER_INFO = unsafe { std::mem::zeroed() };
-    info.FileBasicInfo.IsDirectory = BOOLEAN::from(is_dir);
+    info.FileBasicInfo.IsDirectory = is_dir;
     info.FileBasicInfo.FileSize = size as i64;
     info.FileBasicInfo.FileAttributes = if is_dir { 0x10 } else { 0x80 };
     info

@@ -1,7 +1,7 @@
 //! Bounded local object evidence. No checkout reads, hydration, or database writes.
 use super::SqliteRepository;
 use crate::{hash_bytes, Commit, FileMode, Hash, OakError, Result, Tree, TreeEntryKind};
-use rusqlite::{Connection, DatabaseName, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, MAIN_DB};
 use serde::Serialize;
 use std::{
     cell::Cell,
@@ -211,7 +211,7 @@ impl SqliteRepository {
 /// read transaction `open_read_only` starts, so every read shares a snapshot.
 pub(super) fn require_read_only(conn: &Connection, what: &str) -> Result<()> {
     if !conn
-        .is_readonly(DatabaseName::Main)
+        .is_readonly(MAIN_DB)
         .map_err(|e| OakError::Database(e.to_string()))?
     {
         return Err(OakError::InvalidArgument(format!(
@@ -549,7 +549,7 @@ pub(super) fn verified_tree(conn: &Connection, hash: &Hash, remaining: &mut u64)
             return Err(budget("stored tree exceeds 16 MiB budget"));
         }
         let blob = conn
-            .blob_open(DatabaseName::Main, "trees", "content", rowid, true)
+            .blob_open(MAIN_DB, "trees", "content", rowid, true)
             .map_err(database)?;
         let mut raw = Vec::new();
         let mut reader = decode_reader(blob, 1)?;
@@ -684,7 +684,7 @@ pub(super) fn verify_blob_into(
         stored_bytes: stored,
     };
     let blob = conn
-        .blob_open(DatabaseName::Main, "blobs", "content", rowid, true)
+        .blob_open(MAIN_DB, "blobs", "content", rowid, true)
         .map_err(database)?;
     let mut reader = decode_reader(blob, codec)?;
     let mut digest = blake3::Hasher::new();

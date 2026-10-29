@@ -214,11 +214,11 @@ pub(crate) fn terminate_pid(pid: u32) {
 /// Best-effort — a vanished or inaccessible pid just no-ops.
 #[cfg(windows)]
 pub(crate) fn terminate_pid(pid: u32) {
-    use windows::Win32::Foundation::{CloseHandle, FALSE};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
     // SAFETY: we close every handle we open and pass valid arguments.
     unsafe {
-        if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, FALSE, pid) {
+        if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
             let _ = TerminateProcess(handle, 1);
             let _ = CloseHandle(handle);
         }

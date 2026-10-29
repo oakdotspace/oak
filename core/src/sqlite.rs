@@ -4165,13 +4165,7 @@ impl Repository for SqliteRepository {
             return Ok(None);
         };
         let mut blob = conn
-            .blob_open(
-                rusqlite::DatabaseName::Main,
-                "chunks",
-                "content",
-                rowid,
-                true,
-            )
+            .blob_open(rusqlite::MAIN_DB, "chunks", "content", rowid, true)
             .map_err(|e| OakError::Database(e.to_string()))?;
         std::io::copy(&mut blob, writer)?;
         Ok(Some(size))

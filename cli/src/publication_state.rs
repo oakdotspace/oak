@@ -844,11 +844,11 @@ fn request_identity(endpoint_path: &str, body: &[u8]) -> String {
     digest.update(endpoint_path.as_bytes());
     digest.update(b"\0");
     digest.update(body);
-    format!("{:x}", digest.finalize())
+    hex::encode(digest.finalize())
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 #[cfg(unix)]
