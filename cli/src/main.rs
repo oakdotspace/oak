@@ -2988,7 +2988,23 @@ fn main() {
         output::vlog("verbose mode enabled");
     }
 
-    let cwd = std::env::current_dir().expect("Failed to get current directory");
+    // The shell's directory can vanish underneath it (deleted, or replaced by
+    // a fresh clone/mount at the same path). That is a user-environment
+    // problem, not a bug, so report it plainly instead of panicking.
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            let detail = if e.kind() == std::io::ErrorKind::NotFound {
+                "the current directory no longer exists (it may have been deleted or replaced). \
+                 Run `cd` to a valid directory and try again."
+                    .to_string()
+            } else {
+                format!("cannot read the current directory: {e}")
+            };
+            output::error(&detail);
+            std::process::exit(1);
+        }
+    };
 
     // Create a single tokio runtime for all async commands
     let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
