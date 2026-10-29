@@ -378,23 +378,25 @@ fn scan_working_dir_inner(
             let is_real_dir = file_type.is_dir();
 
             if is_real_dir && relative_path == Path::new(".oak") {
-                let attributes = path.join("attributes");
-                match fs::symlink_metadata(&attributes) {
-                    Ok(md) => {
-                        let rel = Path::new(".oak/attributes");
-                        if !ignore.is_ignored(rel, false) {
-                            oak_core::validate_tree_path(
-                                &rel.to_string_lossy().replace('\\', "/"),
-                            )?;
-                            if let Some(file) =
-                                walked_file(attributes, rel, md.file_type(), strict_paths)?
-                            {
-                                files.push(file);
+                // Individually tracked files directly under `.oak/`
+                // (`.oak/attributes`, `.oak/PERMISSIONS`).
+                for tracked in oak_core::TRACKED_OAK_FILES {
+                    let rel = Path::new(tracked);
+                    let abs = root.join(rel);
+                    match fs::symlink_metadata(&abs) {
+                        Ok(md) => {
+                            if !ignore.is_ignored(rel, false) {
+                                oak_core::validate_tree_path(tracked)?;
+                                if let Some(file) =
+                                    walked_file(abs, rel, md.file_type(), strict_paths)?
+                                {
+                                    files.push(file);
+                                }
                             }
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
                 }
 
                 // The metadata dir is otherwise skipped, but `.oak/workflows/`

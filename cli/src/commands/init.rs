@@ -11,10 +11,10 @@ use crate::output;
 /// Whether `oak_dir` already holds a repository that must not be overwritten.
 ///
 /// A `.oak/` without its database is an incomplete repository, or just tracked
-/// content such as `.oak/workflows` or `.oak/attributes`, so it may be
-/// completed in place. A database or an interrupted clone means there is
-/// already something to keep, and a `.oak` that isn't a directory can't hold
-/// one.
+/// content such as `.oak/workflows`, `.oak/attributes` or `.oak/PERMISSIONS`,
+/// so it may be completed in place. A database or an interrupted clone means
+/// there is already something to keep, and a `.oak` that isn't a directory
+/// can't hold one.
 pub(crate) fn oak_dir_holds_repository(oak_dir: &Path) -> bool {
     oak_dir.join("oak.db").exists()
         || oak_dir.join("CLONE_IN_PROGRESS").exists()

@@ -3,6 +3,12 @@ use std::path::Path;
 
 use crate::error::Result;
 
+/// Version-controlled files that live directly inside the `.oak/` metadata
+/// directory. Everything else under `.oak/` (the local `oak.db`, caches,
+/// in-progress markers) is repository state and never tracked. `.oak/workflows/`
+/// is a tracked *directory* and is handled separately.
+pub const TRACKED_OAK_FILES: &[&str] = &[".oak/attributes", ".oak/PERMISSIONS"];
+
 /// OS-generated metadata files and directories that should never be tracked.
 /// These appear on their own — a file manager browsing a directory drops a
 /// `.DS_Store`; a mounted volume gets `.fseventsd`/`.Spotlight-V100` written by
@@ -135,7 +141,9 @@ impl IgnorePatterns {
         // Allow version-controlled files inside .oak/. These live in the repo
         // metadata directory but are tracked like any other file:
         // - `.oak/attributes`: per-path attributes
-        if path_str == ".oak/attributes" {
+        // - `.oak/PERMISSIONS`: the server's path-permissions config
+        //   (CODEOWNERS-shaped, read server-side from the `main` tip)
+        if TRACKED_OAK_FILES.contains(&path_str.as_ref()) {
             return false;
         }
 
@@ -285,6 +293,20 @@ mod tests {
 
         // But other .oak files should still be ignored
         assert!(patterns.is_ignored(Path::new(".oak/oak.db"), false));
+    }
+
+    #[test]
+    fn test_oak_permissions_not_ignored() {
+        let temp = TempDir::new().unwrap();
+        let patterns = IgnorePatterns::empty(temp.path());
+
+        // .oak/PERMISSIONS is version-controlled (read server-side from main)
+        assert!(!patterns.is_ignored(Path::new(".oak/PERMISSIONS"), false));
+
+        // Only the exact name: other .oak files and look-alikes stay ignored
+        assert!(patterns.is_ignored(Path::new(".oak/oak.db"), false));
+        assert!(patterns.is_ignored(Path::new(".oak/permissions"), false));
+        assert!(patterns.is_ignored(Path::new(".oak/PERMISSIONS.bak"), false));
     }
 
     #[test]

@@ -621,8 +621,8 @@ fn not_a_repo(path: &Path) -> Result<()> {
     if let Some(root) = crate::resolve::incomplete_oak_root(path) {
         // An incomplete `.oak/` (no oak.db) is not a repository, and status
         // must not turn it into one by creating `oak.db`. Its other contents
-        // (e.g. tracked `.oak/workflows`, `.oak/attributes`) may matter, so
-        // never suggest deleting it.
+        // (e.g. tracked `.oak/workflows`, `.oak/attributes`,
+        // `.oak/PERMISSIONS`) may matter, so never suggest deleting it.
         output::warning(&format!(
             "Not an Oak repository: {} looks like an incomplete Oak repository (it has no oak.db).",
             root.join(".oak").display()

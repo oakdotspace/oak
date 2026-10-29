@@ -1197,6 +1197,35 @@ fn test_commit_tracks_oak_attributes_without_tracking_oak_state() {
 }
 
 #[test]
+fn test_commit_tracks_oak_permissions_without_tracking_oak_state() {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+
+    fs::write(temp.path().join(".oak/PERMISSIONS"), "x/ @a\n").unwrap();
+    fs::write(temp.path().join(".oak/private.txt"), "internal\n").unwrap();
+
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+
+    let repo = open_repo(temp.path());
+    let head = repo.get_branch_head(DEFAULT_BRANCH).unwrap().unwrap();
+    let commit = repo.get_commit(&head).unwrap().unwrap();
+    let manifest = repo.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+
+    assert!(
+        manifest.get(".oak/PERMISSIONS").is_some(),
+        ".oak/PERMISSIONS is version-controlled"
+    );
+    assert!(
+        manifest.get(".oak/private.txt").is_none(),
+        "ordinary Oak metadata stays untracked"
+    );
+    assert!(
+        manifest.get(".oak/oak.db").is_none(),
+        "the local database stays untracked"
+    );
+}
+
+#[test]
 fn test_branch_edit_description() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
