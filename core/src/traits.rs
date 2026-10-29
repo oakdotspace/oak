@@ -89,6 +89,12 @@ pub trait Repository: Send + Sync {
     }
     fn get_blob(&self, hash: &Hash) -> Result<Option<Blob>>;
     fn has_blob(&self, hash: &Hash) -> Result<bool>;
+    /// [`Repository::has_blob`] for many hashes, in order. Backends override
+    /// it to answer a whole manifest's presence check with one prepared
+    /// statement instead of one round trip per entry.
+    fn has_blobs(&self, hashes: &[&Hash]) -> Result<Vec<bool>> {
+        hashes.iter().map(|hash| self.has_blob(hash)).collect()
+    }
     fn get_blob_size(&self, hash: &Hash) -> Result<Option<u64>> {
         Ok(self.get_blob(hash)?.map(|blob| blob.size))
     }

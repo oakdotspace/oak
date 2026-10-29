@@ -177,6 +177,9 @@ pub fn ensure_empty_blobs_in_manifest(repo: &dyn Repository, manifest: &Manifest
         .entries
         .iter()
         .any(|e| Blob::is_empty_hash(&e.blob_hash))
+        // A read first: status/commit/merge call this on every run, and
+        // re-storing a present blob still opens a write transaction.
+        && !repo.has_blob(&Blob::empty_hash())?
     {
         repo.store_blob(&Blob::empty())?;
     }
@@ -1349,6 +1352,11 @@ pub enum MetadataKey {
     /// whole-snapshot check, and a pull to a newer head checks only the blobs
     /// that changed since this one. Any other head is checked in full.
     MainHydratedHead,
+    /// The root tree hash whose every blob was last verified to be local
+    /// (no sparse cone, nothing withheld or adjudicated lost). Blobs are never
+    /// deleted, so status/commit/merge resolving that tree again skip the
+    /// per-entry presence check. Any other tree is checked in full.
+    HydratedTree,
     /// Repo-level content-addressing format (see [`crate::hash_format`]).
     /// Absent means v1; nothing writes this key yet — v2 is prepared but
     /// cannot be enabled until an explicit migration ships.
@@ -1403,6 +1411,7 @@ impl MetadataKey {
             MetadataKey::MainLastCheckedAt => "main_last_checked_at",
             MetadataKey::MainLastFetchIntegrityError => "main_last_fetch_integrity_error",
             MetadataKey::MainHydratedHead => "main_hydrated_head",
+            MetadataKey::HydratedTree => "hydrated_tree",
             MetadataKey::HashFormat => "hash_format",
             MetadataKey::SparsePaths => "sparse_paths",
             MetadataKey::RestrictedBlobs => "restricted_blobs",

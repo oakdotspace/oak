@@ -318,7 +318,7 @@ fn require_blobs_matching(
 ) -> Result<()> {
     let mut missing_blobs = Vec::new();
     for entry in &target.entries {
-        if matches(&entry.path) && repo.get_blob(&entry.blob_hash)?.is_none() {
+        if matches(&entry.path) && !repo.has_blob(&entry.blob_hash)? {
             missing_blobs.push((entry.blob_hash.clone(), entry.path.clone()));
         }
     }
@@ -554,8 +554,11 @@ fn materialize_path_inner(
             crate::atomic_file::write_atomic(file_path, content)?;
         }
     } else {
-        crate::atomic_file::write_atomic(file_path, content)?;
-        crate::file_permissions::apply_file_permissions(file_path, mode)?;
+        let perm = match mode {
+            FileMode::Executable => 0o755,
+            _ => 0o644,
+        };
+        crate::atomic_file::write_worktree_file(file_path, content, perm)?;
     }
     Ok(())
 }

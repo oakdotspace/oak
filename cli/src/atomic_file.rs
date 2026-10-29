@@ -20,6 +20,63 @@ pub fn write_atomic_private(path: &Path, contents: impl AsRef<[u8]>) -> Result<(
     write_atomic_impl(path, contents, true)
 }
 
+/// Atomically replace a working-tree file with `contents` and exact unix
+/// permissions `perm` (e.g. `0o644`/`0o755`), without syncing.
+///
+/// Working-tree files are a projection of content already durable in Oak's
+/// store, so, like `git checkout`, they are not flushed: a temp sibling is
+/// written and renamed into place, so readers see the old or the new file and
+/// never a torn one, but a power loss may lose the new bytes. The stat cache
+/// then sees a size/mtime mismatch and the next scan rehashes the path. On
+/// macOS `sync_all` is `F_FULLFSYNC` (a drive-cache flush), and two of them per
+/// file made a 200-file clone take ~2 s.
+pub fn write_worktree_file(path: &Path, contents: &[u8], perm: u32) -> Result<()> {
+    let file_name = path.file_name().ok_or_else(|| {
+        OakError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "atomic write path has no file name",
+        ))
+    })?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let tmp_path = path.with_file_name(format!(
+        ".{}.tmp-{}-{nonce}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+
+    let write_result = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(perm);
+        }
+        let mut file = options.open(&tmp_path)?;
+        // fchmod: the create mode is filtered by the umask; the tracked mode
+        // must land exactly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(perm))?;
+        }
+        #[cfg(not(unix))]
+        let _ = perm;
+        file.write_all(contents)?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
 /// Stream an owner-only file into place without replacing an existing path.
 ///
 /// The destination parent must already exist. The callback writes to a private

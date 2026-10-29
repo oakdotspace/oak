@@ -824,8 +824,8 @@ fn collect_source(repo: &dyn Repository, work_tree: &Path, branch: bool) -> Resu
         "will be removed from the branch by the next commit",
     );
     Ok(DiffSource {
+        base_manifest: head_entries_for_changes(repo, &head, &changes)?,
         changes,
-        base_manifest: head_manifest_for(repo, &head)?,
         worktree_blobs,
         scope_label: "working tree".to_string(),
         command_stub: "oak diff".to_string(),
@@ -1211,17 +1211,51 @@ pub(crate) fn filter_changes(changes: Vec<FileChange>, filters: &[String]) -> Ve
         .collect()
 }
 
-/// Look up the full manifest at `head`, if any.
-fn head_manifest_for(
+/// HEAD's entries at the paths `changes` touch (each path and rename source),
+/// resolved down the tree one path at a time. Pre-image lookups only ever ask
+/// for those paths, and flattening the whole HEAD snapshot a second time (the
+/// status scan already loaded it) cost as much as the scan itself on large
+/// trees.
+fn head_entries_for_changes(
     repo: &dyn Repository,
     head: &Option<Hash>,
+    changes: &[FileChange],
 ) -> Result<Option<oak_core::Manifest>> {
-    Ok(if let Some(head_hash) = head {
-        repo.get_commit(head_hash)?
-            .and_then(|c| repo.get_manifest(&c.manifest_hash).ok().flatten())
-    } else {
-        None
-    })
+    let Some(head_hash) = head else {
+        return Ok(None);
+    };
+    let Some(commit) = repo.get_commit(head_hash)? else {
+        return Ok(None);
+    };
+    let mut fetch = |hash: &Hash| {
+        repo.get_tree(hash)?
+            .ok_or_else(|| oak_core::OakError::ManifestNotFound(hash.to_string()))
+    };
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in changes
+        .iter()
+        .flat_map(|change| std::iter::once(&change.path).chain(change.old_path.as_ref()))
+    {
+        if !seen.insert(path.as_str()) {
+            continue;
+        }
+        let Ok(Some(entry)) = oak_core::resolve_path(&commit.manifest_hash, path, &mut fetch)
+        else {
+            continue;
+        };
+        if entry.kind == oak_core::TreeEntryKind::Blob {
+            entries.push(ManifestEntry {
+                path: path.clone(),
+                blob_hash: entry.hash,
+                mode: entry.mode,
+            });
+        }
+    }
+    Ok(Some(oak_core::Manifest {
+        hash: commit.manifest_hash,
+        entries,
+    }))
 }
 
 /// Index a manifest's entries by path for pre-image lookups.
@@ -1416,14 +1450,9 @@ pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange
     let (changes, head, _branch, worktree_blobs) =
         super::commit::compute_changes_for_status_with_ephemeral(repo, work_tree)?;
 
-    // Full head manifest, for looking up the pre-image blob of each change.
-    // (The change set already restricts which paths we render.)
-    let head_manifest = if let Some(ref head_hash) = head {
-        repo.get_commit(head_hash)?
-            .and_then(|c| repo.get_manifest(&c.manifest_hash).ok().flatten())
-    } else {
-        None
-    };
+    // HEAD's entries for the changed paths, for looking up each change's
+    // pre-image blob. (The change set already restricts which paths we render.)
+    let head_manifest = head_entries_for_changes(repo, &head, &changes)?;
     let head_files: HashMap<&str, &ManifestEntry> = head_manifest
         .as_ref()
         .map(|m| m.entries.iter().map(|e| (e.path.as_str(), e)).collect())

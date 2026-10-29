@@ -864,6 +864,56 @@ fn validate_capture_base_in_connection(
 }
 
 impl SqliteRepository {
+    /// Run `f` inside one read transaction when the connection isn't already
+    /// in one. In WAL mode every autocommit statement takes and releases the
+    /// shared-memory read lock itself, which dominates a loop of point lookups.
+    fn with_read_txn<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if !conn.is_autocommit() {
+            return f(conn);
+        }
+        conn.execute_batch("BEGIN DEFERRED")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let result = f(conn);
+        let end = conn
+            .execute_batch("COMMIT")
+            .map_err(|e| OakError::Database(e.to_string()));
+        let value = result?;
+        end?;
+        Ok(value)
+    }
+
+    /// `(size, chunk reference count)` of each stored blob, in order, without
+    /// reading blob bytes; `None` for a blob not stored locally. One read
+    /// transaction and two cached statements for the whole batch.
+    pub fn blob_descriptors(&self, hashes: &[&Hash]) -> Result<Vec<Option<(u64, usize)>>> {
+        let conn = self.conn.lock().unwrap();
+        Self::with_read_txn(&conn, |conn| {
+            let db = |e: rusqlite::Error| OakError::Database(e.to_string());
+            let mut size_stmt = conn
+                .prepare_cached("SELECT size FROM blobs WHERE hash = ?1")
+                .map_err(db)?;
+            let mut chunks_stmt = conn
+                .prepare_cached("SELECT COUNT(*) FROM blob_chunks WHERE blob_hash = ?1")
+                .map_err(db)?;
+            hashes
+                .iter()
+                .map(|hash| {
+                    let Some(size) = size_stmt
+                        .query_row(params![hash.as_str()], |row| row.get::<_, i64>(0))
+                        .optional()
+                        .map_err(db)?
+                    else {
+                        return Ok(None);
+                    };
+                    let chunk_refs: i64 = chunks_stmt
+                        .query_row(params![hash.as_str()], |row| row.get(0))
+                        .map_err(db)?;
+                    Ok(Some((size as u64, chunk_refs as usize)))
+                })
+                .collect()
+        })
+    }
+
     /// Inspect an existing repository in one SQLite read transaction. Does not
     /// create a database, migrate schema, chmod, or change journal mode. Normal
     /// SQLite locking remains enabled (WAL coordination sidecars may be used).
@@ -3058,12 +3108,13 @@ impl Repository for SqliteRepository {
     fn get_blob(&self, hash: &Hash) -> Result<Option<Blob>> {
         let conn = self.conn.lock().unwrap();
         let result: Option<(Vec<u8>, i64, i64)> = conn
-            .query_row(
-                "SELECT content, size, codec FROM blobs WHERE hash = ?1",
-                params![hash.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
+            .prepare_cached("SELECT content, size, codec FROM blobs WHERE hash = ?1")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![hash.as_str()], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional()
+            })
             .map_err(|e| OakError::Database(e.to_string()))?;
 
         match result {
@@ -3079,13 +3130,26 @@ impl Repository for SqliteRepository {
     fn has_blob(&self, hash: &Hash) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)",
-                params![hash.as_str()],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)")
+            .and_then(|mut stmt| stmt.query_row(params![hash.as_str()], |row| row.get(0)))
             .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(exists)
+    }
+
+    fn has_blobs(&self, hashes: &[&Hash]) -> Result<Vec<bool>> {
+        let conn = self.conn.lock().unwrap();
+        Self::with_read_txn(&conn, |conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)")
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            hashes
+                .iter()
+                .map(|hash| {
+                    stmt.query_row(params![hash.as_str()], |row| row.get(0))
+                        .map_err(|e| OakError::Database(e.to_string()))
+                })
+                .collect()
+        })
     }
 
     fn get_blob_size(&self, hash: &Hash) -> Result<Option<u64>> {
@@ -3148,12 +3212,11 @@ impl Repository for SqliteRepository {
         // New format (migration 0008): a single compressed-content row.
         // `content` is NULL for legacy trees still stored as tree_entries rows.
         let row: Option<Option<Vec<u8>>> = conn
-            .query_row(
-                "SELECT content FROM trees WHERE hash = ?1",
-                params![hash.as_str()],
-                |r| r.get::<_, Option<Vec<u8>>>(0),
-            )
-            .optional()
+            .prepare_cached("SELECT content FROM trees WHERE hash = ?1")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![hash.as_str()], |r| r.get::<_, Option<Vec<u8>>>(0))
+                    .optional()
+            })
             .map_err(|e| OakError::Database(e.to_string()))?;
 
         match row {

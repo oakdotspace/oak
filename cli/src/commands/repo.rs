@@ -2118,7 +2118,7 @@ fn write_working_directory(
     // malformed or incomplete pull from partially overwriting an existing
     // destination before a later entry exposes the missing content.
     for entry in &entries_to_write {
-        if repo.get_blob(&entry.blob_hash)?.is_none()
+        if !repo.has_blob(&entry.blob_hash)?
             && !restricted.contains(&entry.path)
             && !known_lost.contains(&entry.path)
             && !allow_partial

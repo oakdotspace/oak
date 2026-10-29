@@ -764,6 +764,9 @@ struct PlannedObjects {
     direct_tree_entries: usize,
     tree_metadata_bytes: usize,
     expanded_path_bytes: usize,
+    /// Planned blobs the server provably holds (see [`ServerKnownObjects`]);
+    /// transport selection need not ask the server about them.
+    server_has_blobs: std::collections::HashSet<Hash>,
 }
 
 #[derive(Clone)]
@@ -1020,15 +1023,14 @@ async fn select_push_transport_for_plan(
     let missing = if first_publication.repo_needs_creation {
         objects.blobs.iter().map(|blob| blob.hash.clone()).collect()
     } else {
-        remote_missing_staged_blobs(
-            client,
-            remote,
-            endpoint_path,
-            api_key,
-            &objects.blobs,
-            false,
-        )
-        .await?
+        let unproven: Vec<PlannedBlob> = objects
+            .blobs
+            .iter()
+            .filter(|blob| !objects.server_has_blobs.contains(&blob.hash))
+            .cloned()
+            .collect();
+        remote_missing_staged_blobs(client, remote, endpoint_path, api_key, &unproven, false)
+            .await?
     };
     select_push_transport(
         client,
@@ -3032,10 +3034,111 @@ async fn publish_phase_one_ordinary_bootstrap(
     Ok(())
 }
 
+/// Trees and blobs the server already holds because they are reachable from
+/// a head it reported for this push (the branch head and the repository's
+/// `main` head). A server head is published, and a published commit's whole
+/// closure is stored, so these need not be re-read, re-verified or re-sent.
+///
+/// Found by walking each outgoing snapshot alongside the server heads'
+/// snapshots path by path: unchanged subtrees are matched by hash and never
+/// opened, so the cost follows the changed directories, not the repository.
+/// Objects the walk can't prove (moved files, heads not stored locally) are
+/// simply not listed and go through the normal blob check.
+#[derive(Default)]
+struct ServerKnownObjects {
+    trees: std::collections::HashSet<Hash>,
+    blobs: std::collections::HashSet<Hash>,
+}
+
+impl ServerKnownObjects {
+    fn has_blob(&self, hash: &Hash) -> bool {
+        // The empty blob is always re-sent: a server may hold only a
+        // metadata row for it (see the blob-check retain below).
+        self.blobs.contains(hash) && *hash != Blob::empty_hash()
+    }
+}
+
+fn server_known_objects<'a>(
+    repo: &SqliteRepository,
+    outgoing_roots: impl IntoIterator<Item = &'a Hash>,
+    server_heads: &[&Hash],
+) -> Result<ServerKnownObjects> {
+    let mut known = ServerKnownObjects::default();
+    let mut base_roots = Vec::new();
+    for head in server_heads {
+        if let Some(commit) = repo.get_commit(head)? {
+            if commit.manifest_hash != oak_core::Tree::empty_hash() {
+                base_roots.push(commit.manifest_hash);
+            }
+        }
+    }
+    if base_roots.is_empty() {
+        return Ok(known);
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut stack: Vec<(Hash, Hash)> = Vec::new();
+    for root in outgoing_roots {
+        for base in &base_roots {
+            stack.push((root.clone(), base.clone()));
+        }
+    }
+    while let Some((new, base)) = stack.pop() {
+        if new == base {
+            known.trees.insert(base);
+            continue;
+        }
+        if !visited.insert((new.clone(), base.clone())) {
+            continue;
+        }
+        let (Some(new_tree), Some(base_tree)) = (repo.get_tree(&new)?, repo.get_tree(&base)?)
+        else {
+            continue;
+        };
+        let mut base_subtrees = std::collections::HashMap::new();
+        for entry in base_tree.entries {
+            match entry.kind {
+                oak_core::TreeEntryKind::Blob => {
+                    known.blobs.insert(entry.hash);
+                }
+                oak_core::TreeEntryKind::Tree => {
+                    known.trees.insert(entry.hash.clone());
+                    base_subtrees.insert(entry.name, entry.hash);
+                }
+            }
+        }
+        known.trees.insert(base);
+        for entry in new_tree.entries {
+            if entry.kind != oak_core::TreeEntryKind::Tree {
+                continue;
+            }
+            if let Some(base_child) = base_subtrees.get(&entry.name) {
+                stack.push((entry.hash, base_child.clone()));
+            }
+        }
+    }
+    Ok(known)
+}
+
 fn collect_planned_objects(
     repo: &SqliteRepository,
     commits: &[&oak_core::Commit],
 ) -> Result<PlannedObjects> {
+    collect_planned_objects_with_known(repo, commits, None)
+}
+
+/// [`collect_planned_objects`], counting every object as before but skipping
+/// the byte-level re-verification of blobs `known` says the server already
+/// holds: they will not be sent, so their local bytes can't affect the push.
+fn collect_planned_objects_with_known(
+    repo: &SqliteRepository,
+    commits: &[&oak_core::Commit],
+    known: Option<&ServerKnownObjects>,
+) -> Result<PlannedObjects> {
+    // Trees whose closure the server holds: the proven ones, plus every
+    // subtree reached through one of them.
+    let mut known_trees: std::collections::HashSet<Hash> =
+        known.map(|known| known.trees.clone()).unwrap_or_default();
+    let mut known_pending: Vec<Hash> = Vec::new();
     let mut tree_state: std::collections::HashMap<Hash, u8> = std::collections::HashMap::new();
     let mut seen_blobs = std::collections::HashSet::new();
     let mut missing_blobs = std::collections::HashSet::new();
@@ -3100,10 +3203,18 @@ fn collect_planned_objects(
                             )
                         })?;
                         if seen_blobs.insert(entry.hash.clone()) {
-                            match admit_local_blob_descriptor(repo, &entry.hash)? {
-                                Some(blob) => blobs.push(blob),
-                                None => {
-                                    missing_blobs.insert(entry.hash.clone());
+                            let server_has = entry.hash != Blob::empty_hash()
+                                && (known_trees.contains(&hash)
+                                    || known.is_some_and(|known| known.has_blob(&entry.hash)));
+                            if server_has {
+                                // Sized in one batch after the walk.
+                                known_pending.push(entry.hash.clone());
+                            } else {
+                                match admit_local_blob_descriptor(repo, &entry.hash)? {
+                                    Some(blob) => blobs.push(blob),
+                                    None => {
+                                        missing_blobs.insert(entry.hash.clone());
+                                    }
                                 }
                             }
                         }
@@ -3146,10 +3257,34 @@ fn collect_planned_objects(
         tree_metadata_bytes = tree_metadata_bytes
             .saturating_add(oak_core::protocol::staged_tree_metadata_bytes(&wire));
         tree_state.insert(hash.clone(), 1);
+        let tree_known = known_trees.contains(&hash);
         stack.push((hash, true));
         for entry in tree.entries.into_iter().rev() {
             if entry.kind == oak_core::TreeEntryKind::Tree {
+                if tree_known {
+                    known_trees.insert(entry.hash.clone());
+                }
                 stack.push((entry.hash, false));
+            }
+        }
+    }
+    let pending_refs: Vec<&Hash> = known_pending.iter().collect();
+    let mut server_has_blobs = std::collections::HashSet::new();
+    for (hash, descriptor) in known_pending
+        .iter()
+        .zip(repo.blob_descriptors(&pending_refs)?)
+    {
+        match descriptor {
+            Some((size, chunk_refs)) => {
+                server_has_blobs.insert(hash.clone());
+                blobs.push(PlannedBlob {
+                    hash: hash.clone(),
+                    size,
+                    chunk_refs,
+                });
+            }
+            None => {
+                missing_blobs.insert(hash.clone());
             }
         }
     }
@@ -3167,6 +3302,7 @@ fn collect_planned_objects(
         direct_tree_entries,
         tree_metadata_bytes,
         expanded_path_bytes,
+        server_has_blobs,
     })
 }
 
@@ -4966,10 +5102,23 @@ async fn push_async_with_endpoint_outcome(
     // Any outgoing branch can exceed one safe publication envelope. Admit
     // its exact suffix once, then use an isolated staged session rather than
     // exposing a partial feature/main head or relying on timestamp slices.
+    let server_heads: Vec<&Hash> = [remote_head.as_ref(), repo_head.as_ref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let server_known = if branch_name.is_some() && !commits.is_empty() {
+        server_known_objects(
+            repo,
+            commits.iter().map(|commit| &commit.manifest_hash),
+            &server_heads,
+        )?
+    } else {
+        ServerKnownObjects::default()
+    };
     if preplanned_control.is_none() && !commits.is_empty() {
         if let Some(name) = branch_name {
             let refs: Vec<&oak_core::Commit> = commits.iter().collect();
-            let objects = collect_planned_objects(repo, &refs)?;
+            let objects = collect_planned_objects_with_known(repo, &refs, Some(&server_known))?;
             let branch = repo
                 .get_branch(name)?
                 .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
@@ -5141,6 +5290,7 @@ async fn push_async_with_endpoint_outcome(
         }
         while let Some(tree_hash) = tree_stack.pop() {
             if tree_hash == oak_core::Tree::empty_hash()
+                || server_known.trees.contains(&tree_hash)
                 || !seen_trees.insert(tree_hash.to_string())
             {
                 continue;
@@ -5154,6 +5304,7 @@ async fn push_async_with_endpoint_outcome(
             for entry in tree.entries {
                 match entry.kind {
                     oak_core::TreeEntryKind::Tree => tree_stack.push(entry.hash),
+                    oak_core::TreeEntryKind::Blob if server_known.has_blob(&entry.hash) => {}
                     oak_core::TreeEntryKind::Blob if seen_blobs.insert(entry.hash.clone()) => {
                         if let Some(blob) = repo.get_blob(&entry.hash)? {
                             admit_local_blob(&blob, &entry.hash)?;

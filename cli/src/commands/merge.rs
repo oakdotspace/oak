@@ -959,6 +959,9 @@ fn missing_blobs_in_manifest(
     // design, not a torn snapshot — don't fail HEAD/status/merge resolution
     // over them. (A content merge that actually needs such a blob still fails
     // at its own read, which is correct: you can't merge what you can't read.)
+    if repo.get_metadata(MetadataKey::HydratedTree)?.as_deref() == Some(manifest.hash.as_str()) {
+        return Ok(Vec::new());
+    }
     let restricted = super::restricted::load_restricted_blobs(repo);
     let known_lost = super::known_loss::load_known_lost_blobs(repo);
     // The empty blob is reconstructible from its hash, so a snapshot missing
@@ -967,19 +970,29 @@ fn missing_blobs_in_manifest(
     // with `IncompleteBlobData`, which is what left users unable to commit
     // even after recreating the empty file by hand.
     oak_core::ensure_empty_blobs_in_manifest(repo, manifest)?;
-    let mut missing_blobs = Vec::new();
-    for entry in &manifest.entries {
-        if cone.is_some_and(|cone| !cone.covers(&entry.path))
-            || restricted.contains(entry.blob_hash.as_str())
-            || known_lost.contains(entry.blob_hash.as_str())
-        {
-            continue;
-        }
-        if repo.get_blob(&entry.blob_hash)?.is_none() {
-            missing_blobs.push(entry.blob_hash.clone());
-        }
+    let candidates: Vec<&Hash> = manifest
+        .entries
+        .iter()
+        .filter(|entry| {
+            !(cone.is_some_and(|cone| !cone.covers(&entry.path))
+                || restricted.contains(entry.blob_hash.as_str())
+                || known_lost.contains(entry.blob_hash.as_str()))
+        })
+        .map(|entry| &entry.blob_hash)
+        .collect();
+    let checked_every_entry = candidates.len() == manifest.entries.len();
+    let present = repo.has_blobs(&candidates)?;
+    let missing: Vec<Hash> = candidates
+        .into_iter()
+        .zip(present)
+        .filter(|(_, present)| !present)
+        .map(|(hash, _)| hash.clone())
+        .collect();
+    if missing.is_empty() && checked_every_entry {
+        // Best effort: a read-only connection just checks again next time.
+        let _ = repo.set_metadata(MetadataKey::HydratedTree, manifest.hash.as_str());
     }
-    Ok(missing_blobs)
+    Ok(missing)
 }
 
 #[allow(dead_code)] // retained local-ref wrapper for callers outside remote analysis

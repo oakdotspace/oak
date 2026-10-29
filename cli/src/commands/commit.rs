@@ -2095,15 +2095,30 @@ fn compute_changes_inner(
         None => repo.get_head()?,
     };
 
-    // Get old manifest for comparison
-    let old_manifest = manifest_for_head_or_empty(
-        repo,
-        head.as_ref(),
-        branch_name.as_deref().unwrap_or("HEAD"),
-    )?;
-
-    let (changes, ephemeral_blobs) =
-        scan_changes_vs_manifest(repo, work_tree, &old_manifest, store_misses)?;
+    // Loading HEAD's manifest (tree reads from the store) and walking the
+    // working tree (filesystem stats) don't depend on each other, so overlap
+    // them. A manifest error still wins over a scan error, as when the two ran
+    // in sequence.
+    let policy = if store_misses {
+        ScanPolicy::commit()
+    } else {
+        ScanPolicy::status()
+    };
+    let (old_manifest, scan) = rayon::join(
+        || {
+            manifest_for_head_or_empty(
+                repo,
+                head.as_ref(),
+                branch_name.as_deref().unwrap_or("HEAD"),
+            )
+        },
+        || -> Result<WorkingDirScan> {
+            let ignore = IgnorePatterns::new(work_tree)?;
+            scan_working_dir_inner(work_tree, work_tree, repo, &ignore, policy, None, None)
+        },
+    );
+    let old_manifest = old_manifest?;
+    let (changes, ephemeral_blobs) = changes_vs_manifest(repo, scan?, &old_manifest)?;
     Ok((changes, head, branch_name, ephemeral_blobs))
 }
 
@@ -2195,16 +2210,26 @@ fn changes_vs_manifest(
     let cone = oak_core::SparseCone::from_metadata(
         repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
     );
-    let comparison_old = manifest_in_cone(old_manifest, cone.as_ref());
-    let comparison_scan = Manifest::new(
-        scan.entries
-            .iter()
-            .filter(|entry| cone.as_ref().is_none_or(|cone| cone.covers(&entry.path)))
-            .cloned()
-            .collect(),
-    );
-    let mut changes = comparison_old.diff_entries_with_content_renames(
-        &comparison_scan.entries,
+    // Without a sparse cone both sides are compared whole. The diff only
+    // reads entries (any order), so don't copy, sort and re-hash either tree
+    // into a fresh `Manifest` just to compare it.
+    let comparison_old;
+    let comparison_scan: Vec<ManifestEntry>;
+    let (old_side, new_side): (&Manifest, &[ManifestEntry]) = match cone.as_ref() {
+        None => (old_manifest, &scan.entries),
+        Some(cone) => {
+            comparison_old = manifest_in_cone(old_manifest, Some(cone));
+            comparison_scan = scan
+                .entries
+                .iter()
+                .filter(|entry| cone.covers(&entry.path))
+                .cloned()
+                .collect();
+            (&comparison_old, &comparison_scan)
+        }
+    };
+    let mut changes = old_side.diff_entries_with_content_renames(
+        new_side,
         |h| {
             // The loader only runs during the content-similarity pass, so this
             // flips the spinner message exactly when rename scanning starts.

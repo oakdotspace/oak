@@ -860,16 +860,56 @@ pub struct ValidatedStagedClosure {
 #[allow(clippy::too_many_arguments)]
 pub fn validate_staged_closure<FC, FT, FB, FH>(
     req: &StagedPushRequest,
-    mut commit_exists: FC,
-    mut get_tree: FT,
-    mut verify_blob: FB,
-    mut get_chunk: FH,
+    commit_exists: FC,
+    get_tree: FT,
+    verify_blob: FB,
+    get_chunk: FH,
 ) -> Result<ValidatedStagedClosure, String>
 where
     FC: FnMut(&Hash) -> Result<bool, String>,
     FT: FnMut(&Hash) -> Result<Option<Tree>, String>,
     FB: FnMut(&Hash) -> Result<bool, String>,
     FH: FnMut(&Hash) -> Result<Option<Vec<u8>>, String>,
+{
+    validate_staged_closure_over_admitted(
+        req,
+        commit_exists,
+        get_tree,
+        verify_blob,
+        get_chunk,
+        |_| false,
+        |_| false,
+    )
+}
+
+/// [`validate_staged_closure`] for a server that keeps the set of objects it
+/// already admitted. `tree_admitted(hash)` must hold only for a tree whose
+/// whole closure (subtrees, blobs, chunks) was validated and stored when it
+/// was admitted; the walk then stops there instead of re-reading and
+/// re-hashing every blob under it, which made each push cost O(repository).
+/// Incoming copies of admitted trees and of admitted blobs
+/// (`blob_admitted`) are accepted as redundant rather than as unreachable
+/// orphans, since the walk no longer descends to them.
+///
+/// `resolved_tree_entries` then counts only the entries of trees actually
+/// walked, so it is no longer the size of the full snapshot.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_staged_closure_over_admitted<FC, FT, FB, FH, FA, FBA>(
+    req: &StagedPushRequest,
+    mut commit_exists: FC,
+    mut get_tree: FT,
+    mut verify_blob: FB,
+    mut get_chunk: FH,
+    mut tree_admitted: FA,
+    mut blob_admitted: FBA,
+) -> Result<ValidatedStagedClosure, String>
+where
+    FC: FnMut(&Hash) -> Result<bool, String>,
+    FT: FnMut(&Hash) -> Result<Option<Tree>, String>,
+    FB: FnMut(&Hash) -> Result<bool, String>,
+    FH: FnMut(&Hash) -> Result<Option<Vec<u8>>, String>,
+    FA: FnMut(&Hash) -> bool,
+    FBA: FnMut(&Hash) -> bool,
 {
     validate_stage_id(&req.stage_id)?;
     if req.finalize {
@@ -1029,6 +1069,9 @@ where
         if hash == Tree::empty_hash() || !reached_trees.insert(hash.clone()) {
             continue;
         }
+        if tree_admitted(&hash) {
+            continue;
+        }
         let tree = match incoming_trees.get(&hash) {
             Some(tree) => tree.clone(),
             None => get_tree(&hash)?.ok_or_else(|| format!("missing reachable tree {hash}"))?,
@@ -1052,7 +1095,7 @@ where
     }
     if let Some(extra) = incoming_trees
         .keys()
-        .find(|hash| !reached_trees.contains(*hash))
+        .find(|hash| !reached_trees.contains(*hash) && !tree_admitted(hash))
     {
         return Err(format!(
             "incoming tree {extra} is not reachable from a commit"
@@ -1060,7 +1103,7 @@ where
     }
     if let Some(extra) = incoming_blobs
         .keys()
-        .find(|hash| !object_only && !reached_blobs.contains(*hash))
+        .find(|hash| !object_only && !reached_blobs.contains(*hash) && !blob_admitted(hash))
     {
         return Err(format!(
             "incoming blob {extra} is not reachable from a commit"
@@ -1645,6 +1688,97 @@ mod tests {
         )
         .unwrap();
         commit_to_wire(&commit)
+    }
+
+    #[test]
+    fn validation_over_admitted_trees_skips_their_closure_and_accepts_redundant_copies() {
+        let published_blob = b"published\n".to_vec();
+        let new_blob = b"new\n".to_vec();
+        let entry = |path: &str, content: &[u8]| crate::ManifestEntry {
+            path: path.to_string(),
+            blob_hash: hash_bytes(content),
+            mode: FileMode::Regular,
+        };
+        let built = crate::build_tree(&[
+            entry("new.txt", &new_blob),
+            entry("sub/old.txt", &published_blob),
+        ])
+        .unwrap();
+        let sub = built
+            .trees
+            .iter()
+            .find(|tree| tree.hash != built.root_hash)
+            .unwrap()
+            .clone();
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-06-24T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let commit = Commit::with_timestamp(
+            "feature".to_string(),
+            None,
+            None,
+            built.root_hash.clone(),
+            "tester".to_string(),
+            None,
+            Vec::new(),
+            timestamp,
+        )
+        .unwrap();
+        let req = StagedPushRequest {
+            stage_id: "ordinary_push_validation".to_string(),
+            expected_branch_head: None,
+            branch: BranchPushData {
+                name: "feature".to_string(),
+                description: None,
+                parent_branch: Some("main".to_string()),
+                status: "open".to_string(),
+                created_at: "2026-06-24T00:00:00Z".to_string(),
+                close_reason: None,
+            },
+            finalize: false,
+            force: false,
+            target_head: None,
+            commits: vec![commit_to_wire(&commit)],
+            // A redundant copy of the already-admitted `sub` tree, as a client
+            // that can't prune its upload would send.
+            trees: built.trees.iter().map(tree_to_wire).collect(),
+            blobs: vec![BlobData {
+                hash: hash_bytes(&new_blob).to_string(),
+                size: new_blob.len() as u64,
+                content: new_blob.clone(),
+                chunks: Vec::new(),
+                mapping_proof_token: None,
+            }],
+        };
+
+        let admitted = validate_staged_closure_over_admitted(
+            &req,
+            |_| Ok(false),
+            |hash| Ok((hash == &sub.hash).then(|| sub.clone())),
+            |hash| panic!("blob {hash} under an admitted tree must not be re-verified"),
+            |_| Ok(None),
+            |hash| hash == &sub.hash,
+            |hash| hash == &hash_bytes(&published_blob),
+        )
+        .expect("a closure ending in admitted trees is complete");
+        assert_eq!(admitted.trees.len(), 2);
+        assert_eq!(admitted.blobs.len(), 1);
+
+        // Without the admitted-tree hint the walk descends and must verify
+        // the stored blob, as before.
+        let mut verified = Vec::new();
+        validate_staged_closure(
+            &req,
+            |_| Ok(false),
+            |hash| Ok((hash == &sub.hash).then(|| sub.clone())),
+            |hash| {
+                verified.push(hash.clone());
+                Ok(true)
+            },
+            |_| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(verified, vec![hash_bytes(&published_blob)]);
     }
 
     #[test]

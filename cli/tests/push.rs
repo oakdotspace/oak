@@ -831,7 +831,10 @@ async fn ordinary_sparse_one_file_push_does_not_spend_live_verification_quota() 
             "ordinary_bootstrap_protocol": "headless_preload_v1",
             "content_receipt_enforcement_required": false
         })))
-        .expect(1)
+        // The base blobs absent from this sparse checkout are reachable from
+        // the head the server reported, so push never needs to prove their
+        // remote ownership (or negotiate how to) at all.
+        .expect(0)
         .mount(&server)
         .await;
     let live_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -904,6 +907,22 @@ async fn ordinary_sparse_one_file_push_does_not_spend_live_verification_quota() 
     assert!(check_bodies
         .iter()
         .all(|body| body["verify_content"].as_bool() != Some(true)));
+    // Only the delta travels: none of the 200 base blobs is checked or sent.
+    assert!(check_bodies
+        .iter()
+        .all(|body| body["hashes"].as_array().unwrap().len() <= 1));
+    let push_body: serde_json::Value = requests
+        .iter()
+        .find(|request| request.url.path() == "/api/oak/oak/push")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .unwrap();
+    let pushed_blobs: Vec<&str> = push_body["blobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|blob| blob["hash"].as_str().unwrap())
+        .collect();
+    assert_eq!(pushed_blobs, vec![new_blob.as_str()]);
 }
 
 #[tokio::test(flavor = "current_thread")]

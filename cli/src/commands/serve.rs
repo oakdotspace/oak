@@ -41,7 +41,7 @@ use std::sync::Arc;
 use axum::{
     body::Bytes,
     extract::{Path as AxPath, Query, Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -77,14 +77,19 @@ struct ServeState {
     /// then move them; serializing them per repo keeps a merge from landing
     /// on a branch head a concurrent push just replaced.
     writers: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>>,
+    /// Per-process key for the chunk-fetch capabilities `chunks/download`
+    /// hands out (see [`chunk_fetch_capability`]).
+    chunk_link_key: Arc<[u8; 32]>,
 }
 
 impl ServeState {
     fn new(root: PathBuf, token: Option<String>) -> Self {
+        let seed = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         Self {
             root,
             token: token.map(Arc::new),
             writers: Arc::default(),
+            chunk_link_key: Arc::new(*blake3::hash(seed.as_bytes()).as_bytes()),
         }
     }
 
@@ -2387,7 +2392,11 @@ async fn push(
                 trees: req.trees.clone(),
             };
             let published = published_object_closure(&repo)?;
-            let admitted = validate_staged_closure(
+            // A published tree's closure was validated when it was admitted
+            // (pushes record only fully validated objects; merges publish
+            // trees over already-published blobs), so stop the walk there
+            // rather than re-hashing every blob of the snapshot per push.
+            let admitted = oak_core::protocol::validate_staged_closure_over_admitted(
                 &audit,
                 |hash| Ok(published.commits.contains(hash.as_str())),
                 |hash| {
@@ -2405,6 +2414,8 @@ async fn push(
                     }
                 },
                 |hash| repo.get_chunk(hash).map_err(|error| error.to_string()),
+                |hash| published.trees.contains(hash.as_str()),
+                |hash| published.blobs.contains(hash.as_str()),
             )
             .map_err(ServeError::bad_request)?;
             if admitted
@@ -4320,14 +4331,69 @@ async fn upload_chunk_batch(
     .await
 }
 
-/// `POST /api/{owner}/{name}/chunks/download` — inline chunk content (no R2, so
-/// never a presigned URL). Missing hashes are silently omitted.
+/// How long a chunk-fetch capability from `chunks/download` stays valid.
+const CHUNK_FETCH_CAPABILITY_SECS: i64 = 60 * 60;
+
+/// A capability for `chunks/fetch` on one repository until `expires`:
+/// `<expires>.<keyed BLAKE3 of owner/name and expiry>`. Clients present it in
+/// the URL (`?t=`), without their API credential, as they do for the hosted
+/// chunk CDN; it grants only reads of published chunks of that repository.
+fn chunk_fetch_capability(key: &[u8; 32], owner: &str, name: &str, expires: i64) -> String {
+    let mac = blake3::keyed_hash(key, format!("{owner}/{name}\n{expires}").as_bytes());
+    format!("{expires}.{}", mac.to_hex())
+}
+
+fn check_chunk_fetch_capability(
+    key: &[u8; 32],
+    owner: &str,
+    name: &str,
+    token: &str,
+) -> std::result::Result<(), ServeError> {
+    let denied = || ServeError::new(StatusCode::UNAUTHORIZED, "invalid chunk fetch capability");
+    let expires: i64 = token
+        .split_once('.')
+        .and_then(|(expires, _)| expires.parse().ok())
+        .ok_or_else(denied)?;
+    if expires < chrono::Utc::now().timestamp()
+        || !constant_time_eq(token, &chunk_fetch_capability(key, owner, name, expires))
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+/// The origin clients reached this server at, for the absolute chunk-fetch
+/// URLs. `None` (inline content instead) when the request names no host.
+fn request_origin(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get("host")?.to_str().ok()?;
+    if host.is_empty() || host.contains(['/', ' ', '?', '#']) {
+        return None;
+    }
+    let scheme = match headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("https") => "https",
+        _ => "http",
+    };
+    Some(format!("{scheme}://{host}"))
+}
+
+/// `POST /api/{owner}/{name}/chunks/download` — where to get each chunk. A
+/// client speaking the bounded batch protocol gets binary fetch URLs: a
+/// `batch_url` for small chunks and a per-chunk URL for the rest (and as the
+/// batch fallback). Inline content is JSON — one number per byte — which made
+/// serializing and parsing it the whole cost of a clone. Older clients keep
+/// inline content. Missing hashes are silently omitted.
 async fn download_chunks(
     State(state): State<ServeState>,
     AxPath((owner, name)): AxPath<(String, String)>,
+    headers: HeaderMap,
     Json(req): Json<ChunkDownloadRequest>,
 ) -> std::result::Result<Json<ChunkDownloadResponse>, ServeError> {
     let root = state.root.clone();
+    let key = state.chunk_link_key.clone();
+    let origin = request_origin(&headers);
     blocking(move || {
         let repo = open_existing(&root, &owner, &name)?;
         let published = published_object_closure(&repo)?;
@@ -4341,6 +4407,15 @@ async fn download_chunks(
                 "chunk download exceeds 10000-hash cap",
             ));
         }
+        let base_token = chunk_fetch_capability(
+            &key,
+            &owner,
+            &name,
+            chrono::Utc::now().timestamp() + CHUNK_FETCH_CAPABILITY_SECS,
+        );
+        let linked = origin
+            .filter(|_| bounded)
+            .map(|origin| format!("{origin}/api/{owner}/{name}/chunks/fetch"));
         let mut unique = HashSet::with_capacity(req.hashes.len());
         let mut chunks = Vec::new();
         for h in &req.hashes {
@@ -4352,6 +4427,17 @@ async fn download_chunks(
                 ));
             }
             if published.chunks.contains(hash.as_str()) {
+                if let Some(base) = linked.as_ref() {
+                    if !repo.has_chunk(&hash)? {
+                        continue;
+                    }
+                    chunks.push(ChunkDownloadInfo {
+                        hash: h.clone(),
+                        download_url: Some(format!("{base}/{h}?t={}", base_token)),
+                        content: None,
+                    });
+                    continue;
+                }
                 let Some(content) = repo.get_chunk(&hash)? else {
                     continue;
                 };
@@ -4362,14 +4448,92 @@ async fn download_chunks(
                 });
             }
         }
-        // `oak serve` has no chunk CDN — clients use the inline content above.
         Ok(Json(ChunkDownloadResponse {
+            batch_url: linked.as_ref().map(|base| format!("{base}?t={base_token}")),
             chunks,
-            batch_url: None,
             restricted: Vec::new(),
         }))
     })
     .await
+}
+
+#[derive(Deserialize)]
+struct ChunkFetchQuery {
+    t: String,
+}
+
+#[derive(Deserialize)]
+struct ChunkFetchBatchRequest {
+    hashes: Vec<String>,
+}
+
+/// `POST /api/{owner}/{name}/chunks/fetch?t=` — the published chunks among
+/// `hashes`, length-framed (`u32` BE hash length, hash, `u32` BE data length,
+/// data; the format of the hosted batch endpoint). Unknown or unpublished
+/// hashes are omitted, and the client fetches those one at a time.
+async fn fetch_chunk_batch(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+    Query(query): Query<ChunkFetchQuery>,
+    Json(req): Json<ChunkFetchBatchRequest>,
+) -> std::result::Result<Response, ServeError> {
+    check_chunk_fetch_capability(&state.chunk_link_key, &owner, &name, &query.t)?;
+    if req.hashes.len() > oak_core::protocol::CHUNK_BATCH_MAX_HASHES {
+        return Err(ServeError::bad_request(
+            "chunk fetch exceeds 10000-hash cap",
+        ));
+    }
+    let root = state.root.clone();
+    let body = blocking(move || {
+        let repo = open_existing(&root, &owner, &name)?;
+        let published = published_object_closure(&repo)?;
+        let mut body = Vec::new();
+        for h in &req.hashes {
+            let hash =
+                Hash::from_hex(h).map_err(|error| ServeError::bad_request(error.to_string()))?;
+            if !published.chunks.contains(hash.as_str()) {
+                continue;
+            }
+            let Some(content) = repo.get_chunk(&hash)? else {
+                continue;
+            };
+            let frame_len = |len: usize| {
+                u32::try_from(len).map_err(|_| ServeError::bad_request("chunk too large to frame"))
+            };
+            body.extend_from_slice(&frame_len(h.len())?.to_be_bytes());
+            body.extend_from_slice(h.as_bytes());
+            body.extend_from_slice(&frame_len(content.len())?.to_be_bytes());
+            body.extend_from_slice(&content);
+        }
+        Ok::<_, ServeError>(body)
+    })
+    .await?;
+    Ok(([("content-type", "application/octet-stream")], body).into_response())
+}
+
+/// `GET /api/{owner}/{name}/chunks/fetch/{hash}?t=` — one published chunk's
+/// raw bytes.
+async fn fetch_chunk(
+    State(state): State<ServeState>,
+    AxPath((owner, name, hash)): AxPath<(String, String, String)>,
+    Query(query): Query<ChunkFetchQuery>,
+) -> std::result::Result<Response, ServeError> {
+    check_chunk_fetch_capability(&state.chunk_link_key, &owner, &name, &query.t)?;
+    let hash = Hash::from_hex(&hash).map_err(|error| ServeError::bad_request(error.to_string()))?;
+    let root = state.root.clone();
+    let content = blocking(move || {
+        let repo = open_existing(&root, &owner, &name)?;
+        let published = published_object_closure(&repo)?;
+        let content = published
+            .chunks
+            .contains(hash.as_str())
+            .then(|| repo.get_chunk(&hash))
+            .transpose()?
+            .flatten();
+        content.ok_or_else(|| ServeError::new(StatusCode::NOT_FOUND, "chunk not found"))
+    })
+    .await?;
+    Ok(([("content-type", "application/octet-stream")], content).into_response())
 }
 
 /// `POST /api/{owner}/{name}/chunks/uploaded` — a no-op here. On the hosted
@@ -4845,6 +5009,13 @@ fn build_router(state: ServeState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
         .layer(middleware::from_fn_with_state(state.clone(), require_token))
+        // Authorized by the capability in their URL instead of the bearer
+        // token, like the hosted chunk CDN they stand in for.
+        .route(
+            "/api/{owner}/{name}/chunks/fetch",
+            post(fetch_chunk_batch).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .route("/api/{owner}/{name}/chunks/fetch/{hash}", get(fetch_chunk))
         // Allow large blob/chunk uploads (default axum limit is 2 MB).
         .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024))
         .with_state(state)
@@ -7466,6 +7637,98 @@ mod tests {
         drop(connection);
         let cached = published_object_closure(&repo).unwrap();
         assert!(cached.commits.contains(commit.hash.as_str()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bounded_chunk_download_links_binary_fetches_scoped_by_capability() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let repo = open_for_write(&root, "oak", "oak").unwrap();
+        let content = b"published chunk bytes".to_vec();
+        let hash = hash_bytes(&content);
+        repo.store_chunk(&hash, &content).unwrap();
+        let unpublished = b"not published".to_vec();
+        let unpublished_hash = hash_bytes(&unpublished);
+        repo.store_chunk(&unpublished_hash, &unpublished).unwrap();
+        let mut closure = PublishedObjectClosure {
+            chunk_closure_complete: true,
+            ..PublishedObjectClosure::default()
+        };
+        closure.chunks.insert(hash.to_string());
+        store_published_object_closure(&repo, &closure).unwrap();
+        let base = spawn_server(root).await;
+
+        let linked: ChunkDownloadResponse = test_client()
+            .post(format!("{base}/api/oak/oak/chunks/download"))
+            .json(&ChunkDownloadRequest {
+                hashes: vec![hash.to_string(), unpublished_hash.to_string()],
+                chunk_batch_protocol: Some(oak_core::protocol::CHUNK_BATCH_PROTOCOL.to_string()),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(linked.chunks.len(), 1);
+        assert!(linked.chunks[0].content.is_none());
+        let batch_url = linked.batch_url.expect("bounded clients get a batch URL");
+        let chunk_url = linked.chunks[0].download_url.clone().unwrap();
+
+        // The batch frames only published chunks, in the hosted format.
+        let body = test_client()
+            .post(&batch_url)
+            .json(&serde_json::json!({
+                "hashes": [hash.to_string(), unpublished_hash.to_string()]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::commands::pull::decode_chunk_batch(&body).unwrap(),
+            vec![(hash.to_string(), content.clone())]
+        );
+        let single = test_client().get(&chunk_url).send().await.unwrap();
+        assert_eq!(single.status(), StatusCode::OK);
+        assert_eq!(single.bytes().await.unwrap().to_vec(), content);
+
+        // The capability is bound to its repository and can't be forged.
+        let (_, token) = batch_url.split_once("?t=").unwrap();
+        let forged = format!("{}.{}", token.split_once('.').unwrap().0, "0".repeat(64));
+        for url in [
+            format!("{base}/api/oak/oak/chunks/fetch?t={forged}"),
+            format!("{base}/api/oak/other/chunks/fetch?t={token}"),
+        ] {
+            let response = test_client()
+                .post(&url)
+                .json(&serde_json::json!({ "hashes": [hash.to_string()] }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Clients that predate the bounded protocol keep inline content.
+        let inline: ChunkDownloadResponse = test_client()
+            .post(format!("{base}/api/oak/oak/chunks/download"))
+            .json(&ChunkDownloadRequest {
+                hashes: vec![hash.to_string()],
+                chunk_batch_protocol: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(inline.batch_url.is_none());
+        assert_eq!(
+            inline.chunks[0].content.as_deref(),
+            Some(content.as_slice())
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
