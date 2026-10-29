@@ -225,6 +225,74 @@ pub fn validate_tree_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `component` names the metadata directory `dir` (`.oak` or `.git`)
+/// on some filesystem a working tree can live on. Case-insensitive, and
+/// ignoring the trailing dots and spaces Windows strips, because `.OAK` and
+/// `.oak.` open the same directory on default macOS and Windows volumes.
+pub fn is_metadata_dir_component(component: &str, dir: &str) -> bool {
+    component
+        .trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(dir)
+}
+
+/// Why a manifest path must not be written into a working tree, or `None`
+/// when it's safe. Trees arrive from servers and other users, so this is the
+/// boundary between repository content and the machine it's checked out on:
+///
+/// - Nothing may land inside `.oak/` except the tracked files Oak defines
+///   (`.oak/attributes`, `.oak/PERMISSIONS`, `.oak/workflows/**`). The rest of
+///   that directory is the local database, in-progress markers, and
+///   executable hooks, so a tree that could write `.oak/hooks/pre-commit`
+///   would run code on the next `oak commit`.
+/// - No component may be `.git` (git refuses these too) or a nested `.oak`,
+///   which would also change which repository a subdirectory resolves to.
+/// - On Windows, `\` and `:` would be path separators or drive prefixes.
+pub fn worktree_path_problem(path: &str) -> Option<String> {
+    let components: Vec<&str> = path.split('/').collect();
+    for (index, component) in components.iter().enumerate() {
+        if let Some(problem) = entry_name_problem(component) {
+            return Some(problem.to_string());
+        }
+        if cfg!(windows)
+            && (component.contains('\\')
+                || component.contains(':')
+                || component.ends_with('.')
+                || component.ends_with(' '))
+        {
+            return Some(
+                "'\\', ':', or a trailing '.' or space in a path component is unsafe on Windows"
+                    .to_string(),
+            );
+        }
+        if is_metadata_dir_component(component, ".git") {
+            return Some("'.git' path component is reserved".to_string());
+        }
+        if is_metadata_dir_component(component, ".oak") {
+            let tracked = index == 0
+                && *component == ".oak"
+                && (crate::ignore::TRACKED_OAK_FILES.contains(&path)
+                    || (components.len() > 2 && components[1] == "workflows"));
+            if !tracked {
+                return Some(
+                    "only .oak/attributes, .oak/PERMISSIONS, and .oak/workflows/ may be tracked inside .oak"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// [`worktree_path_problem`] as an error.
+pub fn validate_worktree_path(path: &str) -> Result<()> {
+    match worktree_path_problem(path) {
+        Some(problem) => Err(OakError::InvalidPath(format!(
+            "refusing to write {path:?} into the working tree: {problem}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn mode_string(kind: TreeEntryKind, mode: FileMode) -> &'static str {
     match (kind, mode) {
         (TreeEntryKind::Tree, _) => "tree",
@@ -1676,6 +1744,43 @@ mod tests {
             assert!(
                 Tree::from_canonical_bytes(hash_string("k"), good.as_bytes()).is_ok(),
                 "should accept {good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_path_allows_tracked_oak_files_only() {
+        for good in [
+            "src/main.rs",
+            ".oak/attributes",
+            ".oak/PERMISSIONS",
+            ".oak/workflows/ci.yml",
+            ".oakignore",
+            "docs/.oak-notes",
+            ".github/workflows/ci.yml",
+        ] {
+            assert!(
+                worktree_path_problem(good).is_none(),
+                "should accept {good:?}"
+            );
+        }
+        for bad in [
+            ".oak/hooks/pre-commit",
+            ".oak/oak.db",
+            ".oak/workflows",
+            ".OAK/hooks/pre-commit",
+            ".Oak/attributes",
+            ".oak./hooks/pre-commit",
+            "sub/.oak/oak.db",
+            ".oak/workflows/.oak/x",
+            ".git/config",
+            ".GIT/config",
+            "vendor/.git/hooks/post-checkout",
+            "a/../b",
+        ] {
+            assert!(
+                worktree_path_problem(bad).is_some(),
+                "should reject {bad:?}"
             );
         }
     }

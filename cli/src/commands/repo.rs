@@ -2131,11 +2131,13 @@ fn write_working_directory(
     }
 
     for entry in &entries_to_write {
+        oak_core::validate_worktree_path(&entry.path)?;
+    }
+
+    for entry in &entries_to_write {
         let write_path = repo_dir.join(&entry.path);
 
-        if let Some(parent) = write_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        crate::materialize::create_parent_dirs(repo_dir, &entry.path)?;
 
         // Fail loudly when a manifest entry's blob isn't locally available:
         // a silent skip leaves the working tree with missing files and

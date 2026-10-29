@@ -720,10 +720,13 @@ export class Repository implements vscode.Disposable, vscode.QuickDiffProvider {
 
   async switchBranch(name: string, opts: { detach?: boolean } = {}): Promise<void> {
     this.markRemoteChanged();
-    const args = ['switch', name];
+    // Options first, then `--`: branch names come from the server, and one
+    // starting with `-` must not be parsed as a flag.
+    const args = ['switch'];
     if (opts.detach) {
       args.push('--detach');
     }
+    args.push('--', name);
     await this.run(`Switching to ${name}`, (token) => this.exec(args, { cancel: token }), {
       notification: true,
       title: `Oak: switching to ${opts.detach ? shortHash(name) : name}`,
@@ -745,17 +748,18 @@ export class Repository implements vscode.Disposable, vscode.QuickDiffProvider {
   }
 
   async renameBranch(oldName: string, newName: string): Promise<void> {
-    await this.run('Renaming branch', () => this.exec(['branch', 'rename', oldName, newName]));
+    await this.run('Renaming branch', () => this.exec(['branch', 'rename', '--', oldName, newName]));
   }
 
   async closeBranch(name: string, opts: { remote?: boolean; reason?: string } = {}): Promise<void> {
-    const args = ['close', name];
+    const args = ['close'];
     if (opts.remote) {
       args.push('--remote');
     }
     if (opts.reason) {
       args.push('--reason', opts.reason);
     }
+    args.push('--', name);
     await this.run('Closing branch', () => this.exec(args), { notification: true, title: `Oak: closing ${name}` });
   }
 

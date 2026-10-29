@@ -522,6 +522,7 @@ pub fn clone(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
             "`git clone` failed with status {status}"
         )));
     }
+    super::git_clone::remove_untrusted_oak_entries(&full_dest)?;
     output::success(&format!(
         "Cloned into {} (git-backed: oak commands read and write its .git directly)",
         full_dest.display()

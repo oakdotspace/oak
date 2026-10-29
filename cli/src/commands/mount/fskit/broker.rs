@@ -146,11 +146,26 @@ fn forward(socket: &str, frame: &[u8]) -> Vec<u8> {
     // path comes from a sandboxed extension, so don't let it point us anywhere.
     let allowed_root = dirs::home_dir().map(|h| h.join(".oak").join("mounts"));
     let path = std::path::Path::new(socket);
-    let under_oak = allowed_root
-        .as_deref()
-        .zip(path.parent().and_then(|p| p.parent()))
-        .map(|(root, grandparent)| grandparent == root)
-        .unwrap_or(false);
+    // The check below is lexical, so refuse `..` / `.` components outright
+    // (`~/.oak/mounts/../fskit.sock` would otherwise pass it), and a mount
+    // directory that is itself a symlink out of the tree.
+    let plain_components = path.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::RootDir | std::path::Component::Normal(_)
+        )
+    });
+    let mount_dir_is_real = path
+        .parent()
+        .and_then(|dir| std::fs::symlink_metadata(dir).ok())
+        .is_some_and(|md| md.is_dir());
+    let under_oak = plain_components
+        && mount_dir_is_real
+        && allowed_root
+            .as_deref()
+            .zip(path.parent().and_then(|p| p.parent()))
+            .map(|(root, grandparent)| grandparent == root)
+            .unwrap_or(false);
     if !under_oak || path.file_name().and_then(|f| f.to_str()) != Some("fskit.sock") {
         tracing::warn!(
             socket,

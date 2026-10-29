@@ -99,6 +99,15 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     if crate::commands::init::oak_dir_holds_repository(&oak_dir) {
         return Err(OakError::RepoAlreadyExists);
     }
+    // Importing would also carry such entries into Oak history, where every
+    // later checkout refuses them, so refuse the repository outright.
+    let untrusted = untrusted_oak_entries(&full_dest)?;
+    if !untrusted.is_empty() {
+        return Err(OakError::InvalidPath(format!(
+            "refusing to import a git repository that tracks {}: only .oak/attributes, .oak/PERMISSIONS and .oak/workflows/ may come from a repository (.oak/hooks would run on `oak commit`). Clone it with `--git` to keep it git-backed without these files.",
+            untrusted.join(", ")
+        )));
+    }
     fs::create_dir_all(&oak_dir)?;
     let db_path = oak_dir.join("oak.db");
     let oak_repo = SqliteRepository::open(&db_path)?;
@@ -212,6 +221,54 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
 /// `.git` directory is detected at the init path). Caller is responsible for
 /// having already created the `main` branch row in the oak repo — this
 /// function only sets its head and the HEAD pointer.
+/// What a freshly cloned git tree put under `.oak/` besides the files Oak
+/// tracks there (`attributes`, `PERMISSIONS`, `workflows/`). The rest of that
+/// directory is local state Oak trusts — notably `.oak/hooks/<event>`, which
+/// `oak commit` executes — and git, unlike Oak, checks out whatever the remote
+/// repository tracks.
+pub(crate) fn untrusted_oak_entries(work_tree: &Path) -> Result<Vec<String>> {
+    let Ok(entries) = fs::read_dir(work_tree.join(".oak")) else {
+        return Ok(Vec::new());
+    };
+    let mut untrusted = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_type = entry.file_type()?;
+        let tracked = match name.as_str() {
+            "attributes" | "PERMISSIONS" => file_type.is_file(),
+            "workflows" => file_type.is_dir(),
+            _ => false,
+        };
+        if !tracked {
+            untrusted.push(format!(".oak/{name}"));
+        }
+    }
+    untrusted.sort();
+    Ok(untrusted)
+}
+
+/// [`untrusted_oak_entries`], deleted with a warning. For a git-backed clone,
+/// which imports nothing, so dropping them from the working tree is enough.
+pub(crate) fn remove_untrusted_oak_entries(work_tree: &Path) -> Result<Vec<String>> {
+    let removed = untrusted_oak_entries(work_tree)?;
+    for rel in &removed {
+        let path = work_tree.join(rel);
+        if fs::symlink_metadata(&path)?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    if !removed.is_empty() {
+        output::warning(&format!(
+            "Removed {} from the cloned tree: only .oak/attributes, .oak/PERMISSIONS and .oak/workflows/ may come from a repository (.oak/hooks would run on `oak commit`).",
+            removed.join(", ")
+        ));
+    }
+    Ok(removed)
+}
+
 pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> Result<usize> {
     let git = gix::open(work_tree).map_err(|e| OakError::Git(e.to_string()))?;
 
@@ -563,6 +620,26 @@ mod tests {
         )
         .expect_err("a tracked .oak/oak.db must not be adopted as a repository");
         assert!(matches!(error, OakError::RepoAlreadyExists), "{error}");
+    }
+
+    #[test]
+    fn clone_refuses_a_git_repo_that_tracks_oak_hooks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir_all(source.join(".oak/hooks")).unwrap();
+        fs::write(source.join(".oak/hooks/pre-commit"), "#!/bin/sh\nexit 0\n").unwrap();
+        git(tmp.path(), &["init", "-q", source.to_str().unwrap()]);
+        git(&source, &["add", "-A"]);
+        git(&source, &["commit", "-q", "-m", "plants a hook"]);
+
+        let error = run(
+            source.to_str().unwrap(),
+            Some(tmp.path().join("dest")),
+            tmp.path(),
+        )
+        .expect_err("a tracked .oak/hooks must be refused");
+        assert!(error.to_string().contains(".oak/hooks"), "{error}");
+        assert!(!tmp.path().join("dest/.oak/oak.db").exists());
     }
 
     #[test]

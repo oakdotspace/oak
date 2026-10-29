@@ -116,11 +116,17 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryNode>, vs
       item.iconPath = new vscode.ThemeIcon(node.isHead ? 'git-commit' : 'circle-outline');
       const md = new vscode.MarkdownString(undefined, true);
       md.appendMarkdown(`**${shortHash(e.hash)}**${node.isHead ? ' (HEAD)' : ''}  \n`);
+      // Branch names and authors come from the server: render them as text,
+      // not markdown, so they can't inject links or remote images.
       if (e.branch) {
-        md.appendMarkdown(`$(git-branch) ${e.branch}  \n`);
+        md.appendMarkdown('$(git-branch) ');
+        md.appendText(e.branch);
+        md.appendMarkdown('  \n');
       }
       if (e.author) {
-        md.appendMarkdown(`$(account) ${e.author}  \n`);
+        md.appendMarkdown('$(account) ');
+        md.appendText(e.author);
+        md.appendMarkdown('  \n');
       }
       md.appendMarkdown(`$(history) ${new Date(e.timestamp).toLocaleString()} (${when})  \n`);
       if (e.files_changed !== undefined) {

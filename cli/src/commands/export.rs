@@ -143,9 +143,7 @@ pub fn run(
         // b. Materialize every manifest entry.
         for entry in &manifest.entries {
             let full = dest.join(&entry.path);
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            crate::materialize::create_parent_dirs(&dest, &entry.path)?;
             let blob = oak_repo.get_blob(&entry.blob_hash)?.ok_or_else(|| {
                 OakError::Server(format!(
                     "Blob {} missing for path '{}'",
@@ -239,7 +237,13 @@ fn is_git_internal_path(path: &str) -> bool {
             Component::Prefix(_) | Component::RootDir => return true,
         }
     }
-    components.first() == Some(&std::ffi::OsStr::new(".git"))
+    // Any `.git` component, in any case: `.GIT/config` is `.git/config` on
+    // default macOS and Windows volumes, and a nested one is an embedded repo
+    // `git add` would pick up.
+    components.iter().any(|part| {
+        part.to_str()
+            .is_some_and(|part| oak_core::is_metadata_dir_component(part, ".git"))
+    })
 }
 
 /// Delete every top-level entry in `dest` except `.git`.
@@ -422,6 +426,9 @@ mod tests {
             ".git/hooks/pre-commit",
             "./.git/config",
             "src/../.git/config",
+            ".GIT/config",
+            ".Git/hooks/pre-commit",
+            "vendor/.git/config",
         ] {
             let err = reject_git_internal_paths(&manifest_with_path(path)).unwrap_err();
             assert!(

@@ -85,6 +85,7 @@ fn unpack_zip(bytes: &[u8], dest: &Path) -> Result<usize> {
             )));
         };
         let out = safe_join(dest, &rel)?;
+        refuse_symlinked_ancestors(dest, &rel)?;
         let mode = file.unix_mode().unwrap_or(0o644);
 
         if file.is_dir() {
@@ -111,11 +112,41 @@ fn unpack_zip(bytes: &[u8], dest: &Path) -> Result<usize> {
         let mut buf = Vec::with_capacity(file.size() as usize);
         file.read_to_end(&mut buf)
             .map_err(|e| io_err(format!("read {}: {e}", out.display())))?;
+        // Replace, never write through, a symlink already at this path.
+        if std::fs::symlink_metadata(&out).is_ok_and(|md| md.file_type().is_symlink()) {
+            std::fs::remove_file(&out)
+                .map_err(|e| io_err(format!("remove symlink {}: {e}", out.display())))?;
+        }
         std::fs::write(&out, &buf).map_err(|e| io_err(format!("write {}: {e}", out.display())))?;
         set_mode(&out, mode);
         written += 1;
     }
     Ok(written)
+}
+
+/// Error if any directory between `dest` and `rel`'s final component is a
+/// symlink. `enclosed_name` and [`safe_join`] are lexical, so an archive that
+/// first creates `d -> /somewhere` and then `d/file` (or a destination that
+/// already holds such a link) would otherwise write outside `dest`.
+fn refuse_symlinked_ancestors(dest: &Path, rel: &Path) -> Result<()> {
+    let mut dir = dest.to_path_buf();
+    let mut components: Vec<_> = rel.components().collect();
+    components.pop();
+    for component in components {
+        dir.push(component);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(OakError::Server(format!(
+                    "ci-fetch: refusing to write through symlink {}",
+                    dir.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(io_err(format!("stat {}: {e}", dir.display()))),
+        }
+    }
+    Ok(())
 }
 
 /// Join `rel` onto `dest`, erroring if the result escapes `dest`. `rel` is

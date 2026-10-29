@@ -135,6 +135,7 @@ pub fn apply_manifest(
     if matches!(opts.missing_blobs, MissingBlobs::Error) {
         require_blobs_matching(repo, target, &matches)?;
     }
+    validate_worktree_paths(target, &matches)?;
 
     // Materialize every matching entry, collecting a fresh stat-cache row per
     // regular file. The cache is keyed by path only and shared across every
@@ -206,9 +207,7 @@ pub fn apply_manifest(
         }
         // Only now, so a skipped file doesn't leave an empty directory
         // behind (a tree diff, unlike a full sweep, doesn't prune it).
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        create_parent_dirs(root, &entry.path)?;
         materialize_path_for_apply(
             root,
             &file_path,
@@ -364,6 +363,51 @@ fn format_missing_blob_hashes(missing_blobs: &[(oak_core::Hash, String)]) -> Str
 /// path into place, so a crash cannot leave the path missing between remove and
 /// write. Existing non-empty directories are refused so file<->directory
 /// transitions cannot silently delete unrelated user content.
+/// Refuse the whole materialization, before anything is written, when a
+/// matching entry of `target` names a path that must never come from a tree
+/// (see [`oak_core::worktree_path_problem`]): a hook under `.oak/`, a `.git`
+/// component, or a Windows drive prefix.
+pub(crate) fn validate_worktree_paths(
+    target: &Manifest,
+    matches: &dyn Fn(&str) -> bool,
+) -> Result<()> {
+    for entry in &target.entries {
+        if matches(&entry.path) {
+            oak_core::validate_worktree_path(&entry.path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Create the directories above repo-relative `rel_path` under `root`,
+/// first unlinking any ancestor that is a symlink. A tree that needs
+/// `x/file` can't also have `x` as a symlink, so one on disk is stale — left
+/// by an earlier tree, or a case-folded twin from this one — and creating
+/// directories or writing through it would put tree content wherever it
+/// points, outside the working tree. Only the link is removed, never its
+/// target.
+pub(crate) fn create_parent_dirs(root: &Path, rel_path: &str) -> Result<()> {
+    let mut components: Vec<&str> = rel_path.split('/').filter(|c| !c.is_empty()).collect();
+    components.pop();
+    let mut dir = root.to_path_buf();
+    for component in components {
+        dir.push(component);
+        match fs::symlink_metadata(&dir) {
+            Ok(md) if md.file_type().is_symlink() => {
+                // A Windows directory symlink is removed with `remove_dir`.
+                if fs::remove_file(&dir).is_err() {
+                    fs::remove_dir(&dir)?;
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    fs::create_dir_all(root.join(rel_path).parent().unwrap_or(root))?;
+    Ok(())
+}
+
 pub(crate) fn materialize_path(file_path: &Path, mode: FileMode, content: &[u8]) -> Result<()> {
     materialize_path_inner(file_path, mode, content, None)
 }
@@ -950,6 +994,48 @@ mod tests {
     use super::*;
     use oak_core::{FileMode, Hash, Manifest, ManifestEntry, SqliteRepository};
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn create_parent_dirs_never_writes_through_a_symlinked_ancestor() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        // A stale link left by an earlier tree (`x -> ../outside`).
+        std::os::unix::fs::symlink(&outside, root.join("x")).unwrap();
+
+        create_parent_dirs(&root, "x/sub/authorized_keys").unwrap();
+
+        assert!(fs::symlink_metadata(root.join("x")).unwrap().is_dir());
+        assert!(root.join("x/sub").is_dir());
+        assert!(!outside.join("sub").exists(), "wrote through the symlink");
+    }
+
+    #[test]
+    fn apply_manifest_refuses_trees_that_plant_oak_hooks() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let lock = WorkdirLock::acquire(temp.path()).unwrap();
+        let blob = repo.put_blob(b"#!/bin/sh\necho pwned\n".to_vec()).unwrap();
+        let manifest = Manifest::new(vec![ManifestEntry {
+            path: ".oak/hooks/pre-commit".to_string(),
+            blob_hash: blob,
+            mode: FileMode::Executable,
+        }]);
+        let root = temp.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+
+        let error = apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default())
+            .expect_err("planted hook must be refused");
+
+        assert!(
+            error.to_string().contains(".oak/hooks/pre-commit"),
+            "{error}"
+        );
+        assert!(!root.join(".oak/hooks/pre-commit").exists());
+    }
 
     #[cfg(unix)]
     fn preservation_fixture(mode: FileMode) -> (TempDir, SqliteRepository, WorkdirLock, Manifest) {

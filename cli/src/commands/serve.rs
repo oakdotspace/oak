@@ -4422,6 +4422,36 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Whether `authority` (`host[:port]`) names a loopback host.
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _port)| host),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The gate for a tokenless server, which is reachable only on loopback but
+/// would otherwise answer any web page the user visits: DNS rebinding points
+/// an attacker's hostname at 127.0.0.1 (so the `Host` header names that
+/// hostname), and a cross-site `fetch(…, {mode: "no-cors"})` can still POST
+/// a merge (so the browser's `Origin` names the attacking site). The CLI sends
+/// a loopback `Host` and no `Origin`.
+fn loopback_browser_context(headers: &axum::http::HeaderMap) -> bool {
+    let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let host_ok = header("host").is_none_or(is_loopback_authority);
+    let origin_ok = header("origin").is_none_or(|origin| {
+        origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .is_some_and(is_loopback_authority)
+    });
+    host_ok && origin_ok
+}
+
 /// Optional shared-secret gate. Active only when `--token` is set.
 ///
 /// [`CLI_AUTH_PATH`] is the one exemption: a browser loading the `oak login`
@@ -4432,6 +4462,12 @@ async fn require_token(
     request: Request,
     next: Next,
 ) -> std::result::Result<Response, ServeError> {
+    if state.token.is_none() && !loopback_browser_context(request.headers()) {
+        return Err(ServeError::new(
+            StatusCode::FORBIDDEN,
+            "an open (tokenless) oak serve only answers requests addressed to a loopback host",
+        ));
+    }
     if request.uri().path() == CLI_AUTH_PATH {
         return Ok(next.run(request).await);
     }
@@ -4940,6 +4976,38 @@ mod tests {
     use chrono::Utc;
     use oak_core::protocol::{BlobProofMappingPage, BranchPushData};
     use oak_core::{Branch, Commit};
+
+    #[test]
+    fn tokenless_server_answers_only_loopback_browser_contexts() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = axum::http::HeaderMap::new();
+            for (name, value) in pairs {
+                map.insert(*name, value.parse().unwrap());
+            }
+            map
+        };
+        for ok in [
+            headers(&[]),
+            headers(&[("host", "127.0.0.1:8080")]),
+            headers(&[("host", "localhost:8080")]),
+            headers(&[("host", "[::1]:8080")]),
+            headers(&[("host", "127.0.0.1"), ("origin", "http://127.0.0.1:8080")]),
+        ] {
+            assert!(loopback_browser_context(&ok), "{ok:?}");
+        }
+        for bad in [
+            // DNS rebinding: the attacker's name resolved to 127.0.0.1.
+            headers(&[("host", "evil.example:8080")]),
+            // Cross-site no-cors POST straight at the loopback address.
+            headers(&[
+                ("host", "127.0.0.1:8080"),
+                ("origin", "https://evil.example"),
+            ]),
+            headers(&[("host", "127.0.0.1:8080"), ("origin", "null")]),
+        ] {
+            assert!(!loopback_browser_context(&bad), "{bad:?}");
+        }
+    }
 
     /// A reqwest client for tests. reqwest is on `rustls-no-provider`, so
     /// building a client panics unless the process-default crypto provider is
