@@ -2768,7 +2768,7 @@ dependencies = [
 
 [[package]]
 name = "oakvcs-cli"
-version = "0.106.0"
+version = "0.107.0"
 dependencies = [
  "axum",
  "blake3",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "oakvcs-core"
-version = "0.106.0"
+version = "0.107.0"
 dependencies = [
  "blake3",
  "chrono",
