@@ -172,9 +172,9 @@ fn omits_overlay_deleted_file() {
     state::save_overlay_meta(&s.state_dir, &overlay).unwrap();
 
     let (core, _rt) = build(s);
-    assert!(core.lookup(ROOT_INODE, OsStr::new("keep.txt")).is_some());
+    assert!(core.lookup(ROOT_INODE, OsStr::new("keep.txt")).is_ok());
     assert!(
-        core.lookup(ROOT_INODE, OsStr::new("gone.txt")).is_none(),
+        core.lookup(ROOT_INODE, OsStr::new("gone.txt")).is_err(),
         "file deleted in the overlay should not appear in the tree"
     );
 }
@@ -188,11 +188,11 @@ fn reflects_overlay_rename() {
 
     let (core, _rt) = build(s);
     assert!(
-        core.lookup(ROOT_INODE, OsStr::new("old.txt")).is_none(),
+        core.lookup(ROOT_INODE, OsStr::new("old.txt")).is_err(),
         "the pre-rename path should be gone"
     );
     assert!(
-        core.lookup(ROOT_INODE, OsStr::new("new.txt")).is_some(),
+        core.lookup(ROOT_INODE, OsStr::new("new.txt")).is_ok(),
         "the post-rename path should be present"
     );
 }
@@ -261,5 +261,5 @@ async fn constructs_from_async_runtime_worker_without_panicking() {
 
     // The unreachable remote just means the ignore file stays unhydrated; the
     // rest of the tree is built normally.
-    assert!(core.lookup(ROOT_INODE, OsStr::new("README.md")).is_some());
+    assert!(core.lookup(ROOT_INODE, OsStr::new("README.md")).is_ok());
 }

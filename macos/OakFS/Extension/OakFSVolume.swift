@@ -155,12 +155,17 @@ extension OakFSVolume: FSVolume.Operations {
                 // attributes found") and the listing comes back empty. Fetch the
                 // entry's attributes from the daemon in that case. (The daemon
                 // resolves these from its in-memory tree, so this is cheap.)
+                // A failed getattr must fail the listing: packing a blank
+                // Attributes() reports the file as size 0, and walkers that
+                // trust readdirattr sizes then skip it as empty — silently.
                 var entryAttrs: FSItem.Attributes?
                 if attributes != nil {
-                    let a = FSItem.Attributes()
-                    if case let .attr(wire) = try daemon.send(.getattr(ino: e.ino)) {
-                        wire.apply(to: a)
+                    let reply = try daemon.send(.getattr(ino: e.ino))
+                    guard case let .attr(wire) = reply else {
+                        replyHandler(verifier, errno(from: reply)); return
                     }
+                    let a = FSItem.Attributes()
+                    wire.apply(to: a)
                     entryAttrs = a
                 }
                 let packed = packer.packEntry(

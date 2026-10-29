@@ -46,15 +46,15 @@ impl MountServer {
             Op::Getattr { ino } => {
                 self.core.reconcile_if_external_change();
                 match self.core.attr(ino) {
-                    Some(a) => Reply::Attr(attr_wire(&a)),
-                    None => Reply::Errno(libc::ENOENT),
+                    Ok(a) => Reply::Attr(attr_wire(&a)),
+                    Err(errno) => Reply::Errno(errno),
                 }
             }
             Op::Lookup { parent, name } => {
                 self.core.reconcile_if_external_change();
                 match self.core.lookup(parent, OsStr::new(&name)) {
-                    Some(a) => Reply::Attr(attr_wire(&a)),
-                    None => Reply::Errno(libc::ENOENT),
+                    Ok(a) => Reply::Attr(attr_wire(&a)),
+                    Err(errno) => Reply::Errno(errno),
                 }
             }
             Op::Readdir { ino } => {

@@ -708,15 +708,17 @@ async fn ensure_blobs_local_with_legacy_branch(
 
     if !need_info.is_empty() {
         let info_url = format!("{remote_url}/api/{owner}/{repo_name}/blobs/info");
-        let info_resp = with_auth(
-            client
-                .post(&info_url)
-                .json(&BlobInfoRequest { hashes: &need_info }),
-            api_key,
+        let info_resp = crate::http::send_idempotent_with_retry_until(
+            with_auth(
+                client
+                    .post(&info_url)
+                    .json(&BlobInfoRequest { hashes: &need_info }),
+                api_key,
+            ),
+            "blob info",
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
         )
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+        .await?;
 
         let legacy_full_branch = matches!(info_resp.status().as_u16(), 404 | 405);
         let mut info = if legacy_full_branch {

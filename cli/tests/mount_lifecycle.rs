@@ -1322,6 +1322,36 @@ fn mount_list_json_parses_and_reports_mount_state() {
 }
 
 #[test]
+fn mount_status_marks_new_files_added_like_diff_does() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    dirty_readme(&state_dir);
+    dirty_overlay_file(&state_dir, "notes/new.txt", b"brand new\n");
+
+    output::begin_capture();
+    mount::status(dest).unwrap();
+    let text = output::end_capture();
+    assert!(text.contains("  M README.md"), "status: {text}");
+    assert!(text.contains("  A notes/new.txt"), "status: {text}");
+
+    output::begin_capture();
+    mount::status_porcelain(dest).unwrap();
+    let porcelain = output::end_capture();
+    assert!(porcelain.contains("M README.md"), "porcelain: {porcelain}");
+    assert!(
+        porcelain.contains("A notes/new.txt"),
+        "porcelain: {porcelain}"
+    );
+
+    output::begin_capture();
+    mount::status_compact_json(dest).unwrap();
+    let compact: Value = serde_json::from_str(&output::end_capture()).unwrap();
+    assert_eq!(compact["change_counts"]["added"], 1);
+    assert_eq!(compact["change_counts"]["modified"], 1);
+}
+
+#[test]
 fn mount_structured_status_info_log_and_agent_state_parse() {
     let temp_mnt = TempDir::new().unwrap();
     let dest = temp_mnt.path();

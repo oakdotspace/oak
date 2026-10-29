@@ -1732,10 +1732,10 @@ fn overlay_status_changes_for_compact(
     let mut dirty: Vec<_> = overlay.dirty.keys().cloned().collect();
     dirty.sort();
     for path in dirty {
-        let status = if head_manifest.is_some_and(|manifest| manifest.get(&path).is_some()) {
-            "modified"
-        } else {
+        let status = if dirty_path_is_added(&path, head_manifest) {
             "added"
+        } else {
+            "modified"
         };
         changes.push(output::StatusChangeJson {
             path,
@@ -1764,11 +1764,33 @@ fn overlay_status_changes_for_compact(
     changes
 }
 
-fn overlay_status_porcelain(overlay: &OverlayMeta) {
+/// Whether a dirty overlay path is new: absent from the mount's head commit.
+/// `oak diff` makes the same call, so status and diff agree on `A` vs `M`.
+fn dirty_path_is_added(path: &str, head_manifest: Option<&Manifest>) -> bool {
+    head_manifest.is_none_or(|manifest| manifest.get(path).is_none())
+}
+
+/// The mount's head manifest for labelling dirty paths in text output. Best
+/// effort: when the cache can't produce it, every dirty path reads `M`, as
+/// it did before status could tell added from modified.
+fn head_manifest_for_status(cfg: &MountConfig, state_dir: &Path) -> Option<Manifest> {
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(state_dir)).ok()?;
+    head_manifest_for_mount(&cache, cfg).ok().flatten()
+}
+
+fn dirty_status_letter(path: &str, head_manifest: Option<&Manifest>) -> char {
+    match head_manifest {
+        Some(_) if dirty_path_is_added(path, head_manifest) => 'A',
+        _ => 'M',
+    }
+}
+
+fn overlay_status_porcelain(overlay: &OverlayMeta, head_manifest: Option<&Manifest>) {
     let mut dirty: Vec<_> = overlay.dirty.keys().cloned().collect();
     dirty.sort();
     for path in dirty {
-        output::print_line(&format!("M {path}"));
+        let letter = dirty_status_letter(&path, head_manifest);
+        output::print_line(&format!("{letter} {path}"));
     }
     let mut deleted = overlay.deletions.clone();
     deleted.sort();
@@ -2034,10 +2056,12 @@ pub fn status(dest: &Path) -> Result<()> {
 
     if !overlay.dirty.is_empty() {
         output::info("Modified / created files:");
+        let head_manifest = head_manifest_for_status(&cfg, &state_dir);
         let mut paths: Vec<&String> = overlay.dirty.keys().collect();
         paths.sort();
         for p in paths {
-            output::print_line(&format!("  M {p}"));
+            let letter = dirty_status_letter(p, head_manifest.as_ref());
+            output::print_line(&format!("  {letter} {p}"));
         }
     }
     if !overlay.deletions.is_empty() {
@@ -2145,9 +2169,10 @@ pub fn status_compact_json(dest: &Path) -> Result<()> {
 }
 
 pub fn status_porcelain(dest: &Path) -> Result<()> {
-    let (_cfg, state_dir) = config_for_dest(dest)?;
+    let (cfg, state_dir) = config_for_dest(dest)?;
     let overlay = load_overlay_meta(&state_dir)?;
-    overlay_status_porcelain(&overlay);
+    let head_manifest = head_manifest_for_status(&cfg, &state_dir);
+    overlay_status_porcelain(&overlay, head_manifest.as_ref());
     Ok(())
 }
 

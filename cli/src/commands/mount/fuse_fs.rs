@@ -68,16 +68,16 @@ impl Filesystem for MountFs {
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         self.core.reconcile_if_external_change();
         match self.core.lookup(parent, name) {
-            Some(attr) => reply.entry(&TTL, &to_file_attr(&attr), 0),
-            None => reply.error(libc::ENOENT),
+            Ok(attr) => reply.entry(&TTL, &to_file_attr(&attr), 0),
+            Err(errno) => reply.error(errno),
         }
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
         self.core.reconcile_if_external_change();
         match self.core.attr(ino) {
-            Some(attr) => reply.attr(&TTL, &to_file_attr(&attr)),
-            None => reply.error(libc::ENOENT),
+            Ok(attr) => reply.attr(&TTL, &to_file_attr(&attr)),
+            Err(errno) => reply.error(errno),
         }
     }
 
@@ -292,8 +292,8 @@ impl Filesystem for MountFs {
             return;
         }
         match self.core.attr(ino) {
-            Some(attr) => reply.attr(&TTL, &to_file_attr(&attr)),
-            None => reply.error(libc::ENOENT),
+            Ok(attr) => reply.attr(&TTL, &to_file_attr(&attr)),
+            Err(errno) => reply.error(errno),
         }
     }
 }

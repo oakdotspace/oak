@@ -247,10 +247,14 @@ pub async fn fetch_blob_sizes(
     let mut out = Vec::with_capacity(blob_hashes.len());
     for batch in blob_hashes.chunks(BATCH) {
         let req_body = serde_json::json!({ "hashes": batch });
-        let resp = auth(client.post(&url).json(&req_body), token)
-            .send()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
+        // A stat is waiting on this, often one of many in a read storm: ride
+        // out a 429/5xx instead of leaving the directory's sizes unknown.
+        let resp = crate::http::send_idempotent_with_retry_until(
+            auth(client.post(&url).json(&req_body), token),
+            "blob size lookup",
+            tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+        )
+        .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
