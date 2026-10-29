@@ -123,7 +123,10 @@ fn export_is_self_contained_and_pins_the_complete_v1_format() {
 
     let file = std::fs::File::open(&archive_path).unwrap();
     let mut archive = zip::ZipArchive::new(file).unwrap();
-    let mut names: Vec<String> = archive.file_names().map(str::to_string).collect();
+    let mut names: Vec<String> = archive
+        .file_names()
+        .map(|name| name.unwrap().into_owned())
+        .collect();
     names.sort();
     let mut expected_hashes = [
         oak_core::hash_bytes(b"before\n").to_string(),

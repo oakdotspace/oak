@@ -81,7 +81,7 @@ fn unpack_zip(bytes: &[u8], dest: &Path) -> Result<usize> {
         let Some(rel) = file.enclosed_name() else {
             return Err(OakError::Server(format!(
                 "ci-fetch: unsafe path in archive: {}",
-                file.name()
+                String::from_utf8_lossy(file.name_raw())
             )));
         };
         let out = safe_join(dest, &rel)?;

@@ -34,10 +34,10 @@ diffy = "0.4"
 # data model with `default-features = false`.
 rusqlite = { version = "0.32", features = ["bundled", "blob"], optional = true }
 toml = { version = "1.1", optional = true }
-gix = { version = "0.81", default-features = false, features = ["sha1", "max-performance-safe", "index"], optional = true }
+gix = { version = "0.90", default-features = false, features = ["sha1", "max-performance", "index"], optional = true }
 # At-rest compression for the local SQLite store (tree content + blob content).
 # Local-repo only; the server brings its own zstd.
-zstd = { version = "0.13", optional = true }
+zstd = { version = "0.14", optional = true }
 # SHA-256 of verified logical file bytes for inspection evidence (fb-519).
 sha2 = { version = "0.10", optional = true }
 # Parallel hashing/encoding for batched blob writes in the SQLite backend.

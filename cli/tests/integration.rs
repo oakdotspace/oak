@@ -3525,7 +3525,7 @@ fn test_archive_default_output_does_not_include_itself() {
     let mut zip = zip::ZipArchive::new(file).unwrap();
     let mut names = Vec::new();
     for i in 0..zip.len() {
-        names.push(zip.by_index(i).unwrap().name().to_string());
+        names.push(zip.by_index(i).unwrap().name().unwrap().to_string());
     }
 
     assert!(names.iter().any(|name| name == "hello.txt"));
@@ -3554,7 +3554,7 @@ fn test_archive_does_not_follow_directory_symlink_outside_repo() {
     let mut zip = zip::ZipArchive::new(file).unwrap();
     let mut names = Vec::new();
     for i in 0..zip.len() {
-        names.push(zip.by_index(i).unwrap().name().to_string());
+        names.push(zip.by_index(i).unwrap().name().unwrap().to_string());
     }
 
     assert!(names.iter().any(|name| name == "hello.txt"));

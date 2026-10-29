@@ -82,7 +82,7 @@ libc = "0.2"
 
 # Used by `oak clone <git-url>` to walk the cloned git history and replay it
 # as oak commits. Same feature flags as oak-storage so we share the build.
-gix = { workspace = true, features = ["max-performance-safe"] }
+gix = { workspace = true, features = ["max-performance"] }
 
 # Virtual filesystem for `oak mount`. Always built — there is no `mount`
 # feature flag. Each platform's backend dep is target-gated, so a build only
@@ -136,4 +136,4 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # against a wiremock server — no oak-server needed.
 wiremock = "0.6"
 # Blob-verification tests forge the compressed frames a skewed server ships.
-zstd = "0.13"
+zstd = "0.14"
