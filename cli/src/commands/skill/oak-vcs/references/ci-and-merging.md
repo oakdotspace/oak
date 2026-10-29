@@ -64,6 +64,7 @@ oak ci rerun RUN_ID       # legacy request; returns IDs, not an exact-commit gua
 oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
 oak ci cancel --superseded --json      # dry run: older in-flight push runs on this branch
 oak ci cancel --superseded --yes --json # cancel those, each via the exact-run path
+oak ci approve RUN_ID --commit HASH --json # release a run held for approval (path permissions)
 oak ci deploy -e ENV --dry-run --json  # preview a protected-environment release; never authorizes
 oak ci deploy -e ENV --yes --json      # authorize exactly the previewed values (add --wait[=MIN])
 ```
@@ -256,6 +257,26 @@ have been recorded; inspect read-only, never retry blindly), `skipped`, or
 `would_cancel` (dry run). Any `not_cancelled` or `outcome_unknown` exits `1`. Cancelling a
 run another reviewer is waiting on turns their wait into `cancelled`, so use it
 only for your own branch.
+
+### Runs held for approval
+
+In a repo with `.oak/PERMISSIONS`, CI checks out the whole tree with the
+repo's secrets. So when a run's author (the pusher, or whoever triggered it)
+can't read every path, the server creates the run but **holds** it: no
+snapshot, no runner, no secrets. The run reads `queued` with
+`"awaiting_approval": true`, and it counts as running to the merge gate. So
+`oak ci status` exits `3`, and `oak merge` answers 412 until the run is
+approved and passes.
+
+`oak ci status` and `oak merge --wait` say when a run is held. `oak ci wait`
+progress reports it too. Neither can make it move: a writer who can read the
+whole repository has to release it, with
+`oak ci approve RUN_ID --commit HASH` or the run page's "Approve and run"
+button. The run's author can never approve it themselves. Approval works like
+`cancel`: it reads the exact run first and sends nothing unless the id and full
+commit match and the run is still held. The server re-checks the approver and
+audit-logs the approval. A 403 means you lack full read access, or you are the
+run's author.
 
 The preflight response is limited to 1 MiB and 60 seconds. An older server may
 embed logs in run detail; if that makes the response exceed the limit, the

@@ -1769,6 +1769,22 @@ enum CiCommands {
         json: bool,
     },
 
+    /// Approve a run the server held because its author can't read every
+    /// path under `.oak/PERMISSIONS`. Only a writer with full read access
+    /// can approve, never the run's own author; approvals are audit-logged.
+    Approve {
+        /// Exact held run id (from `oak ci status` / `oak ci runs`).
+        run_id: u64,
+
+        /// Full lowercase commit hash that the run must match.
+        #[arg(long, value_name = "HASH")]
+        commit: String,
+
+        /// Emit a minimal machine-readable receipt.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Authorize one run of a protected environment's release workflow.
     ///
     /// Previews the exact values the server would authorize (branch head,
@@ -2515,6 +2531,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
                 | CiCommands::Logs { json: true, .. }
                 | CiCommands::Rerun { json: true, .. }
                 | CiCommands::Cancel { json: true, .. }
+                | CiCommands::Approve { json: true, .. }
                 | CiCommands::Deploy { json: true, .. }
         ),
         Commands::Agent {
@@ -2612,6 +2629,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
                 | CiCommands::Logs { json: true, .. }
                 | CiCommands::Rerun { json: true, .. }
                 | CiCommands::Cancel { json: true, .. }
+                | CiCommands::Approve { json: true, .. }
                 | CiCommands::Deploy { json: true, .. }
         ),
         Commands::Agent {
@@ -4629,6 +4647,11 @@ fn main() {
                     "oak ci cancel requires RUN_ID and --commit HASH (or --superseded)".into(),
                 )),
             },
+            CiCommands::Approve {
+                run_id,
+                commit,
+                json,
+            } => rt.block_on(commands::ci::approve(&cwd, run_id, &commit, json)),
             CiCommands::Deploy {
                 environment,
                 workflow,

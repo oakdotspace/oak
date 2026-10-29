@@ -173,6 +173,13 @@ pub struct CiRun {
     pub finished_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<Vec<CiJob>>,
+    /// The server holds a run (no snapshot, runner or secrets) whose author
+    /// can't read every path under `.oak/PERMISSIONS` until a writer with
+    /// full read access approves it. Absent on older servers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
     /// Forward-compat: any fields this CLI doesn't know yet pass through
     /// to `--json` output untouched.
     #[serde(flatten)]
@@ -234,6 +241,13 @@ impl CiRun {
         }
     }
 
+    /// Held for approval and not yet concluded. Still `Running` to the gate
+    /// (it blocks a merge and may yet run), but nothing will happen until
+    /// someone approves it.
+    pub fn is_held(&self) -> bool {
+        self.awaiting_approval && self.gate_state() == CiGateState::Running
+    }
+
     /// Wall-clock duration between `started_at` and `finished_at`, formatted
     /// compactly ("6m22s"), or "-" when the run hasn't finished.
     fn duration_display(&self) -> String {
@@ -252,10 +266,13 @@ impl CiRun {
     /// One compact human line: `#170  ci  merge  main@04170511  success  6m22s`.
     fn summary_line(&self) -> String {
         let commit = &self.commit_hash[..self.commit_hash.len().min(12)];
-        let outcome = self
-            .conclusion
-            .clone()
-            .unwrap_or_else(|| self.status.clone());
+        let outcome = if self.is_held() {
+            "awaiting approval".to_string()
+        } else {
+            self.conclusion
+                .clone()
+                .unwrap_or_else(|| self.status.clone())
+        };
         format!(
             "#{:<5} {:<10} {:<7} {}@{}  {}  {}",
             self.id,
@@ -768,6 +785,53 @@ impl CiClient {
         ))))
     }
 
+    /// `POST /ci/runs/{id}/approve` — release one exact held run. Preflights
+    /// the run id, commit and held state so an approval never lands on a
+    /// run the caller didn't name.
+    pub async fn approve_exact(&self, run_id: u64, expected_commit: &str) -> Result<CiRun> {
+        if run_id == 0 || run_id > i64::MAX as u64 || !is_full_commit_hash(expected_commit) {
+            return Err(OakError::InvalidArgument(
+                "CI approval requires a positive run id and full lowercase 64-character commit hash"
+                    .into(),
+            ));
+        }
+        let run = self.get_run(run_id).await?;
+        if run.id != run_id || run.commit_hash != expected_commit {
+            return Err(OakError::Server(
+                "CI run identity or commit does not match the requested approval; no approval was sent"
+                    .into(),
+            ));
+        }
+        if !run.is_held() {
+            return Err(OakError::Server(format!(
+                "CI run {run_id} is not awaiting approval; no approval was sent"
+            )));
+        }
+        let client = crate::http::api_client();
+        let response = self
+            .authed(client.post(format!("{}/{run_id}/approve", self.runs_url())))
+            .timeout(CI_MUTATION_TIMEOUT)
+            .send()
+            .await
+            .map_err(|_| {
+                OakError::Server(format!(
+                    "CI approval outcome is unconfirmed after a network failure; inspect run {run_id} with `oak ci status --run {run_id} --commit {expected_commit}`"
+                ))
+            })?;
+        match response.status() {
+            reqwest::StatusCode::NO_CONTENT => Ok(run),
+            reqwest::StatusCode::FORBIDDEN => Err(OakError::Server(format!(
+                "CI approval refused (HTTP 403): only a writer who can read every path in the repository can approve run {run_id}, and never its own author"
+            ))),
+            reqwest::StatusCode::CONFLICT => Err(OakError::Server(format!(
+                "CI run {run_id} is no longer awaiting approval (HTTP 409); someone else may have approved it"
+            ))),
+            status => Err(OakError::Server(format!(
+                "CI approval was rejected (HTTP {status}); the response body was omitted because remote diagnostics may contain secrets"
+            ))),
+        }
+    }
+
     /// `POST /ci/runs` — dispatch a manual run of `workflow` at
     /// requested `branch`/`commit`. Legacy servers can ignore commit and use
     /// the branch head; an ID-only receipt is not proof of an exact commit.
@@ -1204,6 +1268,34 @@ fn summary_commit_valid(commit: &str) -> bool {
     commit.len() == 64 && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_full_commit_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The advised `oak ci approve`, emitted only for a full 64-hex commit (the
+/// same rule as [`wait_command`]: no server-reported value of another shape
+/// is interpolated into a command).
+fn approve_command(run_id: u64, commit: &str, json: bool) -> Option<String> {
+    is_full_commit_hash(commit).then(|| {
+        let json = if json { " --json" } else { "" };
+        format!("oak ci approve {run_id} --commit {commit}{json}")
+    })
+}
+
+#[derive(Serialize)]
+struct ApproveJson<'a> {
+    schema_version: u32,
+    run_id: u64,
+    commit_hash: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    triggered_by: Option<&'a str>,
+    outcome: &'static str,
+    recommended_next_commands: Vec<String>,
+}
+
 #[derive(Serialize)]
 struct CancelJson<'a> {
     schema_version: u32,
@@ -1304,6 +1396,32 @@ pub async fn cancel(path: &Path, run_id: u64, expected_commit: &str, json: bool)
         output::info(&follow);
         Ok(())
     }
+}
+
+/// `oak ci approve RUN_ID --commit HASH [--json]` — release a run the server
+/// held because its author can't read every path. The caller must be a
+/// writer with full read access; the server re-checks and audit-logs it.
+pub async fn approve(path: &Path, run_id: u64, expected_commit: &str, json: bool) -> Result<()> {
+    let api = CiClient::from_repo(path)?;
+    let run = api.approve_exact(run_id, expected_commit).await?;
+    let follow = wait_command(&[run_id], Some(expected_commit), json, false, None);
+    if json {
+        return output::print_json(&ApproveJson {
+            schema_version: SCHEMA_VERSION,
+            run_id,
+            commit_hash: expected_commit,
+            triggered_by: run.triggered_by.as_deref(),
+            outcome: "approved",
+            recommended_next_commands: vec![follow],
+        });
+    }
+    output::success(&format!(
+        "Approved CI run #{run_id} ({}) at {} — it will now be scheduled.",
+        run.workflow_name,
+        &expected_commit[..12]
+    ));
+    output::info(&follow);
+    Ok(())
 }
 
 /// How many recent runs `cancel --superseded` scans for the current branch.
@@ -1691,6 +1809,10 @@ pub async fn status_with_run(
                 format!("oak ci logs {}", run.id),
                 format!("oak ci rerun {}", run.id),
             ],
+            CiGateState::Running if run.is_held() => approve_command(run.id, &head, true)
+                .into_iter()
+                .chain([wait_command(&[run.id], Some(&head), true, false, None)])
+                .collect(),
             CiGateState::Running => vec![
                 wait_command(&[run.id], Some(&head), true, false, None),
                 format!("oak ci logs {}", run.id),
@@ -1747,6 +1869,15 @@ pub async fn status_with_run(
             output::error(&format!(
                 "CI failed for {branch}@{short} — inspect with `oak ci logs {}`, re-run with `oak ci rerun {}`.",
                 run.id, run.id
+            ));
+        }
+        CiGateState::Running if run.is_held() => {
+            output::warning(&format!(
+                "CI run #{} for {branch}@{short} is held for approval: its author can't read every path in this repository, so it won't run until a writer with full read access approves it ({}the run page).",
+                run.id,
+                approve_command(run.id, &head, false)
+                    .map(|command| format!("`{command}`, or "))
+                    .unwrap_or_default()
             ));
         }
         CiGateState::Running => {
@@ -2034,6 +2165,8 @@ struct ProgressEvent<'a> {
     exit_code: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gate_state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    awaiting_approval: Option<bool>,
 }
 
 impl<'a> ProgressEvent<'a> {
@@ -2055,6 +2188,7 @@ impl<'a> ProgressEvent<'a> {
             conclusion: None,
             exit_code: None,
             gate_state: None,
+            awaiting_approval: None,
         }
     }
 
@@ -2077,6 +2211,10 @@ impl<'a> ProgressEvent<'a> {
                 self.step_index.unwrap_or_default(),
                 self.step_count.unwrap_or_default(),
                 self.step_name.as_deref().unwrap_or("-"),
+            ),
+            "run" if self.awaiting_approval == Some(true) => format!(
+                "ci progress +{at}: run #{} is held awaiting approval by a writer with full read access",
+                self.run_id.unwrap_or_default()
             ),
             "run" => format!(
                 "ci progress +{at}: run #{} {outcome}",
@@ -2118,7 +2256,7 @@ impl<'a> ProgressEvent<'a> {
 
 #[derive(Default)]
 struct RunProgress {
-    state: (String, Option<String>),
+    state: (String, Option<String>, bool),
     steps: std::collections::HashMap<(u64, u64), (String, Option<String>)>,
 }
 
@@ -2202,7 +2340,7 @@ impl ProgressTracker {
         let first = !self.runs.contains_key(&run.id);
         let previous = self.runs.remove(&run.id).unwrap_or_default();
         let mut next = RunProgress {
-            state: (run.status.clone(), run.conclusion.clone()),
+            state: (run.status.clone(), run.conclusion.clone(), run.is_held()),
             steps: std::collections::HashMap::new(),
         };
         let elapsed = self.elapsed_secs();
@@ -2246,6 +2384,7 @@ impl ProgressTracker {
             event.status = Some(progress_name(&run.status));
             event.conclusion = run.conclusion.as_deref().map(progress_name);
             event.gate_state = Some(run.gate_state().as_str());
+            event.awaiting_approval = run.is_held().then_some(true);
             // Run-level state leads on first sight and on start; terminal
             // conclusions follow the step transitions that caused them.
             if run.gate_state() == CiGateState::Running {
@@ -2956,6 +3095,50 @@ mod tests {
         let run: CiRun = parse_json_lenient(body).unwrap();
         let out = serde_json::to_value(&run).unwrap();
         assert_eq!(out["novel_field"], "kept");
+    }
+
+    #[test]
+    fn held_runs_stay_running_to_the_gate_but_read_as_awaiting_approval() {
+        let mut run: CiRun = serde_json::from_value(serde_json::json!({
+            "id": 9,
+            "workflow_name": "ci",
+            "event": "push",
+            "branch": "feature",
+            "commit_hash": "a".repeat(64),
+            "status": "queued",
+            "awaiting_approval": true,
+        }))
+        .unwrap();
+        assert!(run.is_held());
+        assert_eq!(run.gate_state(), CiGateState::Running);
+        assert!(run.summary_line().contains("awaiting approval"));
+        // The field survives a `--json` re-serialization...
+        let value = serde_json::to_value(&run).unwrap();
+        assert_eq!(value["awaiting_approval"], true);
+        // ...and a concluded run is never "held", whatever the flag says.
+        run.status = "completed".into();
+        run.conclusion = Some("cancelled".into());
+        assert!(!run.is_held());
+
+        // Older servers omit the field: never held, and nothing serialized.
+        let legacy: CiRun =
+            serde_json::from_value(serde_json::json!({"id": 1, "status": "queued"})).unwrap();
+        assert!(!legacy.is_held());
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("awaiting_approval")
+            .is_none());
+    }
+
+    #[test]
+    fn approve_advice_needs_a_full_commit_hash() {
+        let full = "b".repeat(64);
+        assert_eq!(
+            approve_command(7, &full, true).as_deref(),
+            Some(format!("oak ci approve 7 --commit {full} --json").as_str())
+        );
+        assert_eq!(approve_command(7, "bbbb", false), None);
+        assert_eq!(approve_command(7, "; rm -rf /", false), None);
     }
 
     #[test]

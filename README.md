@@ -139,6 +139,7 @@ oak ci runs [--limit N]    # recent runs: id, workflow, branch, commit, status, 
 oak ci logs <run-id>       # step-by-step logs
 oak ci rerun <run-id>      # re-dispatch at the same commit, for infra flakes
 oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
+oak ci approve RUN_ID --commit HASH        # release a run held for path-permissions approval
 
 oak merge --wait           # ride the gate out instead of polling
 oak merge --force          # override it, after reading the failure

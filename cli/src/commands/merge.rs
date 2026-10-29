@@ -2481,9 +2481,21 @@ async fn wait_for_ci_gate_with_interval(
     let short = &head[..head.len().min(12)];
 
     let started = std::time::Instant::now();
+    let mut held_run = None;
     loop {
         let mut retry_merge_after_poll = false;
         match api.latest_run_for_commit(&head).await {
+            // Held for approval: only another person can release it, so say
+            // so once instead of reporting a queue that never moves.
+            Ok(Some(run)) if run.is_held() => {
+                if held_run != Some(run.id) {
+                    output::warning(&format!(
+                        "CI run #{id} for {branch_name}@{short} is held for approval: its author can't read every path in this repository. A writer with full read access must approve it (`oak ci approve {id} --commit {head}`, or the run page) — waiting.",
+                        id = run.id,
+                    ));
+                }
+                held_run = Some(run.id);
+            }
             Ok(Some(run)) => match run.gate_state() {
                 CiGateState::Success => {
                     output::success(&format!(
@@ -2526,6 +2538,11 @@ async fn wait_for_ci_gate_with_interval(
         }
 
         if std::time::Instant::now() + poll_interval > deadline {
+            if let Some(id) = held_run {
+                return Err(OakError::Server(format!(
+                    "Timed out waiting for CI on {branch_name}@{short}: run #{id} is still held for approval.\nAsk a writer with full read access to run `oak ci approve {id} --commit {head}` (or approve it on the run page), then retry `oak merge --wait`."
+                )));
+            }
             return Err(OakError::Server(format!(
                 "Timed out waiting for CI on {branch_name}@{short} ({gate_msg}).\nCheck `oak ci status`, then retry `oak merge --wait`."
             )));
@@ -3238,6 +3255,70 @@ mod tests {
         )
         .await
         .expect("NoRuns must return control so the merge endpoint is retried");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn held_run_times_out_naming_the_approval_it_needs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        let commit = oak_core::Commit::new(
+            "feature".to_string(),
+            None,
+            None,
+            oak_core::Tree::empty_hash(),
+            "tester".to_string(),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        repo.store_commit(&commit).unwrap();
+        repo.set_branch_head("feature", &commit.hash).unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oak/oak/ci/runs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": 77,
+                    "workflow_name": "ci",
+                    "event": "push",
+                    "branch": "feature",
+                    "commit_hash": commit.hash.to_string(),
+                    "status": "queued",
+                    "awaiting_approval": true,
+                }])),
+            )
+            .mount(&server)
+            .await;
+        let api = super::super::ci::CiClient {
+            remote: server.uri(),
+            owner: "oak".to_string(),
+            repo: "oak".to_string(),
+            token: None,
+        };
+
+        let error = wait_for_ci_gate_with_interval(
+            &repo,
+            &api,
+            "feature",
+            std::time::Instant::now() + std::time::Duration::from_millis(50),
+            "HTTP 412 Precondition Failed",
+            std::time::Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("still held for approval"), "{error}");
+        assert!(
+            error.contains(&format!("oak ci approve 77 --commit {}", commit.hash)),
+            "{error}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

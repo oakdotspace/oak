@@ -68,6 +68,8 @@ oak ci cancel RUN_ID --commit HASH --json
                                    # exact ordinary push/merge run only; never branch-latest, manual, protected, or release
 oak ci cancel --superseded [--yes] --json
                                    # dry-run list (or cancel with --yes) older in-flight push runs on this branch
+oak ci approve RUN_ID --commit HASH --json
+                                   # release a run held because its author can't read every path
 oak ci deploy -e ENV [--yes|--dry-run] [--wait[=MIN]] --json # preview, then authorize a protected-environment release
 
 oak feedback show fb-165 --json    # admin-only redacted detail; revision is optional on older servers
