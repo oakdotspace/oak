@@ -16,12 +16,15 @@
 #   scripts/nightly-schedule-setup.sh --remove     # uninstall
 #
 # CHECKOUT is an `oak` checkout of oak/oak, which `oak ci deploy` reads the
-# repository from (default: the one this script is in). Nothing in it is
-# changed, but a dedicated clone nobody works in can't be switched to another
-# repository by accident.
+# repository from (default: NIGHTLY_CHECKOUT, a detached clone of its own,
+# made here when it's missing). The deploy runs from there rather than from a
+# checkout someone works in, so whatever branch, repository or half-finished
+# change that checkout is on never reaches the schedule. Nothing in it is
+# changed; the build itself fetches main's head on the runner.
 #
 # Variables: NIGHTLY_HOUR (default 2), NIGHTLY_MINUTE (default 17), OAK_BIN
-# (default: the `oak` on PATH), LOG_DIR (default ~/oak-runner/logs).
+# (default: the `oak` on PATH), LOG_DIR (default ~/oak-runner/logs),
+# NIGHTLY_CHECKOUT (default ~/oak-runner/nightly-checkout).
 set -euo pipefail
 
 AGENT_LABEL="space.oak.nightly-deploy"
@@ -29,6 +32,7 @@ AGENT_PLIST="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
 NIGHTLY_HOUR="${NIGHTLY_HOUR:-2}"
 NIGHTLY_MINUTE="${NIGHTLY_MINUTE:-17}"
 LOG_DIR="${LOG_DIR:-$HOME/oak-runner/logs}"
+NIGHTLY_CHECKOUT="${NIGHTLY_CHECKOUT:-$HOME/oak-runner/nightly-checkout}"
 
 die() { echo "error: $*" >&2; exit 1; }
 step() { printf '\n==> %s\n' "$*"; }
@@ -42,9 +46,14 @@ if [ "${1:-}" = "--remove" ]; then
   exit 0
 fi
 
-checkout="$(cd "${1:-$(dirname "${BASH_SOURCE[0]}")/..}" && pwd)"
 oak_bin="${OAK_BIN:-$(command -v oak || true)}"
 [ -x "$oak_bin" ] || die "no oak binary found; install it or set OAK_BIN."
+if [ -z "${1:-}" ] && [ ! -e "$NIGHTLY_CHECKOUT" ]; then
+  step "Dedicated checkout ($NIGHTLY_CHECKOUT)"
+  mkdir -p "$(dirname "$NIGHTLY_CHECKOUT")"
+  "$oak_bin" clone oak/oak "$NIGHTLY_CHECKOUT" --shallow --detached
+fi
+checkout="$(cd "${1:-$NIGHTLY_CHECKOUT}" && pwd)"
 case "$NIGHTLY_HOUR:$NIGHTLY_MINUTE" in
   *[!0-9:]*) die "NIGHTLY_HOUR and NIGHTLY_MINUTE must be numbers." ;;
 esac
