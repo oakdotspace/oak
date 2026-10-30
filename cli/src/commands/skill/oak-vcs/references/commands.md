@@ -226,6 +226,13 @@ the repo opens an interactive picker — always pass it when unattended.
 ### oak login / logout / whoami [-r URL]
 Authenticate against an Oak server; `whoami` prints the logged-in username.
 
+### oak repo visibility [public|private] [--repo ORG/REPO] [-r URL] [--json]
+With no argument, print whether the repo is public or private. `public` or
+`private` changes it; only owners and admins of the owning organization may.
+The repo defaults to the current checkout's. Setting the current value is a
+no-op (`"changed": false` in JSON). Exit `6` when the repo is not found, the
+caller isn't allowed, or the server is unreachable.
+
 ### oak doctor --repo ORG/REPO [-r URL] --verify metadata [--json]
 Inspect remote commit/tree/blob/mapping integrity. `--verify metadata` is the
 cheap structural mode. Physical `existence`/`bytes` modes require login;

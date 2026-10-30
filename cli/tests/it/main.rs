@@ -75,6 +75,7 @@ mod released_v01021_compat;
 mod remote_analysis_snapshot;
 mod remote_diff_hydration;
 mod repo_credential_precedence;
+mod repo_visibility;
 mod restore_head;
 mod review_base_hydration;
 mod review_cold_content;

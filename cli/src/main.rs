@@ -2183,6 +2183,29 @@ enum RepoCommands {
         #[arg(short, long)]
         remote: Option<String>,
     },
+
+    /// Show whether a repository is public or private, or change it.
+    ///
+    /// With no argument, prints the current visibility. `public` or
+    /// `private` changes it; only owners and admins of the repo's
+    /// organization may. Defaults to this checkout's repo.
+    Visibility {
+        /// New visibility; omit to show the current one
+        #[arg(value_enum)]
+        visibility: Option<commands::repo_visibility::Visibility>,
+
+        /// Repository as OWNER/NAME (default: this checkout's repo)
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Remote server URL
+        #[arg(short, long)]
+        remote: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2495,7 +2518,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Close { json, .. } => *json,
         Commands::Desc { json, .. } | Commands::Open { json, .. } => *json,
         Commands::Repo {
-            action: RepoCommands::List { json, .. },
+            action: RepoCommands::List { json, .. } | RepoCommands::Visibility { json, .. },
         }
         | Commands::Auth {
             action: AuthCommands::Status { json, .. },
@@ -2590,7 +2613,8 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
                 SpaceCommands::Inventory { json: true, .. } | SpaceCommands::Repos { json: true, .. },
         } => true,
         Commands::Repo {
-            action: RepoCommands::List { json: true, .. },
+            action:
+                RepoCommands::List { json: true, .. } | RepoCommands::Visibility { json: true, .. },
         }
         | Commands::Auth {
             action: AuthCommands::Status { json: true, .. },
@@ -4795,6 +4819,30 @@ fn main() {
             }
         })(),
 
+        Commands::Repo {
+            action:
+                RepoCommands::Visibility {
+                    visibility,
+                    repo,
+                    json,
+                    remote,
+                },
+        } => (|| {
+            let remote = remote_arg_or_env(remote.as_deref())?;
+            let result = rt.block_on(commands::repo_visibility::run(
+                &cwd,
+                repo.as_deref(),
+                remote.as_deref(),
+                visibility,
+            ))?;
+            if json {
+                output::print_json(&result)
+            } else {
+                commands::repo_visibility::print_human(&result);
+                Ok(())
+            }
+        })(),
+
         Commands::Auth {
             action: AuthCommands::Status { json, remote },
         } => (|| {
@@ -5550,6 +5598,12 @@ fn print_help() {
         "repo",
         "list [--org ORG] [--limit N] [--json]",
         "List repositories visible to you on the remote",
+        BLUE,
+    );
+    print_cmd(
+        "",
+        "visibility [public|private] [--repo ORG/REPO] [--json]",
+        "Show or change whether a repo is public",
         BLUE,
     );
     print_cmd(

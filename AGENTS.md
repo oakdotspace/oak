@@ -47,6 +47,7 @@ oak desc --file F --json           # description receipt: local_saved, remote_sy
 oak desc --append "more" --json    # append after a blank line; refuses (description_stale + state; exit 5, or 6 if remote unreadable) when local is pending/stale
 oak open --print                   # print the branch (or repo) web URL without launching a browser
 oak repo list --json               # repositories visible to you on the remote (owner, name, full_name)
+oak repo visibility [public|private] # show or change whether this repo is public (--repo ORG/REPO for another)
 oak auth status --json             # credential source (never the secret), identity, admin reachability
 oak switch                         # pick a branch interactively
 oak switch my-feature              # switch to an existing branch (fetched from the remote when not local)
