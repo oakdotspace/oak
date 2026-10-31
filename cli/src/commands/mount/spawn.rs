@@ -95,7 +95,17 @@ pub fn spawn_detached(remote: &str, spec: &str, dest: &Path, branch: Option<&str
         }
         cmd.arg(spec).arg(dest);
     })?;
-    wait_ready(&mut child, dest, &format!("mounting {spec}"), true)
+    wait_ready(&mut child, dest, &format!("mounting {spec}"), true)?;
+    announce_live_mount();
+    Ok(())
+}
+
+/// Surface a mount that just came up in the macOS menu bar by launching the
+/// Oak Mount app in the background (a no-op when it's already running, and
+/// skipped with `OAK_NO_MOUNT_TRAY`). Best-effort: never fails the mount.
+fn announce_live_mount() {
+    #[cfg(target_os = "macos")]
+    super::fskit::launch_status_app();
 }
 
 /// Respawn the daemon for an existing-but-dead mount registration, reusing
@@ -124,7 +134,9 @@ pub fn respawn_detached(dest: &Path) -> Result<()> {
     let mut child = launch(dest, |cmd| {
         cmd.arg("mount").arg("__resume").arg(dest);
     })?;
-    wait_ready(&mut child, dest, "respawning the mount", false)
+    wait_ready(&mut child, dest, "respawning the mount", false)?;
+    announce_live_mount();
+    Ok(())
 }
 
 /// Start a detached `oak mount …` daemon with its output teed to the

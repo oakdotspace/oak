@@ -58,6 +58,11 @@ targets:
       - path: HostApp
     info:
       path: HostApp/Info.plist
+      properties:
+        # Menu-bar agent: no Dock icon. The app lives in the menu bar (see
+        # StatusMenu.swift) and opens its setup window on demand. Must be set
+        # here — xcodegen regenerates Info.plist from these properties.
+        LSUIElement: true
     entitlements:
       path: HostApp/HostApp.entitlements
     settings:

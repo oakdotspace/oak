@@ -10,6 +10,12 @@
 // (mounting, the filesystem) is driven by the `oak` CLI; this app does not need
 // to run to mount.
 //
+// It runs as a menu-bar agent (LSUIElement): the menu-bar extra in
+// StatusMenu.swift shows the live mounts and the extension's health, and
+// `oak mount` launches the app in the background when a mount comes up so a
+// running mount is always visible. The setup window below opens on first
+// launch, when the extension needs enabling, or from the menu.
+//
 // Styling tracks the oak.space **marketing homepage**: a strictly black & white,
 // square-cornered, monospace "terminal" aesthetic. The homepage is fully
 // monochrome — pure-black canvas, pure-white ink, neutral-grey hairlines, an
@@ -22,13 +28,39 @@ import SwiftUI
 
 @main
 struct OakMounterApp: App {
+    static let setupWindowID = "setup"
+
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var monitor = MountMonitor.shared
+
     var body: some Scene {
-        WindowGroup("Oak Mount") {
-            ContentView()
+        MenuBarExtra {
+            StatusMenu(monitor: monitor)
+        } label: {
+            StatusLabel(monitor: monitor)
+        }
+        .menuBarExtraStyle(.menu)
+
+        Window("Oak Mount", id: Self.setupWindowID) {
+            ContentView(monitor: monitor)
                 .frame(width: 480, height: 580)
                 .preferredColorScheme(.dark)
         }
         .windowResizability(.contentSize)
+        // Opened on demand by WindowRouter, never just because the app launched
+        // (`oak mount` launches it in the background).
+        .defaultLaunchBehavior(.suppressed)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Opening the app again from Finder/Spotlight while it's already running
+    /// shows the setup window rather than doing nothing visible.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows {
+            MainActor.assumeIsolated { WindowRouter.shared.showSetup() }
+        }
+        return true
     }
 }
 
@@ -109,10 +141,12 @@ enum ExtensionProbe {
                 let line = raw.trimmingCharacters(in: .whitespaces)
                 guard line.contains(bundleID) else { continue }
                 // pluginkit marks each plug-in with a leading status flag:
-                // '+' enabled, '-' disabled/ignored.
-                if line.hasPrefix("+") { return .enabled }
-                if line.hasPrefix("-") || line.hasPrefix("!") { return .installedNotEnabled }
-                return .installedNotEnabled
+                // '+' elected, '-' ignored (turned off). An FSKit module the
+                // user never toggled carries no flag yet still loads, so only
+                // '-' means off — the same rule the CLI's
+                // `extension_registration` uses.
+                if line.hasPrefix("-") { return .installedNotEnabled }
+                return .enabled
             }
             return .notInstalled
         } catch {
@@ -124,7 +158,8 @@ enum ExtensionProbe {
 // MARK: - Root view
 
 struct ContentView: View {
-    @State private var status: ExtensionStatus = .checking
+    let monitor: MountMonitor
+    private var status: ExtensionStatus { monitor.extensionStatus }
 
     var body: some View {
         ZStack {
@@ -135,6 +170,7 @@ struct ContentView: View {
                 header
                 statusCard
                 stepsCard
+                mountsLine
                 Spacer(minLength: 0)
                 footer
             }
@@ -216,6 +252,16 @@ struct ContentView: View {
         .oakCard(padding: 18)
     }
 
+    // Points at the menu-bar extra, which is where day-to-day state lives.
+    private var mountsLine: some View {
+        let live = monitor.liveMounts.count
+        return Text(live == 0
+            ? "No active mounts. Live mounts show up in the menu bar."
+            : "\(plural(live, "active mount")) — manage them from the oak icon in the menu bar.")
+            .font(Theme.mono(11.5))
+            .foregroundStyle(Theme.inkSoft)
+    }
+
     private var footer: some View {
         HStack(spacing: 6) {
             Text("Built on FSKit — no kernel extension required.")
@@ -232,11 +278,7 @@ struct ContentView: View {
     }
 
     private func refresh() {
-        status = .checking
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = ExtensionProbe.current()
-            DispatchQueue.main.async { withAnimation(.easeOut(duration: 0.2)) { status = result } }
-        }
+        Task { await monitor.refreshExtension() }
     }
 
     private func openSettings() {

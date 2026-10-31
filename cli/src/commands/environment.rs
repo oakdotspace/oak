@@ -94,6 +94,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_NO_MOUNT_TRAY",
+        category: "tooling",
+        policy: ValuePolicy::Shown,
+        description: "macOS: any value stops `oak mount` from launching the Oak Mount menu-bar app when a mount comes up.",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_NO_UPDATE_CHECK",
         category: "network",
         policy: ValuePolicy::Shown,

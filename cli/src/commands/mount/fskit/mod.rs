@@ -520,6 +520,33 @@ fn mounter_app_installed() -> bool {
         .any(|d| d.join(APP_BUNDLE).is_dir())
 }
 
+/// Launch the Oak Mount app in the background so live mounts show up in its
+/// menu-bar extra. `open -g` doesn't steal focus and is a no-op when the app
+/// is already running; `--background` tells the app not to open its setup
+/// window unless the extension needs attention. Skipped when
+/// `OAK_NO_MOUNT_TRAY` is set or the app isn't installed. Best-effort.
+#[cfg(target_os = "macos")]
+pub fn launch_status_app() {
+    if std::env::var_os("OAK_NO_MOUNT_TRAY").is_some() {
+        return;
+    }
+    let Some(app) = mounter_app_dirs()
+        .into_iter()
+        .map(|d| d.join(APP_BUNDLE))
+        .find(|p| p.is_dir())
+    else {
+        return;
+    };
+    let _ = Command::new("/usr/bin/open")
+        .arg("-g")
+        .arg(&app)
+        .args(["--args", "--background"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// Foreground preflight, run by `oak mount` before it spawns the mount daemon:
 /// guarantee the signed Oak Mount app is installed.
 ///
