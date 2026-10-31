@@ -401,7 +401,6 @@ pub mod branch_close;
 pub mod change;
 pub mod checkout;
 pub mod ci;
-pub mod ci_fetch;
 pub mod clone_seed;
 pub mod commit;
 pub mod conflict;

@@ -895,27 +895,6 @@ enum Commands {
         action: FindingsCommands,
     },
 
-    /// Token-scoped fetch of a single commit's tree (used by native CI).
-    ///
-    /// Downloads the working tree at the given commit from a CI fetch endpoint
-    /// and unpacks it into the destination directory. Authenticated by a
-    /// short-lived, repo-scoped token (no `oak login` needed). Run inside the
-    /// CI execution sandbox; not part of the normal user workflow.
-    #[command(name = "ci-fetch", hide = true)]
-    CiFetch {
-        /// Server base URL (e.g. https://oak.space).
-        #[arg(long)]
-        remote: String,
-        /// Commit hash to materialize.
-        #[arg(long)]
-        commit: String,
-        /// Repo-scoped fetch token minted by the CI control plane.
-        #[arg(long)]
-        token: String,
-        /// Destination directory (created if missing; defaults to ".").
-        dest: Option<PathBuf>,
-    },
-
     /// Export this oak repository's history into a fresh git repository
     /// (or, with --tree-only --at HASH, materialize one verified tree).
     ///
@@ -4719,16 +4698,6 @@ fn main() {
                 Err(e) => Err(e),
             },
         },
-
-        Commands::CiFetch {
-            remote,
-            commit,
-            token,
-            dest,
-        } => {
-            let dest = dest.unwrap_or_else(|| PathBuf::from("."));
-            rt.block_on(commands::ci_fetch::run(&remote, &commit, &token, &dest))
-        }
 
         Commands::Export {
             dest,
