@@ -680,3 +680,36 @@ async fn login_through_the_browser_page_replaces_oak_api_key() {
     oak_ok(&user, &checkout, None, &["pull"]);
     assert_eq!(read(&checkout, "NEWS.md"), "news\n");
 }
+
+/// `oak repo visibility` reads and changes the label `oak serve` stores, and
+/// `oak repo list` reports it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repo_visibility_round_trips_through_serve() {
+    let h = Harness::start().await;
+    let seed = seeded_main(&h);
+
+    let shown = h.json(&seed, &["repo", "visibility", "--json"]);
+    assert_eq!(shown["repo"], "acme/demo", "{shown}");
+    let initial = shown["visibility"].as_str().unwrap().to_string();
+    let target = if initial == "public" {
+        "private"
+    } else {
+        "public"
+    };
+
+    let changed = h.json(&seed, &["repo", "visibility", target, "--json"]);
+    assert_eq!(changed["visibility"], target, "{changed}");
+    assert_eq!(changed["changed"], true);
+    let again = h.json(&seed, &["repo", "visibility", target, "--json"]);
+    assert_eq!(again["changed"], false, "{again}");
+    assert_eq!(
+        h.api("/api/acme/demo").await["is_public"],
+        target == "public"
+    );
+
+    let missing = h.oak(
+        &seed,
+        &["repo", "visibility", "--repo", "acme/ghost", "--json"],
+    );
+    assert!(!missing.status.success());
+}

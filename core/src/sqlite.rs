@@ -346,6 +346,16 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/sqlite/0014_change_captures.sql"),
         required: true,
     },
+    Migration {
+        version: "0015_serve_published_objects",
+        sql: include_str!("migrations/sqlite/0015_serve_published_objects.sql"),
+        required: true,
+    },
+    Migration {
+        version: "0016_serve_stage_objects",
+        sql: include_str!("migrations/sqlite/0016_serve_stage_objects.sql"),
+        required: true,
+    },
 ];
 
 /// zstd level for at-rest compression. 3 is the default — fast, and tree
@@ -1363,6 +1373,15 @@ impl SqliteRepository {
         Ok((scope_kind, scope_paths_json, descriptor_json))
     }
 
+    /// True when no transaction is open on this connection, i.e. it is safe
+    /// to hand to another caller.
+    pub fn is_idle(&self) -> bool {
+        self.conn
+            .lock()
+            .map(|conn| conn.is_autocommit())
+            .unwrap_or(false)
+    }
+
     pub fn checkpoint_wal_truncate(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let (busy, log_frames, checkpointed): (i64, i64, i64) = conn
@@ -1590,6 +1609,193 @@ impl SqliteRepository {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute_batch("ROLLBACK;");
         }
+    }
+
+    /// Whether `oak serve` recorded `hash` as published under `kind`
+    /// (0 commit, 1 tree, 2 blob, 3 chunk). One cached primary-key lookup.
+    pub fn serve_published_contains(&self, kind: u8, hash: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM serve_published_objects WHERE kind = ?1 AND hash = ?2)",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        stmt.query_row(params![kind, hash], |row| row.get(0))
+            .map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    /// Record `hashes` as published under `kind`; already-recorded hashes are
+    /// ignored. Joins the caller's transaction when one is open, otherwise
+    /// writes the batch in one transaction of its own.
+    pub fn serve_published_insert<'a>(
+        &self,
+        kind: u8,
+        hashes: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let db = |e: rusqlite::Error| OakError::Database(e.to_string());
+        conn.execute_batch("SAVEPOINT serve_published_insert")
+            .map_err(db)?;
+        let result = (|| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO serve_published_objects (kind, hash) VALUES (?1, ?2)",
+                )
+                .map_err(db)?;
+            for hash in hashes {
+                stmt.execute(params![kind, hash]).map_err(db)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => conn
+                .execute_batch("RELEASE serve_published_insert")
+                .map_err(db),
+            Err(error) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO serve_published_insert; RELEASE serve_published_insert",
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether staged session `stage_id` owns `hash` under `kind`
+    /// (1 tree, 2 blob, 3 chunk).
+    pub fn serve_stage_contains(&self, stage_id: &str, kind: u8, hash: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM serve_stage_objects
+                 WHERE stage_id = ?1 AND kind = ?2 AND hash = ?3)",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        stmt.query_row(params![stage_id, kind, hash], |row| row.get(0))
+            .map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    /// The mapping recorded with `hash` (blobs only), if the session owns it.
+    pub fn serve_stage_mapping(
+        &self,
+        stage_id: &str,
+        kind: u8,
+        hash: &str,
+    ) -> Result<Option<Option<String>>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT mapping FROM serve_stage_objects
+                 WHERE stage_id = ?1 AND kind = ?2 AND hash = ?3",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        stmt.query_row(params![stage_id, kind, hash], |row| row.get(0))
+            .optional()
+            .map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    /// Record `(hash, mapping)` receipts for a staged session; existing rows
+    /// are kept. Joins the caller's transaction when one is open.
+    pub fn serve_stage_insert<'a>(
+        &self,
+        stage_id: &str,
+        kind: u8,
+        rows: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let db = |e: rusqlite::Error| OakError::Database(e.to_string());
+        conn.execute_batch("SAVEPOINT serve_stage_insert")
+            .map_err(db)?;
+        let result = (|| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO serve_stage_objects (stage_id, kind, hash, mapping)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(db)?;
+            for (hash, mapping) in rows {
+                stmt.execute(params![stage_id, kind, hash, mapping])
+                    .map_err(db)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => conn.execute_batch("RELEASE serve_stage_insert").map_err(db),
+            Err(error) => {
+                let _ = conn
+                    .execute_batch("ROLLBACK TO serve_stage_insert; RELEASE serve_stage_insert");
+                Err(error)
+            }
+        }
+    }
+
+    /// Every hash staged session `stage_id` owns under `kind`.
+    pub fn serve_stage_list(&self, stage_id: &str, kind: u8) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT hash FROM serve_stage_objects WHERE stage_id = ?1 AND kind = ?2",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![stage_id, kind], |row| row.get(0))
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<String>, _>>()
+            .map_err(|e| OakError::Database(e.to_string()));
+        rows
+    }
+
+    /// Stage IDs that own at least one receipt row. A skip-scan over the
+    /// primary key — one index seek per session, not a pass over every row.
+    pub fn serve_stage_ids(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached(
+                "WITH RECURSIVE ids(id) AS (
+                     SELECT MIN(stage_id) FROM serve_stage_objects
+                     UNION ALL
+                     SELECT (SELECT MIN(stage_id) FROM serve_stage_objects WHERE stage_id > ids.id)
+                     FROM ids WHERE ids.id IS NOT NULL
+                 )
+                 SELECT id FROM ids WHERE id IS NOT NULL",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<String>, _>>()
+            .map_err(|e| OakError::Database(e.to_string()));
+        rows
+    }
+
+    /// Drop every receipt row of a staged session.
+    pub fn serve_stage_delete(&self, stage_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM serve_stage_objects WHERE stage_id = ?1",
+            params![stage_id],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Number of hashes `oak serve` recorded as published under `kind`.
+    pub fn serve_published_count(&self, kind: u8) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM serve_published_objects WHERE kind = ?1",
+            params![kind],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count as u64)
+        .map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    /// Remove a metadata row entirely (rather than storing an empty value).
+    pub fn delete_metadata(&self, key: MetadataKey) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM metadata WHERE key = ?1", params![key.as_str()])
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
     }
 
     pub fn load_serve_mapping_proof_header(

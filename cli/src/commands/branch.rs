@@ -1090,8 +1090,8 @@ fn normalize_description(description: Option<String>) -> Option<String> {
     description.filter(|text| !text.is_empty())
 }
 
-/// Read-only lookup of a branch's remote description. Uses the branch list
-/// (hosted); servers without that route (`oak serve`) answer the same
+/// Read-only lookup of a branch's remote description. Uses the branch list;
+/// servers without that route (older `oak serve` releases) answer the same
 /// question through the pull endpoint's branch row, scoped by `since` to the
 /// local branch head so the response stays small. Never writes locally.
 async fn probe_remote_description(

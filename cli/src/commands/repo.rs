@@ -2134,66 +2134,93 @@ fn write_working_directory(
         oak_core::validate_worktree_path(&entry.path)?;
     }
 
+    // Directories first, once each and serially: `create_parent_dirs` may
+    // replace a symlink in the way, which must not race.
+    let mut made_dirs: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for entry in &entries_to_write {
-        let write_path = repo_dir.join(&entry.path);
-
-        crate::materialize::create_parent_dirs(repo_dir, &entry.path)?;
-
-        // Fail loudly when a manifest entry's blob isn't locally available:
-        // a silent skip leaves the working tree with missing files and
-        // makes `oak status` show the gap as "modified," which is the
-        // exact failure mode that masked broken-blob and partial-pull
-        // bugs on real clones. The pull endpoint either ships every blob
-        // it needs or it shouldn't have advertised the commit at all, so
-        // a missing blob here is a real corruption / wire-format
-        // mismatch that the user needs to see. (Permission-withheld blobs
-        // are the deliberate exception, split out above.)
-        let blob = match repo.get_blob(&entry.blob_hash)? {
-            Some(b) => b,
-            None if restricted.contains(&entry.path) => {
-                restricted_skipped.push(entry.path.clone());
-                stats.restricted_paths += 1;
-                write_pb.inc(1);
-                continue;
-            }
-            None if known_lost.contains(&entry.path) => {
-                known_lost_skipped.push(entry.path.clone());
-                stats.known_lost_paths += 1;
-                write_pb.inc(1);
-                continue;
-            }
-            None if allow_partial => {
-                skipped.push(entry.path.clone());
-                stats.missing_required_paths += 1;
-                write_pb.inc(1);
-                continue;
-            }
-            None => {
-                return Err(OakError::Server(format!(
-                    "clone is missing blob {} for '{}'. The server's pull \
-                     response didn't include this blob — its `blob_chunks` rows \
-                     or R2 backing may be incomplete. Refusing to write a \
-                     partial working tree. Set OAK_ALLOW_PARTIAL_CLONE=1 to \
-                     skip missing files instead.",
-                    entry.blob_hash, entry.path,
-                )));
-            }
-        };
-        crate::materialize::materialize_path(&write_path, entry.mode, &blob.content)?;
-        if entry.mode != FileMode::Symlink {
-            if let Some(upsert) = crate::commands::commit::stat_cache_upsert(
-                &entry.path,
-                &write_path,
-                &entry.blob_hash,
-            ) {
-                cache_upserts.push(upsert);
-            }
+        let parent = entry.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        if made_dirs.insert(parent) {
+            crate::materialize::create_parent_dirs(repo_dir, &entry.path)?;
         }
-        stats.written_paths += 1;
-        stats.logical_bytes = stats
-            .logical_bytes
-            .saturating_add(blob.content.len() as u64);
-        write_pb.inc(1);
+    }
+
+    // Then file contents. Blobs come off the one SQLite connection serially,
+    // in batches bounded by count and bytes; each batch is written across
+    // threads, since checkout is dominated by per-file open/rename syscalls.
+    const WRITE_BATCH_FILES: usize = 1024;
+    const WRITE_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+    let mut pending = entries_to_write.iter().peekable();
+    while pending.peek().is_some() {
+        let mut batch: Vec<(&ManifestEntry, Vec<u8>)> = Vec::new();
+        let mut batch_bytes = 0u64;
+        while batch.len() < WRITE_BATCH_FILES && batch_bytes < WRITE_BATCH_BYTES {
+            let Some(entry) = pending.next() else {
+                break;
+            };
+            // Fail loudly when a manifest entry's blob isn't locally available:
+            // a silent skip leaves the working tree with missing files and
+            // makes `oak status` show the gap as "modified," which is the
+            // exact failure mode that masked broken-blob and partial-pull
+            // bugs on real clones. The pull endpoint either ships every blob
+            // it needs or it shouldn't have advertised the commit at all, so
+            // a missing blob here is a real corruption / wire-format
+            // mismatch that the user needs to see. (Permission-withheld blobs
+            // are the deliberate exception, split out above.)
+            let blob = match repo.get_blob(&entry.blob_hash)? {
+                Some(b) => b,
+                None if restricted.contains(&entry.path) => {
+                    restricted_skipped.push(entry.path.clone());
+                    stats.restricted_paths += 1;
+                    write_pb.inc(1);
+                    continue;
+                }
+                None if known_lost.contains(&entry.path) => {
+                    known_lost_skipped.push(entry.path.clone());
+                    stats.known_lost_paths += 1;
+                    write_pb.inc(1);
+                    continue;
+                }
+                None if allow_partial => {
+                    skipped.push(entry.path.clone());
+                    stats.missing_required_paths += 1;
+                    write_pb.inc(1);
+                    continue;
+                }
+                None => {
+                    return Err(OakError::Server(format!(
+                        "clone is missing blob {} for '{}'. The server's pull \
+                         response didn't include this blob — its `blob_chunks` rows \
+                         or R2 backing may be incomplete. Refusing to write a \
+                         partial working tree. Set OAK_ALLOW_PARTIAL_CLONE=1 to \
+                         skip missing files instead.",
+                        entry.blob_hash, entry.path,
+                    )));
+                }
+            };
+            batch_bytes = batch_bytes.saturating_add(blob.content.len() as u64);
+            batch.push((entry, blob.content));
+        }
+        use rayon::prelude::*;
+        let written: Vec<Option<(String, oak_core::StatCacheEntry)>> = batch
+            .par_iter()
+            .map(|(entry, content)| {
+                let write_path = repo_dir.join(&entry.path);
+                crate::materialize::materialize_path(&write_path, entry.mode, content)?;
+                write_pb.inc(1);
+                Ok(if entry.mode != FileMode::Symlink {
+                    crate::commands::commit::stat_cache_upsert(
+                        &entry.path,
+                        &write_path,
+                        &entry.blob_hash,
+                    )
+                } else {
+                    None
+                })
+            })
+            .collect::<Result<_>>()?;
+        cache_upserts.extend(written.into_iter().flatten());
+        stats.written_paths += batch.len() as u64;
+        stats.logical_bytes = stats.logical_bytes.saturating_add(batch_bytes);
     }
     write_pb.finish_and_clear();
 

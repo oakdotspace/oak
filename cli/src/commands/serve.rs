@@ -28,10 +28,14 @@
 //! clones (`oak doctor`, `oak blob info`, `clone --shallow/--path/
 //! --expected-head`). A token-protected server also serves the `/cli-auth`
 //! page `oak login` opens: the operator pastes the shared token there once and
-//! the CLI stores it, so later commands need no `OAK_API_KEY`. Hosted-only
-//! surfaces stay absent: there is no CI (runs
-//! list is always empty and merges are never gated), no web UI, no feedback,
-//! sites, orgs, or path permissions.
+//! the CLI stores it, so later commands need no `OAK_API_KEY`. Repo admin
+//! works too: stored description/visibility (`oak repo visibility`; the label
+//! is reported, not enforced — `--token` is the only access control), delete,
+//! transfer between owner namespaces, and `/api/orgs`, which lists owner
+//! directories so the interactive first `oak push` can pick one. Hosted-only
+//! surfaces stay absent: there is no CI (runs list is always empty and merges
+//! are never gated), no web UI, no feedback, sites, findings, users, or path
+//! permissions. See `docs/self-hosting.md`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -44,7 +48,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -94,13 +98,26 @@ impl ServeState {
     }
 
     fn writer(&self, owner: &str, name: &str) -> Arc<std::sync::Mutex<()>> {
+        // Invalid names never reach a repo (`repo_db_path` rejects them), so
+        // they get a private lock instead of a map entry.
+        if check_segment(owner).is_err() || check_segment(name).is_err() {
+            return Arc::default();
+        }
         let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        // Requests may name repos that don't exist; drop locks nobody holds
+        // so the map stays bounded by the repos actually in use.
+        if writers.len() >= MAX_IDLE_WRITER_LOCKS {
+            writers.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         writers
             .entry(format!("{owner}/{name}"))
             .or_default()
             .clone()
     }
 }
+
+/// Writer-lock map size at which idle entries are pruned.
+const MAX_IDLE_WRITER_LOCKS: usize = 1024;
 
 /// Hold a repo's writer lock for the rest of the enclosing blocking closure.
 fn lock_writer(writer: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
@@ -220,14 +237,125 @@ struct ServeStageSession {
     manifest_roots: HashSet<String>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     commits: HashSet<String>,
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    trees: HashSet<String>,
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    blobs: HashSet<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    blob_mappings: HashMap<String, String>,
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    chunks: HashSet<String>,
+    /// Tree/blob/chunk receipts written inline by older `oak serve`
+    /// versions. Read only to move them into `serve_stage_objects` (see
+    /// [`StageObjects`]); never written back.
+    #[serde(default, rename = "trees", skip_serializing)]
+    legacy_trees: HashSet<String>,
+    #[serde(default, rename = "blobs", skip_serializing)]
+    legacy_blobs: HashSet<String>,
+    #[serde(default, rename = "blob_mappings", skip_serializing)]
+    legacy_blob_mappings: HashMap<String, String>,
+    #[serde(default, rename = "chunks", skip_serializing)]
+    legacy_chunks: HashSet<String>,
+}
+
+const STAGE_TREE: u8 = 1;
+const STAGE_BLOB: u8 = 2;
+const STAGE_CHUNK: u8 = 3;
+
+/// The tree/blob/chunk receipts one staged session owns, kept in the repo's
+/// `serve_stage_objects` table so an envelope touches only its own objects
+/// instead of rewriting the whole session.
+#[derive(Clone, Copy)]
+struct StageObjects<'a> {
+    repo: &'a SqliteRepository,
+    stage_id: &'a str,
+}
+
+impl StageObjects<'_> {
+    fn has(&self, kind: u8, hash: &str) -> bool {
+        // A failed lookup answers "not owned": callers then refuse the object.
+        self.repo
+            .serve_stage_contains(self.stage_id, kind, hash)
+            .unwrap_or_else(|error| {
+                eprintln!("oak serve: staged-object lookup failed: {error}");
+                false
+            })
+    }
+    fn tree(&self, hash: &str) -> bool {
+        self.has(STAGE_TREE, hash)
+    }
+    fn blob(&self, hash: &str) -> bool {
+        self.has(STAGE_BLOB, hash)
+    }
+    fn blob_mapping(&self, hash: &str) -> Result<Option<String>> {
+        Ok(self
+            .repo
+            .serve_stage_mapping(self.stage_id, STAGE_BLOB, hash)?
+            .flatten())
+    }
+    fn all(&self, kind: u8) -> Result<HashSet<String>> {
+        Ok(self
+            .repo
+            .serve_stage_list(self.stage_id, kind)?
+            .into_iter()
+            .collect())
+    }
+}
+
+/// Receipts an envelope adds to its session, written with its objects.
+#[derive(Default)]
+struct StageDelta {
+    trees: Vec<String>,
+    blobs: Vec<(String, String)>,
+    chunks: Vec<String>,
+}
+
+fn store_stage_delta(repo: &SqliteRepository, stage_id: &str, delta: &StageDelta) -> Result<()> {
+    repo.serve_stage_insert(
+        stage_id,
+        STAGE_TREE,
+        delta.trees.iter().map(|hash| (hash.as_str(), None)),
+    )?;
+    repo.serve_stage_insert(
+        stage_id,
+        STAGE_BLOB,
+        delta
+            .blobs
+            .iter()
+            .map(|(hash, mapping)| (hash.as_str(), Some(mapping.as_str()))),
+    )?;
+    repo.serve_stage_insert(
+        stage_id,
+        STAGE_CHUNK,
+        delta.chunks.iter().map(|hash| (hash.as_str(), None)),
+    )
+}
+
+/// Move receipts an older `oak serve` stored inline into the table.
+fn migrate_legacy_stage_objects(
+    repo: &SqliteRepository,
+    stage_id: &str,
+    session: &mut ServeStageSession,
+) -> Result<()> {
+    if session.legacy_trees.is_empty()
+        && session.legacy_blobs.is_empty()
+        && session.legacy_chunks.is_empty()
+    {
+        return Ok(());
+    }
+    let delta = StageDelta {
+        trees: std::mem::take(&mut session.legacy_trees)
+            .into_iter()
+            .collect(),
+        blobs: std::mem::take(&mut session.legacy_blobs)
+            .into_iter()
+            .map(|hash| {
+                let mapping = session
+                    .legacy_blob_mappings
+                    .get(&hash)
+                    .cloned()
+                    .unwrap_or_default();
+                (hash, mapping)
+            })
+            .collect(),
+        chunks: std::mem::take(&mut session.legacy_chunks)
+            .into_iter()
+            .collect(),
+    };
+    session.legacy_blob_mappings.clear();
+    store_stage_delta(repo, stage_id, &delta)
 }
 
 fn load_active_stage_sessions(
@@ -257,6 +385,12 @@ fn load_active_stage_sessions(
         session.updated_at >= now - ttl
     });
     prune_completed_stage_tombstones(&mut sessions);
+    prune_stage_objects(repo, &sessions)?;
+    for (stage_id, session) in sessions.iter_mut() {
+        if !stage_state_is_terminal(session.state) {
+            migrate_legacy_stage_objects(repo, stage_id, session)?;
+        }
+    }
     Ok(sessions)
 }
 
@@ -284,10 +418,6 @@ fn compact_completed_stage_session(
     session.totals = ServeStageTotals::default();
     session.manifest_roots.clear();
     session.commits.clear();
-    session.trees.clear();
-    session.blobs.clear();
-    session.blob_mappings.clear();
-    session.chunks.clear();
 }
 
 fn compact_aborted_stage_session(session: &mut ServeStageSession, aborted_at: i64) {
@@ -297,10 +427,6 @@ fn compact_aborted_stage_session(session: &mut ServeStageSession, aborted_at: i6
     session.totals = ServeStageTotals::default();
     session.manifest_roots.clear();
     session.commits.clear();
-    session.trees.clear();
-    session.blobs.clear();
-    session.blob_mappings.clear();
-    session.chunks.clear();
 }
 
 fn store_stage_sessions(
@@ -309,7 +435,25 @@ fn store_stage_sessions(
 ) -> Result<()> {
     let encoded = serde_json::to_string(sessions)
         .map_err(|error| OakError::Database(format!("encode staged sessions: {error}")))?;
-    repo.set_metadata(MetadataKey::StagedPushV1Sessions, &encoded)
+    repo.set_metadata(MetadataKey::StagedPushV1Sessions, &encoded)?;
+    prune_stage_objects(repo, sessions)
+}
+
+/// Receipts belong only to active sessions: drop those of sessions that
+/// completed, aborted, or expired, so a reused stage ID never inherits them.
+fn prune_stage_objects(
+    repo: &SqliteRepository,
+    sessions: &HashMap<String, ServeStageSession>,
+) -> Result<()> {
+    for stage_id in repo.serve_stage_ids()? {
+        let active = sessions
+            .get(&stage_id)
+            .is_some_and(|session| !stage_state_is_terminal(session.state));
+        if !active {
+            repo.serve_stage_delete(&stage_id)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_stage_operation_totals(
@@ -413,7 +557,15 @@ fn updated_stage_session(
     req: &StagedPushRequest,
     admitted: &oak_core::protocol::ValidatedStagedClosure,
     existing: Option<&ServeStageSession>,
-) -> std::result::Result<ServeStageSession, ServeError> {
+) -> std::result::Result<(ServeStageSession, StageDelta), ServeError> {
+    let staged = StageObjects {
+        repo,
+        stage_id: &req.stage_id,
+    };
+    let mut delta = StageDelta::default();
+    let mut new_trees = HashSet::new();
+    let mut new_blobs: HashMap<String, String> = HashMap::new();
+    let mut new_chunks = HashSet::new();
     let branch_identity = staged_branch_identity(&req.branch)?;
     let mut session = existing.cloned().unwrap_or_else(|| ServeStageSession {
         branch: req.branch.name.clone(),
@@ -459,7 +611,9 @@ fn updated_stage_session(
         }
     }
     for (wire, tree) in req.trees.iter().zip(&admitted.trees) {
-        if session.trees.insert(tree.hash.to_string()) {
+        let hash = tree.hash.to_string();
+        if !staged.tree(&hash) && new_trees.insert(hash.clone()) {
+            delta.trees.push(hash);
             session.totals.trees = session.totals.trees.saturating_add(1);
             session.totals.direct_tree_entries = session
                 .totals
@@ -474,16 +628,21 @@ fn updated_stage_session(
     for (wire, blob) in req.blobs.iter().zip(&admitted.blobs) {
         let hash = blob.blob.hash.to_string();
         let mapping_digest = canonical_blob_mapping_digest(&blob.chunks);
-        if let Some(existing) = session.blob_mappings.get(&hash) {
+        let reserved = match new_blobs.get(&hash) {
+            Some(mapping) => Some(mapping.clone()),
+            None if staged.blob(&hash) => Some(staged.blob_mapping(&hash)?.unwrap_or_default()),
+            None => None,
+        };
+        if let Some(existing) = &reserved {
             if existing != &mapping_digest {
                 return Err(ServeError::bad_request(format!(
                     "blob {hash} was already reserved with a different canonical chunk mapping"
                 )));
             }
-        } else {
-            session.blob_mappings.insert(hash.clone(), mapping_digest);
         }
-        if session.blobs.insert(hash) {
+        if reserved.is_none() {
+            new_blobs.insert(hash.clone(), mapping_digest.clone());
+            delta.blobs.push((hash, mapping_digest));
             session.totals.blobs = session.totals.blobs.saturating_add(1);
             session.totals.declared_blob_bytes = session
                 .totals
@@ -495,13 +654,16 @@ fn updated_stage_session(
                 .canonical_metadata_bytes
                 .saturating_add(oak_core::protocol::staged_blob_metadata_bytes(wire));
         }
-        session
-            .chunks
-            .extend(blob.chunks.iter().map(|chunk| chunk.hash.to_string()));
+        for chunk in &blob.chunks {
+            let hash = chunk.hash.to_string();
+            if new_chunks.insert(hash.clone()) && !staged.has(STAGE_CHUNK, &hash) {
+                delta.chunks.push(hash);
+            }
+        }
     }
     session.updated_at = chrono::Utc::now().timestamp();
     validate_stage_operation_totals(&session.totals)?;
-    Ok(session)
+    Ok((session, delta))
 }
 
 fn canonical_blob_mapping_digest(chunks: &[ChunkInfo]) -> String {
@@ -832,6 +994,7 @@ where
 /// that could escape the data directory (`..`, slashes, etc.).
 fn check_segment(seg: &str) -> std::result::Result<(), ServeError> {
     let ok = !seg.is_empty()
+        && seg != "."
         && seg != ".."
         && seg
             .chars()
@@ -852,19 +1015,138 @@ fn repo_db_path(root: &Path, owner: &str, name: &str) -> std::result::Result<Pat
     Ok(root.join(owner).join(format!("{name}.oakdb")))
 }
 
+/// Identity of a repo file: its path, foreign-key mode, and (on Unix) the
+/// inode it resolves to. A deleted or moved repo gets a new identity, so a
+/// pooled handle never outlives the file it was opened on.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PoolKey {
+    path: PathBuf,
+    relaxed: bool,
+    file: (u64, u64),
+}
+
+impl PoolKey {
+    fn for_path(path: &Path, relaxed: bool) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path).ok()?;
+            Some(Self {
+                path: path.to_path_buf(),
+                relaxed,
+                file: (meta.dev(), meta.ino()),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, relaxed);
+            None
+        }
+    }
+}
+
+/// Idle connections kept per repo file, and repo files kept in all.
+const POOL_PER_REPO: usize = 8;
+const POOL_MAX_REPOS: usize = 256;
+
+/// Process-wide pool of idle repo connections. Reusing them skips the open +
+/// migration check per request and, more importantly, keeps a connection
+/// open so the last per-request close no longer checkpoints and deletes the
+/// WAL every time; SQLite's auto-checkpoint amortizes that instead.
+static REPO_POOL: std::sync::LazyLock<std::sync::Mutex<HashMap<PoolKey, Vec<SqliteRepository>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A repo connection borrowed from [`REPO_POOL`]; returned on drop when it is
+/// idle (no transaction left open).
+struct PooledRepo {
+    repo: Option<SqliteRepository>,
+    key: Option<PoolKey>,
+}
+
+impl PooledRepo {
+    /// Take the connection out of the pool's care; it closes when dropped.
+    fn detach(mut self) -> SqliteRepository {
+        self.key = None;
+        self.repo.take().expect("pooled repo present until drop")
+    }
+}
+
+impl std::ops::Deref for PooledRepo {
+    type Target = SqliteRepository;
+    fn deref(&self) -> &SqliteRepository {
+        self.repo.as_ref().expect("pooled repo present until drop")
+    }
+}
+
+impl Drop for PooledRepo {
+    fn drop(&mut self) {
+        let (Some(repo), Some(key)) = (self.repo.take(), self.key.take()) else {
+            return;
+        };
+        if !repo.is_idle() || PoolKey::for_path(&key.path, key.relaxed).as_ref() != Some(&key) {
+            return;
+        }
+        let mut pool = REPO_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() >= POOL_MAX_REPOS && !pool.contains_key(&key) {
+            pool.clear();
+        }
+        let idle = pool.entry(key).or_default();
+        if idle.len() < POOL_PER_REPO {
+            idle.push(repo);
+        }
+    }
+}
+
+fn pooled_open(path: &Path, relaxed: bool) -> std::result::Result<PooledRepo, ServeError> {
+    let key = PoolKey::for_path(path, relaxed);
+    if let Some(key) = &key {
+        let pooled = REPO_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+            .and_then(Vec::pop);
+        if let Some(repo) = pooled {
+            return Ok(PooledRepo {
+                repo: Some(repo),
+                key: Some(key.clone()),
+            });
+        }
+    }
+    let repo = if relaxed {
+        SqliteRepository::open_relaxed(path)
+    } else {
+        SqliteRepository::open(path)
+    }
+    .map_err(ServeError::from)?;
+    // A file created by this open gets its identity now.
+    let key = key.or_else(|| PoolKey::for_path(path, relaxed));
+    Ok(PooledRepo {
+        repo: Some(repo),
+        key,
+    })
+}
+
+/// Close every pooled connection to `path` (before deleting or moving it).
+fn evict_pooled(path: &Path) {
+    REPO_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|key, _| key.path != path);
+}
+
 /// Open an existing repo, or 404 if its file doesn't exist yet.
 fn open_existing(
     root: &Path,
     owner: &str,
     name: &str,
-) -> std::result::Result<SqliteRepository, ServeError> {
+) -> std::result::Result<PooledRepo, ServeError> {
     let path = repo_db_path(root, owner, name)?;
     if !path.exists() {
         return Err(ServeError::not_found(format!(
             "repository '{owner}/{name}' not found"
         )));
     }
-    SqliteRepository::open(&path).map_err(ServeError::from)
+    pooled_open(&path, false)
 }
 
 /// Open a repo for writing, creating the file + schema if absent. Foreign-key
@@ -875,13 +1157,13 @@ fn open_for_write(
     root: &Path,
     owner: &str,
     name: &str,
-) -> std::result::Result<SqliteRepository, ServeError> {
+) -> std::result::Result<PooledRepo, ServeError> {
     let path = repo_db_path(root, owner, name)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| ServeError::internal(format!("create repo dir: {e}")))?;
     }
-    SqliteRepository::open_relaxed(&path).map_err(ServeError::from)
+    pooled_open(&path, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -982,45 +1264,103 @@ async fn capabilities() -> Json<serde_json::Value> {
     }))
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct PublishedObjectClosure {
-    commits: HashSet<String>,
-    trees: HashSet<String>,
-    blobs: HashSet<String>,
-    #[serde(default)]
-    chunks: HashSet<String>,
-    /// Older cached closures predate chunk visibility tracking. False means
-    /// the cache must be upgraded from durable published blob mappings before
-    /// serving any hash-addressed chunk request.
-    #[serde(default)]
-    chunk_closure_complete: bool,
+const PUBLISHED_COMMIT: u8 = 0;
+const PUBLISHED_TREE: u8 = 1;
+const PUBLISHED_BLOB: u8 = 2;
+const PUBLISHED_CHUNK: u8 = 3;
+
+/// One kind of published object, answered by a primary-key lookup in the
+/// repo's `serve_published_objects` table.
+#[derive(Clone, Copy)]
+struct PublishedSet<'a> {
+    repo: &'a SqliteRepository,
+    kind: u8,
 }
 
-fn published_object_closure(repo: &SqliteRepository) -> Result<PublishedObjectClosure> {
-    if let Some(encoded) = repo.get_metadata(MetadataKey::ServePublishedClosure)? {
-        let mut closure: PublishedObjectClosure =
-            serde_json::from_str(&encoded).map_err(|error| {
+impl PublishedSet<'_> {
+    fn contains(&self, hash: &str) -> bool {
+        // A failed lookup answers "not published": every caller treats that
+        // conservatively (re-validate, re-upload, refuse to serve).
+        self.repo
+            .serve_published_contains(self.kind, hash)
+            .unwrap_or_else(|error| {
+                eprintln!("oak serve: published-object lookup failed: {error}");
+                false
+            })
+    }
+}
+
+/// Monotonic set of immutable objects that have been made reachable by a
+/// branch head. A superset is safe because hashes are immutable.
+#[derive(Clone, Copy)]
+struct PublishedObjectClosure<'a> {
+    commits: PublishedSet<'a>,
+    trees: PublishedSet<'a>,
+    blobs: PublishedSet<'a>,
+    chunks: PublishedSet<'a>,
+}
+
+/// Legacy (pre-`serve_published_objects`) cache: one JSON value holding every
+/// published hash. Read once to migrate, and again whenever an older `oak
+/// serve` binary wrote it after a downgrade.
+#[derive(Default, Deserialize)]
+struct LegacyPublishedObjectClosure {
+    commits: Vec<String>,
+    trees: Vec<String>,
+    blobs: Vec<String>,
+    #[serde(default)]
+    chunks: Vec<String>,
+}
+
+fn published_object_closure(repo: &SqliteRepository) -> Result<PublishedObjectClosure<'_>> {
+    ensure_published_index(repo)?;
+    let set = |kind| PublishedSet { repo, kind };
+    Ok(PublishedObjectClosure {
+        commits: set(PUBLISHED_COMMIT),
+        trees: set(PUBLISHED_TREE),
+        blobs: set(PUBLISHED_BLOB),
+        chunks: set(PUBLISHED_CHUNK),
+    })
+}
+
+/// Make sure `serve_published_objects` holds the whole published closure:
+/// fold in a legacy JSON cache if one exists, otherwise backfill once from
+/// branch history. Afterwards this is a single metadata read.
+fn ensure_published_index(repo: &SqliteRepository) -> Result<()> {
+    let ready = repo
+        .get_metadata(MetadataKey::ServePublishedIndex)?
+        .is_some();
+    let legacy = repo.get_metadata(MetadataKey::ServePublishedClosure)?;
+    if ready && legacy.is_none() {
+        return Ok(());
+    }
+    // No transaction of its own (callers may already hold one): every step
+    // is an idempotent insert, and the marker is written only after the rows
+    // exist, so an interrupted run simply repeats.
+    if let Some(encoded) = &legacy {
+        let closure: LegacyPublishedObjectClosure =
+            serde_json::from_str(encoded).map_err(|error| {
                 OakError::Database(format!("invalid published closure cache: {error}"))
             })?;
-        if !closure.chunk_closure_complete {
-            let blobs: Vec<String> = closure.blobs.iter().cloned().collect();
-            for blob in blobs {
-                let hash = Hash::from_hex(&blob)?;
-                if let Some(chunks) = repo.get_blob_chunks(&hash)? {
-                    closure
-                        .chunks
-                        .extend(chunks.into_iter().map(|chunk| chunk.hash.to_string()));
-                }
-            }
-            closure.chunk_closure_complete = true;
-            store_published_object_closure(repo, &closure)?;
-        }
-        return Ok(closure);
+        record_published_hashes(repo, PUBLISHED_COMMIT, &closure.commits)?;
+        record_published_hashes(repo, PUBLISHED_TREE, &closure.trees)?;
+        record_published_hashes(repo, PUBLISHED_CHUNK, &closure.chunks)?;
+        // Older caches predate chunk tracking; derive chunks from mappings.
+        record_published_blobs(repo, &closure.blobs)?;
+    } else {
+        backfill_published_index(repo)?;
     }
-    let mut closure = PublishedObjectClosure {
-        chunk_closure_complete: true,
-        ..PublishedObjectClosure::default()
-    };
+    repo.set_metadata(MetadataKey::ServePublishedIndex, "1")?;
+    if legacy.is_some() {
+        repo.delete_metadata(MetadataKey::ServePublishedClosure)?;
+    }
+    Ok(())
+}
+
+fn backfill_published_index(repo: &SqliteRepository) -> Result<()> {
+    let mut commits = HashSet::new();
+    let mut trees = HashSet::new();
+    let mut blobs = HashSet::new();
     let mut commit_stack = Vec::new();
     for branch in repo.list_branches()? {
         if let Some(head) = repo.get_branch_head(&branch.name)? {
@@ -1029,7 +1369,7 @@ fn published_object_closure(repo: &SqliteRepository) -> Result<PublishedObjectCl
     }
     let mut tree_stack = Vec::new();
     while let Some(hash) = commit_stack.pop() {
-        if !closure.commits.insert(hash.to_string()) {
+        if !commits.insert(hash.to_string()) {
             continue;
         }
         let commit = repo
@@ -1044,7 +1384,7 @@ fn published_object_closure(repo: &SqliteRepository) -> Result<PublishedObjectCl
         }
     }
     while let Some(hash) = tree_stack.pop() {
-        if hash == Tree::empty_hash() || !closure.trees.insert(hash.to_string()) {
+        if hash == Tree::empty_hash() || !trees.insert(hash.to_string()) {
             continue;
         }
         let tree = repo
@@ -1054,28 +1394,34 @@ fn published_object_closure(repo: &SqliteRepository) -> Result<PublishedObjectCl
             match entry.kind {
                 oak_core::TreeEntryKind::Tree => tree_stack.push(entry.hash),
                 oak_core::TreeEntryKind::Blob => {
-                    if closure.blobs.insert(entry.hash.to_string()) {
-                        if let Some(chunks) = repo.get_blob_chunks(&entry.hash)? {
-                            closure
-                                .chunks
-                                .extend(chunks.into_iter().map(|chunk| chunk.hash.to_string()));
-                        }
-                    }
+                    blobs.insert(entry.hash.to_string());
                 }
             }
         }
     }
-    store_published_object_closure(repo, &closure)?;
-    Ok(closure)
+    let commits: Vec<String> = commits.into_iter().collect();
+    let trees: Vec<String> = trees.into_iter().collect();
+    let blobs: Vec<String> = blobs.into_iter().collect();
+    record_published_hashes(repo, PUBLISHED_COMMIT, &commits)?;
+    record_published_hashes(repo, PUBLISHED_TREE, &trees)?;
+    record_published_blobs(repo, &blobs)
 }
 
-fn store_published_object_closure(
-    repo: &SqliteRepository,
-    closure: &PublishedObjectClosure,
-) -> Result<()> {
-    let encoded = serde_json::to_string(closure)
-        .map_err(|error| OakError::Database(format!("encode published closure: {error}")))?;
-    repo.set_metadata(MetadataKey::ServePublishedClosure, &encoded)
+fn record_published_hashes(repo: &SqliteRepository, kind: u8, hashes: &[String]) -> Result<()> {
+    repo.serve_published_insert(kind, hashes.iter().map(String::as_str))
+}
+
+/// Publish blobs together with the chunks their stored mappings reference.
+fn record_published_blobs(repo: &SqliteRepository, blobs: &[String]) -> Result<()> {
+    record_published_hashes(repo, PUBLISHED_BLOB, blobs)?;
+    let mut chunks = Vec::new();
+    for blob in blobs {
+        let hash = Hash::from_hex(blob)?;
+        if let Some(mapping) = repo.get_blob_chunks(&hash)? {
+            chunks.extend(mapping.into_iter().map(|chunk| chunk.hash.to_string()));
+        }
+    }
+    record_published_hashes(repo, PUBLISHED_CHUNK, &chunks)
 }
 
 fn record_published_objects(
@@ -1084,21 +1430,13 @@ fn record_published_objects(
     trees: impl IntoIterator<Item = String>,
     blobs: impl IntoIterator<Item = String>,
 ) -> Result<()> {
-    let mut closure = published_object_closure(repo)?;
-    closure.commits.extend(commits);
-    closure.trees.extend(trees);
+    ensure_published_index(repo)?;
+    let commits: Vec<String> = commits.into_iter().collect();
+    let trees: Vec<String> = trees.into_iter().collect();
     let blobs: Vec<String> = blobs.into_iter().collect();
-    closure.blobs.extend(blobs.iter().cloned());
-    for blob in blobs {
-        let hash = Hash::from_hex(&blob)?;
-        if let Some(chunks) = repo.get_blob_chunks(&hash)? {
-            closure
-                .chunks
-                .extend(chunks.into_iter().map(|chunk| chunk.hash.to_string()));
-        }
-    }
-    closure.chunk_closure_complete = true;
-    store_published_object_closure(repo, &closure)
+    record_published_hashes(repo, PUBLISHED_COMMIT, &commits)?;
+    record_published_hashes(repo, PUBLISHED_TREE, &trees)?;
+    record_published_blobs(repo, &blobs)
 }
 
 fn verify_stored_blob(repo: &SqliteRepository, hash: &Hash) -> Result<bool> {
@@ -1114,6 +1452,15 @@ fn verify_stored_blob(repo: &SqliteRepository, hash: &Hash) -> Result<bool> {
         }));
     }
     chunks.sort_by_key(|chunk| chunk.offset);
+    // One chunk spanning the whole blob is the blob: its content hash is the
+    // blob hash, so a single hash proves both.
+    if let [chunk] = chunks.as_slice() {
+        if chunk.offset == 0 && chunk.length as u64 == size && chunk.hash == *hash {
+            return Ok(repo
+                .get_chunk(&chunk.hash)?
+                .is_some_and(|bytes| bytes.len() as u64 == size && hash_bytes(&bytes) == *hash));
+        }
+    }
     let mut expected_offset = 0u64;
     let mut hasher = blake3::Hasher::new();
     for chunk in chunks {
@@ -1155,8 +1502,53 @@ fn store_blob_mapping_immutable(
     Ok(())
 }
 
+/// `oak serve`'s stored repo settings ([`MetadataKey::ServeRepoInfo`]).
+/// Visibility is a label only: `--token` is the sole access control.
+#[derive(Default, Serialize, Deserialize)]
+struct ServeRepoInfo {
+    #[serde(default)]
+    description: Option<String>,
+    /// Repos created before settings were stored report public, as they
+    /// always did.
+    #[serde(default = "default_true")]
+    is_public: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn load_repo_info(repo: &SqliteRepository) -> Result<ServeRepoInfo> {
+    match repo.get_metadata(MetadataKey::ServeRepoInfo)? {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|error| OakError::Database(format!("invalid repo settings: {error}"))),
+        None => Ok(ServeRepoInfo {
+            description: None,
+            is_public: true,
+        }),
+    }
+}
+
+fn store_repo_info(repo: &SqliteRepository, info: &ServeRepoInfo) -> Result<()> {
+    let encoded = serde_json::to_string(info)
+        .map_err(|error| OakError::Database(format!("encode repo settings: {error}")))?;
+    repo.set_metadata(MetadataKey::ServeRepoInfo, &encoded)
+}
+
+/// Owner namespaces that would collide with fixed `/api/...` routes.
+fn check_owner_namespace(owner: &str) -> std::result::Result<(), ServeError> {
+    check_segment(owner)?;
+    if owner == "orgs" {
+        return Err(ServeError::bad_request(format!(
+            "'{owner}' is reserved and can't be used as an owner"
+        )));
+    }
+    Ok(())
+}
+
 /// `POST /api/repos` — create a repo. `organization_slug` is treated as the
-/// owner namespace (no org concept); it defaults to `local`.
+/// owner namespace (no org concept); it defaults to `local`. Creating a repo
+/// that already exists keeps its stored settings.
 async fn create_repo(
     State(state): State<ServeState>,
     Json(req): Json<CreateRepoRequest>,
@@ -1165,22 +1557,245 @@ async fn create_repo(
         .organization_slug
         .clone()
         .unwrap_or_else(|| "local".to_string());
+    check_owner_namespace(&owner)?;
     let name = req.name.clone();
     let root = state.root.clone();
+    let writer = state.writer(&owner, &name);
     blocking(move || {
+        let _writer = lock_writer(&writer);
         // Opening for write creates the file + schema.
-        open_for_write(&root, &owner, &name)?;
-        Ok(Json(RepoResponse {
-            name,
-            description: req.description,
-            head: None,
-            is_public: req.is_public,
-            owner: Some(owner),
-            emoji: None,
-            updated_at: None,
-        }))
+        let repo = open_for_write(&root, &owner, &name)?;
+        if repo.get_metadata(MetadataKey::ServeRepoInfo)?.is_none() {
+            store_repo_info(
+                &repo,
+                &ServeRepoInfo {
+                    description: req.description.filter(|d| !d.trim().is_empty()),
+                    is_public: req.is_public,
+                },
+            )?;
+        }
+        Ok(Json(repo_summary(&root, &repo, owner, name)?))
     })
     .await
+}
+
+#[derive(Deserialize)]
+struct VisibilityRequest {
+    is_public: bool,
+}
+
+/// `PATCH /api/{owner}/{name}/visibility` — store the repo's visibility label
+/// (`oak repo visibility`). `oak serve` enforces no visibility rules.
+async fn set_visibility(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+    Json(req): Json<VisibilityRequest>,
+) -> std::result::Result<Json<RepoResponse>, ServeError> {
+    let root = state.root.clone();
+    let writer = state.writer(&owner, &name);
+    blocking(move || {
+        let _writer = lock_writer(&writer);
+        let repo = open_existing(&root, &owner, &name)?;
+        let mut info = load_repo_info(&repo)?;
+        if info.is_public != req.is_public {
+            info.is_public = req.is_public;
+            store_repo_info(&repo, &info)?;
+        }
+        Ok(Json(repo_summary(&root, &repo, owner, name)?))
+    })
+    .await
+}
+
+/// The repo database plus its WAL sidecars, in that order.
+fn repo_files(db: &Path) -> [PathBuf; 3] {
+    let sidecar = |suffix: &str| {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    [db.to_path_buf(), sidecar("-wal"), sidecar("-shm")]
+}
+
+/// Fold the WAL into the main file so the repo is one self-contained file,
+/// or refuse (409) while another connection still has it in use.
+fn quiesce_repo(root: &Path, owner: &str, name: &str) -> std::result::Result<(), ServeError> {
+    // Detached so this handle closes here instead of rejoining the pool.
+    let repo = open_existing(root, owner, name)?.detach();
+    evict_pooled(&repo_db_path(root, owner, name)?);
+    repo.checkpoint_wal_truncate().map_err(|error| {
+        ServeError::new(
+            StatusCode::CONFLICT,
+            format!("repository '{owner}/{name}' is busy; retry shortly ({error})"),
+        )
+    })
+}
+
+/// `DELETE /api/{owner}/{name}` — permanently delete a repo (`oak repo
+/// delete`): its database file and WAL sidecars are removed.
+async fn delete_repo(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+) -> std::result::Result<Json<serde_json::Value>, ServeError> {
+    let root = state.root.clone();
+    let writer = state.writer(&owner, &name);
+    blocking(move || {
+        let _writer = lock_writer(&writer);
+        let db = repo_db_path(&root, &owner, &name)?;
+        quiesce_repo(&root, &owner, &name)?;
+        for path in repo_files(&db) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(ServeError::internal(format!(
+                        "delete {}: {error}",
+                        path.display()
+                    )))
+                }
+            }
+        }
+        // Leave no empty owner directory behind (best effort).
+        if let Some(dir) = db.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        Ok(Json(serde_json::json!({
+            "deleted": true,
+            "message": format!("Deleted repository '{owner}/{name}'"),
+        })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct TransferRequest {
+    #[serde(default)]
+    to_organization: Option<String>,
+    #[serde(default)]
+    to_user: Option<String>,
+}
+
+/// `POST /api/{owner}/{name}/transfer` — move a repo to another owner
+/// namespace (`oak repo transfer`). Owners are plain directories here, so
+/// organizations and users are the same thing; the name is kept.
+async fn transfer_repo(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+    Json(req): Json<TransferRequest>,
+) -> std::result::Result<Json<RepoResponse>, ServeError> {
+    let Some(target) = req.to_organization.or(req.to_user) else {
+        return Err(ServeError::bad_request(
+            "transfer needs to_organization or to_user",
+        ));
+    };
+    check_owner_namespace(&target)?;
+    if target == owner {
+        return Err(ServeError::bad_request(format!(
+            "'{owner}/{name}' is already owned by '{target}'"
+        )));
+    }
+    let root = state.root.clone();
+    // Lock both names in a fixed order so two crossing transfers can't
+    // deadlock.
+    let (first, second) = if (owner.as_str(), name.as_str()) <= (target.as_str(), name.as_str()) {
+        (state.writer(&owner, &name), state.writer(&target, &name))
+    } else {
+        (state.writer(&target, &name), state.writer(&owner, &name))
+    };
+    blocking(move || {
+        let _first = lock_writer(&first);
+        let _second = lock_writer(&second);
+        let from = repo_db_path(&root, &owner, &name)?;
+        let to = repo_db_path(&root, &target, &name)?;
+        quiesce_repo(&root, &owner, &name)?;
+        if to.exists() {
+            return Err(ServeError::new(
+                StatusCode::CONFLICT,
+                format!("repository '{target}/{name}' already exists"),
+            ));
+        }
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|error| ServeError::internal(format!("create owner dir: {error}")))?;
+        }
+        for (src, dst) in repo_files(&from).into_iter().zip(repo_files(&to)) {
+            match std::fs::rename(&src, &dst) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(ServeError::internal(format!(
+                        "move {}: {error}",
+                        src.display()
+                    )))
+                }
+            }
+        }
+        if let Some(dir) = from.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        let repo = open_existing(&root, &target, &name)?;
+        Ok(Json(repo_summary(&root, &repo, target, name)?))
+    })
+    .await
+}
+
+/// Every owner namespace (directory) under the data root.
+fn scan_owners(root: &Path) -> std::result::Result<Vec<String>, ServeError> {
+    let mut owners: Vec<String> = scan_repos(root)?
+        .into_iter()
+        .map(|(owner, _)| owner)
+        .collect();
+    owners.dedup();
+    Ok(owners)
+}
+
+fn org_item(slug: &str) -> serde_json::Value {
+    serde_json::json!({ "slug": slug, "name": slug, "emoji": null, "role": "owner" })
+}
+
+/// `GET /api/orgs` — owner namespaces that hold repos, shaped like hosted
+/// organizations so the interactive first `oak push` can pick one.
+async fn list_orgs(
+    State(state): State<ServeState>,
+) -> std::result::Result<Json<serde_json::Value>, ServeError> {
+    let root = state.root.clone();
+    blocking(move || {
+        let orgs: Vec<_> = scan_owners(&root)?.iter().map(|o| org_item(o)).collect();
+        Ok(Json(serde_json::json!({ "organizations": orgs })))
+    })
+    .await
+}
+
+/// `GET /api/orgs/{slug}` — an owner namespace, 404 when it holds no repo.
+async fn get_org(
+    State(state): State<ServeState>,
+    AxPath(slug): AxPath<String>,
+) -> std::result::Result<Json<serde_json::Value>, ServeError> {
+    let root = state.root.clone();
+    blocking(move || {
+        check_segment(&slug)?;
+        if scan_owners(&root)?.contains(&slug) {
+            Ok(Json(org_item(&slug)))
+        } else {
+            Err(ServeError::not_found(format!(
+                "organization '{slug}' not found"
+            )))
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct CreateOrgRequest {
+    slug: String,
+}
+
+/// `POST /api/orgs` — accept a new owner namespace. Owners exist only as
+/// directories of repos, so nothing is stored until the first repo is.
+async fn create_org(
+    Json(req): Json<CreateOrgRequest>,
+) -> std::result::Result<Json<serde_json::Value>, ServeError> {
+    check_owner_namespace(&req.slug)?;
+    Ok(Json(org_item(&req.slug)))
 }
 
 async fn commit_info(
@@ -1233,6 +1848,7 @@ async fn commit_info(
 }
 
 fn repo_summary(
+    root: &Path,
     repo: &SqliteRepository,
     owner: String,
     name: String,
@@ -1241,15 +1857,25 @@ fn repo_summary(
         Some(b) => repo.get_branch_head(&b)?.map(|h| h.to_string()),
         None => None,
     };
+    let info = load_repo_info(repo)?;
     Ok(RepoResponse {
+        updated_at: repo_updated_at(&repo_db_path(root, &owner, &name)?),
         name,
-        description: None,
+        description: info.description,
         head,
-        is_public: true,
+        is_public: info.is_public,
         owner: Some(owner),
         emoji: None,
-        updated_at: None,
     })
+}
+
+/// Last write to the repo: the newest mtime of its database and WAL.
+fn repo_updated_at(db: &Path) -> Option<String> {
+    repo_files(db)
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
+        .max()
+        .map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339())
 }
 
 /// Every `(owner, name)` with a repo file under the data root, sorted.
@@ -1280,15 +1906,27 @@ fn scan_repos(root: &Path) -> std::result::Result<Vec<(String, String)>, ServeEr
 
 /// `GET /api/repos` — every repo under the data dir. There are no
 /// visibility rules here: anyone the server admits sees everything.
+#[derive(Deserialize)]
+struct ListReposQuery {
+    /// `name` (default) or `updated` (most recently written first).
+    #[serde(default)]
+    sort: Option<String>,
+}
+
 async fn list_repos(
     State(state): State<ServeState>,
+    Query(query): Query<ListReposQuery>,
 ) -> std::result::Result<Json<serde_json::Value>, ServeError> {
     let root = state.root.clone();
     blocking(move || {
         let mut repos = Vec::new();
         for (owner, name) in scan_repos(&root)? {
             let repo = open_existing(&root, &owner, &name)?;
-            repos.push(repo_summary(&repo, owner, name)?);
+            repos.push(repo_summary(&root, &repo, owner, name)?);
+        }
+        if query.sort.as_deref() == Some("updated") {
+            // RFC 3339 UTC timestamps sort lexically.
+            repos.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         }
         Ok(Json(serde_json::json!({ "repos": repos })))
     })
@@ -1303,7 +1941,7 @@ async fn get_repo(
     let root = state.root.clone();
     blocking(move || {
         let repo = open_existing(&root, &owner, &name)?;
-        Ok(Json(repo_summary(&repo, owner, name)?))
+        Ok(Json(repo_summary(&root, &repo, owner, name)?))
     })
     .await
 }
@@ -1311,7 +1949,7 @@ async fn get_repo(
 /// `GET /api/{owner}/{name}/branches/{branch}` — the branch head plus, for a
 /// known branch, the full row hosted's branch detail carries (publication
 /// refresh needs every field to certify a description/close). Unknown
-/// branch → `{ "head": null }`.
+/// branch → 404, as on the hosted server.
 async fn get_branch(
     State(state): State<ServeState>,
     AxPath((owner, name, branch)): AxPath<(String, String, String)>,
@@ -1321,7 +1959,9 @@ async fn get_branch(
         let repo = open_existing(&root, &owner, &name)?;
         let head = repo.get_branch_head(&branch)?.map(|h| h.to_string());
         let Some(row) = repo.get_branch(&branch)? else {
-            return Ok(Json(serde_json::json!({ "head": head })));
+            return Err(ServeError::not_found(format!(
+                "branch '{branch}' not found in '{owner}/{name}'"
+            )));
         };
         let row = branch_to_pull(&row);
         let mut detail = serde_json::json!({
@@ -2209,7 +2849,7 @@ async fn merge_branch(
             Some(parent_head) => {
                 use crate::commands::merge::{MergeBaseIdentity, MergeBaseUnavailable};
                 match crate::commands::merge::resolve_merge_base_identity_from_heads(
-                    &repo,
+                    &*repo,
                     &branch,
                     Some(&branch_head),
                     Some(&parent),
@@ -2887,6 +3527,14 @@ async fn staged_push_v1(
                 ));
             }
 
+            let staged = StageObjects {
+                repo: &repo,
+                stage_id: &req.stage_id,
+            };
+            let staged_trees = staged.all(STAGE_TREE)?;
+            let staged_blobs = staged.all(STAGE_BLOB)?;
+            let staged_chunks = staged.all(STAGE_CHUNK)?;
+
             // Rebuild and verify the complete session commit closure from
             // durable storage immediately before the CAS. This catches a
             // missing/corrupt tree, blob, or chunk after its earlier stage.
@@ -2918,7 +3566,7 @@ async fn staged_push_v1(
                         || published.commits.contains(hash.as_str()))
                 },
                 |hash| {
-                    if session.trees.contains(hash.as_str())
+                    if staged_trees.contains(hash.as_str())
                         || published.trees.contains(hash.as_str())
                     {
                         repo.get_tree(hash).map_err(|error| error.to_string())
@@ -2927,7 +3575,7 @@ async fn staged_push_v1(
                     }
                 },
                 |hash| {
-                    if session.blobs.contains(hash.as_str())
+                    if staged_blobs.contains(hash.as_str())
                         || published.blobs.contains(hash.as_str())
                     {
                         verify_stored_blob(&repo, hash).map_err(|error| error.to_string())
@@ -2961,8 +3609,7 @@ async fn staged_push_v1(
                 if hash == Tree::empty_hash() || !reachable_trees.insert(hash.to_string()) {
                     continue;
                 }
-                if !session.trees.contains(hash.as_str())
-                    && !published.trees.contains(hash.as_str())
+                if !staged_trees.contains(hash.as_str()) && !published.trees.contains(hash.as_str())
                 {
                     return Err(ServeError::bad_request(format!(
                         "final staged closure references unowned tree {hash}"
@@ -2982,7 +3629,7 @@ async fn staged_push_v1(
                                     Some(chunks) => reachable_chunks.extend(
                                         chunks.into_iter().map(|chunk| chunk.hash.to_string()),
                                     ),
-                                    None if session.blobs.contains(entry.hash.as_str()) => {
+                                    None if staged_blobs.contains(entry.hash.as_str()) => {
                                         return Err(ServeError::bad_request(format!(
                                             "final staged closure is missing blob mapping {}",
                                             entry.hash
@@ -2995,21 +3642,18 @@ async fn staged_push_v1(
                     }
                 }
             }
-            let orphan = session
-                .trees
+            let orphan = staged_trees
                 .iter()
                 .find(|hash| !reachable_trees.contains(*hash))
                 .map(|hash| ("tree", hash))
                 .or_else(|| {
-                    session
-                        .blobs
+                    staged_blobs
                         .iter()
                         .find(|hash| !reachable_blobs.contains(*hash))
                         .map(|hash| ("blob", hash))
                 })
                 .or_else(|| {
-                    session
-                        .chunks
+                    staged_chunks
                         .iter()
                         .find(|hash| !reachable_chunks.contains(*hash))
                         .map(|hash| ("chunk", hash))
@@ -3061,8 +3705,8 @@ async fn staged_push_v1(
             record_published_objects(
                 &repo,
                 session.commits.iter().cloned(),
-                session.trees.iter().cloned(),
-                session.blobs.iter().cloned(),
+                staged_trees.iter().cloned(),
+                staged_blobs.iter().cloned(),
             )?;
             let completed = sessions
                 .get_mut(&req.stage_id)
@@ -3097,6 +3741,10 @@ async fn staged_push_v1(
         let published = published_object_closure(&repo)?;
         validate_staged_mapping_proof_tokens(&owner, &name, &req.blobs, &published, &repo)?;
         let session = sessions.get(&req.stage_id).cloned().unwrap_or_default();
+        let staged = StageObjects {
+            repo: &repo,
+            stage_id: &req.stage_id,
+        };
         let admitted = validate_staged_closure(
             &req,
             |hash| {
@@ -3104,16 +3752,14 @@ async fn staged_push_v1(
                     || published.commits.contains(hash.as_str()))
             },
             |hash| {
-                if session.trees.contains(hash.as_str()) || published.trees.contains(hash.as_str())
-                {
+                if staged.tree(hash.as_str()) || published.trees.contains(hash.as_str()) {
                     repo.get_tree(hash).map_err(|error| error.to_string())
                 } else {
                     Ok(None)
                 }
             },
             |hash| {
-                if session.blobs.contains(hash.as_str()) || published.blobs.contains(hash.as_str())
-                {
+                if staged.blob(hash.as_str()) || published.blobs.contains(hash.as_str()) {
                     verify_stored_blob(&repo, hash).map_err(|error| error.to_string())
                 } else {
                     Ok(false)
@@ -3136,7 +3782,7 @@ async fn staged_push_v1(
                 "staged commits must belong to the target branch",
             ));
         }
-        let updated_session =
+        let (updated_session, delta) =
             updated_stage_session(&repo, &req, &admitted, sessions.get(&req.stage_id))?;
         let prior_session = sessions.get(&req.stage_id).cloned();
 
@@ -3173,6 +3819,7 @@ async fn staged_push_v1(
                 "staged session changed concurrently; retry the same request",
             ));
         }
+        store_stage_delta(&repo, &req.stage_id, &delta)?;
         sessions.insert(req.stage_id.clone(), updated_session);
         store_stage_sessions(&repo, &sessions)?;
         bulk.commit()?;
@@ -4914,6 +5561,21 @@ async fn cli_auth_submit(
     }
 }
 
+/// Gzip JSON responses big enough to matter (a pull or `blobs/info` over a
+/// real network), at the fastest level so loopback clones don't pay for it.
+/// Chunk bytes (`application/octet-stream`) are left alone: stored chunks of
+/// incompressible content wouldn't shrink, and the CLI's batch reader frames
+/// them itself.
+fn response_compression(
+) -> tower_http::compression::CompressionLayer<impl tower_http::compression::Predicate> {
+    use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
+    tower_http::compression::CompressionLayer::new()
+        .quality(tower_http::CompressionLevel::Fastest)
+        .compress_when(
+            SizeAbove::new(32 * 1024).and(NotForContentType::const_new("application/octet-stream")),
+        )
+}
+
 fn build_router(state: ServeState) -> Router {
     Router::new()
         .route(
@@ -4930,7 +5592,22 @@ fn build_router(state: ServeState) -> Router {
                 .post(create_repo)
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
-        .route("/api/{owner}/{name}", get(get_repo))
+        .route(
+            "/api/orgs",
+            get(list_orgs)
+                .post(create_org)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/api/orgs/{slug}", get(get_org))
+        .route("/api/{owner}/{name}", get(get_repo).delete(delete_repo))
+        .route(
+            "/api/{owner}/{name}/visibility",
+            patch(set_visibility).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/{owner}/{name}/transfer",
+            post(transfer_repo).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/{owner}/{name}/push", post(push))
         .route("/api/{owner}/{name}/push/staged-v1", post(staged_push_v1))
         .route(
@@ -5018,6 +5695,7 @@ fn build_router(state: ServeState) -> Router {
         .route("/api/{owner}/{name}/chunks/fetch/{hash}", get(fetch_chunk))
         // Allow large blob/chunk uploads (default axum limit is 2 MB).
         .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024))
+        .layer(response_compression())
         .with_state(state)
 }
 
@@ -5296,9 +5974,9 @@ mod tests {
             },
             manifest_roots: large_membership.clone(),
             commits: large_membership.clone(),
-            trees: large_membership.clone(),
-            blobs: large_membership.clone(),
-            chunks: large_membership,
+            legacy_trees: large_membership.clone(),
+            legacy_blobs: large_membership.clone(),
+            legacy_chunks: large_membership,
             ..ServeStageSession::default()
         };
         assert!(serde_json::to_vec(&large).unwrap().len() > 1024 * 1024);
@@ -5326,9 +6004,9 @@ mod tests {
         assert!(retained.values().all(|session| {
             serde_json::to_vec(session).unwrap().len() < 512
                 && session.commits.is_empty()
-                && session.trees.is_empty()
-                && session.blobs.is_empty()
-                && session.chunks.is_empty()
+                && session.legacy_trees.is_empty()
+                && session.legacy_blobs.is_empty()
+                && session.legacy_chunks.is_empty()
                 && session.manifest_roots.is_empty()
                 && session.totals == ServeStageTotals::default()
         }));
@@ -6812,10 +7490,7 @@ mod tests {
             .unwrap();
         assert_eq!(tombstone.state, ServeStageState::Aborted);
         assert!(tombstone.commits.is_empty());
-        assert!(tombstone.trees.is_empty());
-        assert!(tombstone.blobs.is_empty());
-        assert!(tombstone.blob_mappings.is_empty());
-        assert!(tombstone.chunks.is_empty());
+        assert!(!repo.serve_stage_ids().unwrap().contains(&stage.stage_id));
         assert_eq!(tombstone.totals, ServeStageTotals::default());
         assert!(repo.get_branch_head("main").unwrap().is_none());
 
@@ -7295,9 +7970,10 @@ mod tests {
         let tombstone = sessions.get(&final_request.stage_id).unwrap();
         assert_eq!(tombstone.state, ServeStageState::Completed);
         assert!(tombstone.commits.is_empty());
-        assert!(tombstone.trees.is_empty());
-        assert!(tombstone.blobs.is_empty());
-        assert!(tombstone.chunks.is_empty());
+        assert!(!repo
+            .serve_stage_ids()
+            .unwrap()
+            .contains(&final_request.stage_id));
         assert!(tombstone.manifest_roots.is_empty());
         assert_eq!(tombstone.totals, ServeStageTotals::default());
         assert!(serde_json::to_vec(tombstone).unwrap().len() < 512);
@@ -7616,12 +8292,12 @@ mod tests {
         let first = published_object_closure(&repo).unwrap();
         assert!(first.commits.contains(commit.hash.as_str()));
         assert!(repo
-            .get_metadata(MetadataKey::ServePublishedClosure)
+            .get_metadata(MetadataKey::ServePublishedIndex)
             .unwrap()
             .is_some());
 
         // Removing the row makes a rescan fail. A second lookup still
-        // succeeds from the persisted monotonic cache, proving staging does
+        // succeeds from the persisted monotonic index, proving staging does
         // not repeatedly charge the full published graph.
         let connection =
             rusqlite::Connection::open(repo_db_path(&root, "oak", "oak").unwrap()).unwrap();
@@ -7639,6 +8315,103 @@ mod tests {
         assert!(cached.commits.contains(commit.hash.as_str()));
     }
 
+    #[test]
+    fn legacy_inline_stage_receipts_move_into_the_table() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let repo = open_for_write(&root, "oak", "oak").unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let (tree, blob, chunk) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
+        // The shape an older `oak serve` wrote: receipts inline in the header.
+        repo.set_metadata(
+            MetadataKey::StagedPushV1Sessions,
+            &serde_json::json!({
+                "active-stage-0123456789abcdef": {
+                    "branch": "topic", "branch_identity": "x", "expected_head": null,
+                    "updated_at": now, "state": "active",
+                    "trees": [tree], "blobs": [blob],
+                    "blob_mappings": {blob.clone(): "digest"}, "chunks": [chunk],
+                },
+                "done-stage-0123456789abcdef": {
+                    "branch": "topic", "branch_identity": "x", "expected_head": null,
+                    "updated_at": now, "state": "completed", "completed_target": tree,
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sessions = load_active_stage_sessions(&repo).unwrap();
+        let staged = StageObjects {
+            repo: &repo,
+            stage_id: "active-stage-0123456789abcdef",
+        };
+        assert!(staged.tree(&tree));
+        assert!(staged.blob(&blob));
+        assert_eq!(
+            staged.blob_mapping(&blob).unwrap().as_deref(),
+            Some("digest")
+        );
+        assert!(staged.has(STAGE_CHUNK, &chunk));
+        // Re-stored headers no longer carry the receipts.
+        store_stage_sessions(&repo, &sessions).unwrap();
+        let raw = repo
+            .get_metadata(MetadataKey::StagedPushV1Sessions)
+            .unwrap()
+            .unwrap();
+        assert!(!raw.contains(&blob), "{raw}");
+        assert!(staged.blob(&blob));
+        // Ending the session drops its receipts.
+        let mut sessions = load_active_stage_sessions(&repo).unwrap();
+        compact_aborted_stage_session(
+            sessions.get_mut("active-stage-0123456789abcdef").unwrap(),
+            now,
+        );
+        store_stage_sessions(&repo, &sessions).unwrap();
+        assert!(!staged.blob(&blob));
+        assert!(repo.serve_stage_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_published_closure_json_migrates_into_the_index() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let repo = open_for_write(&root, "oak", "oak").unwrap();
+        let chunk = b"legacy chunk".to_vec();
+        let chunk_hash = hash_bytes(&chunk);
+        repo.store_chunk(&chunk_hash, &chunk).unwrap();
+        let commit = "cd".repeat(32);
+        // Written by an older `oak serve` (no chunk tracking yet).
+        repo.set_metadata(
+            MetadataKey::ServePublishedClosure,
+            &serde_json::json!({
+                "commits": [commit],
+                "trees": [],
+                "blobs": [],
+                "chunks": [chunk_hash.to_string()],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let published = published_object_closure(&repo).unwrap();
+        assert!(published.commits.contains(&commit));
+        assert!(published.chunks.contains(chunk_hash.as_str()));
+        assert!(!published.commits.contains(&"ef".repeat(32)));
+        assert!(repo
+            .get_metadata(MetadataKey::ServePublishedClosure)
+            .unwrap()
+            .is_none());
+        // A downgraded binary that writes the JSON again is folded back in.
+        repo.set_metadata(
+            MetadataKey::ServePublishedClosure,
+            &serde_json::json!({"commits": ["ef".repeat(32)], "trees": [], "blobs": []})
+                .to_string(),
+        )
+        .unwrap();
+        let published = published_object_closure(&repo).unwrap();
+        assert!(published.commits.contains(&"ef".repeat(32)));
+        assert!(published.commits.contains(&commit));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn bounded_chunk_download_links_binary_fetches_scoped_by_capability() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -7650,12 +8423,8 @@ mod tests {
         let unpublished = b"not published".to_vec();
         let unpublished_hash = hash_bytes(&unpublished);
         repo.store_chunk(&unpublished_hash, &unpublished).unwrap();
-        let mut closure = PublishedObjectClosure {
-            chunk_closure_complete: true,
-            ..PublishedObjectClosure::default()
-        };
-        closure.chunks.insert(hash.to_string());
-        store_published_object_closure(&repo, &closure).unwrap();
+        record_published_objects(&repo, [], [], []).unwrap();
+        record_published_hashes(&repo, PUBLISHED_CHUNK, &[hash.to_string()]).unwrap();
         let base = spawn_server(root).await;
 
         let linked: ChunkDownloadResponse = test_client()
@@ -8640,6 +9409,239 @@ mod tests {
             get_json(format!("{base}/api/oak/nope/ci/runs")).await.0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repo_admin_settings_delete_transfer_and_orgs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        seed_branch(&root, "topic", "topic");
+        let base = spawn_server(root.clone()).await;
+        let client = test_client();
+
+        // Created settings are stored and reported back.
+        let created: serde_json::Value = client
+            .post(format!("{base}/api/repos"))
+            .json(&serde_json::json!({
+                "name": "notes",
+                "description": "team notes",
+                "is_public": false,
+                "organization_slug": "acme",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created["is_public"], false);
+        let (status, repo) = get_json(format!("{base}/api/acme/notes")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(repo["description"], "team notes");
+        assert_eq!(repo["is_public"], false);
+        assert!(repo["updated_at"].as_str().is_some());
+        // Re-creating keeps the stored settings.
+        client
+            .post(format!("{base}/api/repos"))
+            .json(&serde_json::json!({"name": "notes", "is_public": true, "organization_slug": "acme"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            get_json(format!("{base}/api/acme/notes")).await.1["is_public"],
+            false
+        );
+        // Repos from before stored settings stay public.
+        assert_eq!(
+            get_json(format!("{base}/api/oak/oak")).await.1["is_public"],
+            true
+        );
+
+        let patched: serde_json::Value = client
+            .patch(format!("{base}/api/acme/notes/visibility"))
+            .json(&serde_json::json!({"is_public": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patched["is_public"], true);
+        assert_eq!(
+            get_json(format!("{base}/api/acme/notes")).await.1["is_public"],
+            true
+        );
+        let missing = client
+            .patch(format!("{base}/api/acme/nope/visibility"))
+            .json(&serde_json::json!({"is_public": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Owners double as organizations.
+        let (status, orgs) = get_json(format!("{base}/api/orgs")).await;
+        assert_eq!(status, StatusCode::OK);
+        let slugs: Vec<_> = orgs["organizations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|org| org["slug"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(slugs, vec!["acme", "oak"]);
+        assert_eq!(
+            get_json(format!("{base}/api/orgs/acme")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get_json(format!("{base}/api/orgs/ghost")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let reserved = client
+            .post(format!("{base}/api/repos"))
+            .json(&serde_json::json!({"name": "x", "organization_slug": "orgs"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reserved.status(), StatusCode::BAD_REQUEST);
+
+        // Transfer moves history and settings; collisions are refused.
+        let moved: serde_json::Value = client
+            .post(format!("{base}/api/oak/oak/transfer"))
+            .json(&serde_json::json!({"to_user": "zed"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(moved["owner"], "zed");
+        assert_eq!(
+            get_json(format!("{base}/api/oak/oak")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, branches) = get_json(format!("{base}/api/zed/oak/branches")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(branches["branches"][0]["name"], "topic");
+        assert!(!root.join("oak").exists());
+        open_for_write(&root, "acme", "oak").unwrap();
+        let collide = client
+            .post(format!("{base}/api/zed/oak/transfer"))
+            .json(&serde_json::json!({"to_organization": "acme"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(collide.status(), StatusCode::CONFLICT);
+
+        // Delete removes the database and its sidecars.
+        let deleted: serde_json::Value = client
+            .delete(format!("{base}/api/zed/oak"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(
+            get_json(format!("{base}/api/zed/oak")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert!(!root.join("zed").exists());
+        let again = client
+            .delete(format!("{base}/api/zed/oak"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn large_json_responses_are_gzipped_for_clients_that_accept_it() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        {
+            let repo = open_for_write(&root, "oak", "oak").unwrap();
+            open_feature(&repo, "big", "big");
+            let content = "line of text that compresses well\n".repeat(64);
+            let files: Vec<(String, String)> = (0..64)
+                .map(|i| (format!("src/f{i}.txt"), format!("{i}\n{content}")))
+                .collect();
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(p, c)| (p.as_str(), c.as_str()))
+                .collect();
+            commit_tree(&repo, "big", None, &files);
+        }
+        let base = spawn_server(root).await;
+        crate::http::ensure_crypto_provider();
+        let raw = reqwest::Client::builder().no_gzip().build().unwrap();
+        let url = format!("{base}/api/oak/oak/pull?branch_name=big");
+        let gzipped = raw
+            .get(&url)
+            .header("accept-encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gzipped.status(), StatusCode::OK);
+        assert_eq!(gzipped.headers()["content-encoding"], "gzip");
+        let plain = raw.get(&url).send().await.unwrap();
+        assert!(plain.headers().get("content-encoding").is_none());
+        let plain_len = plain.bytes().await.unwrap().len();
+        assert!(plain_len > 32 * 1024, "{plain_len}");
+        assert!(gzipped.bytes().await.unwrap().len() < plain_len / 4);
+        // The CLI's client decodes transparently.
+        let decoded: PullResponse = test_client()
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(decoded.blobs.len(), 64);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unknown_branch_and_dot_segments_are_rejected() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        seed_branch(&root, "topic", "topic");
+        let base = spawn_server(root).await;
+        assert_eq!(
+            get_json(format!("{base}/api/oak/oak/branches/ghost"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get_json(format!("{base}/api/oak/oak/branches/topic"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        // `.` would resolve the owner directory to the data root itself.
+        assert!(check_segment(".").is_err());
+        assert!(check_segment("..").is_err());
+        assert!(check_segment("a/b").is_err());
+        assert!(check_segment("ok.name-1_x").is_ok());
+    }
+
+    #[test]
+    fn writer_locks_for_unknown_repos_are_pruned() {
+        let state = ServeState::new(PathBuf::from("/nonexistent"), None);
+        let held = state.writer("oak", "oak");
+        for i in 0..(MAX_IDLE_WRITER_LOCKS * 3) {
+            drop(state.writer("ghost", &format!("r{i}")));
+        }
+        drop(state.writer("bad/owner", "x"));
+        let writers = state.writers.lock().unwrap();
+        assert!(writers.len() <= MAX_IDLE_WRITER_LOCKS + 1);
+        assert!(writers.contains_key("oak/oak"));
+        assert!(!writers.keys().any(|key| key.starts_with("bad/")));
+        drop(writers);
+        // The held lock is still the shared one.
+        assert!(Arc::ptr_eq(&held, &state.writer("oak", "oak")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
