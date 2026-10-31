@@ -341,6 +341,23 @@ pub async fn run(force: bool, canary: bool, channel: Option<Channel>) -> Result<
     }
 }
 
+/// `oak upgrade --auto`: what the daily check starts, detached and logging to
+/// `~/.oak/auto-update.log`, when it finds a new nightly build (see
+/// [`crate::commands::version_check`]). Installs the current nightly without
+/// prompting, unless the channel has since moved off nightly or another
+/// automatic update is already running.
+pub async fn run_auto() -> Result<()> {
+    if update_channel::selected() != Channel::Nightly {
+        output::info("The update channel is no longer nightly; nothing to do.");
+        return Ok(());
+    }
+    let Some(_lock) = crate::commands::version_check::AutoUpdateLock::acquire() else {
+        output::info("Another automatic update is already running.");
+        return Ok(());
+    };
+    run(true, false, None).await
+}
+
 async fn run_stable(platform: &str, force: bool, current_version: &str) -> Result<()> {
     output::info("Checking for updates...");
 

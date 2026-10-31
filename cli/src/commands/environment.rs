@@ -101,6 +101,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_NO_AUTO_UPDATE",
+        category: "network",
+        policy: ValuePolicy::Shown,
+        description: "Any value stops the nightly channel from installing new builds in the background; the update notice still prints.",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_URL",
         category: "network",
         policy: ValuePolicy::NormalizedUrl,
@@ -372,6 +379,15 @@ struct UpdateCheck {
     last_check_unix: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_check_due_unix: Option<u64>,
+    /// On the nightly channel, whether a new build is installed in the
+    /// background by a detached `oak upgrade --auto`.
+    auto_update: bool,
+    /// Why it isn't (nightly channel only): `OAK_NO_AUTO_UPDATE`,
+    /// `debug_build`, `cargo_target_dir`, or `unknown_executable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_update_blocked_by: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_update_log: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -482,6 +498,8 @@ fn update_check() -> UpdateCheck {
         .and_then(|value| value.get("last_check").and_then(|v| v.as_u64()));
     let interval = super::version_check::CHECK_INTERVAL_SECS;
     let channel = super::update_channel::selected();
+    let nightly = channel == super::update_channel::Channel::Nightly;
+    let auto_blocked_by = super::version_check::auto_update_blocked_by();
     UpdateCheck {
         enabled: !disabled,
         disabled_by: disabled.then_some("OAK_NO_UPDATE_CHECK"),
@@ -510,6 +528,12 @@ fn update_check() -> UpdateCheck {
         state_file: state_file.map(|path| path.display().to_string()),
         last_check_unix: last,
         next_check_due_unix: last.map(|last| last.saturating_add(interval)),
+        auto_update: nightly && !disabled && auto_blocked_by.is_none(),
+        auto_update_blocked_by: if nightly { auto_blocked_by } else { None },
+        auto_update_log: nightly
+            .then(super::version_check::auto_update_log_path)
+            .flatten()
+            .map(|path| path.display().to_string()),
     }
 }
 
@@ -559,6 +583,16 @@ pub fn run(json: bool) -> Result<()> {
         check.timeout_secs,
         check.endpoint
     ));
+    if check.auto_update {
+        crate::output::print_line(&format!(
+            "Auto-update: a new nightly build is installed in the background by `oak upgrade --auto` (log: {}).",
+            check.auto_update_log.as_deref().unwrap_or("~/.oak/auto-update.log")
+        ));
+    } else if let Some(reason) = check.auto_update_blocked_by {
+        crate::output::print_line(&format!(
+            "Auto-update: off ({reason}); new nightly builds are only announced."
+        ));
+    }
     crate::output::print_line("No other background network activity.");
     Ok(())
 }

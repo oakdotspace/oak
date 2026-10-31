@@ -964,6 +964,10 @@ enum Commands {
         /// update channel (a later `oak upgrade` returns to it)
         #[arg(long)]
         canary: bool,
+        /// Install the current nightly unattended (what the daily check runs
+        /// in the background on the nightly channel)
+        #[arg(long, hide = true, conflicts_with_all = ["force", "channel", "canary"])]
+        auto: bool,
     },
 
     /// Log in to an Oak server
@@ -4729,7 +4733,14 @@ fn main() {
             force,
             channel,
             canary,
-        } => rt.block_on(commands::upgrade::run(force, canary, channel)),
+            auto,
+        } => rt.block_on(async {
+            if auto {
+                commands::upgrade::run_auto().await
+            } else {
+                commands::upgrade::run(force, canary, channel).await
+            }
+        }),
 
         Commands::Login { remote } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
