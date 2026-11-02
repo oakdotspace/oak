@@ -25,7 +25,7 @@ Oak's server-side async/PostgreSQL storage lives in a separate, private tree.
 
 ## Installing
 
-Oak is in **public beta** (v0.108.1). Install the prebuilt `oak` binary:
+Oak is in **public beta** (v0.108.2). Install the prebuilt `oak` binary:
 
 ```bash
 curl -fsSL oak.space/install | sh
