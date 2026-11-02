@@ -242,6 +242,44 @@ enum Commands {
         append: bool,
     },
 
+    /// Start a task: create a branch named after SUMMARY from latest main
+    /// (`oak switch -c` semantics: dirty files are carried over), set its
+    /// description to SUMMARY, push it, and start `oak watch`.
+    ///
+    /// Push is skipped by `--no-push` or `watch.auto_push = false`, and watch
+    /// by `--no-watch` or `watch.enabled = false` (see `oak config`).
+    // Args live in their own struct so clap builds them in a separate
+    // function: `Commands::augment_subcommands` is one huge stack frame in
+    // debug builds, and the parse tests run on 2 MiB test threads.
+    Start(StartArgs),
+
+    /// Keep this checkout's task branch live: a background daemon merges main
+    /// in as it moves (checkpointing dirty work first; conflicts are ordinary
+    /// `oak pull` conflicts and pause it), pushes every new commit, and marks
+    /// the branch Active on the server. With no subcommand, starts it.
+    #[command(args_conflicts_with_subcommands = true)]
+    Watch {
+        #[command(subcommand)]
+        action: Option<WatchCommands>,
+
+        /// Run in this process instead of detaching (logs to stderr).
+        #[arg(long)]
+        foreground: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Read or change agent-sync settings (watch.enabled, watch.auto_pull,
+    /// watch.auto_push). Precedence: env (OAK_WATCH, OAK_WATCH_AUTO_PULL,
+    /// OAK_WATCH_AUTO_PUSH) > repo config > global ~/.oak/config.json >
+    /// your oak.space preference > default (true).
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommands,
+    },
+
     /// Finalize a branch with preflight, push, and description sync.
     Finish {
         /// Branch description to save before finishing.
@@ -2210,6 +2248,129 @@ enum AuthCommands {
     },
 }
 
+#[derive(clap::Args)]
+struct StartArgs {
+    /// One-line task summary; becomes the branch name (slugified) and
+    /// description.
+    summary: String,
+
+    /// Branch name to use instead of the slugified summary.
+    #[arg(long)]
+    name: Option<String>,
+
+    /// Do not push the new branch.
+    #[arg(long)]
+    no_push: bool,
+
+    /// Do not start `oak watch`.
+    #[arg(long)]
+    no_watch: bool,
+
+    /// Start from latest main cleanly, discarding working-tree changes.
+    #[arg(long)]
+    clean: bool,
+
+    /// Emit a machine-readable receipt.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum WatchCommands {
+    /// Start the watch daemon for this checkout (idempotent).
+    Start {
+        /// Run in this process instead of detaching (logs to stderr).
+        #[arg(long)]
+        foreground: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Stop the watch daemon and mark the branch idle.
+    Stop {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Whether watch is running, its branch, last pull/push, any pending
+    /// conflict, and the effective settings.
+    Status {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Claude Code hook entrypoint (reads the hook JSON on stdin): EVENT is
+    /// SessionStart, UserPromptSubmit, PostToolUse, or SessionEnd.
+    Hook {
+        /// Hook event name.
+        event: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommands {
+    /// Print a key's effective value (or, with --global, the global file's).
+    Get {
+        /// watch.enabled, watch.auto_pull, or watch.auto_push
+        key: String,
+
+        /// Read ~/.oak/config.json only.
+        #[arg(long)]
+        global: bool,
+
+        /// Emit machine-readable JSON (value, source, every layer).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Set a key in this checkout's repo config (or, with --global, in
+    /// ~/.oak/config.json).
+    Set {
+        /// watch.enabled, watch.auto_pull, or watch.auto_push
+        key: String,
+
+        /// true/false (also on/off, yes/no, 1/0)
+        value: String,
+
+        /// Write ~/.oak/config.json instead of the repo config.
+        #[arg(long)]
+        global: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove a key from the repo config (or, with --global, the global file).
+    Unset {
+        /// watch.enabled, watch.auto_pull, or watch.auto_push
+        key: String,
+
+        /// Edit ~/.oak/config.json instead of the repo config.
+        #[arg(long)]
+        global: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List every key with its effective value and source.
+    List {
+        /// Show only ~/.oak/config.json.
+        #[arg(long)]
+        global: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum SkillCommands {
     /// Install the `oak-vcs` agent skill into the current repo's
@@ -2510,6 +2671,26 @@ fn command_outputs_structured(command: &Commands) -> bool {
         } => *json,
         Commands::Merge { json, .. } => *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
+        Commands::Start(StartArgs { json, .. }) => *json,
+        Commands::Watch { json, action, .. } => {
+            *json
+                || matches!(
+                    action,
+                    Some(
+                        WatchCommands::Start { json: true, .. }
+                            | WatchCommands::Stop { json: true }
+                            | WatchCommands::Status { json: true }
+                            | WatchCommands::Hook { .. }
+                    )
+                )
+        }
+        Commands::Config { action } => matches!(
+            action,
+            ConfigCommands::Get { json: true, .. }
+                | ConfigCommands::Set { json: true, .. }
+                | ConfigCommands::Unset { json: true, .. }
+                | ConfigCommands::List { json: true, .. }
+        ),
         Commands::Push { json, .. } => *json,
         Commands::Pull { json, .. } => *json,
         Commands::Clone { json, .. } => *json,
@@ -2613,6 +2794,28 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Open { json: true, .. }
         | Commands::Commit { json: true, .. }
         | Commands::Finish { json: true, .. }
+        | Commands::Start(StartArgs { json: true, .. })
+        | Commands::Watch {
+            json: true,
+            action: None,
+            ..
+        }
+        | Commands::Watch {
+            action:
+                Some(
+                    WatchCommands::Start { json: true, .. }
+                    | WatchCommands::Stop { json: true }
+                    | WatchCommands::Status { json: true },
+                ),
+            ..
+        }
+        | Commands::Config {
+            action:
+                ConfigCommands::Get { json: true, .. }
+                | ConfigCommands::Set { json: true, .. }
+                | ConfigCommands::Unset { json: true, .. }
+                | ConfigCommands::List { json: true, .. },
+        }
         | Commands::Push { json: true, .. }
         | Commands::Pull { json: true, .. }
         | Commands::Clone { json: true, .. }
@@ -3029,6 +3232,7 @@ fn main() {
             | Commands::Tree { .. }
             | Commands::Environment { .. }
             | Commands::Change { .. }
+            | Commands::Watch { .. }
             | Commands::Branch {
                 action: Some(BranchCommands::Train { .. }),
                 ..
@@ -3352,11 +3556,17 @@ fn main() {
                 } else {
                     rt.block_on(commands::mount::finish(&dest, &description))
                 }
-            } else if json {
-                rt.block_on(commands::finish::run_json(&cwd, &description))
-                    .and_then(|result| output::print_json(&result))
             } else {
-                rt.block_on(commands::finish::run(&cwd, &description))
+                // The task is ending: stop `oak watch` first so its
+                // auto-push cannot race finish's publication, and mark the
+                // branch idle.
+                rt.block_on(commands::watch::stop_for_finish(&cwd));
+                if json {
+                    rt.block_on(commands::finish::run_json(&cwd, &description))
+                        .and_then(|result| output::print_json(&result))
+                } else {
+                    rt.block_on(commands::finish::run(&cwd, &description))
+                }
             }
         }),
         Commands::Branch {
@@ -4400,7 +4610,7 @@ fn main() {
             Err(error) => Err(error),
         },
 
-        Commands::Environment { json } => commands::environment::run(json),
+        Commands::Environment { json } => commands::environment::run(&cwd, json),
 
         Commands::Change { action } => match action {
             ChangeCommands::Capture { paths, json } => {
@@ -5215,6 +5425,59 @@ fn main() {
         Commands::Skill { action } => match action {
             SkillCommands::Install { global } => commands::skill::install(global, &cwd),
         },
+
+        Commands::Start(StartArgs {
+            summary,
+            name,
+            no_push,
+            no_watch,
+            clean,
+            json,
+        }) => rt.block_on(commands::start::run(
+            &cwd,
+            &summary,
+            name.as_deref(),
+            commands::start::StartOptions {
+                no_push,
+                no_watch,
+                clean,
+            },
+            json,
+        )),
+
+        Commands::Watch {
+            action,
+            foreground,
+            json,
+        } => match action {
+            None => rt.block_on(commands::watch::start(&cwd, foreground, json)),
+            Some(WatchCommands::Start { foreground, json }) => {
+                rt.block_on(commands::watch::start(&cwd, foreground, json))
+            }
+            Some(WatchCommands::Stop { json }) => rt.block_on(commands::watch::stop(&cwd, json)),
+            Some(WatchCommands::Status { json }) => commands::watch::status(&cwd, json),
+            Some(WatchCommands::Hook { event }) => {
+                // A hook must never fail the agent's turn.
+                let _ = rt.block_on(commands::watch::hook::run(&event, &cwd));
+                Ok(())
+            }
+        },
+
+        Commands::Config { action } => match action {
+            ConfigCommands::Get { key, global, json } => {
+                commands::config::get(&cwd, &key, global, json)
+            }
+            ConfigCommands::Set {
+                key,
+                value,
+                global,
+                json,
+            } => commands::config::set(&cwd, &key, Some(&value), global, json),
+            ConfigCommands::Unset { key, global, json } => {
+                commands::config::set(&cwd, &key, None, global, json)
+            }
+            ConfigCommands::List { global, json } => commands::config::list(&cwd, global, json),
+        },
     };
 
     // A non-BrokenPipe stdout write failure (EIO, disk full behind a
@@ -5543,6 +5806,12 @@ fn print_help() {
         YELLOW,
     );
     print_cmd(
+        "start",
+        "\"SUMMARY\" [--name NAME] [--no-push] [--no-watch] [--clean] [--json]",
+        "Start a task: new branch from main, pushed, watched",
+        YELLOW,
+    );
+    print_cmd(
         "finish",
         "--desc-file FILE [--json]",
         "Finalize with preflight, push, and description sync",
@@ -5607,6 +5876,12 @@ fn print_help() {
         BLUE,
     );
     print_cmd("fetch", "[-r URL]", "Refresh the local copy of main", BLUE);
+    print_cmd(
+        "watch",
+        "[start|stop|status] [--foreground] [--json]",
+        "Keep this branch merged with main and pushed",
+        BLUE,
+    );
     print_cmd(
         "doctor",
         "--repo ORG/REPO [--verify metadata|existence|bytes]",
@@ -5724,6 +5999,12 @@ fn print_help() {
         "feedback",
         "[-m TEXT|--file FILE]",
         "Send feedback or a feature request to the Oak team",
+        WHITE,
+    );
+    print_cmd(
+        "config",
+        "get|set|unset|list [--global] [KEY [VALUE]]",
+        "Agent-sync settings (watch.enabled, watch.auto_pull, watch.auto_push)",
         WHITE,
     );
     print_cmd(

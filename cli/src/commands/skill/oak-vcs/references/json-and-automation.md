@@ -118,6 +118,11 @@ These are interactive without flags and will hang or fail unattended:
   overrides. Only set it for the server you intend to authenticate to.
 - `OAK_REPO` — `ORG/REPO` for `oak push --repo` (first-push linking without
   a TTY).
+- `OAK_WATCH`, `OAK_WATCH_AUTO_PULL`, `OAK_WATCH_AUTO_PUSH` — booleans that
+  override `watch.enabled` / `watch.auto_pull` / `watch.auto_push` (see
+  `oak config`); e.g. `OAK_WATCH=0` keeps `oak start` and the hooks from
+  running `oak watch`. `OAK_WATCH_POLL_SECS` sets watch's poll interval on
+  servers without the event stream.
 - `OAK_DIFF_TOOL` — replace the interactive diff browser with your own tool
   over two materialized trees. The tool must block until done (the trees are
   temporary), e.g. `OAK_DIFF_TOOL="code --wait --diff"`.

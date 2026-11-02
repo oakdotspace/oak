@@ -126,6 +126,23 @@ the CLI version that wrote it; re-run after `oak upgrade` to refresh it. The
 source of truth is
 [`cli/src/commands/skill/oak-vcs/`](cli/src/commands/skill/oak-vcs/).
 
+`oak skill install` (and `oak init`, when it writes `AGENTS.md`) also merges
+Claude Code hooks into the matching `settings.json` that run `oak watch hook`
+on SessionStart, UserPromptSubmit, PostToolUse, and SessionEnd. Together with
+`oak start` they make an agent's branch live:
+
+```bash
+oak start "fix the login redirect"   # branch from main, described, pushed, `oak watch` running
+oak watch status                     # watch merges main in as it moves and pushes each commit
+oak finish --desc-file desc.md       # publish; stops watch and marks the branch idle
+```
+
+`oak watch` reports merges and conflicts to the agent through the hooks and
+marks the branch Active on oak.space while it runs. Turn it off per checkout
+with `oak config set watch.enabled false` (`--global` for every repo,
+`OAK_WATCH=0` for one shell, or the Agent sync section of oak.space settings);
+`watch.auto_pull` and `watch.auto_push` toggle its two halves.
+
 ## CI and the merge gate
 
 An Oak server runs CI natively from workflow files at `.oak/workflows/*.yml`,

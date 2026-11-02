@@ -1209,6 +1209,19 @@ pub async fn run_json(path: &Path, remote_url: Option<&str>, options: PullOption
     }
 }
 
+/// `oak watch`'s in-process pull: exactly `oak pull` (same remote
+/// resolution, phases, locking and conflict state), returning the receipt
+/// and any parent-sync error instead of printing a JSON document. Narration
+/// goes to the daemon's log like any other output.
+pub(crate) async fn run_for_watch(path: &Path) -> Result<(PullJson, Option<OakError>)> {
+    match run_resolving_remote(path, None, PullOptions::default(), false, false).await? {
+        Some(pull) => Ok((pull.receipt, pull.deferred_error)),
+        None => Err(OakError::InvalidArgument(
+            "pull finished without a receipt".to_string(),
+        )),
+    }
+}
+
 async fn run_resolving_remote(
     path: &Path,
     remote_url: Option<&str>,

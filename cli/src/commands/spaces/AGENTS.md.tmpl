@@ -99,6 +99,13 @@ So a space for `{{org}}` might hold:
   state --refresh --json --compact` instead of blindly retrying.
 - Each repo's mount is independent — commit, push, and describe them
   separately, even within one cross-repo task.
+- In a space, `oak mount` *is* the task start: each mount already sits on its
+  own fresh virtual branch, so do not run `oak start` there (that, and the
+  `oak watch` live-sync daemon it launches, are for regular checkouts). If you
+  work in a regular clone instead, start each task with
+  `oak start "<summary>"`, resolve any CONFLICT that `oak watch` reports
+  immediately (`oak conflict status`, edit, `oak pull --continue`), and end
+  with `oak finish`.
 
 ## Builds and tooling — keep output off the mount
 

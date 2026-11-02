@@ -87,9 +87,11 @@ oak push --plan --json            # read-only preview of what push would send (n
 oak merge --wait                  # squash-merge into main once CI passes
 ```
 
-Starting work:
+Starting work — **begin every task with `oak start`**:
 
 ```bash
+oak start "fix the auth redirect" # branch from latest main named after the task, description set,
+                                  # pushed right away, and `oak watch` started (--json for a receipt)
 oak switch -c fix-auth-redirect   # new branch off latest available main (keeps dirty files)
 oak switch -c                     # same, with a generated name
 oak switch -c --clean             # new branch, discard dirty files, fresh main
@@ -119,6 +121,34 @@ patch. Branch diff/review JSON says what its rows prove with `evidence_kind`
 `basis: "snapshot_absence"` means "absent on the branch", not "the branch
 deleted it". `ancestry_diagnostic` names missing ancestry edges and whether
 they can matter for the merge base (`below_proven_base: true|"unknown"`).
+
+## Live sync: `oak watch`
+
+`oak start` runs `oak watch`, a per-checkout background daemon that keeps the
+task branch live while you work: when main moves it checkpoints your dirty
+work and merges main in, it pushes every new `oak commit`, and it marks the
+branch Active on oak.space. With the Claude Code hooks installed (`oak skill
+install` / `oak init` add them to `.claude/settings.json`), it tells you what
+happened as extra context after tool calls and prompts:
+
+- **"Merged the latest main ... N file(s) changed: ..."** — re-read those files
+  before editing them.
+- **"CONFLICT: ..."** — stop and resolve it **immediately**, before anything
+  else: `oak conflict status`, edit each listed file to remove the markers,
+  then `oak pull --continue` (or `oak pull --abort`). Auto-pull is paused until
+  you do; auto-push resumes after.
+- **"could not push ..."** — run `oak push` to see the error.
+
+```bash
+oak watch status --json           # running?, branch, last pull/push, pending conflict, settings
+oak watch stop                    # stop it and mark the branch idle (`oak finish` does this too)
+oak config set watch.enabled false            # this checkout; --global for ~/.oak/config.json
+oak config list --json            # effective watch.enabled/auto_pull/auto_push and their sources
+```
+
+Settings resolve env (`OAK_WATCH`, `OAK_WATCH_AUTO_PULL`, `OAK_WATCH_AUTO_PUSH`)
+> repo config > global config > your oak.space preference > default (on).
+Watch only runs in regular checkouts linked to a remote, never in mounts.
 
 ## git → oak translation
 
@@ -161,8 +191,8 @@ EOF
 oak finish --desc-file /tmp/oak-desc.txt --json
 ```
 
-`oak finish` preflights, sets the branch description, checkpoints any dirty
-work, and publishes — retryably. If a phase fails, the JSON names the
+`oak finish` stops `oak watch`, preflights, sets the branch description,
+checkpoints any dirty work, and publishes — retryably. If a phase fails, the JSON names the
 completed phase and the exact next command; run it rather than improvising.
 
 **Do not `oak merge` your own branch unless the user explicitly asked you to
@@ -188,6 +218,8 @@ land it.** Pushing makes work reviewable; merging changes main.
   requires server capability activation, never falls back to unconditional
   writes, and never retries conflicts or UNCONFIRMED outcomes automatically.
   Refresh and reconcile first; details are in the command reference.
+- Start each task with `oak start "<summary>"` and end it with `oak finish`.
+  If `oak watch` reports a CONFLICT, resolving it is your next action.
 - A conflicted or half-finished operation (merge, pull) is never a dead end:
   `oak conflict status` tells you where you are, and every in-progress
   operation has `--continue` / `--abort`. See

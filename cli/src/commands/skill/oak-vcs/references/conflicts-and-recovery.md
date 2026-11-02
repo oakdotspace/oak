@@ -17,7 +17,9 @@ locked by another oak process.
 
 ## Resolving conflicts
 
-When `oak merge` or `oak pull` stops on conflicts:
+When `oak merge` or `oak pull` stops on conflicts — including a pull that
+`oak watch` ran for you (it reports "CONFLICT: ..." through the hooks; resolve
+it before continuing your task, since auto-pull stays paused until you do):
 
 ```bash
 oak conflict status            # which operation, how many paths

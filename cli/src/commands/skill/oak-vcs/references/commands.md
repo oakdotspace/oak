@@ -7,8 +7,8 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Start a repo](#start-a-repo): init, clone, login/logout/whoami
 - [Snapshot changes](#snapshot-changes): status, info, diff, commit, restore, reset
 - [History](#history): log, hash
-- [Branches](#branches): branch, switch, desc, finish, close, split, merge, findings
-- [Sync](#sync): push, pull, fetch
+- [Branches](#branches): start, branch, switch, desc, finish, close, split, merge, findings
+- [Sync](#sync): push, pull, fetch, watch, config
 - [Sparse checkouts](#sparse-checkouts)
 - [More](#more): export, archive, open, feedback, environment, completions, upgrade
 - [Pinned local file evidence](#pinned-local-file-evidence): file inspect, tree inspect, refs inspect
@@ -389,6 +389,17 @@ fetch arbitrary ancestry or all base blob contents: missing ancestry, denied or
 missing objects, budget exhaustion, and missing merge-content bytes remain
 explicit failures/unavailable evidence, never a clean merge certification.
 
+### oak start "SUMMARY" [--name NAME] [--no-push] [--no-watch] [--clean] [--json]
+Begin a task in one step: create a branch from latest available main named
+after SUMMARY (slugified, `-2`/`-3` when taken locally or on the remote; or
+`--name`), with `oak switch -c` semantics (dirty files carried; `--clean`
+discards them), set its description to SUMMARY, publish it, and start
+`oak watch`. Push is skipped by `--no-push` or `watch.auto_push = false` (and
+when the checkout is not linked yet); watch by `--no-watch` or
+`watch.enabled = false`. A push or watch failure keeps the branch; the receipt
+(`pushed`, `push_error`, `watch_running`, `watch_error`, `branch_url`) names
+what to retry.
+
 ### oak switch [NAME]
 - `NAME` — switch to a branch (fetched from remote when not local), or with
   `-d/--detach`, detach HEAD at a commit hash
@@ -402,7 +413,7 @@ Set the current branch description (`-` for stdin). This becomes the
 squash-merge message.
 
 ### oak finish [--desc TEXT | --desc-file FILE] [--json]
-Finalize the branch: preflight, save description, checkpoint dirty work,
+Finalize the branch: stop `oak watch` (marking the branch idle), preflight, save description, checkpoint dirty work,
 publish. The JSON names the completed phase. Explicitly rejected legs may name
 a next manual command; unconfirmed publication reports no retry command and
 supplies read-only reconciliation commands instead. A retained branch-head
@@ -497,6 +508,37 @@ Fetch the current branch, then merge in the parent branch.
 
 ### oak fetch
 Refresh local `main` only; never touches the working tree or merges.
+
+### oak watch [start|stop|status] [--foreground] [--json]
+A per-checkout background daemon (state and log in `.oak/watch/`) that keeps
+the current task branch live:
+- when main moves (server event stream, or a 30s poll on servers without it,
+  e.g. `oak serve`; `OAK_WATCH_POLL_SECS` tunes it) it checkpoints dirty work
+  (`oak commit --no-verify`) and runs `oak pull`; a conflict is an ordinary
+  pull conflict (`.oak/SYNC_HEAD`) and pauses auto-pull until `oak pull
+  --continue` / `--abort` (after an abort it waits for main to move again)
+- pushes whenever the branch head moves past the last pushed head
+- heartbeats the branch as Active on oak.space (idle on stop)
+- never runs while another oak command holds the workdir lock or a
+  merge/sync is in progress; backs off on network errors; exits when the
+  branch becomes main, is closed/merged, or the checkout disappears
+- `oak watch` / `oak watch start` — start detached (idempotent);
+  `--foreground` runs in the terminal
+- `oak watch stop` — stop and mark idle; `oak watch status [--json]` —
+  running, branch, transport (`sse`/`poll`), last pull/push, pending
+  conflict, effective settings
+- `oak watch hook EVENT` — Claude Code hook entrypoint (SessionStart,
+  UserPromptSubmit, PostToolUse, SessionEnd) that prints notices as
+  `hookSpecificOutput.additionalContext`; installed into `.claude/settings.json`
+  by `oak skill install` and `oak init`
+
+### oak config get|set|unset|list [--global] [KEY [VALUE]] [--json]
+Agent-sync settings: `watch.enabled`, `watch.auto_pull`, `watch.auto_push`
+(booleans, default true). Without `--global`, `set`/`unset` edit this
+checkout's repo config; with it, `~/.oak/config.json`. `get` and `list` show
+the effective value and its source. Precedence: env (`OAK_WATCH`,
+`OAK_WATCH_AUTO_PULL`, `OAK_WATCH_AUTO_PUSH`) > repo > global > oak.space
+preference (Settings → Agent sync) > default.
 
 ## Sparse checkouts
 

@@ -6460,9 +6460,9 @@ async fn push_async_with_endpoint_outcome(
                 // lock. If another oak process already owns it — typically the
                 // `oak merge` that initiated this very push — that process is
                 // about to merge itself, so skip the offer entirely.
-                let lock = crate::resolve::resolve(work_tree)
-                    .ok()
-                    .and_then(|ctx| crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir).ok());
+                let lock = crate::resolve::resolve(work_tree).ok().and_then(|ctx| {
+                    crate::workdir_lock::WorkdirLock::try_acquire(&ctx.oak_dir).ok()
+                });
                 if let Some(lock) = lock.filter(|_| is_interactive()) {
                     let prompt = format!(
                         "Land '{name}' on main now? Otherwise the repo will look empty in the web UI until you run `oak merge`."

@@ -303,6 +303,34 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         description: "Hosts that bypass the proxy (reqwest).",
     },
     EnvVar {
+        read_by: "oak",
+        name: "OAK_WATCH",
+        category: "agent_sync",
+        policy: ValuePolicy::Shown,
+        description: "Boolean: overrides watch.enabled (whether `oak start` and the SessionStart hook run `oak watch`). Wins over repo/global config and the oak.space preference.",
+    },
+    EnvVar {
+        read_by: "oak",
+        name: "OAK_WATCH_AUTO_PULL",
+        category: "agent_sync",
+        policy: ValuePolicy::Shown,
+        description: "Boolean: overrides watch.auto_pull (oak watch merges main into the branch as it moves).",
+    },
+    EnvVar {
+        read_by: "oak",
+        name: "OAK_WATCH_AUTO_PUSH",
+        category: "agent_sync",
+        policy: ValuePolicy::Shown,
+        description: "Boolean: overrides watch.auto_push (oak watch pushes every new commit; `oak start` pushes the new branch).",
+    },
+    EnvVar {
+        read_by: "oak",
+        name: "OAK_WATCH_POLL_SECS",
+        category: "agent_sync",
+        policy: ValuePolicy::Shown,
+        description: "Seconds between oak watch's main checks when the server has no event stream (default 30).",
+    },
+    EnvVar {
         read_by: "dependency",
         name: "HOME",
         category: "paths",
@@ -416,6 +444,9 @@ struct Report {
     variables: Vec<VariableReport>,
     exported_to_child_processes: Vec<ExportedReport>,
     background_network: BackgroundNetwork,
+    /// Effective `oak watch` settings for the current directory's checkout
+    /// (or global/server/default outside one), and whether it runs here.
+    agent_sync: super::watch::WatchEnvironment,
     recommended_next_commands: Vec<&'static str>,
 }
 
@@ -429,7 +460,8 @@ struct ExportedReport {
 struct BackgroundNetwork {
     update_check: UpdateCheck,
     /// Every other network request is made only by commands whose function
-    /// requires the remote (clone, fetch, pull, push, merge, ci, ...).
+    /// requires the remote (clone, fetch, pull, push, merge, ci, ...), and
+    /// by the `oak watch` daemon while it runs (see `agent_sync`).
     other: &'static str,
 }
 
@@ -544,7 +576,7 @@ fn update_check() -> UpdateCheck {
     }
 }
 
-pub fn run(json: bool) -> Result<()> {
+pub fn run(cwd: &std::path::Path, json: bool) -> Result<()> {
     let report = Report {
         schema_version: 1,
         kind: "environment",
@@ -561,6 +593,7 @@ pub fn run(json: bool) -> Result<()> {
             update_check: update_check(),
             other: "none",
         },
+        agent_sync: super::watch::environment(cwd),
         recommended_next_commands: vec!["oak auth status --json"],
     };
     if json {
@@ -600,7 +633,24 @@ pub fn run(json: bool) -> Result<()> {
             "Auto-update: off ({reason}); new nightly builds are only announced."
         ));
     }
-    crate::output::print_line("No other background network activity.");
+    let sync = &report.agent_sync.settings;
+    crate::output::print_line(&format!(
+        "oak watch: enabled={} ({}), auto_pull={} ({}), auto_push={} ({}){}",
+        sync.enabled.value,
+        sync.enabled.source.describe(),
+        sync.auto_pull.value,
+        sync.auto_pull.source.describe(),
+        sync.auto_push.value,
+        sync.auto_push.source.describe(),
+        match report.agent_sync.running {
+            Some(true) => "; running for this checkout",
+            Some(false) => "; not running for this checkout",
+            None => "",
+        }
+    ));
+    crate::output::print_line(
+        "No other background network activity (the oak watch daemon talks to the remote only while it runs).",
+    );
     Ok(())
 }
 

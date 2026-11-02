@@ -1401,6 +1401,11 @@ pub enum MetadataKey {
     /// next pull that completes the parent sync. Consumers must ignore it
     /// when empty, unparseable, or naming a different branch.
     ParentSyncDeferred,
+    /// Per-checkout agent-sync settings written by `oak config set` (JSON
+    /// `{"watch": {"enabled", "auto_pull", "auto_push"}}`, every field
+    /// optional). Overrides the global `~/.oak/config.json`; overridden by
+    /// the `OAK_WATCH*` environment variables.
+    WatchConfig,
 }
 
 impl MetadataKey {
@@ -1429,6 +1434,7 @@ impl MetadataKey {
             MetadataKey::ServeRepoInfo => "serve_repo_info",
             MetadataKey::ServeBranchRenames => "serve_branch_renames",
             MetadataKey::ParentSyncDeferred => "parent_sync_deferred",
+            MetadataKey::WatchConfig => "watch_config",
         }
     }
 }

@@ -20,6 +20,12 @@
 //! out of date is worse than stomping local edits (which belong upstream in
 //! this directory instead). Unchanged files are left untouched so re-installs
 //! are cheap and quiet.
+//!
+//! Install also wires the `oak watch` Claude Code hooks into the matching
+//! `settings.json` (`.claude/settings.json`, or `~/.claude/settings.json`
+//! with `--global`) — see [`install_claude_hooks`]. Settings are a user file,
+//! so that step *merges*: existing keys and hooks are kept, and an Oak hook
+//! already present is not added twice.
 
 use std::fs;
 use std::path::Path;
@@ -115,6 +121,11 @@ pub fn install(global: bool, cwd: &Path) -> Result<()> {
             dir.display()
         ));
     }
+    let settings_path = skills_root
+        .parent()
+        .map(|claude_dir| claude_dir.join("settings.json"))
+        .ok_or_else(|| OakError::InvalidArgument("invalid skills directory".to_string()))?;
+    report_hooks_install(&settings_path, install_claude_hooks(&settings_path));
     output::info(
         "Claude Code picks it up automatically. For agents that only read AGENTS.md, add a line \
          like: \"Read .claude/skills/oak-vcs/SKILL.md before using version control here.\"",
@@ -122,9 +133,160 @@ pub fn install(global: bool, cwd: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Claude Code events wired to `oak watch hook <event>`.
+const WATCH_HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PostToolUse",
+    "SessionEnd",
+];
+/// Marker identifying an Oak-installed hook command.
+const WATCH_HOOK_COMMAND: &str = "oak watch hook";
+
+/// What [`install_claude_hooks`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HooksInstall {
+    /// Added hooks for these events.
+    Added(Vec<&'static str>),
+    /// Every event already runs `oak watch hook`.
+    AlreadyPresent,
+}
+
+/// Merge the `oak watch` hooks into the Claude Code settings file at `path`,
+/// creating it if needed. Keeps every existing key and hook; an event that
+/// already runs an `oak watch hook` command is left alone. A file that is not
+/// a JSON object is refused rather than rewritten.
+pub fn install_claude_hooks(path: &Path) -> Result<HooksInstall> {
+    use serde_json::{json, Map, Value};
+
+    let mut settings = match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => Value::Object(Map::new()),
+        Ok(text) => serde_json::from_str::<Value>(&text).map_err(|e| {
+            OakError::InvalidArgument(format!(
+                "{} is not valid JSON ({e}); fix it, then re-run to add the oak watch hooks",
+                path.display()
+            ))
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(root) = settings.as_object_mut() else {
+        return Err(OakError::InvalidArgument(format!(
+            "{} is not a JSON object; not adding the oak watch hooks",
+            path.display()
+        )));
+    };
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(hooks) = hooks.as_object_mut() else {
+        return Err(OakError::InvalidArgument(format!(
+            "\"hooks\" in {} is not an object; not adding the oak watch hooks",
+            path.display()
+        )));
+    };
+    let mut added = Vec::new();
+    for event in WATCH_HOOK_EVENTS {
+        let groups = hooks
+            .entry(event.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Some(groups) = groups.as_array_mut() else {
+            continue;
+        };
+        let present = groups.iter().any(|group| {
+            group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .is_some_and(|hooks| {
+                    hooks.iter().any(|hook| {
+                        hook.get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|command| command.contains(WATCH_HOOK_COMMAND))
+                    })
+                })
+        });
+        if present {
+            continue;
+        }
+        groups.push(json!({
+            "hooks": [{
+                "type": "command",
+                "command": format!("{WATCH_HOOK_COMMAND} {event}"),
+                "timeout": 10,
+            }]
+        }));
+        added.push(*event);
+    }
+    if added.is_empty() {
+        return Ok(HooksInstall::AlreadyPresent);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(&settings)
+        .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+    fs::write(path, format!("{text}\n"))?;
+    Ok(HooksInstall::Added(added))
+}
+
+/// Narrate an [`install_claude_hooks`] outcome; a failure is a warning, not
+/// an error, since the skill itself installed fine.
+pub fn report_hooks_install(path: &Path, outcome: Result<HooksInstall>) {
+    match outcome {
+        Ok(HooksInstall::Added(events)) => output::success(&format!(
+            "Added oak watch hooks ({}) to {}",
+            events.join(", "),
+            path.display()
+        )),
+        Ok(HooksInstall::AlreadyPresent) => {
+            output::vlog(&format!("oak watch hooks already in {}", path.display()))
+        }
+        Err(error) => output::warning(&format!("oak watch hooks not installed: {error}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hooks_merge_into_existing_settings_without_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".claude/settings.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"permissions":{"allow":["Bash(ls)"]},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo bye"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            install_claude_hooks(&path).unwrap(),
+            HooksInstall::Added(WATCH_HOOK_EVENTS.to_vec())
+        );
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(settings["permissions"]["allow"][0], "Bash(ls)");
+        assert_eq!(
+            settings["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "echo bye"
+        );
+        let start = settings["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(start.len(), 2, "existing SessionStart hook kept");
+        assert_eq!(
+            start[1]["hooks"][0]["command"],
+            "oak watch hook SessionStart"
+        );
+
+        assert_eq!(
+            install_claude_hooks(&path).unwrap(),
+            HooksInstall::AlreadyPresent
+        );
+
+        fs::write(&path, "not json").unwrap();
+        assert!(install_claude_hooks(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
+    }
 
     /// The frontmatter is the skill's identity: the directory name must match
     /// the `name:` field or skill-aware agents refuse to load it.

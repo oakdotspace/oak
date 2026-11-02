@@ -39,6 +39,9 @@ oak pull            # bring the current branch up to date
 oak pull --json     # same, one receipt on stdout: heads, parent heads, description, convergence
 oak pull --branch-only # refresh only this branch + description; skips parent sync (status shows parent_sync_deferred)
 
+oak start "task summary"           # start a task: branch from main, described, pushed, `oak watch` running
+oak watch status --json            # live-sync daemon: merges main in, pushes commits, reports conflicts via hooks
+oak config set watch.enabled false # turn watch off here (--global: ~/.oak/config.json; env OAK_WATCH=0)
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files)
 oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files)
 oak switch -c --clean              # create a clean generated branch, discarding dirty files
