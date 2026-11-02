@@ -168,6 +168,12 @@ pub fn set_mounts_root(root: PathBuf) {
     MOUNTS_ROOT_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(root));
 }
 
+/// Whether [`set_mounts_root`] pointed this thread at a test mounts root.
+#[cfg(test)]
+pub fn has_mounts_root_override() -> bool {
+    MOUNTS_ROOT_OVERRIDE.with(|cell| cell.borrow().is_some())
+}
+
 /// Root for all mount state. Resolution order: a per-thread override (set via
 /// [`set_mounts_root`], used by tests), then the `OAK_MOUNTS_ROOT` env var,
 /// then the `~/.oak/mounts/` default.

@@ -25,6 +25,7 @@ use oak_core::{Blob, FileMode, Hash, IgnorePatterns, Manifest, OakError, Result,
 use oak_core::{Repository, SqliteRepository};
 use tokio::runtime::Handle;
 
+use super::repo_cache::SharedBlobs;
 use super::state::{self, DirtyEntry, MountConfig, OverlayMeta};
 
 pub const ROOT_INODE: u64 = 1;
@@ -153,6 +154,9 @@ pub struct FetchCtx {
     pub sem: Arc<tokio::sync::Semaphore>,
     /// The mount's cache-writer lock (see [`MountCore`]'s `cache_writer`).
     pub cache_writer: Arc<tokio::sync::Mutex<()>>,
+    /// Blob content shared with other mounts of the repo (see
+    /// [`MountCore`]'s `shared_blobs`).
+    pub shared: Option<Arc<SharedBlobs>>,
     pub rt: Handle,
 }
 
@@ -181,7 +185,8 @@ impl FetchCtx {
     /// while we waited are skipped by `ensure_blobs_local`'s own presence check.
     pub async fn ensure_local(&self, hashes: &[Hash]) -> Result<()> {
         let _writer = self.cache_writer.lock().await;
-        super::super::blob_fetch::ensure_blobs_local(
+        ensure_local_via(
+            self.shared.as_deref(),
             self.cache.as_ref(),
             &self.remote,
             &self.owner,
@@ -190,6 +195,30 @@ impl FetchCtx {
             hashes,
         )
         .await
+    }
+}
+
+/// Fetch `hashes` into `cache`, through the repo's shared blob store when the
+/// mount has one so other mounts' fetches are reused.
+async fn ensure_local_via(
+    shared: Option<&SharedBlobs>,
+    cache: &SqliteRepository,
+    remote: &str,
+    owner: &str,
+    repo: &str,
+    token: Option<&str>,
+    hashes: &[Hash],
+) -> Result<()> {
+    match shared {
+        Some(shared) => {
+            shared
+                .ensure_local(cache, remote, owner, repo, token, hashes)
+                .await
+        }
+        None => {
+            super::super::blob_fetch::ensure_blobs_local(cache, remote, owner, repo, token, hashes)
+                .await
+        }
     }
 }
 
@@ -242,6 +271,10 @@ pub struct MountCore {
     /// one writer's rollback discards the other's chunks, and the read
     /// surfaces as a transient EIO.
     cache_writer: Arc<tokio::sync::Mutex<()>>,
+    /// Blob content shared by every mount of this repo, so a file two mounts
+    /// both read unmodified is fetched from the server once. `None` when the
+    /// store can't be opened; fetches then go straight to the server.
+    shared_blobs: Option<Arc<SharedBlobs>>,
     /// Repository ignore patterns (`.oakignore` / `.gitignore`), loaded once
     /// at mount time. Ignored paths — build output under a gitignored
     /// `target/`, `node_modules/`, etc. — are kept usable on-disk in the
@@ -283,6 +316,7 @@ fn load_mount_ignore(
     cache: &SqliteRepository,
     cfg: &MountConfig,
     token: Option<&str>,
+    shared: Option<&SharedBlobs>,
     rt: &Handle,
 ) -> IgnorePatterns {
     let mut ignore_blob: Option<Hash> = None;
@@ -320,7 +354,8 @@ fn load_mount_ignore(
         // legal there regardless of who called `new()`.
         let fetch = std::thread::scope(|s| {
             s.spawn(|| {
-                rt.block_on(super::super::blob_fetch::ensure_blobs_local(
+                rt.block_on(ensure_local_via(
+                    shared,
                     cache,
                     &cfg.remote_url,
                     &cfg.owner,
@@ -452,7 +487,15 @@ impl MountCore {
 
         // Load the repo's ignore rules from the mounted manifest so the write
         // path can skip recording build output (see the `ignore` field).
-        let ignore = load_mount_ignore(manifest, cache.as_ref(), &cfg, token.as_deref(), &rt);
+        let shared_blobs = SharedBlobs::for_mount(&cfg);
+        let ignore = load_mount_ignore(
+            manifest,
+            cache.as_ref(),
+            &cfg,
+            token.as_deref(),
+            shared_blobs.as_deref(),
+            &rt,
+        );
 
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -475,6 +518,7 @@ impl MountCore {
             base_mtime,
             fetch_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
             cache_writer: Arc::new(tokio::sync::Mutex::new(())),
+            shared_blobs,
             ignore,
         })
     }
@@ -500,6 +544,7 @@ impl MountCore {
             token: self.token.clone(),
             sem: self.fetch_sem.clone(),
             cache_writer: self.cache_writer.clone(),
+            shared: self.shared_blobs.clone(),
             rt: self.rt.clone(),
         }
     }
@@ -2609,6 +2654,104 @@ mod tests {
                 entry.path
             );
         }
+    }
+
+    /// Requests the mock remote received on `path`.
+    fn requests_to(
+        server_rt: &tokio::runtime::Runtime,
+        server: &wiremock::MockServer,
+        path: &str,
+    ) -> usize {
+        server_rt
+            .block_on(server.received_requests())
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == path)
+            .count()
+    }
+
+    /// One file (`AGENTS.md`) served by a fresh mock remote, plus a test
+    /// mounts root so both mounts share one repo cache.
+    fn shared_blob_fixture() -> (
+        tokio::runtime::Runtime,
+        wiremock::MockServer,
+        Vec<ManifestEntry>,
+        Vec<u8>,
+        TempDir,
+    ) {
+        let mounts_root = TempDir::new().unwrap();
+        state::set_mounts_root(mounts_root.path().to_path_buf());
+        let server_rt = tokio::runtime::Runtime::new().unwrap();
+        let server = server_rt.block_on(wiremock::MockServer::start());
+        let content = b"# Agents\nRead me before you start.\n".to_vec();
+        let blob_hash = oak_core::hash_bytes(&content);
+        serve_blob_contents(
+            &server_rt,
+            &server,
+            [(blob_hash.as_str().to_string(), content.clone())]
+                .into_iter()
+                .collect(),
+        );
+        let entries = vec![ManifestEntry {
+            path: "AGENTS.md".into(),
+            blob_hash,
+            mode: FileMode::Regular,
+        }];
+        (server_rt, server, entries, content, mounts_root)
+    }
+
+    fn read_path(core: &MountCore, name: &str) -> Vec<u8> {
+        let ino = core.lookup(ROOT_INODE, OsStr::new(name)).unwrap().ino;
+        core.read_full(ino).unwrap().unwrap()
+    }
+
+    #[test]
+    fn second_mount_reads_an_unmodified_file_without_refetching() {
+        let (server_rt, server, entries, content, _root) = shared_blob_fixture();
+        let (first, _rt1, _dir1) = build_lazy_core(&server.uri(), entries.clone());
+        let (second, _rt2, _dir2) = build_lazy_core(&server.uri(), entries);
+
+        assert_eq!(read_path(&first, "AGENTS.md"), content);
+        assert_eq!(read_path(&second, "AGENTS.md"), content);
+
+        // Content is fetched once. (Each mount still sizes its files for
+        // `stat` through its own `blobs/info` lookup.)
+        assert_eq!(
+            requests_to(&server_rt, &server, "/api/o/r/chunks/download"),
+            1
+        );
+    }
+
+    #[test]
+    fn concurrent_mounts_reading_one_file_fetch_it_once() {
+        let (server_rt, server, entries, content, _root) = shared_blob_fixture();
+        let mounts: Vec<_> = (0..4)
+            .map(|_| build_lazy_core(&server.uri(), entries.clone()))
+            .collect();
+
+        // Every mount goes cold at once; the remote answers slowly enough
+        // that, without the shared fetch lock, all four would be in flight.
+        let barrier = Arc::new(std::sync::Barrier::new(mounts.len()));
+        std::thread::scope(|s| {
+            let readers: Vec<_> = mounts
+                .iter()
+                .map(|(core, _, _)| {
+                    let barrier = barrier.clone();
+                    s.spawn(move || {
+                        barrier.wait();
+                        read_path(core, "AGENTS.md")
+                    })
+                })
+                .collect();
+            for reader in readers {
+                assert_eq!(reader.join().unwrap(), content);
+            }
+        });
+
+        assert_eq!(
+            requests_to(&server_rt, &server, "/api/o/r/chunks/download"),
+            1
+        );
     }
 
     #[test]
