@@ -107,8 +107,8 @@ reported `unverified`; ignored/untracked artifacts, process ownership, and
 remote publication always remain explicitly unverified.
 The command does not hydrate content, contact servers (except `--include-ci`), delete anything, or
 certify cleanup safety. Full publication checks, artifact/process accounting,
-and recoverable retirement are later work; inventory alone does not complete
-the broader fb-168 cleanup workflow or the whole fb-371 task-safety request.
+and recoverable retirement are not implemented yet, so treat inventory as
+evidence for a cleanup decision, not as a cleanup workflow.
 
 `--verify-local` also fills each checkout's `working_tree` (`clean`/`dirty`
 plus `working_tree_change_count`, the same change set `oak status` reports)

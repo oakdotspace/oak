@@ -419,7 +419,7 @@ enum Commands {
         )]
         verify_fingerprint: Option<String>,
 
-        /// Number hunk lines (fb-334). With --json --hunks, each file with a
+        /// Number hunk lines. With --json --hunks, each file with a
         /// patch also gets structured `hunks`:
         /// [{old_start, old_len, new_start, new_len, lines: [{kind,
         /// old_line, new_line, text}]}], bounded by the same --max-bytes
@@ -429,7 +429,7 @@ enum Commands {
         line_numbers: bool,
 
         /// Diff two exact commits read from the configured remote without
-        /// checking them out (fb-410): `oak diff --remote OLD NEW` with full
+        /// checking them out: `oak diff --remote OLD NEW` with full
         /// commit hashes. Fetches only those two commits' manifests and, with
         /// --hunks/--print, the returned files' content (bounded,
         /// hash-verified) into the object cache. Local refs never change.
@@ -538,12 +538,12 @@ enum Commands {
         )]
         search_regex: Option<String>,
 
-        /// Read the history of a remote branch without fetching it (fb-432):
-        /// a bounded, read-only first-parent walk over `commits/info` from a
-        /// head pinned by one branch listing. Each row is hash-verified and
-        /// carries merge_source_branch (the merge parent's branch) and parsed
-        /// fb-N feedback_refs; truncation is explicit, with a --from
-        /// continuation. Requires --json; -n defaults to 20 (max 200)
+        /// Read the history of a remote branch without fetching it: a
+        /// bounded, read-only first-parent walk from a head pinned by one
+        /// branch listing. Each row is hash-verified and carries
+        /// merge_source_branch (the merge parent's branch) and the fb-N
+        /// feedback_refs parsed from its message; truncation is explicit, with
+        /// a --from continuation. Requires --json; -n defaults to 20 (max 200)
         #[arg(
             long,
             requires = "json",
@@ -623,7 +623,7 @@ enum Commands {
 
     /// Bring the local clone fully up to date: fetch new commits on the
     /// current branch from the remote, then merge in any changes from the
-    /// parent branch (what `oak sync` used to do).
+    /// parent branch.
     Pull {
         /// Remote server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
         #[arg(short, long)]
@@ -1151,8 +1151,10 @@ enum Commands {
     ///
     /// macOS uses Apple FSKit (no kernel extension); it needs macOS 26+ and
     /// the signed "Oak Mount" app installed and enabled. Linux uses FUSE via
-    /// the `fusermount3` helper from the `fuse3` package.
+    /// the `fusermount3` helper from the `fuse3` package. Windows uses the
+    /// Windows Projected File System (ProjFS) optional feature.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[command(verbatim_doc_comment)]
     Mount {
         #[command(subcommand)]
         action: Option<MountCommands>,
@@ -1418,7 +1420,7 @@ enum BranchCommands {
         #[arg(long, requires = "remote", conflicts_with = "json")]
         print: bool,
 
-        /// Number hunk lines (fb-334): structured `hunks` per file with
+        /// Number hunk lines: structured `hunks` per file with
         /// --hunks, or old/new line-number gutters with --remote --print
         #[arg(long)]
         line_numbers: bool,
@@ -5487,6 +5489,12 @@ fn print_help() {
         GREEN,
     );
     print_cmd("reset", "[PATH] [-f]", "Discard uncommitted changes", GREEN);
+    print_cmd(
+        "sparse",
+        "[list|set|add|disable] [PATHS]",
+        "Manage a sparse (partial) checkout cone",
+        GREEN,
+    );
 
     print_group("History", CYAN);
     print_cmd(
@@ -5530,7 +5538,7 @@ fn print_help() {
     );
     print_cmd(
         "desc",
-        "--file FILE",
+        "[TEXT | --file FILE] [--append] [--json]",
         "Set current branch description",
         YELLOW,
     );
@@ -5594,7 +5602,7 @@ fn print_help() {
     );
     print_cmd(
         "pull",
-        "[--continue|--abort]",
+        "[--continue|--abort] [--branch-only] [--json]",
         "Fetch this branch, then merge in parent",
         BLUE,
     );
@@ -5613,7 +5621,7 @@ fn print_help() {
     );
     print_cmd(
         "ci",
-        "runs|status|wait|logs|trigger|rerun|cancel|deploy [--json]",
+        "runs|status|wait|logs|trigger|rerun|cancel|approve|deploy [--json]",
         "Inspect and re-run server CI (the merge gate)",
         BLUE,
     );
@@ -5636,6 +5644,10 @@ fn print_help() {
     print_sub(
         "cancel --superseded [--yes]",
         "List/cancel older in-flight runs on this branch",
+    );
+    print_sub(
+        "approve RUN_ID --commit HASH",
+        "Release a run held by path permissions",
     );
     print_sub(
         "deploy -e ENV [--workflow W] [--yes|--dry-run] [--wait[=MIN]]",
@@ -5661,6 +5673,10 @@ fn print_help() {
             "Commit, push, describe, and end",
         );
         print_sub("end [DEST] [-f]", "Unmount, drop state, and remove the dir");
+        print_sub(
+            "forget [DEST] [-f] | --orphaned",
+            "Drop stale mount registrations",
+        );
         print_cmd(
             "space",
             "new ORG [DIR]",
@@ -5692,6 +5708,12 @@ fn print_help() {
         WHITE,
     );
     print_cmd("archive", "[-o OUTPUT]", "Create a zip archive", WHITE);
+    print_cmd(
+        "serve",
+        "[-d DIR] [-p PORT] [--host HOST]",
+        "Run a minimal self-hosted Oak server",
+        WHITE,
+    );
     print_cmd(
         "open",
         "[--print|--json]",
