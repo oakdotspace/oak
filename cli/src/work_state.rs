@@ -157,7 +157,6 @@ pub struct AgentWorkState {
     pub refresh_errors: Vec<String>,
     pub needs_pull: bool,
     pub needs_push: bool,
-    pub can_finish: bool,
     pub dirty: bool,
     pub changes: Vec<output::StatusChangeJson>,
     pub unpushed_commit_count: usize,
@@ -428,7 +427,7 @@ pub async fn checkout_agent_state(
     } else {
         local_work_commit_count > 0
     };
-    let mut can_finish = can_finish(
+    let can_finish = can_finish(
         &progress.json,
         branch_name.as_deref(),
         branch_closed,
@@ -460,7 +459,6 @@ pub async fn checkout_agent_state(
         &progress.json.next_commands,
     );
     if has_pending_publication {
-        can_finish = false;
         finish_eligible = false;
         blocking_reason = Some("publication_outcome_unconfirmed".to_string());
         recommended_next_commands.retain(|command| !is_publication_mutation_command(command));
@@ -529,7 +527,6 @@ pub async fn checkout_agent_state(
         refresh_errors,
         needs_pull,
         needs_push,
-        can_finish,
         dirty,
         changes,
         unpushed_commit_count,
@@ -587,7 +584,7 @@ pub async fn mount_agent_state(
     // Mounts are always remote-backed: cfg.owner/cfg.repo/cfg.remote_url are always
     // Some, so a mount always has a configured remote.
     let branch_closed = branch_status.as_deref() == Some("closed");
-    let mut can_finish = can_finish(
+    let can_finish = can_finish(
         &progress_state,
         branch.as_deref(),
         branch_closed,
@@ -617,7 +614,6 @@ pub async fn mount_agent_state(
         &progress_state.next_commands,
     );
     if has_pending_publication {
-        can_finish = false;
         finish_eligible = false;
         blocking_reason = Some("publication_outcome_unconfirmed".to_string());
         recommended_next_commands.retain(|command| !is_publication_mutation_command(command));
@@ -667,7 +663,6 @@ pub async fn mount_agent_state(
         refresh_errors,
         needs_pull: false,
         needs_push,
-        can_finish,
         dirty,
         changes,
         unpushed_commit_count,

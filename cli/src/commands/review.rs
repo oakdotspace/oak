@@ -3930,42 +3930,6 @@ pub(crate) async fn prepare_remote_review_bases_from_snapshots(
     .await
 }
 
-#[allow(dead_code)] // legacy local-ref preparation; remote paths use snapshots
-pub(crate) async fn prepare_remote_review_bases(
-    repo: &oak_core::SqliteRepository,
-    remote: &crate::commands::branch::RemoteIdentity,
-    branches: &[String],
-    against: &str,
-    against_head: Option<&Hash>,
-    budget: &mut crate::commands::blob_fetch::ReviewPreparationBudget,
-) -> Result<()> {
-    let mut bases = std::collections::BTreeSet::new();
-    for branch in branches {
-        budget.check_deadline()?;
-        if let crate::commands::merge::MergeBaseIdentity::Commit(base) =
-            crate::commands::merge::resolve_merge_base_identity(
-                repo,
-                branch,
-                against,
-                against_head,
-            )?
-        {
-            bases.insert(base.to_string());
-        }
-    }
-    crate::commands::blob_fetch::ensure_review_commits_with_budget(
-        repo,
-        &remote.remote_url,
-        &remote.owner,
-        &remote.repo_name,
-        remote.token.as_deref(),
-        &bases.into_iter().map(Hash).collect::<Vec<_>>(),
-        budget,
-    )
-    .await?;
-    Ok(())
-}
-
 /// Machine-readable endpoint diff — the `--json` twin of `oak diff <rev>
 /// [<rev>]`. Resolves the same manifest pairs the human renderers use
 /// ([`branch_mode_manifests`] / endpoint manifests), so JSON and hunks can

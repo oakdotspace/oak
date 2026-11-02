@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
@@ -7,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use oak_core::{Branch, BranchStatus, ChangeType, Commit, FileChange, FileStatus};
+use oak_core::{ChangeType, Commit, FileChange, FileStatus};
 use serde::Serialize;
 
 pub const COMPACT_CHANGE_LIMIT: usize = 20;
@@ -202,12 +200,6 @@ impl Activity {
         }
     }
 
-    pub fn inc(&self, delta: u64) {
-        if let Some(bar) = &self.bar {
-            bar.inc(delta);
-        }
-    }
-
     pub fn finish_and_clear(mut self) {
         if let Some(bar) = self.bar.take() {
             bar.finish_and_clear();
@@ -232,28 +224,6 @@ pub fn activity(message: impl Into<String>) -> Activity {
     let bar = indicatif::ProgressBar::new_spinner();
     bar.set_draw_target(indicatif::ProgressDrawTarget::stderr());
     bar.set_style(activity_style());
-    bar.set_message(message.into());
-    bar.enable_steady_tick(Duration::from_millis(100));
-    Activity { bar: Some(bar) }
-}
-
-/// Start a determinate progress bar that follows the same suppression rules as
-/// [`activity`]. This is the migration path for command-local `indicatif` bars.
-pub fn activity_bar(total: u64, message: impl Into<String>) -> Activity {
-    if !activity_enabled() {
-        return Activity { bar: None };
-    }
-
-    let bar = indicatif::ProgressBar::new(total);
-    bar.set_draw_target(indicatif::ProgressDrawTarget::stderr());
-    bar.set_style(
-        indicatif::ProgressStyle::with_template(
-            "  {spinner:.cyan} {msg} [{bar:30.cyan/dim}] {pos}/{len}",
-        )
-        .unwrap()
-        .progress_chars("=>-")
-        .tick_strings(spinner_frames()),
-    );
     bar.set_message(message.into());
     bar.enable_steady_tick(Duration::from_millis(100));
     Activity { bar: Some(bar) }
@@ -1750,45 +1720,6 @@ pub fn format_rename(old_path: &str, new_path: &str) -> String {
     )
 }
 
-/// Compact count summary for non-TTY status/commit output.
-pub fn compact_change_summary(changes: &[FileChange]) -> String {
-    let mut added = 0usize;
-    let mut modified = 0usize;
-    let mut deleted = 0usize;
-    let mut renamed = 0usize;
-    for change in changes {
-        match change.change_type {
-            ChangeType::Added => added += 1,
-            ChangeType::Modified => modified += 1,
-            ChangeType::Deleted => deleted += 1,
-            ChangeType::Renamed => renamed += 1,
-        }
-    }
-
-    let mut parts = Vec::new();
-    for (n, label) in [
-        (added, "added"),
-        (modified, "modified"),
-        (deleted, "deleted"),
-        (renamed, "renamed"),
-    ] {
-        if n > 0 {
-            parts.push(format!("{n} {label}"));
-        }
-    }
-
-    format!(
-        "{} change{}{}",
-        changes.len(),
-        if changes.len() == 1 { "" } else { "s" },
-        if parts.is_empty() {
-            String::new()
-        } else {
-            format!(": {}", parts.join(", "))
-        }
-    )
-}
-
 /// One compact changed-path row, without prose.
 pub fn compact_change_line(change: &FileChange) -> String {
     if change.change_type == ChangeType::Renamed {
@@ -1953,114 +1884,6 @@ pub fn shell_quote(arg: &str) -> String {
     } else {
         format!("'{}'", arg.replace('\'', r"'\''"))
     }
-}
-
-/// Format a commit for the log display
-pub fn format_commit(commit: &Commit, verbose: bool) -> String {
-    let mut output = String::new();
-
-    // Commit header
-    output.push_str(&format!(
-        "{}{}commit {}{}{}\n",
-        colors::YELLOW,
-        colors::BOLD,
-        colors::RESET,
-        colors::CYAN,
-        commit.hash.short(),
-    ));
-    output.push_str(&colors::RESET.to_string());
-    output.push('\n');
-
-    // Branch
-    output.push_str(&format!(
-        "{}branch:{} {}{}{}\n",
-        colors::DIM,
-        colors::RESET,
-        colors::BOLD,
-        commit.branch_name,
-        colors::RESET,
-    ));
-
-    // Author and date
-    output.push_str(&format!(
-        "{}author:{} {}\n",
-        colors::DIM,
-        colors::RESET,
-        commit.author,
-    ));
-    output.push_str(&format!(
-        "{}date:{} {}\n",
-        colors::DIM,
-        colors::RESET,
-        commit.timestamp.format("%Y-%m-%d %H:%M:%S UTC"),
-    ));
-
-    // Message — only main-branch squash-merge commits have one; for every
-    // other commit, the branch (and its description) carry the meaning.
-    if let Some(msg) = commit.message.as_deref() {
-        output.push_str(&format!("\n    {msg}\n"));
-    }
-
-    // File changes (if verbose)
-    if verbose && !commit.files.is_empty() {
-        output.push_str("\n    files:\n");
-        for file in &commit.files {
-            if file.change_type == ChangeType::Renamed {
-                if let Some(ref old_path) = file.old_path {
-                    output.push_str(&format!("      R {} -> {}\n", old_path, file.path));
-                } else {
-                    output.push_str(&format!("      R {}\n", file.path));
-                }
-            } else {
-                output.push_str(&format!("      {} {}\n", file.change_type, file.path));
-            }
-        }
-    }
-
-    output
-}
-
-/// Format a branch for display
-pub fn format_branch(br: &Branch, is_current: bool) -> String {
-    let mut output = String::new();
-
-    let marker = if is_current { "* " } else { "  " };
-    let status_color = match br.status {
-        BranchStatus::Open => colors::GREEN,
-        BranchStatus::Closed => colors::DIM,
-    };
-
-    output.push_str(&format!(
-        "{}{}{}{}{}{}\n",
-        marker,
-        colors::BOLD,
-        br.name,
-        colors::RESET,
-        status_color,
-        colors::RESET,
-    ));
-
-    if let Some(ref desc) = br.description {
-        output.push_str(&format!("    {desc}\n"));
-    }
-
-    if let Some(ref parent) = br.parent_branch {
-        output.push_str(&format!(
-            "    {}parent: {}{}\n",
-            colors::DIM,
-            parent,
-            colors::RESET,
-        ));
-    }
-
-    output.push_str(&format!(
-        "    {}[{}]{}\n",
-        status_color,
-        br.status,
-        colors::RESET,
-    ));
-
-    output
 }
 
 /// Format diff output with colors.

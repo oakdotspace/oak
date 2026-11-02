@@ -2785,15 +2785,6 @@ fn squash_author(repo: &SqliteRepository, head: &Hash, base: Option<&Hash>) -> R
     Ok(author.unwrap_or_else(|| "oak-serve".to_string()))
 }
 
-#[derive(Deserialize)]
-struct MergeQuery {
-    /// Accepted for wire compatibility. `--force` only bypasses the CI gate,
-    /// and `oak serve` has no CI, so there is never a gate to bypass.
-    #[serde(default)]
-    #[allow(dead_code)]
-    force: Option<String>,
-}
-
 #[derive(Serialize)]
 struct ServeMergeResponse {
     message: String,
@@ -2812,11 +2803,11 @@ struct ServeMergeResponse {
 /// `conflict_paths` for anything left over, and a squash commit whose parent is
 /// the old `main` head and whose merge parent is the branch head. The branch
 /// description is the commit message. A `main` with no head yet is
-/// bootstrapped from the branch.
+/// bootstrapped from the branch. A `?force=` query is ignored: it only
+/// bypasses the CI gate, and `oak serve` has no CI.
 async fn merge_branch(
     State(state): State<ServeState>,
     AxPath((owner, name, branch)): AxPath<(String, String, String)>,
-    Query(_query): Query<MergeQuery>,
 ) -> std::result::Result<Json<ServeMergeResponse>, ServeError> {
     let root = state.root.clone();
     let writer = state.writer(&owner, &name);

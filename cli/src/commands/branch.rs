@@ -1582,12 +1582,6 @@ fn metadata_rejection_is_auth(error: &OakError) -> bool {
 #[derive(Deserialize)]
 struct RenameBranchResponse {
     id: i64,
-    #[allow(dead_code)]
-    old_name: String,
-    #[allow(dead_code)]
-    new_name: String,
-    #[allow(dead_code)]
-    renamed_at: String,
 }
 
 /// Rename a branch. If a remote is configured and the branch exists there,

@@ -608,17 +608,6 @@ fn checkout(path: &Path) -> Entry {
     entry
 }
 
-pub fn run(root: &Path, max_entries: u32, max_depth: u8, json: bool) -> Result<()> {
-    let options = InventoryOptions {
-        max_entries,
-        max_depth,
-        json,
-        ..InventoryOptions::default()
-    };
-    let (result, json) = discover(root, options)?;
-    print(&result, json)
-}
-
 /// `oak space inventory` with optional local verification and CI evidence.
 pub async fn run_with_options(root: &Path, options: InventoryOptions) -> Result<()> {
     let (mut result, json) = discover(root, options)?;

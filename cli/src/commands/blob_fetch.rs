@@ -62,9 +62,6 @@ struct BlobData {
     hash: String,
     #[serde(default)]
     content: Vec<u8>,
-    /// Wire field; the stored size is recomputed from the verified content
-    /// (`verify_blob_content`), so nothing reads it anymore.
-    #[allow(dead_code)]
     size: u64,
     #[serde(default)]
     chunks: Vec<ChunkRef>,

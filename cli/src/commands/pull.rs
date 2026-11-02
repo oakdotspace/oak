@@ -3033,17 +3033,6 @@ async fn reparent_after_divergence(
     }
 }
 
-/// Create the keepsafe branch row for `oak pull --force`: an open branch
-/// named `<branch>.orphaned-<timestamp>` whose head is the local tip being
-/// replaced, so the parked commits stay reachable.
-#[allow(dead_code)]
-fn park_orphaned_branch(repo: &SqliteRepository, branch: &str, tip: &Hash) -> Result<String> {
-    let txn = PublishTxn::begin(repo)?;
-    let orphan = park_orphaned_branch_in_txn(repo, branch, tip)?;
-    txn.commit()?;
-    Ok(orphan)
-}
-
 fn park_orphaned_branch_in_txn(
     repo: &SqliteRepository,
     branch: &str,

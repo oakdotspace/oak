@@ -176,10 +176,6 @@ pub const HELP_ROWS: &[(&str, &str)] = &[
     ("q", "quit"),
 ];
 
-/// A compact one-line footer naming the motions, for panes that scroll.
-pub const PAGER_FOOTER_HINT: &str =
-    " ↑↓/jk/^P^N move · Space/PgDn/^V page · ^U^D half · g/G top/bottom · ? keys · q quit";
-
 #[cfg(test)]
 mod tests {
     use super::*;

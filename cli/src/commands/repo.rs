@@ -8,7 +8,7 @@ use oak_core::{
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
 
-use dialoguer::{Confirm, FuzzySelect, Input, Select};
+use dialoguer::{FuzzySelect, Input, Select};
 
 use crate::output;
 
@@ -49,8 +49,7 @@ fn format_relative_time(timestamp: &str) -> String {
 
 /// Upper bound on the `/api/repos` response body the listing will read.
 const REPO_LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
-/// Default and maximum rows `oak repo list` emits.
-pub const REPO_LIST_DEFAULT_LIMIT: usize = 200;
+/// Maximum rows `oak repo list` emits.
 pub const REPO_LIST_MAX_LIMIT: usize = 5000;
 
 #[derive(Deserialize)]
@@ -303,17 +302,6 @@ fn note_clone_remote_move(old_remote: &str, origin: &str) -> Result<()> {
     Ok(())
 }
 
-/// Interactive clone picker used by `oak clone` with no repo argument.
-pub async fn clone_interactive(remote: &str, cwd: &Path, shallow: bool) -> Result<()> {
-    clone_interactive_with_policy(
-        remote,
-        cwd,
-        shallow,
-        super::integrity::CloneIntegrityPolicy::default(),
-    )
-    .await
-}
-
 /// Interactive clone picker with the same explicit integrity policy accepted
 /// by named Oak clones. The picker chooses an Oak repository before this
 /// policy reaches preflight, so overrides do not need a positional repo name.
@@ -445,46 +433,6 @@ async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
         });
     }
     Ok(choices)
-}
-
-/// Create a new repository on the server. `spec` is `owner/name`.
-///
-/// The owner segment is always sent to the server as `organization_slug`. The
-/// server looks it up; if it's an organization the caller belongs to, the repo is
-/// owned by that organization. If it's not an organization (e.g. the caller's
-/// username), the server rejects the request with a clear error.
-pub async fn create(remote: &str, spec: &str, description: Option<&str>) -> Result<()> {
-    let (owner, name) = super::parse_owner_repo(spec)?;
-    let client = crate::http::api_client();
-
-    let token = super::credentials::effective_token(remote);
-
-    let mut req = client
-        .post(format!("{remote}/api/repos"))
-        .json(&serde_json::json!({
-            "name": name,
-            "description": description,
-            "organization_slug": owner,
-        }));
-    if let Some(ref t) = token {
-        req = req.header("authorization", format!("Bearer {t}"));
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    if resp.status().as_u16() == 409 {
-        return Err(OakError::RemoteRepoAlreadyExists(format!("{owner}/{name}")));
-    }
-
-    if !resp.status().is_success() {
-        return Err(crate::http::server_error(resp).await);
-    }
-
-    output::success(&format!("Created repository '{owner}/{name}'"));
-    Ok(())
 }
 
 /// Clone a repository from the server. `spec` is `owner/name`, or a bare
@@ -2257,148 +2205,6 @@ fn write_working_directory(
     }
 
     Ok(stats)
-}
-
-#[derive(Deserialize)]
-struct DeleteResponse {
-    #[allow(dead_code)]
-    deleted: bool,
-    message: String,
-}
-
-/// Delete a repository from the server. `spec` is `owner/name`.
-pub async fn delete(remote: &str, spec: &str, force: bool) -> Result<()> {
-    let (owner, name) = super::parse_owner_repo(spec)?;
-    let full = format!("{owner}/{name}");
-    // Strong confirmation unless --force is used
-    if !force {
-        output::warning(&format!(
-            "You are about to permanently delete the repository '{full}'"
-        ));
-        output::warning("This action CANNOT be undone!");
-        output::warning("All commits, history, and data will be permanently destroyed.");
-        output::print_line("");
-
-        // First confirmation
-        let confirm1 = Confirm::new()
-            .with_prompt(format!("Are you sure you want to delete '{full}'?"))
-            .default(false)
-            .interact()
-            .map_err(|e| OakError::Server(e.to_string()))?;
-
-        if !confirm1 {
-            output::info("Deletion cancelled");
-            return Ok(());
-        }
-
-        // Second confirmation - type the repo name
-        output::print_line("");
-        output::warning("To confirm, please type the repository name exactly:");
-
-        let input: String = dialoguer::Input::new()
-            .with_prompt("Repository name (without owner)")
-            .interact_text()
-            .map_err(|e| OakError::Server(e.to_string()))?;
-
-        if input != name {
-            output::error("Repository name does not match. Deletion cancelled.");
-            return Err(OakError::Server("Repository name mismatch".to_string()));
-        }
-    }
-
-    let client = crate::http::api_client();
-    let token = super::credentials::effective_token(remote);
-
-    let mut req = client.delete(format!("{remote}/api/{owner}/{name}"));
-    if let Some(ref t) = token {
-        req = req.header("authorization", format!("Bearer {t}"));
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    if resp.status().as_u16() == 404 {
-        return Err(OakError::RemoteRepoNotFound(full));
-    }
-
-    if !resp.status().is_success() {
-        return Err(crate::http::server_error(resp).await);
-    }
-
-    let delete_resp: DeleteResponse = resp
-        .json()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    output::success(&delete_resp.message);
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct TransferResponse {
-    name: String,
-    owner: Option<String>,
-}
-
-/// Transfer a repository to a different owner (organization or user).
-///
-/// The target is either an organization slug or a username — organization slugs and
-/// usernames share a global namespace on the server, so a single argument is
-/// unambiguous. When both an organization and a user match (which shouldn't happen
-/// per DB triggers), the organization wins.
-pub async fn transfer(remote: &str, spec: &str, target: &str) -> Result<()> {
-    let (owner, name) = super::parse_owner_repo(spec)?;
-    let token = super::credentials::effective_token(remote);
-
-    let client = crate::http::api_client();
-
-    // Disambiguate target: try organization first (matches `oak/oak` intent), fall
-    // back to user. We do this client-side by probing both endpoints — simpler
-    // for the user than requiring `--to-organization` / `--to-user` flags.
-    let body = {
-        let mut probe = client.get(format!("{remote}/api/orgs/{target}"));
-        if let Some(ref t) = token {
-            probe = probe.header("authorization", format!("Bearer {t}"));
-        }
-        let ws_resp = probe
-            .send()
-            .await
-            .map_err(|e| OakError::Http(e.to_string()))?;
-        if ws_resp.status().is_success() {
-            serde_json::json!({ "to_organization": target })
-        } else {
-            serde_json::json!({ "to_user": target })
-        }
-    };
-
-    let mut req = client
-        .post(format!("{remote}/api/{owner}/{name}/transfer"))
-        .json(&body);
-    if let Some(ref t) = token {
-        req = req.header("authorization", format!("Bearer {t}"));
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    if !resp.status().is_success() {
-        return Err(crate::http::server_error(resp).await);
-    }
-
-    let transfer: TransferResponse = resp
-        .json()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    let new_path = match transfer.owner {
-        Some(o) => format!("{}/{}", o, transfer.name),
-        None => transfer.name,
-    };
-    output::success(&format!("Transferred repository to '{new_path}'"));
-    Ok(())
 }
 
 #[cfg(test)]

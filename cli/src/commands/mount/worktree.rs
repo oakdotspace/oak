@@ -32,12 +32,9 @@ use crate::output;
 #[derive(Deserialize)]
 struct WorktreeCreateInput {
     worktree_path: PathBuf,
-    /// The base ref Claude Code wants the worktree branched from (a *git*
-    /// ref, e.g. `origin/HEAD`). Oak resolves the repo's own default branch
-    /// at mount time, so we accept and ignore it.
-    #[serde(default)]
-    #[allow(dead_code)]
-    base_ref: Option<String>,
+    // Claude Code also sends `base_ref` (a *git* ref, e.g. `origin/HEAD`).
+    // Oak resolves the repo's own default branch at mount time, so serde
+    // drops it as an unknown field.
 }
 
 #[derive(Deserialize)]

@@ -28,8 +28,6 @@ struct SiteResponse {
     /// Full https:// URL like `https://<organization>.oak.space/`, stamped
     /// server-side from `OAK_BASE_DOMAIN`.
     url: String,
-    #[allow(dead_code)]
-    created_at: String,
     updated_at: String,
 }
 

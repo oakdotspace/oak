@@ -995,19 +995,6 @@ fn missing_blobs_in_manifest(
     Ok(missing)
 }
 
-#[allow(dead_code)] // retained local-ref wrapper for callers outside remote analysis
-fn declared_root_base(
-    repo: &dyn Repository,
-    branch_a: &str,
-    branch_b: &str,
-    a_ancestors: &[Hash],
-) -> Result<bool> {
-    let parent = repo
-        .get_branch(branch_a)?
-        .and_then(|branch| branch.parent_branch);
-    declared_root_base_with_parent(branch_a, parent.as_deref(), branch_b, a_ancestors, repo)
-}
-
 fn declared_root_base_with_parent(
     branch_a: &str,
     branch_a_parent: Option<&str>,
@@ -1256,19 +1243,6 @@ fn collect_ancestors_from_head(repo: &dyn Repository, head: &Hash) -> Result<Anc
         first_parents,
         missing_edges,
     })
-}
-
-/// Collect ancestor commit hashes for a branch using BFS.
-/// Follows both parent_hash and merge_parent_hash to correctly
-/// traverse the full DAG including merge commits.
-#[allow(dead_code)] // local-ref helper retained with the compatibility wrapper
-fn collect_ancestors(repo: &dyn Repository, branch_name: &str) -> Result<AncestorWalk> {
-    let head = repo.get_branch_head(branch_name)?;
-    if let Some(h) = head {
-        collect_ancestors_from_head(repo, &h)
-    } else {
-        Ok(AncestorWalk::default())
-    }
 }
 
 /// Complete the merge: create commit, update heads, close branch, switch.
