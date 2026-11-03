@@ -1207,6 +1207,11 @@ enum BranchCommands {
         #[arg(long)]
         line_numbers: bool,
 
+        /// With --remote: the repository as OWNER/NAME, so no checkout is
+        /// needed (default: this checkout's repository)
+        #[arg(long, requires = "remote", value_name = "OWNER/NAME")]
+        repo: Option<String>,
+
         /// Limit the diff to these files or directories
         paths: Vec<PathBuf>,
     },
@@ -1232,10 +1237,16 @@ enum BranchCommands {
         #[arg(long)]
         json: bool,
 
-        /// Review the configured remote branch without switching to it.
-        /// This refreshes local remote metadata and blobs for evidence.
+        /// Review the remote branch without switching to it. The server
+        /// computes the file list and merge verdict; no checkout or object
+        /// download is needed (older servers fall back to local evidence).
         #[arg(long)]
         remote: bool,
+
+        /// With --remote: the repository as OWNER/NAME, so no checkout is
+        /// needed (default: this checkout's repository)
+        #[arg(long, requires = "remote", value_name = "OWNER/NAME")]
+        repo: Option<String>,
     },
 
     /// Batch branch triage over many branches without switching checkout
@@ -3976,6 +3987,7 @@ fn main() {
                         remote,
                         print,
                         line_numbers,
+                        repo,
                         paths,
                     }) => match commands::review::DiffMode::parse(&diff_mode) {
                         Err(err) => Err(err),
@@ -3999,13 +4011,29 @@ fn main() {
                             };
                             if remote {
                                 if json || diff_json {
-                                    rt.block_on(commands::review::remote_branch_diff_json(
-                                        &cwd, &name, &against, diff_mode, &paths, options,
-                                    ))
+                                    rt.block_on(
+                                        commands::review::server_review::branch_diff_json(
+                                            &cwd,
+                                            repo.as_deref(),
+                                            &name,
+                                            &against,
+                                            diff_mode,
+                                            &paths,
+                                            options,
+                                        ),
+                                    )
                                 } else if print {
-                                    rt.block_on(commands::review::remote_branch_diff_print(
-                                        &cwd, &name, &against, diff_mode, &paths, options,
-                                    ))
+                                    rt.block_on(
+                                        commands::review::server_review::branch_diff_print(
+                                            &cwd,
+                                            repo.as_deref(),
+                                            &name,
+                                            &against,
+                                            diff_mode,
+                                            &paths,
+                                            options,
+                                        ),
+                                    )
                                 } else {
                                     Err(oak_core::OakError::InvalidArgument(
                                         "`oak branch diff --remote` requires --json or --print"
@@ -4034,11 +4062,13 @@ fn main() {
                         changed_files_offset,
                         json: review_json,
                         remote,
+                        repo,
                     }) => {
                         if remote {
                             if json || review_json {
-                                rt.block_on(commands::review::remote_branch_review_json(
+                                rt.block_on(commands::review::server_review::branch_review_json(
                                     &cwd,
+                                    repo.as_deref(),
                                     &name,
                                     merge_preview,
                                     "main",

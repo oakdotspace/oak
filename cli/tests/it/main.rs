@@ -83,6 +83,7 @@ mod review_cold_content;
 mod review_evidence_ergonomics;
 mod review_missing_ancestry;
 mod serve_workflows;
+mod server_review_api;
 mod shallow_parent_refresh;
 mod space;
 mod space_inventory_verify;

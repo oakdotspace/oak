@@ -26,6 +26,7 @@ const IDENTICAL_SAMPLE_LIMIT: usize = 50;
 pub(crate) mod hunks;
 pub(crate) mod remote_content;
 mod remote_endpoint;
+pub mod server_review;
 pub mod train;
 
 pub use remote_endpoint::remote_endpoint_diff;
@@ -321,6 +322,7 @@ mod tests {
                 overlap_count: 0,
                 overlap_paths_sample: Vec::new(),
                 reasons: Vec::new(),
+                server: None,
             }),
             merge_lineage_evidence: LineageJson {
                 branch_parent: Some("main".to_string()),
@@ -1266,6 +1268,7 @@ mod tests {
                 overlap_count: 0,
                 overlap_paths_sample: Vec::new(),
                 reasons: vec![format!("merge invariant violation: '{path}' ...")],
+                server: None,
             }),
             merge_lineage_evidence: LineageJson {
                 branch_parent: Some("main".to_string()),
@@ -3180,13 +3183,18 @@ pub async fn remote_branch_diff_print(
         ..options
     };
     let diff = remote_branch_diff(path, branch, against, diff_mode, paths, options).await?;
+    print_remote_diff(&diff, options.line_numbers);
+    Ok(())
+}
+
+/// Render a remote diff as one unified patch on stdout; omitted patches and
+/// excluded conflict paths are named on stderr, never silently dropped.
+fn print_remote_diff(diff: &DiffJson, line_numbers: bool) {
     let mut out = String::new();
     let mut omitted = Vec::new();
     for file in &diff.changed_files {
         match (&file.patch, file.patch_omitted_reason) {
-            (Some(patch), _) if options.line_numbers => {
-                out.push_str(&hunks::number_patch_text(patch))
-            }
+            (Some(patch), _) if line_numbers => out.push_str(&hunks::number_patch_text(patch)),
             (Some(patch), _) => out.push_str(patch),
             (None, Some(reason)) => omitted.push(format!("{} ({reason})", file.path)),
             (None, None) => {}
@@ -3209,7 +3217,6 @@ pub async fn remote_branch_diff_print(
             diff.conflict_files.join(", ")
         );
     }
-    Ok(())
 }
 
 async fn remote_branch_diff(

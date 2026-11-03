@@ -164,6 +164,25 @@ pub fn derive_branch_triage(
     repo: &dyn Repository,
     input: BranchTriageInput<'_>,
 ) -> Result<BranchTriageJson> {
+    derive_branch_triage_inner(Some(repo), input, None)
+}
+
+/// [`derive_branch_triage`] for evidence computed elsewhere (the server's
+/// checkout-free review API): there is no local repository, and the caller
+/// supplies the contribution state the server's diffs established instead of
+/// proving supersession from local blobs.
+pub(crate) fn derive_branch_triage_from_evidence(
+    input: BranchTriageInput<'_>,
+    contribution: ContributionState,
+) -> Result<BranchTriageJson> {
+    derive_branch_triage_inner(None, input, Some(contribution))
+}
+
+fn derive_branch_triage_inner(
+    repo: Option<&dyn Repository>,
+    input: BranchTriageInput<'_>,
+    contribution_override: Option<ContributionState>,
+) -> Result<BranchTriageJson> {
     let remote_flag = if input.remote { " --remote" } else { "" };
     let next_detail_command = format!(
         "oak branch review {}{} --merge-preview --json",
@@ -185,16 +204,20 @@ pub fn derive_branch_triage(
     }
 
     let mergeability = mergeability_from_preview(input.merge_preview);
-    let contribution = contribution_state(
-        repo,
-        input.branch_commit_count,
-        input.changed_files,
-        input.missing_blob_paths,
-        input.local_snapshot_missing,
-        input.branch_manifest,
-        input.against_manifest,
-        input.against_head_missing,
-    )?;
+    let contribution = match (contribution_override, repo) {
+        (Some(state), _) => state,
+        (None, Some(repo)) => contribution_state(
+            repo,
+            input.branch_commit_count,
+            input.changed_files,
+            input.missing_blob_paths,
+            input.local_snapshot_missing,
+            input.branch_manifest,
+            input.against_manifest,
+            input.against_head_missing,
+        )?,
+        (None, None) => ContributionState::Unknown,
+    };
     let target_risk = target_risk_from_preview(input.merge_preview);
 
     let unique_paths: Vec<String> = input
@@ -248,7 +271,11 @@ pub fn derive_branch_triage(
         vcs_merge_safe,
         input.merge_preview,
     );
-    let remote_configured = input.remote || repo.get_metadata(MetadataKey::RemoteUrl)?.is_some();
+    let remote_configured = input.remote
+        || match repo {
+            Some(repo) => repo.get_metadata(MetadataKey::RemoteUrl)?.is_some(),
+            None => false,
+        };
     let recommended_action_detail = recommended_action_detail(RecommendedActionDetailInput {
         branch: input.branch,
         remote: input.remote,

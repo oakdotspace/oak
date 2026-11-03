@@ -274,6 +274,25 @@ pub(crate) struct MergeSafetyJson {
     /// Human-readable sentences naming flagged files (bounded sample) and
     /// the tree evidence that produced the classification.
     pub(crate) reasons: Vec<String>,
+    /// Present only on a verdict computed by the server's checkout-free
+    /// review API; absent on every local classification.
+    #[serde(flatten)]
+    pub(crate) server: Option<ServerMergeSafetyJson>,
+}
+
+/// The server-only fields of a `merge-preview` verdict
+/// (oakspace `docs/checkout-free-review-api.md` §C). The digest is opaque:
+/// a keyed MAC the CLI can neither compute nor verify, carried verbatim with
+/// the `ack_key_id` it came with.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub(crate) struct ServerMergeSafetyJson {
+    /// How many of `invariant_violation_count` sit under paths this caller
+    /// may not read (counted, never named).
+    pub(crate) invariant_violations_restricted: usize,
+    pub(crate) violations_digest: Option<String>,
+    /// `""` when the server has no acknowledgement key configured.
+    pub(crate) ack_key_id: String,
+    pub(crate) classifier_version: u32,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -537,6 +556,7 @@ pub(crate) fn assess(input: MergeSafetyInput<'_>) -> MergeSafetyAssessment {
             overlap_count: overlap_paths.len(),
             overlap_paths_sample: sample(&overlap_paths),
             reasons,
+            server: None,
         },
         invariant_violations,
         per_file,

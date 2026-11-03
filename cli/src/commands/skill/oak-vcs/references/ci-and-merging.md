@@ -376,8 +376,9 @@ Stacked/shared-unlanded ancestry is unsupported; missing data stops prediction.
 See `docs/branch-train-preview.md` for the contract and limits.
 
 ```bash
-oak branch review NAME [--merge-preview] [--remote] [--json]
+oak branch review NAME [--merge-preview] [--remote [--repo OWNER/NAME]] [--json]
 oak branch diff NAME            # checkout-free diff summary
+oak branch diff NAME --remote --repo OWNER/NAME --json [--hunks]  # no checkout at all
 oak diff NAME [--json --hunks]  # full contribution diff, checkout-free
 oak branch triage [--against main] [--only BUCKET] [--json]
 ```
@@ -385,13 +386,23 @@ oak branch triage [--against main] [--only BUCKET] [--json]
 `--merge-preview` adds local conflict prediction; `oak merge --dry-run
 --json` gives the fullest local prediction for the current branch.
 
+With `--remote`, `oak branch diff` and `oak branch review` ask the server's
+checkout-free review API for the file list, hunks and merge verdict, pinned
+to the heads the first response reports (`prediction_method:
+"server_review_api"`). Nothing is cloned or downloaded, so `--repo
+OWNER/NAME` (or a full `https://host/OWNER/NAME` URL) works from any
+directory. Only a server without that API makes the CLI fall back to local
+evidence, which needs a checkout. A 429 means slow down; a 503 means the
+server is busy — retry after `Retry-After`.
+
 Both carry a four-tree `merge_safety` verdict (see `docs/merge-safety.md`):
 `invariant_violations` lists paths whose target-side state the predicted
 merge would destroy — a violation makes the dry-run exit 5 and review
-recommend `do_not_merge`. From these CLI commands that list is complete for
-the local classification (no cap, no filtering), so `[]` really does mean
-"checked and clean"; absent means the classification could not run. Do not
-assume the same of a field with that name from a *server* API response —
+recommend `do_not_merge`. From the *local* commands (no `--remote`) that
+list is complete for the local classification (no cap, no filtering), so
+`[]` really does mean "checked and clean"; absent means the classification
+could not run. Do not assume the same of a `--remote` review (whose verdict
+now comes from the server) or of any field with that name from a *server* API response —
 oakspace's checkout-free review API caps it (10,000 paths) and filters it by
 path policy, and reports the shortfall in `invariant_violations_truncated`
 alongside a `violations_digest` that covers the complete set. Gate on the
