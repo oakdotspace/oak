@@ -155,6 +155,10 @@ struct Daemon {
 /// Run the daemon in this process until it exits. The caller has already
 /// taken the singleton [`super::state::DaemonLock`].
 pub(crate) async fn run(work_tree: &Path, oak_dir: &Path) -> Result<()> {
+    // Listen for stop signals before anything else: until a handler is
+    // registered, SIGTERM (`oak watch stop`, the SessionEnd hook) kills the
+    // daemon outright, without an idle heartbeat or a recorded stop reason.
+    let shutdown = shutdown_signal();
     let paths = WatchPaths::new(oak_dir);
     let repo = open_repo(oak_dir)?;
     let remote = load_remote(repo.as_ref())?;
@@ -210,7 +214,7 @@ pub(crate) async fn run(work_tree: &Path, oak_dir: &Path) -> Result<()> {
     ));
     daemon.save();
 
-    let exit = daemon.run_loop().await;
+    let exit = daemon.run_loop(shutdown).await;
     log(&format!("oak watch stopping: {exit:?}"));
     daemon.stream_task.abort();
     if daemon.heartbeat_ok_once {
@@ -328,10 +332,9 @@ impl Daemon {
         self.state.push_notice(kind, message);
     }
 
-    async fn run_loop(&mut self) -> Exit {
+    async fn run_loop(&mut self, shutdown: impl std::future::Future<Output = ()>) -> Exit {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let shutdown = shutdown_signal();
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
@@ -1001,26 +1004,33 @@ fn changed_paths(
     changed
 }
 
+/// Registers the handlers when called (not when first polled), so a signal
+/// that arrives before the loop's first `select!` is still caught.
 #[cfg(unix)]
-async fn shutdown_signal() {
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     use tokio::signal::unix::{signal, SignalKind};
-    let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+    let streams = (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
         signal(SignalKind::hangup()),
-    ) else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
-        _ = hup.recv() => {}
+    );
+    async move {
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = streams else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
     }
 }
 
 #[cfg(not(unix))]
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
+    async {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
