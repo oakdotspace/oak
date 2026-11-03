@@ -577,10 +577,34 @@ pub async fn mount_agent_state(
     let progress_state = commands::mount::mount_progress_state(&state_dir)?;
     let (branch, branch_description, _parent, head, branch_status) =
         commands::mount::branch_snapshot(&cache, &cfg)?;
+    let local_parent_head = commands::mount::synced_parent_head(&cache, &cfg)?;
+    let mut remote_parent_head = None;
+    let mut current_branch_pushed_head = None;
+    let mut current_branch_push_checked = false;
+    let mut refresh_errors = Vec::new();
+    if refresh {
+        let refreshed = commands::mount::refresh_remote_heads(&cfg, &state_dir, &cache).await;
+        match refreshed.parent_head {
+            Ok(head) => remote_parent_head = Some(head),
+            Err(err) => refresh_errors.push(format!("remote_parent_head: {err}")),
+        }
+        match refreshed.branch_head {
+            Ok(head) => {
+                current_branch_push_checked = true;
+                current_branch_pushed_head = head;
+            }
+            Err(err) => refresh_errors.push(format!("current_branch_pushed_head: {err}")),
+        }
+    }
     let unpushed_commit_count = commands::mount::state::unpushed_commit_count(&state_dir);
     let dirty = !changes.is_empty();
     let branch_description_present = description_present(branch_description.as_deref());
-    let needs_push = unpushed_commit_count > 0;
+    let needs_pull = remote_parent_head.is_some() && remote_parent_head != local_parent_head;
+    let needs_push = if current_branch_push_checked {
+        head.is_some() && head != current_branch_pushed_head
+    } else {
+        unpushed_commit_count > 0
+    };
     // Mounts are always remote-backed: cfg.owner/cfg.repo/cfg.remote_url are always
     // Some, so a mount always has a configured remote.
     let branch_closed = branch_status.as_deref() == Some("closed");
@@ -588,7 +612,7 @@ pub async fn mount_agent_state(
         &progress_state,
         branch.as_deref(),
         branch_closed,
-        false,
+        needs_pull,
         true,
         true,
     );
@@ -597,14 +621,10 @@ pub async fn mount_agent_state(
         &progress_state,
         branch.as_deref(),
         branch_closed,
-        false,
+        needs_pull,
         true,
         true,
     );
-    let refresh_errors: Vec<String> = refresh
-        .then(|| "refresh is not supported inside mounts yet".to_string())
-        .into_iter()
-        .collect();
     let mut recommended_next_commands = mount_next_commands(
         finish_eligible,
         branch_closed,
@@ -613,6 +633,9 @@ pub async fn mount_agent_state(
         unpushed_commit_count,
         &progress_state.next_commands,
     );
+    if needs_pull && !progress_state.in_progress && !branch_closed {
+        recommended_next_commands.insert(0, "oak pull --json".to_string());
+    }
     if has_pending_publication {
         finish_eligible = false;
         blocking_reason = Some("publication_outcome_unconfirmed".to_string());
@@ -630,15 +653,15 @@ pub async fn mount_agent_state(
         &recommended_next_commands,
         &progress_state,
         dirty,
-        false,
+        needs_pull,
         needs_push,
         unpushed_commit_count,
         true,
         refresh,
-        false,
+        true,
         &refresh_errors,
         None,
-        false,
+        current_branch_push_checked,
         blocking_reason.as_deref(),
     );
 
@@ -652,16 +675,17 @@ pub async fn mount_agent_state(
         branch_description,
         branch_description_present,
         head,
-        local_parent_head: Some(cfg.base_commit.clone()),
-        remote_parent_head: None,
+        local_parent_head,
+        remote_parent_head,
         remote_parent_fetched_at: None,
-        current_branch_pushed_head: None,
-        current_branch_push_checked: false,
-        current_branch_push_source: None,
+        current_branch_pushed_head,
+        current_branch_push_checked,
+        current_branch_push_source: current_branch_push_checked
+            .then(|| "remote_refresh".to_string()),
         refresh_requested: refresh,
-        refresh_supported: false,
+        refresh_supported: true,
         refresh_errors,
-        needs_pull: false,
+        needs_pull,
         needs_push,
         dirty,
         changes,

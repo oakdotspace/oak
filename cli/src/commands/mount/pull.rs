@@ -59,12 +59,232 @@ pub async fn run(
     if continue_after_conflict {
         return continue_pull(&cfg, &state_dir);
     }
-    fresh_pull(&cfg, &state_dir).await
+    match fresh_pull(&cfg, &state_dir).await? {
+        FreshPull::Conflict(paths) => Err(OakError::MergeConflict(paths.len())),
+        FreshPull::UpToDate | FreshPull::Merged => Ok(()),
+    }
+}
+
+/// What a fresh (non-`--continue`) mount pull did to the virtual branch.
+enum FreshPull {
+    UpToDate,
+    Merged,
+    /// Conflicts were staged for `oak pull --continue`; the paths include
+    /// binary conflicts that kept the branch version.
+    Conflict(Vec<String>),
+}
+
+/// `oak pull --json` / `oak pull --branch-only` inside a mount. Emits the
+/// checkout's `PullJson` receipt (when `json`), built from the same two
+/// phases a checkout runs: refresh the branch row (description), then —
+/// unless `branch_only` — merge the parent into the virtual branch.
+///
+/// The mount is the only writer of its virtual branch's commits, so the
+/// branch phase never moves the local head: a remote head that differs is
+/// reported (`kept_local`, plus `divergent_remote_head` when it isn't in
+/// local history) rather than adopted.
+pub async fn run_receipt(dest: &Path, branch_only: bool, json: bool) -> Result<()> {
+    use crate::commands::pull::{BranchUpdateState, ParentSyncState, PullJson};
+
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    if json {
+        output::route_narration_to_stderr();
+    }
+    if load_sync_state(&state_dir)?.is_some() {
+        return Err(OakError::MergeFailed(
+            "a pull is already in progress — run `oak pull --continue` or `oak pull --abort`."
+                .into(),
+        ));
+    }
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let branch = cfg.virtual_branch.clone();
+    let parent = cache
+        .get_branch(&branch)?
+        .and_then(|b| b.parent_branch)
+        .unwrap_or_else(|| oak_core::DEFAULT_BRANCH.to_string());
+    let head_before = cache.get_branch_head(&branch)?;
+    let parent_head_before = cache.get_branch_head(&parent)?;
+
+    let mut unknowns = Vec::new();
+    let (description, remote_head) = refresh_branch_row(&cfg, &state_dir, &cache).await?;
+    let mut branch_update = BranchUpdateState::UpToDate;
+    let mut divergent_remote_head = None;
+    if let (Some(remote), Some(local)) = (remote_head.as_ref(), head_before.as_ref()) {
+        if remote != local {
+            branch_update = BranchUpdateState::KeptLocal;
+            // Every commit the mount pushed is in its cache, so an unknown
+            // remote head was written by someone else.
+            if cache.get_commit(remote)?.is_none() {
+                output::warning(&format!(
+                    "The server's head for '{branch}' ({}) is not in this mount's history; the mount kept its own head. Inspect it with `oak diff --remote {} {} --stat`.",
+                    remote.short(),
+                    local,
+                    remote
+                ));
+                divergent_remote_head = Some(remote.to_string());
+                unknowns.push("local_commits_preserved".to_string());
+            }
+        }
+    }
+
+    let mut deferred_error = None;
+    let mut conflict_paths = Vec::new();
+    let parent_sync = if branch_only {
+        ParentSyncState::Skipped
+    } else {
+        match fresh_pull(&cfg, &state_dir).await {
+            Ok(FreshPull::UpToDate) => ParentSyncState::UpToDate,
+            Ok(FreshPull::Merged) => ParentSyncState::Merged,
+            Ok(FreshPull::Conflict(paths)) => {
+                deferred_error = Some(OakError::MergeConflict(paths.len()));
+                conflict_paths = paths;
+                ParentSyncState::Conflict
+            }
+            Err(error) if !json => return Err(error),
+            Err(error) => {
+                deferred_error = Some(error);
+                ParentSyncState::Failed
+            }
+        }
+    };
+    let (parent_sync_error, parent_sync_error_code) = match (&parent_sync, &deferred_error) {
+        (ParentSyncState::Failed, Some(error)) => (
+            Some(error.to_string()),
+            Some(
+                output::JsonErrorEnvelope::from_error(error)
+                    .error
+                    .code
+                    .clone(),
+            ),
+        ),
+        _ => (None, None),
+    };
+
+    if !json {
+        if branch_only {
+            output::info(&format!(
+                "Refreshed '{branch}' (description {}); '{parent}' was not merged in — run `oak pull` to sync it.",
+                description.as_str()
+            ));
+        }
+        return match deferred_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        };
+    }
+
+    let head_after = cache.get_branch_head(&branch)?;
+    let parent_head_after = cache.get_branch_head(&parent)?;
+    let description_pending = cache.branch_description_pending(&branch)?;
+    let convergence = match parent_sync {
+        ParentSyncState::Conflict => "conflict",
+        ParentSyncState::Failed => "failed",
+        ParentSyncState::Skipped => "parent_not_synced",
+        ParentSyncState::Merged => "merged",
+        _ if branch_update == BranchUpdateState::KeptLocal => "kept_local",
+        _ => "up_to_date",
+    };
+    let mut recommended_next_commands = match parent_sync {
+        ParentSyncState::Conflict => vec![
+            "oak conflict status --json".to_string(),
+            "oak pull --continue".to_string(),
+            "oak pull --abort".to_string(),
+        ],
+        ParentSyncState::Skipped => vec!["oak pull --json".to_string()],
+        _ => vec!["oak status --json".to_string()],
+    };
+    if branch_update == BranchUpdateState::KeptLocal
+        && matches!(
+            parent_sync,
+            ParentSyncState::UpToDate | ParentSyncState::Skipped
+        )
+    {
+        recommended_next_commands.insert(0, "oak push --json".to_string());
+    }
+    let hex = |hash: Option<&Hash>| hash.map(ToString::to_string);
+    let description_str = description.as_str();
+    let receipt = PullJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        remote: Some(crate::http::redact_url_userinfo(
+            cfg.remote_url.trim_end_matches('/'),
+        )),
+        repo: Some(format!("{}/{}", cfg.owner, cfg.repo)),
+        branch: Some(branch.clone()),
+        branch_after: Some(branch),
+        head_before: hex(head_before.as_ref()),
+        head_after: hex(head_after.as_ref()),
+        parent: Some(parent),
+        parent_head_before: hex(parent_head_before.as_ref()),
+        parent_head_after: hex(parent_head_after.as_ref()),
+        // The branch phase reads the branch row only; a mount never fetches
+        // its own virtual branch's commits.
+        commits_fetched: Some(0),
+        branch_update,
+        parent_synced: matches!(
+            parent_sync,
+            ParentSyncState::UpToDate | ParentSyncState::Merged
+        ),
+        parent_sync,
+        parent_sync_error,
+        parent_sync_error_code,
+        convergence,
+        description: description_str,
+        description_refreshed: description_str == "refreshed",
+        description_retained_local: matches!(
+            description_str,
+            "retained_local" | "retained_newer_local"
+        ),
+        description_pending,
+        pruned: Vec::new(),
+        conflict_count: (!conflict_paths.is_empty()).then_some(conflict_paths.len()),
+        conflict_paths,
+        local_commits: None,
+        divergent_remote_head,
+        parked_ref: None,
+        unknowns,
+        recommended_next_commands,
+    };
+    output::print_json(&receipt)?;
+    match deferred_error {
+        Some(error) => {
+            output::mark_json_payload_emitted();
+            Err(error)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Refresh the virtual branch's row from the server: reconcile its
+/// description exactly as a checkout pull does (a pending local edit is
+/// kept), and return the server's head for the branch. A branch the server
+/// doesn't have yet (never pushed) is `unchanged` with no remote head.
+async fn refresh_branch_row(
+    cfg: &MountConfig,
+    state_dir: &Path,
+    cache: &SqliteRepository,
+) -> Result<(crate::commands::pull::PulledDescription, Option<Hash>)> {
+    use crate::commands::pull::PulledDescription;
+
+    let remote = crate::commands::branch::RemoteIdentity::from_mount(cfg, state_dir);
+    let observed_generation = cache.description_generation()?;
+    let rows = crate::commands::branch::fetch_remote_branches(&remote).await?;
+    let Some(row) = rows.into_iter().find(|row| row.name == cfg.virtual_branch) else {
+        return Ok((PulledDescription::Unchanged, None));
+    };
+    let remote_head = row.head.clone().map(Hash);
+    let Some(mut local) = cache.get_branch(&cfg.virtual_branch)? else {
+        return Ok((PulledDescription::Unchanged, remote_head));
+    };
+    // Only the description is refreshed; lifecycle fields stay local, as in
+    // a checkout pull.
+    local.description = row.description;
+    let outcome = crate::commands::pull::reconcile_pull_branch(cache, &local, observed_generation)?;
+    Ok((outcome, remote_head))
 }
 
 /// Start a pull: fetch the trunk, run the 3-way merge, and either land a clean
 /// sync commit or stage the conflicts for the user to resolve.
-async fn fresh_pull(cfg: &MountConfig, state_dir: &Path) -> Result<()> {
+async fn fresh_pull(cfg: &MountConfig, state_dir: &Path) -> Result<FreshPull> {
     if load_sync_state(state_dir)?.is_some() {
         return Err(OakError::MergeFailed(
             "a pull is already in progress — run `oak pull --continue` or `oak pull --abort`."
@@ -137,7 +357,7 @@ async fn fresh_pull(cfg: &MountConfig, state_dir: &Path) -> Result<()> {
 
     if plan.merged.hash == branch_manifest.hash {
         output::info(&format!("Already up to date with '{parent_name}'."));
-        return Ok(());
+        return Ok(FreshPull::UpToDate);
     }
 
     // Persist the merged manifest so `--continue` can rebuild the final tree
@@ -152,7 +372,7 @@ async fn fresh_pull(cfg: &MountConfig, state_dir: &Path) -> Result<()> {
             cfg.virtual_branch,
             commit.short()
         ));
-        return Ok(());
+        return Ok(FreshPull::Merged);
     }
 
     // Conflicts: materialize the marker files into the overlay (write through
@@ -190,7 +410,13 @@ async fn fresh_pull(cfg: &MountConfig, state_dir: &Path) -> Result<()> {
     output::info("Edit the conflicting files to resolve them, then run `oak pull --continue`.");
     output::info("To discard the merge, run `oak pull --abort`.");
 
-    Err(OakError::MergeConflict(total))
+    Ok(FreshPull::Conflict(
+        plan.text_conflicts
+            .iter()
+            .map(|(p, _, _)| p.clone())
+            .chain(plan.structural_conflicts.iter().cloned())
+            .collect(),
+    ))
 }
 
 /// Finish a conflicted pull: verify the markers are gone, then land the sync

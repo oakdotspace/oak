@@ -320,7 +320,9 @@ locally recorded commit count do not identify the dirty result, prove current
 remote state, or authorize merging. The worktree is scanned without persisting
 dirty blobs; this is not an atomic filesystem snapshot. Existing ordinary
 `oak diff --json` and named/two-revision diff shapes are unchanged. `--branch`
-still cannot be combined with revision endpoints or used inside a mount.
+still cannot be combined with revision endpoints. Inside a mount it diffs the
+virtual branch plus its overlay against the fork point, from the overlay alone
+(the mount tree is never walked).
 
 ### oak commit [PATHS]
 Local checkpoint of the whole tree, or only the given paths. Never pushes.

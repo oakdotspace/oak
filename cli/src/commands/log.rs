@@ -29,7 +29,9 @@ pub fn run(
     search_regex: Option<&str>,
 ) -> Result<()> {
     let work_path = path.to_path_buf();
-    let ctx = crate::resolve::resolve(path)?;
+    // Inside a mount this is the mount cache and its virtual branch, so path
+    // filters and pickaxes walk the same history the mount's own log shows.
+    let ctx = super::diff::DiffWorkspace::resolve(path)?;
     let repo = ctx.open()?;
 
     // Compile the -G pattern once for the whole walk (and fail fast on a bad
@@ -40,7 +42,9 @@ pub fn run(
     // Get current branch name
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
-    let piped = !io::stdout().is_terminal();
+    // The interactive browser needs a checkout (its actions switch
+    // branches); a mount gets the plain compact rows instead.
+    let piped = !io::stdout().is_terminal() || ctx.checkout_context().is_none();
 
     let path_filters = normalized_path_filters(&work_path, &ctx.work_tree, paths)?;
     let searching = search.is_some() || regex.is_some();
@@ -175,6 +179,9 @@ pub fn run(
     };
 
     // Launch TUI
+    let Some(ctx) = ctx.checkout_context() else {
+        return Ok(());
+    };
     let action = run_tui(commits, branch_name, ctx.clone())?;
 
     // Handle post-TUI actions
@@ -205,7 +212,7 @@ pub fn run_json(
     search: Option<&str>,
     search_regex: Option<&str>,
 ) -> Result<()> {
-    let ctx = crate::resolve::resolve(path)?;
+    let ctx = super::diff::DiffWorkspace::resolve(path)?;
     let repo = ctx.open()?;
     let branch_name = repo.get_current_branch_name().ok().flatten();
 

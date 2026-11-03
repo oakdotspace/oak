@@ -204,31 +204,48 @@ pub fn take_checkout_json(cwd: &Path, input_path: &Path, side: TakeSide) -> Resu
 }
 
 fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<ConflictTakeJson> {
-    let snapshot = checkout_snapshot(cwd)?;
-    if !snapshot.in_progress {
-        return Err(OakError::MergeFailed(
-            "no checkout conflict is in progress; run `oak conflict status --json` to inspect state"
-                .to_string(),
-        ));
-    }
-
     let ctx = crate::resolve::resolve(cwd)?;
-    let rel = crate::pathutil::repo_relative(cwd, &ctx.work_tree, input_path)
+    take_inner(cwd, &ctx.work_tree, input_path, side, "checkout", || {
+        checkout_snapshot(cwd)
+    })
+}
+
+/// Resolve one recorded conflict path by keeping one side of every marker
+/// block. Shared by checkouts and mounts: a mount's conflict files were
+/// written through the live mount, so reading and writing them at the mount
+/// point goes through the overlay exactly like a manual edit.
+fn take_inner(
+    cwd: &Path,
+    work_tree: &Path,
+    input_path: &Path,
+    side: TakeSide,
+    context: &str,
+    snapshot: impl Fn() -> Result<ConflictSnapshot>,
+) -> Result<ConflictTakeJson> {
+    let initial = snapshot()?;
+    if !initial.in_progress {
+        return Err(OakError::MergeFailed(format!(
+            "no {context} conflict is in progress; run `oak conflict status --json` to inspect state"
+        )));
+    }
+    let snapshot_now = initial;
+
+    let rel = crate::pathutil::repo_relative(cwd, work_tree, input_path)
         .to_string_lossy()
         .replace('\\', "/");
     if rel.starts_with("../") || rel == ".." || Path::new(&rel).is_absolute() {
         return Err(OakError::InvalidPath(format!(
-            "path '{}' is not inside this checkout",
+            "path '{}' is not inside this {context}",
             input_path.display()
         )));
     }
-    if !snapshot.conflict_paths.iter().any(|p| p == &rel) {
+    if !snapshot_now.conflict_paths.iter().any(|p| p == &rel) {
         return Err(OakError::MergeFailed(format!(
             "'{rel}' is not recorded as part of the current conflict; run `oak conflict show --json`"
         )));
     }
 
-    let file_path = ctx.work_tree.join(&rel);
+    let file_path = work_tree.join(&rel);
     let content = fs::read_to_string(&file_path).map_err(|e| {
         OakError::Io(std::io::Error::new(
             e.kind(),
@@ -253,7 +270,7 @@ fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<
 
     // A path still counts while `--continue` would refuse it, not only while
     // it has a takeable block.
-    let remaining_snapshot = checkout_snapshot(cwd)?;
+    let remaining_snapshot = snapshot()?;
     let remaining_conflict_paths: Vec<String> = remaining_snapshot
         .conflicts
         .iter()
@@ -267,7 +284,7 @@ fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<
     };
     Ok(ConflictTakeJson {
         schema_version: SCHEMA_VERSION,
-        context: "checkout".to_string(),
+        context: context.to_string(),
         path: rel,
         side: side.as_str().to_string(),
         remaining_conflict_count: remaining_conflict_paths.len(),
@@ -288,16 +305,33 @@ fn state_file_path(ctx: &crate::resolve::RepoContext, name: &str) -> std::path::
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub fn take_mount(_dest: &Path, path: &Path, _side: TakeSide) -> Result<()> {
-    Err(OakError::MergeFailed(format!(
-        "mount conflict take is not supported yet for '{}'; edit the mounted file manually, then run `oak pull --continue`",
-        path.display()
-    )))
+pub fn take_mount(dest: &Path, path: &Path, side: TakeSide) -> Result<()> {
+    let result = take_mount_inner(dest, path, side)?;
+    output::success(&format!(
+        "Resolved '{}' by taking {}.",
+        result.path,
+        side.as_str()
+    ));
+    if result.remaining_conflict_count > 0 {
+        output::info("Run `oak conflict show --json` to inspect remaining conflicts.");
+    } else if let Some(next) = result.recommended_next_commands.first() {
+        output::info(&format!("Run `{next}` to continue."));
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub fn take_mount_json(dest: &Path, path: &Path, side: TakeSide) -> Result<()> {
-    take_mount(dest, path, side)
+    output::print_json(&take_mount_inner(dest, path, side)?)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn take_mount_inner(dest: &Path, path: &Path, side: TakeSide) -> Result<ConflictTakeJson> {
+    let cwd = std::env::current_dir()?;
+    let mount_root = fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    take_inner(&cwd, &mount_root, path, side, "mount", || {
+        mount_snapshot(dest)
+    })
 }
 
 struct ConflictSnapshot {

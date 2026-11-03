@@ -3624,17 +3624,12 @@ fn main() {
                     " Use `oak commit -- <path>` for a deleted path that no longer exists.",
                 )))
             } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if json || push {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak commit --json` and `oak commit --push` are not supported inside mounts yet; use `oak mount finish <path> --desc-file <file> --json`"
-                            .to_string(),
-                    ))
-                } else {
-                    // Mounted commits don't go through the local working tree, so
-                    // local hooks (which would run against the wrong files) are
-                    // intentionally not invoked here.
-                    commands::mount::commit_paths(&dest, &cwd, &paths)
-                }
+                // Mounted commits don't go through the local working tree, so
+                // local hooks (which would run against the wrong files) are
+                // intentionally not invoked here.
+                rt.block_on(commands::mount::commit_with_options(
+                    &dest, &cwd, &paths, json, push, quiet,
+                ))
             } else {
                 commands::commit::run_with_options(
                     &cwd,
@@ -3839,11 +3834,7 @@ fn main() {
             let retry_command = desc_retry_command(description.as_deref(), file.as_deref(), &cwd);
             read_desc_input("oak desc", description, file).and_then(|description| {
                 if append {
-                    if mount_dest_for_cwd(&cwd).is_some() {
-                        Err(oak_core::OakError::InvalidArgument(
-                            "`oak desc --append` is not supported inside mounts yet".to_string(),
-                        ))
-                    } else if json {
+                    if json {
                         rt.block_on(commands::branch::append_current_branch_json(
                             &cwd,
                             &description,
@@ -4389,27 +4380,19 @@ fn main() {
                         Err(e) => Err(e),
                     }
                 }
-            } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                // Mount diffs have no revision-endpoint support yet; a
-                // branch name here would silently become an empty path
-                // filter, the exact quiet failure endpoint parsing
-                // eliminates elsewhere. Fail loudly instead.
+            } else if let Some(dest) = mount_dest_for_cwd(&cwd).filter(|_| {
+                // Plain working-tree diffs keep the mount's own renderer and
+                // JSON (with its `mount` block); every other form — revision
+                // endpoints, --branch, hunks, checks, fingerprints — runs the
+                // checkout dispatcher over the mount's overlay below.
                 let forced = positionals_after_double_dash().unwrap_or(0);
-                let unknown = paths
+                let maybe_endpoint = paths
                     .iter()
                     .take(paths.len().saturating_sub(forced))
-                    .find(|path| !cwd.join(path).exists());
-                if let Some(arg) = unknown {
-                    Err(oak_core::OakError::InvalidArgument(format!(
-                        "'{}' is not an existing path; revision endpoints (branches/commits) are not supported inside a mount yet. For a path that no longer exists, use `oak diff -- {}`",
-                        arg.display(),
-                        arg.display()
-                    )))
-                } else if branch {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "oak diff --branch is not supported inside a mount; use `oak branch diff <branch>` instead".to_string(),
-                    ))
-                } else if exit_code
+                    .any(|path| !cwd.join(path).exists());
+                !(maybe_endpoint
+                    || branch
+                    || exit_code
                     || against.is_some()
                     || mode.is_some()
                     || hunks
@@ -4420,11 +4403,9 @@ fn main() {
                     || fingerprint
                     || verify_fingerprint.is_some()
                     || line_numbers
-                {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "oak diff --exit-code/--against/--mode/--hunks/--unified/--word-diff/--text/--check/--fingerprint/--verify-fingerprint/--line-numbers are not supported inside a mount yet".to_string(),
-                    ))
-                } else if json {
+                    || max_bytes.is_some())
+            }) {
+                if json {
                     commands::mount::diff_json(
                         &dest,
                         &paths,
@@ -4486,10 +4467,8 @@ fn main() {
             fingerprint,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if fingerprint {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "oak status --fingerprint is not supported inside a mount yet".to_string(),
-                    ))
+                if json && fingerprint {
+                    commands::mount::status_json_fingerprinted(&dest, &cwd, compact)
                 } else if json && compact {
                     commands::mount::status_compact_json(&dest)
                 } else if json {
@@ -4566,16 +4545,28 @@ fn main() {
                     limit,
                 ))
             } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                // Checked before the JSON split so `--json` cannot bypass
-                // it: filtering isn't implemented for mounts, and answering
-                // a filtered query with unfiltered history (exit 0) would be
-                // a lie. JSON callers get the standard error envelope,
-                // exit 2.
                 if !paths.is_empty() || search.is_some() || search_regex.is_some() {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak log <path>` / `oak log -S` / `oak log -G` are not supported inside mounts yet"
-                            .to_string(),
-                    ))
+                    // Filtered history runs the checkout log over the mount
+                    // cache (its virtual branch is the current branch there).
+                    if json {
+                        commands::log::run_json(
+                            &cwd,
+                            limit,
+                            &paths,
+                            search.as_deref(),
+                            search_regex.as_deref(),
+                        )
+                    } else {
+                        commands::log::run(
+                            &cwd,
+                            limit,
+                            verbose,
+                            oneline,
+                            &paths,
+                            search.as_deref(),
+                            search_regex.as_deref(),
+                        )
+                    }
                 } else if json {
                     commands::mount::log_json(&dest, limit)
                 } else {
@@ -4624,10 +4615,8 @@ fn main() {
             plan,
         } => {
             if plan {
-                if mount_dest_for_cwd(&cwd).is_some() {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak push --plan` is not supported inside mounts yet".to_string(),
-                    ))
+                if let Some(dest) = mount_dest_for_cwd(&cwd) {
+                    rt.block_on(commands::mount::push_plan_json(&dest, force))
                 } else {
                     rt.block_on(commands::push::plan_json(&cwd, remote.as_deref(), force))
                 }
@@ -4636,10 +4625,7 @@ fn main() {
                 // already knows the owner/repo/remote, so `remote`, `force`,
                 // and `repo` flags from the top-level are ignored here.
                 if json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak push --json` is not supported inside mounts yet; use `oak finish --json` for a structured mount publication result"
-                            .to_string(),
-                    ))
+                    rt.block_on(commands::mount::push_json(&dest))
                 } else {
                     rt.block_on(commands::mount::push(&dest))
                 }
@@ -4675,11 +4661,13 @@ fn main() {
             // its conflict-resolution state machine) instead of running the
             // regular working-tree pull, which has no `.oak/` repo to operate on.
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if json || branch_only {
+                if (json || branch_only) && (r#continue || abort) {
                     Err(oak_core::OakError::InvalidArgument(
-                        "`oak pull --json` / `--branch-only` are not supported inside mounts yet"
+                        "`oak pull --json` / `--branch-only` cannot be combined with --continue or --abort"
                             .to_string(),
                     ))
+                } else if json || branch_only {
+                    rt.block_on(commands::mount::pull::run_receipt(&dest, branch_only, json))
                 } else {
                     rt.block_on(commands::mount::pull::run(&dest, force, r#continue, abort))
                 }

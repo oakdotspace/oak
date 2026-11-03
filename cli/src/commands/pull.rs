@@ -2212,7 +2212,7 @@ impl PulledDescription {
     }
 }
 
-fn reconcile_pull_branch(
+pub(crate) fn reconcile_pull_branch(
     repo: &SqliteRepository,
     branch: &Branch,
     observed_generation: i64,

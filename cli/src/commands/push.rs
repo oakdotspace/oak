@@ -4312,7 +4312,12 @@ pub async fn run_json(
     let result =
         run_resolved_with_outcome(path, &remote.url, remote.persist, force, repo_spec).await;
     let _narration = output::end_capture();
-    let outcome = result?;
+    print_push_receipt(result?)
+}
+
+/// Emit the `oak push --json` receipt for a successful publication. Shared by
+/// the checkout path and mounts so both report the same contract.
+fn print_push_receipt(outcome: PushCommandOutcome) -> Result<()> {
     let review_url = super::branch_web_url(&outcome.remote, &outcome.repo, &outcome.branch);
 
     output::print_json(&PushJson {
@@ -4338,6 +4343,47 @@ pub async fn run_json(
             ),
         ],
     })
+}
+
+/// `oak push --json` for a repository the caller already resolved (a mount's
+/// cache db). Narration is captured off stdout; on success the same receipt
+/// as [`run_json`] is printed and the published head is returned so the
+/// caller can record it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn push_json_for_repo(
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    branch: &str,
+    api_key: Option<&str>,
+) -> Result<Option<Hash>> {
+    output::begin_capture();
+    let result = push_async_with_outcome(
+        repo,
+        work_tree,
+        remote,
+        owner,
+        repo_name,
+        Some(branch),
+        false,
+        api_key,
+    )
+    .await;
+    let _narration = output::end_capture();
+    let publication = result?;
+    let head = publication.current_branch_pushed_head.clone();
+    print_push_receipt(PushCommandOutcome {
+        remote: remote.to_string(),
+        repo: format!("{owner}/{repo_name}"),
+        owner: owner.to_string(),
+        repo_name: repo_name.to_string(),
+        branch: branch.to_string(),
+        published: publication.published,
+        current_branch_pushed_head: head.as_ref().map(ToString::to_string),
+    })?;
+    Ok(head)
 }
 
 /// Most commits / missing-blob hashes listed individually in a push plan.
@@ -4443,26 +4489,46 @@ pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Re
                 .to_string(),
         ));
     };
-    let endpoint_path = format!("{owner}/{repo_name}");
     let api_key = super::credentials::effective_token_for_repository(&remote_url, &repo);
+    plan_json_for_repo(
+        &repo,
+        &remote_url,
+        &owner,
+        &repo_name,
+        &branch,
+        api_key.as_deref(),
+        force,
+    )
+    .await
+}
+
+/// The read-only planner behind `oak push --plan --json`, for a repository,
+/// identity and branch the caller already resolved. Mounts call this with
+/// their cache db and virtual branch.
+pub(crate) async fn plan_json_for_repo(
+    repo: &SqliteRepository,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    branch: &str,
+    api_key: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    output::route_narration_to_stderr();
+    let branch = branch.to_string();
+    let endpoint_path = format!("{owner}/{repo_name}");
     let client = crate::http::api_client();
     let local_head = repo.get_branch_head(&branch)?;
 
-    let observed = fetch_push_boundaries(
-        &client,
-        &remote_url,
-        &endpoint_path,
-        Some(&branch),
-        api_key.as_deref(),
-    )
-    .await?;
+    let observed =
+        fetch_push_boundaries(&client, remote_url, &endpoint_path, Some(&branch), api_key).await?;
     let boundaries = observed.boundaries.clone();
 
     let mut plan = PushPlanJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         plan: true,
         mutated: false,
-        remote: crate::http::redact_url_userinfo(&remote_url),
+        remote: crate::http::redact_url_userinfo(remote_url),
         repo: endpoint_path.clone(),
         branch: branch.clone(),
         local_head: local_head.as_ref().map(ToString::to_string),
@@ -4489,7 +4555,7 @@ pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Re
 
     // Push paths this read-only plan does not model are reported, not
     // guessed: each would plan differently (or mutate) before sending.
-    if boundaries.repo_head.is_none() && push_needs_main_bootstrap(&repo, &branch)? {
+    if boundaries.repo_head.is_none() && push_needs_main_bootstrap(repo, &branch)? {
         plan.incomplete.push(PushPlanIncompleteJson {
             reason: "bootstrap_main",
             detail: "the server repository has no main; push first bootstraps main from local history as a separate operation".to_string(),
@@ -4498,7 +4564,7 @@ pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Re
     }
     if !force {
         if let Some(remote_head) = boundaries.remote_head.as_ref() {
-            if push_target_diverged(&repo, Some(&branch), remote_head)? {
+            if push_target_diverged(repo, Some(&branch), remote_head)? {
                 plan.incomplete.push(PushPlanIncompleteJson {
                     reason: "diverged",
                     detail: format!(
@@ -4513,11 +4579,11 @@ pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Re
     }
 
     let commits = plan_ordinary_branch_commits(
-        &repo,
+        repo,
         &client,
-        &remote_url,
+        remote_url,
         &endpoint_path,
-        api_key.as_deref(),
+        api_key,
         &branch,
         boundaries,
         None,
@@ -4525,7 +4591,7 @@ pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Re
     )
     .await?;
     let refs: Vec<&oak_core::Commit> = commits.iter().collect();
-    let objects = collect_planned_objects(&repo, &refs)?;
+    let objects = collect_planned_objects(repo, &refs)?;
 
     plan.up_to_date = commits.is_empty();
     plan.commit_count = Some(commits.len());
@@ -4565,9 +4631,9 @@ pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Re
     } else {
         match remote_missing_staged_blobs(
             &client,
-            &remote_url,
+            remote_url,
             &endpoint_path,
-            api_key.as_deref(),
+            api_key,
             &objects.blobs,
             false,
         )

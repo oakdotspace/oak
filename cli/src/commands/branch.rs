@@ -667,7 +667,7 @@ impl RemoteIdentity {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    fn from_mount(cfg: &super::mount::state::MountConfig, state_dir: &Path) -> Self {
+    pub(crate) fn from_mount(cfg: &super::mount::state::MountConfig, state_dir: &Path) -> Self {
         let repository_credential =
             SqliteRepository::open_relaxed(&super::mount::state::cache_db_path(state_dir))
                 .ok()
@@ -1216,18 +1216,14 @@ async fn append_current_branch_with_outcome(
             "oak desc --append needs non-empty text to append".to_string(),
         ));
     }
-    let ctx = crate::resolve::resolve(path)?;
-    // Native repositories only: the pending-edit flag the refusal relies on
-    // lives in the SQLite store (git-backed checkouts report Unsupported).
-    let repo = SqliteRepository::open(&ctx.db_path()?)?;
-    let name = current_branch_for_description(&repo)?;
+    let (repo, name, remote) = open_append_target(path)?;
     let row = repo
         .get_branch(&name)?
         .ok_or_else(|| OakError::BranchNotFound(name.clone()))?;
     let local = normalize_description(row.description.clone());
     let pending = repo.branch_description_pending(&name)?;
 
-    let base = match RemoteIdentity::from_repo(&repo) {
+    let base = match remote {
         Err(_) => DescAppendBase::NotLinked,
         Ok(remote) => {
             let head = repo.get_branch_head(&name)?;
@@ -1317,6 +1313,29 @@ async fn append_current_branch_with_outcome(
             appended: addition.to_string(),
         },
     ))
+}
+
+/// The store, branch and remote identity `oak desc --append` works on: the
+/// mount cache and its virtual branch inside a mount, otherwise the checkout's
+/// repository and current branch. Native repositories only: the pending-edit
+/// flag the refusal relies on lives in the SQLite store (git-backed checkouts
+/// report Unsupported).
+fn open_append_target(path: &Path) -> Result<(SqliteRepository, String, Result<RemoteIdentity>)> {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        if let Some(dest) = super::mount::mount_dest_for(path)? {
+            let (cfg, state_dir) = super::mount::config_for_dest(&dest)?;
+            let repo =
+                SqliteRepository::open_relaxed(&super::mount::state::cache_db_path(&state_dir))?;
+            let remote = RemoteIdentity::from_mount(&cfg, &state_dir);
+            return Ok((repo, cfg.virtual_branch, Ok(remote)));
+        }
+    }
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let name = current_branch_for_description(&repo)?;
+    let remote = RemoteIdentity::from_repo(&repo);
+    Ok((repo, name, remote))
 }
 
 /// What happened to a best-effort branch-metadata sync. Callers that print

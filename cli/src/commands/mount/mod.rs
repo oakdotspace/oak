@@ -651,6 +651,55 @@ pub fn diff_json(
     })
 }
 
+/// A mount's working state as the checkout diff machinery sees it: the
+/// virtual branch head plus the overlay applied on top. Built from overlay
+/// metadata only — the mount tree is never walked, so nothing is hydrated.
+pub(crate) struct OverlayWorktree {
+    pub branch: String,
+    pub head: Hash,
+    pub head_manifest: Manifest,
+    /// Head manifest with the overlay applied (what `oak commit` would land).
+    pub result: Manifest,
+    /// Bytes of every dirty overlay file, keyed by blob hash.
+    pub blobs: HashMap<Hash, Vec<u8>>,
+}
+
+pub(crate) fn overlay_worktree(dest: &Path) -> Result<OverlayWorktree> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let overlay = load_overlay_meta(&state_dir)?;
+    let head = cache
+        .get_branch_head(&cfg.virtual_branch)?
+        .ok_or_else(|| OakError::Server("virtual branch has no head".into()))?;
+    let head_commit = cache
+        .get_commit(&head)?
+        .ok_or_else(|| OakError::Server("virtual branch head commit missing".into()))?;
+    let head_manifest = cache
+        .get_manifest(&head_commit.manifest_hash)?
+        .ok_or_else(|| OakError::Server("parent manifest missing".into()))?;
+    let overlay_root = overlay_dir(&state_dir);
+    let mut dirty_hashes = HashMap::new();
+    let mut blobs = HashMap::new();
+    for (path, dirty) in &overlay.dirty {
+        let read_from = if dirty.in_place {
+            cfg.mount_point.join(path)
+        } else {
+            overlay_root.join(&dirty.overlay_file)
+        };
+        let blob = Blob::new(fs::read(&read_from).map_err(OakError::Io)?);
+        dirty_hashes.insert(path.clone(), blob.hash.clone());
+        blobs.insert(blob.hash, blob.content);
+    }
+    let result = build_committed_manifest(&head_manifest, &overlay, &dirty_hashes);
+    Ok(OverlayWorktree {
+        branch: cfg.virtual_branch,
+        head,
+        head_manifest,
+        result,
+        blobs,
+    })
+}
+
 fn mount_diff_filters(cfg: &MountConfig, paths: &[PathBuf]) -> Result<Vec<String>> {
     let cwd = std::env::current_dir().map_err(OakError::Io)?;
     paths
@@ -1828,6 +1877,76 @@ pub(crate) type BranchSnapshot = (
     Option<String>,
 );
 
+/// The parent head the virtual branch last synced with: the merge parent of
+/// the newest `oak pull` sync commit on the branch, or the commit the mount
+/// was created on when it has never pulled.
+pub(crate) fn synced_parent_head(
+    cache: &SqliteRepository,
+    cfg: &MountConfig,
+) -> Result<Option<String>> {
+    let walk = super::log::walk_history_from_branch(cache, &cfg.virtual_branch, None)?;
+    for commit in &walk.commits {
+        if let Some(merge_parent) = &commit.merge_parent_hash {
+            return Ok(Some(merge_parent.to_string()));
+        }
+        if commit.hash.as_str() == cfg.base_commit {
+            break;
+        }
+    }
+    Ok(Some(cfg.base_commit.clone()))
+}
+
+/// What `oak agent state --refresh` read from the server for a mount.
+pub(crate) struct RefreshedMountHeads {
+    /// The parent branch's current server head.
+    pub parent_head: Result<String>,
+    /// The virtual branch's server head (`None`: never pushed).
+    pub branch_head: Result<Option<String>>,
+}
+
+/// Read-only remote check for a mount: the parent's and the virtual branch's
+/// server heads. A server branch head this mount already has locally also
+/// refreshes the pushed-head receipt teardown relies on.
+pub(crate) async fn refresh_remote_heads(
+    cfg: &MountConfig,
+    state_dir: &Path,
+    cache: &SqliteRepository,
+) -> RefreshedMountHeads {
+    let token = token_for_mount(cfg, state_dir);
+    let parent = cache
+        .get_branch(&cfg.virtual_branch)
+        .ok()
+        .flatten()
+        .and_then(|b| b.parent_branch)
+        .unwrap_or_else(|| cfg.base_branch.clone());
+    let parent_head = remote::resolve_branch_head(
+        &cfg.remote_url,
+        &cfg.owner,
+        &cfg.repo,
+        Some(&parent),
+        token.as_deref(),
+    )
+    .await
+    .map(|(_, head)| head);
+    let branch_head = super::push::fetch_remote_branch_head(
+        &crate::http::api_client(),
+        &cfg.remote_url,
+        &format!("{}/{}", cfg.owner, cfg.repo),
+        &cfg.virtual_branch,
+        token.as_deref(),
+    )
+    .await;
+    if let Ok(Some(head)) = &branch_head {
+        if cache.get_commit(head).ok().flatten().is_some() {
+            record_pushed_head(state_dir, Some(head.clone()));
+        }
+    }
+    RefreshedMountHeads {
+        parent_head,
+        branch_head: branch_head.map(|head| head.map(|h| h.to_string())),
+    }
+}
+
 pub(crate) fn branch_snapshot(
     cache: &SqliteRepository,
     cfg: &MountConfig,
@@ -2168,6 +2287,19 @@ pub fn status_compact_json(dest: &Path) -> Result<()> {
     })
 }
 
+/// `oak status --json --fingerprint` inside a mount: the mount status
+/// document with the same read-only `fingerprint` appendix a checkout adds,
+/// computed from the overlay.
+pub fn status_json_fingerprinted(dest: &Path, cwd: &Path, compact: bool) -> Result<()> {
+    let value = super::change::fingerprint(cwd, &[])?;
+    let _appendix = output::JsonAppendix::install("fingerprint", &value)?;
+    if compact {
+        status_compact_json(dest)
+    } else {
+        status_json(dest)
+    }
+}
+
 pub fn status_porcelain(dest: &Path) -> Result<()> {
     let (cfg, state_dir) = config_for_dest(dest)?;
     let overlay = load_overlay_meta(&state_dir)?;
@@ -2322,7 +2454,166 @@ pub fn commit(dest: &Path) -> Result<()> {
 /// `paths` (resolved against `cwd`, like `oak diff <paths>`), leaving the rest
 /// of the overlay dirty for a later commit. Empty `paths` commits everything.
 pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
+    let report = commit_overlay(dest, cwd, paths)?;
+    let Some(commit_hash) = &report.head_after_commit else {
+        output::info(report.no_change_message);
+        return Ok(());
+    };
+    output::success(&format!(
+        "Created commit {} on virtual branch '{}'",
+        commit_hash.short(),
+        report.branch
+    ));
+    if report.remaining_count > 0 {
+        output::info(&format!(
+            "{} other change{} left uncommitted (see `oak status`)",
+            report.remaining_count,
+            if report.remaining_count == 1 { "" } else { "s" },
+        ));
+    }
+    output::info("(Run `oak push` to publish, or remount the dest to see the change reflected.)");
+    Ok(())
+}
+
+/// `oak commit --json` / `--push` inside a mount: the same commit as
+/// [`commit_paths`], reported through the checkout's `CommitJson` receipt and
+/// optionally followed by a publish of the virtual branch. A failed publish
+/// keeps the commit and reports `CommitPhaseFailed`, exactly like a checkout.
+pub async fn commit_with_options(
+    dest: &Path,
+    cwd: &Path,
+    paths: &[PathBuf],
+    json: bool,
+    push_after: bool,
+    quiet: bool,
+) -> Result<()> {
+    if !json && !push_after {
+        return if quiet {
+            output::begin_capture();
+            let result = commit_paths(dest, cwd, paths);
+            let _ = output::end_capture();
+            result
+        } else {
+            commit_paths(dest, cwd, paths)
+        };
+    }
+    let report = commit_overlay(dest, cwd, paths)?;
+    let (_, state_dir) = config_for_dest(dest)?;
+    let committed = report.head_after_commit.is_some();
+    if !json && !quiet {
+        match &report.head_after_commit {
+            Some(hash) => output::success(&format!(
+                "Created commit {} on virtual branch '{}'",
+                hash.short(),
+                report.branch
+            )),
+            None => output::info(report.no_change_message),
+        }
+    }
+    let head_before = report.head_before.as_ref().map(ToString::to_string);
+    let head_after = report
+        .head_after_commit
+        .clone()
+        .or_else(|| report.head_before.clone())
+        .map(|hash| hash.to_string());
+    let mut unpushed = unpushed_commits_checked(&state_dir).unwrap_or(usize::from(committed));
+    let mut pushed = false;
+    let mut remote_contacted = false;
+    if push_after && unpushed > 0 {
+        remote_contacted = true;
+        let silent = json || quiet;
+        if silent {
+            output::begin_capture();
+        }
+        let result = push(dest).await;
+        if silent {
+            let _ = output::end_capture();
+        }
+        if let Err(err) = result {
+            let remaining = unpushed_commits_checked(&state_dir).unwrap_or(unpushed);
+            let (message, retry_command, manual_recovery_commands) =
+                if let OakError::PublicationUnconfirmed {
+                    reconciliation_commands,
+                    ..
+                } = &err
+                {
+                    let mut commands = reconciliation_commands.clone();
+                    commands.push("oak status --json".to_string());
+                    (
+                        format!(
+                            "commit saved locally, but publication outcome is unconfirmed: {err}"
+                        ),
+                        None,
+                        commands,
+                    )
+                } else {
+                    (
+                        format!(
+                            "commit saved locally, but push failed: {err}. Retry with `oak push`."
+                        ),
+                        Some("oak push".to_string()),
+                        vec!["oak status --json".to_string(), "oak push".to_string()],
+                    )
+                };
+            return Err(OakError::CommitPhaseFailed(Box::new(
+                oak_core::CommitPhaseError {
+                    phase: "push".to_string(),
+                    committed,
+                    pushed: false,
+                    published: false,
+                    remote_contacted: true,
+                    branch: report.branch.clone(),
+                    head_before,
+                    head_after,
+                    unpushed_commit_count: remaining,
+                    message,
+                    retry_command,
+                    manual_recovery_commands,
+                },
+            )));
+        }
+        pushed = true;
+        unpushed = 0;
+    }
+    if json {
+        output::print_json(&super::commit::commit_json(
+            committed,
+            pushed,
+            remote_contacted,
+            true,
+            report.branch,
+            head_before,
+            head_after,
+            &report.changes,
+            unpushed,
+        ))?;
+    }
+    Ok(())
+}
+
+/// What [`commit_overlay`] did. `head_after_commit` is `None` when nothing
+/// was committed, with `no_change_message` saying why.
+struct MountCommitReport {
+    branch: String,
+    head_before: Option<Hash>,
+    head_after_commit: Option<Hash>,
+    changes: Vec<FileChange>,
+    remaining_count: usize,
+    no_change_message: &'static str,
+}
+
+/// Fold the (optionally path-scoped) overlay into a new commit on the virtual
+/// branch. Prints nothing; callers report the outcome.
+fn commit_overlay(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<MountCommitReport> {
     let (cfg, state_dir) = config_for_dest(dest)?;
+    let nothing = |message: &'static str, head_before: Option<Hash>| MountCommitReport {
+        branch: cfg.virtual_branch.clone(),
+        head_before,
+        head_after_commit: None,
+        changes: Vec::new(),
+        remaining_count: 0,
+        no_change_message: message,
+    };
 
     // A pull mid conflict-resolution owns the overlay; committing it directly
     // would drop the `merge_parent` linkage (and could land conflict markers).
@@ -2340,8 +2631,9 @@ pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
         && full_overlay.deletions.is_empty()
         && full_overlay.renames.is_empty()
     {
-        output::info("Nothing to commit, mount is clean.");
-        return Ok(());
+        let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+        let head = cache.get_branch_head(&cfg.virtual_branch)?;
+        return Ok(nothing("Nothing to commit, mount is clean.", head));
     }
 
     // Canonicalize the mount root before stripping it: user paths get
@@ -2353,12 +2645,11 @@ pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
         .map(|p| crate::pathutil::repo_relative_str(cwd, &mount_root, &p.to_string_lossy()))
         .collect::<Result<_>>()?;
     let (overlay, remaining) = split_overlay(&full_overlay, &filters);
-    if overlay.dirty.is_empty() && overlay.deletions.is_empty() && overlay.renames.is_empty() {
-        output::info("No changes to commit in the given paths");
-        return Ok(());
-    }
-
     let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    if overlay.dirty.is_empty() && overlay.deletions.is_empty() && overlay.renames.is_empty() {
+        let head = cache.get_branch_head(&cfg.virtual_branch)?;
+        return Ok(nothing("No changes to commit in the given paths", head));
+    }
 
     // Resolve the current head of the virtual branch (which is what we'll
     // build the new commit on top of).
@@ -2396,8 +2687,10 @@ pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
     let new_manifest = build_committed_manifest(&parent_manifest, &overlay, &dirty_blobs);
     let changes = parent_manifest.diff(&new_manifest);
     if changes.is_empty() {
-        output::info("Nothing to commit, working tree matches the virtual branch head.");
-        return Ok(());
+        return Ok(nothing(
+            "Nothing to commit, working tree matches the virtual branch head.",
+            Some(parent_hash),
+        ));
     }
 
     let files: Vec<FileChange> = changes
@@ -2415,13 +2708,13 @@ pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
 
     let commit_hash = cache.put_commit_and_advance_refs(
         cfg.virtual_branch.clone(),
-        Some(parent_hash),
+        Some(parent_hash.clone()),
         None,
         new_manifest.entries.clone(),
         super::commit::get_author(),
         None,
         Utc::now(),
-        files,
+        files.clone(),
     )?;
 
     // Clear the committed part of the overlay now that it's folded into the
@@ -2452,20 +2745,14 @@ pub fn commit_paths(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<()> {
         }
     }
 
-    output::success(&format!(
-        "Created commit {} on virtual branch '{}'",
-        commit_hash.short(),
-        cfg.virtual_branch
-    ));
-    if remaining_count > 0 {
-        output::info(&format!(
-            "{remaining_count} other change{} left uncommitted (see `oak status`)",
-            if remaining_count == 1 { "" } else { "s" },
-        ));
-    }
-    output::info("(Run `oak push` to publish, or remount the dest to see the change reflected.)");
-
-    Ok(())
+    Ok(MountCommitReport {
+        branch: cfg.virtual_branch.clone(),
+        head_before: Some(parent_hash),
+        head_after_commit: Some(commit_hash),
+        changes: files,
+        remaining_count,
+        no_change_message: "",
+    })
 }
 
 /// Split a mount overlay into the part a path-scoped commit lands (first) and
@@ -2514,21 +2801,7 @@ pub(super) fn split_overlay(
 // ---------------------------------------------------------------------------
 
 pub async fn push(dest: &Path) -> Result<()> {
-    let (cfg, state_dir) = config_for_dest(dest)?;
-    if load_sync_state(&state_dir)?.is_some() {
-        return Err(OakError::Server(
-            "a pull is in progress — run `oak pull --continue` (after resolving conflicts) \
-             or `oak pull --abort` before pushing."
-                .into(),
-        ));
-    }
-    let overlay = load_overlay_meta(&state_dir)?;
-    if !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty() {
-        return Err(OakError::Server(
-            "uncommitted changes in mount overlay — run `oak commit` inside the mount first".into(),
-        ));
-    }
-
+    let (cfg, state_dir) = push_preflight(dest)?;
     let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
     let token = token_for_mount(&cfg, &state_dir);
 
@@ -2548,17 +2821,82 @@ pub async fn push(dest: &Path) -> Result<()> {
         token.as_deref(),
     )
     .await?;
+    record_pushed_head(&state_dir, cache.get_branch_head(&cfg.virtual_branch)?);
+    Ok(())
+}
 
-    // Record the head we just pushed so teardown (`end`, `space clean`,
-    // the worktree-remove hook) can tell safely-on-the-server from
-    // committed-but-unpushed work. Best-effort: a failure here only makes
-    // teardown more conservative.
-    if let Some(head) = cache.get_branch_head(&cfg.virtual_branch)? {
-        if let Err(e) = state::save_pushed_head(&state_dir, head.as_str()) {
+/// `oak push --json` inside a mount: publish the virtual branch and print the
+/// same receipt a checkout's `oak push --json` does.
+pub async fn push_json(dest: &Path) -> Result<()> {
+    let (cfg, state_dir) = push_preflight(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let token = token_for_mount(&cfg, &state_dir);
+    let head = super::push::push_json_for_repo(
+        &cache,
+        dest,
+        &cfg.remote_url,
+        &cfg.owner,
+        &cfg.repo,
+        &cfg.virtual_branch,
+        token.as_deref(),
+    )
+    .await?;
+    let head = match head {
+        Some(head) => Some(head),
+        None => cache.get_branch_head(&cfg.virtual_branch)?,
+    };
+    record_pushed_head(&state_dir, head);
+    Ok(())
+}
+
+/// `oak push --plan --json` inside a mount: the checkout's read-only planner
+/// run against the mount cache and virtual branch. Unlike a real push it
+/// does not refuse a dirty overlay — the plan only covers committed work.
+pub async fn push_plan_json(dest: &Path, force: bool) -> Result<()> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let token = token_for_mount(&cfg, &state_dir);
+    super::push::plan_json_for_repo(
+        &cache,
+        &cfg.remote_url,
+        &cfg.owner,
+        &cfg.repo,
+        &cfg.virtual_branch,
+        token.as_deref(),
+        force,
+    )
+    .await
+}
+
+// Record the head we just pushed so teardown (`end`, `space clean`, the
+// worktree-remove hook) can tell safely-on-the-server from
+// committed-but-unpushed work. Best-effort: a failure here only makes
+// teardown more conservative.
+fn record_pushed_head(state_dir: &Path, head: Option<Hash>) {
+    if let Some(head) = head {
+        if let Err(e) = state::save_pushed_head(state_dir, head.as_str()) {
             output::warning(&format!("couldn't record the pushed head: {e}"));
         }
     }
-    Ok(())
+}
+
+/// Refuse a mount push mid-pull or with uncommitted overlay edits.
+fn push_preflight(dest: &Path) -> Result<(MountConfig, PathBuf)> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    if load_sync_state(&state_dir)?.is_some() {
+        return Err(OakError::Server(
+            "a pull is in progress — run `oak pull --continue` (after resolving conflicts) \
+             or `oak pull --abort` before pushing."
+                .into(),
+        ));
+    }
+    let overlay = load_overlay_meta(&state_dir)?;
+    if !overlay.dirty.is_empty() || !overlay.deletions.is_empty() || !overlay.renames.is_empty() {
+        return Err(OakError::Server(
+            "uncommitted changes in mount overlay — run `oak commit` inside the mount first".into(),
+        ));
+    }
+    Ok((cfg, state_dir))
 }
 
 // ---------------------------------------------------------------------------

@@ -3991,7 +3991,7 @@ pub(crate) fn endpoint_diff_json(
         line_numbers,
     } = options;
     validate_changed_files_window(changed_files_limit)?;
-    let ctx = crate::resolve::resolve(path)?;
+    let ctx = crate::commands::diff::DiffWorkspace::resolve(path)?;
     let repo = ctx.open()?;
     let filters = crate::commands::diff::resolve_filters(path, &ctx.work_tree, paths)?;
 
@@ -4839,7 +4839,7 @@ fn worktree_diff_json_with_scope(
             "--changed-files-limit must be greater than 0".to_string(),
         ));
     }
-    let ctx = crate::resolve::resolve(path)?;
+    let ctx = crate::commands::diff::DiffWorkspace::resolve(path)?;
     let repo = ctx.open()?;
     let filters = crate::commands::diff::resolve_filters(path, &ctx.work_tree, paths)?;
     let branch_source = if whole_branch {
@@ -4850,22 +4850,33 @@ fn worktree_diff_json_with_scope(
     } else {
         None
     };
+    // A mount's dirty bytes live in its overlay; read them from the snapshot
+    // the change scan returned rather than back through the mount point.
+    let mut mount_blobs = None;
     let (changes, head, branch) = if let Some(source) = &branch_source {
         (
             source.changes.clone(),
             crate::commands::commit::resolve_effective_head(repo.as_ref(), &source.branch)?,
             Some(source.branch.clone()),
         )
+    } else if ctx.checkout_context().is_none() {
+        let (changes, head, branch, blobs) =
+            crate::commands::commit::compute_changes_for_status_with_ephemeral(
+                repo.as_ref(),
+                &ctx.work_tree,
+            )?;
+        mount_blobs = Some(blobs);
+        (changes, head, branch)
     } else {
         crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?
     };
     let changes = crate::commands::diff::filter_changes(changes, &filters);
-    let changed_files = if let Some(source) = &branch_source {
-        summarize_manifest_changes_with_merged_blobs(
-            repo.as_ref(),
-            &changes,
-            &source.worktree_blobs,
-        )?
+    let snapshot_blobs = branch_source
+        .as_ref()
+        .map(|source| &source.worktree_blobs)
+        .or(mount_blobs.as_ref());
+    let changed_files = if let Some(blobs) = snapshot_blobs {
+        summarize_manifest_changes_with_merged_blobs(repo.as_ref(), &changes, blobs)?
     } else {
         summarize_worktree_changes(repo.as_ref(), &ctx.work_tree, &changes)?
     };
@@ -4920,7 +4931,7 @@ fn worktree_diff_json_with_scope(
             &ctx.work_tree,
             &base_manifest,
             &changes,
-            branch_source.as_ref().map(|source| &source.worktree_blobs),
+            snapshot_blobs,
             &mut changed_files,
             max_bytes,
             context,

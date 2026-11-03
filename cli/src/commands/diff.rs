@@ -40,7 +40,7 @@ pub fn run(
     name_only: bool,
     branch: bool,
 ) -> Result<bool> {
-    let ctx = crate::resolve::resolve(path)?;
+    let ctx = DiffWorkspace::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
 
@@ -334,7 +334,7 @@ pub struct DiffRequest {
 /// endpoints, validates flag combinations, and routes to the JSON or human
 /// renderers. Returns whether differences were found (for `--exit-code`).
 pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
-    let ctx = crate::resolve::resolve(path)?;
+    let ctx = DiffWorkspace::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
 
@@ -1166,6 +1166,64 @@ fn no_differences_message(filters: &[String]) -> &'static str {
         "No differences"
     } else {
         "No differences in the given paths"
+    }
+}
+
+/// Where a diff reads from: a checkout's repository and work tree, or —
+/// inside a mount — the mount cache with the mount point as the work tree.
+/// A mount's working state is its overlay (see
+/// `commit::compute_changes_for_status_with_ephemeral`), so every diff form
+/// works the same in both without walking the lazy mount tree.
+pub(crate) struct DiffWorkspace {
+    pub work_tree: std::path::PathBuf,
+    store: DiffStore,
+}
+
+enum DiffStore {
+    Checkout(crate::resolve::RepoContext),
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+        allow(dead_code)
+    )]
+    Mount(std::path::PathBuf),
+}
+
+impl DiffWorkspace {
+    pub(crate) fn resolve(path: &Path) -> Result<Self> {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            if let Some(dest) = super::mount::mount_dest_for(path)? {
+                let (cfg, state_dir) = super::mount::config_for_dest(&dest)?;
+                let work_tree = std::fs::canonicalize(&cfg.mount_point)
+                    .unwrap_or_else(|_| cfg.mount_point.clone());
+                return Ok(Self {
+                    work_tree,
+                    store: DiffStore::Mount(super::mount::state::cache_db_path(&state_dir)),
+                });
+            }
+        }
+        let ctx = crate::resolve::resolve(path)?;
+        Ok(Self {
+            work_tree: ctx.work_tree.clone(),
+            store: DiffStore::Checkout(ctx),
+        })
+    }
+
+    /// The checkout context, or `None` inside a mount.
+    pub(crate) fn checkout_context(&self) -> Option<&crate::resolve::RepoContext> {
+        match &self.store {
+            DiffStore::Checkout(ctx) => Some(ctx),
+            DiffStore::Mount(_) => None,
+        }
+    }
+
+    pub(crate) fn open(&self) -> Result<Box<dyn Repository>> {
+        match &self.store {
+            DiffStore::Checkout(ctx) => ctx.open(),
+            DiffStore::Mount(cache) => {
+                Ok(Box::new(oak_core::SqliteRepository::open_relaxed(cache)?))
+            }
+        }
     }
 }
 

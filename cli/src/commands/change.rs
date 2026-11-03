@@ -520,6 +520,12 @@ pub(crate) struct WorkingTreeFingerprint {
 /// Compute [`WorkingTreeFingerprint`] for `paths` (empty = whole tree),
 /// resolving `paths` relative to `cwd` exactly as `oak change capture` does.
 pub(crate) fn fingerprint(cwd: &Path, paths: &[PathBuf]) -> Result<WorkingTreeFingerprint> {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        if let Some(dest) = super::mount::mount_dest_for(cwd)? {
+            return mount_fingerprint(cwd, &dest, paths);
+        }
+    }
     let ctx = crate::resolve::resolve(cwd)?;
     if !matches!(ctx.backend, Backend::Sqlite) {
         return Err(OakError::Unsupported {
@@ -556,6 +562,73 @@ pub(crate) fn fingerprint(cwd: &Path, paths: &[PathBuf]) -> Result<WorkingTreeFi
             plan.unavailable_present,
             plan.sparse.is_some(),
         ),
+    })
+}
+
+/// [`fingerprint`] inside a mount: the change set between the virtual branch
+/// head and the head with the (path-selected) overlay applied — the tree a
+/// scoped `oak commit` would land. Computed from overlay metadata and dirty
+/// bytes only; nothing is hydrated or written.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn mount_fingerprint(cwd: &Path, dest: &Path, paths: &[PathBuf]) -> Result<WorkingTreeFingerprint> {
+    let (cfg, _) = super::mount::config_for_dest(dest)?;
+    let mount_root =
+        std::fs::canonicalize(&cfg.mount_point).unwrap_or_else(|_| cfg.mount_point.clone());
+    let filters = resolve_capture_filters(cwd, &mount_root, paths)?;
+    let scope = if filters.is_empty() {
+        ChangeScopeV1::Full
+    } else {
+        ChangeScopeV1::Paths {
+            paths: filters.clone(),
+        }
+    };
+    let overlay = super::mount::overlay_worktree(dest)?;
+    let mut entries: std::collections::BTreeMap<String, oak_core::ManifestEntry> = overlay
+        .head_manifest
+        .entries
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.clone()))
+        .collect();
+    let result_entries: std::collections::HashMap<&str, &oak_core::ManifestEntry> = overlay
+        .result
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let changes =
+        super::diff::filter_changes(overlay.head_manifest.diff(&overlay.result), &filters);
+    for change in &changes {
+        if let Some(old) = &change.old_path {
+            entries.remove(old);
+        }
+        match result_entries.get(change.path.as_str()) {
+            Some(entry) => {
+                entries.insert(change.path.clone(), (*entry).clone());
+            }
+            None => {
+                entries.remove(&change.path);
+            }
+        }
+    }
+    let result = oak_core::Manifest::new(entries.into_values().collect());
+    let change_set =
+        CanonicalChangeSetV1::from_manifests(&overlay.head_manifest, &result, scope.clone())?;
+    Ok(WorkingTreeFingerprint {
+        schema_version: 1,
+        kind: "working_tree_fingerprint",
+        change_id: change_set.id().clone(),
+        object_format: change_set.object_format().to_string(),
+        branch: overlay.branch,
+        base_commit: Some(overlay.head),
+        base_tree: overlay.head_manifest.hash.clone(),
+        result_tree: change_set.result_tree().clone(),
+        changed_file_count: change_set.changes().len(),
+        scope: change_set.scope().clone(),
+        id_semantics: "equals_change_capture_change_set_id_for_same_tree_and_paths",
+        consistency_model: "non_atomic_working_tree_snapshot",
+        persisted: false,
+        remote_contacted: false,
+        warnings: Vec::new(),
     })
 }
 

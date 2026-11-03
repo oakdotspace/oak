@@ -324,10 +324,9 @@ extension OakFSVolume: FSVolume.Operations {
         }
     }
 
-    // Creating new symbolic/hard links is still unsupported: the daemon has no
-    // create-link op, and a mount's overlay doesn't model new links. Report
-    // "not supported" rather than fail opaquely — reading existing symlinks
-    // (above) and regular files/directories work fully.
+    // A new symlink is a file whose content is its target — the same way oak
+    // stores one — so the daemon's `Symlink` op records it in the overlay and
+    // `oak commit` lands it like any other new file.
     func createSymbolicLink(
         named name: FSFileName,
         inDirectory directory: FSItem,
@@ -335,9 +334,22 @@ extension OakFSVolume: FSVolume.Operations {
         linkContents contents: FSFileName,
         replyHandler: @escaping (FSItem?, FSFileName?, Error?) -> Void
     ) {
-        replyHandler(nil, nil, fs_errorForPOSIXError(ENOTSUP))
+        guard let dir = directory as? OakFSItem, let nameStr = name.string else {
+            replyHandler(nil, nil, fs_errorForPOSIXError(EINVAL)); return
+        }
+        do {
+            let reply = try daemon.send(.symlink(parent: dir.ino, name: nameStr, target: contents.data))
+            guard case let .attr(a) = reply else { replyHandler(nil, nil, errno(from: reply)); return }
+            replyHandler(item(ino: a.ino, name: name), name, nil)
+        } catch {
+            replyHandler(nil, nil, error)
+        }
     }
 
+    // Hard links stay unsupported by design: oak's tree has no notion of two
+    // paths sharing one inode (a manifest entry is a path → blob mapping), so
+    // a link would silently split into two independent files on the next
+    // commit or remount. Report "not supported" rather than fake it.
     func createLink(
         to item: FSItem,
         named name: FSFileName,

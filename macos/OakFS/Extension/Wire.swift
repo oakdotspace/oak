@@ -20,9 +20,10 @@ import Foundation
 ///
 /// History: v1 → v2 added `Op.readlink` (symlink target resolution).
 /// v2 → v3 added the extended-attribute ops (`getXattr`, `setXattr`,
-/// `listXattrs`, `removeXattr`) and `Reply.names`. A v3 daemon still answers a
-/// v2 extension with v2, so an older app keeps mounting.
-let kOakProtocolVersion: UInt32 = 3
+/// `listXattrs`, `removeXattr`) and `Reply.names`. v3 → v4 added `Op.symlink`
+/// (symlink creation). A newer daemon still answers a v2/v3 extension with its
+/// version, so an older app keeps mounting.
+let kOakProtocolVersion: UInt32 = 4
 
 /// `Op.setXattr` policy. Mirrors `XATTR_ALWAYS` / `XATTR_CREATE` /
 /// `XATTR_REPLACE` in protocol.rs. FSKit's `.delete` policy is sent as
@@ -50,6 +51,7 @@ enum Op: Encodable {
     case write(ino: UInt64, offset: Int64, data: Data)
     case create(parent: UInt64, name: String, exec: Bool)
     case mkdir(parent: UInt64, name: String)
+    case symlink(parent: UInt64, name: String, target: Data)
     case unlink(parent: UInt64, name: String)
     case rmdir(parent: UInt64, name: String)
     case rename(parent: UInt64, name: String, newparent: UInt64, newname: String)
@@ -82,6 +84,9 @@ enum Op: Encodable {
             try c.encode(CreateP(parent: parent, name: name, exec: exec), forKey: .init("Create"))
         case let .mkdir(parent, name):
             try c.encode(NameP(parent: parent, name: name), forKey: .init("Mkdir"))
+        case let .symlink(parent, name, target):
+            try c.encode(SymlinkP(parent: parent, name: name, target: [UInt8](target)),
+                         forKey: .init("Symlink"))
         case let .unlink(parent, name):
             try c.encode(NameP(parent: parent, name: name), forKey: .init("Unlink"))
         case let .rmdir(parent, name):
@@ -110,6 +115,7 @@ enum Op: Encodable {
     private struct WriteP: Encodable { let ino: UInt64; let offset: Int64; let data: [UInt8] }
     private struct CreateP: Encodable { let parent: UInt64; let name: String; let exec: Bool }
     private struct NameP: Encodable { let parent: UInt64; let name: String }
+    private struct SymlinkP: Encodable { let parent: UInt64; let name: String; let target: [UInt8] }
     private struct RenameP: Encodable { let parent: UInt64; let name: String; let newparent: UInt64; let newname: String }
     private struct TruncateP: Encodable { let ino: UInt64; let size: UInt64 }
     private struct XattrP: Encodable { let ino: UInt64; let name: String }

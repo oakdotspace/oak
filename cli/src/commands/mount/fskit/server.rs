@@ -168,6 +168,14 @@ impl MountServer {
                 Ok(a) => Reply::Attr(attr_wire(&a)),
                 Err(errno) => Reply::Errno(errno),
             },
+            Op::Symlink {
+                parent,
+                name,
+                target,
+            } => match self.core.symlink(parent, OsStr::new(&name), &target) {
+                Ok(a) => Reply::Attr(attr_wire(&a)),
+                Err(errno) => Reply::Errno(errno),
+            },
             Op::Unlink { parent, name } => match self.core.unlink(parent, OsStr::new(&name)) {
                 Ok(()) => Reply::Ok,
                 Err(errno) => Reply::Errno(errno),
@@ -295,7 +303,7 @@ mod tests {
     use std::time::SystemTime;
     use tempfile::TempDir;
 
-    use crate::commands::mount::fskit::protocol::{KIND_DIR, KIND_FILE};
+    use crate::commands::mount::fskit::protocol::{KIND_DIR, KIND_FILE, KIND_SYMLINK};
 
     fn server_with(files: &[(&str, &[u8])]) -> (MountServer, tokio::runtime::Runtime, TempDir) {
         let dir = TempDir::new().unwrap();
@@ -570,6 +578,39 @@ mod tests {
         assert_eq!(
             srv.handle(Op::ListXattrs { ino: fresh }),
             Reply::Names(vec![])
+        );
+    }
+
+    #[test]
+    fn symlink_creates_a_link_recorded_in_the_overlay() {
+        let (srv, _rt, dir) = server_with(&[("target.txt", b"hi")]);
+        let attr = match srv.handle(Op::Symlink {
+            parent: 1,
+            name: "link".into(),
+            target: b"target.txt".to_vec(),
+        }) {
+            Reply::Attr(a) => a,
+            other => panic!("expected attr, got {other:?}"),
+        };
+        assert_eq!(attr.kind, KIND_SYMLINK);
+        assert_eq!(attr.size, b"target.txt".len() as u64);
+        assert_eq!(lookup_ino(&srv, "link"), attr.ino);
+        assert_eq!(
+            srv.handle(Op::Readlink { ino: attr.ino }),
+            Reply::Data(b"target.txt".to_vec())
+        );
+
+        // Recorded as a symlink-mode overlay entry, so `oak commit` lands it.
+        let overlay = crate::commands::mount::state::load_overlay_meta(dir.path()).unwrap();
+        assert_eq!(overlay.dirty["link"].mode, "symlink");
+
+        assert_eq!(
+            srv.handle(Op::Symlink {
+                parent: 1,
+                name: "link".into(),
+                target: b"other".to_vec(),
+            }),
+            Reply::Errno(libc::EEXIST)
         );
     }
 

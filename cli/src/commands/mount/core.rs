@@ -1156,6 +1156,32 @@ impl MountCore {
         } else {
             FileMode::Regular
         };
+        self.create_node(parent, name, file_mode, b"")
+    }
+
+    /// `symlink`: make a new symlink under `parent` pointing at `target`.
+    /// Oak stores a symlink as a file whose content is the target path, so
+    /// this is a [`create`](Self::create) in symlink mode with the target as
+    /// the overlay content — `oak commit` lands it like any other new file.
+    pub fn symlink(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        target: &[u8],
+    ) -> std::result::Result<NodeAttr, i32> {
+        if target.is_empty() {
+            return Err(libc::ENOENT);
+        }
+        self.create_node(parent, name, FileMode::Symlink, target)
+    }
+
+    fn create_node(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        file_mode: FileMode,
+        content: &[u8],
+    ) -> std::result::Result<NodeAttr, i32> {
         let name_str = name.to_str().ok_or(libc::EINVAL)?.to_string();
 
         let new_path = {
@@ -1175,11 +1201,12 @@ impl MountCore {
             }
         };
 
-        // Allocate the inode and write an empty overlay file.
+        // Allocate the inode and write its overlay file (empty for a new
+        // regular file, the target path for a symlink).
         let overlay_name = state::overlay_filename_for(&new_path);
         let overlay_path = self.overlay_dir.join(&overlay_name);
-        if let Err(e) = std::fs::write(&overlay_path, b"") {
-            tracing::warn!(?e, "create: write empty overlay");
+        if let Err(e) = std::fs::write(&overlay_path, content) {
+            tracing::warn!(?e, "create: write overlay");
             return Err(libc::EIO);
         }
 
@@ -1194,7 +1221,7 @@ impl MountCore {
                     path: new_path.clone(),
                     kind: NodeKind::File {
                         base_blob: None,
-                        size: 0,
+                        size: content.len() as u64,
                         mode: file_mode,
                     },
                     children: HashMap::new(),
@@ -1235,8 +1262,12 @@ impl MountCore {
             .map(|n| self.node_attr(n, &inner.overlay))
             .unwrap_or(NodeAttr {
                 ino: new_ino,
-                size: 0,
-                kind: EntryKind::File,
+                size: content.len() as u64,
+                kind: if file_mode == FileMode::Symlink {
+                    EntryKind::Symlink
+                } else {
+                    EntryKind::File
+                },
                 perm: perm_for(file_mode),
                 mtime: self.base_mtime,
             }))

@@ -26,11 +26,12 @@ use crate::commands::mount::core::EntryKind;
 /// History: v1 → v2 added [`Op::Readlink`] (symlink target resolution).
 /// v2 → v3 added the extended-attribute ops ([`Op::GetXattr`],
 /// [`Op::SetXattr`], [`Op::ListXattrs`], [`Op::RemoveXattr`]) and
-/// [`Reply::Names`].
-pub const PROTOCOL_VERSION: u32 = 3;
+/// [`Reply::Names`]. v3 → v4 added [`Op::Symlink`] (symlink creation).
+pub const PROTOCOL_VERSION: u32 = 4;
 
-/// Oldest extension protocol this daemon still serves. v3 only added ops, so a
-/// v2 extension (which never sends them) works unchanged against a v3 daemon.
+/// Oldest extension protocol this daemon still serves. v3 and v4 only added
+/// ops, so a v2 extension (which never sends them) works unchanged against a
+/// newer daemon.
 /// [`Op::Hello`] answers such an extension with its own version, which passes
 /// its exact-match check.
 pub const MIN_EXTENSION_PROTOCOL_VERSION: u32 = 2;
@@ -102,6 +103,13 @@ pub enum Op {
     Mkdir {
         parent: u64,
         name: String,
+    },
+    /// Create a symlink `name` under `parent` whose target is `target` (raw
+    /// path bytes). Answered with [`Reply::Attr`] for the new link.
+    Symlink {
+        parent: u64,
+        name: String,
+        target: Vec<u8>,
     },
     Unlink {
         parent: u64,
@@ -205,6 +213,11 @@ mod tests {
                 size: 65536,
             },
             Op::Readlink { ino: 7 },
+            Op::Symlink {
+                parent: 1,
+                name: "link".into(),
+                target: b"../target".to_vec(),
+            },
             Op::Write {
                 ino: 7,
                 offset: 0,

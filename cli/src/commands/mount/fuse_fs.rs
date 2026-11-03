@@ -233,6 +233,51 @@ impl Filesystem for MountFs {
         }
     }
 
+    // A symlink is a file node whose content is its target, so resolving one
+    // is reading that content in full (hydrating it off the dispatch thread on
+    // a cache miss, like `read`).
+    fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+        self.core.reconcile_if_external_change();
+        match self.core.read_source(ino) {
+            Ok(ReadSource::Dir) => reply.error(libc::EINVAL),
+            Ok(ReadSource::Ready(content)) => reply.data(&content),
+            Ok(ReadSource::Fetch(hash)) => {
+                let ctx = self.core.fetch_ctx();
+                ctx.rt.clone().spawn(async move {
+                    match ctx.hydrate(hash).await {
+                        Ok(content) => reply.data(&content),
+                        Err(e) => {
+                            tracing::warn!(%e, ino, "mount readlink fetch failed");
+                            reply.error(super::core::hydrate_errno(&e));
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::warn!(?e, ino, "mount readlink failed");
+                reply.error(libc::EIO);
+            }
+        }
+    }
+
+    fn symlink(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        link_name: &OsStr,
+        target: &std::path::Path,
+        reply: ReplyEntry,
+    ) {
+        use std::os::unix::ffi::OsStrExt;
+        match self
+            .core
+            .symlink(parent, link_name, target.as_os_str().as_bytes())
+        {
+            Ok(attr) => reply.entry(&TTL, &to_file_attr(&attr), 0),
+            Err(errno) => reply.error(errno),
+        }
+    }
+
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         match self.core.unlink(parent, name) {
             Ok(()) => reply.ok(),

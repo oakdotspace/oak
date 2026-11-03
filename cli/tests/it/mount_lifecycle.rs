@@ -1487,16 +1487,27 @@ fn mount_structured_status_info_log_and_agent_state_parse() {
     );
     assert_eq!(state["recommended_next_commands"][1], "oak push");
 
+    // `oak.example` never resolves, so the refresh runs and reports each
+    // remote read that failed instead of claiming it checked.
     output::begin_capture();
     mount::agent_state_json(dest, true, false).unwrap();
     let refreshed: Value = serde_json::from_str(&output::end_capture()).unwrap();
     assert_eq!(refreshed["refresh_requested"], true);
-    assert_eq!(refreshed["refresh_supported"], false);
+    assert_eq!(refreshed["refresh_supported"], true);
     assert_eq!(refreshed["current_branch_push_checked"], false);
-    assert!(refreshed["refresh_errors"][0]
-        .as_str()
+    let errors: Vec<&str> = refreshed["refresh_errors"]
+        .as_array()
         .unwrap()
-        .contains("not supported inside mounts"));
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    assert!(
+        errors.iter().any(|e| e.starts_with("remote_parent_head: "))
+            && errors
+                .iter()
+                .any(|e| e.starts_with("current_branch_pushed_head: ")),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -1656,50 +1667,467 @@ async fn remote_branch_inspection_routes_inside_mount() {
     assert!(stderr(&show).is_empty(), "stderr should be empty");
 }
 
-/// Filtered `oak log` (paths, `-S`, `-G`) is not implemented inside mounts.
-/// The refusal must hold for `--json` too: answering a filtered query with
-/// unfiltered history at exit 0 would silently lie to the caller. JSON mode
-/// gets the standard error envelope on stdout, exit 2.
+/// Filtered `oak log` (paths, `-S`, `-G`) runs the checkout log over the
+/// mount cache: only commits on the virtual branch that match are returned.
 #[test]
-fn cli_log_json_filters_error_honestly_inside_mount() {
+fn cli_log_filters_work_inside_mount() {
     let temp_mnt = TempDir::new().unwrap();
     let dest = temp_mnt.path();
-    build_mount(dest);
+    let state_dir = build_mount(dest);
+    dirty_overlay_file(&state_dir, "docs/notes.md", b"a needle here\n");
+    mount::commit(dest).unwrap();
     let mounts_root = mount::state::mounts_root().unwrap();
 
-    for args in [
-        vec!["log", "--json", "-G", "pattern"],
-        vec!["log", "--json", "-S", "term"],
-        vec!["log", "--json", "README.md"],
+    for (args, expected) in [
+        (vec!["log", "--json", "docs/notes.md"], 1),
+        (vec!["log", "--json", "-S", "needle"], 1),
+        (vec!["log", "--json", "-G", "nee+dle"], 1),
+        (vec!["log", "--json", "-S", "absent-term"], 0),
+        (vec!["log", "--json", "README.md"], 0),
     ] {
         let out = oak_with_mounts_root(dest, &args, &mounts_root);
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "filtered log --json must be a usage error inside a mount ({args:?})\nstdout:\n{}\nstderr:\n{}",
+        assert!(
+            out.status.success(),
+            "{args:?}\nstdout:\n{}\nstderr:\n{}",
             stdout(&out),
             stderr(&out)
         );
-        let json: Value =
-            serde_json::from_str(&stdout(&out)).expect("stdout should be a JSON error envelope");
-        assert_eq!(json["error"]["code"], "invalid_argument", "args: {args:?}");
-        assert!(
-            json["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("not supported inside mounts"),
-            "args {args:?}: {json}"
-        );
+        let json: Value = serde_json::from_str(&stdout(&out)).expect("log JSON");
+        let rows = json.as_array().unwrap();
+        assert_eq!(rows.len(), expected, "{args:?}: {json}");
+        if expected == 1 && args.contains(&"-S") {
+            assert_eq!(rows[0]["pickaxe_matched_paths"], json!(["docs/notes.md"]));
+        }
     }
 
-    // Unfiltered `log --json` still works inside the mount.
-    let out = oak_with_mounts_root(dest, &["log", "--json"], &mounts_root);
+    let out = oak_with_mounts_root(dest, &["log", "--oneline", "-S", "needle"], &mounts_root);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).lines().count(), 1, "{}", stdout(&out));
+}
+
+#[test]
+fn cli_commit_json_inside_mount() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    dirty_readme(&state_dir);
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    let out = oak_with_mounts_root(dest, &["commit", "--json"], &mounts_root);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("commit JSON");
+    assert_eq!(json["committed"], true);
+    assert_eq!(json["pushed"], false);
+    assert_eq!(json["remote_contacted"], false);
+    assert_eq!(json["branch"], cfg.virtual_branch.as_str());
+    assert_eq!(json["head_before"], cfg.base_commit.as_str());
+    assert_ne!(json["head_after"], json["head_before"]);
+    assert_eq!(json["change_counts"]["modified"], 1);
+    assert_eq!(json["paths_sample"], json!(["README.md"]));
+    assert_eq!(json["unpushed_commit_count"], 1);
+
+    let again = oak_with_mounts_root(dest, &["commit", "--json"], &mounts_root);
+    assert!(again.status.success(), "{}", stderr(&again));
+    let json2: Value = serde_json::from_str(&stdout(&again)).expect("commit JSON");
+    assert_eq!(json2["committed"], false);
+    assert_eq!(json2["head_after"], json["head_after"]);
+}
+
+/// Mocks for one publication of the virtual branch.
+async fn expect_mount_push(server: &MockServer, cfg: &mount::state::MountConfig) {
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": cfg.base_commit.as_str(),
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/myrepo/branches/{}",
+            cfg.virtual_branch
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/blobs/check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "missing": [] })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/push"))
+        .and(body_partial_json(json!({
+            "branch": { "name": cfg.virtual_branch.as_str() },
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok"
+        })))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cli_commit_push_json_inside_mount_publishes() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    dirty_readme(&state_dir);
+    expect_mount_push(&server, &cfg).await;
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    let out = oak_with_mounts_root(dest, &["commit", "--push", "--json"], &mounts_root);
     assert!(
         out.status.success(),
-        "plain log --json should still work\nstdout:\n{}\nstderr:\n{}",
+        "stdout:\n{}\nstderr:\n{}",
         stdout(&out),
         stderr(&out)
     );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("commit JSON");
+    assert_eq!(json["committed"], true);
+    assert_eq!(json["pushed"], true);
+    assert_eq!(json["published"], true);
+    assert_eq!(json["remote_contacted"], true);
+    assert_eq!(json["unpushed_commit_count"], 0);
+    assert_eq!(mount::state::unpushed_commit_count(&state_dir), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cli_push_plan_and_push_json_inside_mount() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    dirty_readme(&state_dir);
+    mount::commit(dest).unwrap();
+    expect_mount_push(&server, &cfg).await;
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    let plan = oak_with_mounts_root(dest, &["push", "--plan", "--json"], &mounts_root);
+    assert!(
+        plan.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&plan),
+        stderr(&plan)
+    );
+    let plan: Value = serde_json::from_str(&stdout(&plan)).expect("plan JSON");
+    assert_eq!(plan["plan"], true);
+    assert_eq!(plan["mutated"], false);
+    assert_eq!(plan["branch"], cfg.virtual_branch.as_str());
+    assert_eq!(plan["repo"], "oak/myrepo");
+    assert_eq!(plan["commit_count"], 1);
+    assert_eq!(plan["up_to_date"], false);
+    assert_eq!(mount::state::unpushed_commit_count(&state_dir), 1);
+
+    let out = oak_with_mounts_root(dest, &["push", "--json"], &mounts_root);
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("push JSON");
+    assert_eq!(json["published"], true);
+    assert_eq!(json["branch"], cfg.virtual_branch.as_str());
+    assert_eq!(json["repo"], "oak/myrepo");
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let head = cache.get_branch_head(&cfg.virtual_branch).unwrap().unwrap();
+    assert_eq!(json["pushed_head"], head.as_str());
+    assert_eq!(mount::state::unpushed_commit_count(&state_dir), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cli_pull_branch_only_json_inside_mount_refreshes_description() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo/branches"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "branches": [{
+                "name": cfg.virtual_branch.as_str(),
+                "description": "edited on the web",
+                "parent_branch": "main",
+                "status": "open",
+                "head": cfg.base_commit.as_str(),
+                "created_at": "2026-07-08T00:00:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    let out = oak_with_mounts_root(dest, &["pull", "--branch-only", "--json"], &mounts_root);
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("pull JSON");
+    assert_eq!(json["branch"], cfg.virtual_branch.as_str());
+    assert_eq!(json["parent"], "main");
+    assert_eq!(json["parent_sync"], "skipped");
+    assert_eq!(json["parent_synced"], false);
+    assert_eq!(json["convergence"], "parent_not_synced");
+    assert_eq!(json["branch_update"], "up_to_date");
+    assert_eq!(json["description"], "refreshed");
+    assert_eq!(json["head_before"], json["head_after"]);
+
+    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
+    let row = cache.get_branch(&cfg.virtual_branch).unwrap().unwrap();
+    assert_eq!(row.description.as_deref(), Some("edited on the web"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cli_desc_append_inside_mount_appends_and_syncs() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo/branches"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "branches": [{
+                "name": cfg.virtual_branch.as_str(),
+                "description": "test mount",
+                "parent_branch": "main",
+                "status": "open",
+                "head": cfg.base_commit.as_str(),
+                "created_at": "2026-07-08T00:00:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/oak/myrepo/push"))
+        .and(body_partial_json(json!({
+            "branch": {
+                "name": cfg.virtual_branch.as_str(),
+                "description": "test mount\n\nfollow-up",
+            },
+            "commits": [],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "new_head": null,
+            "message": "ok"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    let out = oak_with_mounts_root(
+        dest,
+        &["desc", "--append", "follow-up", "--json"],
+        &mounts_root,
+    );
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("desc JSON");
+    assert_eq!(json["branch"], cfg.virtual_branch.as_str());
+    assert_eq!(json["description"], "test mount\n\nfollow-up");
+    assert_eq!(json["remote_synced"], true);
+    assert_eq!(json["append"]["base"], "remote_match");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn agent_state_refresh_inside_mount_reads_remote_heads() {
+    let server = MockServer::start().await;
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount_with_remote(dest, &server.uri());
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    let moved_main = "ab".repeat(32);
+    Mock::given(method("GET"))
+        .and(path("/api/oak/myrepo/branches/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "main",
+            "head": moved_main,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/oak/myrepo/branches/{}",
+            cfg.virtual_branch
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    let out = oak_with_mounts_root(
+        dest,
+        &["agent", "state", "--refresh", "--json"],
+        &mounts_root,
+    );
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let state: Value = serde_json::from_str(&stdout(&out)).expect("agent state JSON");
+    assert_eq!(state["refresh_supported"], true);
+    assert_eq!(state["refresh_errors"], json!([]));
+    assert_eq!(state["remote_parent_head"], moved_main.as_str());
+    assert_eq!(state["local_parent_head"], cfg.base_commit.as_str());
+    assert_eq!(state["needs_pull"], true);
+    assert_eq!(state["current_branch_push_checked"], true);
+    assert!(state["current_branch_pushed_head"].is_null());
+    assert_eq!(state["recommended_next_commands"][0], "oak pull --json");
+}
+
+#[test]
+fn cli_diff_flags_inside_mount() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    // Clean: --exit-code reports no differences.
+    let clean = oak_with_mounts_root(dest, &["diff", "--exit-code", "--stat"], &mounts_root);
+    assert_eq!(clean.status.code(), Some(0), "{}", stderr(&clean));
+
+    dirty_overlay_file(&state_dir, "README.md", b"# edited \n");
+    let dirty = oak_with_mounts_root(dest, &["diff", "--exit-code", "--stat"], &mounts_root);
+    assert_eq!(dirty.status.code(), Some(1), "{}", stderr(&dirty));
+
+    let hunks = oak_with_mounts_root(
+        dest,
+        &["diff", "--json", "--hunks", "--line-numbers"],
+        &mounts_root,
+    );
+    assert!(hunks.status.success(), "{}", stderr(&hunks));
+    let json: Value = serde_json::from_str(&stdout(&hunks)).expect("diff JSON");
+    assert_eq!(json["branch"], cfg.virtual_branch.as_str());
+    let file = &json["changed_files"][0];
+    assert_eq!(file["path"], "README.md");
+    assert!(
+        file["patch"].as_str().unwrap().contains("+# edited "),
+        "{file}"
+    );
+    assert!(file["hunks"].is_array(), "{file}");
+
+    // Trailing whitespace on the added line.
+    let check = oak_with_mounts_root(dest, &["diff", "--check", "--json"], &mounts_root);
+    assert_eq!(check.status.code(), Some(1), "{}", stderr(&check));
+    let json: Value = serde_json::from_str(&stdout(&check)).expect("check JSON");
+    assert_eq!(json["problems"][0]["kind"], "trailing_whitespace");
+
+    // Commit vs working tree, and the whole-branch contribution.
+    let endpoint = oak_with_mounts_root(
+        dest,
+        &["diff", &cfg.base_commit[..12], "--name-only"],
+        &mounts_root,
+    );
+    assert!(endpoint.status.success(), "{}", stderr(&endpoint));
+    assert_eq!(stdout(&endpoint).trim(), "README.md");
+    let branch = oak_with_mounts_root(dest, &["diff", "--branch", "--json"], &mounts_root);
+    assert!(branch.status.success(), "{}", stderr(&branch));
+    let json: Value = serde_json::from_str(&stdout(&branch)).expect("branch diff JSON");
+    assert_eq!(json["kind"], "current_branch_diff");
+    assert_eq!(json["changed_files"][0]["path"], "README.md");
+
+    // Fingerprints: diff, verify, and status agree.
+    let fp = oak_with_mounts_root(dest, &["diff", "--json", "--fingerprint"], &mounts_root);
+    assert!(fp.status.success(), "{}", stderr(&fp));
+    let json: Value = serde_json::from_str(&stdout(&fp)).expect("fingerprint JSON");
+    let change_id = json["fingerprint"]["change_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(change_id.len(), 64);
+    assert_eq!(json["fingerprint"]["changed_file_count"], 1);
+    let verify = oak_with_mounts_root(
+        dest,
+        &["diff", "--verify-fingerprint", &change_id],
+        &mounts_root,
+    );
+    assert_eq!(verify.status.code(), Some(0), "{}", stderr(&verify));
+    let status = oak_with_mounts_root(dest, &["status", "--json", "--fingerprint"], &mounts_root);
+    assert!(status.status.success(), "{}", stderr(&status));
+    let json: Value = serde_json::from_str(&stdout(&status)).expect("status JSON");
+    assert_eq!(json["fingerprint"]["change_id"], change_id.as_str());
+
+    dirty_overlay_file(&state_dir, "README.md", b"# changed again\n");
+    let stale = oak_with_mounts_root(
+        dest,
+        &["diff", "--verify-fingerprint", &change_id],
+        &mounts_root,
+    );
+    assert_eq!(stale.status.code(), Some(1), "{}", stderr(&stale));
+}
+
+#[test]
+fn cli_conflict_take_inside_mount_resolves_marker_file() {
+    let temp_mnt = TempDir::new().unwrap();
+    let dest = temp_mnt.path();
+    let state_dir = build_mount(dest);
+    let cfg = mount::state::load_config(&state_dir).unwrap();
+    mount::state::save_sync_state(
+        &state_dir,
+        &mount::state::MountSyncState {
+            parent_name: "main".into(),
+            parent_head: cfg.base_commit.clone(),
+            merged_manifest: "unused".into(),
+            conflicts: vec!["README.md".into()],
+        },
+    )
+    .unwrap();
+    // Conflicted files are written through the live mount; with no FUSE in
+    // tests the mount point is a plain directory.
+    fs::write(
+        dest.join("README.md"),
+        "<<<<<<< ours\nmine\n=======\ntheirs\n>>>>>>> theirs\n",
+    )
+    .unwrap();
+    let mounts_root = mount::state::mounts_root().unwrap();
+
+    let out = oak_with_mounts_root(
+        dest,
+        &["conflict", "take", "README.md", "--theirs", "--json"],
+        &mounts_root,
+    );
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("take JSON");
+    assert_eq!(json["context"], "mount");
+    assert_eq!(json["path"], "README.md");
+    assert_eq!(json["side"], "theirs");
+    assert_eq!(json["remaining_conflict_count"], 0);
+    assert_eq!(json["recommended_next_commands"][0], "oak pull --continue");
+    assert_eq!(
+        fs::read_to_string(dest.join("README.md")).unwrap(),
+        "theirs\n"
+    );
+
+    let again = oak_with_mounts_root(
+        dest,
+        &["conflict", "take", "README.md", "--ours"],
+        &mounts_root,
+    );
+    assert!(!again.status.success(), "no markers left to take");
 }
 
 #[test]

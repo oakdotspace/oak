@@ -24,8 +24,14 @@ oak mount forget [--force]    # drop a stale registry entry (crash/reboot leftov
 
 Each mount runs as a detached background daemon. Inside the mount directory,
 normal commands (`oak status`, `oak diff`, `oak commit`, `oak push`, …)
-operate on the virtual branch automatically. The uncommitted overlay is the
-"active commit": `oak commit` checkpoints it; the next edit starts a new one.
+operate on the virtual branch automatically, with the same flags and JSON
+receipts as a checkout — `oak commit --json/--push`, `oak push --json/--plan`,
+`oak pull --json/--branch-only`, `oak diff` endpoints/`--branch`/`--hunks`/
+`--check`/`--fingerprint`, `oak log <path>`/`-S`/`-G`, `oak desc --append`,
+`oak conflict take` and `oak agent state --refresh`. The uncommitted overlay is
+the "active commit": `oak commit` checkpoints it; the next edit starts a new
+one. Symlinks can be created inside a mount; hard links cannot (Oak's tree
+has no shared-inode notion).
 
 A plain mount starts a **fresh** virtual branch off the trunk. `--branch
 NAME` instead serves an existing remote branch — its history and files —
