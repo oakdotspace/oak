@@ -90,3 +90,12 @@ uuid = { version = "1", features = ["v4"] }
 
 # Testing
 tempfile = "3.27"
+
+# Keep debug builds small. With full debug info macOS keeps every object file
+# next to the binary (split-debuginfo=unpacked); line tables only make a test
+# build ~20% smaller and still give backtraces with file:line. (Don't use
+# `debug = false` for dependencies: on macOS 26+ the stripped proc-macro dylibs
+# it produces fail to load, "mis-aligned LINKEDIT string pool".) For a full
+# debugger session: CARGO_PROFILE_DEV_DEBUG=2 cargo build
+[profile.dev]
+debug = "line-tables-only"
