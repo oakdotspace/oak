@@ -69,6 +69,7 @@ impl MountServer {
                         Reply::Entries(
                             entries
                                 .into_iter()
+                                .filter(|e| !is_appledouble(&e.name))
                                 .map(|e| DirEntryWire {
                                     ino: e.ino,
                                     kind: kind_to_u8(e.kind),
@@ -158,10 +159,13 @@ impl MountServer {
                 Ok(()) => Reply::Ok,
                 Err(errno) => Reply::Errno(errno),
             },
-            Op::Rmdir { parent, name } => match self.core.rmdir(parent, OsStr::new(&name)) {
-                Ok(()) => Reply::Ok,
-                Err(errno) => Reply::Errno(errno),
-            },
+            Op::Rmdir { parent, name } => {
+                self.remove_orphaned_appledouble(parent, OsStr::new(&name));
+                match self.core.rmdir(parent, OsStr::new(&name)) {
+                    Ok(()) => Reply::Ok,
+                    Err(errno) => Reply::Errno(errno),
+                }
+            }
             Op::Rename {
                 parent,
                 name,
@@ -178,6 +182,46 @@ impl MountServer {
                 Ok(a) => Reply::Attr(attr_wire(&a)),
                 Err(errno) => Reply::Errno(errno),
             },
+        }
+    }
+}
+
+/// True for an AppleDouble (`._name`) sidecar.
+///
+/// The OakFS extension doesn't implement FSKit's xattr operations, so macOS
+/// stores every extended attribute — including the `com.apple.provenance` tag
+/// the kernel stamps on each file a provenance-tracked process writes — in a
+/// sibling `._name` file. Those must be creatable, or `setxattr` fails and
+/// `cp` exits non-zero on every file. But nobody wants to see them: Oak never
+/// versions them (`oak_core::is_system_metadata_path`), and a source walker
+/// that reads every `.rs` file trips over `._lib.rs`. So the daemon keeps them
+/// reachable by name (the kernel's xattr fallback only ever looks them up) and
+/// leaves them out of directory listings.
+fn is_appledouble(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"._")
+}
+
+impl MountServer {
+    /// Before `rmdir`, delete the hidden AppleDouble sidecars of a directory
+    /// that holds nothing else. The kernel normally does this itself by
+    /// listing the directory, which can't see them now; without it, removing
+    /// a directory whose files ever carried an xattr fails with `ENOTEMPTY`.
+    fn remove_orphaned_appledouble(&self, parent: u64, name: &OsStr) {
+        let Ok(dir) = self.core.lookup(parent, name) else {
+            return;
+        };
+        let Ok(entries) = self.core.readdir(dir.ino) else {
+            return;
+        };
+        let children: Vec<_> = entries
+            .iter()
+            .map(|e| e.name.as_os_str())
+            .filter(|n| *n != "." && *n != "..")
+            .collect();
+        if children.iter().all(|n| is_appledouble(n)) {
+            for n in children {
+                let _ = self.core.unlink(dir.ino, n);
+            }
         }
     }
 }
@@ -365,6 +409,91 @@ mod tests {
             Reply::Data(d) => assert_eq!(d, b"data!"),
             other => panic!("expected data, got {other:?}"),
         }
+    }
+
+    fn create(srv: &MountServer, parent: u64, name: &str) -> u64 {
+        match srv.handle(Op::Create {
+            parent,
+            name: name.into(),
+            exec: false,
+        }) {
+            Reply::Attr(a) => a.ino,
+            other => panic!("expected attr for {name}, got {other:?}"),
+        }
+    }
+
+    fn listed(srv: &MountServer, ino: u64) -> Vec<String> {
+        match srv.handle(Op::Readdir { ino }) {
+            Reply::Entries(es) => es.into_iter().map(|e| e.name).collect(),
+            other => panic!("expected entries, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn appledouble_sidecars_work_but_are_not_listed() {
+        let (srv, _rt, _dir) = server_with(&[("a.txt", b"1")]);
+        let ino = create(&srv, 1, "._a.txt");
+        assert_eq!(
+            srv.handle(Op::Write {
+                ino,
+                offset: 0,
+                data: b"xattrs".to_vec()
+            }),
+            Reply::Written(6)
+        );
+        // The kernel's xattr fallback finds the sidecar by name...
+        assert!(matches!(
+            srv.handle(Op::Lookup {
+                parent: 1,
+                name: "._a.txt".into(),
+            }),
+            Reply::Attr(a) if a.ino == ino
+        ));
+        // ...but walkers listing the directory never see it. Ordinary dotfiles
+        // and names that merely contain `._` stay visible.
+        create(&srv, 1, ".env");
+        create(&srv, 1, "a._b");
+        let names = listed(&srv, 1);
+        assert!(!names.contains(&"._a.txt".to_string()), "{names:?}");
+        for name in ["a.txt", ".env", "a._b"] {
+            assert!(names.contains(&name.to_string()), "{name} in {names:?}");
+        }
+    }
+
+    #[test]
+    fn rmdir_clears_hidden_appledouble_sidecars() {
+        let (srv, _rt, _dir) = server_with(&[]);
+        let dir = match srv.handle(Op::Mkdir {
+            parent: 1,
+            name: "d".into(),
+        }) {
+            Reply::Attr(a) => a.ino,
+            other => panic!("expected attr, got {other:?}"),
+        };
+        create(&srv, dir, "keep.txt");
+        create(&srv, dir, "._keep.txt");
+        let rmdir = || Op::Rmdir {
+            parent: 1,
+            name: "d".into(),
+        };
+        // A real file still blocks removal, and its sidecar is left alone.
+        assert_eq!(srv.handle(rmdir()), Reply::Errno(libc::ENOTEMPTY));
+        assert!(matches!(
+            srv.handle(Op::Lookup {
+                parent: dir,
+                name: "._keep.txt".into(),
+            }),
+            Reply::Attr(_)
+        ));
+        // Once only sidecars remain, the directory comes out cleanly.
+        assert_eq!(
+            srv.handle(Op::Unlink {
+                parent: dir,
+                name: "keep.txt".into(),
+            }),
+            Reply::Ok
+        );
+        assert_eq!(srv.handle(rmdir()), Reply::Ok);
     }
 
     #[test]
