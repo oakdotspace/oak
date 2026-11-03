@@ -356,6 +356,11 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/sqlite/0016_serve_stage_objects.sql"),
         required: true,
     },
+    Migration {
+        version: "0017_tag_releases",
+        sql: include_str!("migrations/sqlite/0017_tag_releases.sql"),
+        required: true,
+    },
 ];
 
 /// zstd level for at-rest compression. 3 is the default — fast, and tree
@@ -4576,6 +4581,160 @@ impl Repository for SqliteRepository {
         self.publish_commit(&commit, trees, true)?;
         Ok(commit_hash)
     }
+}
+
+// --- Tags as releases (migration 0017) ---
+
+impl SqliteRepository {
+    /// Replace every server-synced tag with `snapshot` in one transaction:
+    /// rows missing from the snapshot were deleted on the server. Local-only
+    /// tags (`synced = 0`) are kept unless the snapshot names them.
+    pub fn replace_synced_releases(&self, snapshot: &[crate::LocalRelease]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM tag_assets WHERE tag_name IN (SELECT name FROM tags WHERE synced = 1)",
+            [],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        tx.execute("DELETE FROM tags WHERE synced = 1", [])
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        for release in snapshot {
+            write_release(&tx, release)?;
+        }
+        tx.commit().map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    /// Insert or replace one server-synced tag (after a create/edit).
+    pub fn upsert_synced_release(&self, release: &crate::LocalRelease) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        write_release(&tx, release)?;
+        tx.commit().map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    /// Forget one tag and its assets locally (after a server delete).
+    pub fn remove_release(&self, name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM tag_assets WHERE tag_name = ?1", params![name])
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        conn.execute("DELETE FROM tags WHERE name = ?1", params![name])
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Every local tag with its release metadata and assets, newest first.
+    pub fn list_releases(&self) -> Result<Vec<crate::LocalRelease>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, commit_hash, title, notes, is_prerelease, finalized, created_by, \
+                        created_at, published_at, revision, synced \
+                 FROM tags ORDER BY COALESCE(published_at, created_at) DESC, name DESC",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let mut releases = stmt
+            .query_map([], |row| {
+                Ok(crate::LocalRelease {
+                    name: row.get(0)?,
+                    commit_hash: row.get(1)?,
+                    title: row.get(2)?,
+                    notes: row.get(3)?,
+                    prerelease: row.get::<_, i64>(4)? != 0,
+                    finalized: row.get::<_, i64>(5)? != 0,
+                    created_by: row.get(6)?,
+                    created_at: row.get(7)?,
+                    published_at: row.get(8)?,
+                    revision: row.get(9)?,
+                    synced: row.get::<_, i64>(10)? != 0,
+                    assets: Vec::new(),
+                })
+            })
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT tag_name, name, blob_hash, size, content_type FROM tag_assets \
+                 ORDER BY tag_name, name",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let assets = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    crate::LocalReleaseAsset {
+                        name: row.get(1)?,
+                        blob_hash: row.get(2)?,
+                        size: row.get::<_, i64>(3)? as u64,
+                        content_type: row.get(4)?,
+                    },
+                ))
+            })
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        for (tag_name, asset) in assets {
+            if let Some(release) = releases.iter_mut().find(|r| r.name == tag_name) {
+                release.assets.push(asset);
+            }
+        }
+        Ok(releases)
+    }
+
+    pub fn get_release(&self, name: &str) -> Result<Option<crate::LocalRelease>> {
+        Ok(self.list_releases()?.into_iter().find(|r| r.name == name))
+    }
+}
+
+fn write_release(tx: &rusqlite::Transaction<'_>, release: &crate::LocalRelease) -> Result<()> {
+    tx.execute(
+        "INSERT INTO tags (name, commit_hash, created_at, title, notes, is_prerelease, finalized, \
+                           published_at, created_by, revision, synced) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1) \
+         ON CONFLICT(name) DO UPDATE SET commit_hash = excluded.commit_hash, \
+             created_at = excluded.created_at, title = excluded.title, notes = excluded.notes, \
+             is_prerelease = excluded.is_prerelease, finalized = excluded.finalized, \
+             published_at = excluded.published_at, created_by = excluded.created_by, \
+             revision = excluded.revision, synced = 1",
+        params![
+            release.name,
+            release.commit_hash,
+            release.created_at,
+            release.title,
+            release.notes,
+            release.prerelease as i64,
+            release.finalized as i64,
+            release.published_at,
+            release.created_by,
+            release.revision,
+        ],
+    )
+    .map_err(|e| OakError::Database(e.to_string()))?;
+    tx.execute(
+        "DELETE FROM tag_assets WHERE tag_name = ?1",
+        params![release.name],
+    )
+    .map_err(|e| OakError::Database(e.to_string()))?;
+    for asset in &release.assets {
+        tx.execute(
+            "INSERT INTO tag_assets (tag_name, name, blob_hash, size, content_type) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                release.name,
+                asset.name,
+                asset.blob_hash,
+                asset.size as i64,
+                asset.content_type
+            ],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

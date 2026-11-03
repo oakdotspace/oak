@@ -1035,6 +1035,14 @@ enum Commands {
         action: RepoCommands,
     },
 
+    /// Tags and releases (one concept): immutable tags on main with optional
+    /// notes and downloadable assets. `oak tag` is the same command.
+    #[command(visible_alias = "tag")]
+    Release {
+        #[command(subcommand)]
+        action: ReleaseCommands,
+    },
+
     /// Inspect credentials and account identity (read-only)
     Auth {
         #[command(subcommand)]
@@ -2231,6 +2239,239 @@ enum RepoCommands {
     },
 }
 
+/// Flags shared by every `oak release` subcommand.
+#[derive(clap::Args, Clone, Default)]
+struct ReleaseTargetArgs {
+    /// Repository as OWNER/NAME (default: this checkout's repo)
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: Option<String>,
+
+    /// Remote server URL
+    #[arg(short, long)]
+    remote: Option<String>,
+
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum ReleaseCommands {
+    /// List tags and releases (newest first). Reads the server and refreshes
+    /// this checkout's cache; `--offline` reads the cache `oak pull` keeps.
+    List {
+        /// Which tags to list
+        #[arg(long, value_enum, default_value = "all")]
+        kind: commands::release::Kind,
+
+        /// Maximum rows to emit (the payload reports `truncated`)
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10000))]
+        limit: u32,
+
+        /// Read the local cache instead of the server
+        #[arg(long)]
+        offline: bool,
+
+        #[command(flatten)]
+        target: ReleaseTargetArgs,
+    },
+
+    /// Show one tag: commit, notes, and its assets
+    View {
+        /// Tag name
+        name: String,
+
+        /// Read the local cache instead of the server
+        #[arg(long)]
+        offline: bool,
+
+        #[command(flatten)]
+        target: ReleaseTargetArgs,
+    },
+
+    /// Create a tag on main, optionally with release notes and assets.
+    ///
+    /// The tag points at main's head unless --commit names an older commit
+    /// on main. Tags never move. Files given after the name are uploaded as
+    /// assets through the chunk store (only chunks the server lacks are
+    /// sent).
+    Create {
+        /// Tag name, e.g. v1.2.0 or release/2026-11
+        name: String,
+
+        /// Files to attach as assets
+        #[arg(value_name = "FILE")]
+        assets: Vec<std::path::PathBuf>,
+
+        /// Commit on main to tag (full hash or unique prefix; default: main's head)
+        #[arg(long, value_name = "HASH")]
+        commit: Option<String>,
+
+        /// Release title
+        #[arg(long, short = 't')]
+        title: Option<String>,
+
+        /// Release notes (Markdown)
+        #[arg(long, short = 'n', conflicts_with = "notes_file")]
+        notes: Option<String>,
+
+        /// Read release notes from a file (`-` for stdin)
+        #[arg(long, value_name = "FILE")]
+        notes_file: Option<String>,
+
+        /// Create as a draft (visible only to writers, not synced on pull)
+        #[arg(long)]
+        draft: bool,
+
+        /// Mark as a prerelease
+        #[arg(long)]
+        prerelease: bool,
+
+        /// Freeze the asset list once the given files are uploaded
+        #[arg(long)]
+        finalize: bool,
+
+        #[command(flatten)]
+        target: ReleaseTargetArgs,
+    },
+
+    /// Edit a tag's release metadata (its commit never changes)
+    Edit {
+        /// Tag name
+        name: String,
+
+        /// New title
+        #[arg(long, short = 't', conflicts_with = "clear_title")]
+        title: Option<String>,
+
+        /// Remove the title
+        #[arg(long)]
+        clear_title: bool,
+
+        /// New release notes (Markdown)
+        #[arg(long, short = 'n', conflicts_with_all = ["notes_file", "clear_notes"])]
+        notes: Option<String>,
+
+        /// Read new release notes from a file (`-` for stdin)
+        #[arg(long, value_name = "FILE", conflicts_with = "clear_notes")]
+        notes_file: Option<String>,
+
+        /// Remove the release notes
+        #[arg(long)]
+        clear_notes: bool,
+
+        /// Mark as a prerelease
+        #[arg(long, conflicts_with = "no_prerelease")]
+        prerelease: bool,
+
+        /// Clear the prerelease mark
+        #[arg(long)]
+        no_prerelease: bool,
+
+        /// Publish a draft (one-way)
+        #[arg(long)]
+        publish: bool,
+
+        /// Freeze the asset list (one-way)
+        #[arg(long)]
+        finalize: bool,
+
+        /// Refuse unless the tag is still at this revision
+        #[arg(long, value_name = "N")]
+        expected_revision: Option<i64>,
+
+        #[command(flatten)]
+        target: ReleaseTargetArgs,
+    },
+
+    /// Delete a tag and its asset list (the name can then be reused)
+    Delete {
+        /// Tag name
+        name: String,
+
+        /// Confirm the deletion
+        #[arg(long, short = 'y')]
+        yes: bool,
+
+        #[command(flatten)]
+        target: ReleaseTargetArgs,
+    },
+
+    /// Attach files to a tag as assets
+    Upload {
+        /// Tag name
+        name: String,
+
+        /// Files to upload
+        #[arg(value_name = "FILE", required = true)]
+        files: Vec<std::path::PathBuf>,
+
+        /// Asset name (with exactly one file; default: the file name)
+        #[arg(long = "as", value_name = "NAME")]
+        asset_name: Option<String>,
+
+        #[command(flatten)]
+        target: ReleaseTargetArgs,
+    },
+
+    /// Publish local-only tags (kept by `oak clone <git-url>`) to the
+    /// server at their commits, which must already be on main
+    Push {
+        #[command(flatten)]
+        target: ReleaseTargetArgs,
+    },
+
+    /// Remove an asset from a tag that is not finalized
+    RemoveAsset {
+        /// Tag name
+        name: String,
+
+        /// Asset name
+        asset: String,
+
+        #[command(flatten)]
+        target: ReleaseTargetArgs,
+    },
+
+    /// Download a tag's assets (all of them unless names are given). Each
+    /// file is verified against its content hash before it is written.
+    Download {
+        /// Tag name
+        name: String,
+
+        /// Asset names (default: every asset)
+        #[arg(value_name = "ASSET")]
+        assets: Vec<String>,
+
+        /// Directory to write into
+        #[arg(long, short = 'd', default_value = ".")]
+        dir: std::path::PathBuf,
+
+        /// Overwrite files that exist with different content
+        #[arg(long, short = 'f')]
+        force: bool,
+
+        #[command(flatten)]
+        target: ReleaseTargetArgs,
+    },
+}
+
+impl ReleaseCommands {
+    fn target(&self) -> &ReleaseTargetArgs {
+        match self {
+            ReleaseCommands::List { target, .. }
+            | ReleaseCommands::View { target, .. }
+            | ReleaseCommands::Create { target, .. }
+            | ReleaseCommands::Edit { target, .. }
+            | ReleaseCommands::Delete { target, .. }
+            | ReleaseCommands::Upload { target, .. }
+            | ReleaseCommands::Push { target }
+            | ReleaseCommands::RemoveAsset { target, .. }
+            | ReleaseCommands::Download { target, .. } => target,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum AuthCommands {
     /// Report the credential source (never the secret), the remote, the
@@ -2669,6 +2910,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         | Commands::Auth {
             action: AuthCommands::Status { json, .. },
         } => *json,
+        Commands::Release { action } => action.target().json,
         Commands::Merge { json, .. } => *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
         Commands::Start(StartArgs { json, .. }) => *json,
@@ -2785,6 +3027,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Auth {
             action: AuthCommands::Status { json: true, .. },
         } => true,
+        Commands::Release { action } if action.target().json => true,
         Commands::Status { json: true, .. }
         | Commands::Log { json: true, .. }
         | Commands::Info { json: true }
@@ -5035,6 +5278,202 @@ fn main() {
             }
         })(),
 
+        Commands::Release { action } => (|| {
+            let args = action.target().clone();
+            let remote = remote_arg_or_env(args.remote.as_deref())?;
+            let target =
+                commands::release::Target::resolve(&cwd, args.repo.as_deref(), remote.as_deref())?;
+            let read_notes =
+                |notes: Option<String>, file: Option<String>| -> oak_core::Result<Option<String>> {
+                    match (notes, file) {
+                        (Some(n), _) => Ok(Some(n)),
+                        (None, Some(f)) if f == "-" => {
+                            let mut buf = String::new();
+                            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                            Ok(Some(buf))
+                        }
+                        (None, Some(f)) => Ok(Some(std::fs::read_to_string(&f).map_err(|e| {
+                            oak_core::OakError::InvalidArgument(format!("cannot read {f}: {e}"))
+                        })?)),
+                        (None, None) => Ok(None),
+                    }
+                };
+            use commands::release as rel;
+            match action {
+                ReleaseCommands::List {
+                    kind,
+                    limit,
+                    offline,
+                    ..
+                } => {
+                    let result = rt.block_on(rel::list(&target, kind, limit as usize, offline))?;
+                    if args.json {
+                        output::print_json(&result)
+                    } else {
+                        rel::print_list(&result);
+                        Ok(())
+                    }
+                }
+                ReleaseCommands::View { name, offline, .. } => {
+                    let result = rt.block_on(rel::view(&target, &name, offline))?;
+                    if args.json {
+                        output::print_json(&result)
+                    } else {
+                        rel::print_tag(&result.tag);
+                        Ok(())
+                    }
+                }
+                ReleaseCommands::Create {
+                    name,
+                    assets,
+                    commit,
+                    title,
+                    notes,
+                    notes_file,
+                    draft,
+                    prerelease,
+                    finalize,
+                    ..
+                } => {
+                    let notes = read_notes(notes, notes_file)?;
+                    let result = rt.block_on(rel::create(
+                        &target,
+                        rel::CreateOptions {
+                            name,
+                            commit,
+                            title,
+                            notes,
+                            draft,
+                            prerelease,
+                            finalize,
+                            assets,
+                        },
+                    ))?;
+                    if args.json {
+                        output::print_json(&result)
+                    } else {
+                        rel::print_mutation(&result);
+                        Ok(())
+                    }
+                }
+                ReleaseCommands::Edit {
+                    name,
+                    title,
+                    clear_title,
+                    notes,
+                    notes_file,
+                    clear_notes,
+                    prerelease,
+                    no_prerelease,
+                    publish,
+                    finalize,
+                    expected_revision,
+                    ..
+                } => {
+                    let notes = read_notes(notes, notes_file)?;
+                    let opts = rel::EditOptions {
+                        title: if clear_title {
+                            Some(None)
+                        } else {
+                            title.map(Some)
+                        },
+                        notes: if clear_notes {
+                            Some(None)
+                        } else {
+                            notes.map(Some)
+                        },
+                        prerelease: if prerelease {
+                            Some(true)
+                        } else if no_prerelease {
+                            Some(false)
+                        } else {
+                            None
+                        },
+                        publish,
+                        finalize,
+                        expected_revision,
+                    };
+                    let result = rt.block_on(rel::edit(&target, &name, opts))?;
+                    if args.json {
+                        output::print_json(&result)
+                    } else {
+                        rel::print_mutation(&result);
+                        Ok(())
+                    }
+                }
+                ReleaseCommands::Delete { name, yes, .. } => {
+                    if !yes {
+                        return Err(oak_core::OakError::InvalidArgument(format!(
+                            "deleting a tag removes it for everyone; re-run with --yes to delete '{name}'"
+                        )));
+                    }
+                    let result = rt.block_on(rel::delete(&target, &name))?;
+                    if args.json {
+                        output::print_json(&result)
+                    } else {
+                        rel::print_mutation(&result);
+                        Ok(())
+                    }
+                }
+                ReleaseCommands::Upload {
+                    name,
+                    files,
+                    asset_name,
+                    ..
+                } => {
+                    let result =
+                        rt.block_on(rel::upload(&target, &name, &files, asset_name.as_deref()))?;
+                    if args.json {
+                        output::print_json(&result)
+                    } else {
+                        rel::print_mutation(&result);
+                        Ok(())
+                    }
+                }
+                ReleaseCommands::Push { .. } => {
+                    let result = rt.block_on(rel::push(&target))?;
+                    if args.json {
+                        output::print_json(&result)
+                    } else {
+                        let created = result
+                            .tags
+                            .iter()
+                            .filter(|t| t.outcome == "created")
+                            .count();
+                        output::success(&format!(
+                            "Published {created} of {} local tag(s)",
+                            result.tags.len()
+                        ));
+                        Ok(())
+                    }
+                }
+                ReleaseCommands::RemoveAsset { name, asset, .. } => {
+                    let result = rt.block_on(rel::remove_asset(&target, &name, &asset))?;
+                    if args.json {
+                        output::print_json(&result)
+                    } else {
+                        rel::print_mutation(&result);
+                        Ok(())
+                    }
+                }
+                ReleaseCommands::Download {
+                    name,
+                    assets,
+                    dir,
+                    force,
+                    ..
+                } => {
+                    let result =
+                        rt.block_on(rel::download(&target, &name, &assets, &dir, force))?;
+                    if args.json {
+                        output::print_json(&result)
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        })(),
+
         Commands::Auth {
             action: AuthCommands::Status { json, remote },
         } => (|| {
@@ -5862,6 +6301,22 @@ fn print_help() {
         "visibility [public|private] [--repo ORG/REPO] [--json]",
         "Show or change whether a repo is public",
         BLUE,
+    );
+    print_cmd(
+        "release",
+        "list|view|create|edit|delete|upload|download [--json]",
+        "Tags and releases (alias `oak tag`); assets download on demand",
+        BLUE,
+    );
+    print_sub(
+        "create NAME [FILE...] [--title T] [--notes N] [--draft]",
+        "Tag main (or --commit HASH on main), attach assets",
+    );
+    print_sub("upload NAME FILE...", "Attach assets via the chunk store");
+    print_sub("push", "Publish tags kept by `oak clone <git-url>`");
+    print_sub(
+        "download NAME [ASSET...] [-d DIR]",
+        "Fetch assets, verified by content hash",
     );
     print_cmd(
         "push",

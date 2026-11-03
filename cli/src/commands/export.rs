@@ -10,6 +10,10 @@
 //!     commits on `main` still export, but the "pre-squash" branch tip they
 //!     point at is not stitched into the git graph.
 //!   - Symlinks are best-effort on Windows.
+//!   - Tags from the local tag cache (`oak pull` keeps it) that point into
+//!     the exported history become `refs/tags/<name>`: annotated, with the
+//!     release title and notes as the message, when the tag is a release;
+//!     lightweight otherwise. Tags elsewhere are left out.
 //!   - One branch per export. To export multiple branches into one git repo,
 //!     run `oak export` again into the same destination on a different branch
 //!     (manually — flag not exposed).
@@ -121,6 +125,8 @@ pub fn run(
             .progress_chars("━╸─"),
     );
 
+    let mut git_commits: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for hash in &ancestry {
         let commit = oak_repo.get_commit(hash)?.ok_or_else(|| {
             OakError::Server(format!("Commit {} disappeared mid-walk", hash.as_str()))
@@ -195,20 +201,101 @@ pub fn run(
                 hash.short()
             )));
         }
+        let rev = Command::new("git")
+            .arg("-C")
+            .arg(&dest)
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        if rev.status.success() {
+            git_commits.insert(
+                hash.as_str().to_string(),
+                String::from_utf8_lossy(&rev.stdout).trim().to_string(),
+            );
+        }
 
         pb.inc(1);
     }
     pb.finish_and_clear();
 
+    let tags_written = export_tags(&oak_repo, &dest, &git_commits)?;
+
     output::success(&format!(
-        "Exported {} commit(s) to git branch '{}' at {}",
+        "Exported {} commit(s) to git branch '{}' at {}{}",
         ancestry.len(),
         git_branch_name,
-        dest.display()
+        dest.display(),
+        match tags_written {
+            0 => String::new(),
+            1 => " with 1 tag".to_string(),
+            n => format!(" with {n} tags"),
+        }
     ));
     output::info("Next: `cd` into the destination and run `git log` to verify, or `git remote add` + `git push` to publish.");
 
     Ok(())
+}
+
+/// Write a git tag for every cached Oak tag whose commit was exported.
+/// Returns how many were written.
+fn export_tags(
+    oak_repo: &SqliteRepository,
+    dest: &Path,
+    git_commits: &std::collections::HashMap<String, String>,
+) -> Result<usize> {
+    let mut written = 0;
+    for tag in oak_repo.list_releases()? {
+        let Some(git_commit) = git_commits.get(&tag.commit_hash) else {
+            continue;
+        };
+        if oak_core::validate_tag_name(&tag.name).is_err() {
+            continue;
+        }
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(dest).arg("tag");
+        let message = release_tag_message(&tag);
+        if let Some(message) = &message {
+            let (name, email) = parse_author(if tag.created_by.is_empty() {
+                "oak"
+            } else {
+                &tag.created_by
+            });
+            cmd.args(["-a", "-m"]).arg(message);
+            cmd.env("GIT_COMMITTER_NAME", name);
+            cmd.env("GIT_COMMITTER_EMAIL", email);
+            if let Some(date) = tag.published_at.as_deref().or(Some(&tag.created_at)) {
+                cmd.env("GIT_COMMITTER_DATE", date);
+            }
+        }
+        cmd.arg("--").arg(&tag.name).arg(git_commit);
+        let status = cmd.status()?;
+        if !status.success() {
+            output::warning(&format!("could not write git tag '{}'", tag.name));
+            continue;
+        }
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// The annotated-tag message for a release: its title, then its notes.
+/// `None` for a bare tag, which exports as a lightweight tag.
+fn release_tag_message(tag: &oak_core::LocalRelease) -> Option<String> {
+    let title = tag
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let notes = tag
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    match (title, notes) {
+        (None, None) => None,
+        (Some(t), None) => Some(t.to_string()),
+        (None, Some(n)) => Some(format!("{}\n\n{n}", tag.name)),
+        (Some(t), Some(n)) => Some(format!("{t}\n\n{n}")),
+    }
 }
 
 fn reject_git_internal_paths(manifest: &oak_core::Manifest) -> Result<()> {

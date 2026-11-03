@@ -437,11 +437,86 @@ pub struct PullResponse {
     /// through the versioned known-loss protocol.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_content: Vec<MissingContentData>,
+    /// Every published tag, when the client sent `tags=v1` and the server has
+    /// releases enabled for the repo. A full snapshot (a missing tag was
+    /// deleted). Absent from older servers and while releases are disabled,
+    /// in which case the local tag cache must be left as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<TagData>>,
     /// Present when the server answered from a view. `commits` and `trees`
     /// are then view commits and pruned trees; older servers (and requests
     /// without `view_protocol`) omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<ViewResponseData>,
+}
+
+/// Query value for `/pull?tags=` and the `release_protocol` capability.
+pub const RELEASE_PROTOCOL_V1: &str = "v1";
+
+/// One published tag as `/pull?tags=v1` ships it: metadata and asset blob
+/// hashes, never asset bytes.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct TagData {
+    pub name: String,
+    pub commit: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub finalized: bool,
+    #[serde(default)]
+    pub created_by: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub assets: Vec<TagAssetData>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct TagAssetData {
+    pub name: String,
+    pub blob_hash: String,
+    pub size: u64,
+    #[serde(default = "default_asset_content_type")]
+    pub content_type: String,
+}
+
+fn default_asset_content_type() -> String {
+    "application/octet-stream".to_string()
+}
+
+impl From<&TagData> for crate::LocalRelease {
+    fn from(tag: &TagData) -> Self {
+        Self {
+            name: tag.name.clone(),
+            commit_hash: tag.commit.clone(),
+            title: tag.title.clone(),
+            notes: tag.notes.clone(),
+            prerelease: tag.prerelease,
+            finalized: tag.finalized,
+            created_by: tag.created_by.clone(),
+            created_at: tag.created_at.clone(),
+            published_at: tag.published_at.clone(),
+            revision: tag.revision,
+            synced: true,
+            assets: tag
+                .assets
+                .iter()
+                .map(|a| crate::LocalReleaseAsset {
+                    name: a.name.clone(),
+                    blob_hash: a.blob_hash.clone(),
+                    size: a.size,
+                    content_type: a.content_type.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

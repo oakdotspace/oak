@@ -2531,6 +2531,9 @@ pub(crate) async fn pull_async_with_stats(
         "known_loss_protocol={}",
         super::known_loss::KNOWN_LOSS_PROTOCOL
     ));
+    // Ask for the tag/release snapshot. Older servers ignore the parameter
+    // and omit `tags`, which leaves the local tag cache untouched.
+    params.push(format!("tags={}", oak_core::protocol::RELEASE_PROTOCOL_V1));
 
     // Tell the server which rename events we've already applied so it
     // only returns ones we still need to replay.
@@ -2614,6 +2617,7 @@ pub(crate) async fn pull_async_with_stats(
         .map_err(|e| OakError::Http(e.to_string()))?;
     let pull_resp: PullResponse =
         serde_json::from_slice(&response_body).map_err(|e| OakError::Http(e.to_string()))?;
+    super::release::sync_tag_snapshot(repo, pull_resp.tags.as_deref())?;
     let mut acquisition = PullAcquisitionStats {
         response_body_bytes: Some(response_body.len() as u64),
         commits_received: pull_resp.commits.len() as u64,
@@ -3862,6 +3866,7 @@ mod pull_ingest_publish_tests {
                 renames: Vec::new(),
                 restricted_blobs: Vec::new(),
                 missing_content: Vec::new(),
+                tags: None,
                 view: None,
             },
             commit_hash,
@@ -3901,6 +3906,7 @@ mod pull_ingest_publish_tests {
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
             missing_content: Vec::new(),
+            tags: None,
             view: None,
         };
 
@@ -3955,6 +3961,7 @@ mod pull_ingest_publish_tests {
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
             missing_content: Vec::new(),
+            tags: None,
             view: None,
         };
         pull.branches[0].created_at = "not a timestamp".to_string();
@@ -4004,6 +4011,7 @@ mod pull_ingest_publish_tests {
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
             missing_content: Vec::new(),
+            tags: None,
             view: None,
         };
         let branch_heads_seen =
@@ -4114,6 +4122,7 @@ mod pull_ingest_publish_tests {
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
             missing_content: Vec::new(),
+            tags: None,
             view: None,
         };
 

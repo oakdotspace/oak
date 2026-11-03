@@ -975,6 +975,8 @@ async fn request_clone_pull(
             super::integrity::SPARSE_MATERIALIZATION_PROTOCOL,
         )]);
     }
+    // Tag/release metadata only (never asset bytes); older servers ignore it.
+    req = req.query(&[("tags", oak_core::protocol::RELEASE_PROTOCOL_V1)]);
     req.send()
         .await
         .map_err(|error| OakError::Http(error.to_string()))
@@ -1386,6 +1388,8 @@ async fn get_single_repo(
     };
     let commit_count = store_pull_response(&repo, &pull_resp)
         .await
+        .inspect_err(|_| cleanup())?;
+    super::release::sync_tag_snapshot(&repo, pull_resp.tags.as_deref())
         .inspect_err(|_| cleanup())?;
     let mut legacy_pull_stats: Option<super::pull::PullAcquisitionStats> = None;
     let mut legacy_additional_fetch_unmeasured = false;

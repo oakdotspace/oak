@@ -85,7 +85,13 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
         let main_branch = Branch::new("main".to_string(), None, None);
         repo.store_branch(&main_branch)?;
 
-        let converted = crate::commands::git_clone::convert_history(path, &repo)?;
+        let (converted, commit_map) = crate::commands::git_clone::convert_history(path, &repo)?;
+        let tags_kept = crate::commands::git_clone::import_git_tags(path, &repo, &commit_map)?;
+        if tags_kept > 0 {
+            output::info(&format!(
+                "Kept {tags_kept} git tag(s) on main locally; after `oak push`, publish them with `oak release push`"
+            ));
+        }
         if converted > 0 {
             if let Some(tip) = repo.get_branch_head("main")? {
                 repo.set_branch_head(&branch_name, &tip)?;

@@ -71,6 +71,7 @@ mod qa_l6_bounds;
 mod qa_l7_probe;
 mod receipts_identity;
 mod redirect;
+mod release_cli;
 mod released_v01021_compat;
 mod remote_analysis_snapshot;
 mod remote_diff_hydration;

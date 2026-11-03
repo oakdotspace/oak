@@ -127,7 +127,8 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
 
     // 3. Convert the git history. If the repo has no commits we end up with
     //    an empty oak repo, which is a valid state.
-    let converted = convert_history(&full_dest, &oak_repo)?;
+    let (converted, commit_map) = convert_history(&full_dest, &oak_repo)?;
+    let tags_kept = import_git_tags(&full_dest, &oak_repo, &commit_map)?;
 
     // 4. Create the user's personal branch parented onto main, fast-forward
     //    it to main's tip, and switch to it. Matches `oak init`'s import
@@ -167,6 +168,11 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
         output::info("Git repository has no commits; oak repo initialized empty.");
     } else {
         output::success(&format!("Imported {converted} commit(s) from git into oak"));
+    }
+    if tags_kept > 0 {
+        output::info(&format!(
+            "Kept {tags_kept} git tag(s) on main locally; after `oak push`, publish them with `oak release push`"
+        ));
     }
     output::item(&format!(
         "Working on branch {}{}{} (parented onto main)",
@@ -269,7 +275,13 @@ pub(crate) fn remove_untrusted_oak_entries(work_tree: &Path) -> Result<Vec<Strin
     Ok(removed)
 }
 
-pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> Result<usize> {
+///
+/// Also returns each git commit's Oak commit (hex git id → Oak hash) so tags
+/// can follow the history ([`import_git_tags`]).
+pub(crate) fn convert_history(
+    work_tree: &Path,
+    oak_repo: &SqliteRepository,
+) -> Result<(usize, HashMap<String, Hash>)> {
     let git = gix::open(work_tree).map_err(|e| OakError::Git(e.to_string()))?;
 
     // Resolve HEAD. Bare repos / empty repos return None and we just bail with
@@ -277,12 +289,12 @@ pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> 
     let head = git.head().map_err(|e| OakError::Git(e.to_string()))?;
     let head_id = match head.try_into_peeled_id() {
         Ok(Some(id)) => id.detach(),
-        Ok(None) | Err(_) => return Ok(0),
+        Ok(None) | Err(_) => return Ok((0, HashMap::new())),
     };
 
     let ordered = topological_walk(&git, head_id)?;
     if ordered.is_empty() {
-        return Ok(0);
+        return Ok((0, HashMap::new()));
     }
 
     let pb = indicatif::ProgressBar::new(ordered.len() as u64);
@@ -388,7 +400,59 @@ pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> 
         oak_repo.set_head(h)?;
     }
 
-    Ok(ordered.len())
+    Ok((
+        ordered.len(),
+        commit_map
+            .into_iter()
+            .map(|(git, oak)| (git.to_string(), oak))
+            .collect(),
+    ))
+}
+
+/// Keep the clone's git tags that point into `main`'s first-parent history
+/// (Oak tags point at `main`) as local-only tags. `oak release push`
+/// publishes them once `main` is on the server. Returns how many were kept.
+pub(crate) fn import_git_tags(
+    work_tree: &Path,
+    oak_repo: &SqliteRepository,
+    commit_map: &HashMap<String, Hash>,
+) -> Result<usize> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(work_tree)
+        .args([
+            "for-each-ref",
+            "refs/tags",
+            "--format=%(refname:strip=2)%00%(objectname)%00%(*objectname)",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Ok(0);
+    }
+    let mut on_main = HashSet::new();
+    let mut cursor = oak_repo.get_branch_head("main")?;
+    while let Some(hash) = cursor {
+        cursor = oak_repo.get_commit(&hash)?.and_then(|c| c.parent_hash);
+        on_main.insert(hash);
+    }
+    let mut kept = 0;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.split('\0');
+        let (Some(name), Some(object)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let peeled = parts.next().filter(|p| !p.is_empty()).unwrap_or(object);
+        let Some(oak_commit) = commit_map.get(peeled) else {
+            continue;
+        };
+        if !on_main.contains(oak_commit) || oak_core::validate_tag_name(name).is_err() {
+            continue;
+        }
+        if oak_repo.create_tag(name, oak_commit).is_ok() {
+            kept += 1;
+        }
+    }
+    Ok(kept)
 }
 
 /// Iterative post-order DFS over the commit graph: yields each commit only

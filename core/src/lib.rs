@@ -1462,6 +1462,78 @@ pub struct Tag {
     pub created_at: DateTime<Utc>,
 }
 
+/// A tag with its optional release metadata, as mirrored locally from the
+/// server (`/pull?tags=v1`). A tag and a release are one object: a bare tag
+/// simply has no title, notes or assets. Timestamps are RFC 3339 strings as
+/// the server sent them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalRelease {
+    pub name: String,
+    /// Full commit hash. The commit may be absent locally (shallow clone).
+    pub commit_hash: String,
+    pub title: Option<String>,
+    pub notes: Option<String>,
+    pub prerelease: bool,
+    pub finalized: bool,
+    pub created_by: String,
+    pub created_at: String,
+    pub published_at: Option<String>,
+    pub revision: i64,
+    /// False for a tag created locally rather than synced from the server.
+    pub synced: bool,
+    pub assets: Vec<LocalReleaseAsset>,
+}
+
+impl LocalRelease {
+    /// Whether the tag carries release metadata (matches the server's rule).
+    pub fn is_release(&self) -> bool {
+        self.title.is_some()
+            || self.notes.as_deref().is_some_and(|n| !n.is_empty())
+            || !self.assets.is_empty()
+            || self.published_at.is_none() && self.synced
+            || self.prerelease
+    }
+}
+
+/// Check a tag name against the rules the server enforces (git's refname
+/// rules, narrowed): `[A-Za-z0-9._+/-]`, at most 128 bytes, no leading `-`,
+/// `.` or `/`, no trailing `/`, `.` or `.lock`, no `..`, `//` or `/.`, and not
+/// a full 64-hex hash. `/` is allowed and travels percent-encoded.
+pub fn validate_tag_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() || name.len() > 128 {
+        return Err("tag name must be 1 to 128 bytes".into());
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'/' | b'-'))
+    {
+        return Err("tag name may only contain letters, digits, and . _ + / -".into());
+    }
+    if name.starts_with(['-', '.', '/']) {
+        return Err("tag name must not start with '-', '.' or '/'".into());
+    }
+    if name.ends_with('/') || name.ends_with('.') || name.ends_with(".lock") {
+        return Err("tag name must not end with '/', '.' or '.lock'".into());
+    }
+    if name.contains("..") || name.contains("//") || name.contains("/.") {
+        return Err("tag name must not contain '..', '//' or a component starting with '.'".into());
+    }
+    if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("tag name must not look like a commit hash".into());
+    }
+    Ok(())
+}
+
+/// One release asset: a blob in the repository's chunk store. Only its hash
+/// is stored locally until the asset is downloaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalReleaseAsset {
+    pub name: String,
+    pub blob_hash: String,
+    pub size: u64,
+    pub content_type: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

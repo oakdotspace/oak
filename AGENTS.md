@@ -51,6 +51,9 @@ oak desc --append "more" --json    # append after a blank line; refuses (descrip
 oak open --print                   # print the branch (or repo) web URL without launching a browser
 oak repo list --json               # repositories visible to you on the remote (owner, name, full_name)
 oak repo visibility [public|private] # show or change whether this repo is public (--repo ORG/REPO for another)
+oak release create v1.2.0 dist/* --title T --notes-file F --json # tag main + attach assets (`oak tag` is an alias)
+oak release list|view NAME [--offline] --json # tags/releases; pull syncs metadata, never asset bytes
+oak release download v1.2.0 [ASSET...] -d DIR --json # fetch assets on demand, verified by content hash
 oak auth status --json             # credential source (never the secret), identity, admin reachability
 oak switch                         # pick a branch interactively
 oak switch my-feature              # switch to an existing branch (fetched from the remote when not local)

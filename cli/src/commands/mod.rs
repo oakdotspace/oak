@@ -438,6 +438,7 @@ pub mod open;
 pub mod pull;
 pub mod push;
 pub mod refs;
+pub mod release;
 pub mod repo;
 pub mod repo_visibility;
 pub mod reset;

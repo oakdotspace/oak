@@ -37,6 +37,9 @@
 //! are never gated), no web UI, no feedback, sites, findings, users, or path
 //! permissions. See `docs/self-hosting.md`.
 
+#[path = "serve_tags.rs"]
+mod tags;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -1260,7 +1263,8 @@ async fn capabilities() -> Json<serde_json::Value> {
         "staged_abort_protocol": oak_core::protocol::STAGED_ABORT_PROTOCOL,
         "mapping_proof_protocol": oak_core::protocol::MAPPING_PROOF_PROTOCOL,
         "chunk_batch_protocol": oak_core::protocol::CHUNK_BATCH_PROTOCOL,
-        "known_loss_protocol": oak_core::protocol::KNOWN_LOSS_PROTOCOL
+        "known_loss_protocol": oak_core::protocol::KNOWN_LOSS_PROTOCOL,
+        "release_protocol": oak_core::protocol::RELEASE_PROTOCOL_V1
     }))
 }
 
@@ -4044,6 +4048,8 @@ struct PullScopeQuery {
     selected_branch: Option<String>,
     expected_head: Option<String>,
     paths: Option<String>,
+    /// `v1` asks for the tag/release snapshot.
+    tags: Option<String>,
 }
 
 async fn pull(
@@ -4212,6 +4218,10 @@ async fn pull(
             restricted_blobs: Vec::new(),
             // Local Serve never operator-adjudicates content loss.
             missing_content: Vec::new(),
+            tags: match scope.tags.as_deref() {
+                Some(oak_core::protocol::RELEASE_PROTOCOL_V1) => Some(tags::pull_snapshot(&repo)?),
+                _ => None,
+            },
             view: None,
         }))
     })
@@ -5619,6 +5629,24 @@ fn build_router(state: ServeState) -> Router {
             post(abort_staged_push_v1).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/{owner}/{name}/pull", get(pull))
+        .route(
+            "/api/{owner}/{name}/tags",
+            get(tags::list_tags).post(tags::create_tag),
+        )
+        .route(
+            "/api/{owner}/{name}/tags/{tag}",
+            get(tags::get_tag)
+                .patch(tags::update_tag)
+                .delete(tags::delete_tag),
+        )
+        .route(
+            "/api/{owner}/{name}/tags/{tag}/assets",
+            post(tags::add_asset),
+        )
+        .route(
+            "/api/{owner}/{name}/tags/{tag}/assets/{asset}",
+            get(tags::download_asset).delete(tags::delete_asset),
+        )
         .route("/api/{owner}/{name}/ci/runs", get(list_ci_runs))
         .route("/api/{owner}/{name}/integrity", get(content_integrity))
         .route(

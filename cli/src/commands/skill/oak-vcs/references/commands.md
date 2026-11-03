@@ -9,6 +9,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [History](#history): log, hash
 - [Branches](#branches): start, branch, switch, desc, finish, close, split, merge, findings
 - [Sync](#sync): push, pull, fetch, watch, config
+- [Releases and tags](#releases-and-tags): release (alias tag) list, view, create, edit, delete, upload, download, push
 - [Sparse checkouts](#sparse-checkouts)
 - [More](#more): export, archive, open, feedback, environment, completions, upgrade
 - [Pinned local file evidence](#pinned-local-file-evidence): file inspect, tree inspect, refs inspect
@@ -540,6 +541,42 @@ the effective value and its source. Precedence: env (`OAK_WATCH`,
 `OAK_WATCH_AUTO_PULL`, `OAK_WATCH_AUTO_PUSH`) > repo > global > oak.space
 preference (Settings → Agent sync) > default.
 
+## Releases and tags
+
+A tag and a release are one object: an immutable name on a commit on
+`main`, with optional title, notes, draft/prerelease, and assets. `oak tag`
+is an alias of `oak release`. `oak pull` / `oak clone` sync every published
+tag and its asset list into the local cache; asset **bytes are never
+downloaded** until `oak release download`. Assets are stored with the same
+content-defined chunking as files, so upload sends only chunks the server
+lacks. Needs a server advertising `release_protocol` with releases enabled
+for the repo.
+
+```bash
+oak release create v1.2.0 dist/*.tar.gz --title "1.2.0" --notes-file NOTES.md --json
+oak tag create checkpoint                     # bare tag on main's head
+oak release create v1.1.9 --commit 3fa2c1 --draft   # older main commit, draft
+oak release list [--kind release|tag] [--offline] --json
+oak release view v1.2.0 [--offline] --json
+oak release edit v1.2.0 --publish | --finalize | --title T | --clear-notes
+oak release upload v1.2.0 extra.zip [--as NAME] --json
+oak release download v1.2.0 [ASSET...] -d out/ --json   # verified by content hash
+oak release remove-asset v1.2.0 extra.zip
+oak release push                      # publish tags kept by `oak clone <git-url>` (after `oak push`)
+oak release delete v1.2.0 --yes
+```
+
+- Tags never move: `create` of an existing name with a different commit
+  fails (`tag_exists`); delete it first to reuse the name. Recreating an
+  identical tag reports `"outcome": "unchanged"`.
+- `--commit` must be on `main`'s first-parent history (`not_on_main`,
+  exit 2). It defaults to `main`'s head; prefixes resolve locally.
+- Drafts are visible only to writers and are not synced by pull.
+  `--finalize` freezes the asset list.
+- `download` writes through a temp file and refuses to overwrite a
+  different existing file without `--force`; an identical file is reported
+  `already_present`.
+
 ## Sparse checkouts
 
 A Perforce-style partial checkout: the cone is your client view, and the
@@ -589,7 +626,9 @@ withheld files.
 
 ### oak export DEST [-b BRANCH] [--git-branch NAME] [-f]
 Replay the branch's linear history into a fresh **git** repo, preserving
-author + timestamp. The documented escape hatch off Oak.
+author + timestamp, plus every cached tag that points into it (releases as
+annotated tags carrying title + notes, bare tags lightweight). The documented
+escape hatch off Oak.
 
 ### oak export --tree-only --at HEAD|FULL_HASH DEST [--json] [--max-files N] [--max-bytes B]
 Materialize exactly one pinned tree — no history replay, no git, no `.oak`.
