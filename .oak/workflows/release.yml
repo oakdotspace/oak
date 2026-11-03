@@ -1,8 +1,10 @@
 # Build, sign, and publish a stable `oak` release on Oak's own macOS release
 # runner: every CLI target, the notarized OakMount app, minisign signatures,
-# the GitHub release, and oak.space staging + promotion. The native-CI
-# counterpart of .github/workflows/release-staging.yml; it replaces
-# release-macos.yml, which built and signed only the darwin pair.
+# the repo's own Oak release (the tag vX.Y.Z on oak/oak, with every asset), and
+# oak.space staging + promotion. The native-CI counterpart of
+# .github/workflows/release-staging.yml, publishing to Oak releases instead of
+# GitHub Releases; it replaces release-macos.yml, which built and signed only
+# the darwin pair.
 #
 # One job on one machine, because an environment workflow has exactly one job
 # and native CI can't hand artifacts between jobs. The steps are phases of
@@ -21,19 +23,21 @@
 #
 # Runner: host-mode, carrying `macos` and `arm64`, bound to `production`.
 # scripts/release-runner-setup.sh installs what it needs (Xcode, rustup,
-# colima + docker, cargo-xwin + llvm, minisign, gh, jq, xcodegen) and
-# registers it; docs/release-on-oak-ci.md is the runbook.
+# colima + docker, cargo-xwin + llvm, minisign, jq, xcodegen) and registers
+# it; the release steps also run the runner's own `oak` CLI.
+# docs/release-on-oak-ci.md is the runbook.
 #
 # Secrets (in the `production` environment, never ordinary CI secrets):
-#   GH_RELEASE_TOKEN             GitHub token: contents read/write on GH_REPO
+#   OAK_RELEASE_API_KEY          oak.space API key with write access to
+#                                OAK_REPO: creates and publishes the release
 #   OAK_ADMIN_API_KEY            oak.space release staging/promote
 #   MINISIGN_SECKEY, MINISIGN_PASSWORD
 #   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_KEYCHAIN_PASSWORD
 #   MACOS_SIGN_IDENTITY          optional cross-check of the derived identity
 #   MACOS_HOST_PROFILE_BASE64, MACOS_EXT_PROFILE_BASE64
 #   MACOS_NOTARY_KEY_BASE64, MACOS_NOTARY_KEY_ID, MACOS_NOTARY_ISSUER_ID
-# Variables (optional): RELEASE_DRY_RUN, RELEASE_VERSION, OAK_URL, GH_REPO,
-# GH_MIRROR_BRANCH, RELEASE_OUTBOX.
+# Variables (optional): RELEASE_DRY_RUN, RELEASE_VERSION, OAK_URL, OAK_REPO,
+# OAK_BIN, RELEASE_OUTBOX.
 #
 # Each secret is mapped into only the step that uses it. The build steps have
 # none, and no secret exists on the machine while cargo runs.
@@ -72,7 +76,7 @@ jobs:
       # built. The other secrets are only checked for presence.
       - name: preflight
         env:
-          GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          OAK_API_KEY: ${{ secrets.OAK_RELEASE_API_KEY }}
           OAK_ADMIN_API_KEY: ${{ secrets.OAK_ADMIN_API_KEY }}
           HAS_MINISIGN_SECKEY: ${{ secrets.MINISIGN_SECKEY != '' }}
           HAS_MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 != '' }}
@@ -138,6 +142,6 @@ jobs:
 
       - name: publish
         env:
-          GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          OAK_API_KEY: ${{ secrets.OAK_RELEASE_API_KEY }}
           OAK_ADMIN_API_KEY: ${{ secrets.OAK_ADMIN_API_KEY }}
         run: bash scripts/release-oak-ci.sh publish

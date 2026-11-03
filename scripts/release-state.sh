@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Shared release promotion-state predicate — the SINGLE definition used by
-# .github/workflows/release-staging.yml (mode detection, stage-step fallback, promote
-# confirmation) and available to operators locally. Sourced, not executed.
+# .github/workflows/release-staging.yml and scripts/release-oak-ci.sh (mode
+# detection, stage-step fallback, promote confirmation) and available to
+# operators locally. Sourced, not executed.
 #
 # Contract (oakspace changeset B2): a stable release is "promoted" only when
 # the /api/releases listing carries EXACTLY the six expected platform rows for
@@ -155,10 +156,12 @@ release_promotion_state() {
   echo promoted
 }
 
-# release_decide_mode GH_STATE PROMO_STATE
+# release_decide_mode CHANNEL_STATE PROMO_STATE
 #
 # The release-mode decision table, factored out of release-staging.yml so it is
-# directly testable. GH_STATE is absent|draft|published (as read from gh);
+# directly testable. CHANNEL_STATE is absent|draft|published: the release
+# page's state (the GitHub release read with gh, or the Oak release read by
+# release_tag_state);
 # PROMO_STATE is promoted|unpromoted (as printed by release_promotion_state —
 # an invalid predicate result never reaches this function; callers fail
 # closed on it first).
@@ -175,10 +178,10 @@ release_decide_mode() {
     published/promoted)
       echo already-published ;;
     published/unpromoted)
-      echo "error: inconsistent state — the GitHub release is PUBLISHED but oak.space reports the version unpromoted; the flip only ever runs after promote, so promotion state was lost or the channels diverged" >&2
+      echo "error: inconsistent state — the release is PUBLISHED but oak.space reports the version unpromoted; the flip only ever runs after promote, so promotion state was lost or the channels diverged" >&2
       return 3 ;;
     absent/promoted)
-      echo "error: inconsistent state — the version is promoted on oak.space but has no GitHub release; the draft is created before promote ever runs" >&2
+      echo "error: inconsistent state — the version is promoted on oak.space but has no release page; the draft is created before promote ever runs" >&2
       return 3 ;;
     *)
       echo "error: unrecognized state combination '$gh/$promo'" >&2
@@ -285,41 +288,44 @@ release_listing_probe() {
   esac
 }
 
-# release_mirror_target OAK_COMMIT TIP_JSON_FILE
+# release_tag_state NAME LIST_JSON_FILE
 #
-# The GitHub commit a release built on Oak CI (scripts/release-oak-ci.sh) must
-# tag: the oak.space mirror's snapshot of exactly OAK_COMMIT. oak.space
-# force-pushes one snapshot commit per mirror sync; its message names the Oak
-# head it snapshots ("snapshot of `main` @ <first 12 hex> (") and carries the
-# Oak-Backup-Snapshot trailer (oakspace server/github_mirror.rs).
-# TIP_JSON_FILE is `gh api repos/<repo>/commits/<branch>` for the mirror
-# branch's tip.
-#   stdout   the tip's 40-hex git SHA, when it snapshots OAK_COMMIT
-#   return 1 — the tip snapshots another commit (mirror behind or ahead), is
-#              not an oak.space snapshot, or the JSON is unusable (reason on
-#              stderr). Fail closed: never tag a commit we can't tie to the
-#              build.
-release_mirror_target() {
-  local oak_commit="$1" tip="$2" sha message short
-  if ! [[ "$oak_commit" =~ ^[0-9a-f]{12,}$ ]]; then
-    echo "error: '$oak_commit' is not a full Oak commit hash" >&2
+# The state of the Oak release (repo tag) NAME, read from a saved
+# `oak release list --json` payload (scripts/release-oak-ci.sh). The listing
+# must come from the server and be read with a writer's key, or a draft would
+# be invisible and read as absent.
+#   stdout "absent" | "draft" | "published"
+#   return 1 — the payload isn't a server listing, carries NAME more than
+#              once or with a non-boolean draft flag, or is truncated without
+#              NAME (it might be on a later page). Fail closed: an unreadable
+#              listing must never read as "absent", which routes to fresh mode.
+release_tag_state() {
+  local name="$1" list="$2" n draft
+  if ! jq -e '(.source == "remote") and (.tags | type == "array")' "$list" >/dev/null 2>&1; then
+    echo "error: not a server \`oak release list --json\` payload — failing closed. Raw payload:" >&2
+    cat "$list" >&2 || true
+    echo >&2
     return 1
   fi
-  sha=$(jq -r '.sha // empty' "$tip" 2>/dev/null) || sha=""
-  message=$(jq -r '.commit.message // empty' "$tip" 2>/dev/null) || message=""
-  if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "error: the mirror tip has no usable git SHA (got '$sha')" >&2
-    return 1
-  fi
-  if ! grep -q '^Oak-Backup-Snapshot: ' <<<"$message"; then
-    echo "error: the mirror tip $sha is not an oak.space snapshot (no Oak-Backup-Snapshot trailer)" >&2
-    return 1
-  fi
-  short="${oak_commit:0:12}"
-  if ! grep -qF "snapshot of \`main\` @ $short (" <<<"$message"; then
-    # shellcheck disable=SC2016 # literal backticks: they're in the message
-    echo "error: the mirror tip $sha snapshots $(grep -o 'snapshot of `main` @ [0-9a-f]*' <<<"$message" | head -1 | awk '{print $NF}'), not Oak commit $short" >&2
-    return 1
-  fi
-  echo "$sha"
+  n=$(jq --arg n "$name" '[.tags[] | select(.name == $n)] | length' "$list")
+  case "$n" in
+    0)
+      if jq -e '.truncated == true' "$list" >/dev/null; then
+        echo "error: the tag listing is truncated and doesn't include $name — failing closed" >&2
+        return 1
+      fi
+      echo absent ;;
+    1)
+      draft=$(jq -r --arg n "$name" '.tags[] | select(.name == $n) | .draft' "$list")
+      case "$draft" in
+        true) echo draft ;;
+        false) echo published ;;
+        *)
+          echo "error: tag $name has draft='$draft' (expected true or false) — failing closed" >&2
+          return 1 ;;
+      esac ;;
+    *)
+      echo "error: the tag listing carries $name $n times — failing closed" >&2
+      return 1 ;;
+  esac
 }

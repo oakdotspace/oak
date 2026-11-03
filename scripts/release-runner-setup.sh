@@ -15,7 +15,9 @@
 #   * checks for full Xcode (the OakMount app needs xcodebuild, not just the
 #     Command Line Tools) and rustup
 #   * brew installs gitea-runner, colima + docker (the Linux build container),
-#     llvm (llvm-lib for cargo-xwin), minisign, gh, jq, xcodegen
+#     llvm (llvm-lib for cargo-xwin), minisign, jq, xcodegen
+#   * checks for the `oak` CLI, which publishes each stable release's Oak
+#     release (install it with `curl -fsSL https://oak.space/install | sh`)
 #   * cargo installs cargo-xwin; adds the darwin and windows-msvc rust targets
 #   * configures colima (COLIMA_CPU/COLIMA_MEMORY/COLIMA_DISK) and starts it at
 #     login (brew services)
@@ -54,7 +56,12 @@ esac
 xcodebuild -checkFirstLaunchStatus || die "finish Xcode's first launch: sudo xcodebuild -runFirstLaunch"
 
 step "Homebrew packages"
-brew install gitea-runner colima docker llvm minisign gh jq xcodegen
+brew install gitea-runner colima docker llvm minisign jq xcodegen
+
+step "oak CLI"
+oak_bin="$(command -v oak || echo "$HOME/.local/bin/oak")"
+[ -x "$oak_bin" ] || die "the oak CLI is required: curl -fsSL $OAK_URL/install | sh (then re-run this script)."
+"$oak_bin" --version
 
 step "Rust"
 command -v rustup >/dev/null || die "rustup is required: https://rustup.rs (then re-run this script)."
@@ -77,7 +84,7 @@ docker info --format 'docker {{.ServerVersion}} on {{.OperatingSystem}} ({{.Arch
 step "gitea-runner config ($RUNNER_DIR)"
 mkdir -p "$RUNNER_DIR/work" "$RUNNER_DIR/logs"
 cd "$RUNNER_DIR"
-runner_path="$(brew --prefix)/bin:$(brew --prefix)/sbin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+runner_path="$(brew --prefix)/bin:$(brew --prefix)/sbin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 [ -f config.yaml ] || gitea-runner --config config.yaml config init
 gitea-runner --config config.yaml config set runner.capacity 1
 gitea-runner --config config.yaml config set runner.timeout 3h

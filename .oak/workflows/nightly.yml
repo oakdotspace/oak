@@ -8,9 +8,9 @@
 # The same phases as release.yml, run by scripts/release-oak-ci.sh with
 # RELEASE_CHANNEL=nightly; its header says what the nightly does differently
 # (the build stamp, the trusted comment clients read the build from, and
-# publishing without GitHub or promotion). When every platform already serves
-# a nightly of this commit, the preflight says so and nothing is built; set
-# the environment variable NIGHTLY_FORCE=true to rebuild anyway.
+# publishing without an Oak release or promotion). When every platform
+# already serves a nightly of this commit, the preflight says so and nothing
+# is built; set the environment variable NIGHTLY_FORCE=true to rebuild anyway.
 #
 # Trigger: a deploy to this repo's `nightly` environment:
 #   oak ci deploy --environment nightly --workflow nightly --yes
@@ -22,7 +22,7 @@
 # and a release never overlap.
 #
 # Secrets (in the `nightly` environment; the same values as `production`'s,
-# without GH_RELEASE_TOKEN):
+# without OAK_RELEASE_API_KEY):
 #   OAK_ADMIN_API_KEY            oak.space release staging
 #   MINISIGN_SECKEY, MINISIGN_PASSWORD
 #   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_KEYCHAIN_PASSWORD

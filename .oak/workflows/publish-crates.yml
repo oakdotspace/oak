@@ -3,7 +3,7 @@
 # publish-crates.yml.
 #
 # This is separate from release.yml, which ships signed binaries to oak.space
-# and GitHub Releases (what `oak upgrade` resolves). This workflow ships the
+# (what `oak upgrade` resolves) and the repo's Oak release. This workflow ships the
 # source crates (`cargo install oakvcs-cli`, and library consumers such as the
 # server depending on `oakvcs-core`). It never writes to the repo: bump
 # [workspace.package].version and the oak-core dependency version in

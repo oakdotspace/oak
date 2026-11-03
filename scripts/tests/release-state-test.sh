@@ -643,39 +643,43 @@ fi
 stop_stub
 rm -f target/releases/stage-attestations.json
 
-# ------------------------------------------------- release_mirror_target
-# The GitHub commit an Oak CI release tags: the mirror's snapshot of exactly
-# the Oak commit being released (oakspace server/github_mirror.rs format).
-OAK_COMMIT=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-GIT_SHA=89abcdef0123456789abcdef0123456789abcdef
-snapshot_msg() { # $1 = Oak short hash named in the message
-  printf 'Release 0.106.0\n\nOak backup: snapshot of `main` @ %s (current state, no history; this branch is force-pushed on every change).\n\nOak-Backup-Snapshot: oakdotspace/oak' "$1"
+# ------------------------------------------------- release_tag_state
+# The Oak release's state, from `oak release list --json` (release-oak-ci.sh).
+# Anything unreadable fails closed instead of reading as "absent".
+tags_json() { # $1 = jq expression for the payload
+  jq -n "$1" > "$TMP/tags.json"
 }
-tip_json() { jq -n --arg sha "$1" --arg msg "$2" '{sha: $sha, commit: {message: $msg}}' > "$TMP/tip.json"; }
-expect_mirror() { # NAME OAK_COMMIT EXPECTED_OUT EXPECTED_RC
+expect_tag() { # NAME EXPECTED_OUT EXPECTED_RC
   local out rc
-  out=$(release_mirror_target "$2" "$TMP/tip.json" 2>"$TMP/err.log"); rc=$?
-  if [ "$rc" -eq "$4" ] && [ "$out" = "$3" ]; then
-    ok "mirror: $1"
+  out=$(release_tag_state "$V" "$TMP/tags.json" 2>"$TMP/err.log"); rc=$?
+  if [ "$rc" -eq "$3" ] && [ "$out" = "$2" ]; then
+    ok "tag: $1"
   else
-    bad "mirror: $1 (rc=$rc out='$out', want rc=$4 out='$3')"; sed 's/^/    /' "$TMP/err.log" >&2
+    bad "tag: $1 (rc=$rc out='$out', want rc=$3 out='$2')"; sed 's/^/    /' "$TMP/err.log" >&2
   fi
 }
-tip_json "$GIT_SHA" "$(snapshot_msg "${OAK_COMMIT:0:12}")"
-expect_mirror "tip snapshots this commit -> its git SHA" "$OAK_COMMIT" "$GIT_SHA" 0
-tip_json "$GIT_SHA" "$(snapshot_msg fedcba987654)"
-expect_mirror "tip snapshots another commit -> refused" "$OAK_COMMIT" "" 1
-tip_json "$GIT_SHA" "$(snapshot_msg "${OAK_COMMIT:0:12}" | sed '/^Oak-Backup-Snapshot/d')"
-expect_mirror "no snapshot trailer (not oak.space's commit) -> refused" "$OAK_COMMIT" "" 1
-tip_json "$GIT_SHA" "Some human commit naming snapshot of \`main\` @ ${OAK_COMMIT:0:12}0 (x)"
-expect_mirror "human commit, no trailer -> refused" "$OAK_COMMIT" "" 1
-tip_json "not-a-sha" "$(snapshot_msg "${OAK_COMMIT:0:12}")"
-expect_mirror "malformed git SHA -> refused" "$OAK_COMMIT" "" 1
-printf 'not json' > "$TMP/tip.json"
-expect_mirror "unparseable tip JSON -> refused" "$OAK_COMMIT" "" 1
-tip_json "$GIT_SHA" "$(snapshot_msg "${OAK_COMMIT:0:12}")"
-expect_mirror "empty Oak commit -> refused" "" "" 1
-expect_mirror "non-hex Oak commit -> refused" "main" "" 1
+tags_json '{source: "remote", tags: [{name: "v0.1.0", draft: false}]}'
+expect_tag "no such tag -> absent" absent 0
+tags_json '{source: "remote", tags: []}'
+expect_tag "empty listing -> absent" absent 0
+tags_json "{source: \"remote\", tags: [{name: \"$V\", draft: true}]}"
+expect_tag "draft tag -> draft" draft 0
+tags_json "{source: \"remote\", tags: [{name: \"$V\", draft: false}]}"
+expect_tag "published tag -> published" published 0
+tags_json "{source: \"remote\", truncated: true, tags: [{name: \"v0.1.0\", draft: false}]}"
+expect_tag "truncated listing without the tag -> refused" "" 1
+tags_json "{source: \"remote\", truncated: true, tags: [{name: \"$V\", draft: false}]}"
+expect_tag "truncated listing with the tag -> published" published 0
+tags_json "{source: \"local\", tags: []}"
+expect_tag "local cache, not the server -> refused" "" 1
+tags_json "{source: \"remote\", tags: [{name: \"$V\", draft: true}, {name: \"$V\", draft: false}]}"
+expect_tag "duplicate tag -> refused" "" 1
+tags_json "{source: \"remote\", tags: [{name: \"$V\", draft: \"no\"}]}"
+expect_tag "non-boolean draft -> refused" "" 1
+tags_json "{source: \"remote\", tags: [{name: \"$V\"}]}"
+expect_tag "missing draft flag -> refused" "" 1
+printf 'not json' > "$TMP/tags.json"
+expect_tag "unparseable listing -> refused" "" 1
 
 echo
 echo "release-state tests: $PASS passed, $FAIL failed"

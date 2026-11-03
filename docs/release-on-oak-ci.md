@@ -13,20 +13,25 @@ One run produces everything a release ships:
 | `OakMount.zip` | `make macos-app`, notarized and stapled |
 | `*.minisig`, `SHA256SUMS` | `make sign-release`, checked against the CLI's `RELEASE_PUBKEY` |
 
-Publishing follows [`release-staging.yml`](../.github/workflows/release-staging.yml)
-exactly: a draft GitHub release, staging on oak.space, byte-level verification
-of both channels, promotion, confirmation, then the draft goes live. It
-supersedes the GitHub workflow, which stays as a fallback; don't run both for
-the same version at once. crates.io publishing
+Publishing has the same order and checks as
+[`release-staging.yml`](../.github/workflows/release-staging.yml), with the
+repo's own Oak release in place of a GitHub release: a draft release `vX.Y.Z`
+on `oak/oak` (tagged at the commit being released, every asset attached),
+staging on oak.space, byte-level verification of both channels, promotion,
+confirmation, then the release is published and its asset list finalized. The
+notes are `docs/release-X.Y.Z.md` when it exists. The release appears at
+`https://oak.space/oak/oak/releases`, and `oak release download vX.Y.Z` fetches
+its assets. The GitHub workflow stays as a fallback; don't run both for the
+same version at once. crates.io publishing
 ([`.oak/workflows/publish-crates.yml`](../.oak/workflows/publish-crates.yml))
 and the nightly channel (below) run on the same Mac.
 
-`oak upgrade`, its daily update check and `install.sh` all read oak.space. The
-GitHub release is only for clients up to 0.106.0, which still read GitHub's
-`/releases/latest`, and for the README's manual-download links. Keep publishing
-it until those clients have upgraded. The same goes for the GitHub canary
-build (`canary.yml`): newer clients' `oak upgrade --canary` installs the
-current nightly from oak.space instead.
+`oak upgrade`, its daily update check and `install.sh` all read oak.space.
+This workflow no longer publishes GitHub releases. Clients up to 0.106.0 read
+GitHub's `/releases/latest`, so they stop seeing new versions: they stay on
+the last GitHub release until they reinstall with `install.sh`. The GitHub
+canary build (`canary.yml`) is in the same position: newer clients'
+`oak upgrade --canary` installs the current nightly from oak.space instead.
 
 ## Nightly builds
 
@@ -39,7 +44,7 @@ the release key under the trusted comment
 `oak-nightly version=vX.Y.Z build=<id> commit=<Oak commit>`. It stages them on
 oak.space as the release version `nightly`, replacing the previous night's,
 and never promotes it, so `/api/releases/latest`, `install.sh` and stable
-`oak upgrade` never see it. Nothing touches GitHub.
+`oak upgrade` never see it. It creates no Oak release.
 
 Users opt in with `oak upgrade --channel nightly`. The client fetches
 `/api/releases/nightly/<platform>/minisig`, reads the version and build from
@@ -71,8 +76,10 @@ OAK_RUNNER_TOKEN=<token> scripts/release-runner-setup.sh
 
 The token comes from oak.space → the `oak` org's **Settings → Runners**. The
 script installs the toolchain (gitea-runner, colima + docker, llvm,
-cargo-xwin, minisign, gh, jq, xcodegen, the darwin and windows-msvc rust
-targets), registers a host-mode runner labeled `macos` + `arm64`, starts it
+cargo-xwin, minisign, jq, xcodegen, the darwin and windows-msvc rust
+targets), checks for the `oak` CLI (install it first with
+`curl -fsSL https://oak.space/install | sh`; the release steps use it to
+publish the Oak release), registers a host-mode runner labeled `macos` + `arm64`, starts it
 from a LaunchAgent at login, and prints its uuid. Keep the Mac awake on power:
 a sleeping runner is offline, and a deploy can't be approved without an
 online runner.
@@ -92,11 +99,12 @@ owner or admin):
 - **Workflow pins:** if `release-macos.yml` is pinned, replace the pin with
   `.oak/workflows/release.yml`, and pin `.oak/workflows/publish-crates.yml`
   too (re-pin after every change to either file).
-- **Secrets**, the same values as the GitHub repo's release secrets:
+- **Secrets**, the same values as the GitHub repo's release secrets, plus
+  `OAK_RELEASE_API_KEY`:
 
   | Secret | Value |
   |---|---|
-  | `GH_RELEASE_TOKEN` | Fine-grained GitHub token for `oakdotspace/oak`: Contents read and write |
+  | `OAK_RELEASE_API_KEY` | oak.space API key with `write` scope whose account (a service account is best) can write `oak/oak`; it creates, publishes and finalizes the release |
   | `OAK_ADMIN_API_KEY` | oak.space admin key (release staging/promote) |
   | `MINISIGN_SECKEY`, `MINISIGN_PASSWORD` | The release minisign key file's contents and passphrase |
   | `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD` | `base64 -i cert.p12`, and its export password |
@@ -107,8 +115,8 @@ owner or admin):
   | `CARGO_REGISTRY_TOKEN` | crates.io API token (crates.io → Account Settings → API Tokens) with `publish-update` on `oakvcs-core` and `oakvcs-cli` |
 
 - **Variables** (all optional): `RELEASE_DRY_RUN=true` to build and sign
-  without publishing; `GH_MIRROR_BRANCH` if the mirror isn't the GitHub repo's
-  default branch; `OAK_URL`, `GH_REPO`, `RELEASE_OUTBOX`; `CRATES_DRY_RUN=true`
+  without publishing; `OAK_URL`, `OAK_REPO` (default `oak/oak`), `OAK_BIN`
+  (the `oak` CLI, default the one on `PATH`), `RELEASE_OUTBOX`; `CRATES_DRY_RUN=true`
   to verify and package the crates without uploading them.
 
 None of these may also be an ordinary CI secret: those reach every workflow
@@ -123,7 +131,7 @@ In the same place, create `nightly`:
   `oak` is logged in as (step 4 deploys as that account).
 - **Runners:** bind the same runner uuid. A runner can serve several
   environments; it still runs one job at a time.
-- **Secrets:** the same values as `production`, except `GH_RELEASE_TOKEN`,
+- **Secrets:** the same values as `production`, except `OAK_RELEASE_API_KEY`,
   which the nightly doesn't use: `OAK_ADMIN_API_KEY`, `MINISIGN_SECKEY`,
   `MINISIGN_PASSWORD`, and every `MACOS_*` secret.
 - **Variables** (optional): `NIGHTLY_FORCE`, `RELEASE_DRY_RUN`, `OAK_URL`.
@@ -144,15 +152,12 @@ daily (`NIGHTLY_HOUR` / `NIGHTLY_MINUTE` change the time) and logs to
 ## Each release
 
 1. **Bump** `[workspace.package].version` in `Cargo.toml`, add the release
-   notes, and merge to `main`.
-2. **Check the GitHub mirror** holds that commit: oak.space syncs it on merge.
-   The tag must point at the mirror's snapshot of the commit being released,
-   and the preflight step fails if the mirror is behind. Use **Sync now** in
-   the repo's GitHub settings on oak.space if it is.
-3. **Optionally rehearse:** set `RELEASE_DRY_RUN=true` on the environment,
+   notes as `docs/release-X.Y.Z.md` (they become the release's notes), and
+   merge to `main`.
+2. **Optionally rehearse:** set `RELEASE_DRY_RUN=true` on the environment,
    deploy (next step), and check the signed bundle in the runner's outbox
    (`~/oak-runner/releases/<version>/`). Then delete the variable.
-4. **Deploy:**
+3. **Deploy:**
 
    ```sh
    oak ci deploy -e production --wait 150
@@ -162,10 +167,10 @@ daily (`NIGHTLY_HOUR` / `NIGHTLY_MINUTE` change the time) and logs to
    asks for confirmation, and then waits for the run. This needs a CLI built
    from `main` (it isn't in 0.105.0); **Settings → Environments → Deploy**
    does the same from the browser. Follow the run with `oak ci logs <run-id>`.
-5. **Verify distribution:** `curl -fsSL https://oak.space/install | sh` on a
+4. **Verify distribution:** `curl -fsSL https://oak.space/install | sh` on a
    clean machine, `oak upgrade` from the previous version, and
-   `oak --version`.
-6. **Publish the crates:**
+   `oak --version`, and `oak release view vX.Y.Z --repo oak/oak`.
+5. **Publish the crates:**
 
    ```sh
    oak ci deploy -e production --workflow publish-crates --wait 60
@@ -180,16 +185,16 @@ Deploy again. The preflight step reads both channels before building
 anything and picks the mode, using the same table and helpers as
 `release-staging.yml` (`scripts/release-state.sh`):
 
-| GitHub | oak.space | Mode |
+| Oak release | oak.space | Mode |
 |---|---|---|
-| no release, or draft | unpromoted | **fresh**: build, sign, publish (a draft is replaced) |
+| no release, or draft | unpromoted | **fresh**: build, sign, publish (a draft is deleted and recreated) |
 | draft | promoted | **resume**: no rebuild; verify the draft against oak.space, then publish it |
-| published | any | **already published**: verify both channels and re-mark it latest |
+| published | any | **already published**: verify both channels, and finalize the release if it isn't |
 
-A failure before promotion leaves GitHub with an invisible draft and oak.space
-with an unpromoted staging release. Nothing is public, and a fresh run
-replaces both. After promotion only the GitHub flip remains, and the resume
-mode finishes it.
+A failure before promotion leaves `oak/oak` with a draft release (visible
+only to the repo's writers) and oak.space with an unpromoted staging release.
+Nothing is public, and a fresh run replaces both. After promotion only
+publishing the release remains, and the resume mode finishes it.
 
 The signing keychain and provisioning profiles are removed in an always-run
 step. A job killed outright can leave its keychain behind; the next run's

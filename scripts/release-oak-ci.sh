@@ -13,12 +13,13 @@
 #   windows  cross-compiled with cargo-xwin (make build-release-windows-xwin)
 #   app      the OakMount app: xcodebuild, signed, notarized, stapled
 #
-# Publishing ports .github/workflows/release-staging.yml: the same mode
-# table, the same fail-closed order (GitHub draft -> stage on oak.space ->
-# byte-verify both channels -> promote -> confirm -> flip the draft live), and
-# the same helpers in scripts/release-state.sh. The GitHub tag targets the
-# mirror's snapshot of the Oak commit being released; GitHub writes use
-# GH_RELEASE_TOKEN, since the job's own token is Oak's.
+# Publishing has the mode table and fail-closed order of
+# .github/workflows/release-staging.yml, with the repo's own Oak release
+# (`oak release`, the tag vX.Y.Z on oak/oak) in place of a GitHub release:
+# draft release -> stage on oak.space -> byte-verify both channels -> promote
+# -> confirm -> publish and finalize the release. The tag points at the Oak
+# commit being released. Release writes use OAK_API_KEY (an API key with write
+# access to the repo), since the job's own task token can't write tags.
 #
 # Key hygiene on a persistent host (from release-macos.yml, which this
 # replaces): every cargo build runs first, with no secret anywhere on the
@@ -29,8 +30,8 @@
 #
 # Usage: scripts/release-oak-ci.sh <phase>
 #   prepare          toolchain + targets; prints KEY=VALUE lines for $GITHUB_ENV
-#   preflight        tools, secrets, version, server capability, release mode,
-#                    GitHub mirror commit (state in target/release-ci/)
+#   preflight        tools, secrets, version, server capability, release mode
+#                    (state in target/release-ci/)
 #   build-macos      darwin-arm64 + darwin-x86_64, ad-hoc signed
 #   build-linux      linux-x86_64 + linux-arm64 (container)
 #   build-windows    windows-x86_64 (cargo-xwin)
@@ -57,10 +58,10 @@
 #     how `oak upgrade --channel nightly` learns what's published without
 #     downloading a binary (cli/src/commands/update_channel.rs).
 #   * Publishing stages everything on oak.space as the fixed version
-#     `nightly`, replacing last night's, and never promotes it: no GitHub, no
-#     outbox, and /api/releases/latest never moves. The preflight skips the
-#     build when every platform already serves this commit (NIGHTLY_FORCE=true
-#     rebuilds anyway).
+#     `nightly`, replacing last night's, and never promotes it: no Oak
+#     release, no outbox, and /api/releases/latest never moves. The
+#     preflight skips the build when every platform already serves this
+#     commit (NIGHTLY_FORCE=true rebuilds anyway).
 #
 # Publishing happens only for a deploy of `main` with RELEASE_DRY_RUN unset.
 # Anything else (a dry run, a deploy from another branch the environment
@@ -69,9 +70,9 @@
 #
 # Environment: OAK_CI_* (injected by Oak CI), RELEASE_CHANNEL (stable, the
 # default, or nightly), NIGHTLY_FORCE, RELEASE_DRY_RUN,
-# RELEASE_VERSION (optional vX.Y.Z check), OAK_URL, GH_REPO, GH_MIRROR_BRANCH,
+# RELEASE_VERSION (optional vX.Y.Z check), OAK_URL, OAK_REPO, OAK_BIN,
 # RELEASE_OUTBOX, SIGNING_KEYCHAIN (from prepare), and per-step secrets:
-# GH_TOKEN, OAK_ADMIN_API_KEY, MINISIGN_SECKEY, MINISIGN_PASSWORD,
+# OAK_API_KEY, OAK_ADMIN_API_KEY, MINISIGN_SECKEY, MINISIGN_PASSWORD,
 # MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_KEYCHAIN_PASSWORD,
 # MACOS_SIGN_IDENTITY, MACOS_HOST_PROFILE_BASE64, MACOS_EXT_PROFILE_BASE64,
 # MACOS_NOTARY_KEY_BASE64, MACOS_NOTARY_KEY_ID, MACOS_NOTARY_ISSUER_ID.
@@ -81,8 +82,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 STATE_DIR="$PWD/target/release-ci"
 OAK_URL="${OAK_URL:-https://oak.space}"
-GH_REPO="${GH_REPO:-oakdotspace/oak}"
-export GH_REPO
+# The repo whose Oak release (tag) each stable version publishes, and the
+# `oak` CLI that writes it: the runner's own install, not this run's build.
+OAK_REPO="${OAK_REPO:-oak/oak}"
+OAK_BIN="${OAK_BIN:-$(command -v oak || echo "$HOME/.local/bin/oak")}"
 APP="macos/OakFS/build/Build/Products/Release/Oak Mount.app"
 # Profiles are installed under Xcode's own name for them, <UUID>.provisionprofile.
 # A running Xcode signed into the team syncs these directories and deleted
@@ -217,29 +220,22 @@ fetch_release_listing() {
   fi
 }
 
-# Prints absent | draft | published. A gh/API error is never read as
-# "absent" (that would route a live release into fresh mode).
-github_release_state() {
-  local version="$1" out rc is_draft
-  set +e
-  out=$(gh release view "$version" --json isDraft 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -ne 0 ]; then
-    if grep -qi "release not found" <<<"$out"; then
-      echo absent
-      return 0
-    fi
-    echo "gh release view '$version' failed for a reason other than 'release not found'. Raw output:" >&2
-    printf '%s\n' "$out" >&2
+# `oak release ...` against the release repo on $OAK_URL, authenticated with
+# OAK_API_KEY from the step's environment.
+oak_release() {
+  "$OAK_BIN" release "$@" --repo "$OAK_REPO" --remote "$OAK_URL"
+}
+
+# Prints absent | draft | published for the Oak release $1. A CLI or API
+# error is never read as "absent" (that would route a live release into
+# fresh mode).
+oak_release_state() {
+  local version="$1" out="$STATE_DIR/tags-$1.json"
+  oak_release list --limit 1000 --json > "$out" || {
+    echo "oak release list failed (details above)." >&2
     return 1
-  fi
-  is_draft=$(jq -r '.isDraft' <<<"$out") || { printf 'unparseable gh output:\n%s\n' "$out" >&2; return 1; }
-  case "$is_draft" in
-    true) echo draft ;;
-    false) echo published ;;
-    *) printf 'unexpected isDraft %s\n' "$is_draft" >&2; return 1 ;;
-  esac
+  }
+  release_tag_state "$version" "$out"
 }
 
 # ---------------------------------------------------------------------------
@@ -265,10 +261,10 @@ phase_preflight() {
   # Everything the later phases call, checked before a long build.
   local missing="" tool tools
   tools="cargo rustup make jq curl shasum minisign docker cargo-xwin xcodegen xcodebuild codesign security ditto lipo xcrun file"
-  is_nightly || tools="$tools gh"
   for tool in $tools; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
   done
+  is_nightly || [ -x "$OAK_BIN" ] || missing="$missing oak"
   if ! command -v brew >/dev/null 2>&1 || [ ! -x "$(brew --prefix llvm 2>/dev/null)/bin/llvm-lib" ]; then
     missing="$missing llvm(brew)"
   fi
@@ -298,7 +294,7 @@ phase_preflight() {
   # MINISIGN_PASSWORD is optional: an unencrypted key legitimately has none.
   local name
   missing=""
-  [ -n "${GH_TOKEN:-}" ] || missing="$missing GH_RELEASE_TOKEN"
+  [ -n "${OAK_API_KEY:-}" ] || missing="$missing OAK_RELEASE_API_KEY"
   [ -n "${OAK_ADMIN_API_KEY:-}" ] || missing="$missing OAK_ADMIN_API_KEY"
   for name in MINISIGN_SECKEY MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_KEYCHAIN_PASSWORD \
               MACOS_HOST_PROFILE_BASE64 MACOS_EXT_PROFILE_BASE64 \
@@ -328,29 +324,25 @@ phase_preflight() {
   esac
   echo "$OAK_URL can stage and promote releases."
 
+  # The release tag points at exactly the Oak commit this run builds. The
+  # server takes only a full hash, and only a commit on main.
+  [[ "${OAK_CI_COMMIT:-}" =~ ^[0-9a-f]{64}$ ]] \
+    || die "OAK_CI_COMMIT is '${OAK_CI_COMMIT:-unset}', not a full Oak commit hash; is this running under Oak CI?"
+  state_put tag_commit "$OAK_CI_COMMIT"
+  echo "Release tag: $version on $OAK_REPO at ${OAK_CI_COMMIT:0:12} ($("$OAK_BIN" --version))"
+
   # Release mode from the observed state of both channels, before any build.
-  local gh_state promo_state mode
-  gh_state=$(github_release_state "$version") || die "can't read the GitHub release state (details above)."
+  local tag_state promo_state mode
+  tag_state=$(oak_release_state "$version") \
+    || die "can't read $OAK_REPO's releases on $OAK_URL (details above). Check OAK_RELEASE_API_KEY has write access to $OAK_REPO and releases are enabled for it."
   fetch_release_listing "$STATE_DIR/mode-releases.json" || die "can't read $OAK_URL's release listing."
   promo_state=$(release_promotion_state "$version" "$STATE_DIR/mode-releases.json") \
     || die "$version's promotion state on $OAK_URL is invalid or ambiguous (details above). Operator action required."
-  echo "Observed state: GitHub=$gh_state oak.space=$promo_state"
-  mode=$(release_decide_mode "$gh_state" "$promo_state") \
+  echo "Observed state: release=$tag_state oak.space=$promo_state"
+  mode=$(release_decide_mode "$tag_state" "$promo_state") \
     || die "inconsistent release state for $version (details above). Operator action required; don't deploy again until it's resolved."
   state_put mode "$mode"
   echo "Release mode: $mode"
-
-  # The GitHub tag must point at the mirror's snapshot of exactly this Oak
-  # commit. oak.space force-pushes one snapshot commit per sync and names the
-  # Oak head in its message (oakspace server/github_mirror.rs).
-  local branch target
-  [ -n "${OAK_CI_COMMIT:-}" ] || die "OAK_CI_COMMIT is not set; is this running under Oak CI?"
-  branch="${GH_MIRROR_BRANCH:-$(gh api "repos/$GH_REPO" --jq .default_branch)}"
-  gh api "repos/$GH_REPO/commits/$branch" > "$STATE_DIR/mirror-tip.json" || die "can't read $GH_REPO@$branch."
-  target=$(release_mirror_target "$OAK_CI_COMMIT" "$STATE_DIR/mirror-tip.json") \
-    || die "the GitHub mirror ($GH_REPO@$branch) doesn't hold this commit (details above). Sync the mirror from the repo's GitHub settings on oak.space, then deploy again."
-  state_put gh_target "$target"
-  echo "GitHub target: $target ($GH_REPO@$branch, the snapshot of ${OAK_CI_COMMIT:0:12})"
 }
 
 # The nightly half of the preflight: the build id, the secrets a published
@@ -721,23 +713,35 @@ phase_publish() {
   fi
   # shellcheck source=scripts/release-state.sh
   source scripts/release-state.sh
-  local version mode gh_target
+  local version mode
   version="$(state_get version)"
   mode="$(state_get mode)"
-  gh_target="$(state_get gh_target)"
   echo "Publishing $version (mode: $mode)"
 
   if [ "$mode" = "fresh" ]; then
-    publish_draft "$version" "$gh_target"
+    publish_draft "$version" "$(state_get tag_commit)"
     publish_stage "$version"
   fi
   publish_verify "$version" "$mode"
   publish_promote "$version" "$mode"
-  # The single moment $version becomes visible to `oak upgrade` (GitHub
-  # /releases/latest). On an already-published release this is a no-op that
-  # re-asserts --latest; a live release is never demoted.
-  gh release edit "$version" --draft=false --latest
-  echo "Published $version on $GH_REPO and $OAK_URL."
+  publish_release "$version"
+  echo "Published $version on $OAK_URL ($OAK_URL/$OAK_REPO/releases/tag/$version)."
+}
+
+# Publish the draft and freeze its asset list. Promotion already made the
+# version what `oak upgrade` installs; this makes the release page public.
+# Both flags are one-way, so an already-published, finalized release is left
+# as it is, and a live release is never demoted.
+publish_release() {
+  local version="$1" out="$STATE_DIR/release-final.json" args=()
+  oak_release view "$version" --json > "$out" || die "can't read release $version (details above)."
+  [ "$(jq -r '.tag.draft' "$out")" = true ] && args+=(--publish)
+  [ "$(jq -r '.tag.finalized' "$out")" = true ] || args+=(--finalize)
+  if [ "${#args[@]}" -gt 0 ]; then
+    oak_release edit "$version" "${args[@]}" --json > "$out" || die "can't publish release $version (details above)."
+  fi
+  jq -e '.tag.draft == false and .tag.finalized == true' "$out" >/dev/null \
+    || die "release $version is still a draft or not finalized after publishing: $(jq -c '.tag | {draft, finalized}' "$out")"
 }
 
 # Stage this run's build as oak.space's `nightly` version, which replaces
@@ -776,37 +780,36 @@ publish_nightly() {
   echo "Published nightly $build on $OAK_URL (version '$NIGHTLY_VERSION'; never promoted)."
 }
 
-# Create the GitHub release as an invisible DRAFT (or re-clobber an
-# unpromoted draft). Requires every asset, including the notarized app.
+# Create the Oak release as an invisible DRAFT tag on commit $2, with every
+# asset. A draft left by an earlier run is deleted and recreated: its tag
+# can't be repointed and its assets can't be replaced in place, and a draft
+# is visible only to the repo's writers, so nothing public changes. Requires
+# every asset, including the notarized app.
 publish_draft() {
-  local version="$1" target="$2" f
+  local version="$1" commit="$2" f state notes="$STATE_DIR/release-notes.md"
   for f in "${EXPECTED[@]}"; do
     [ -f "target/releases/$f" ] || die "target/releases/$f is missing; a stable release ships all ${#EXPECTED[@]} assets."
   done
   state_is app_notarized true || die "OakMount.zip wasn't notarized in this run."
-  local notes="**Full Changelog**: https://oak.space/oak/oak" out rc
-  set +e
-  out=$(gh release view "$version" --json isDraft,targetCommitish 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -ne 0 ]; then
-    grep -qi "release not found" <<<"$out" || { printf 'gh release view failed:\n%s\n' "$out" >&2; exit 1; }
-    (cd target/releases && gh release create "$version" --title "$version" --target "$target" --draft --notes "$notes" "${EXPECTED[@]}")
+  state=$(oak_release_state "$version") || die "can't read release $version (details above)."
+  case "$state" in
+    absent) ;;
+    draft)
+      echo "Deleting the draft release $version an earlier run left."
+      oak_release delete "$version" --json >/dev/null || die "can't delete the draft release $version (details above)."
+      ;;
+    *) die "release $version is already $state; fresh mode never changes a live release (published mid-run?). Deploy again so preflight picks the right mode." ;;
+  esac
+  # The version's release notes when docs/ has them, else a pointer to the repo.
+  if [ -f "docs/release-${version#v}.md" ]; then
+    cp "docs/release-${version#v}.md" "$notes"
   else
-    local is_draft draft_target action
-    is_draft=$(jq -r '.isDraft' <<<"$out")
-    draft_target=$(jq -r '.targetCommitish' <<<"$out")
-    # Never demote a published release; never publish this build under a tag
-    # that points at another commit.
-    action=$(release_draft_action "$is_draft" "$draft_target" "$target") \
-      || die "release $version can't be changed in fresh mode (details above; published mid-run?). Deploy again so preflight picks the right mode."
-    if [ "$action" = "retarget-then-clobber" ]; then
-      echo "The existing draft targets $draft_target; retargeting it to $target."
-      gh release edit "$version" --target "$target"
-    fi
-    (cd target/releases && gh release upload "$version" "${EXPECTED[@]}" --clobber)
+    printf '**Full Changelog**: %s/%s\n' "$OAK_URL" "$OAK_REPO" > "$notes"
   fi
-  echo "Draft release $version is on $GH_REPO (invisible until the final step)."
+  (cd target/releases && oak_release create "$version" --draft --commit "$commit" --title "$version" \
+    --notes-file "$notes" "${EXPECTED[@]}" --json) > "$STATE_DIR/release-draft.json" \
+    || die "can't create the draft release $version (details above)."
+  echo "Draft release $version is on $OAK_REPO (invisible until the final step)."
 }
 
 # Stage on oak.space (content-addressed, unpromoted, not selectable yet).
@@ -833,37 +836,39 @@ publish_stage() {
 # compares everything to this run's build and writes the promote payload;
 # resume/published modes check that the two channels agree.
 publish_verify() {
-  local version="$1" mode="$2" gh_dir="$STATE_DIR/gh-verify" dl="$STATE_DIR/oakspace-verify"
+  local version="$1" mode="$2" rel_dir="$STATE_DIR/release-verify" dl="$STATE_DIR/oakspace-verify"
   local published expected asset platform file want got served url
-  rm -rf "$gh_dir" "$dl"
-  mkdir -p "$gh_dir" "$dl"
+  rm -rf "$rel_dir" "$dl"
+  mkdir -p "$rel_dir" "$dl"
 
-  published=$(gh release view "$version" --json assets --jq '.assets[].name' | sort)
+  oak_release view "$version" --json > "$STATE_DIR/release-view.json" || die "can't read release $version (details above)."
+  published=$(jq -r '.tag.assets[].name' "$STATE_DIR/release-view.json" | sort)
   expected=$(printf '%s\n' "${EXPECTED[@]}" | sort)
   if [ "$published" != "$expected" ]; then
     diff <(printf '%s\n' "$expected") <(printf '%s\n' "$published") || true
-    die "GitHub release $version's assets don't exactly match the expected set (diff above: expected vs actual)."
+    die "release $version's assets don't exactly match the expected set (diff above: expected vs actual)."
   fi
-  gh release download "$version" --dir "$gh_dir" --pattern '*'
+  # `oak release download` checks each file against its content hash.
+  oak_release download "$version" --dir "$rel_dir" --json > /dev/null || die "can't download release $version's assets (details above)."
   for asset in "${EXPECTED[@]}"; do
-    [ -f "$gh_dir/$asset" ] || die "GitHub asset $asset failed to download."
+    [ -f "$rel_dir/$asset" ] || die "release asset $asset failed to download."
   done
   for asset in "${SUMMED[@]}"; do
-    grep -qE " \*?$asset\$" "$gh_dir/SHA256SUMS" || die "SHA256SUMS doesn't list $asset."
+    grep -qE " \*?$asset\$" "$rel_dir/SHA256SUMS" || die "SHA256SUMS doesn't list $asset."
   done
-  (cd "$gh_dir" && shasum -a 256 -c SHA256SUMS) || die "SHA256SUMS doesn't match the GitHub assets."
+  (cd "$rel_dir" && shasum -a 256 -c SHA256SUMS) || die "SHA256SUMS doesn't match the release assets."
 
   if [ "$mode" = "fresh" ]; then
     for asset in "${EXPECTED[@]}"; do
-      cmp -s "target/releases/$asset" "$gh_dir/$asset" || die "GitHub asset $asset doesn't byte-match this run's build."
+      cmp -s "target/releases/$asset" "$rel_dir/$asset" || die "release asset $asset doesn't byte-match this run's build."
     done
-    echo "GitHub: all ${#EXPECTED[@]} assets byte-identical to this run's build."
+    echo "Release: all ${#EXPECTED[@]} assets byte-identical to this run's build."
   fi
 
   # oak.space, per platform: the binary, the /sha256 install.sh reads, and
   # the minisig. The reference is this run's build in fresh mode, otherwise
-  # the GitHub assets.
-  local ref_dir="$gh_dir" payload='{"platforms":{}}' minisig_sha
+  # the release's assets.
+  local ref_dir="$rel_dir" payload='{"platforms":{}}' minisig_sha
   [ "$mode" = "fresh" ] && ref_dir="target/releases"
   for platform in "${PLATFORMS[@]}"; do
     file="$ref_dir/$(platform_file "$platform")"

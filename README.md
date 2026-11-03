@@ -61,8 +61,8 @@ stable and identify themselves in `oak --version`
 (`0.106.0 (nightly 20261027.b8d19ad7)`).
 
 Linux ARM64 binaries are published too, but the installer doesn't select them
-yet; grab `oak-linux-arm64` from the [latest GitHub
-release](https://github.com/oakdotspace/oak/releases/latest) for now.
+yet; grab `oak-linux-arm64` from the [latest
+release](https://oak.space/oak/oak/releases) for now.
 
 ### Windows (x86_64)
 
@@ -75,8 +75,8 @@ irm https://oak.space/install.ps1 | iex
 
 It installs `oak.exe` to `%USERPROFILE%\.local\bin` and adds that directory to
 your user `PATH`. You can also grab the prebuilt `oak-windows-x86_64.exe` from
-the [latest GitHub
-release](https://github.com/oakdotspace/oak/releases/latest) (rename it to
+the [latest
+release](https://oak.space/oak/oak/releases) (rename it to
 `oak.exe` and put it on your `PATH`), or build from crates.io with
 `cargo install oakvcs-cli`. `oak upgrade` then updates it in place.
 
