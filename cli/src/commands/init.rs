@@ -253,7 +253,8 @@ oak finish --desc-file <file> --json  # describe, checkpoint, publish; stops wat
 tells you (through the Claude Code hooks in `.claude/settings.json`) when main
 was merged in and which files changed. If it reports a **CONFLICT**, resolve it
 immediately: `oak conflict status`, edit the files, `oak pull --continue`.
-Turn it off with `oak config set watch.enabled false` (`--global` for every
+Agents without those hooks should check `oak watch status --json` between
+steps instead. Turn it off with `oak config set watch.enabled false` (`--global` for every
 repo).
 
 ## Key commands

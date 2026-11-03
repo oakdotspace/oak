@@ -338,6 +338,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         description: "Seconds between oak watch's main checks when the server has no event stream (default 30).",
     },
     EnvVar {
+        read_by: "oak",
+        name: "OAK_WATCH_IDLE_SECS",
+        category: "agent_sync",
+        policy: ValuePolicy::Shown,
+        description: "Seconds without agent activity before oak watch stops itself (default 14400; 0 disables).",
+    },
+    EnvVar {
         read_by: "dependency",
         name: "HOME",
         category: "paths",

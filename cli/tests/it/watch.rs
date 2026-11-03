@@ -991,6 +991,106 @@ async fn hook_session_end_stops_watch_silently() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_end_leaves_watch_running_for_another_session() {
+    let h = Harness::start().await;
+    h.seeded_main(&[("a.txt", "one\n")]);
+    let (agent, _branch) = h.task("agent", "Two sessions");
+    let _stop = StopWatch(&h, agent.clone());
+    h.ok(&agent, &["watch", "start", "--json"]);
+    wait_until_looping(&agent).await;
+
+    let session = |id: &str| serde_json::json!({ "session_id": id }).to_string();
+    h.hook_from(&agent, "UserPromptSubmit", &session("one"));
+    h.hook_from(&agent, "UserPromptSubmit", &session("two"));
+
+    assert!(h.hook_from(&agent, "SessionEnd", &session("one")).is_none());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(h.watch_status(&agent)["running"], true);
+
+    assert!(h.hook_from(&agent, "SessionEnd", &session("two")).is_none());
+    wait_for("the last SessionEnd to stop watch", || {
+        h.watch_status(&agent)["running"] == false
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_stops_when_idle_and_the_next_hook_revives_it() {
+    let h = Harness::start().await;
+    h.seeded_main(&[("a.txt", "one\n")]);
+    let (agent, _branch) = h.task("agent", "Idle task");
+    let _stop = StopWatch(&h, agent.clone());
+    let start = h.oak_env(
+        &agent,
+        &["watch", "start", "--json"],
+        None,
+        &[("OAK_WATCH_IDLE_SECS", "3")],
+    );
+    assert!(start.status.success());
+    wait_until_looping(&agent).await;
+
+    // A session's hooks keep it alive past the timeout.
+    let input = serde_json::json!({ "session_id": "alive" }).to_string();
+    for _ in 0..10 {
+        h.hook_from(&agent, "PostToolUse", &input);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(h.watch_status(&agent)["running"], true);
+
+    wait_for("the idle exit", || {
+        h.watch_status(&agent)["running"] == false
+    })
+    .await;
+    let status = h.watch_status(&agent);
+    assert_eq!(status["stop_reason"], "idle_timeout", "{status}");
+    let state = h.json(&agent, &["agent", "state", "--json"]);
+    assert_eq!(state["watch"]["stop_reason"], "idle_timeout", "{state}");
+
+    let notice = h.hook_from(&agent, "UserPromptSubmit", &input).unwrap();
+    assert!(
+        context(&notice, "UserPromptSubmit").contains("without agent activity"),
+        "{notice}"
+    );
+    wait_for("the hook to revive watch", || {
+        h.watch_status(&agent)["running"] == true
+    })
+    .await;
+    wait_until_looping(&agent).await;
+
+    // An explicit stop is not an idle stop: hooks leave it alone.
+    h.ok(&agent, &["watch", "stop"]);
+    h.hook_from(&agent, "UserPromptSubmit", &input);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(h.watch_status(&agent)["running"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_finish_keeps_watch_and_a_real_finish_stops_it() {
+    let h = Harness::start().await;
+    h.seeded_main(&[("a.txt", "one\n")]);
+    let (agent, _branch) = h.task("agent", "Finish task");
+    let _stop = StopWatch(&h, agent.clone());
+    h.ok(&agent, &["watch", "start", "--json"]);
+    wait_until_looping(&agent).await;
+
+    let sync_head = agent.join(".oak/SYNC_HEAD");
+    std::fs::write(&sync_head, "x").unwrap();
+    let (code, output) = h.fails(&agent, &["finish", "--desc", "done", "--json"], &[]);
+    assert_ne!(code, Some(0), "{output}");
+    wait_for("watch to resume after the refusal", || {
+        h.watch_status(&agent)["running"] == true
+    })
+    .await;
+    wait_until_looping(&agent).await;
+    let state = h.json(&agent, &["agent", "state", "--json", "--compact"]);
+    assert_eq!(state["watch"]["running"], true, "{state}");
+
+    std::fs::remove_file(&sync_head).unwrap();
+    h.ok(&agent, &["finish", "--desc", "done", "--json"]);
+    assert_eq!(h.watch_status(&agent)["running"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hook_is_silent_for_unknown_events_and_outside_checkouts() {
     let h = Harness::start().await;
     let repo = h.root.join("repo");

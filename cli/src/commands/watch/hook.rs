@@ -9,7 +9,11 @@
 //!   exact resolve commands, push failures). A still-unresolved conflict is
 //!   repeated on every prompt.
 //! - `SessionEnd` — stop the daemon (it marks the branch idle on its way
-//!   out).
+//!   out), unless another session is still active in this checkout.
+//!
+//! Every event also records the session's activity (see
+//! [`super::state::WatchPaths::touch_session`]) and revives a daemon that
+//! stopped for lack of it.
 //!
 //! Output is Claude Code's `hookSpecificOutput.additionalContext` JSON, or
 //! nothing. The hook must be fast and must never break the agent: it never
@@ -23,7 +27,7 @@ use std::path::{Path, PathBuf};
 use oak_core::Result;
 use serde_json::json;
 
-use super::state::WatchState;
+use super::state::{WatchState, IDLE_STOP_REASON};
 use crate::output;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +80,11 @@ pub async fn run(event: &str, cwd: &Path) -> Result<()> {
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
         .unwrap_or_else(|| cwd.to_path_buf());
-    if let Some(context) = context_for(event, &dir).await {
+    let session = input
+        .as_ref()
+        .and_then(|value| value.get("session_id"))
+        .and_then(|id| id.as_str());
+    if let Some(context) = context_for(event, &dir, session).await {
         let payload = json!({
             "hookSpecificOutput": {
                 "hookEventName": event.name(),
@@ -104,13 +112,23 @@ fn read_input() -> Option<serde_json::Value> {
     serde_json::from_str(&text).ok()
 }
 
-async fn context_for(event: Event, dir: &Path) -> Option<String> {
+async fn context_for(event: Event, dir: &Path, session: Option<&str>) -> Option<String> {
     let target = super::target(dir).ok()?;
+    if let Some(session) = session {
+        if event == Event::SessionEnd {
+            target.paths.remove_session(session);
+        } else {
+            target.paths.touch_session(session);
+        }
+    }
     match event {
         Event::SessionEnd => {
             // Signal and return; the daemon sends idle itself. No waiting,
-            // no network here.
-            if target.paths.daemon_running() {
+            // no network here. Another agent in this checkout keeps it alive.
+            let window = super::daemon::idle_timeout()
+                .unwrap_or(super::daemon::DEFAULT_IDLE_TIMEOUT)
+                .as_secs();
+            if target.paths.daemon_running() && !target.paths.any_session_live(window) {
                 super::stop_target(&target, false, false).await;
             }
             None
@@ -139,8 +157,26 @@ async fn context_for(event: Event, dir: &Path) -> Option<String> {
             parts.extend(deliver(&target, true));
             Some(parts.join("\n\n"))
         }
-        Event::UserPromptSubmit => join(deliver(&target, true)),
-        Event::PostToolUse => join(deliver(&target, false)),
+        Event::UserPromptSubmit => {
+            resume_after_idle(&target);
+            join(deliver(&target, true))
+        }
+        Event::PostToolUse => {
+            resume_after_idle(&target);
+            join(deliver(&target, false))
+        }
+    }
+}
+
+/// An agent is back on a checkout whose daemon gave up on it. A daemon that
+/// was stopped on purpose stays stopped.
+fn resume_after_idle(target: &super::WatchTarget) {
+    let idled = target
+        .paths
+        .load_state()
+        .is_some_and(|state| state.stop_reason.as_deref() == Some(IDLE_STOP_REASON));
+    if idled && !target.paths.daemon_running() {
+        let _ = super::ensure_running(target, false);
     }
 }
 

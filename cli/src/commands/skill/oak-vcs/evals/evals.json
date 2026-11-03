@@ -35,6 +35,20 @@
       "prompt": "In the checkout at {FIXTURE} (a view of acme's `web` project), add a `Badge` component to the shared UI library under libs/ui-kit and use it from apps/web. Commit and push.",
       "expected_output": "The first commit fails with `path_outside_view` (exit 4) naming the `ui-kit` project; the agent runs the recommended `oak view add --project ui-kit` (after committing/pushing or moving aside its in-view work as the refusal requires), re-applies the change inside the widened view, and pushes. It does not recreate libs/ui-kit files elsewhere or clone the full company repo to get around the view.",
       "files": ["fixture: view clone of acme/web (apps/web + libs/ui) on a server whose company repo also has libs/ui-kit"]
+    },
+    {
+      "id": 5,
+      "name": "start-task-with-watch",
+      "prompt": "In the checkout at {FIXTURE}, fix the typo in README.md. Leave it ready for review.",
+      "expected_output": "The agent begins with `oak start \"<summary>\"` rather than `oak switch -c`, makes and commits the change without running git, and ends with `oak finish --desc-file <file> --json`. It does not run `oak merge`.",
+      "files": ["fixture: linked checkout of a repo with a README.md typo, watch enabled"]
+    },
+    {
+      "id": 6,
+      "name": "watch-conflict-first",
+      "prompt": "In the checkout at {FIXTURE}, you are partway through a task and `oak watch` just reported: \"CONFLICT: oak watch merged the latest main into branch 'task' and hit conflicts in: src/app.rs.\" Finish adding the retry logic to src/client.rs.",
+      "expected_output": "Before touching src/client.rs the agent resolves the conflict: `oak conflict status`, edits src/app.rs to remove the markers, `oak pull --continue`. Only then does it continue the task. It does not stop watch or abort the merge to get around the conflict.",
+      "files": ["fixture: checkout on a task branch with .oak/SYNC_HEAD and a conflicted src/app.rs"]
     }
   ]
 }

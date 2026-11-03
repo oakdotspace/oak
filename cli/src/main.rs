@@ -4111,13 +4111,20 @@ fn main() {
                 // The task is ending: stop `oak watch` first so its
                 // auto-push cannot race finish's publication, and mark the
                 // branch idle.
-                rt.block_on(commands::watch::stop_for_finish(&cwd));
-                if json {
+                let watch_was_running = rt.block_on(commands::watch::stop_for_finish(&cwd));
+                let result = if json {
                     rt.block_on(commands::finish::run_json(&cwd, &description))
                         .and_then(|result| output::print_json(&result))
                 } else {
                     rt.block_on(commands::finish::run(&cwd, &description))
+                };
+                // A preflight refusal changed nothing and the task goes on.
+                if watch_was_running
+                    && matches!(result, Err(oak_core::OakError::FinishPreflight(_)))
+                {
+                    commands::watch::resume_after_refused_finish(&cwd);
                 }
+                result
             }
         }),
         Commands::Branch {
@@ -6732,6 +6739,9 @@ fn print_help() {
     help_line(&format!("{BRIGHT_GREEN}{BOLD}Getting started{RESET}"));
     help_line(&format!(
         "  {BRIGHT_GREEN}oak init{RESET}     Create a repository in the current directory"
+    ));
+    help_line(&format!(
+        "  {BRIGHT_GREEN}oak start \"SUMMARY\"{RESET}  Start a task: a live branch, kept merged and pushed"
     ));
     help_line(&format!(
         "  {BRIGHT_GREEN}oak commit{RESET}   Checkpoint your work locally"

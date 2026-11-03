@@ -1348,6 +1348,36 @@ fn agent_state_json_compact_bounds_changes_but_preserves_recall_metadata() {
 }
 
 #[test]
+fn agent_state_json_recommends_start_for_a_branch_with_no_task() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let dir = temp.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "agent-json")
+        .unwrap();
+    repo.set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
+        .unwrap();
+    repo.set_metadata(MetadataKey::ApiKey, "test-token")
+        .unwrap();
+
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+
+    assert_eq!(json["recommended_action"]["kind"], "start", "{json}");
+    assert_eq!(
+        json["recommended_action"]["command"],
+        "oak start \"<summary>\""
+    );
+    assert_eq!(json["recommended_action"]["needs_network"], true);
+    assert_eq!(json["watch"]["running"], false, "{json}");
+
+    // Once the branch is a described task, finishing it is the next step.
+    oak(dir, &["desc", "a task"]);
+    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+    assert_eq!(json["recommended_action"]["kind"], "finish", "{json}");
+}
+
+#[test]
 fn agent_state_json_recommends_finish_first_for_linked_dirty_checkout() {
     let temp = fixture_repo();
     let dir = temp.path();
@@ -1599,15 +1629,12 @@ fn agent_state_json_reports_finish_eligibility() {
     assert_eq!(json["blocking_reason"], Value::Null);
     assert!(json.get("can_finish").is_none());
     assert_eq!(json["finish_eligible"], true);
+    // Eligible, but with no work or description there is no task to finish.
     assert_eq!(
         json["recommended_next_commands"][0],
-        "oak finish --desc-file <file> --json"
+        "oak start \"<summary>\""
     );
-    assert_eq!(json["recommended_action"]["kind"], "finish");
-    assert_eq!(
-        json["recommended_action"]["command"],
-        "oak finish --desc-file <file> --json"
-    );
+    assert_eq!(json["recommended_action"]["kind"], "start");
 }
 
 #[test]

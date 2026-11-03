@@ -470,14 +470,46 @@ pub async fn stop(path: &Path, json: bool) -> Result<()> {
 
 /// `oak finish` ends the task: stop watch (so its auto-push cannot race the
 /// finish publication) and mark the branch idle. Best-effort and silent.
-pub async fn stop_for_finish(path: &Path) {
+/// Returns whether a daemon was running.
+pub async fn stop_for_finish(path: &Path) -> bool {
     if let Ok(target) = target(path) {
         if target.paths.dir.exists() {
             let report = stop_target(&target, true, true).await;
             if report.was_running {
                 output::vlog("finish: stopped oak watch");
             }
+            return report.was_running;
         }
+    }
+    false
+}
+
+/// Undo [`stop_for_finish`] when finish refused before touching anything.
+/// Best-effort and silent, like the stop.
+pub fn resume_after_refused_finish(path: &Path) {
+    if let Ok(target) = target(path) {
+        if ensure_running(&target, false).is_ok() {
+            output::vlog("finish: refused, restarted oak watch");
+        }
+    }
+}
+
+/// What `oak agent state` reports about this checkout's daemon (local reads
+/// only).
+pub(crate) fn agent_summary(oak_dir: &Path) -> crate::output::AgentWatchJson {
+    let paths = WatchPaths::new(oak_dir);
+    let running = paths.daemon_running();
+    let state = paths.load_state().unwrap_or_default();
+    let unseen_notices = state.notices_after(paths.load_cursor()).count();
+    crate::output::AgentWatchJson {
+        running,
+        conflict_paths: state
+            .conflict
+            .filter(|_| oak_dir.join("SYNC_HEAD").exists())
+            .map(|conflict| conflict.paths),
+        last_push_error: state.last_push_error,
+        stop_reason: state.stop_reason.filter(|_| !running),
+        unseen_notices,
     }
 }
 

@@ -13,6 +13,10 @@
 //! - **Push** every 5s when the branch head differs from the last pushed
 //!   head.
 //! - **Heartbeat** `POST .../activity` every 60s (ttl 120s); idle on exit.
+//! - **Idle exit** after 4h (`OAK_WATCH_IDLE_SECS`, 0 to disable) with neither
+//!   a hook from an agent session nor a commit, so an agent that died without
+//!   `SessionEnd` does not leave a branch syncing and Active forever. The hook
+//!   restarts it when an agent comes back.
 //!
 //! It never runs concurrently with the agent's own write commands: before a
 //! checkpoint, pull or push it skips the tick while `.oak/wdlock` is held or
@@ -28,7 +32,7 @@ use oak_core::{BranchStatus, Hash, MetadataKey, OakError, Repository, Result, Sq
 use tokio::sync::mpsc;
 
 use super::sse::{self, StreamSignal};
-use super::state::{unix_now, PendingConflict, WatchPaths, WatchState};
+use super::state::{unix_now, PendingConflict, WatchPaths, WatchState, IDLE_STOP_REASON};
 use crate::commands::config::{self, AgentSyncSettings};
 
 const TICK: Duration = Duration::from_secs(1);
@@ -39,6 +43,8 @@ const HEARTBEAT_TTL_SECS: u64 = 120;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Safety poll while the stream is connected, for missed events.
 const STREAM_POLL_INTERVAL: Duration = Duration::from_secs(300);
+/// How long the daemon outlives the last sign of an agent.
+pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 /// Retry delay when the workdir lock or an operation blocks us.
 const LOCK_RETRY: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -58,6 +64,18 @@ fn poll_interval() -> Duration {
         .unwrap_or(DEFAULT_POLL_INTERVAL)
 }
 
+/// `None` when `OAK_WATCH_IDLE_SECS=0` turned the idle exit off.
+pub(crate) fn idle_timeout() -> Option<Duration> {
+    match std::env::var("OAK_WATCH_IDLE_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+        None => Some(DEFAULT_IDLE_TIMEOUT),
+    }
+}
+
 pub(crate) fn log(message: &str) {
     eprintln!("[{}] {message}", chrono::Utc::now().to_rfc3339());
 }
@@ -75,6 +93,7 @@ enum Exit {
     BranchClosed(String),
     Disabled(&'static str),
     BranchMerged(String),
+    Idle(Duration),
 }
 
 impl Exit {
@@ -86,6 +105,7 @@ impl Exit {
             Exit::BranchClosed(_) => "branch_closed".to_string(),
             Exit::Disabled(source) => format!("disabled_by_{source}"),
             Exit::BranchMerged(_) => "branch_merged".to_string(),
+            Exit::Idle(_) => IDLE_STOP_REASON.to_string(),
         }
     }
 }
@@ -150,6 +170,10 @@ struct Daemon {
     heartbeat_backoff: Backoff,
     heartbeat_ok_once: bool,
     next_prefs: Instant,
+
+    idle_timeout: Option<Duration>,
+    last_activity: u64,
+    seen_head: Option<Hash>,
 }
 
 /// Run the daemon in this process until it exits. The caller has already
@@ -164,6 +188,7 @@ pub(crate) async fn run(work_tree: &Path, oak_dir: &Path) -> Result<()> {
     let remote = load_remote(repo.as_ref())?;
     let branch = current_task_branch(repo.as_ref())?
         .ok_or_else(|| OakError::InvalidArgument("no task branch to watch".to_string()))?;
+    let seen_head = repo.get_branch_head(&branch).ok().flatten();
     drop(repo);
 
     let mut state = paths.load_state().unwrap_or_default();
@@ -205,6 +230,9 @@ pub(crate) async fn run(work_tree: &Path, oak_dir: &Path) -> Result<()> {
         heartbeat_backoff: Backoff::new(Duration::from_secs(30)),
         heartbeat_ok_once: false,
         next_prefs: now,
+        idle_timeout: idle_timeout(),
+        last_activity: unix_now(),
+        seen_head,
     };
     log(&format!(
         "oak watch started for {} on branch '{}' ({})",
@@ -228,6 +256,13 @@ pub(crate) async fn run(work_tree: &Path, oak_dir: &Path) -> Result<()> {
         Exit::BranchClosed(branch) => daemon.state.push_notice(
             "stopped",
             format!("Branch '{branch}' is closed; oak watch stopped."),
+        ),
+        Exit::Idle(after) => daemon.state.push_notice(
+            "stopped",
+            format!(
+                "oak watch stopped after {}s without agent activity, so this branch was not synced meanwhile. It restarts with the next hook, or run `oak watch start`.",
+                after.as_secs()
+            ),
         ),
         _ => {}
     }
@@ -462,7 +497,23 @@ impl Daemon {
         if !self.settings.enabled.value {
             return Some(Exit::Disabled(source_tag(self.settings.enabled.source)));
         }
-        None
+        let head = repo.get_branch_head(&self.branch).ok().flatten();
+        self.check_idle(head)
+    }
+
+    /// Exit once nothing has shown an agent is still here for the timeout: no
+    /// session hook, and no head movement other than the daemon's own.
+    fn check_idle(&mut self, head: Option<Hash>) -> Option<Exit> {
+        let timeout = self.idle_timeout?;
+        let now = unix_now();
+        if head != self.seen_head {
+            self.seen_head = head;
+            self.last_activity = now;
+        }
+        if let Some(at) = self.paths.last_session_activity() {
+            self.last_activity = self.last_activity.max(at);
+        }
+        (now.saturating_sub(self.last_activity) >= timeout.as_secs()).then_some(Exit::Idle(timeout))
     }
 
     async fn refresh_server_preferences(&mut self) {
@@ -598,7 +649,12 @@ impl Daemon {
             self.defer_check(LOCK_RETRY);
             return None;
         }
-        self.pull(main_head).await
+        let exit = self.pull(main_head).await;
+        // The daemon's own checkpoint and merge are not agent activity.
+        self.seen_head = open_repo(&self.oak_dir)
+            .ok()
+            .and_then(|repo| repo.get_branch_head(&self.branch).ok().flatten());
+        exit
     }
 
     async fn pull(&mut self, main_head: Option<Hash>) -> Option<Exit> {

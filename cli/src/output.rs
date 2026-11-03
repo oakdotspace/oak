@@ -1254,6 +1254,22 @@ pub struct AgentStateJson {
     pub mount: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
+    /// This checkout's `oak watch` daemon; absent in a mount.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<AgentWatchJson>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentWatchJson {
+    pub running: bool,
+    /// Paths of a conflict watch produced that still awaits resolution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_push_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    pub unseen_notices: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -1329,6 +1345,8 @@ pub struct AgentStateCompactJson {
     pub mount: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<AgentWatchJson>,
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
@@ -1353,6 +1371,7 @@ pub enum AgentRecommendedActionKindJson {
     CommitPush,
     Push,
     Finish,
+    Start,
     Pull,
     ResolveConflict,
     CloseBranch,
@@ -1394,6 +1413,7 @@ impl From<AgentStateJson> for AgentStateCompactJson {
             needs_pull: state.needs_pull,
             needs_push: state.needs_push,
             parent_sync_deferred: state.parent_sync_deferred.clone(),
+            watch: state.watch.clone(),
             finish_eligible: state.finish_eligible,
             dirty: state.dirty,
             change_count,

@@ -137,6 +137,7 @@ fn kind_for_command(command: &str) -> ActionKind {
         _ if command.starts_with("oak merge ") => ActionKind::Merge,
         _ if command.starts_with("oak switch ") => ActionKind::ResolveConflict,
         _ if command.starts_with("oak finish ") => ActionKind::Finish,
+        _ if command.starts_with("oak start ") => ActionKind::Start,
         _ if command.starts_with("oak close ") => ActionKind::CloseBranch,
         _ if command.starts_with("oak branch review ") => ActionKind::ReviewBranch,
         _ => ActionKind::Inspect,
@@ -185,6 +186,7 @@ fn needs_network(
         ActionKind::CommitPush
             | ActionKind::Push
             | ActionKind::Finish
+            | ActionKind::Start
             | ActionKind::Pull
             | ActionKind::Merge
     )

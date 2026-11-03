@@ -143,10 +143,17 @@ const WATCH_HOOK_EVENTS: &[&str] = &[
 /// Marker identifying an Oak-installed hook command.
 const WATCH_HOOK_COMMAND: &str = "oak watch hook";
 
+/// The command wired for `event`. Hooks can be committed to a repo, and an
+/// `oak` too old to know `watch` exits 2 on the unknown subcommand, which
+/// Claude Code reads as "block this prompt", so failure is swallowed here.
+fn watch_hook_command(event: &str) -> String {
+    format!("{WATCH_HOOK_COMMAND} {event} || true")
+}
+
 /// What [`install_claude_hooks`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HooksInstall {
-    /// Added hooks for these events.
+    /// Added (or upgraded) hooks for these events.
     Added(Vec<&'static str>),
     /// Every event already runs `oak watch hook`.
     AlreadyPresent,
@@ -154,8 +161,9 @@ pub enum HooksInstall {
 
 /// Merge the `oak watch` hooks into the Claude Code settings file at `path`,
 /// creating it if needed. Keeps every existing key and hook; an event that
-/// already runs an `oak watch hook` command is left alone. A file that is not
-/// a JSON object is refused rather than rewritten.
+/// already runs an `oak watch hook` command is left alone, except that the
+/// bare command older versions wrote is upgraded to [`watch_hook_command`].
+/// A file that is not a JSON object is refused rather than rewritten.
 pub fn install_claude_hooks(path: &Path) -> Result<HooksInstall> {
     use serde_json::{json, Map, Value};
 
@@ -193,25 +201,34 @@ pub fn install_claude_hooks(path: &Path) -> Result<HooksInstall> {
         let Some(groups) = groups.as_array_mut() else {
             continue;
         };
-        let present = groups.iter().any(|group| {
-            group
-                .get("hooks")
-                .and_then(Value::as_array)
-                .is_some_and(|hooks| {
-                    hooks.iter().any(|hook| {
-                        hook.get("command")
-                            .and_then(Value::as_str)
-                            .is_some_and(|command| command.contains(WATCH_HOOK_COMMAND))
-                    })
-                })
-        });
+        let legacy = format!("{WATCH_HOOK_COMMAND} {event}");
+        let mut present = false;
+        let mut upgraded = false;
+        let commands = groups
+            .iter_mut()
+            .filter_map(|group| group.get_mut("hooks")?.as_array_mut())
+            .flatten()
+            .filter_map(|hook| hook.get_mut("command"));
+        for command in commands {
+            let Some(text) = command.as_str() else {
+                continue;
+            };
+            present |= text.contains(WATCH_HOOK_COMMAND);
+            if text == legacy {
+                *command = Value::String(watch_hook_command(event));
+                upgraded = true;
+            }
+        }
+        if upgraded {
+            added.push(*event);
+        }
         if present {
             continue;
         }
         groups.push(json!({
             "hooks": [{
                 "type": "command",
-                "command": format!("{WATCH_HOOK_COMMAND} {event}"),
+                "command": watch_hook_command(event),
                 "timeout": 10,
             }]
         }));
@@ -275,7 +292,7 @@ mod tests {
         assert_eq!(start.len(), 2, "existing SessionStart hook kept");
         assert_eq!(
             start[1]["hooks"][0]["command"],
-            "oak watch hook SessionStart"
+            "oak watch hook SessionStart || true"
         );
 
         assert_eq!(
@@ -286,6 +303,41 @@ mod tests {
         fs::write(&path, "not json").unwrap();
         assert!(install_claude_hooks(&path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn bare_hooks_from_older_installs_are_upgraded_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"oak watch hook SessionEnd","timeout":3}]}],"PostToolUse":[{"hooks":[{"type":"command","command":"my-wrapper oak watch hook PostToolUse"}]}]}}"#,
+        )
+        .unwrap();
+
+        let HooksInstall::Added(events) = install_claude_hooks(&path).unwrap() else {
+            panic!("expected changes");
+        };
+        assert!(events.contains(&"SessionEnd"), "{events:?}");
+        assert!(!events.contains(&"PostToolUse"), "{events:?}");
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let end = settings["hooks"]["SessionEnd"].as_array().unwrap();
+        assert_eq!(end.len(), 1, "upgraded, not duplicated");
+        assert_eq!(
+            end[0]["hooks"][0]["command"],
+            "oak watch hook SessionEnd || true"
+        );
+        assert_eq!(end[0]["hooks"][0]["timeout"], 3);
+        assert_eq!(
+            settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "my-wrapper oak watch hook PostToolUse",
+            "a customized command is the user's"
+        );
+        assert_eq!(
+            install_claude_hooks(&path).unwrap(),
+            HooksInstall::AlreadyPresent
+        );
     }
 
     /// The frontmatter is the skill's identity: the directory name must match

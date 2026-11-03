@@ -14,6 +14,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// Full `oak agent state --json` v2 removes the redundant top-level
 /// `can_finish` alias. Consumers should use `finish_eligible`.
 pub const AGENT_STATE_SCHEMA_VERSION: u32 = 2;
+
+const FINISH_COMMAND: &str = "oak finish --desc-file <file> --json";
+const START_COMMAND: &str = "oak start \"<summary>\"";
 /// Compact agent-state JSON remains v1 because it never emitted `can_finish`.
 pub const AGENT_STATE_COMPACT_SCHEMA_VERSION: u32 = 1;
 const CHECKOUT_PUSH_RECEIPT_FILE: &str = "LAST_PUSHED_HEAD.json";
@@ -175,12 +178,14 @@ pub struct AgentWorkState {
     pub mount: Option<serde_json::Value>,
     /// `oak pull --branch-only` skipped this branch's parent sync.
     pub parent_sync_deferred: Option<output::ParentSyncDeferredJson>,
+    pub watch: Option<output::AgentWatchJson>,
 }
 
 impl From<AgentWorkState> for output::AgentStateJson {
     fn from(state: AgentWorkState) -> Self {
         output::AgentStateJson {
             parent_sync_deferred: state.parent_sync_deferred,
+            watch: state.watch,
             schema_version: AGENT_STATE_SCHEMA_VERSION,
             context: state.context.as_str().to_string(),
             repo_owner: state.repo_owner,
@@ -458,6 +463,15 @@ pub async fn checkout_agent_state(
         remote_url.as_deref(),
         &progress.json.next_commands,
     );
+    // A branch with no work and no description is a fresh clone's personal
+    // branch, not a task to finish.
+    if !dirty
+        && local_work_commit_count == 0
+        && !branch_description_present
+        && recommended_next_commands == [FINISH_COMMAND]
+    {
+        recommended_next_commands = vec![START_COMMAND.to_string()];
+    }
     if has_pending_publication {
         finish_eligible = false;
         blocking_reason = Some("publication_outcome_unconfirmed".to_string());
@@ -508,6 +522,7 @@ pub async fn checkout_agent_state(
     }
     Ok(AgentWorkState {
         parent_sync_deferred,
+        watch: Some(commands::watch::agent_summary(&ctx.oak_dir)),
         context: WorkContext::Checkout,
         repo_owner,
         repo_name,
@@ -667,6 +682,7 @@ pub async fn mount_agent_state(
 
     Ok(AgentWorkState {
         parent_sync_deferred: None,
+        watch: None,
         context: WorkContext::Mount,
         repo_owner: Some(cfg.owner.clone()),
         repo_name: Some(cfg.repo.clone()),

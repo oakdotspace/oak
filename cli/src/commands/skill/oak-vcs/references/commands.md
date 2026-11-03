@@ -325,7 +325,8 @@ virtual branch plus its overlay against the fork point, from the overlay alone
 (the mount tree is never walked).
 
 ### oak commit [PATHS]
-Local checkpoint of the whole tree, or only the given paths. Never pushes.
+Local checkpoint of the whole tree, or only the given paths. Does not push by
+itself, but a running `oak watch` pushes each new commit within seconds.
 - No `-m` — commits are messageless; the branch description is the narrative
 - `--push` — checkpoint, then publish pending branch commits
 - `--push` uses the same optional credentials and server authorization as
@@ -421,7 +422,8 @@ publish. The JSON names the completed phase. Explicitly rejected legs may name
 a next manual command; unconfirmed publication reports no retry command and
 supplies read-only reconciliation commands instead. A retained branch-head
 operation blocks further push/finish advice until it is reconciled and
-explicitly retired.
+explicitly retired. Watch stays stopped once finish goes ahead (`oak watch
+start` resumes it if work continues); a preflight refusal restarts it.
 
 ### oak close [NAME]
 Close a branch (also available as `oak branch close`).
@@ -525,15 +527,22 @@ the current task branch live:
 - never runs while another oak command holds the workdir lock or a
   merge/sync is in progress; backs off on network errors; exits when the
   branch becomes main, is closed/merged, or the checkout disappears
+- exits after 4 hours with neither a hook from an agent session nor a commit
+  (`OAK_WATCH_IDLE_SECS`, 0 disables; `stop_reason: idle_timeout`); the next
+  hook restarts it, while an explicit stop stays stopped
 - `oak watch` / `oak watch start` — start detached (idempotent);
   `--foreground` runs in the terminal
 - `oak watch stop` — stop and mark idle; `oak watch status [--json]` —
   running, branch, transport (`sse`/`poll`), last pull/push, pending
   conflict, effective settings
 - `oak watch hook EVENT` — Claude Code hook entrypoint (SessionStart,
-  UserPromptSubmit, PostToolUse, SessionEnd) that prints notices as
+  UserPromptSubmit, PostToolUse, SessionEnd; SessionEnd stops watch only when
+  no other session is active in the checkout) that prints notices as
   `hookSpecificOutput.additionalContext`; installed into `.claude/settings.json`
-  by `oak skill install` and `oak init`
+  by `oak skill install` and `oak init`, not by `oak clone`, as
+  `oak watch hook EVENT || true` so an older `oak` cannot block a prompt.
+  Re-running install upgrades bare commands. Claude Code only: other agents
+  read `oak watch status --json`
 
 ### oak config get|set|unset|list [--global] [KEY [VALUE]] [--json]
 Agent-sync settings: `watch.enabled`, `watch.auto_pull`, `watch.auto_push`

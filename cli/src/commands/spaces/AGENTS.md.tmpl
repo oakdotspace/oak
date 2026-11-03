@@ -128,8 +128,9 @@ So a space for `{{org}}` might hold:
   `oak watch` live-sync daemon it launches, are for regular checkouts). If you
   work in a regular clone instead, start each task with
   `oak start "<summary>"`, resolve any CONFLICT that `oak watch` reports
-  immediately (`oak conflict status`, edit, `oak pull --continue`), and end
-  with `oak finish`.
+  immediately (`oak conflict status`, edit, `oak pull --continue`; agents
+  without hooks should check `oak watch status --json`), and end with
+  `oak finish`.
 
 ## Builds and tooling — keep output off the mount
 

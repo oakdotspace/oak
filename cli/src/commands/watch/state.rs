@@ -10,6 +10,9 @@
 //! - `cursor` — written only by the hook: the last notice id it delivered,
 //!   so each notice reaches the agent once. Keeping the two writers on
 //!   separate files means neither can clobber the other.
+//! - `sessions/<id>` — written only by the hook: the unix time each agent
+//!   session last did anything. It tells a session ending from the last one
+//!   ending, and tells the daemon that a quiet branch still has an agent.
 //! - `log` (+ `log.1`) — the daemon's stdout/stderr.
 
 use std::fs;
@@ -22,6 +25,10 @@ use serde::{Deserialize, Serialize};
 const MAX_NOTICES: usize = 50;
 /// Rotate the log at daemon start once it grows past this.
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
+/// Longest hook session id used as a file name.
+const MAX_SESSION_ID_LEN: usize = 128;
+/// The `stop_reason` of a daemon that stopped for lack of activity.
+pub const IDLE_STOP_REASON: &str = "idle_timeout";
 
 pub struct WatchPaths {
     pub dir: PathBuf,
@@ -29,6 +36,7 @@ pub struct WatchPaths {
     pub pid: PathBuf,
     pub state: PathBuf,
     pub cursor: PathBuf,
+    pub sessions: PathBuf,
     pub log: PathBuf,
 }
 
@@ -40,6 +48,7 @@ impl WatchPaths {
             pid: dir.join("pid"),
             state: dir.join("state.json"),
             cursor: dir.join("cursor"),
+            sessions: dir.join("sessions"),
             log: dir.join("log"),
             dir,
         }
@@ -67,6 +76,65 @@ impl WatchPaths {
     pub fn save_cursor(&self, id: u64) {
         let _ = fs::create_dir_all(&self.dir);
         let _ = crate::atomic_file::write_atomic(&self.cursor, id.to_string());
+    }
+
+    /// The file for a hook-supplied session id, unless the id could escape
+    /// `sessions/`.
+    fn session_file(&self, id: &str) -> Option<PathBuf> {
+        let safe = !id.is_empty()
+            && id.len() <= MAX_SESSION_ID_LEN
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        safe.then(|| self.sessions.join(id))
+    }
+
+    /// Record that session `id` is active now.
+    pub fn touch_session(&self, id: &str) {
+        if let Some(path) = self.session_file(id) {
+            let _ = fs::create_dir_all(&self.sessions);
+            let _ = fs::write(path, unix_now().to_string());
+        }
+    }
+
+    pub fn remove_session(&self, id: &str) {
+        if let Some(path) = self.session_file(id) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Every recorded session's last activity, as unix seconds.
+    fn session_times(&self) -> Vec<(PathBuf, u64)> {
+        let Ok(entries) = fs::read_dir(&self.sessions) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let at = fs::read_to_string(entry.path()).ok()?.trim().parse().ok()?;
+                Some((entry.path(), at))
+            })
+            .collect()
+    }
+
+    /// When any session was last active.
+    pub fn last_session_activity(&self) -> Option<u64> {
+        self.session_times().into_iter().map(|(_, at)| at).max()
+    }
+
+    /// Whether a session was active in the last `window_secs`. Older files
+    /// are crashed sessions that never reached SessionEnd, so they are dropped.
+    pub fn any_session_live(&self, window_secs: u64) -> bool {
+        let now = unix_now();
+        let mut live = false;
+        for (path, at) in self.session_times() {
+            if now.saturating_sub(at) < window_secs {
+                live = true;
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
+        live
     }
 
     pub fn load_pid(&self) -> Option<u32> {
@@ -264,6 +332,30 @@ mod tests {
         assert_eq!(state.notices.first().unwrap().id, 6);
         assert_eq!(state.notices_after(MAX_NOTICES as u64).count(), 5);
         assert_eq!(state.next_notice_id, MAX_NOTICES as u64 + 6);
+    }
+
+    #[test]
+    fn sessions_track_activity_and_refuse_unsafe_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = WatchPaths::new(tmp.path());
+        assert_eq!(paths.last_session_activity(), None);
+        assert!(!paths.any_session_live(60));
+
+        paths.touch_session("../../escape");
+        paths.touch_session("");
+        assert!(!tmp.path().join("escape").exists());
+        assert_eq!(paths.last_session_activity(), None);
+
+        paths.touch_session("a-1");
+        assert!(paths.any_session_live(60));
+        assert!(paths.last_session_activity().is_some());
+
+        fs::write(paths.sessions.join("crashed"), "100").unwrap();
+        assert!(paths.any_session_live(60));
+        assert!(!paths.sessions.join("crashed").exists(), "stale is pruned");
+
+        paths.remove_session("a-1");
+        assert!(!paths.any_session_live(60));
     }
 
     #[test]

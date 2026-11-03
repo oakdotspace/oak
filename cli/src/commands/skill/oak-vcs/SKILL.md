@@ -4,7 +4,8 @@ description: >-
   Work with repositories version-controlled by Oak (the `oak` CLI from
   oak.space) — a git replacement built for coding agents. Use this skill for
   ANY version-control operation (status, diff, commit, branch, push, pull,
-  merge, clone, log, worktree-style parallel tasks) in a repo tracked by Oak.
+  merge, clone, log, worktree-style parallel tasks) in a repo tracked by Oak,
+  and before starting any task in one (`oak start`).
   An Oak repo has a `.oak/` directory and NO `.git` — if `.git` is missing but
   `.oak/` exists, git commands will fail or corrupt state; use `oak` instead.
   Also use whenever the user mentions Oak, oak.space, `oak mount`, an "Oak
@@ -33,8 +34,10 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    the squash-merge message when the branch lands on main.
 3. **Branches are flat.** Every branch parents directly onto `main`. You
    cannot stack a branch on another branch.
-4. **Commits are local until you publish.** `oak commit` never pushes.
-   Publishing is explicit: `oak push`, `oak commit --push`, or `oak finish`.
+4. **`oak commit` itself is local, but `oak watch` publishes it.** On a task
+   begun with `oak start`, the watch daemon pushes each new commit within
+   seconds. Without watch, publishing is explicit: `oak push`,
+   `oak commit --push`, or `oak finish`.
 5. **Merging is server-side and CI-gated.** `oak merge` squash-merges the
    current branch into its parent on the server. If CI for the branch head is
    running or failed, the server refuses (HTTP 412). Use `oak merge --wait`
@@ -78,7 +81,7 @@ oak diff --branch                 # the whole branch vs its fork point on main
 oak diff --branch --json --hunks  # committed contribution plus local edits; honors hunk/page budgets
 oak change capture --json         # immutable local change objects; no commit/ref update
 oak change export CAPTURE_ID --output FILE --json  # local self-contained archive; no overwrite/network
-oak commit                        # local checkpoint (no message, never pushes)
+oak commit                        # checkpoint (no message; only `oak watch` pushes it for you)
 oak desc "add rate limiting"      # set the branch narrative
 oak desc --file f.md --json       # receipt: local_saved + remote_synced (true/false/"unknown"/"not_linked")
 oak desc --append "follow-up"      # append after a blank line; refuses (exit 5) if local desc is stale vs remote
@@ -141,8 +144,26 @@ happened as extra context after tool calls and prompts:
   you do; auto-push resumes after.
 - **"could not push ..."** — run `oak push` to see the error.
 
+Watch acts on the checkout while you work. When main moves, your uncommitted
+edits become a commit (hooks skipped) that is then pushed, so keep secrets and
+scratch files out of the tree or in `.oakignore`, and expect files to change
+between your tool calls.
+
+Only Claude Code gets these messages automatically. Without the hooks (other
+agents, or a clone with none installed) check `oak watch status --json`
+between steps: `conflict`, `sync_in_progress` and `last_push_error` carry the
+same news. `oak clone` does not install hooks; `oak skill install --global`
+covers every checkout on the machine. `oak agent state --json` carries the same
+under `watch`.
+
+Watch stops itself after 4 hours with no agent activity (`stop_reason:
+idle_timeout`; `OAK_WATCH_IDLE_SECS` tunes it, 0 disables) and the hooks restart
+it when an agent returns. With the hooks, it keeps running until the last
+session in the checkout ends.
+
 ```bash
 oak watch status --json           # running?, branch, last pull/push, pending conflict, settings
+oak watch start                   # (re)start it on the current branch, e.g. after `oak finish`
 oak watch stop                    # stop it and mark the branch idle (`oak finish` does this too)
 oak config set watch.enabled false            # this checkout; --global for ~/.oak/config.json
 oak config list --json            # effective watch.enabled/auto_pull/auto_push and their sources
@@ -196,6 +217,8 @@ oak finish --desc-file /tmp/oak-desc.txt --json
 `oak finish` stops `oak watch`, preflights, sets the branch description,
 checkpoints any dirty work, and publishes — retryably. If a phase fails, the JSON names the
 completed phase and the exact next command; run it rather than improvising.
+Watch stays stopped after a finish that went ahead: run `oak watch start` if you
+keep working on the branch. A preflight refusal changes nothing and restarts it.
 
 **Do not `oak merge` your own branch unless the user explicitly asked you to
 land it.** Pushing makes work reviewable; merging changes main.
