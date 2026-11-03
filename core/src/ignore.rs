@@ -7,6 +7,10 @@ use crate::error::Result;
 /// directory. Everything else under `.oak/` (the local `oak.db`, caches,
 /// in-progress markers) is repository state and never tracked. `.oak/workflows/`
 /// is a tracked *directory* and is handled separately.
+///
+/// `.oak/PERMISSIONS` is the retired path-permissions file (path rules now
+/// live only in `OAK_PROJECT` files). Servers no longer read it; it stays
+/// trackable so history that contains one still checks out.
 pub const TRACKED_OAK_FILES: &[&str] = &[".oak/attributes", ".oak/PERMISSIONS"];
 
 /// OS-generated metadata files and directories that should never be tracked.
@@ -141,8 +145,8 @@ impl IgnorePatterns {
         // Allow version-controlled files inside .oak/. These live in the repo
         // metadata directory but are tracked like any other file:
         // - `.oak/attributes`: per-path attributes
-        // - `.oak/PERMISSIONS`: the server's path-permissions config
-        //   (CODEOWNERS-shaped, read server-side from the `main` tip)
+        // - `.oak/PERMISSIONS`: the retired path-permissions file, inert but
+        //   still trackable so old history checks out
         if TRACKED_OAK_FILES.contains(&path_str.as_ref()) {
             return false;
         }
@@ -300,7 +304,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let patterns = IgnorePatterns::empty(temp.path());
 
-        // .oak/PERMISSIONS is version-controlled (read server-side from main)
+        // .oak/PERMISSIONS stays version-controlled (retired, but history
+        // that tracks one must still check out)
         assert!(!patterns.is_ignored(Path::new(".oak/PERMISSIONS"), false));
 
         // Only the exact name: other .oak files and look-alikes stay ignored

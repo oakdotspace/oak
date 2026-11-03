@@ -55,6 +55,13 @@ oak release create v1.2.0 dist/* --title T --notes-file F --json # tag main + at
 oak release list|view NAME [--offline] --json # tags/releases; pull syncs metadata, never asset bytes
 oak release download v1.2.0 [ASSET...] -d DIR --json # fetch assets on demand, verified by content hash
 oak auth status --json             # credential source (never the secret), identity, admin reachability
+oak project list|show|which|deps|search --json # projects (OAK_PROJECT dirs) at HEAD: owners, deps, dependents
+oak project list acme --json        # the server's project index for an org's company repo (no checkout)
+oak clone acme/web                  # a project of acme's company repo: cloned as its view (dir + deps)
+oak ls|cat|grep --remote ... --json # peek at paths outside your checkout (read-only, permission-filtered)
+oak mount acme --project web --project api ./task # one view mount holding both projects (+ deps)
+oak view show|add|remove [--project P] [PATH] --json # show or widen/narrow a view checkout (refuses with local work)
+oak project impact --json          # projects the branch touches + dependents (also on status/finish/merge --json)
 oak switch                         # pick a branch interactively
 oak switch my-feature              # switch to an existing branch (fetched from the remote when not local)
 oak merge                          # merge the current branch into main (CI-gated server-side)

@@ -1375,6 +1375,11 @@ pub enum MetadataKey {
     /// means a full (non-sparse) checkout. Written by `oak clone --path` and
     /// `oak sparse`.
     SparsePaths,
+    /// The view this checkout holds (Projects): a [`ViewSpec`] in canonical
+    /// form. Its commits are view commits; the CLI sends the view on every
+    /// request so the server answers in them. Absent means a full checkout.
+    /// Written by `oak clone ORG/PROJECT`.
+    ViewSpec,
     /// Blob hashes the server has withheld from this clone because path-based
     /// permissions deny the user (newline-separated). Recorded from pull/clone
     /// responses so status/commit can tell "restricted, never materialized"
@@ -1434,6 +1439,7 @@ impl MetadataKey {
             MetadataKey::HydratedTree => "hydrated_tree",
             MetadataKey::HashFormat => "hash_format",
             MetadataKey::SparsePaths => "sparse_paths",
+            MetadataKey::ViewSpec => "view_spec",
             MetadataKey::RestrictedBlobs => "restricted_blobs",
             MetadataKey::KnownLostBlobs => "known_lost_blobs",
             MetadataKey::StagedPushV1Sessions => "staged_push_v1_sessions",

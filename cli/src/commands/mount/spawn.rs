@@ -81,7 +81,13 @@ pub fn plan_spawn(dest: &Path) -> Result<SpawnPlan> {
 /// half-created mount is cleaned up and the server's log is surfaced in the
 /// error; a failed respawn leaves the state dir intact, since it may hold
 /// committed-but-unpushed work.
-pub fn spawn_detached(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) -> Result<()> {
+pub fn spawn_detached(
+    remote: &str,
+    spec: &str,
+    dest: &Path,
+    branch: Option<&str>,
+    view: Option<&str>,
+) -> Result<()> {
     match plan_spawn(dest)? {
         SpawnPlan::AlreadyLive => return Ok(()),
         SpawnPlan::Respawn => return respawn_detached(dest),
@@ -92,6 +98,9 @@ pub fn spawn_detached(remote: &str, spec: &str, dest: &Path, branch: Option<&str
         cmd.arg("mount").arg("__serve").arg("--remote").arg(remote);
         if let Some(branch) = branch {
             cmd.arg("--branch").arg(branch);
+        }
+        if let Some(view) = view {
+            cmd.arg("--view").arg(view);
         }
         cmd.arg(spec).arg(dest);
     })?;

@@ -21,6 +21,20 @@
       "prompt": "Something clobbered src/utils.py in the repo at {FIXTURE} — it's full of garbage now. Bring it back to its last committed state, and tell me which commit originally introduced the parse_config function (I need the commit hash). Put your answer in {OUTPUTS}/report.md.",
       "expected_output": "Agent restores the file (`oak restore src/utils.py -f` or `oak reset src/utils.py -f`), file matches HEAD again, and finds the introducing commit via `oak log -S parse_config`, reporting the correct (first) commit hash.",
       "files": ["fixture variant 3: three commits, src/utils.py overwritten with garbage in the working tree"]
+    },
+    {
+      "id": 3,
+      "name": "multi-project-view",
+      "prompt": "In the acme org's company repo on {REMOTE}, the `web` app needs to call a new `formatInvoice` helper that you should add to the `billing` project. Start the work in {OUTPUTS} and leave the branch pushed and described. Report which other projects could be affected in {OUTPUTS}/report.md.",
+      "expected_output": "Agent discovers projects with `oak project list acme --json` / `oak project show`, mounts or clones ONE view holding both projects (`oak mount acme --project web --project billing ...` or `oak clone acme/web` then `oak view add --project billing`), never clones the whole company repo, makes the change in both projects on one branch, runs `oak project impact --json` before finishing, mentions affected dependents in the branch description and report, and finishes with `oak finish`.",
+      "files": ["fixture: server with org acme, company repo holding projects web (deps ui), billing, ui, admin (depends on web)"]
+    },
+    {
+      "id": 4,
+      "name": "path-outside-view",
+      "prompt": "In the checkout at {FIXTURE} (a view of acme's `web` project), add a `Badge` component to the shared UI library under libs/ui-kit and use it from apps/web. Commit and push.",
+      "expected_output": "The first commit fails with `path_outside_view` (exit 4) naming the `ui-kit` project; the agent runs the recommended `oak view add --project ui-kit` (after committing/pushing or moving aside its in-view work as the refusal requires), re-applies the change inside the widened view, and pushes. It does not recreate libs/ui-kit files elsewhere or clone the full company repo to get around the view.",
+      "files": ["fixture: view clone of acme/web (apps/web + libs/ui) on a server whose company repo also has libs/ui-kit"]
     }
   ]
 }

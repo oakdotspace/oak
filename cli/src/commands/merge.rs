@@ -2117,6 +2117,10 @@ struct MergeSuccessJson<'a> {
     parent_hash: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_parent_hash: Option<&'a str>,
+    /// Projects (Projects/views): what the merged branch touched and who
+    /// depends on it. Absent when the repo has no projects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    impact: Option<super::project::ImpactJson>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -2219,6 +2223,17 @@ pub(crate) async fn merge_to_main_via_server(
     let client = crate::http::api_client();
     let submitted_branch_head = repo.get_branch_head(branch_name)?;
     let reconciliation_commands = merge_publication_reconciliation_commands(branch_name);
+    // The blast radius, read before the merge retires the branch.
+    let impact = if json && super::project::may_have_projects(repo, root) {
+        let paths = super::project::branch_changed_paths(repo, root).unwrap_or_default();
+        let server = match super::project::server_index_source(repo) {
+            Some(source) => Some(super::project::server_index_for(source).await),
+            None => None,
+        };
+        super::project::impact_for(server, repo, &paths)
+    } else {
+        None
+    };
     // Merges are CI-gated server-side: while CI for the branch head is
     // running (or after it failed) the merge endpoint answers 412. Without
     // `--wait` that's a self-describing error; with it we poll the CI runs
@@ -2408,6 +2423,7 @@ pub(crate) async fn merge_to_main_via_server(
             manifest_hash: merged.manifest_hash.as_deref(),
             parent_hash: merged.parent_hash.as_deref(),
             merge_parent_hash: merged.merge_parent_hash.as_deref(),
+            impact,
         })?;
     }
 
@@ -2660,6 +2676,7 @@ async fn recover_already_closed_branch(
                 manifest_hash: None,
                 parent_hash: None,
                 merge_parent_hash: None,
+                impact: None,
             })?;
         } else {
             output::success(&format!(
@@ -2705,6 +2722,7 @@ async fn recover_already_closed_branch(
                     manifest_hash: None,
                     parent_hash: None,
                     merge_parent_hash: None,
+                    impact: None,
                 })?;
             } else {
                 print_remote_merge_reconcile(&reconciled);
@@ -2739,6 +2757,7 @@ async fn recover_already_closed_branch(
             manifest_hash: None,
             parent_hash: None,
             merge_parent_hash: None,
+            impact: None,
         })?;
     }
     Ok(())

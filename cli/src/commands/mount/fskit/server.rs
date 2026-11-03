@@ -347,6 +347,7 @@ mod tests {
             base_commit: head.as_str().to_string(),
             virtual_branch: "vb".into(),
             mounted_branch: None,
+            view: None,
         };
         let mut sizes = HashMap::new();
         for e in &manifest.entries {

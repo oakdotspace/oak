@@ -1131,6 +1131,14 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         unselected += total - changes.len();
     }
 
+    // A view checkout (Projects) only holds its view: work outside it would
+    // be refused by the server's push, so refuse it here, naming the
+    // `oak view add` that brings it in.
+    let outside = super::view::outside_view(repo.as_ref(), changes.iter().map(|c| c.path.as_str()));
+    if !outside.is_empty() {
+        return Err(super::view::outside_view_error(repo.as_ref(), outside));
+    }
+
     // Path permissions: restricted (server-withheld) files were likewise never
     // materialized, so the diff reports each as a deletion. Drop those phantom
     // deletions and count them as unselected, which forces the carry-forward

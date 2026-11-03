@@ -492,6 +492,7 @@ pub fn finish(ctx: &RepoContext, description: &str) -> Result<super::finish::Fin
         description_synced: true,
         unpushed_before: 0,
         unpushed_after: 0,
+        impact: None,
     })
 }
 

@@ -785,6 +785,7 @@ fn fake_mount(home: &Path, remote: &str) -> (std::path::PathBuf, std::path::Path
             base_commit: "0".repeat(64),
             virtual_branch: virtual_branch.to_string(),
             mounted_branch: None,
+            view: None,
         },
     )
     .unwrap();

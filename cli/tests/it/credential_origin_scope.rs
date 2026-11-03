@@ -474,6 +474,7 @@ async fn mount_never_sends_cache_key_to_a_different_origin() {
             base_commit: "0".repeat(64),
             virtual_branch: virtual_branch.to_string(),
             mounted_branch: None,
+            view: None,
         },
     )
     .unwrap();

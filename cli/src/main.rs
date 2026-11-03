@@ -627,6 +627,105 @@ enum Commands {
         json: bool,
     },
 
+    /// Show or change the view a project checkout holds (`oak clone
+    /// ORG/PROJECT` makes one): which paths are on disk and on the wire.
+    /// Changing it re-acquires the checkout under the new view, so it refuses
+    /// while there is uncommitted, untracked or unpushed work.
+    View {
+        #[command(subcommand)]
+        action: Option<ViewCommands>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+
+    /// Discover the projects of a company repo (directories with an
+    /// `OAK_PROJECT` file): what exists, what each needs, what depends on it,
+    /// and who owns a path. Inside a checkout it reads the project files
+    /// committed at HEAD; `--org ORG` reads the server's index instead (no
+    /// checkout needed).
+    Project {
+        #[command(subcommand)]
+        action: ProjectCommands,
+
+        /// Emit machine-readable JSON.
+        #[arg(long, global = true)]
+        json: bool,
+
+        /// Read the server's project index for this org's company repo
+        /// instead of the local checkout.
+        #[arg(long, global = true, value_name = "ORG")]
+        org: Option<String>,
+
+        /// Server for `--org` (defaults to OAK_REMOTE, then oak.space).
+        #[arg(long, global = true, value_name = "URL")]
+        remote: Option<String>,
+    },
+
+    /// List a directory on the remote without a clone or checkout change
+    /// (e.g. another project you don't have locally). Permission-filtered by
+    /// the server; never changes refs or the working tree.
+    Ls {
+        /// Repo-relative directory (default: the repo root).
+        #[arg(default_value = "")]
+        path: String,
+        /// Required: list the remote (there is no local `oak ls`).
+        #[arg(long)]
+        remote: bool,
+        /// Remote branch name or full commit hash.
+        #[arg(long, default_value = "main")]
+        rev: String,
+        /// Stop after this many entries (the JSON says `truncated`).
+        #[arg(long, default_value_t = 1000)]
+        max_entries: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print one file from the remote, hash-verified against the pinned
+    /// commit (same as `oak file inspect --remote`). Read-only.
+    Cat {
+        /// Repo-relative file path.
+        path: String,
+        /// Required: read from the remote.
+        #[arg(long)]
+        remote: bool,
+        /// Remote branch name or full commit hash.
+        #[arg(long, default_value = "main")]
+        rev: String,
+        /// Maximum bytes to read; a larger file is reported, not printed.
+        #[arg(long, default_value_t = 16 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..=268435456))]
+        max_bytes: u64,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Search the remote's `main` tree server-side, limited to paths you can
+    /// read and optionally to path prefixes after `--`. Exit 1 when nothing
+    /// matches.
+    Grep {
+        /// Text to search for (a regex with -E).
+        pattern: String,
+        /// Limit results to these repo-relative path prefixes.
+        #[arg(last = true)]
+        paths: Vec<String>,
+        /// Required: search the remote.
+        #[arg(long)]
+        remote: bool,
+        /// Treat the pattern as a regular expression.
+        #[arg(short = 'E', long)]
+        regex: bool,
+        /// Match case exactly (default: case-insensitive).
+        #[arg(long)]
+        case_sensitive: bool,
+        /// Stop after this many matching files.
+        #[arg(long, default_value_t = 100)]
+        max_files: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Create a zip archive of the current directory
     Archive {
         /// Output file path (defaults to <directory_name>.zip)
@@ -955,6 +1054,13 @@ enum Commands {
         /// the branch's, and commits/pushes inside the mount continue it.
         #[arg(short, long)]
         branch: Option<String>,
+
+        /// Mount a view holding this project (and its deps) of the org's
+        /// company repo; repeat for several projects in one mount, e.g.
+        /// `oak mount acme --project web --project api ./task`. `oak mount
+        /// ORG/PROJECT` alone mounts one project's view.
+        #[arg(long = "project", value_name = "NAME")]
+        projects: Vec<String>,
 
         /// Remote server URL.
         #[arg(short, long)]
@@ -1547,8 +1653,8 @@ enum CiCommands {
         json: bool,
     },
 
-    /// Approve a run the server held because its author can't read every
-    /// path under `.oak/PERMISSIONS`. Only a writer with full read access
+    /// Approve a run the server held because the repo's `OAK_PROJECT` rules
+    /// keep its author from reading every path. Only a writer with full read access
     /// can approve, never the run's own author; approvals are audit-logged.
     Approve {
         /// Exact held run id (from `oak ci status` / `oak ci runs`).
@@ -2800,6 +2906,10 @@ enum MountCommands {
         /// Branch to mount (defaults to the repo's default branch)
         #[arg(short, long)]
         branch: Option<String>,
+
+        /// View to mount (canonical `ViewSpec`); absent for the full repo.
+        #[arg(long)]
+        view: Option<String>,
     },
 
     /// Internal: re-serve an existing mount from its intact state dir after
@@ -2932,6 +3042,85 @@ enum SparseCommands {
 }
 
 #[derive(Subcommand)]
+enum ViewCommands {
+    /// The view's paths, id and the projects it holds (the default).
+    Show,
+    /// Widen the view: add directories and/or projects (with their deps
+    /// unless --no-deps).
+    Add {
+        /// Repo-relative directories to add.
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
+        /// Projects to add (repeatable).
+        #[arg(long = "project", value_name = "NAME")]
+        projects: Vec<String>,
+        /// Add only the projects' own directories, not their deps.
+        #[arg(long)]
+        no_deps: bool,
+    },
+    /// Narrow the view: drop directories and/or projects.
+    Remove {
+        /// Repo-relative directories to drop.
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
+        /// Projects to drop (their directories; deps stay).
+        #[arg(long = "project", value_name = "NAME")]
+        projects: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectCommands {
+    /// List every project: name, path, description (with --json: the full
+    /// record per project, paged).
+    List {
+        /// Read this org's server index (same as `--org ORG`).
+        #[arg(value_name = "ORG")]
+        org_name: Option<String>,
+        /// Keep only these fields of each record (e.g. `name,path,description`).
+        #[arg(long, value_name = "FIELDS")]
+        fields: Option<String>,
+        /// Page size for --json (default 200).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Records to skip for --json.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+
+    /// One project's record: maintainers, access, deps, dependents, workflows.
+    Show {
+        /// Project name.
+        name: String,
+    },
+
+    /// Which project owns a path (the deepest one whose directory covers it).
+    Which {
+        /// A path, relative to the current directory or the repo root.
+        path: String,
+    },
+
+    /// What a project needs (its dep closure) and what depends on it.
+    Deps {
+        /// Project name.
+        name: String,
+    },
+
+    /// The blast radius of the current branch: the projects it touches
+    /// (with maintainers and workflows) and every project depending on
+    /// them. From a view checkout this asks the server, so dependents outside
+    /// the view count too. Read-only. The same block rides on
+    /// `oak status --json`, `oak finish --json` and `oak merge --json`.
+    Impact,
+
+    /// Projects whose name, path or description contains a term.
+    Search {
+        /// Case-insensitive search term.
+        term: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum MaintenanceCommands {
     /// Compact the local database: convert to the compact tree/blob storage
     /// format, drop the legacy tree_entries table, and VACUUM to reclaim space.
@@ -3013,6 +3202,10 @@ fn command_outputs_structured(command: &Commands) -> bool {
             action: AuthCommands::Status { json, .. },
         } => *json,
         Commands::Release { action } => action.target().json,
+        Commands::Project { json, .. } | Commands::View { json, .. } => *json,
+        Commands::Ls { json, .. } | Commands::Cat { json, .. } | Commands::Grep { json, .. } => {
+            *json
+        }
         Commands::Merge { json, .. } => *json,
         Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
         Commands::Start(StartArgs { json, .. }) => *json,
@@ -3131,6 +3324,11 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
             action: AuthCommands::Status { json: true, .. },
         } => true,
         Commands::Release { action } if action.target().json => true,
+        Commands::Project { json: true, .. }
+        | Commands::View { json: true, .. }
+        | Commands::Ls { json: true, .. }
+        | Commands::Cat { json: true, .. }
+        | Commands::Grep { json: true, .. } => true,
         Commands::Status { json: true, .. }
         | Commands::Log(LogArgs { json: true, .. })
         | Commands::Info { json: true }
@@ -3375,7 +3573,9 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
     match err {
         OakError::InvalidArgument(_) | OakError::InvalidPath(_) => 2,
         OakError::RepoLocked => 3,
-        OakError::DirtyWorkingTree(_) | OakError::UncommittedChanges => 4,
+        OakError::DirtyWorkingTree(_)
+        | OakError::UncommittedChanges
+        | OakError::PathOutsideView { .. } => 4,
         OakError::ConflictDetected
         | OakError::LocalCommitsNotInRemoteHistory
         | OakError::RemoteCommitsNotInLocalHistory
@@ -3601,6 +3801,19 @@ fn main() {
                 ..
             }
         );
+
+    // A view checkout (Projects) sends its view on every request, so the
+    // server answers in the view commits it holds. Commands that create a
+    // checkout start from no view: cloning the same repo in full from inside
+    // a view checkout must not inherit it.
+    let creates_checkout = matches!(cli.command, Commands::Clone(_) | Commands::Init { .. });
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    let creates_checkout = creates_checkout || matches!(cli.command, Commands::Mount { .. });
+    if !creates_checkout {
+        if let Some(view) = checkout_view(&cwd) {
+            oak_cli::http::set_active_view(Some(view));
+        }
+    }
 
     let result = match cli.command {
         Commands::Init { path, git } => {
@@ -4851,24 +5064,59 @@ fn main() {
                         } else {
                             cwd.join(dest)
                         };
-                        match rt.block_on(commands::repo::clone_repo_with_seed(
-                            &remote,
-                            &name,
-                            &full_dest,
-                            shallow,
-                            sparse.clone(),
-                            branch.as_deref(),
-                            expected_head.as_deref(),
-                            commands::integrity::CloneIntegrityPolicy {
-                                allow_legacy_scope,
-                                allow_unverified_budget: allow_unverified_integrity,
-                            },
-                            json,
-                            detached,
-                            from.as_deref(),
-                        )) {
-                            Ok(()) => Ok(()),
-                            Err(e) => Err(e),
+                        let clone = |target: &str| {
+                            rt.block_on(commands::repo::clone_repo_with_seed(
+                                &remote,
+                                target,
+                                &full_dest,
+                                shallow,
+                                sparse.clone(),
+                                branch.as_deref(),
+                                expected_head.as_deref(),
+                                commands::integrity::CloneIntegrityPolicy {
+                                    allow_legacy_scope,
+                                    allow_unverified_budget: allow_unverified_integrity,
+                                },
+                                json,
+                                detached,
+                                from.as_deref(),
+                            ))
+                        };
+                        match clone(&name) {
+                            // No repo by that name: `org/name` may be a
+                            // project of the org's company repo (the two share
+                            // one namespace). If so, clone that repo as the
+                            // project's view. Asked only after the repo lookup
+                            // fails, so an ordinary clone makes no extra
+                            // request.
+                            Err(e)
+                                if sparse.is_none()
+                                    && from.is_none()
+                                    && commands::integrity::is_clone_repo_not_found(&e) =>
+                            {
+                                match rt
+                                    .block_on(commands::project::resolve_project(&remote, &name))
+                                {
+                                    Some(project) => {
+                                        let view = oak_cli::http::ActiveView {
+                                            repo: project.repo.clone(),
+                                            spec: project.view.clone().unwrap_or_default(),
+                                        };
+                                        if !json {
+                                            output::info(&format!(
+                                                "{name} is a project of {}: cloning its view (its directory plus deps)",
+                                                project.repo
+                                            ));
+                                        }
+                                        oak_cli::http::set_active_view(Some(view.clone()));
+                                        clone(&project.repo).and_then(|()| {
+                                            commands::project::record_view(&full_dest, &view)
+                                        })
+                                    }
+                                    None => Err(e),
+                                }
+                            }
+                            other => other,
                         }
                     }
                 }
@@ -5020,7 +5268,7 @@ fn main() {
             })(),
         },
 
-        Commands::Sparse { action, json } => {
+        Commands::Sparse { action, json } => (|| {
             use commands::sparse::SparseAction;
             let action = match action {
                 None => SparseAction::List { json },
@@ -5031,8 +5279,169 @@ fn main() {
                 Some(SparseCommands::Add { paths }) => SparseAction::Add { paths },
                 Some(SparseCommands::Disable) => SparseAction::Disable,
             };
+            // A project view is this server's sparse checkout: act on it.
+            if commands::view::is_view_checkout(&cwd) {
+                use commands::view::ViewAction;
+                let (action, json) =
+                    match action {
+                        SparseAction::List { json } => (ViewAction::Show, json),
+                        SparseAction::Add { paths } => (
+                            ViewAction::Add {
+                                paths: paths
+                                    .iter()
+                                    .flat_map(|p| p.split(','))
+                                    .filter(|p| !p.trim().is_empty())
+                                    .map(str::to_string)
+                                    .collect(),
+                                projects: Vec::new(),
+                                no_deps: true,
+                            },
+                            false,
+                        ),
+                        SparseAction::Set { paths } => (ViewAction::Set { paths }, false),
+                        SparseAction::Disable => return Err(oak_core::OakError::InvalidArgument(
+                            "this checkout is a project view: widen it with `oak view add`, or \
+                             `oak clone` the repo itself for a full checkout"
+                                .to_string(),
+                        )),
+                    };
+                return commands::view::run(&cwd, &rt, action, json);
+            }
             commands::sparse::run(&cwd, action)
+        })(),
+
+        Commands::View { action, json } => {
+            use commands::view::ViewAction;
+            let action = match action {
+                None | Some(ViewCommands::Show) => Ok(ViewAction::Show),
+                Some(ViewCommands::Add {
+                    paths,
+                    projects,
+                    no_deps,
+                }) if !(paths.is_empty() && projects.is_empty()) => Ok(ViewAction::Add {
+                    paths,
+                    projects,
+                    no_deps,
+                }),
+                Some(ViewCommands::Remove { paths, projects })
+                    if !(paths.is_empty() && projects.is_empty()) =>
+                {
+                    Ok(ViewAction::Remove { paths, projects })
+                }
+                Some(_) => Err(oak_core::OakError::InvalidArgument(
+                    "name at least one PATH or --project".to_string(),
+                )),
+            };
+            action.and_then(|action| commands::view::run(&cwd, &rt, action, json))
         }
+
+        Commands::Project {
+            action,
+            json,
+            org,
+            remote,
+        } => (|| {
+            use commands::project::{ProjectAction, Source};
+            let mut org = org;
+            let action = match action {
+                ProjectCommands::List {
+                    org_name: positional,
+                    fields,
+                    limit,
+                    offset,
+                } => {
+                    org = org.or(positional);
+                    ProjectAction::List {
+                        fields,
+                        limit,
+                        offset,
+                    }
+                }
+                ProjectCommands::Show { name } => ProjectAction::Show { name },
+                ProjectCommands::Which { path } => ProjectAction::Which { path },
+                ProjectCommands::Deps { name } => ProjectAction::Deps { name },
+                ProjectCommands::Search { term } => ProjectAction::Search { term },
+                ProjectCommands::Impact => ProjectAction::Impact,
+            };
+            let source = match org {
+                Some(org) => {
+                    let org = org.trim().to_string();
+                    if org.is_empty()
+                        || org
+                            .chars()
+                            .any(|c| c == '/' || c == '\\' || c.is_whitespace() || c.is_control())
+                    {
+                        return Err(oak_core::OakError::InvalidArgument(format!(
+                            "Expected an org slug (e.g. `acme`), got '{org}'"
+                        )));
+                    }
+                    Source::Remote {
+                        remote: remote_arg_or_env_or_default(remote.as_deref())?,
+                        org,
+                    }
+                }
+                None => Source::Local,
+            };
+            commands::project::run(&cwd, &rt, source, action, json)
+        })(),
+
+        Commands::Ls {
+            path,
+            remote,
+            rev,
+            max_entries,
+            json,
+        } => require_remote_flag("ls", remote).and_then(|()| {
+            rt.block_on(commands::remote_read::ls_remote(
+                &cwd,
+                &rev,
+                &path,
+                max_entries.max(1),
+                json,
+            ))
+        }),
+
+        Commands::Cat {
+            path,
+            remote,
+            rev,
+            max_bytes,
+            json,
+        } => match require_remote_flag("cat", remote).and_then(|()| {
+            rt.block_on(commands::file::inspect_remote(
+                &cwd, &rev, &path, max_bytes, json,
+            ))
+        }) {
+            Ok(true) => Ok(()),
+            Ok(false) => output::exit_process(1),
+            Err(error) => Err(error),
+        },
+
+        Commands::Grep {
+            pattern,
+            paths,
+            remote,
+            regex,
+            case_sensitive,
+            max_files,
+            json,
+        } => match require_remote_flag("grep", remote).and_then(|()| {
+            rt.block_on(commands::remote_read::grep_remote(
+                &cwd,
+                commands::remote_read::GrepOptions {
+                    pattern,
+                    paths,
+                    regex,
+                    case_sensitive,
+                    max_files: max_files.max(1),
+                },
+                json,
+            ))
+        }) {
+            Ok(true) => Ok(()),
+            Ok(false) => output::exit_process(1),
+            Err(error) => Err(error),
+        },
 
         Commands::Archive { output } => commands::archive::run(&cwd, output.as_deref()),
 
@@ -5829,6 +6238,7 @@ fn main() {
             spec,
             dest,
             branch,
+            projects,
             remote,
         } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
@@ -5885,6 +6295,7 @@ fn main() {
                     spec,
                     dest,
                     branch,
+                    view,
                 }) => (|| {
                     let remote = remote_arg_or_env_or_default(remote.as_deref())?;
                     let abs_dest = if dest.is_absolute() {
@@ -5897,6 +6308,7 @@ fn main() {
                         &spec,
                         &abs_dest,
                         branch.as_deref(),
+                        view.as_deref(),
                     ))
                 })(),
                 Some(MountCommands::Resume { dest }) => {
@@ -5909,7 +6321,10 @@ fn main() {
                 }
                 Some(MountCommands::WorktreeCreate { remote, spec }) => (|| {
                     let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                    commands::mount::worktree::worktree_create(&remote, &spec)
+                    // `acme/web` may name a project of acme's company repo.
+                    let (spec, view, _) =
+                        rt.block_on(commands::mount::resolve_mount_target(&remote, &spec, &[]))?;
+                    commands::mount::worktree::worktree_create(&remote, &spec, view.as_deref())
                 })(),
                 Some(MountCommands::WorktreeRemove) => commands::mount::worktree::worktree_remove(),
                 #[cfg(target_os = "macos")]
@@ -5963,7 +6378,13 @@ fn main() {
                             // Resolve a bare `<repo>` to `<username>/<repo>` from
                             // the logged-in identity, exactly like `oak clone`;
                             // `<org>/<repo>` is used verbatim.
-                            match commands::repo::resolve_repo_spec(&remote, &spec) {
+                            // With `--project`, a bare spec is the org.
+                            let resolved = if projects.is_empty() {
+                                commands::repo::resolve_repo_spec(&remote, &spec)
+                            } else {
+                                Ok(spec)
+                            };
+                            match resolved {
                                 Ok(resolved) => {
                                     let abs_dest =
                                         dest.map(|d| if d.is_absolute() { d } else { cwd.join(d) });
@@ -5973,6 +6394,7 @@ fn main() {
                                         abs_dest,
                                         &cwd,
                                         branch.as_deref(),
+                                        &projects,
                                     ))
                                 }
                                 Err(e) => Err(e),
@@ -6160,6 +6582,30 @@ fn remote_arg_or_env(remote: Option<&str>) -> oak_core::Result<Option<String>> {
         None => None,
     };
     Ok(explicit.or_else(commands::push::env_remote_override))
+}
+
+/// The view the checkout at `cwd` holds, if it is a view checkout. Read-only
+/// and best-effort: anything that isn't a readable checkout has no view.
+fn checkout_view(cwd: &std::path::Path) -> Option<oak_cli::http::ActiveView> {
+    let ctx = oak_cli::resolve::resolve(cwd).ok()?;
+    let db = ctx.db_path().ok()?;
+    if !db.exists() {
+        return None;
+    }
+    let repo = oak_core::SqliteRepository::open_read_only(&db).ok()?;
+    oak_cli::http::view_of_checkout(&repo)
+}
+
+/// `oak ls|cat|grep` only read the remote for now; say so instead of
+/// silently doing a remote read the caller didn't ask for.
+fn require_remote_flag(command: &str, remote: bool) -> oak_core::Result<()> {
+    if remote {
+        Ok(())
+    } else {
+        Err(oak_core::OakError::InvalidArgument(format!(
+            "`oak {command}` reads the remote: pass --remote (for the working tree, use your shell's {command})"
+        )))
+    }
 }
 
 fn remote_arg_or_env_or_default(remote: Option<&str>) -> oak_core::Result<String> {
@@ -6381,6 +6827,24 @@ fn print_help() {
         "refs",
         "inspect [--json]",
         "Local refs from one snapshot, disagreements flagged",
+        CYAN,
+    );
+    print_cmd(
+        "project",
+        "list|show|which|deps|search [--json]",
+        "Projects (OAK_PROJECT dirs): owners, deps, dependents",
+        CYAN,
+    );
+    print_cmd(
+        "view",
+        "show|add|remove [PATH] [--project P] [--json]",
+        "Show or change a project checkout's view",
+        CYAN,
+    );
+    print_cmd(
+        "ls|cat|grep",
+        "--remote [PATH|PATTERN] [--json]",
+        "Peek at the remote without widening your checkout",
         CYAN,
     );
 

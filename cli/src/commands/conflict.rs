@@ -417,6 +417,7 @@ fn mount_snapshot(dest: &Path) -> Result<ConflictSnapshot> {
     })?;
     let state_dir = state::state_dir_for(&id)?;
     let cfg = state::load_config(&state_dir)?;
+    cfg.activate_view();
     let sync = state::load_sync_state(&state_dir)?;
     let Some(sync) = sync else {
         return Ok(ConflictSnapshot {

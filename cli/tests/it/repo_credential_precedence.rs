@@ -120,6 +120,7 @@ fn fixture_mount(home: &Path, remote: &str) -> (PathBuf, PathBuf) {
             base_commit: "0".repeat(64),
             virtual_branch: virtual_branch.to_string(),
             mounted_branch: None,
+            view: None,
         },
     )
     .unwrap();

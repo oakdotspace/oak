@@ -314,6 +314,49 @@ pub fn ensure_crypto_provider() {
     });
 }
 
+/// The view a view checkout holds (Projects). While one is active every API
+/// request carries it as `oak-view-*` headers, scoped by `oak-view-repo` to
+/// this checkout's repo (the server ignores them on requests for any other
+/// repo), so pull, push, commits/info, the clone preflight and the branch
+/// list all answer in view commits without each call site knowing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveView {
+    /// `owner/name` of the repo the view is of.
+    pub repo: String,
+    /// The view in `ViewSpec` canonical form.
+    pub spec: String,
+}
+
+static ACTIVE_VIEW: std::sync::RwLock<Option<ActiveView>> = std::sync::RwLock::new(None);
+
+/// Select (or clear) the view every later [`api_client`] carries.
+pub fn set_active_view(view: Option<ActiveView>) {
+    *ACTIVE_VIEW.write().unwrap_or_else(|p| p.into_inner()) = view;
+}
+
+pub fn active_view() -> Option<ActiveView> {
+    ACTIVE_VIEW
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+/// The view `repo` (a checkout) holds, if it is a view checkout.
+pub fn view_of_checkout(repo: &dyn oak_core::Repository) -> Option<ActiveView> {
+    use oak_core::MetadataKey;
+    let spec = repo
+        .get_metadata(MetadataKey::ViewSpec)
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty())?;
+    let owner = repo.get_metadata(MetadataKey::RepoOwner).ok().flatten()?;
+    let name = repo.get_metadata(MetadataKey::RepoName).ok().flatten()?;
+    Some(ActiveView {
+        repo: format!("{owner}/{name}"),
+        spec,
+    })
+}
+
 pub fn api_client() -> reqwest::Client {
     #[cfg(debug_assertions)]
     {
@@ -321,18 +364,47 @@ pub fn api_client() -> reqwest::Client {
     }
     #[cfg(not(debug_assertions))]
     {
-        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        CLIENT.get_or_init(build_api_client).clone()
+        use std::sync::Mutex;
+        static CLIENTS: Mutex<Vec<(Option<ActiveView>, reqwest::Client)>> = Mutex::new(Vec::new());
+        let view = active_view();
+        let mut clients = CLIENTS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, client)) = clients.iter().find(|(v, _)| *v == view) {
+            return client.clone();
+        }
+        let client = build_api_client(view.as_ref());
+        clients.push((view, client.clone()));
+        client
     }
 }
 
-fn build_api_client() -> reqwest::Client {
+fn build_api_client(view: Option<&ActiveView>) -> reqwest::Client {
     ensure_crypto_provider();
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(view) = view {
+        builder = builder.default_headers(view_headers(view));
+    }
+    builder
         .build()
         .expect("building a reqwest client with a redirect policy cannot fail")
+}
+
+/// The `oak-view-*` headers for `view`.
+fn view_headers(view: &ActiveView) -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderName, HeaderValue};
+    let mut headers = reqwest::header::HeaderMap::new();
+    let encoded = urlencoding::encode(&view.spec).into_owned();
+    for (name, value) in [
+        ("oak-view-repo", view.repo.as_str()),
+        ("oak-view-protocol", oak_core::VIEW_PROTOCOL),
+        ("oak-view", encoded.as_str()),
+    ] {
+        if let Ok(value) = HeaderValue::from_str(value) {
+            headers.insert(HeaderName::from_static(name), value);
+        }
+    }
+    headers
 }
 
 /// Debug-build (tests: `cargo test`'s default profile) variant of the shared
@@ -354,21 +426,23 @@ fn build_api_client() -> reqwest::Client {
 fn runtime_scoped_api_client() -> reqwest::Client {
     use std::sync::Mutex;
     const MAX_RUNTIMES: usize = 64;
-    static CLIENTS: Mutex<Vec<(tokio::runtime::Id, reqwest::Client)>> = Mutex::new(Vec::new());
+    type Key = (tokio::runtime::Id, Option<ActiveView>);
+    static CLIENTS: Mutex<Vec<(Key, reqwest::Client)>> = Mutex::new(Vec::new());
 
+    let view = active_view();
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return build_api_client();
+        return build_api_client(view.as_ref());
     };
-    let id = handle.id();
+    let key = (handle.id(), view);
     let mut clients = CLIENTS.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some((_, client)) = clients.iter().find(|(key, _)| *key == id) {
+    if let Some((_, client)) = clients.iter().find(|(k, _)| *k == key) {
         return client.clone();
     }
-    let client = build_api_client();
+    let client = build_api_client(key.1.as_ref());
     if clients.len() == MAX_RUNTIMES {
         clients.remove(0);
     }
-    clients.push((id, client.clone()));
+    clients.push((key, client.clone()));
     client
 }
 
@@ -558,6 +632,25 @@ fn origin_from_location(location: &str) -> Option<String> {
     match url.port() {
         Some(port) => Some(format!("{}://{host}:{port}", url.scheme())),
         None => Some(format!("{}://{host}", url.scheme())),
+    }
+}
+
+#[cfg(test)]
+mod view_header_tests {
+    use super::*;
+
+    #[test]
+    fn view_headers_scope_the_view_to_its_repo() {
+        let headers = view_headers(&ActiveView {
+            repo: "acme/company".to_string(),
+            spec: "+apps/web\n+libs/ui\n=AGENTS.md".to_string(),
+        });
+        assert_eq!(headers["oak-view-repo"], "acme/company");
+        assert_eq!(headers["oak-view-protocol"], oak_core::VIEW_PROTOCOL);
+        assert_eq!(
+            headers["oak-view"], "%2Bapps%2Fweb%0A%2Blibs%2Fui%0A%3DAGENTS.md",
+            "the spec's newlines are percent-encoded"
+        );
     }
 }
 

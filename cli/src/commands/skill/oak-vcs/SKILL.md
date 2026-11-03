@@ -200,6 +200,29 @@ completed phase and the exact next command; run it rather than improvising.
 **Do not `oak merge` your own branch unless the user explicitly asked you to
 land it.** Pushing makes work reviewable; merging changes main.
 
+## Company repos: projects and views
+
+A company repo holds **projects**: directories with an `OAK_PROJECT` file
+(name, maintainers, readers/writers, deps). `oak clone ORG/PROJECT` and
+`oak mount ORG/PROJECT` give a **view**: the project, its deps and the
+`AGENTS.md`/`CLAUDE.md` spine, nothing else. Recipe:
+
+1. Find candidate projects: `oak project list <org> --json --fields name,path,description`,
+   or `oak project search <term> --org <org> --json`.
+2. `oak project show <name> --org <org> --json` for each candidate: check
+   `my_access`, `deps` and `bytes`. Confirm with `oak cat --remote` /
+   `oak grep --remote` before mounting.
+3. Mount **one** view with every project the task needs:
+   `oak mount <org> --project A --project B ./<slug>`.
+4. If you hit `path_outside_view`, run its `recommended_next_commands`
+   (`oak view add --project X`). Don't work around it by recreating files.
+5. Before finishing, run `oak project impact --json`. If dependents are
+   affected, say so in the branch description, and name the maintainers
+   whose approval is needed in your final report.
+6. Finish as usual. Never try to approve your own branch.
+
+Details: [references/commands.md](references/commands.md#projects).
+
 ## Rules for agents
 
 - Prefer `--json` on `status`, `diff`, `log`, `commit`, `push`, `merge`, `ci`,

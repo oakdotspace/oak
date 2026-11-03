@@ -602,6 +602,14 @@ pub struct JsonErrorEnvelope {
     pub error: JsonErrorBody,
 }
 
+/// `path_outside_view` only: what lies outside the view, and the projects
+/// owning it (where readable).
+#[derive(Debug, Serialize)]
+pub struct OutsideViewJson {
+    pub paths: Vec<String>,
+    pub projects: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct JsonErrorBody {
     pub code: String,
@@ -622,6 +630,8 @@ pub struct JsonErrorBody {
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_view: Option<OutsideViewJson>,
 }
 
 #[derive(Debug, Serialize)]
@@ -928,6 +938,15 @@ impl JsonErrorEnvelope {
             oak_core::OakError::DescriptionStale {
                 refresh_commands, ..
             } => ("description_stale", refresh_commands.clone(), None, None),
+            oak_core::OakError::PathOutsideView {
+                recommended_next_commands,
+                ..
+            } => (
+                "path_outside_view",
+                recommended_next_commands.clone(),
+                None,
+                None,
+            ),
             _ => ("error", Vec::new(), None, None),
         };
         let mut envelope = JsonErrorEnvelope {
@@ -944,8 +963,18 @@ impl JsonErrorEnvelope {
                 state: None,
                 branch: None,
                 retryable: None,
+                outside_view: None,
             },
         };
+        if let oak_core::OakError::PathOutsideView {
+            paths, projects, ..
+        } = err
+        {
+            envelope.error.outside_view = Some(OutsideViewJson {
+                paths: paths.clone(),
+                projects: projects.clone(),
+            });
+        }
         if let oak_core::OakError::DescriptionStale { branch, state, .. } = err {
             envelope.error.state = Some(state.clone());
             envelope.error.branch = Some(branch.clone());
@@ -1060,6 +1089,11 @@ pub struct StatusJson {
     /// converging with its parent; cleared by the next full `oak pull`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
+    /// Projects (Projects/views): what the branch touches and who depends on
+    /// it, from this checkout's project index. Absent when the repo has no
+    /// projects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact: Option<crate::commands::project::ImpactJson>,
 }
 
 /// The branch still needs a parent sync (fb-314).

@@ -85,6 +85,28 @@ pub struct MountConfig {
     /// normal fresh-task mount whose virtual branch is brand new.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounted_branch: Option<String>,
+    /// Set when the mount is a project view (`oak mount ORG/PROJECT`): the
+    /// view's canonical spec. Every request the mount makes sends it, so the
+    /// server serves and accepts view commits (see `oak_core::view`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+}
+
+impl MountConfig {
+    /// The mount's view, for [`crate::http::set_active_view`].
+    pub fn active_view(&self) -> Option<crate::http::ActiveView> {
+        self.view.as_ref().map(|spec| crate::http::ActiveView {
+            repo: format!("{}/{}", self.owner, self.repo),
+            spec: spec.clone(),
+        })
+    }
+
+    /// Make this mount's view (if any) the one every request sends.
+    pub fn activate_view(&self) {
+        if let Some(view) = self.active_view() {
+            crate::http::set_active_view(Some(view));
+        }
+    }
 }
 
 /// Registry index mapping mount-point absolute path → mount id.
@@ -623,6 +645,7 @@ mod tests {
             base_commit: "deadbeef".to_string(),
             virtual_branch: "main--mount-abc12345".to_string(),
             mounted_branch: None,
+            view: None,
         };
         save_config(dir.path(), &cfg).unwrap();
         let loaded = load_config(dir.path()).unwrap();
@@ -641,6 +664,17 @@ mod tests {
         save_config(dir.path(), &cfg).unwrap();
         let loaded = load_config(dir.path()).unwrap();
         assert_eq!(loaded.mounted_branch.as_deref(), Some("zach-b391f3"));
+        assert!(loaded.active_view().is_none(), "a full mount has no view");
+
+        // Project mounts round-trip their view, scoped to the mount's repo.
+        let cfg = MountConfig {
+            view: Some("+apps/web\n=AGENTS.md".to_string()),
+            ..cfg
+        };
+        save_config(dir.path(), &cfg).unwrap();
+        let view = load_config(dir.path()).unwrap().active_view().unwrap();
+        assert_eq!(view.repo, "ws/myrepo");
+        assert_eq!(view.spec, "+apps/web\n=AGENTS.md");
     }
 
     #[test]
@@ -795,6 +829,7 @@ mod tests {
                 base_commit: "0".repeat(64),
                 virtual_branch: "feature--mount-abc12345".to_string(),
                 mounted_branch: None,
+                view: None,
             },
         )
         .unwrap();

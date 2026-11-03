@@ -240,6 +240,14 @@ fn print_status_json(
         Some(&ctx.work_tree),
         branch_name.as_deref(),
     )?;
+    let touched: Vec<String> = changes
+        .iter()
+        .chain(branch_changes.iter().flat_map(|set| set.changes.iter()))
+        .flat_map(|c| std::iter::once(c.path.clone()).chain(c.old_path.clone()))
+        .collect();
+    let impact = crate::commands::project::may_have_projects(repo, &ctx.work_tree)
+        .then(|| crate::commands::project::impact_for(None, repo, &touched))
+        .flatten();
 
     output::print_json(&output::StatusJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
@@ -258,6 +266,7 @@ fn print_status_json(
         progress_state: progress.json,
         identity,
         parent_sync_deferred,
+        impact,
     })
 }
 
@@ -626,8 +635,7 @@ fn not_a_repo(path: &Path) -> Result<()> {
     if let Some(root) = crate::resolve::incomplete_oak_root(path) {
         // An incomplete `.oak/` (no oak.db) is not a repository, and status
         // must not turn it into one by creating `oak.db`. Its other contents
-        // (e.g. tracked `.oak/workflows`, `.oak/attributes`,
-        // `.oak/PERMISSIONS`) may matter, so never suggest deleting it.
+        // (e.g. tracked `.oak/workflows`, `.oak/attributes`) may matter, so never suggest deleting it.
         output::warning(&format!(
             "Not an Oak repository: {} looks like an incomplete Oak repository (it has no oak.db).",
             root.join(".oak").display()

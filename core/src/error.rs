@@ -296,7 +296,7 @@ pub enum OakError {
     InvalidArgument(String),
 
     /// The server withheld content because a path-based permission rule
-    /// denies this user (the `path-permissions` feature). Not a data gap —
+    /// denies this user (an `OAK_PROJECT` rule). Not a data gap —
     /// the fix is an access grant, not a re-pull. The message names what was
     /// withheld (paths when known, blob hashes otherwise).
     #[error("{0}")]
@@ -314,6 +314,16 @@ pub enum OakError {
         state: String,
         message: String,
         refresh_commands: Vec<String>,
+    },
+
+    /// A view checkout (Projects) holds work outside its view: the server
+    /// would refuse the push, so it's caught before the commit.
+    #[error("{} path(s) outside this checkout's view (first: {}); widen the view to include them (`oak view add`), or remove them", paths.len(), paths.first().map(String::as_str).unwrap_or_default())]
+    PathOutsideView {
+        paths: Vec<String>,
+        /// Projects owning those paths, where readable.
+        projects: Vec<String>,
+        recommended_next_commands: Vec<String>,
     },
 }
 

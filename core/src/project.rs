@@ -20,11 +20,12 @@
 //! "docs/"        = ["*:read", "@group/docs"]
 //! ```
 //!
-//! Principals are the `.oak/PERMISSIONS` grammar: `@user`, `@group/slug`,
+//! Principals are `@user`, `@group/slug`,
 //! `*` (everyone who can read the repo), `@public`, and a `:read` suffix for
 //! read-only grants inside `[paths]`. Parsing is shared by the CLI (offline
 //! project resolution) and the server (enforcement), so it lives here with no
-//! I/O. Like `.oak/PERMISSIONS`, problems fail closed: an unparsable
+//! I/O. `OAK_PROJECT` files are the only source of path permissions, so
+//! problems fail closed: an unparsable
 //! principal is dropped (restricting more), and a file that won't parse is
 //! reported as an error so the server can lock its subtree.
 
@@ -36,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// The project file's name, at the project's root directory.
 pub const PROJECT_FILE: &str = "OAK_PROJECT";
 
-/// Larger files are refused outright (the same cap as `.oak/PERMISSIONS`).
+/// Larger files are refused outright.
 pub const MAX_PROJECT_FILE_BYTES: usize = 64 * 1024;
 
 /// Who a rule names.

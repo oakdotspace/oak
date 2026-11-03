@@ -2128,6 +2128,7 @@ mod tests {
             base_commit: head_of(&cache).as_str().to_string(),
             virtual_branch: "vb".into(),
             mounted_branch: None,
+            view: None,
         };
         let mut sizes = HashMap::new();
         if include_sizes {
@@ -2600,6 +2601,7 @@ mod tests {
             base_commit: String::new(),
             virtual_branch: "vb".into(),
             mounted_branch: None,
+            view: None,
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)

@@ -994,6 +994,7 @@ mod tests {
             base_commit: "x".into(),
             virtual_branch: "feat--abcd1234".into(),
             mounted_branch: None,
+            view: None,
         }
     }
 

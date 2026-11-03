@@ -579,10 +579,115 @@ oak release delete v1.2.0 --yes
   different existing file without `--force`; an identical file is reported
   `already_present`.
 
+## Projects
+
+In a company repo, a **project** is a directory with an `OAK_PROJECT` file
+at its root (name, maintainers, readers/writers, deps, per-path rules). A
+path belongs to the deepest project whose directory covers it. Inside a
+checkout these commands read the project files committed at HEAD — offline,
+no server call. With `--org ORG` (or `oak project list ORG`) they read the
+server's index of the org's company repo instead, with no checkout at all;
+records then also carry `my_access` (`read|write|maintain`), `bytes` and
+`last_changed_at`, and projects you can't read are only counted
+(`hidden_projects`), never named:
+
+```bash
+oak project list acme --json --fields name,path,description  # remote, no checkout
+oak project list --json --fields name,path,description  # cheap first look (paged: --limit/--offset)
+oak project search billing --json   # name/path/description match
+oak project show web --json         # maintainers, readers, writers, deps, dep_closure, dependents, workflows
+oak project deps web --json         # what it needs and what depends on it (dependents_closure)
+oak project which src/app.ts --json # which project owns a path, with its maintainers
+oak project impact --json           # what the current branch touches and who depends on it
+```
+
+Before finishing a change that touches a project with dependents, say so in
+the branch description: `dependents_closure` lists places you can't see but
+could break. A project file outside your sparse cone (or withheld by path
+permissions) appears under `unavailable`, not as a project.
+
+### Impact: the blast radius of a branch
+
+`oak project impact --json` is read-only. From the branch's changes
+(committed since the fork point, plus uncommitted work) it reports
+`touched_projects` (with maintainers and `changed_files`),
+`dependents_affected` (projects depending on a touched one, with
+`depends_on` naming which), the touched projects' `workflows`, and
+`missing_approvals` (empty while `approvals_enforced` is `false`). From a
+view checkout it reads the server's index, so dependents outside the view
+count too. The same `impact` block rides on `oak status --json` (local index
+only; a view checkout adds a caveat), `oak finish --json`, `oak mount finish
+--json` and `oak merge --json`. It is absent in repos without projects.
+
+### Cloning a project (a view)
+
+`oak clone ORG/NAME` checks whether `NAME` is a project of the org's company
+repo. If it is, it clones that repo **as the project's view**: the project's
+directory plus its deps, the spine `AGENTS.md`/`CLAUDE.md` files, and nothing
+else — sibling projects aren't on disk or on the wire. The checkout records
+the view and every later command (pull, push, merge, `oak ls --remote`, …)
+sends it, so commits stay view commits locally while the server lands full
+commits that keep everything outside the view intact. Clone the company repo
+itself (`oak clone ORG/COMPANY`) for a full checkout.
+
+```bash
+oak clone acme/web            # acme/web is a project: cloned as its view
+cd web && oak project which apps/web/src/app.ts
+oak mount acme/web ./task     # the same view as a lazy mount
+oak mount acme --project web --project api ./task   # one view holding both (+ deps)
+```
+
+Prefer **one view holding every project the task touches** (one mount, one
+branch, one merge, one CI evaluation) over several mounts.
+
+### oak view [show|add|remove] [--json]
+
+```bash
+oak view show --json                      # include/exclude prefixes, spine files, projects held
+oak view add --project billing --json     # widen: the project plus its deps
+oak view add --project billing --no-deps  # just that project's directory
+oak view add libs/shared                  # any directory
+oak view remove --project billing         # narrow; part of an included dir becomes an exclude
+```
+
+Changing the view changes every commit hash, so it re-acquires the checkout
+under the new view (a clone of the same repo and branch next to it, reusing
+local content) and moves the working tree over. It **refuses** while there
+are uncommitted or untracked files (exit 4) or commits the server doesn't
+have — commit and `oak push` first. In a view checkout `oak sparse
+list|add|set` act on the view (`oak sparse disable` refuses: clone the repo
+itself for a full checkout).
+
+### path_outside_view
+
+A file written outside the view can't be committed: `oak commit` (and
+`oak commit` in a view mount) exits 4 with error code `path_outside_view`,
+an `outside_view` block (`paths`, plus the owning `projects` when you can
+read them) and `recommended_next_commands` such as `oak view add --project
+ui`. Run those; don't work around it by recreating files elsewhere. Build
+errors about a missing sibling directory are the same signal: find the owner
+with `oak project which PATH --org ORG --json`.
+
+### Peeking at the remote without widening your checkout
+
+To decide whether you need another project at all, read it on the server.
+These are read-only, permission-filtered (a path you can't read is simply
+absent) and never change refs, the cone or the working tree:
+
+```bash
+oak ls --remote libs/auth --json            # a directory at main (--rev BRANCH|HASH)
+oak cat --remote libs/auth/README.md        # one file, hash-verified against the pinned commit
+oak grep --remote "fn verify" --json -- libs/auth  # server-side search of main; -E regex, --case-sensitive
+```
+
+`oak grep --remote` exits 1 when nothing matches. Listings and search
+results are redacted by the server, not hash-verified (`verified: false`);
+`oak cat --remote` bytes are verified.
+
 ## Sparse checkouts
 
 A Perforce-style partial checkout: the cone is your client view, and the
-server's path permissions (`.oak/PERMISSIONS`) play the part of protections.
+server's path permissions (`OAK_PROJECT` rules) play the part of protections.
 
 ```bash
 oak clone acme/monorepo --path services/billing,libs/shared  # download only these

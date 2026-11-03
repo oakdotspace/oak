@@ -1142,10 +1142,19 @@ async fn probe_clone_preflight_capability(
     }
     if repo_info.status().as_u16() == 404 {
         return Err(OakError::Server(format!(
-            "repository '{repo}' was not found or the presented credential was rejected; verify the remote and run `oak login --remote {remote}` before retrying"
+            "repository '{repo}' {CLONE_REPO_NOT_FOUND}; verify the remote and run `oak login --remote {remote}` before retrying"
         )));
     }
     Err(crate::http::server_error(repo_info).await)
+}
+
+/// What a clone preflight says when the server has no such repo (or hides it).
+const CLONE_REPO_NOT_FOUND: &str = "was not found or the presented credential was rejected";
+
+/// Did a clone fail because the server has no repo by that name? `oak clone
+/// ORG/NAME` then asks whether `NAME` is a project instead.
+pub fn is_clone_repo_not_found(error: &OakError) -> bool {
+    matches!(error, OakError::Server(message) if message.contains(CLONE_REPO_NOT_FOUND))
 }
 
 #[allow(clippy::too_many_arguments)]

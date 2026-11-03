@@ -55,6 +55,30 @@ When the user asks you to start work on a new task:
    repo's instructions won't auto-load. Read `./<slug>/<repo>/AGENTS.md`
    explicitly if it exists, for every repo you mounted.
 
+### Company repos: mount projects, not the whole repo
+
+If `{{org}}` keeps its code in one company repo of **projects**
+(directories with an `OAK_PROJECT` file; `oak project list {{org}}` lists
+them), mount a *view* holding just the projects the task needs instead of
+the whole repo:
+
+1. Find candidate projects: `oak project list {{org}} --json --fields name,path,description`,
+   or `oak project search <term> --org {{org}} --json`.
+2. `oak project show <name> --org {{org}} --json` for each candidate: check
+   `my_access`, `deps` and `bytes`. Confirm with `oak cat --remote` /
+   `oak grep --remote` before mounting.
+3. Mount **one** view with every project the task needs:
+   `oak mount {{org}} --project A --project B ./<slug>`.
+4. If you hit `path_outside_view`, run its `recommended_next_commands`
+   (`oak view add --project X`). Don't work around it by recreating files.
+5. Before finishing, run `oak project impact --json`. If dependents are
+   affected, say so in the branch description, and name the maintainers
+   whose approval is needed in your final report.
+6. Finish as usual. Never try to approve your own branch.
+
+A view mount keeps real paths (`apps/web/…`, `libs/ui/…`) and the root and
+spine `AGENTS.md`/`CLAUDE.md` files; read the project's own `AGENTS.md` too.
+
 So a space for `{{org}}` might hold:
 
 ```

@@ -87,6 +87,7 @@ fn inventory_observes_registered_mount_without_walking_its_contents() {
         base_commit: "a".repeat(64),
         virtual_branch: "task-mount".into(),
         mounted_branch: None,
+        view: None,
     };
     std::fs::write(state.join("config.toml"), toml::to_string(&cfg).unwrap()).unwrap();
     std::fs::write(

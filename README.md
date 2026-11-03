@@ -156,7 +156,7 @@ oak ci runs [--limit N]    # recent runs: id, workflow, branch, commit, status, 
 oak ci logs <run-id>       # step-by-step logs
 oak ci rerun <run-id>      # re-dispatch at the same commit, for infra flakes
 oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
-oak ci approve RUN_ID --commit HASH        # release a run held for path-permissions approval
+oak ci approve RUN_ID --commit HASH        # release a run held because path rules restrict its author
 
 oak merge --wait           # ride the gate out instead of polling
 oak merge --force          # override it, after reading the failure
@@ -194,8 +194,8 @@ Two ways to avoid pulling a whole monorepo:
   is listed but its content is withheld, and commits carry the out-of-cone
   paths forward untouched (narrowing never deletes them). The same
   withhold-content mechanism powers server-side **path permissions** —
-  directory-level read access, declared in the repo as a CODEOWNERS-shaped
-  `.oak/PERMISSIONS` file rather than configured in the platform.
+  directory-level access, declared in the repo by `OAK_PROJECT` files (see
+  `oak project`) rather than configured in the platform.
   `OAK_ALLOW_PARTIAL_CLONE=1` is a separate recovery flag that skips, rather
   than errors on, blobs a broken server failed to ship.
 

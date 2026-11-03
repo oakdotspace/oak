@@ -161,6 +161,7 @@ fn build_mount_with_remote_and_parent_auth(
         base_commit: base_commit_hash.as_str().to_string(),
         virtual_branch,
         mounted_branch: None,
+        view: None,
     };
     mount::state::save_config(&state_dir, &cfg).unwrap();
     mount::state::register_mount(dest, &id).unwrap();

@@ -149,6 +149,7 @@ pub(crate) fn config_for_dest(dest: &Path) -> Result<(MountConfig, std::path::Pa
     let state_dir = state_dir_for(&id)?;
 
     let cfg = load_config(&state_dir)?;
+    cfg.activate_view();
     Ok((cfg, state_dir))
 }
 
@@ -899,9 +900,11 @@ pub async fn mount_one(
     dest: Option<PathBuf>,
     cwd: &Path,
     branch: Option<&str>,
+    projects: &[String],
 ) -> Result<()> {
-    let (_, repo_leaf) = super::parse_owner_repo(spec)?;
-    let dest = dest.unwrap_or_else(|| cwd.join(&repo_leaf));
+    let (spec, view, leaf) = resolve_mount_target(remote, spec, projects).await?;
+    let spec = spec.as_str();
+    let dest = dest.unwrap_or_else(|| cwd.join(&leaf));
     // "Already mounted" only when something actually serves files there. A
     // registry entry alone can be a leftover from a crash or reboot —
     // `spawn_detached` below respawns or remounts those instead of lying.
@@ -919,9 +922,68 @@ pub async fn mount_one(
         None => spec.to_string(),
     };
     output::info(&format!("Mounting {what} at {}...", dest.display()));
-    spawn::spawn_detached(remote, spec, &dest, branch)?;
+    spawn::spawn_detached(remote, spec, &dest, branch, view.as_deref())?;
     output::success(&format!("Mounted {what} at {}", dest.display()));
     Ok(())
+}
+
+/// What `oak mount SPEC [--project P]...` mounts: `(ORG/REPO, view, leaf)`,
+/// where `leaf` names the default destination. With `--project`, `spec` is
+/// the org (or a project of it) and the view is the union of the projects'
+/// views — one mount, one branch for everything the task touches. Without
+/// it, an `ORG/NAME` naming a project (not a repo) mounts the project's view
+/// of its company repo, as `oak clone` does; anything else mounts as before.
+pub async fn resolve_mount_target(
+    remote: &str,
+    spec: &str,
+    projects: &[String],
+) -> Result<(String, Option<String>, String)> {
+    let (org, first) = match spec.split_once('/') {
+        Some((org, name)) => (org.to_string(), Some(name.to_string())),
+        None => (spec.to_string(), None),
+    };
+    if projects.is_empty() {
+        let (_, leaf) = super::parse_owner_repo(spec)?;
+        return Ok(match super::project::resolve_project(remote, spec).await {
+            Some(resolved) => (resolved.repo, resolved.view, leaf),
+            None => (spec.to_string(), None, leaf),
+        });
+    }
+    let names: Vec<String> = first.into_iter().chain(projects.iter().cloned()).collect();
+    let mut repo: Option<String> = None;
+    let mut view: Option<oak_core::ViewSpec> = None;
+    for name in &names {
+        let resolved = super::project::resolve_project(remote, &format!("{org}/{name}"))
+            .await
+            .ok_or_else(|| {
+                OakError::InvalidArgument(format!(
+                    "no project named {name:?} in {org} that you can read (see `oak project list {org}`)"
+                ))
+            })?;
+        match &repo {
+            Some(r) if !r.eq_ignore_ascii_case(&resolved.repo) => {
+                return Err(OakError::InvalidArgument(format!(
+                    "projects {:?} and {name:?} live in different repos ({r}, {}); mount them separately",
+                    names[0], resolved.repo
+                )));
+            }
+            _ => repo = Some(resolved.repo.clone()),
+        }
+        let this = oak_core::ViewSpec::parse(resolved.view.as_deref().unwrap_or_default())
+            .map_err(|e| OakError::Server(format!("project view: {e}")))?;
+        view = Some(match view {
+            Some(v) => v
+                .union(&this)
+                .map_err(|e| OakError::Server(format!("project view: {e}")))?,
+            None => this,
+        });
+    }
+    let repo = repo.expect("at least one project");
+    Ok((
+        repo,
+        view.map(|v| v.to_canonical()),
+        slugify(&names.join("-")),
+    ))
 }
 
 /// The error `oak switch` reports from inside a mount. A mount serves exactly
@@ -998,12 +1060,26 @@ async fn rebuild_base_sizes(
 // `oak mount __serve` — the blocking foreground server (spawned detached)
 // ---------------------------------------------------------------------------
 
-pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) -> Result<()> {
+pub async fn serve(
+    remote: &str,
+    spec: &str,
+    dest: &Path,
+    branch: Option<&str>,
+    view: Option<&str>,
+) -> Result<()> {
     use oak_core::{Branch, BranchStatus, MetadataKey};
     use state::{register_mount, save_config};
     use std::sync::Arc;
 
     let (owner, name) = super::parse_owner_repo(spec)?;
+    if let Some(view) = view {
+        oak_core::ViewSpec::parse(view)
+            .map_err(|e| OakError::InvalidArgument(format!("--view: {e}")))?;
+        crate::http::set_active_view(Some(crate::http::ActiveView {
+            repo: format!("{owner}/{name}"),
+            spec: view.to_string(),
+        }));
+    }
     let token = token_for(remote);
 
     // Verify dest is empty or doesn't exist.
@@ -1090,6 +1166,9 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
     super::credentials::set_repository_remote(cache.as_ref(), remote)?;
     cache.set_metadata(MetadataKey::RepoOwner, &owner)?;
     cache.set_metadata(MetadataKey::RepoName, &name)?;
+    if let Some(view) = view {
+        cache.set_metadata(MetadataKey::ViewSpec, view)?;
+    }
 
     // Persist the source branch first — `store_commit` enforces a FK on
     // `commits.branch_name → branches.name`, so the branch row must exist
@@ -1193,6 +1272,7 @@ pub async fn serve(remote: &str, spec: &str, dest: &Path, branch: Option<&str>) 
         base_commit: base_commit.clone(),
         virtual_branch: virtual_branch.clone(),
         mounted_branch: mounted.as_ref().map(|info| info.name.clone()),
+        view: view.map(str::to_string),
     };
     save_config(&state_dir, &cfg)?;
     register_mount(dest, &id)?;
@@ -1295,6 +1375,7 @@ pub async fn serve_resume(dest: &Path) -> Result<()> {
         .ok_or_else(|| OakError::Server(format!("no mount registered for '{}'", dest.display())))?;
     let state_dir = state_dir_for(&id)?;
     let cfg = load_config(&state_dir)?;
+    cfg.activate_view();
 
     if spawn::is_mountpoint(dest) {
         return Err(OakError::Server(format!(
@@ -1721,6 +1802,10 @@ pub struct MountFinishJson {
     dirty_overlay: DirtyOverlayJson,
     unpushed_before: usize,
     unpushed_after: usize,
+    /// Projects (Projects/views): what the mount's branch touches and who
+    /// depends on it. Absent when the repo has no projects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    impact: Option<super::project::ImpactJson>,
 }
 
 pub(crate) fn mount_context_json(cfg: &MountConfig) -> MountContextJson {
@@ -2650,6 +2735,18 @@ fn commit_overlay(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<MountCom
         let head = cache.get_branch_head(&cfg.virtual_branch)?;
         return Ok(nothing("No changes to commit in the given paths", head));
     }
+    // A project view mount holds only its view; see `oak commit`.
+    let outside = crate::commands::view::outside_view(
+        &cache,
+        overlay
+            .dirty
+            .keys()
+            .map(String::as_str)
+            .chain(overlay.renames.values().map(String::as_str)),
+    );
+    if !outside.is_empty() {
+        return Err(crate::commands::view::outside_view_error(&cache, outside));
+    }
 
     // Resolve the current head of the virtual branch (which is what we'll
     // build the new commit on top of).
@@ -3266,6 +3363,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
         .get_branch_head(&cfg.virtual_branch)?
         .map(|h| h.to_string());
     let unpushed_after = state::unpushed_commit_count(&state_dir);
+    let impact = mount_impact(&cfg, &cache, &dest).await;
     let result = MountFinishJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         repo: MountRepoJson {
@@ -3293,6 +3391,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
         dirty_overlay,
         unpushed_before,
         unpushed_after,
+        impact,
     };
 
     end(&dest, false).map_err(|e| {
@@ -3309,6 +3408,41 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
         )
     })?;
     Ok(result)
+}
+
+/// The impact block for a mount's branch: its contribution since the commit
+/// the mount started from, against the server's project index (the mount
+/// cache holds file content only lazily). Only for project views and company
+/// repos (a root `OAK_PROJECT`).
+async fn mount_impact(
+    cfg: &MountConfig,
+    cache: &SqliteRepository,
+    dest: &Path,
+) -> Option<super::project::ImpactJson> {
+    if cfg.view.is_none() && !dest.join(oak_core::PROJECT_FILE).is_file() {
+        return None;
+    }
+    let paths = (|| -> Result<Vec<String>> {
+        let base = Hash(cfg.base_commit.clone());
+        let head = cache.get_branch_head(&cfg.virtual_branch)?;
+        let base_root = crate::commands::review::root_for_head(cache, Some(&base))?;
+        let head_root = crate::commands::review::root_for_head(cache, head.as_ref())?;
+        let mut paths = Vec::new();
+        for change in
+            crate::commands::review::diff_roots_with_content_renames(cache, &base_root, &head_root)?
+        {
+            paths.extend(change.old_path);
+            paths.push(change.path);
+        }
+        Ok(paths)
+    })()
+    .ok()?;
+    let server = super::project::server_index_for((
+        cfg.remote_url.trim_end_matches('/').to_string(),
+        cfg.owner.clone(),
+    ))
+    .await;
+    super::project::impact_for(Some(server), cache, &paths)
 }
 
 async fn preflight_mount_finish_remote_status(
