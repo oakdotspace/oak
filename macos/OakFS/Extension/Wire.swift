@@ -19,7 +19,19 @@ import Foundation
 /// frames. Bump in lockstep with the Rust `PROTOCOL_VERSION`.
 ///
 /// History: v1 → v2 added `Op.readlink` (symlink target resolution).
-let kOakProtocolVersion: UInt32 = 2
+/// v2 → v3 added the extended-attribute ops (`getXattr`, `setXattr`,
+/// `listXattrs`, `removeXattr`) and `Reply.names`. A v3 daemon still answers a
+/// v2 extension with v2, so an older app keeps mounting.
+let kOakProtocolVersion: UInt32 = 3
+
+/// `Op.setXattr` policy. Mirrors `XATTR_ALWAYS` / `XATTR_CREATE` /
+/// `XATTR_REPLACE` in protocol.rs. FSKit's `.delete` policy is sent as
+/// `Op.removeXattr` instead.
+enum WireXattrPolicy: UInt8 {
+    case always = 0
+    case create = 1
+    case replace = 2
+}
 
 enum WireKind: UInt8 {
     case dir = 0
@@ -42,6 +54,10 @@ enum Op: Encodable {
     case rmdir(parent: UInt64, name: String)
     case rename(parent: UInt64, name: String, newparent: UInt64, newname: String)
     case truncate(ino: UInt64, size: UInt64)
+    case getXattr(ino: UInt64, name: String)
+    case setXattr(ino: UInt64, name: String, value: Data, policy: WireXattrPolicy)
+    case listXattrs(ino: UInt64)
+    case removeXattr(ino: UInt64, name: String)
 
     func encode(to encoder: Encoder) throws {
         // serde externally-tagged: { "Variant": { fields… } }
@@ -75,6 +91,15 @@ enum Op: Encodable {
                          forKey: .init("Rename"))
         case let .truncate(ino, size):
             try c.encode(TruncateP(ino: ino, size: size), forKey: .init("Truncate"))
+        case let .getXattr(ino, name):
+            try c.encode(XattrP(ino: ino, name: name), forKey: .init("GetXattr"))
+        case let .setXattr(ino, name, value, policy):
+            try c.encode(SetXattrP(ino: ino, name: name, value: [UInt8](value), policy: policy.rawValue),
+                         forKey: .init("SetXattr"))
+        case let .listXattrs(ino):
+            try c.encode(InoP(ino: ino), forKey: .init("ListXattrs"))
+        case let .removeXattr(ino, name):
+            try c.encode(XattrP(ino: ino, name: name), forKey: .init("RemoveXattr"))
         }
     }
 
@@ -87,6 +112,8 @@ enum Op: Encodable {
     private struct NameP: Encodable { let parent: UInt64; let name: String }
     private struct RenameP: Encodable { let parent: UInt64; let name: String; let newparent: UInt64; let newname: String }
     private struct TruncateP: Encodable { let ino: UInt64; let size: UInt64 }
+    private struct XattrP: Encodable { let ino: UInt64; let name: String }
+    private struct SetXattrP: Encodable { let ino: UInt64; let name: String; let value: [UInt8]; let policy: UInt8 }
 }
 
 struct AttrWire: Decodable {
@@ -113,6 +140,7 @@ enum Reply: Decodable {
     case entries([DirEntryWire])
     case data(Data)
     case written(UInt32)
+    case names([String])
     case ok
     case errno(Int32)
 
@@ -130,6 +158,7 @@ enum Reply: Decodable {
             case "Entries": self = .entries(try c.decode([DirEntryWire].self, forKey: k))
             case "Data": self = .data(Data(try c.decode([UInt8].self, forKey: k)))
             case "Written": self = .written(try c.decode(UInt32.self, forKey: k))
+            case "Names": self = .names(try c.decode([String].self, forKey: k))
             case "Errno": self = .errno(try c.decode(Int32.self, forKey: k))
             default:
                 throw DecodingError.dataCorruptedError(

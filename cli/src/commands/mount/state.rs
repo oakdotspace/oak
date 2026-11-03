@@ -6,13 +6,15 @@
 //! - `overlay/`: real on-disk files for paths that have been written through
 //!   the FUSE layer (the "dirty" set)
 //! - `overlay-meta.json`: per-path overlay metadata (deletions, mode, renames)
+//! - `xattrs.json`: extended attributes set through the mount, by path. Local
+//!   only: they are not overlay changes and are never committed.
 //!
 //! A registry at `~/.oak/mounts/index.json` maps mount-point paths to ids so
 //! `oak mount status|commit|push` can find the right state from a destination
 //! directory alone.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -213,6 +215,33 @@ pub fn overlay_dir(state_dir: &Path) -> PathBuf {
 
 pub fn overlay_meta_path(state_dir: &Path) -> PathBuf {
     state_dir.join("overlay-meta.json")
+}
+
+pub fn xattrs_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("xattrs.json")
+}
+
+/// Extended attributes by in-mount path, then attribute name.
+pub type XattrMap = BTreeMap<String, BTreeMap<String, Vec<u8>>>;
+
+/// Load the mount's extended attributes. A missing or unreadable file is an
+/// empty map: xattrs are best-effort metadata (mostly the kernel's
+/// `com.apple.provenance`), and losing them must never fail the mount.
+pub fn load_xattrs(state_dir: &Path) -> XattrMap {
+    let path = xattrs_path(state_dir);
+    let Ok(txt) = fs::read_to_string(&path) else {
+        return XattrMap::new();
+    };
+    serde_json::from_str(&txt).unwrap_or_else(|e| {
+        tracing::warn!(%e, path = %path.display(), "mount: ignoring unreadable xattrs");
+        XattrMap::new()
+    })
+}
+
+pub fn save_xattrs(state_dir: &Path, xattrs: &XattrMap) -> Result<()> {
+    let txt = serde_json::to_string(xattrs)
+        .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
+    crate::atomic_file::write_atomic(&xattrs_path(state_dir), txt)
 }
 
 pub fn sync_state_path(state_dir: &Path) -> PathBuf {

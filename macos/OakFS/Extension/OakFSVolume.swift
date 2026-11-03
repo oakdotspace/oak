@@ -405,3 +405,74 @@ extension OakFSVolume: FSVolume.PathConfOperations {
     // Over-long names are rejected with ENAMETOOLONG rather than truncated.
     var truncatesLongNames: Bool { false }
 }
+
+// MARK: - FSVolume.XattrOperations
+// Native extended attributes, stored by the daemon per path in the mount's
+// state dir (never committed). Without this conformance the kernel stores
+// every xattr, starting with the `com.apple.provenance` it stamps on each
+// written file, in an AppleDouble `._name` sidecar file next to it.
+// `supportedXattrNames(for:)` is deliberately not implemented: that would put
+// FSKit in "limited" mode and only pass through the names it returned.
+extension OakFSVolume: FSVolume.XattrOperations {
+    func getXattr(
+        named name: FSFileName,
+        of item: FSItem,
+        replyHandler: @escaping (Data?, Error?) -> Void
+    ) {
+        guard let oakItem = item as? OakFSItem, let nameStr = name.string else {
+            replyHandler(nil, fs_errorForPOSIXError(EINVAL)); return
+        }
+        do {
+            let reply = try daemon.send(.getXattr(ino: oakItem.ino, name: nameStr))
+            guard case let .data(data) = reply else { replyHandler(nil, errno(from: reply)); return }
+            replyHandler(data, nil)
+        } catch {
+            replyHandler(nil, error)
+        }
+    }
+
+    func setXattr(
+        named name: FSFileName,
+        to value: Data?,
+        on item: FSItem,
+        policy: FSVolume.SetXattrPolicy,
+        replyHandler: @escaping (Error?) -> Void
+    ) {
+        guard let oakItem = item as? OakFSItem, let nameStr = name.string else {
+            replyHandler(fs_errorForPOSIXError(EINVAL)); return
+        }
+        let op: Op
+        switch policy {
+        case .delete:
+            op = .removeXattr(ino: oakItem.ino, name: nameStr)
+        case .mustCreate:
+            op = .setXattr(ino: oakItem.ino, name: nameStr, value: value ?? Data(), policy: .create)
+        case .mustReplace:
+            op = .setXattr(ino: oakItem.ino, name: nameStr, value: value ?? Data(), policy: .replace)
+        default:
+            op = .setXattr(ino: oakItem.ino, name: nameStr, value: value ?? Data(), policy: .always)
+        }
+        do {
+            let reply = try daemon.send(op)
+            if case .ok = reply { replyHandler(nil) } else { replyHandler(errno(from: reply)) }
+        } catch {
+            replyHandler(error)
+        }
+    }
+
+    func listXattrs(
+        of item: FSItem,
+        replyHandler: @escaping ([FSFileName]?, Error?) -> Void
+    ) {
+        guard let oakItem = item as? OakFSItem else {
+            replyHandler(nil, fs_errorForPOSIXError(EINVAL)); return
+        }
+        do {
+            let reply = try daemon.send(.listXattrs(ino: oakItem.ino))
+            guard case let .names(names) = reply else { replyHandler(nil, errno(from: reply)); return }
+            replyHandler(names.map { FSFileName(string: $0) }, nil)
+        } catch {
+            replyHandler(nil, error)
+        }
+    }
+}

@@ -26,7 +26,7 @@ use oak_core::{Repository, SqliteRepository};
 use tokio::runtime::Handle;
 
 use super::repo_cache::SharedBlobs;
-use super::state::{self, DirtyEntry, MountConfig, OverlayMeta};
+use super::state::{self, DirtyEntry, MountConfig, OverlayMeta, XattrMap};
 
 pub const ROOT_INODE: u64 = 1;
 
@@ -39,6 +39,31 @@ pub const MAX_CONCURRENT_FETCHES: usize = 8;
 /// remote for sizes. Short, so a transient failure (a dropped connection, one
 /// 5xx) heals within the same session instead of poisoning it.
 const REMOTE_SIZES_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// Longest extended-attribute name accepted (macOS `XATTR_MAXNAMELEN`).
+const XATTR_MAX_NAME_LEN: usize = 127;
+/// Largest extended-attribute value accepted. Every set rewrites
+/// `xattrs.json`, so this keeps one large value (a resource fork, say) from
+/// making every later set slow.
+const XATTR_MAX_VALUE_LEN: usize = 1 << 20;
+
+/// "No such attribute". macOS spells it `ENOATTR`; Linux has none and uses
+/// `ENODATA`.
+#[cfg(target_os = "macos")]
+pub const ENOATTR: i32 = libc::ENOATTR;
+#[cfg(not(target_os = "macos"))]
+pub const ENOATTR: i32 = libc::ENODATA;
+
+/// How [`MountCore::set_xattr`] treats an attribute that does or doesn't
+/// already exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XattrPolicy {
+    Always,
+    /// Fail with `EEXIST` if it exists.
+    Create,
+    /// Fail with [`ENOATTR`] if it doesn't.
+    Replace,
+}
 
 /// A cheap fingerprint of `overlay-meta.json` on disk. The mount server is a
 /// long-running process, but `oak commit` / `oak status` / `oak push` each run
@@ -287,6 +312,12 @@ pub struct MountCore {
     /// create can take many seconds. Skipping ignored paths keeps those
     /// writes O(1).
     ignore: IgnorePatterns,
+    /// Extended attributes set through the mount, by path, mirrored in
+    /// `xattrs.json`. Without them the macOS kernel falls back to AppleDouble
+    /// `._name` sidecar files, which would show up as new files. Kept apart
+    /// from the overlay so they never count as changes or get committed.
+    /// Lock order: never take `inner` while holding this.
+    xattrs: Mutex<XattrMap>,
 }
 
 struct Inner {
@@ -484,6 +515,7 @@ impl MountCore {
         // out-of-band commit is detectable.
         let last_overlay_sig = overlay_sig(&state_dir);
         let last_head = cache.get_branch_head(&cfg.virtual_branch).ok().flatten();
+        let xattrs = state::load_xattrs(&state_dir);
 
         // Load the repo's ignore rules from the mounted manifest so the write
         // path can skip recording build output (see the `ignore` field).
@@ -520,6 +552,7 @@ impl MountCore {
             cache_writer: Arc::new(tokio::sync::Mutex::new(())),
             shared_blobs,
             ignore,
+            xattrs: Mutex::new(xattrs),
         })
     }
 
@@ -1297,6 +1330,7 @@ impl MountCore {
         if overlay_path.exists() {
             let _ = std::fs::remove_file(&overlay_path);
         }
+        self.drop_xattrs(&path);
         self.persist_overlay().map_err(|e| {
             tracing::warn!(?e, "unlink: persist overlay-meta");
             libc::EIO
@@ -1317,10 +1351,13 @@ impl MountCore {
         if !child.children.is_empty() {
             return Err(libc::ENOTEMPTY);
         }
+        let path = child.path.clone();
         inner.nodes.remove(&child_ino);
         if let Some(p) = inner.nodes.get_mut(&parent) {
             p.children.remove(name);
         }
+        drop(inner);
+        self.drop_xattrs(&path);
         Ok(())
     }
 
@@ -1394,6 +1431,7 @@ impl MountCore {
             }
             (old_path, new_path, child_ino)
         };
+        self.move_xattrs(&old_path, &new_path);
         self.persist_overlay().map_err(|e| {
             tracing::warn!(?e, "rename: persist overlay-meta");
             libc::EIO
@@ -1426,6 +1464,114 @@ impl MountCore {
             .get(&ino)
             .map(|n| self.node_attr(n, &inner.overlay))
             .ok_or(libc::ENOENT)
+    }
+
+    // ---- extended attributes --------------------------------------------
+
+    /// The in-mount path of `ino`, which is what xattrs are keyed by (inode
+    /// numbers don't survive a daemon restart).
+    fn xattr_key(&self, ino: u64) -> std::result::Result<String, i32> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .nodes
+            .get(&ino)
+            .map(|n| n.path.clone())
+            .ok_or(libc::ENOENT)
+    }
+
+    /// `getxattr`: one attribute's value, or [`ENOATTR`].
+    pub fn get_xattr(&self, ino: u64, name: &str) -> std::result::Result<Vec<u8>, i32> {
+        let key = self.xattr_key(ino)?;
+        let xattrs = self.xattrs.lock().unwrap();
+        xattrs
+            .get(&key)
+            .and_then(|attrs| attrs.get(name))
+            .cloned()
+            .ok_or(ENOATTR)
+    }
+
+    /// `listxattr`: the names set on `ino`, sorted.
+    pub fn list_xattrs(&self, ino: u64) -> std::result::Result<Vec<String>, i32> {
+        let key = self.xattr_key(ino)?;
+        let xattrs = self.xattrs.lock().unwrap();
+        Ok(xattrs
+            .get(&key)
+            .map(|attrs| attrs.keys().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    /// `setxattr`: store `value` under `name` on `ino`, honoring `policy`.
+    pub fn set_xattr(
+        &self,
+        ino: u64,
+        name: &str,
+        value: &[u8],
+        policy: XattrPolicy,
+    ) -> std::result::Result<(), i32> {
+        if name.is_empty() {
+            return Err(libc::EINVAL);
+        }
+        if name.len() > XATTR_MAX_NAME_LEN {
+            return Err(libc::ENAMETOOLONG);
+        }
+        if value.len() > XATTR_MAX_VALUE_LEN {
+            return Err(libc::E2BIG);
+        }
+        let key = self.xattr_key(ino)?;
+        let mut xattrs = self.xattrs.lock().unwrap();
+        let exists = xattrs.get(&key).is_some_and(|a| a.contains_key(name));
+        match policy {
+            XattrPolicy::Create if exists => return Err(libc::EEXIST),
+            XattrPolicy::Replace if !exists => return Err(ENOATTR),
+            _ => {}
+        }
+        xattrs
+            .entry(key)
+            .or_default()
+            .insert(name.to_string(), value.to_vec());
+        self.save_xattrs_locked(&xattrs)
+    }
+
+    /// `removexattr`: delete `name` from `ino`, or [`ENOATTR`].
+    pub fn remove_xattr(&self, ino: u64, name: &str) -> std::result::Result<(), i32> {
+        let key = self.xattr_key(ino)?;
+        let mut xattrs = self.xattrs.lock().unwrap();
+        let attrs = xattrs.get_mut(&key).ok_or(ENOATTR)?;
+        attrs.remove(name).ok_or(ENOATTR)?;
+        if attrs.is_empty() {
+            xattrs.remove(&key);
+        }
+        self.save_xattrs_locked(&xattrs)
+    }
+
+    /// Forget the xattrs of a removed path. Best-effort, like the removal's
+    /// own overlay cleanup.
+    fn drop_xattrs(&self, path: &str) {
+        let mut xattrs = self.xattrs.lock().unwrap();
+        if xattrs.remove(path).is_some() {
+            let _ = self.save_xattrs_locked(&xattrs);
+        }
+    }
+
+    /// Carry a renamed path's xattrs to its new path. Whatever the
+    /// destination had is gone with the file the rename replaced.
+    fn move_xattrs(&self, old_path: &str, new_path: &str) {
+        let mut xattrs = self.xattrs.lock().unwrap();
+        let moved = xattrs.remove(old_path);
+        let replaced = xattrs.remove(new_path);
+        if let Some(attrs) = moved {
+            xattrs.insert(new_path.to_string(), attrs);
+        } else if replaced.is_none() {
+            return;
+        }
+        let _ = self.save_xattrs_locked(&xattrs);
+    }
+
+    fn save_xattrs_locked(&self, xattrs: &XattrMap) -> std::result::Result<(), i32> {
+        state::save_xattrs(&self.state_dir, xattrs).map_err(|e| {
+            tracing::warn!(?e, "mount: persist xattrs");
+            libc::EIO
+        })
     }
 
     // ---- overlay persistence / reconciliation ---------------------------
@@ -2061,6 +2207,70 @@ mod tests {
     /// be recorded as tracked overlay entries. Recording them forced a full
     /// `overlay-meta.json` rewrite on every create/write, turning a build that
     /// emits tens of thousands of artifacts into an O(n²) crawl.
+    #[test]
+    fn xattrs_survive_a_daemon_restart_and_stay_out_of_the_overlay() {
+        let (core, cache, rt, dir) = build_core(&[("src/main.rs", b"fn main() {}\n")]);
+        let ino = ino_of(&core, "src/main.rs").unwrap();
+        core.set_xattr(
+            ino,
+            "com.apple.provenance",
+            b"\x01\x02",
+            XattrPolicy::Always,
+        )
+        .unwrap();
+        core.set_xattr(ino, "gone", b"x", XattrPolicy::Always)
+            .unwrap();
+        core.remove_xattr(ino, "gone").unwrap();
+
+        // An xattr is not a content change: nothing for `oak commit` to pick up.
+        assert!(state::overlay_is_clean(dir.path()));
+        assert!(!is_dirty(&core, "src/main.rs"));
+
+        // A new daemon over the same state dir sees the same attributes.
+        let base_tree = {
+            let inner = core.inner.lock().unwrap();
+            match &inner.nodes[&ROOT_INODE].kind {
+                NodeKind::Directory { base_tree, .. } => base_tree.clone().unwrap(),
+                _ => unreachable!(),
+            }
+        };
+        let restarted = MountCore::new(
+            core.cfg.clone(),
+            cache,
+            &Manifest {
+                hash: base_tree,
+                entries: Vec::new(),
+            },
+            &HashMap::new(),
+            None,
+            rt.handle().clone(),
+            dir.path().to_path_buf(),
+            SystemTime::now(),
+        )
+        .unwrap();
+        let ino = ino_of(&restarted, "src/main.rs").unwrap();
+        assert_eq!(
+            restarted.list_xattrs(ino).unwrap(),
+            vec!["com.apple.provenance".to_string()]
+        );
+        assert_eq!(
+            restarted.get_xattr(ino, "com.apple.provenance").unwrap(),
+            b"\x01\x02".to_vec()
+        );
+        assert_eq!(restarted.get_xattr(ino, "gone"), Err(ENOATTR));
+    }
+
+    #[test]
+    fn xattrs_on_a_directory_go_with_rmdir() {
+        let (core, _cache, _rt, dir) = build_core(&[]);
+        let d = core.mkdir(ROOT_INODE, OsStr::new("d")).unwrap().ino;
+        core.set_xattr(d, "k", b"v", XattrPolicy::Always).unwrap();
+        core.rmdir(ROOT_INODE, OsStr::new("d")).unwrap();
+        assert!(state::load_xattrs(dir.path()).is_empty());
+        let d = core.mkdir(ROOT_INODE, OsStr::new("d")).unwrap().ino;
+        assert!(core.list_xattrs(d).unwrap().is_empty());
+    }
+
     #[test]
     fn ignored_build_output_is_not_recorded_in_overlay() {
         use std::ffi::OsStr;

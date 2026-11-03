@@ -8,8 +8,11 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use super::protocol::{kind_to_u8, AttrWire, DirEntryWire, Op, Reply, PROTOCOL_VERSION};
-use crate::commands::mount::core::{MountCore, NodeAttr, ReadSource};
+use super::protocol::{
+    kind_to_u8, AttrWire, DirEntryWire, Op, Reply, MIN_EXTENSION_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, XATTR_ALWAYS, XATTR_CREATE, XATTR_REPLACE,
+};
+use crate::commands::mount::core::{MountCore, NodeAttr, ReadSource, XattrPolicy};
 
 pub struct MountServer {
     core: Arc<MountCore>,
@@ -25,20 +28,30 @@ impl MountServer {
     pub fn handle(&self, op: Op) -> Reply {
         match op {
             Op::Hello { protocol_version } => {
-                // The extension is announcing its wire-protocol version. We only
-                // report ours back; the extension decides whether the pair is
-                // compatible and refuses the mount if not (it owns the user-facing
-                // UI). Log loudly on a mismatch so `oak --verbose` / OAK_LOG shows
-                // the skew from the daemon side too.
-                if protocol_version != PROTOCOL_VERSION {
-                    tracing::warn!(
-                        extension = protocol_version,
-                        daemon = PROTOCOL_VERSION,
-                        "fskit: wire-protocol mismatch — the Oak Mount app and the \
-                         oak CLI are different versions; the extension will refuse the \
-                         mount. Update both to the same Oak release."
-                    );
+                // The extension is announcing its wire-protocol version, and it
+                // refuses the mount unless we answer with exactly that version
+                // (it owns the user-facing UI). Newer versions only added ops, so
+                // an older extension we can still serve gets its own version
+                // back. Anything else gets ours, and the extension refuses. Log
+                // loudly then so `oak --verbose` / OAK_LOG shows the skew from
+                // the daemon side too.
+                if (MIN_EXTENSION_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol_version) {
+                    if protocol_version != PROTOCOL_VERSION {
+                        tracing::info!(
+                            extension = protocol_version,
+                            daemon = PROTOCOL_VERSION,
+                            "fskit: serving an older Oak Mount app"
+                        );
+                    }
+                    return Reply::Hello { protocol_version };
                 }
+                tracing::warn!(
+                    extension = protocol_version,
+                    daemon = PROTOCOL_VERSION,
+                    "fskit: wire-protocol mismatch — the Oak Mount app and the \
+                     oak CLI are different versions; the extension will refuse the \
+                     mount. Update both to the same Oak release."
+                );
                 Reply::Hello {
                     protocol_version: PROTOCOL_VERSION,
                 }
@@ -180,6 +193,35 @@ impl MountServer {
             },
             Op::Truncate { ino, size } => match self.core.truncate(ino, size) {
                 Ok(a) => Reply::Attr(attr_wire(&a)),
+                Err(errno) => Reply::Errno(errno),
+            },
+            Op::GetXattr { ino, name } => match self.core.get_xattr(ino, &name) {
+                Ok(value) => Reply::Data(value),
+                Err(errno) => Reply::Errno(errno),
+            },
+            Op::SetXattr {
+                ino,
+                name,
+                value,
+                policy,
+            } => {
+                let policy = match policy {
+                    XATTR_ALWAYS => XattrPolicy::Always,
+                    XATTR_CREATE => XattrPolicy::Create,
+                    XATTR_REPLACE => XattrPolicy::Replace,
+                    _ => return Reply::Errno(libc::EINVAL),
+                };
+                match self.core.set_xattr(ino, &name, &value, policy) {
+                    Ok(()) => Reply::Ok,
+                    Err(errno) => Reply::Errno(errno),
+                }
+            }
+            Op::ListXattrs { ino } => match self.core.list_xattrs(ino) {
+                Ok(names) => Reply::Names(names),
+                Err(errno) => Reply::Errno(errno),
+            },
+            Op::RemoveXattr { ino, name } => match self.core.remove_xattr(ino, &name) {
+                Ok(()) => Reply::Ok,
                 Err(errno) => Reply::Errno(errno),
             },
         }
@@ -335,6 +377,215 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION
             }
         );
+    }
+
+    #[test]
+    fn hello_accepts_older_compatible_extension() {
+        let (srv, _rt, _dir) = server_with(&[]);
+        // A v2 extension never sends the xattr ops, so the daemon answers with
+        // v2 and the extension's exact-match check passes.
+        for v in MIN_EXTENSION_PROTOCOL_VERSION..=PROTOCOL_VERSION {
+            assert_eq!(
+                srv.handle(Op::Hello {
+                    protocol_version: v
+                }),
+                Reply::Hello {
+                    protocol_version: v
+                }
+            );
+        }
+        assert_eq!(
+            srv.handle(Op::Hello {
+                protocol_version: MIN_EXTENSION_PROTOCOL_VERSION - 1
+            }),
+            Reply::Hello {
+                protocol_version: PROTOCOL_VERSION
+            }
+        );
+    }
+
+    fn lookup_ino(srv: &MountServer, name: &str) -> u64 {
+        match srv.handle(Op::Lookup {
+            parent: 1,
+            name: name.into(),
+        }) {
+            Reply::Attr(a) => a.ino,
+            other => panic!("expected attr for {name}, got {other:?}"),
+        }
+    }
+
+    fn set_xattr(srv: &MountServer, ino: u64, name: &str, value: &[u8], policy: u8) -> Reply {
+        srv.handle(Op::SetXattr {
+            ino,
+            name: name.into(),
+            value: value.to_vec(),
+            policy,
+        })
+    }
+
+    #[test]
+    fn xattr_set_get_list_remove() {
+        let (srv, _rt, _dir) = server_with(&[("foo.txt", b"hi")]);
+        let ino = lookup_ino(&srv, "foo.txt");
+        let enoattr = Reply::Errno(crate::commands::mount::core::ENOATTR);
+
+        assert_eq!(srv.handle(Op::ListXattrs { ino }), Reply::Names(vec![]));
+        assert_eq!(
+            srv.handle(Op::GetXattr {
+                ino,
+                name: "com.apple.provenance".into()
+            }),
+            enoattr
+        );
+
+        assert_eq!(
+            set_xattr(
+                &srv,
+                ino,
+                "com.apple.provenance",
+                &[1, 0, 255],
+                XATTR_ALWAYS
+            ),
+            Reply::Ok
+        );
+        assert_eq!(
+            set_xattr(&srv, ino, "b.attr", b"x", XATTR_ALWAYS),
+            Reply::Ok
+        );
+        assert_eq!(
+            srv.handle(Op::GetXattr {
+                ino,
+                name: "com.apple.provenance".into()
+            }),
+            Reply::Data(vec![1, 0, 255])
+        );
+        assert_eq!(
+            srv.handle(Op::ListXattrs { ino }),
+            Reply::Names(vec!["b.attr".into(), "com.apple.provenance".into()])
+        );
+
+        assert_eq!(
+            srv.handle(Op::RemoveXattr {
+                ino,
+                name: "b.attr".into()
+            }),
+            Reply::Ok
+        );
+        assert_eq!(
+            srv.handle(Op::RemoveXattr {
+                ino,
+                name: "b.attr".into()
+            }),
+            enoattr
+        );
+        assert_eq!(
+            srv.handle(Op::ListXattrs { ino }),
+            Reply::Names(vec!["com.apple.provenance".into()])
+        );
+    }
+
+    #[test]
+    fn xattr_set_policies() {
+        let (srv, _rt, _dir) = server_with(&[("foo.txt", b"hi")]);
+        let ino = lookup_ino(&srv, "foo.txt");
+
+        assert_eq!(
+            set_xattr(&srv, ino, "a", b"1", XATTR_REPLACE),
+            Reply::Errno(crate::commands::mount::core::ENOATTR)
+        );
+        assert_eq!(set_xattr(&srv, ino, "a", b"1", XATTR_CREATE), Reply::Ok);
+        assert_eq!(
+            set_xattr(&srv, ino, "a", b"2", XATTR_CREATE),
+            Reply::Errno(libc::EEXIST)
+        );
+        assert_eq!(set_xattr(&srv, ino, "a", b"3", XATTR_REPLACE), Reply::Ok);
+        assert_eq!(
+            srv.handle(Op::GetXattr {
+                ino,
+                name: "a".into()
+            }),
+            Reply::Data(b"3".to_vec())
+        );
+        assert_eq!(
+            set_xattr(&srv, ino, "a", b"4", 9),
+            Reply::Errno(libc::EINVAL)
+        );
+        assert_eq!(
+            set_xattr(&srv, ino, "", b"4", XATTR_ALWAYS),
+            Reply::Errno(libc::EINVAL)
+        );
+        assert_eq!(
+            set_xattr(&srv, ino, &"n".repeat(128), b"4", XATTR_ALWAYS),
+            Reply::Errno(libc::ENAMETOOLONG)
+        );
+        assert_eq!(
+            srv.handle(Op::GetXattr {
+                ino: 999_999,
+                name: "a".into()
+            }),
+            Reply::Errno(libc::ENOENT)
+        );
+    }
+
+    #[test]
+    fn xattrs_follow_rename_and_go_with_unlink() {
+        let (srv, _rt, _dir) = server_with(&[("a.txt", b"1"), ("b.txt", b"2")]);
+        let a = lookup_ino(&srv, "a.txt");
+        let b = lookup_ino(&srv, "b.txt");
+        assert_eq!(set_xattr(&srv, a, "from.a", b"a", XATTR_ALWAYS), Reply::Ok);
+        assert_eq!(set_xattr(&srv, b, "from.b", b"b", XATTR_ALWAYS), Reply::Ok);
+
+        // Renaming a over b replaces b, and b's xattrs with it.
+        assert_eq!(
+            srv.handle(Op::Rename {
+                parent: 1,
+                name: "a.txt".into(),
+                newparent: 1,
+                newname: "b.txt".into(),
+            }),
+            Reply::Ok
+        );
+        let moved = lookup_ino(&srv, "b.txt");
+        assert_eq!(
+            srv.handle(Op::ListXattrs { ino: moved }),
+            Reply::Names(vec!["from.a".into()])
+        );
+
+        // A new file at an unlinked path starts with no xattrs.
+        assert_eq!(
+            srv.handle(Op::Unlink {
+                parent: 1,
+                name: "b.txt".into()
+            }),
+            Reply::Ok
+        );
+        let fresh = match srv.handle(Op::Create {
+            parent: 1,
+            name: "b.txt".into(),
+            exec: false,
+        }) {
+            Reply::Attr(a) => a.ino,
+            other => panic!("expected attr, got {other:?}"),
+        };
+        assert_eq!(
+            srv.handle(Op::ListXattrs { ino: fresh }),
+            Reply::Names(vec![])
+        );
+    }
+
+    #[test]
+    fn xattrs_are_saved_to_state_dir_not_overlay() {
+        let (srv, _rt, dir) = server_with(&[("foo.txt", b"hi")]);
+        let ino = lookup_ino(&srv, "foo.txt");
+        assert_eq!(
+            set_xattr(&srv, ino, "com.apple.provenance", b"p", XATTR_ALWAYS),
+            Reply::Ok
+        );
+        // Setting an xattr is not a content change: nothing to commit.
+        assert!(crate::commands::mount::state::overlay_is_clean(dir.path()));
+
+        let saved = crate::commands::mount::state::load_xattrs(dir.path());
+        assert_eq!(saved["foo.txt"]["com.apple.provenance"], b"p".to_vec());
     }
 
     #[test]

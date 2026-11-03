@@ -24,7 +24,23 @@ use crate::commands::mount::core::EntryKind;
 /// [`Reply`], and bump `kOakProtocolVersion` in lockstep.
 ///
 /// History: v1 → v2 added [`Op::Readlink`] (symlink target resolution).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// v2 → v3 added the extended-attribute ops ([`Op::GetXattr`],
+/// [`Op::SetXattr`], [`Op::ListXattrs`], [`Op::RemoveXattr`]) and
+/// [`Reply::Names`].
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// Oldest extension protocol this daemon still serves. v3 only added ops, so a
+/// v2 extension (which never sends them) works unchanged against a v3 daemon.
+/// [`Op::Hello`] answers such an extension with its own version, which passes
+/// its exact-match check.
+pub const MIN_EXTENSION_PROTOCOL_VERSION: u32 = 2;
+
+/// [`Op::SetXattr`] policy: set the value whether or not it exists.
+pub const XATTR_ALWAYS: u8 = 0;
+/// [`Op::SetXattr`] policy: fail with `EEXIST` if the attribute exists.
+pub const XATTR_CREATE: u8 = 1;
+/// [`Op::SetXattr`] policy: fail with `ENOATTR` if the attribute is missing.
+pub const XATTR_REPLACE: u8 = 2;
 
 /// File-type tag on the wire. Mirrors [`EntryKind`].
 pub const KIND_DIR: u8 = 0;
@@ -105,6 +121,30 @@ pub enum Op {
         ino: u64,
         size: u64,
     },
+    /// Read one extended attribute. Answered with [`Reply::Data`], or
+    /// [`Reply::Errno`] carrying `ENOATTR` if it isn't set.
+    GetXattr {
+        ino: u64,
+        name: String,
+    },
+    /// Set one extended attribute. `policy` is one of [`XATTR_ALWAYS`],
+    /// [`XATTR_CREATE`] or [`XATTR_REPLACE`] (FSKit's `SetXattrPolicy`; its
+    /// `delete` case is sent as [`Op::RemoveXattr`]).
+    SetXattr {
+        ino: u64,
+        name: String,
+        value: Vec<u8>,
+        policy: u8,
+    },
+    /// List the extended attribute names set on `ino` ([`Reply::Names`]).
+    ListXattrs {
+        ino: u64,
+    },
+    /// Remove one extended attribute; `ENOATTR` if it isn't set.
+    RemoveXattr {
+        ino: u64,
+        name: String,
+    },
 }
 
 /// A stat result on the wire.
@@ -138,6 +178,8 @@ pub enum Reply {
     /// File-read bytes ([`Op::Read`]) or a symlink target ([`Op::Readlink`]).
     Data(Vec<u8>),
     Written(u32),
+    /// Extended attribute names ([`Op::ListXattrs`]).
+    Names(Vec<String>),
     Ok,
     /// A POSIX errno the extension surfaces to the kernel.
     Errno(i32),
@@ -174,6 +216,21 @@ mod tests {
                 newparent: 2,
                 newname: "b".into(),
             },
+            Op::GetXattr {
+                ino: 7,
+                name: "com.apple.provenance".into(),
+            },
+            Op::SetXattr {
+                ino: 7,
+                name: "user.x".into(),
+                value: vec![0, 1, 255],
+                policy: XATTR_CREATE,
+            },
+            Op::ListXattrs { ino: 7 },
+            Op::RemoveXattr {
+                ino: 7,
+                name: "user.x".into(),
+            },
         ];
         for op in ops {
             let bytes = serde_json::to_vec(&op).unwrap();
@@ -197,6 +254,7 @@ mod tests {
             }),
             Reply::Data(vec![0, 1, 2]),
             Reply::Written(11),
+            Reply::Names(vec!["com.apple.provenance".into()]),
             Reply::Ok,
             Reply::Errno(libc::ENOENT),
         ];
@@ -205,5 +263,29 @@ mod tests {
             let back: Reply = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(r, back);
         }
+    }
+
+    /// The Swift side hand-encodes these shapes (see `Wire.swift`); pin the
+    /// exact JSON so a serde change can't silently break it.
+    #[test]
+    fn xattr_wire_shapes_match_swift() {
+        let op = Op::SetXattr {
+            ino: 3,
+            name: "n".into(),
+            value: vec![1, 2],
+            policy: XATTR_REPLACE,
+        };
+        assert_eq!(
+            serde_json::to_string(&op).unwrap(),
+            r#"{"SetXattr":{"ino":3,"name":"n","value":[1,2],"policy":2}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Op::ListXattrs { ino: 3 }).unwrap(),
+            r#"{"ListXattrs":{"ino":3}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Reply::Names(vec!["a".into()])).unwrap(),
+            r#"{"Names":["a"]}"#
+        );
     }
 }
