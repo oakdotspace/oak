@@ -58,10 +58,15 @@
 #     how `oak upgrade --channel nightly` learns what's published without
 #     downloading a binary (cli/src/commands/update_channel.rs).
 #   * Publishing stages everything on oak.space as the fixed version
-#     `nightly`, replacing last night's, and never promotes it: no Oak
-#     release, no outbox, and /api/releases/latest never moves. The
-#     preflight skips the build when every platform already serves this
-#     commit (NIGHTLY_FORCE=true rebuilds anyway).
+#     `nightly`, replacing last night's, and never promotes it: no outbox, and
+#     /api/releases/latest never moves. The preflight skips the build when
+#     every platform already serves this commit (NIGHTLY_FORCE=true rebuilds
+#     anyway).
+#   * Each nightly is also an Oak prerelease, nightly-<id> on oak/oak, so the
+#     Releases page and GitHub (through the mirror's release sync) carry it.
+#     Only the newest NIGHTLY_KEEP stay; older ones are deleted. oak.space's
+#     `nightly` version stays what `oak upgrade` reads, so a failure here can't
+#     reach clients: it fails the run after the channel has updated.
 #
 # Publishing happens only for a deploy of `main` with RELEASE_DRY_RUN unset.
 # Anything else (a dry run, a deploy from another branch the environment
@@ -69,7 +74,7 @@
 # the signing secrets: it then builds ad-hoc-signed binaries and skips the app.
 #
 # Environment: OAK_CI_* (injected by Oak CI), RELEASE_CHANNEL (stable, the
-# default, or nightly), NIGHTLY_FORCE, RELEASE_DRY_RUN,
+# default, or nightly), NIGHTLY_FORCE, NIGHTLY_KEEP, RELEASE_DRY_RUN,
 # RELEASE_VERSION (optional vX.Y.Z check), OAK_URL, OAK_REPO, OAK_BIN,
 # RELEASE_OUTBOX, SIGNING_KEYCHAIN (from prepare), and per-step secrets:
 # OAK_API_KEY, OAK_ADMIN_API_KEY, MINISIGN_SECKEY, MINISIGN_PASSWORD,
@@ -128,6 +133,11 @@ case "$CHANNEL" in
 esac
 # The oak.space release version the nightly occupies. Never promoted.
 NIGHTLY_VERSION=nightly
+# Nightly prereleases kept on the release repo, counting the newest.
+NIGHTLY_KEEP="${NIGHTLY_KEEP:-7}"
+case "$NIGHTLY_KEEP" in
+  ''|*[!0-9]*|0) die "NIGHTLY_KEEP must be a positive integer, not '$NIGHTLY_KEEP'." ;;
+esac
 
 is_nightly() { [ "$CHANNEL" = nightly ]; }
 
@@ -370,6 +380,10 @@ preflight_nightly() {
     [ "${!flag:-false}" = "true" ] || missing="$missing $name"
   done
   [ -z "$missing" ] || die "a nightly needs these environment secrets:$missing. Add them in Settings -> Environments -> nightly, or set RELEASE_DRY_RUN=true."
+  # Not a hard requirement: the update channel works without the prerelease.
+  if [ "${HAS_OAK_RELEASE_API_KEY:-false}" != "true" ] || [ ! -x "$OAK_BIN" ]; then
+    warn "no OAK_RELEASE_API_KEY or oak CLI: this nightly updates the channel but creates no Oak prerelease."
+  fi
 
   local code
   code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$OAK_URL/api/releases/stage" -H 'Content-Type: application/json' -d '{}')
@@ -778,6 +792,54 @@ publish_nightly() {
     echo "OK $platform"
   done
   echo "Published nightly $build on $OAK_URL (version '$NIGHTLY_VERSION'; never promoted)."
+  publish_nightly_release "$build"
+}
+
+# Publish this build as the Oak prerelease nightly-<build>: a draft until every
+# asset is up, so the mirror's release sync sees it whole. A rerun of one
+# commit on one day reuses the name, so a leftover draft is replaced and a
+# published one left alone. Then drop nightlies past NIGHTLY_KEEP.
+publish_nightly_release() {
+  local build="$1" tag="nightly-$1" state assets=() f name
+  if [ -z "${OAK_API_KEY:-}" ] || [ ! -x "$OAK_BIN" ]; then
+    warn "no OAK_RELEASE_API_KEY or oak CLI: skipping the Oak prerelease."
+    return 0
+  fi
+  # shellcheck source=scripts/release-state.sh
+  source scripts/release-state.sh
+  for f in "${EXPECTED[@]}"; do
+    [ -f "target/releases/$f" ] || die "target/releases/$f is missing; a nightly prerelease ships all ${#EXPECTED[@]} assets."
+    assets+=("$f")
+  done
+  state=$(oak_release_state "$tag") || die "can't read release $tag (details above)."
+  case "$state" in
+    published)
+      echo "Oak prerelease $tag is already published."
+      ;;
+    draft|absent)
+      if [ "$state" = draft ]; then
+        echo "Deleting the draft prerelease $tag an earlier run left."
+        oak_release delete "$tag" --json >/dev/null || die "can't delete the draft prerelease $tag (details above)."
+      fi
+      (cd target/releases && oak_release create "$tag" --draft --prerelease --commit "$(state_get commit)" \
+        --title "Nightly $build" --notes "Build of \`main\` at $(state_get commit). Rolling; deleted after $NIGHTLY_KEEP newer nightlies." \
+        "${assets[@]}" --json) > "$STATE_DIR/nightly-draft.json" \
+        || die "can't create the prerelease $tag (details above)."
+      oak_release edit "$tag" --publish --finalize --json > "$STATE_DIR/nightly-release.json" \
+        || die "can't publish the prerelease $tag (details above)."
+      jq -e '.tag.draft == false and .tag.finalized == true' "$STATE_DIR/nightly-release.json" >/dev/null \
+        || die "prerelease $tag is still a draft or not finalized after publishing."
+      echo "Published Oak prerelease $tag ($OAK_URL/$OAK_REPO/releases/tag/$tag)."
+      ;;
+  esac
+
+  oak_release list --limit 1000 --json > "$STATE_DIR/nightly-tags.json" || die "oak release list failed (details above)."
+  nightly_tags_to_prune "$STATE_DIR/nightly-tags.json" "$NIGHTLY_KEEP" > "$STATE_DIR/nightly-prune" \
+    || die "can't read the nightly prereleases (details above)."
+  while IFS= read -r name; do
+    echo "Deleting old nightly $name."
+    oak_release delete "$name" --json >/dev/null || die "can't delete $name (details above)."
+  done < "$STATE_DIR/nightly-prune"
 }
 
 # Create the Oak release as an invisible DRAFT tag on commit $2, with every

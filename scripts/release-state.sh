@@ -329,3 +329,32 @@ release_tag_state() {
       return 1 ;;
   esac
 }
+
+# nightly_tags_to_prune LIST_JSON_FILE KEEP
+#
+# Prints, one per line, the published nightly prereleases past the newest KEEP
+# in an `oak release list --json` payload. Names are nightly-YYYYMMDD.<hash>,
+# so a day sorts lexically; published_at breaks ties within a day. Fails closed
+# on anything else: a wrong answer here deletes a release. Tags that aren't
+# prereleases named this way, and drafts, are never listed.
+nightly_tags_to_prune() {
+  local file="$1" keep="$2"
+  jq -e 'type == "object" and (.tags | type == "array")' "$file" >/dev/null 2>&1 || {
+    echo "error: not a server \`oak release list --json\` payload — failing closed. Raw payload:" >&2
+    cat "$file" >&2 || true
+    return 1
+  }
+  jq -e '.truncated != true' "$file" >/dev/null || {
+    echo "error: the release listing is truncated — failing closed" >&2
+    return 1
+  }
+  jq -r --argjson keep "$keep" '
+    [ .tags[]
+      | select(.prerelease == true and .draft == false)
+      | select(.name | test("^nightly-[0-9]{8}\\.[0-9a-f]{8}$")) ]
+    | sort_by([.name[8:16], .published_at])
+    | reverse
+    | .[$keep:]
+    | .[].name
+  ' "$file"
+}

@@ -25,8 +25,11 @@
 # Linux mount backend (fuser, default-features = false) never links libfuse,
 # and the mount tests exercise MountCore without FUSE — nothing here touches
 # /dev/fuse.
+# `branches` keeps tags out: a bare `push:` also fires for every tag, and a
+# nightly publishes one a day.
 on:
   push:
+    branches: ['**']
   workflow_dispatch:
 env:
   CARGO_TERM_COLOR: always

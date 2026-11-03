@@ -681,6 +681,43 @@ expect_tag "missing draft flag -> refused" "" 1
 printf 'not json' > "$TMP/tags.json"
 expect_tag "unparseable listing -> refused" "" 1
 
+# ------------------------------------------------- nightly_tags_to_prune
+# Decides which releases get deleted, so it refuses anything it can't read and
+# lists only published nightlies. Listing order mustn't matter.
+expect_prune() { # NAME KEEP EXPECTED_OUT EXPECTED_RC
+  local out rc
+  out=$(nightly_tags_to_prune "$TMP/tags.json" "$2" 2>"$TMP/err.log"); rc=$?
+  if [ "$rc" -eq "$4" ] && [ "$out" = "$3" ]; then
+    ok "prune: $1"
+  else
+    bad "prune: $1 (rc=$rc out='$out', want rc=$4 out='$3')"; sed 's/^/    /' "$TMP/err.log" >&2
+  fi
+}
+nightly() { # DATE HASH [PUBLISHED_AT]
+  printf '{name: "nightly-%s.%s", prerelease: true, draft: false, published_at: "%s"}' "$1" "$2" "${3:-$1}"
+}
+N1=$(nightly 20261101 aaaaaaaa); N2=$(nightly 20261102 bbbbbbbb); N3=$(nightly 20261103 cccccccc)
+tags_json "{source: \"remote\", tags: [$N2, $N3, $N1]}"
+expect_prune "drops oldest past keep, however listed" 2 "nightly-20261101.aaaaaaaa" 0
+expect_prune "lists oldest last" 1 $'nightly-20261102.bbbbbbbb\nnightly-20261101.aaaaaaaa' 0
+expect_prune "within keep -> nothing" 3 "" 0
+SAME1=$(nightly 20261103 dddddddd 2026-11-03T01:00:00Z); SAME2=$(nightly 20261103 eeeeeeee 2026-11-03T09:00:00Z)
+tags_json "{source: \"remote\", tags: [$SAME2, $SAME1]}"
+expect_prune "same day -> older publish goes" 1 "nightly-20261103.dddddddd" 0
+tags_json "{source: \"remote\", tags: [
+  {name: \"$V\", prerelease: false, draft: false, published_at: \"x\"},
+  {name: \"nightly-20261101.aaaaaaaa\", prerelease: false, draft: false, published_at: \"x\"},
+  {name: \"nightly-20261101.aaaaaaaa\", prerelease: true, draft: true, published_at: null},
+  {name: \"nightly-notes\", prerelease: true, draft: false, published_at: \"x\"},
+  {name: \"v1.0.0-rc1\", prerelease: true, draft: false, published_at: \"x\"}]}"
+expect_prune "stable, draft and other prereleases are never listed" 1 "" 0
+tags_json '{source: "remote", tags: [], truncated: true}'
+expect_prune "truncated listing -> refused" 1 "" 1
+tags_json '{source: "remote"}'
+expect_prune "no tags array -> refused" 1 "" 1
+printf 'not json' > "$TMP/tags.json"
+expect_prune "unparseable listing -> refused" 1 "" 1
+
 echo
 echo "release-state tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

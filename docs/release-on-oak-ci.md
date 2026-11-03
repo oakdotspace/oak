@@ -27,10 +27,15 @@ same version at once. crates.io publishing
 and the nightly channel (below) run on the same Mac.
 
 `oak upgrade`, its daily update check and `install.sh` all read oak.space.
-This workflow no longer publishes GitHub releases. Clients up to 0.106.0 read
-GitHub's `/releases/latest`, so they stop seeing new versions: they stay on
-the last GitHub release until they reinstall with `install.sh`. The GitHub
-canary build (`canary.yml`) is in the same position: newer clients'
+This workflow doesn't publish to GitHub itself. oak.space's GitHub mirror does
+that: with **Publish releases to GitHub** on under the repo's Settings →
+Export, every published Oak release, nightlies included, appears on
+`oakdotspace/oak` with its assets, and a tag deleted here is deleted there.
+The sync runs on the server after publishing and never fails this workflow, so
+check its status on that settings page. Stable releases become GitHub's Latest,
+which keeps clients up to 0.106.0 updating, since they read GitHub's
+`/releases/latest`. It leaves releases it didn't create alone, including
+`v0.109.1` and older and the `canary` release from `canary.yml`: newer clients'
 `oak upgrade --canary` installs the current nightly from oak.space instead.
 
 ## Nightly builds
@@ -44,7 +49,15 @@ the release key under the trusted comment
 `oak-nightly version=vX.Y.Z build=<id> commit=<Oak commit>`. It stages them on
 oak.space as the release version `nightly`, replacing the previous night's,
 and never promotes it, so `/api/releases/latest`, `install.sh` and stable
-`oak upgrade` never see it. It creates no Oak release.
+`oak upgrade` never see it.
+
+Each nightly is also an Oak prerelease, `nightly-YYYYMMDD.<hash>`, with every
+artifact attached, so the Releases page lists it. Only the newest seven stay
+(the variable `NIGHTLY_KEEP` changes that); the run deletes older ones.
+`oak upgrade` doesn't read these tags, so this step can't affect clients. It
+runs after the channel has updated: if it fails the run fails, but a retry
+stops at "already serves this commit", and the next commit's nightly is the
+next prerelease. Without `OAK_RELEASE_API_KEY` the run warns and skips it.
 
 Users opt in with `oak upgrade --channel nightly`. The client fetches
 `/api/releases/nightly/<platform>/minisig`, reads the version and build from
@@ -131,10 +144,11 @@ In the same place, create `nightly`:
   `oak` is logged in as (step 4 deploys as that account).
 - **Runners:** bind the same runner uuid. A runner can serve several
   environments; it still runs one job at a time.
-- **Secrets:** the same values as `production`, except `OAK_RELEASE_API_KEY`,
-  which the nightly doesn't use: `OAK_ADMIN_API_KEY`, `MINISIGN_SECKEY`,
-  `MINISIGN_PASSWORD`, and every `MACOS_*` secret.
-- **Variables** (optional): `NIGHTLY_FORCE`, `RELEASE_DRY_RUN`, `OAK_URL`.
+- **Secrets:** the same values as `production`: `OAK_ADMIN_API_KEY`,
+  `OAK_RELEASE_API_KEY`, `MINISIGN_SECKEY`, `MINISIGN_PASSWORD`, and every
+  `MACOS_*` secret.
+- **Variables** (optional): `NIGHTLY_FORCE`, `NIGHTLY_KEEP`, `RELEASE_DRY_RUN`,
+  `OAK_URL`, `OAK_REPO`, `OAK_BIN`.
 
 ### 4. The nightly schedule
 

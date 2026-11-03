@@ -8,9 +8,10 @@
 # The same phases as release.yml, run by scripts/release-oak-ci.sh with
 # RELEASE_CHANNEL=nightly; its header says what the nightly does differently
 # (the build stamp, the trusted comment clients read the build from, and
-# publishing without an Oak release or promotion). When every platform
-# already serves a nightly of this commit, the preflight says so and nothing
-# is built; set the environment variable NIGHTLY_FORCE=true to rebuild anyway.
+# publishing with no promotion, plus a dated Oak prerelease). When every
+# platform already serves a nightly of this commit, the preflight says so and
+# nothing is built; set the environment variable NIGHTLY_FORCE=true to rebuild
+# anyway.
 #
 # Trigger: a deploy to this repo's `nightly` environment:
 #   oak ci deploy --environment nightly --workflow nightly --yes
@@ -21,15 +22,18 @@
 # `nightly` as well as `production`. It runs one job at a time, so a nightly
 # and a release never overlap.
 #
-# Secrets (in the `nightly` environment; the same values as `production`'s,
-# without OAK_RELEASE_API_KEY):
+# Secrets (in the `nightly` environment; the same values as `production`'s):
 #   OAK_ADMIN_API_KEY            oak.space release staging
+#   OAK_RELEASE_API_KEY          oak.space API key with write access to
+#                                OAK_REPO: publishes the nightly prerelease.
+#                                Without it the run only updates the channel
 #   MINISIGN_SECKEY, MINISIGN_PASSWORD
 #   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_KEYCHAIN_PASSWORD
 #   MACOS_SIGN_IDENTITY          optional cross-check of the derived identity
 #   MACOS_HOST_PROFILE_BASE64, MACOS_EXT_PROFILE_BASE64
 #   MACOS_NOTARY_KEY_BASE64, MACOS_NOTARY_KEY_ID, MACOS_NOTARY_ISSUER_ID
-# Variables (optional): NIGHTLY_FORCE, RELEASE_DRY_RUN, OAK_URL.
+# Variables (optional): NIGHTLY_FORCE, NIGHTLY_KEEP, RELEASE_DRY_RUN, OAK_URL,
+# OAK_REPO, OAK_BIN.
 on: [workflow_dispatch]
 
 env:
@@ -67,6 +71,7 @@ jobs:
       - name: preflight
         env:
           OAK_ADMIN_API_KEY: ${{ secrets.OAK_ADMIN_API_KEY }}
+          HAS_OAK_RELEASE_API_KEY: ${{ secrets.OAK_RELEASE_API_KEY != '' }}
           HAS_MINISIGN_SECKEY: ${{ secrets.MINISIGN_SECKEY != '' }}
           HAS_MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 != '' }}
           HAS_MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD != '' }}
@@ -125,4 +130,5 @@ jobs:
       - name: publish
         env:
           OAK_ADMIN_API_KEY: ${{ secrets.OAK_ADMIN_API_KEY }}
+          OAK_API_KEY: ${{ secrets.OAK_RELEASE_API_KEY }}
         run: bash scripts/release-oak-ci.sh publish
