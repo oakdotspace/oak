@@ -164,6 +164,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_FSKIT_REPOINT_BROKER",
+        category: "mount",
+        policy: ValuePolicy::Shown,
+        description: "macOS: any value lets a local cargo build of oak point the shared com.oakvcs.mount broker LaunchAgent at itself; by default a dev build leaves a working broker alone.",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_VERBOSE",
         category: "output",
         policy: ValuePolicy::Shown,

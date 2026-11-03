@@ -108,51 +108,32 @@ impl FskitMount {
     }
 }
 
-/// Ensure the `com.oakvcs.mount` LaunchAgent exists and points at the current
+/// The broker LaunchAgent's label (and mach service name).
+const BROKER_LABEL: &str = "com.oakvcs.mount";
+
+/// Opt-in for a dev build to repoint the shared broker at itself.
+const REPOINT_BROKER_ENV: &str = "OAK_FSKIT_REPOINT_BROKER";
+
+/// Ensure the `com.oakvcs.mount` LaunchAgent exists and points at a usable
 /// `oak` binary, then make sure launchd has it loaded. The agent is on-demand:
 /// launchd starts `oak mount __fskit-broker` only when the sandboxed extension
-/// looks up the `com.oakvcs.mount` mach service. Idempotent; rewrites + reloads
-/// only when the embedded oak path changed (e.g. after an upgrade).
+/// looks up the `com.oakvcs.mount` mach service.
+///
+/// The agent is shared by every mount on the machine, so this is careful about
+/// replacing it (see [`plan_broker`]): a dev build leaves a working installed
+/// broker alone, and a loaded broker is never booted out while OakFS volumes
+/// are live, because `bootout` permanently invalidates their XPC connections.
 fn ensure_broker_launchagent() -> Result<()> {
     let exe = std::env::current_exe().map_err(OakError::Io)?;
     let home = dirs::home_dir()
         .ok_or_else(|| OakError::Server("cannot locate home directory".to_string()))?;
     let agents = home.join("Library").join("LaunchAgents");
     std::fs::create_dir_all(&agents).map_err(OakError::Io)?;
-    let plist_path = agents.join("com.oakvcs.mount.plist");
+    let plist_path = agents.join(format!("{BROKER_LABEL}.plist"));
 
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>com.oakvcs.mount</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{exe}</string>
-        <string>mount</string>
-        <string>__fskit-broker</string>
-    </array>
-    <key>MachServices</key>
-    <dict><key>com.oakvcs.mount</key><true/></dict>
-</dict>
-</plist>
-"#,
-        exe = exe.display()
-    );
-
-    let needs_reload = match std::fs::read_to_string(&plist_path) {
-        Ok(existing) => existing != plist,
-        Err(_) => true,
-    };
-    if needs_reload {
-        std::fs::write(&plist_path, &plist).map_err(OakError::Io)?;
-    }
-
-    // Load (or reload) into the GUI domain. `bootstrap` is a no-op-ish error if
-    // already loaded, so on a reload we bootout first; both are best-effort.
     let uid = unsafe { libc::getuid() };
     let domain = format!("gui/{uid}");
+    let service = format!("{domain}/{BROKER_LABEL}");
 
     // One-time migration: machines that ran the pre-rename build still have the
     // old `com.oak.mount` agent loaded and its plist on disk. Boot it out and
@@ -163,14 +144,67 @@ fn ensure_broker_launchagent() -> Result<()> {
         .output();
     let _ = std::fs::remove_file(agents.join("com.oak.mount.plist"));
 
-    if needs_reload {
-        let _ = Command::new("launchctl")
-            .args(["bootout", &format!("{domain}/com.oakvcs.mount")])
-            .output();
+    let existing_plist = std::fs::read_to_string(&plist_path).ok();
+    let plist_program = existing_plist.as_deref().and_then(plist_program);
+    let loaded_program = Command::new("launchctl")
+        .args(["print", &service])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| launchctl_program(&String::from_utf8_lossy(&out.stdout)));
+    let state = BrokerState {
+        dev_build: is_dev_build(&exe),
+        opt_in: std::env::var_os(REPOINT_BROKER_ENV).is_some_and(|v| !v.is_empty()),
+        plist_program_exists: plist_program.as_deref().is_some_and(Path::is_file),
+        plist_program,
+        loaded_program_exists: loaded_program.as_deref().is_some_and(Path::is_file),
+        loaded_program,
+        live_mounts: live_oakfs_mounts(),
+        current_exe: exe,
+    };
+    let plan = plan_broker(&state);
+    output::vlog(&format!("fskit: broker plan {plan:?} for {state:?}"));
+
+    if plan.kept_existing {
+        output::vlog(&format!(
+            "fskit: dev build; leaving the shared broker on {} (set {REPOINT_BROKER_ENV}=1 to point it at {})",
+            plan.program.display(),
+            state.current_exe.display()
+        ));
+    }
+
+    let plist = broker_plist(&plan.program);
+    if existing_plist.as_deref() != Some(plist.as_str()) {
+        std::fs::write(&plist_path, &plist).map_err(OakError::Io)?;
+    }
+
+    match plan.reload {
+        BrokerReload::None => return Ok(()),
+        BrokerReload::Deferred => {
+            output::warning(&format!(
+                "the Oak mount broker still runs {}; it will switch to {} once no \
+                 OakFS volumes are mounted (restarting it now would break the {} live mount(s))",
+                state
+                    .loaded_program
+                    .as_deref()
+                    .unwrap_or(Path::new("?"))
+                    .display(),
+                plan.program.display(),
+                state.live_mounts
+            ));
+            return Ok(());
+        }
+        BrokerReload::Replace => {
+            let _ = Command::new("launchctl")
+                .args(["bootout", &service])
+                .output();
+        }
+        BrokerReload::Bootstrap => {}
     }
     output::vlog(&format!(
-        "fskit: bootstrapping broker launchagent {} into {domain} (needs_reload={needs_reload})",
-        plist_path.display()
+        "fskit: bootstrapping broker launchagent {} into {domain} (reload={:?})",
+        plist_path.display(),
+        plan.reload
     ));
     let bootstrap = Command::new("launchctl")
         .arg("bootstrap")
@@ -204,6 +238,137 @@ fn ensure_broker_launchagent() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What [`ensure_broker_launchagent`] found on this machine.
+#[derive(Debug)]
+struct BrokerState {
+    current_exe: PathBuf,
+    /// `current_exe` is a local cargo build rather than an installed release.
+    dev_build: bool,
+    /// [`REPOINT_BROKER_ENV`] is set.
+    opt_in: bool,
+    /// The program named by the LaunchAgent plist on disk.
+    plist_program: Option<PathBuf>,
+    plist_program_exists: bool,
+    /// The program of the broker launchd currently has loaded, if any.
+    loaded_program: Option<PathBuf>,
+    loaded_program_exists: bool,
+    /// OakFS volumes mounted right now (not counting the one being started).
+    live_mounts: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BrokerPlan {
+    /// The program the plist should name.
+    program: PathBuf,
+    /// A dev build kept the existing broker instead of installing itself.
+    kept_existing: bool,
+    reload: BrokerReload,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BrokerReload {
+    /// launchd already runs the planned program.
+    None,
+    /// Nothing is loaded; bootstrap the plist.
+    Bootstrap,
+    /// Boot out the loaded broker and bootstrap the new plist.
+    Replace,
+    /// A different broker is loaded but live mounts depend on its connections;
+    /// leave it running. The rewritten plist takes over on a later mount.
+    Deferred,
+}
+
+/// Decide which binary the shared broker should run and how to get launchd
+/// there. The broker only forwards bytes between the extension and each
+/// mount's socket, so any working `oak` can serve any daemon: a dev build
+/// never needs to replace an installed broker, and a working broker never
+/// needs to be restarted under live mounts.
+fn plan_broker(state: &BrokerState) -> BrokerPlan {
+    let keep = state.dev_build
+        && !state.opt_in
+        && state.plist_program_exists
+        && state.plist_program.as_deref() != Some(state.current_exe.as_path());
+    let program = match (&state.plist_program, keep) {
+        (Some(existing), true) => existing.clone(),
+        _ => state.current_exe.clone(),
+    };
+    let reload = match state.loaded_program.as_deref() {
+        None => BrokerReload::Bootstrap,
+        Some(loaded) if loaded == program => BrokerReload::None,
+        // A broker whose binary is gone can't respawn, so replacing it can't
+        // make things worse.
+        Some(_) if state.loaded_program_exists && state.live_mounts > 0 => BrokerReload::Deferred,
+        Some(_) => BrokerReload::Replace,
+    };
+    BrokerPlan {
+        program,
+        kept_existing: keep,
+        reload,
+    }
+}
+
+/// Whether `exe` is a local cargo build: a debug build, or any binary sitting in
+/// a cargo target profile directory (which holds `.fingerprint/` and `deps/`).
+fn is_dev_build(exe: &Path) -> bool {
+    cfg!(debug_assertions)
+        || exe
+            .parent()
+            .is_some_and(|dir| dir.join(".fingerprint").is_dir() && dir.join("deps").is_dir())
+}
+
+fn broker_plist(program: &Path) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>{BROKER_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{program}</string>
+        <string>mount</string>
+        <string>__fskit-broker</string>
+    </array>
+    <key>MachServices</key>
+    <dict><key>{BROKER_LABEL}</key><true/></dict>
+</dict>
+</plist>
+"#,
+        program = program.display()
+    )
+}
+
+/// The first `ProgramArguments` entry of a broker plist we wrote.
+fn plist_program(plist: &str) -> Option<PathBuf> {
+    let args = &plist[plist.find("<key>ProgramArguments</key>")?..];
+    let start = args.find("<string>")? + "<string>".len();
+    let len = args[start..].find("</string>")?;
+    Some(PathBuf::from(&args[start..start + len]))
+}
+
+/// The `program = …` line of `launchctl print <service>`.
+fn launchctl_program(print: &str) -> Option<PathBuf> {
+    print
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("program = "))
+        .map(PathBuf::from)
+}
+
+/// Count mounted OakFS volumes from `/sbin/mount`'s table
+/// (`… on /path (OakFS, local, …)`). An unreadable table counts as none, so a
+/// broken broker can still be replaced.
+fn live_oakfs_mounts() -> usize {
+    Command::new("/sbin/mount")
+        .output()
+        .map(|out| count_oakfs_mounts(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or(0)
+}
+
+fn count_oakfs_mounts(table: &str) -> usize {
+    let marker = format!("({FS_SHORT_NAME},");
+    table.lines().filter(|l| l.contains(&marker)).count()
 }
 
 /// Invoke `/sbin/mount` to bring up the synthetic `OakFS` volume.
@@ -765,6 +930,139 @@ mod tests {
             None
         );
         assert_eq!(protected_dir_label(Path::new("/tmp/oakmnt")), None);
+    }
+
+    fn broker_state(current: &str) -> BrokerState {
+        BrokerState {
+            current_exe: PathBuf::from(current),
+            dev_build: false,
+            opt_in: false,
+            plist_program: None,
+            plist_program_exists: false,
+            loaded_program: None,
+            loaded_program_exists: false,
+            live_mounts: 0,
+        }
+    }
+
+    const INSTALLED: &str = "/Users/u/.local/bin/oak";
+    const DEV: &str = "/Users/u/target/debug/oak";
+
+    fn installed_broker_loaded(mut state: BrokerState) -> BrokerState {
+        state.plist_program = Some(PathBuf::from(INSTALLED));
+        state.plist_program_exists = true;
+        state.loaded_program = Some(PathBuf::from(INSTALLED));
+        state.loaded_program_exists = true;
+        state
+    }
+
+    #[test]
+    fn dev_build_leaves_installed_broker_alone() {
+        let mut state = installed_broker_loaded(broker_state(DEV));
+        state.dev_build = true;
+        assert_eq!(
+            plan_broker(&state),
+            BrokerPlan {
+                program: PathBuf::from(INSTALLED),
+                kept_existing: true,
+                reload: BrokerReload::None,
+            }
+        );
+    }
+
+    #[test]
+    fn dev_build_opt_in_repoints_broker() {
+        let mut state = installed_broker_loaded(broker_state(DEV));
+        state.dev_build = true;
+        state.opt_in = true;
+        assert_eq!(
+            plan_broker(&state),
+            BrokerPlan {
+                program: PathBuf::from(DEV),
+                kept_existing: false,
+                reload: BrokerReload::Replace,
+            }
+        );
+    }
+
+    #[test]
+    fn dev_build_installs_itself_when_no_working_broker_exists() {
+        let mut state = broker_state(DEV);
+        state.dev_build = true;
+        let plan = plan_broker(&state);
+        assert_eq!(plan.program, PathBuf::from(DEV));
+        assert_eq!(plan.reload, BrokerReload::Bootstrap);
+
+        // A plist naming a binary that no longer exists is not worth keeping.
+        state.plist_program = Some(PathBuf::from(INSTALLED));
+        let plan = plan_broker(&state);
+        assert_eq!(plan.program, PathBuf::from(DEV));
+        assert!(!plan.kept_existing);
+    }
+
+    #[test]
+    fn release_build_repoints_broker_when_no_mounts_are_live() {
+        let state = installed_broker_loaded(broker_state("/opt/homebrew/bin/oak"));
+        let plan = plan_broker(&state);
+        assert_eq!(plan.program, PathBuf::from("/opt/homebrew/bin/oak"));
+        assert_eq!(plan.reload, BrokerReload::Replace);
+    }
+
+    #[test]
+    fn broker_is_not_booted_out_under_live_mounts() {
+        let mut state = installed_broker_loaded(broker_state("/opt/homebrew/bin/oak"));
+        state.live_mounts = 2;
+        assert_eq!(plan_broker(&state).reload, BrokerReload::Deferred);
+
+        // ...unless its binary is gone, so it could never respawn anyway.
+        state.loaded_program_exists = false;
+        assert_eq!(plan_broker(&state).reload, BrokerReload::Replace);
+    }
+
+    #[test]
+    fn matching_broker_is_left_loaded() {
+        let mut state = installed_broker_loaded(broker_state(INSTALLED));
+        state.live_mounts = 3;
+        assert_eq!(plan_broker(&state).reload, BrokerReload::None);
+    }
+
+    #[test]
+    fn cargo_target_dir_binaries_are_dev_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("release");
+        std::fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        assert!(is_dev_build(&profile.join("oak")));
+        // Test binaries carry debug assertions, so only the positive case is
+        // meaningful for a non-cargo path here.
+        assert_eq!(
+            is_dev_build(&dir.path().join("oak")),
+            cfg!(debug_assertions)
+        );
+    }
+
+    #[test]
+    fn broker_plist_round_trips_its_program() {
+        let plist = broker_plist(Path::new(INSTALLED));
+        assert_eq!(plist_program(&plist), Some(PathBuf::from(INSTALLED)));
+        assert!(plist.contains("<key>MachServices</key>"));
+    }
+
+    #[test]
+    fn launchctl_print_program_is_parsed() {
+        let print = "gui/501/com.oakvcs.mount = {\n\tactive count = 1\n\tpath = /Users/u/Library/LaunchAgents/com.oakvcs.mount.plist\n\ttype = LaunchAgent\n\tstate = running\n\n\tprogram = /Users/u/.local/bin/oak\n\targuments = {\n";
+        assert_eq!(launchctl_program(print), Some(PathBuf::from(INSTALLED)));
+        assert_eq!(launchctl_program("state = waiting\n"), None);
+    }
+
+    #[test]
+    fn oakfs_mounts_are_counted() {
+        let table = "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n\
+devices -- file:///x/ on /y (devicefs, local, nodev, fskit, mounted by u)\n\
+file:///Users/u/.oak/mounts/a/ on /Users/u/oak/a (OakFS, local, nodev, nosuid, fskit, mounted by u)\n\
+file:///Users/u/.oak/mounts/b/ on /Users/u/oak/b (OakFS, local, nodev, nosuid, fskit, mounted by u)\n";
+        assert_eq!(count_oakfs_mounts(table), 2);
+        assert_eq!(count_oakfs_mounts(""), 0);
     }
 
     #[tokio::test]
