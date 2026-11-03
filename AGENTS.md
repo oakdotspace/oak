@@ -59,6 +59,8 @@ oak switch                         # pick a branch interactively
 oak switch my-feature              # switch to an existing branch (fetched from the remote when not local)
 oak merge                          # merge the current branch into main (CI-gated server-side)
 oak merge --wait                   # wait for CI on the branch head to conclude, then merge (up to 30 min; --wait N for N minutes)
+oak queue add [--wait] --json      # repos with a merge queue: queue instead of merging; lands when the combined tree passes
+oak queue status --json            # queued entries, trains under test, recent landed/ejected results
 
 oak ci status                      # CI state for the current branch head — what the merge gate checks
 oak ci wait RUN_ID [RUN_ID...]     # wait read-only for exact runs; add --commit HASH to fence the head

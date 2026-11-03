@@ -2787,6 +2787,24 @@ fn findings_gate_message(branch_name: &str, open: i64) -> String {
 /// an older server) falls back to status-only rendering so arbitrary remote
 /// text cannot disclose private diagnostics.
 fn server_merge_conflict_error(branch_name: &str, body: &str) -> OakError {
+    // A repo whose merge queue is required refuses direct merges onto main
+    // with a typed 409. Only the code is read.
+    if serde_json::from_str::<serde_json::Value>(body.trim())
+        .ok()
+        .and_then(|v| {
+            v.get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .as_deref()
+        == Some("merge_queue_required")
+    {
+        return OakError::Server(format!(
+            "Merge refused: this repository only lands on main through its merge queue. Queue \
+             the branch instead with `oak queue add {branch_name}` (add --wait to wait until it \
+             lands); `oak merge --force` bypasses the queue."
+        ));
+    }
     #[derive(serde::Deserialize)]
     struct ConflictBody {
         error: String,
@@ -3539,6 +3557,20 @@ mod tests {
                 assert_eq!(msg, "Merge failed: HTTP 409 Conflict")
             }
             other => panic!("expected Server, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn merge_queue_required_points_at_oak_queue() {
+        match server_merge_conflict_error(
+            "feature",
+            r#"{"error":"remote text","code":"merge_queue_required","retryable":false,"conflict_paths":[]}"#,
+        ) {
+            OakError::Server(message) => {
+                assert!(message.contains("oak queue add feature"), "{message}");
+                assert!(!message.contains("remote text"));
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 

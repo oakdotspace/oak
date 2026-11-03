@@ -38,7 +38,9 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
 5. **Merging is server-side and CI-gated.** `oak merge` squash-merges the
    current branch into its parent on the server. If CI for the branch head is
    running or failed, the server refuses (HTTP 412). Use `oak merge --wait`
-   to ride out a running CI. Details: [references/ci-and-merging.md](references/ci-and-merging.md).
+   to ride out a running CI. A repo whose merge queue is required refuses
+   direct merges (409 `merge_queue_required`): `oak queue add --wait` instead.
+   Details: [references/ci-and-merging.md](references/ci-and-merging.md).
 6. **No stash.** `oak switch -c` keeps your dirty files and carries them onto
    the new branch; add `--clean` to discard them and start from fresh main.
 7. **Worktree-style parallelism uses mounts, not clones.** `oak mount`

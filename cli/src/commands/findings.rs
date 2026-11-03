@@ -157,7 +157,7 @@ impl Target {
         format!("{}/{id}/{verb}", self.collection_url())
     }
 
-    fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    pub(crate) fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.token {
             Some(token) => req.header("authorization", format!("Bearer {token}")),
             None => req,
@@ -180,7 +180,7 @@ impl Target {
     }
 }
 
-fn shell_word(value: &str) -> String {
+pub(crate) fn shell_word(value: &str) -> String {
     if !value.is_empty()
         && value
             .bytes()
@@ -211,7 +211,7 @@ fn is_full_hash(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
+pub(crate) async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
     if response
         .content_length()
         .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)

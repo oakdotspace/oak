@@ -437,6 +437,7 @@ pub mod mount;
 pub mod open;
 pub mod pull;
 pub mod push;
+pub mod queue;
 pub mod refs;
 pub mod release;
 pub mod repo;

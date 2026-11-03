@@ -345,139 +345,9 @@ enum Commands {
     /// On a terminal this opens the full-screen browser: arrow keys, vi/less
     /// keys (j/k, Space, f/b, d/u, g/G) and emacs keys (^N/^P, ^V/M-v, M-</M->)
     /// all navigate; `?` lists every binding
-    Diff {
-        /// Revisions and/or path filters. Up to two leading arguments that
-        /// name a branch or commit (unique hash prefix, ≥ 4 hex chars)
-        /// select the diff endpoints — `oak diff <branch>` shows the
-        /// branch's contribution checkout-free, `oak diff <commit>` compares
-        /// it to the working tree, `oak diff <rev> <rev>` diffs two
-        /// revisions. Remaining arguments (or everything after `--`) limit
-        /// the diff to those files or directories
-        paths: Vec<PathBuf>,
-
-        /// Base to compare a branch endpoint against (defaults to the
-        /// branch's parent)
-        #[arg(long)]
-        against: Option<String>,
-
-        /// Diff perspective for branch endpoints: contribution (fork point
-        /// vs branch — what the branch did; default for `oak diff
-        /// <branch>`), tree (base head vs branch head; default for two
-        /// revisions), or net-merge (base vs predicted merge result)
-        #[arg(long)]
-        mode: Option<String>,
-
-        /// Emit machine-readable JSON summary
-        #[arg(long)]
-        json: bool,
-
-        /// Return at most N changed-file summaries in --json output
-        #[arg(long, requires = "json")]
-        changed_files_limit: Option<usize>,
-
-        /// Start --json changed-file summaries at this offset
-        #[arg(long, requires = "json", default_value_t = 0)]
-        changed_files_offset: usize,
-
-        /// Include unified hunks per file in --json output (progressive
-        /// disclosure: summary first, then hunks — scope with path filters
-        /// to fetch one file's patch)
-        #[arg(long, requires = "json")]
-        hunks: bool,
-
-        /// Byte budget across all --hunks patches; files past the budget
-        /// carry "patch_omitted": true and can be fetched individually
-        #[arg(long, requires = "hunks")]
-        max_bytes: Option<usize>,
-
-        /// Print the diff to stdout instead of opening the interactive
-        /// browser. Combines with --name-only / --stat, which are already
-        /// non-interactive and take precedence over full hunks
-        #[arg(long)]
-        print: bool,
-
-        /// Show per-file +added/-removed line counts instead of full hunks
-        #[arg(long, conflicts_with = "name_only")]
-        stat: bool,
-
-        /// Show only changed file paths
-        #[arg(long, conflicts_with = "json")]
-        name_only: bool,
-
-        /// Diff the whole branch — its commits plus uncommitted changes —
-        /// against its fork point on the parent branch, instead of only
-        /// uncommitted changes vs HEAD
-        #[arg(long)]
-        branch: bool,
-
-        /// Exit with code 1 when differences exist and 0 when there are
-        /// none (like `git diff --exit-code`), for scripting without
-        /// parsing output
-        #[arg(long)]
-        exit_code: bool,
-
-        /// Number of context lines around hunks in printed/browsed diffs
-        #[arg(short = 'U', long = "unified", value_name = "N")]
-        unified: Option<usize>,
-
-        /// Mark intra-line changes in printed hunks with [-old-] / {+new+}
-        #[arg(long, requires = "print")]
-        word_diff: bool,
-
-        /// Treat oversized text files as text instead of showing the
-        /// large-file notice. NUL-containing binary files still stay binary.
-        #[arg(short = 'a', long = "text")]
-        text: bool,
-
-        /// Check added lines for whitespace errors (trailing whitespace,
-        /// space before tab in indent, new blank lines at EOF) and
-        /// unresolved conflict markers instead of showing the diff. Prints
-        /// `path:line: problem`, or with --json one document listing
-        /// {path, line, kind}. Exits 1 when problems are found, 0 when clean
-        #[arg(
-            long,
-            conflicts_with_all = ["name_only", "stat", "hunks", "word_diff", "fingerprint", "verify_fingerprint", "exit_code"]
-        )]
-        check: bool,
-
-        /// Add a `fingerprint` object to the working-tree --json document:
-        /// {change_id, base_commit, base_tree, result_tree,
-        /// changed_file_count}. `change_id` is the id `oak change capture`
-        /// would record for the same tree and paths; computing it writes
-        /// nothing and needs no linked remote
-        #[arg(long, requires = "json", conflicts_with = "branch")]
-        fingerprint: bool,
-
-        /// Recompute the working-tree fingerprint (optionally scoped to
-        /// paths) and exit 1 unless its change_id equals ID. Writes nothing
-        #[arg(
-            long,
-            value_name = "ID",
-            conflicts_with_all = ["branch", "name_only", "stat", "print", "hunks", "fingerprint"]
-        )]
-        verify_fingerprint: Option<String>,
-
-        /// Number hunk lines. With --json --hunks, each file with a
-        /// patch also gets structured `hunks`:
-        /// [{old_start, old_len, new_start, new_len, lines: [{kind,
-        /// old_line, new_line, text}]}], bounded by the same --max-bytes
-        /// budget. With --print, hunk lines are prefixed with their old/new
-        /// line numbers (the output is then for reading, not `apply`)
-        #[arg(long, conflicts_with_all = ["check", "stat", "name_only"])]
-        line_numbers: bool,
-
-        /// Diff two exact commits read from the configured remote without
-        /// checking them out: `oak diff --remote OLD NEW` with full
-        /// commit hashes. Fetches only those two commits' manifests and, with
-        /// --hunks/--print, the returned files' content (bounded,
-        /// hash-verified) into the object cache. Local refs never change.
-        /// Requires --json or --print
-        #[arg(
-            long,
-            conflicts_with_all = ["branch", "against", "mode", "check", "fingerprint", "verify_fingerprint", "stat", "name_only", "word_diff"]
-        )]
-        remote: bool,
-    },
+    // Args in their own struct: inline, its 20 flags made up a large part of
+    // `Commands::augment_subcommands`'s debug stack frame (see `Start`).
+    Diff(DiffArgs),
 
     /// Show the status of the working directory
     Status {
@@ -538,66 +408,8 @@ enum Commands {
     /// arrow keys, vi/less keys (j/k, Space, f/b, d/u, g/G) and emacs keys
     /// (^N/^P, ^V/M-v, M-</M->, ^S search, ^G cancel) all navigate; `?` lists
     /// every binding
-    Log {
-        /// Maximum number of commits to show
-        #[arg(short = 'n', long)]
-        limit: Option<usize>,
-
-        /// Show verbose output including changed files
-        #[arg(short, long, conflicts_with = "oneline")]
-        verbose: bool,
-
-        /// Show one compact commit per line
-        #[arg(long, conflicts_with = "json")]
-        oneline: bool,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Only show commits touching these paths (files or directories)
-        #[arg(value_name = "PATH")]
-        paths: Vec<String>,
-
-        /// Only show commits whose changes add or remove occurrences of TERM
-        /// (like `git log -S`). -S counts literal occurrences; use -G to match
-        /// a regex against changed lines instead
-        #[arg(short = 'S', long = "search", value_name = "TERM")]
-        search: Option<String>,
-
-        /// Only show commits whose diff has an added or removed line matching
-        /// PATTERN (like `git log -G`). -G matches a regex against changed
-        /// lines; -S counts literal occurrences
-        #[arg(
-            short = 'G',
-            long = "search-regex",
-            value_name = "PATTERN",
-            conflicts_with = "search"
-        )]
-        search_regex: Option<String>,
-
-        /// Read the history of a remote branch without fetching it: a
-        /// bounded, read-only first-parent walk from a head pinned by one
-        /// branch listing. Each row is hash-verified and carries
-        /// merge_source_branch (the merge parent's branch) and the fb-N
-        /// feedback_refs parsed from its message; truncation is explicit, with
-        /// a --from continuation. Requires --json; -n defaults to 20 (max 200)
-        #[arg(
-            long,
-            requires = "json",
-            conflicts_with_all = ["verbose", "oneline", "paths", "search", "search_regex"]
-        )]
-        remote: bool,
-
-        /// With --remote: the branch to walk (default main)
-        #[arg(long, requires = "remote")]
-        branch: Option<String>,
-
-        /// With --remote: start from this exact full commit hash instead of
-        /// the listed branch head (continuation from next_command)
-        #[arg(long, requires = "remote")]
-        from: Option<String>,
-    },
+    // Args in their own struct, like `Diff` (debug stack frame).
+    Log(LogArgs),
 
     /// Run a minimal self-hosted Oak server backed by SQLite.
     ///
@@ -715,94 +527,8 @@ enum Commands {
 
     /// Clone a repository from the server. With no repository argument,
     /// opens an interactive repo picker.
-    Clone {
-        /// Remote server URL
-        #[arg(short, long)]
-        remote: Option<String>,
-
-        /// Repository spec in `org/repo` form (e.g. `oak/oak`). A bare
-        /// `repo` is allowed when logged in — it defaults to your personal
-        /// organization (your username as org). Omit to search and pick.
-        #[arg(value_name = "ORG/REPO")]
-        name: Option<String>,
-
-        /// Destination directory. Defaults to the repo name in the current
-        /// directory (git-style — `oak clone oak/foo` clones into `./foo`).
-        dest: Option<PathBuf>,
-
-        /// After cloning, switch to this remote branch.
-        #[arg(long, value_name = "NAME")]
-        branch: Option<String>,
-
-        /// Require the selected branch to be open at this exact full Oak
-        /// commit hash. The server verifies the pin before any clone files
-        /// are created and revalidates it when serving the snapshot.
-        #[arg(long, value_name = "FULL", requires = "branch")]
-        expected_head: Option<String>,
-
-        /// Clone only the newest commit on the selected branch (the default
-        /// branch when --branch is omitted), like `git clone --depth=1`.
-        /// This narrows local history plus preflight/recovery scope; the
-        /// selected commit's working tree remains complete. By default `oak
-        /// clone` downloads the full reachable history.
-        #[arg(long)]
-        shallow: bool,
-
-        /// Proceed when the server's bounded metadata preflight is inconclusive
-        /// because it exhausted only its history/tree/path or wall-time
-        /// budget. Completeness is then not proved; the download stays pinned
-        /// to the proof's snapshot and pull still hash-verifies objects.
-        /// Corruption findings are never overridden. Without this flag such a
-        /// clone exits 8 and recommends the exact `--shallow` retry.
-        #[arg(long)]
-        allow_unverified_integrity: bool,
-
-        /// Permit a scoped clone when an accessible legacy server lacks the
-        /// bounded proof capability. Pull may honor the requested scope and
-        /// still verifies hashes; this waives only proof before download.
-        #[arg(long)]
-        allow_legacy_scope: bool,
-
-        /// Sparse (partial) clone: check out only the files under these path
-        /// prefixes, Perforce-style. Repeatable (`--path src --path docs/api`)
-        /// or comma-separated. The repo's full tree is still listed, but the
-        /// content of out-of-cone files is not downloaded or written to disk —
-        /// commits carry those paths forward untouched. Manage the cone later
-        /// with `oak sparse`.
-        #[arg(long = "path", value_name = "PREFIX")]
-        paths: Vec<String>,
-
-        /// Deprecated no-op: full history is now the default. Accepted so
-        /// existing `oak clone --full` invocations keep working.
-        #[arg(long, hide = true, conflicts_with = "shallow")]
-        full: bool,
-
-        /// Emit one bounded machine-readable acquisition receipt on success
-        #[arg(long)]
-        json: bool,
-
-        /// Read-only acquisition: land on a detached HEAD at the default
-        /// branch's head instead of creating a personal branch. `oak commit`
-        /// refuses until you run `oak switch -c`.
-        #[arg(long, conflicts_with_all = ["branch", "expected_head"])]
-        detached: bool,
-
-        /// Seed content from an existing local checkout of the same repository
-        /// (same owner/name and remote origin) instead of downloading it. Only
-        /// content chunks are reused, each re-hashed against the server's
-        /// descriptors; commits, trees, refs and the head still come from the
-        /// server, and no credentials, locks, refs or dirty files are copied.
-        /// The receipt's `seed` block reports reuse counts.
-        #[arg(long = "from", value_name = "LOCAL_CHECKOUT")]
-        from: Option<PathBuf>,
-
-        /// For a git URL: keep the clone git-backed instead of importing its
-        /// history into Oak storage. Oak commands then work on the clone's
-        /// `.git` directly and `oak push` / `oak pull` talk to the same host
-        /// (GitHub, GitLab, ...).
-        #[arg(long)]
-        git: bool,
-    },
+    // Args in their own struct, like `Diff` (debug stack frame).
+    Clone(CloneArgs),
 
     /// Diagnose remote repository content from reachable commits to bytes.
     ///
@@ -932,6 +658,16 @@ enum Commands {
         #[command(subcommand)]
         action: FindingsCommands,
     },
+
+    /// The repo's merge queue: queue a branch instead of merging it.
+    ///
+    /// The server tests queued branches together with everything ahead of
+    /// them, as the exact tree main will have (batched, speculatively, and
+    /// bisected on failure), and lands them in order. While the repo requires
+    /// the queue, `oak merge` onto main is refused with merge_queue_required.
+    /// Run from a checkout, or name the target with --repo and --branch.
+    // In its own struct for the same stack-frame reason as `Start`.
+    Queue(QueueArgs),
 
     /// Export this oak repository's history into a fresh git repository
     /// (or, with --tree-only --at HASH, materialize one verified tree).
@@ -1946,6 +1682,71 @@ enum FindingsCommands {
     },
 }
 
+#[derive(clap::Args)]
+struct QueueArgs {
+    #[command(subcommand)]
+    action: QueueCommands,
+}
+
+#[derive(Subcommand)]
+enum QueueCommands {
+    /// Queue a branch (default: the current branch) at its pushed head.
+    ///
+    /// From a checkout the server refuses (branch_moved) unless the branch's
+    /// server head is the checkout's head, so push first.
+    Add {
+        /// Branch (default: the current branch).
+        branch: Option<String>,
+        /// Ahead of lower-priority branches not yet being tested (-100..100).
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        priority: i32,
+        /// Wait until the branch lands (exit 0) or leaves the queue (exit 1),
+        /// up to N minutes (default 60).
+        #[arg(long, value_name = "MINUTES", num_args = 0..=1, default_missing_value = "60")]
+        wait: Option<u64>,
+        /// Repository as OWNER/NAME, without a checkout (needs a branch).
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        /// Server URL with --repo (default: OAK_REMOTE, then https://oak.space).
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What's queued, which trains are testing, and recent results.
+    Status {
+        /// Branch to highlight (default: the current branch).
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a branch (default: the current branch) out of the queue.
+    Remove {
+        branch: Option<String>,
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl QueueCommands {
+    fn json(&self) -> bool {
+        match self {
+            QueueCommands::Add { json, .. }
+            | QueueCommands::Status { json, .. }
+            | QueueCommands::Remove { json, .. } => *json,
+        }
+    }
+}
+
 impl FindingsCommands {
     fn json(&self) -> bool {
         match self {
@@ -2490,6 +2291,293 @@ enum AuthCommands {
 }
 
 #[derive(clap::Args)]
+struct DiffArgs {
+    /// Revisions and/or path filters. Up to two leading arguments that
+    /// name a branch or commit (unique hash prefix, ≥ 4 hex chars)
+    /// select the diff endpoints — `oak diff <branch>` shows the
+    /// branch's contribution checkout-free, `oak diff <commit>` compares
+    /// it to the working tree, `oak diff <rev> <rev>` diffs two
+    /// revisions. Remaining arguments (or everything after `--`) limit
+    /// the diff to those files or directories
+    paths: Vec<PathBuf>,
+
+    /// Base to compare a branch endpoint against (defaults to the
+    /// branch's parent)
+    #[arg(long)]
+    against: Option<String>,
+
+    /// Diff perspective for branch endpoints: contribution (fork point
+    /// vs branch — what the branch did; default for `oak diff
+    /// <branch>`), tree (base head vs branch head; default for two
+    /// revisions), or net-merge (base vs predicted merge result)
+    #[arg(long)]
+    mode: Option<String>,
+
+    /// Emit machine-readable JSON summary
+    #[arg(long)]
+    json: bool,
+
+    /// Return at most N changed-file summaries in --json output
+    #[arg(long, requires = "json")]
+    changed_files_limit: Option<usize>,
+
+    /// Start --json changed-file summaries at this offset
+    #[arg(long, requires = "json", default_value_t = 0)]
+    changed_files_offset: usize,
+
+    /// Include unified hunks per file in --json output (progressive
+    /// disclosure: summary first, then hunks — scope with path filters
+    /// to fetch one file's patch)
+    #[arg(long, requires = "json")]
+    hunks: bool,
+
+    /// Byte budget across all --hunks patches; files past the budget
+    /// carry "patch_omitted": true and can be fetched individually
+    #[arg(long, requires = "hunks")]
+    max_bytes: Option<usize>,
+
+    /// Print the diff to stdout instead of opening the interactive
+    /// browser. Combines with --name-only / --stat, which are already
+    /// non-interactive and take precedence over full hunks
+    #[arg(long)]
+    print: bool,
+
+    /// Show per-file +added/-removed line counts instead of full hunks
+    #[arg(long, conflicts_with = "name_only")]
+    stat: bool,
+
+    /// Show only changed file paths
+    #[arg(long, conflicts_with = "json")]
+    name_only: bool,
+
+    /// Diff the whole branch — its commits plus uncommitted changes —
+    /// against its fork point on the parent branch, instead of only
+    /// uncommitted changes vs HEAD
+    #[arg(long)]
+    branch: bool,
+
+    /// Exit with code 1 when differences exist and 0 when there are
+    /// none (like `git diff --exit-code`), for scripting without
+    /// parsing output
+    #[arg(long)]
+    exit_code: bool,
+
+    /// Number of context lines around hunks in printed/browsed diffs
+    #[arg(short = 'U', long = "unified", value_name = "N")]
+    unified: Option<usize>,
+
+    /// Mark intra-line changes in printed hunks with [-old-] / {+new+}
+    #[arg(long, requires = "print")]
+    word_diff: bool,
+
+    /// Treat oversized text files as text instead of showing the
+    /// large-file notice. NUL-containing binary files still stay binary.
+    #[arg(short = 'a', long = "text")]
+    text: bool,
+
+    /// Check added lines for whitespace errors (trailing whitespace,
+    /// space before tab in indent, new blank lines at EOF) and
+    /// unresolved conflict markers instead of showing the diff. Prints
+    /// `path:line: problem`, or with --json one document listing
+    /// {path, line, kind}. Exits 1 when problems are found, 0 when clean
+    #[arg(
+        long,
+        conflicts_with_all = ["name_only", "stat", "hunks", "word_diff", "fingerprint", "verify_fingerprint", "exit_code"]
+    )]
+    check: bool,
+
+    /// Add a `fingerprint` object to the working-tree --json document:
+    /// {change_id, base_commit, base_tree, result_tree,
+    /// changed_file_count}. `change_id` is the id `oak change capture`
+    /// would record for the same tree and paths; computing it writes
+    /// nothing and needs no linked remote
+    #[arg(long, requires = "json", conflicts_with = "branch")]
+    fingerprint: bool,
+
+    /// Recompute the working-tree fingerprint (optionally scoped to
+    /// paths) and exit 1 unless its change_id equals ID. Writes nothing
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["branch", "name_only", "stat", "print", "hunks", "fingerprint"]
+    )]
+    verify_fingerprint: Option<String>,
+
+    /// Number hunk lines. With --json --hunks, each file with a
+    /// patch also gets structured `hunks`:
+    /// [{old_start, old_len, new_start, new_len, lines: [{kind,
+    /// old_line, new_line, text}]}], bounded by the same --max-bytes
+    /// budget. With --print, hunk lines are prefixed with their old/new
+    /// line numbers (the output is then for reading, not `apply`)
+    #[arg(long, conflicts_with_all = ["check", "stat", "name_only"])]
+    line_numbers: bool,
+
+    /// Diff two exact commits read from the configured remote without
+    /// checking them out: `oak diff --remote OLD NEW` with full
+    /// commit hashes. Fetches only those two commits' manifests and, with
+    /// --hunks/--print, the returned files' content (bounded,
+    /// hash-verified) into the object cache. Local refs never change.
+    /// Requires --json or --print
+    #[arg(
+        long,
+        conflicts_with_all = ["branch", "against", "mode", "check", "fingerprint", "verify_fingerprint", "stat", "name_only", "word_diff"]
+    )]
+    remote: bool,
+}
+
+#[derive(clap::Args)]
+struct CloneArgs {
+    /// Remote server URL
+    #[arg(short, long)]
+    remote: Option<String>,
+
+    /// Repository spec in `org/repo` form (e.g. `oak/oak`). A bare
+    /// `repo` is allowed when logged in — it defaults to your personal
+    /// organization (your username as org). Omit to search and pick.
+    #[arg(value_name = "ORG/REPO")]
+    name: Option<String>,
+
+    /// Destination directory. Defaults to the repo name in the current
+    /// directory (git-style — `oak clone oak/foo` clones into `./foo`).
+    dest: Option<PathBuf>,
+
+    /// After cloning, switch to this remote branch.
+    #[arg(long, value_name = "NAME")]
+    branch: Option<String>,
+
+    /// Require the selected branch to be open at this exact full Oak
+    /// commit hash. The server verifies the pin before any clone files
+    /// are created and revalidates it when serving the snapshot.
+    #[arg(long, value_name = "FULL", requires = "branch")]
+    expected_head: Option<String>,
+
+    /// Clone only the newest commit on the selected branch (the default
+    /// branch when --branch is omitted), like `git clone --depth=1`.
+    /// This narrows local history plus preflight/recovery scope; the
+    /// selected commit's working tree remains complete. By default `oak
+    /// clone` downloads the full reachable history.
+    #[arg(long)]
+    shallow: bool,
+
+    /// Proceed when the server's bounded metadata preflight is inconclusive
+    /// because it exhausted only its history/tree/path or wall-time
+    /// budget. Completeness is then not proved; the download stays pinned
+    /// to the proof's snapshot and pull still hash-verifies objects.
+    /// Corruption findings are never overridden. Without this flag such a
+    /// clone exits 8 and recommends the exact `--shallow` retry.
+    #[arg(long)]
+    allow_unverified_integrity: bool,
+
+    /// Permit a scoped clone when an accessible legacy server lacks the
+    /// bounded proof capability. Pull may honor the requested scope and
+    /// still verifies hashes; this waives only proof before download.
+    #[arg(long)]
+    allow_legacy_scope: bool,
+
+    /// Sparse (partial) clone: check out only the files under these path
+    /// prefixes, Perforce-style. Repeatable (`--path src --path docs/api`)
+    /// or comma-separated. The repo's full tree is still listed, but the
+    /// content of out-of-cone files is not downloaded or written to disk —
+    /// commits carry those paths forward untouched. Manage the cone later
+    /// with `oak sparse`.
+    #[arg(long = "path", value_name = "PREFIX")]
+    paths: Vec<String>,
+
+    /// Deprecated no-op: full history is now the default. Accepted so
+    /// existing `oak clone --full` invocations keep working.
+    #[arg(long, hide = true, conflicts_with = "shallow")]
+    full: bool,
+
+    /// Emit one bounded machine-readable acquisition receipt on success
+    #[arg(long)]
+    json: bool,
+
+    /// Read-only acquisition: land on a detached HEAD at the default
+    /// branch's head instead of creating a personal branch. `oak commit`
+    /// refuses until you run `oak switch -c`.
+    #[arg(long, conflicts_with_all = ["branch", "expected_head"])]
+    detached: bool,
+
+    /// Seed content from an existing local checkout of the same repository
+    /// (same owner/name and remote origin) instead of downloading it. Only
+    /// content chunks are reused, each re-hashed against the server's
+    /// descriptors; commits, trees, refs and the head still come from the
+    /// server, and no credentials, locks, refs or dirty files are copied.
+    /// The receipt's `seed` block reports reuse counts.
+    #[arg(long = "from", value_name = "LOCAL_CHECKOUT")]
+    from: Option<PathBuf>,
+
+    /// For a git URL: keep the clone git-backed instead of importing its
+    /// history into Oak storage. Oak commands then work on the clone's
+    /// `.git` directly and `oak push` / `oak pull` talk to the same host
+    /// (GitHub, GitLab, ...).
+    #[arg(long)]
+    git: bool,
+}
+
+#[derive(clap::Args)]
+struct LogArgs {
+    /// Maximum number of commits to show
+    #[arg(short = 'n', long)]
+    limit: Option<usize>,
+
+    /// Show verbose output including changed files
+    #[arg(short, long, conflicts_with = "oneline")]
+    verbose: bool,
+
+    /// Show one compact commit per line
+    #[arg(long, conflicts_with = "json")]
+    oneline: bool,
+
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Only show commits touching these paths (files or directories)
+    #[arg(value_name = "PATH")]
+    paths: Vec<String>,
+
+    /// Only show commits whose changes add or remove occurrences of TERM
+    /// (like `git log -S`). -S counts literal occurrences; use -G to match
+    /// a regex against changed lines instead
+    #[arg(short = 'S', long = "search", value_name = "TERM")]
+    search: Option<String>,
+
+    /// Only show commits whose diff has an added or removed line matching
+    /// PATTERN (like `git log -G`). -G matches a regex against changed
+    /// lines; -S counts literal occurrences
+    #[arg(
+        short = 'G',
+        long = "search-regex",
+        value_name = "PATTERN",
+        conflicts_with = "search"
+    )]
+    search_regex: Option<String>,
+
+    /// Read the history of a remote branch without fetching it: a
+    /// bounded, read-only first-parent walk from a head pinned by one
+    /// branch listing. Each row is hash-verified and carries
+    /// merge_source_branch (the merge parent's branch) and the fb-N
+    /// feedback_refs parsed from its message; truncation is explicit, with
+    /// a --from continuation. Requires --json; -n defaults to 20 (max 200)
+    #[arg(
+        long,
+        requires = "json",
+        conflicts_with_all = ["verbose", "oneline", "paths", "search", "search_regex"]
+    )]
+    remote: bool,
+
+    /// With --remote: the branch to walk (default main)
+    #[arg(long, requires = "remote")]
+    branch: Option<String>,
+
+    /// With --remote: start from this exact full commit hash instead of
+    /// the listed branch head (continuation from next_command)
+    #[arg(long, requires = "remote")]
+    from: Option<String>,
+}
+
+#[derive(clap::Args)]
 struct StartArgs {
     /// One-line task summary; becomes the branch name (slugified) and
     /// description.
@@ -2876,6 +2964,7 @@ fn init_logging(always_enable: bool) {
 fn command_outputs_structured(command: &Commands) -> bool {
     match command {
         Commands::Findings { action } => action.json(),
+        Commands::Queue(args) => args.action.json(),
         Commands::Change { action } => match action {
             ChangeCommands::Capture { json, .. } | ChangeCommands::Export { json, .. } => *json,
         },
@@ -2901,7 +2990,9 @@ fn command_outputs_structured(command: &Commands) -> bool {
             reconcile: _,
             fingerprint: _,
         } => *json || *compact || *porcelain || *short,
-        Commands::Log { json, .. } | Commands::Info { json } | Commands::Diff { json, .. } => *json,
+        Commands::Log(LogArgs { json, .. })
+        | Commands::Info { json }
+        | Commands::Diff(DiffArgs { json, .. }) => *json,
         Commands::Close { json, .. } => *json,
         Commands::Desc { json, .. } | Commands::Open { json, .. } => *json,
         Commands::Repo {
@@ -2935,7 +3026,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         ),
         Commands::Push { json, .. } => *json,
         Commands::Pull { json, .. } => *json,
-        Commands::Clone { json, .. } => *json,
+        Commands::Clone(CloneArgs { json, .. }) => *json,
         Commands::Feedback { json, action, .. } => {
             *json
                 || matches!(
@@ -3001,6 +3092,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
 fn command_outputs_json_error_envelope(command: &Commands) -> bool {
     match command {
         Commands::Findings { action } => action.json(),
+        Commands::Queue(args) => args.action.json(),
         Commands::Change { action } => matches!(
             action,
             ChangeCommands::Capture { json: true, .. } | ChangeCommands::Export { json: true, .. }
@@ -3029,9 +3121,9 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         } => true,
         Commands::Release { action } if action.target().json => true,
         Commands::Status { json: true, .. }
-        | Commands::Log { json: true, .. }
+        | Commands::Log(LogArgs { json: true, .. })
         | Commands::Info { json: true }
-        | Commands::Diff { json: true, .. }
+        | Commands::Diff(DiffArgs { json: true, .. })
         | Commands::Close { json: true, .. }
         | Commands::Desc { json: true, .. }
         | Commands::Open { json: true, .. }
@@ -3061,7 +3153,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         }
         | Commands::Push { json: true, .. }
         | Commands::Pull { json: true, .. }
-        | Commands::Clone { json: true, .. }
+        | Commands::Clone(CloneArgs { json: true, .. })
         | Commands::Doctor { json: true, .. }
         | Commands::Blob {
             action: BlobCommands::Info { json: true, .. },
@@ -4243,7 +4335,7 @@ fn main() {
             force,
         } => commands::restore::run(&cwd, &paths, source.as_deref(), force),
 
-        Commands::Diff {
+        Commands::Diff(DiffArgs {
             paths,
             against,
             mode,
@@ -4265,7 +4357,7 @@ fn main() {
             verify_fingerprint,
             line_numbers,
             remote,
-        } => {
+        }) => {
             if line_numbers && !(print || hunks) {
                 Err(oak_core::OakError::InvalidArgument(
                     "--line-numbers requires --print or --json --hunks".to_string(),
@@ -4454,7 +4546,7 @@ fn main() {
             MaintenanceCommands::Compact => commands::maintenance::compact(&cwd),
         },
 
-        Commands::Log {
+        Commands::Log(LogArgs {
             limit,
             verbose,
             oneline,
@@ -4465,7 +4557,7 @@ fn main() {
             remote,
             branch,
             from,
-        } => {
+        }) => {
             if remote {
                 rt.block_on(commands::log_remote::run_json(
                     &cwd,
@@ -4608,7 +4700,7 @@ fn main() {
 
         Commands::Reset { path, force } => commands::reset::run(&cwd, path.as_deref(), force),
 
-        Commands::Clone {
+        Commands::Clone(CloneArgs {
             remote,
             name,
             dest,
@@ -4625,7 +4717,7 @@ fn main() {
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
             full: _,
-        } => (|| {
+        }) => (|| {
             if from.is_some()
                 && (name.is_none()
                     || name
@@ -4925,6 +5017,55 @@ fn main() {
         }
 
         Commands::Archive { output } => commands::archive::run(&cwd, output.as_deref()),
+
+        Commands::Queue(QueueArgs { action }) => match action {
+            QueueCommands::Add {
+                branch,
+                priority,
+                wait,
+                repo,
+                remote,
+                json,
+            } => rt.block_on(commands::queue::add(
+                &cwd,
+                &commands::findings::TargetArgs {
+                    repo,
+                    branch,
+                    remote,
+                },
+                priority,
+                wait,
+                json,
+            )),
+            QueueCommands::Status {
+                branch,
+                repo,
+                remote,
+                json,
+            } => rt.block_on(commands::queue::status(
+                &cwd,
+                &commands::findings::TargetArgs {
+                    repo,
+                    branch,
+                    remote,
+                },
+                json,
+            )),
+            QueueCommands::Remove {
+                branch,
+                repo,
+                remote,
+                json,
+            } => rt.block_on(commands::queue::remove(
+                &cwd,
+                &commands::findings::TargetArgs {
+                    repo,
+                    branch,
+                    remote,
+                },
+                json,
+            )),
+        },
 
         Commands::Findings { action } => match action {
             FindingsCommands::List {
@@ -6563,7 +6704,7 @@ mod tests {
             .expect("args should parse")
             .command
         {
-            Commands::Clone { shallow, .. } => shallow,
+            Commands::Clone(CloneArgs { shallow, .. }) => shallow,
             _ => panic!("expected the Clone subcommand"),
         }
     }
@@ -6573,7 +6714,7 @@ mod tests {
             .expect("args should parse")
             .command
         {
-            Commands::Clone { branch, .. } => branch,
+            Commands::Clone(CloneArgs { branch, .. }) => branch,
             _ => panic!("expected the Clone subcommand"),
         }
     }
@@ -6583,11 +6724,11 @@ mod tests {
             .expect("args should parse")
             .command
         {
-            Commands::Clone {
+            Commands::Clone(CloneArgs {
                 allow_unverified_integrity,
                 allow_legacy_scope,
                 ..
-            } => (allow_unverified_integrity, allow_legacy_scope),
+            }) => (allow_unverified_integrity, allow_legacy_scope),
             _ => panic!("expected the Clone subcommand"),
         }
     }
