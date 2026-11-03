@@ -654,7 +654,8 @@ fn unmount(mount_point: &Path) -> Result<()> {
 // itself must be present and the extension enabled once. Rather than dead-end a
 // brand-new Mac with "Open Oak Mount once to register it" (an app that isn't
 // there), `oak mount` installs it on first use from the same release channel
-// `install.sh` uses (`/api/releases/<version>/darwin-mounter`).
+// `install.sh` uses (`/api/releases/<version>/darwin-mounter`). `oak upgrade`
+// then keeps an installed app on the same release as the CLI.
 
 /// Display name of the host app bundle — matches `make macos-app INSTALL=1` and
 /// the bundle inside the `OakMount.zip` the release workflow ships.
@@ -677,12 +678,35 @@ fn mounter_app_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// True if `Oak Mount.app` is already installed in any known location.
+/// The dir `Oak Mount.app` is installed in, if it's in any known location.
 #[cfg(target_os = "macos")]
-fn mounter_app_installed() -> bool {
+fn installed_mounter_dir() -> Option<PathBuf> {
     mounter_app_dirs()
-        .iter()
-        .any(|d| d.join(APP_BUNDLE).is_dir())
+        .into_iter()
+        .find(|d| d.join(APP_BUNDLE).is_dir())
+}
+
+/// `~/.oak/mounter-build`: the build the installed app came from, as `oak
+/// upgrade` compares it. The bundle can't say: its version is fixed in
+/// `project.yml`, not stamped per release. Missing for an app this CLI didn't
+/// install (`install.sh`, or a CLI too old to write it), which reads as stale.
+#[cfg(target_os = "macos")]
+fn mounter_build_path() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join(".oak").join("mounter-build"))
+}
+
+#[cfg(target_os = "macos")]
+fn load_mounter_build(path: &Path) -> Option<String> {
+    let build = std::fs::read_to_string(path).ok()?;
+    Some(build.trim().to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn save_mounter_build(path: &Path, build: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::atomic_file::write_atomic(path, format!("{build}\n"))
 }
 
 /// Launch the Oak Mount app in the background so live mounts show up in its
@@ -728,23 +752,21 @@ pub fn launch_status_app() {
 /// case is a single `is_dir()` check.
 #[cfg(target_os = "macos")]
 pub async fn ensure_mounter_ready() -> Result<()> {
-    if mounter_app_installed() {
+    if installed_mounter_dir().is_some() {
         return Ok(());
     }
 
     let base = crate::commands::upgrade::release_base_url();
-    // A nightly's version isn't released yet; it takes the app published with
-    // the nightly builds instead.
-    let version = match crate::commands::update_channel::running_nightly_build() {
-        Some(_) => crate::commands::update_channel::NIGHTLY_VERSION.to_string(),
-        None => format!("v{}", env!("CARGO_PKG_VERSION")),
-    };
+    let (version, build) = crate::commands::upgrade::running_release();
     output::info(&format!(
         "First mount on this Mac — installing the Oak Mount app ({version})…"
     ));
 
     let zip = download_mounter_zip(&base, &version).await?;
     let app_dir = install_mounter_app(&zip)?;
+    if let Some(path) = mounter_build_path() {
+        let _ = save_mounter_build(&path, &build);
+    }
 
     // Launch once so macOS/pluginkit registers the bundled OakFS extension.
     let _ = Command::new("open").arg(app_dir.join(APP_BUNDLE)).status();
@@ -758,6 +780,88 @@ pub async fn ensure_mounter_ready() -> Result<()> {
         dir = app_dir.display(),
         ext = EXTENSION_BUNDLE_ID,
     )))
+}
+
+/// `oak upgrade`'s half of the app: bring an installed app to `build`, the CLI
+/// build it pairs with, published under `release` (`v0.106.0` or `nightly`).
+///
+/// - Not installed → nothing to do: CLI-only installs stay that way, and the
+///   first `oak mount` installs the matching app.
+/// - Already on `build` → nothing to do, with no network.
+/// - Any mount live → postponed, not replaced: the extension serving it runs
+///   out of this bundle. The build isn't recorded, so `oak upgrade` picks it
+///   up once the mounts are gone.
+///
+/// Stays in the dir the app is already in, so an app in `~/Applications` isn't
+/// duplicated into `/Applications`. Registering the new extension is enough for
+/// mounts, and the user's OakFS toggle belongs to the bundle id, not the copy.
+/// A running app is a menu-bar agent that would otherwise stay on the old code,
+/// so it's restarted in the background; one that wasn't running stays that way.
+#[cfg(target_os = "macos")]
+pub async fn upgrade_mounter(release: &str, build: &str) -> Result<()> {
+    let Some(dir) = installed_mounter_dir() else {
+        return Ok(());
+    };
+    let build_path = mounter_build_path();
+    if build_path
+        .as_deref()
+        .and_then(load_mounter_build)
+        .as_deref()
+        == Some(build)
+    {
+        return Ok(());
+    }
+    let live = live_oakfs_mounts();
+    if live > 0 {
+        output::info(&format!(
+            "Not updating the Oak Mount app while {live} mount(s) are live. Run `oak mount list`, unmount them, then run `oak upgrade` again."
+        ));
+        return Ok(());
+    }
+
+    output::info(&format!("Updating the Oak Mount app ({build})..."));
+    let base = crate::commands::upgrade::release_base_url();
+    let zip = download_mounter_zip(&base, release).await?;
+    replace_mounter_app(&zip, &dir)?;
+
+    let appex = dir
+        .join(APP_BUNDLE)
+        .join("Contents/Extensions/OakFSExtension.appex");
+    let _ = Command::new("pluginkit").arg("-a").arg(appex).status();
+    if let Some(path) = build_path {
+        save_mounter_build(&path, build)?;
+    }
+    if stop_mounter_app(&dir) {
+        launch_status_app();
+    }
+    output::success(&format!("Updated \"{APP_BUNDLE}\" in {}.", dir.display()));
+    Ok(())
+}
+
+/// Stop the app running out of `dir`, returning whether it was. Waits for it to
+/// exit: `open` would otherwise find the dying instance and start nothing.
+#[cfg(target_os = "macos")]
+fn stop_mounter_app(dir: &Path) -> bool {
+    let exe = dir.join(APP_BUNDLE).join("Contents/MacOS/Oak Mount");
+    let pattern = format!("^{}", regex::escape(&exe.to_string_lossy()));
+    let signaled = |tool: &str| {
+        Command::new(tool)
+            .arg("-f")
+            .arg(&pattern)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if !signaled("pkill") {
+        return false;
+    }
+    for _ in 0..30 {
+        if !signaled("pgrep") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    true
 }
 
 /// Fetch the app zip from `/api/releases/<version>/darwin-mounter` and verify
@@ -847,20 +951,63 @@ async fn download_mounter_zip(base: &str, version: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Extract the `ditto`-packaged app zip into the first writable app dir,
-/// replacing any prior copy. `ditto -x -k` restores the bundle exactly,
-/// preserving the notarized code signature. Returns the dir it landed in.
+/// Stage app zip bytes in a tempfile: `ditto` reads the archive from a real path.
 #[cfg(target_os = "macos")]
-fn install_mounter_app(zip_bytes: &[u8]) -> Result<PathBuf> {
+fn stage_mounter_zip(zip_bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
 
-    // ditto reads the archive from a real path, so stage the bytes in a tempfile.
     let mut tmp = tempfile::Builder::new()
         .prefix("oak-mounter-")
         .suffix(".zip")
         .tempfile()
         .map_err(OakError::Io)?;
     tmp.write_all(zip_bytes).map_err(OakError::Io)?;
+    Ok(tmp)
+}
+
+/// Swap the app bundle in `dir` for the one in the `ditto`-packaged zip. It
+/// unpacks beside the installed bundle and is renamed over it, so any failure
+/// leaves the installed app untouched and registered.
+#[cfg(target_os = "macos")]
+fn replace_mounter_app(zip_bytes: &[u8], dir: &Path) -> Result<()> {
+    let tmp = stage_mounter_zip(zip_bytes)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".oak-mounter-")
+        .tempdir_in(dir)
+        .map_err(OakError::Io)?;
+
+    let out = Command::new("ditto")
+        .arg("-x")
+        .arg("-k")
+        .arg(tmp.path())
+        .arg(stage.path())
+        .output()
+        .map_err(OakError::Io)?;
+    let staged = stage.path().join(APP_BUNDLE);
+    if !out.status.success() || !staged.is_dir() {
+        return Err(OakError::Server(format!(
+            "Couldn't unpack the new \"{APP_BUNDLE}\": {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+
+    // Dropping `stage` cleans up the old bundle along with it.
+    let installed = dir.join(APP_BUNDLE);
+    let previous = stage.path().join("previous.app");
+    std::fs::rename(&installed, &previous)?;
+    if let Err(e) = std::fs::rename(&staged, &installed) {
+        let _ = std::fs::rename(&previous, &installed);
+        return Err(OakError::Io(e));
+    }
+    Ok(())
+}
+
+/// Extract the `ditto`-packaged app zip into the first writable app dir,
+/// replacing any prior copy. `ditto -x -k` restores the bundle exactly,
+/// preserving the notarized code signature. Returns the dir it landed in.
+#[cfg(target_os = "macos")]
+fn install_mounter_app(zip_bytes: &[u8]) -> Result<PathBuf> {
+    let tmp = stage_mounter_zip(zip_bytes)?;
     let zip_path = tmp.path().to_path_buf();
 
     let mut last_err = String::new();
@@ -930,6 +1077,108 @@ mod tests {
             None
         );
         assert_eq!(protected_dir_label(Path::new("/tmp/oakmnt")), None);
+    }
+
+    /// A `ditto --keepParent` zip of an app bundle holding `marker`, the shape
+    /// the release ships.
+    fn app_zip(root: &Path, marker: &str) -> Vec<u8> {
+        let src = root.join(format!("src-{marker}"));
+        let app = src.join(APP_BUNDLE);
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        std::fs::write(app.join("Contents/marker"), marker).unwrap();
+        let zip = root.join(format!("{marker}.zip"));
+        let status = Command::new("ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(&app)
+            .arg(&zip)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(zip).unwrap()
+    }
+
+    fn installed_marker(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join(APP_BUNDLE).join("Contents/marker")).unwrap()
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn replacing_the_app_swaps_the_bundle_and_leaves_nothing_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Applications");
+        std::fs::create_dir_all(&dir).unwrap();
+        install_fake_app(&dir, &app_zip(root.path(), "old"));
+        std::fs::write(dir.join(APP_BUNDLE).join("Contents/old-only"), "x").unwrap();
+
+        replace_mounter_app(&app_zip(root.path(), "new"), &dir).unwrap();
+
+        assert_eq!(installed_marker(&dir), "new");
+        // Replaced, not merged: nothing of the old bundle survives.
+        assert!(!dir.join(APP_BUNDLE).join("Contents/old-only").exists());
+        assert_eq!(entries(&dir), vec![APP_BUNDLE.to_string()]);
+    }
+
+    #[test]
+    fn a_bad_zip_leaves_the_installed_app_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Applications");
+        std::fs::create_dir_all(&dir).unwrap();
+        install_fake_app(&dir, &app_zip(root.path(), "old"));
+
+        let err = replace_mounter_app(b"not a zip", &dir).expect_err("bad zip must fail");
+
+        assert!(err.to_string().contains("Couldn't unpack"), "{err}");
+        assert_eq!(installed_marker(&dir), "old");
+        assert_eq!(entries(&dir), vec![APP_BUNDLE.to_string()]);
+    }
+
+    /// Install `zip` into `dir` the way a real first install lands it.
+    fn install_fake_app(dir: &Path, zip: &[u8]) {
+        let tmp = stage_mounter_zip(zip).unwrap();
+        let status = Command::new("ditto")
+            .args(["-x", "-k"])
+            .arg(tmp.path())
+            .arg(dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn stopping_the_app_ends_only_a_running_copy_in_that_dir() {
+        let root = tempfile::tempdir().unwrap();
+        // A `+` is a regex operator, so this also proves the path is escaped.
+        let dir = root.path().join("Apps+1");
+        let macos = dir.join(APP_BUNDLE).join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("Oak Mount");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+
+        assert!(!stop_mounter_app(&dir));
+
+        let mut app = Command::new(&exe).arg("30").spawn().unwrap();
+        assert!(stop_mounter_app(&dir));
+        assert!(!app.wait().unwrap().success());
+        assert!(!stop_mounter_app(&dir));
+    }
+
+    #[test]
+    fn mounter_build_round_trips() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".oak").join("mounter-build");
+
+        assert_eq!(load_mounter_build(&path), None);
+        save_mounter_build(&path, "20261103.854a614d").unwrap();
+        assert_eq!(
+            load_mounter_build(&path).as_deref(),
+            Some("20261103.854a614d")
+        );
     }
 
     fn broker_state(current: &str) -> BrokerState {

@@ -61,6 +61,45 @@ pub(crate) fn release_url(version: &str, platform: &str) -> String {
     format!("{}/api/releases/{version}/{platform}", release_base_url())
 }
 
+/// The release that carries the running binary's macOS app, and the build
+/// naming that pairing. A nightly's version isn't released yet; it takes the app
+/// published with the nightly builds instead.
+pub(crate) fn running_release() -> (String, String) {
+    match update_channel::running_nightly_build() {
+        Some(build) => (
+            update_channel::NIGHTLY_VERSION.to_string(),
+            build.to_string(),
+        ),
+        None => {
+            let version = format!("v{VERSION}");
+            (version.clone(), version)
+        }
+    }
+}
+
+/// Bring an installed Oak Mount app in line with the CLI: `release` is where
+/// the app is published and `build` the CLI build it pairs with. The CLI is
+/// already in place by now, so a failure warns instead of failing the upgrade;
+/// `oak upgrade` tries the app again until it's in step.
+#[cfg(target_os = "macos")]
+async fn sync_mounter(release: &str, build: &str) {
+    if let Err(e) = crate::commands::mount::fskit::upgrade_mounter(release, build).await {
+        output::warning(&format!(
+            "Couldn't update the Oak Mount app: {e}\nRun `oak upgrade` again to retry; mounts may refuse to start until the app matches the CLI."
+        ));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn sync_mounter(_release: &str, _build: &str) {}
+
+/// [`sync_mounter`] when the CLI didn't change: an earlier upgrade may have
+/// left the app behind.
+async fn sync_mounter_to_running() {
+    let (release, build) = running_release();
+    sync_mounter(&release, &build).await;
+}
+
 /// Client for the release API. Carries the standard CLI User-Agent —
 /// Cloudflare's bot rules reject UA-less requests.
 fn download_client() -> Result<reqwest::Client> {
@@ -304,7 +343,8 @@ fn confirm_upgrade(force: bool) -> Result<bool> {
 /// `.minisig` before being swapped into place. `channel`, when given, is saved
 /// as the channel to follow from now on (see [`update_channel`]); otherwise
 /// the saved one is used. With `canary`, installs the current nightly build
-/// once, leaving the saved channel alone.
+/// once, leaving the saved channel alone. On macOS an installed Oak Mount app
+/// follows the CLI (see [`sync_mounter`]).
 pub async fn run(force: bool, canary: bool, channel: Option<Channel>) -> Result<()> {
     let platform = detect_platform()?;
     let current_version = format!("v{VERSION}");
@@ -381,6 +421,7 @@ async fn run_stable(platform: &str, force: bool, current_version: &str) -> Resul
         } else {
             output::success("You are already running the latest version!");
         }
+        sync_mounter_to_running().await;
         return Ok(());
     }
 
@@ -401,6 +442,7 @@ async fn run_stable(platform: &str, force: bool, current_version: &str) -> Resul
     output::success(&format!(
         "Successfully upgraded oak from {current} to {latest_version}!"
     ));
+    sync_mounter(&latest_version, &latest_version).await;
 
     Ok(())
 }
@@ -426,6 +468,7 @@ async fn run_nightly(platform: &str, force: bool, current_version: &str) -> Resu
                 "{current_version} is newer than the latest nightly build; nothing to install."
             ));
         }
+        sync_mounter_to_running().await;
         return Ok(());
     }
 
@@ -446,6 +489,7 @@ async fn run_nightly(platform: &str, force: bool, current_version: &str) -> Resu
     output::success(&format!(
         "Successfully upgraded oak from {current} to {latest}!"
     ));
+    sync_mounter(update_channel::NIGHTLY_VERSION, &manifest.build).await;
 
     Ok(())
 }
@@ -468,6 +512,7 @@ async fn run_canary(platform: &str, force: bool) -> Result<()> {
 
     if update_channel::running_nightly_build() == Some(manifest.build.as_str()) {
         output::success("Already running the latest nightly build.");
+        sync_mounter_to_running().await;
         return Ok(());
     }
 
@@ -487,6 +532,7 @@ async fn run_canary(platform: &str, force: bool) -> Result<()> {
         "Installed {latest}. `oak upgrade` returns you to the {} channel.",
         update_channel::selected().as_str()
     ));
+    sync_mounter(update_channel::NIGHTLY_VERSION, &manifest.build).await;
 
     Ok(())
 }

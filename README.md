@@ -45,7 +45,8 @@ curl -fsSL oak.space/install | sh
 
 The `sh` installer supports **macOS (Apple Silicon and Intel)** and **Linux
 (x86_64)** — it picks the native binary for the machine it runs on. After
-install, `oak upgrade` updates the binary in place.
+install, `oak upgrade` updates the binary in place, and on macOS the Oak Mount
+app with it.
 
 To run nightly builds of the tip of `main` instead of tagged releases, switch
 your update channel once:

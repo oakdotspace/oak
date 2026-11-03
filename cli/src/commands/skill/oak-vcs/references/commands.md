@@ -885,7 +885,8 @@ channel (stable by default). `--channel nightly` switches to the daily build of
 the tip of `main` and remembers it for later upgrades and the daily notice;
 `--channel stable` switches back. `--canary` installs the current nightly build
 once without changing the channel. Every channel downloads from oak.space
-(`OAK_URL`). `oak environment --json` reports the channel
+(`OAK_URL`). On macOS an installed Oak Mount app is updated too, unless a mount
+is live; rerun after unmounting. `oak environment --json` reports the channel
 (`background_network.update_check.channel`) and a nightly binary's
 `oak_build_channel` / `oak_build_id`.
 

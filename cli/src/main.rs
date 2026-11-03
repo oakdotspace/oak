@@ -825,7 +825,8 @@ enum Commands {
     /// (tagged releases, the default) or nightly (a build of the tip of main,
     /// published once a day).
     /// `--channel` switches channel and remembers the choice for later
-    /// upgrades and the daily update notice.
+    /// upgrades and the daily update notice. On macOS, an installed Oak Mount
+    /// app is updated along with the CLI.
     Upgrade {
         /// Skip confirmation prompt
         #[arg(short, long)]
