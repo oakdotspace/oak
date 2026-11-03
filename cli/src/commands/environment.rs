@@ -714,6 +714,9 @@ mod tests {
             .chain(EXPORTED.iter().map(|(name, _)| *name))
             .chain(TEST_ONLY.iter().copied())
             .chain(BUILD_TIME.iter().copied())
+            // `OAK_*` literals that aren't env vars: the project file's name
+            // (`oak_core::PROJECT_FILE`).
+            .chain(["OAK_PROJECT"])
             .map(str::to_string)
             .collect();
         let missing: Vec<_> = found.difference(&known).collect();

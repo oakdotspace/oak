@@ -337,6 +337,11 @@ pub struct PushResponse {
     pub success: bool,
     pub new_head: Option<String>,
     pub message: String,
+    /// Present when the push was made from a view (`view_protocol=view_v1`):
+    /// `new_head` is then the *view* head, and `view.commits` maps each
+    /// pushed view commit to the full commit the server grafted it into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<ViewResponseData>,
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +437,82 @@ pub struct PullResponse {
     /// through the versioned known-loss protocol.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_content: Vec<MissingContentData>,
+    /// Present when the server answered from a view. `commits` and `trees`
+    /// are then view commits and pruned trees; older servers (and requests
+    /// without `view_protocol`) omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<ViewResponseData>,
+}
+
+// ---------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------
+
+/// View selection for `pull`, `commits/info` and `push`, sent as **query
+/// parameters** (`?view_protocol=view_v1&view=...`) next to each endpoint's
+/// own query or body. Keeping it out of the request bodies means servers and
+/// clients that predate views build those DTOs unchanged, and a server that
+/// ignores the parameters answers with full trees and no
+/// [`ViewResponseData`] — which is how a client detects it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewQuery {
+    /// [`crate::view::VIEW_PROTOCOL`] to opt in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_protocol: Option<String>,
+    /// The requested view in [`crate::ViewSpec::to_canonical`] form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// Project names to build the view from on the server (their
+    /// directories plus transitive deps), comma-separated. Unioned with
+    /// `view` when both are given — so a client needs no local project index
+    /// to clone a project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
+}
+
+impl ViewQuery {
+    /// A `view_v1` request for `view` and/or `projects`.
+    pub fn new(view: Option<&crate::ViewSpec>, projects: &[&str]) -> Self {
+        ViewQuery {
+            view_protocol: Some(crate::view::VIEW_PROTOCOL.to_string()),
+            view: view.map(|v| v.to_canonical()),
+            projects: (!projects.is_empty()).then(|| projects.join(",")),
+        }
+    }
+
+    /// True when the request opts in to the view protocol this crate speaks.
+    pub fn is_view_request(&self) -> bool {
+        self.view_protocol.as_deref() == Some(crate::view::VIEW_PROTOCOL)
+    }
+}
+
+/// One full commit and the view commit it maps to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCommitMapping {
+    pub full_hash: String,
+    pub view_hash: String,
+}
+
+/// What the server says about the view it answered from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewResponseData {
+    /// The view actually served, canonical form: the request intersected
+    /// with what the caller may read. Clients persist this, not the request.
+    pub effective_view: String,
+    /// `ViewSpec::id` of `effective_view`.
+    pub view_id: String,
+    /// Mappings for the commits in this response (and, for push, the full
+    /// commits the server created).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<ViewCommitMapping>,
+    /// How many requested prefixes were dropped or narrowed because the
+    /// caller can't read them. Names are never listed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_by_permission: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -591,6 +672,9 @@ pub struct CommitInfoResponse {
     /// Tree objects reachable from the returned commits' root trees,
     /// deduplicated by hash.
     pub trees: Vec<TreeData>,
+    /// Present when the server answered from a view; see [`PullResponse::view`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<ViewResponseData>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1178,6 +1262,66 @@ pub fn tree_to_wire(tree: &Tree) -> TreeData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_query_is_opt_in_and_url_encodable() {
+        let view = crate::ViewSpec::new(["apps/web"], ["apps/web/config"], ["AGENTS.md"]).unwrap();
+        let query = ViewQuery::new(Some(&view), &["web", "ui"]);
+        assert!(query.is_view_request());
+        assert_eq!(
+            serde_json::to_value(&query).unwrap(),
+            serde_json::json!({
+                "view_protocol": "view_v1",
+                "view": "+apps/web\n-apps/web/config\n=AGENTS.md",
+                "projects": "web,ui",
+            })
+        );
+        let parsed = crate::ViewSpec::parse(query.view.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed, view);
+        assert_eq!(
+            serde_json::to_value(ViewQuery::default()).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(!ViewQuery::default().is_view_request());
+    }
+
+    #[test]
+    fn responses_without_view_data_still_parse_and_omit_the_field() {
+        let pull: PullResponse = serde_json::from_value(serde_json::json!({
+            "head": null, "branch": null, "branches": [], "commits": [], "blobs": [], "trees": [],
+        }))
+        .unwrap();
+        assert!(pull.view.is_none());
+        assert!(serde_json::to_value(&pull).unwrap().get("view").is_none());
+
+        let push: PushResponse = serde_json::from_value(serde_json::json!({
+            "success": true, "new_head": "h", "message": "ok",
+        }))
+        .unwrap();
+        assert!(push.view.is_none());
+
+        let info = CommitInfoResponse {
+            commits: vec![],
+            trees: vec![],
+            view: Some(ViewResponseData {
+                effective_view: "+apps/web".to_string(),
+                view_id: "id".to_string(),
+                commits: vec![ViewCommitMapping {
+                    full_hash: "f".to_string(),
+                    view_hash: "v".to_string(),
+                }],
+                excluded_by_permission: 0,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&info).unwrap()["view"],
+            serde_json::json!({
+                "effective_view": "+apps/web",
+                "view_id": "id",
+                "commits": [{ "full_hash": "f", "view_hash": "v" }],
+            })
+        );
+    }
 
     #[test]
     fn async_mapping_proof_wire_is_versioned_and_exact() {

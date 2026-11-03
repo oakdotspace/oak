@@ -8,6 +8,8 @@ pub mod hash;
 pub mod hash_format;
 pub mod ignore;
 pub mod merge;
+/// `OAK_PROJECT` files and the project index (names, ownership, deps).
+pub mod project;
 /// Wire protocol DTOs for the push/pull/clone sync protocol (shared by the
 /// CLI client, the hosted server, and `oak serve`). Not gated behind
 /// `local-repo` — server-side consumers need it with `default-features = false`.
@@ -17,6 +19,9 @@ pub mod protocol;
 /// server-side consumer without the `local-repo` feature.
 pub mod sparse;
 pub mod tree;
+/// Views: pruned, hash-verifiable slices of a repository (project clones,
+/// multi-project mounts, restricted readers). Pure tree logic, no I/O.
+pub mod view;
 
 // Client-side local repository, gated behind the default `local-repo` feature.
 #[cfg(feature = "local-repo")]
@@ -47,12 +52,16 @@ pub use merge::{
     three_way_merge_manifests, three_way_merge_text, three_way_merge_trees, MergeConflict,
     MergeOutcome, TextMerge, TreeMergeOutcome,
 };
+pub use project::{parse_project_file, ProjectFile, ProjectIndex, PROJECT_FILE};
 pub use sparse::SparseCone;
 pub use tree::{
     build_tree, collect_tree_objects, diff_tree_entries, diff_trees, edit_tree, flatten_tree,
     is_metadata_dir_component, normalize_path, resolve_path, subtree_at_path, validate_entry_name,
     validate_tree_path, validate_worktree_path, worktree_path_problem, BuiltTree, Tree, TreeEntry,
     TreeEntryKind,
+};
+pub use view::{
+    derive_view_commit, graft_tree, prune_tree, DerivedViewCommit, ViewSpec, VIEW_PROTOCOL,
 };
 
 // Client-side storage: the synchronous `Repository` trait, its local SQLite

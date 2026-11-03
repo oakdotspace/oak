@@ -1842,7 +1842,11 @@ async fn commit_info(
             }
             commits.push(commit_to_wire(&commit));
         }
-        Ok(Json(CommitInfoResponse { commits, trees }))
+        Ok(Json(CommitInfoResponse {
+            commits,
+            trees,
+            view: None,
+        }))
     })
     .await
 }
@@ -3151,6 +3155,7 @@ async fn push(
                     success: false,
                     new_head: repo.get_head()?.map(|h| h.to_string()),
                     message: "Conflict: remote head has changed. Pull first.".to_string(),
+                    view: None,
                 }));
             }
         }
@@ -3376,6 +3381,7 @@ async fn push(
             success: true,
             new_head: new_head.map(|h| h.to_string()),
             message: "ok".to_string(),
+            view: None,
         }))
     })
     .await
@@ -3427,6 +3433,7 @@ async fn staged_push_v1(
                         success: true,
                         new_head: session.completed_target.clone(),
                         message: "already finalized".to_string(),
+                        view: None,
                     }));
                 }
                 return Err(ServeError::bad_request(
@@ -3462,6 +3469,7 @@ async fn staged_push_v1(
                 success: false,
                 new_head: current.map(|hash| hash.to_string()),
                 message: "Conflict: staged session boundary changed".to_string(),
+                view: None,
             }));
         }
         if req.finalize {
@@ -3676,6 +3684,7 @@ async fn staged_push_v1(
                     success: false,
                     new_head: current.map(|hash| hash.to_string()),
                     message: "Conflict: staged session boundary changed".to_string(),
+                    view: None,
                 }));
             }
             sessions = load_active_stage_sessions(&repo)?;
@@ -3719,6 +3728,7 @@ async fn staged_push_v1(
                 success: true,
                 new_head: Some(target.to_string()),
                 message: "ok".to_string(),
+                view: None,
             }));
         }
 
@@ -3784,6 +3794,7 @@ async fn staged_push_v1(
                 success: false,
                 new_head: current.map(|hash| hash.to_string()),
                 message: "Conflict: staged session boundary changed".to_string(),
+                view: None,
             }));
         }
         for tree in &admitted.trees {
@@ -3818,6 +3829,7 @@ async fn staged_push_v1(
             success: true,
             new_head: None,
             message: "staged".to_string(),
+            view: None,
         }))
     })
     .await
@@ -4200,6 +4212,7 @@ async fn pull(
             restricted_blobs: Vec::new(),
             // Local Serve never operator-adjudicates content loss.
             missing_content: Vec::new(),
+            view: None,
         }))
     })
     .await

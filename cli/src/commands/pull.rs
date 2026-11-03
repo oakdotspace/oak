@@ -3862,6 +3862,7 @@ mod pull_ingest_publish_tests {
                 renames: Vec::new(),
                 restricted_blobs: Vec::new(),
                 missing_content: Vec::new(),
+                view: None,
             },
             commit_hash,
         )
@@ -3900,6 +3901,7 @@ mod pull_ingest_publish_tests {
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
             missing_content: Vec::new(),
+            view: None,
         };
 
         validate_known_loss_absent_from_selected_head(
@@ -3953,6 +3955,7 @@ mod pull_ingest_publish_tests {
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
             missing_content: Vec::new(),
+            view: None,
         };
         pull.branches[0].created_at = "not a timestamp".to_string();
         let known_lost = vec!["ab".repeat(32)];
@@ -4001,6 +4004,7 @@ mod pull_ingest_publish_tests {
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
             missing_content: Vec::new(),
+            view: None,
         };
         let branch_heads_seen =
             std::collections::HashMap::from([("feature".to_string(), missing_hash.clone())]);
@@ -4110,6 +4114,7 @@ mod pull_ingest_publish_tests {
             renames: Vec::new(),
             restricted_blobs: Vec::new(),
             missing_content: Vec::new(),
+            view: None,
         };
 
         let heads = stage_pull_objects(&repo, &pull).unwrap();

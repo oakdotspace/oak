@@ -7588,6 +7588,7 @@ mod tests {
             success: true,
             new_head: Some("a".repeat(40)),
             message: String::new(),
+            view: None,
         };
         assert!(validate_successful_publication_ack(&response, None, "metadata", &[]).is_err());
 
@@ -7595,6 +7596,7 @@ mod tests {
             success: true,
             new_head: Some("A".repeat(64)),
             message: String::new(),
+            view: None,
         };
         assert!(validate_successful_publication_ack(&response, None, "metadata", &[]).is_err());
 
@@ -7602,6 +7604,7 @@ mod tests {
             success: true,
             new_head: Some("a".repeat(64)),
             message: String::new(),
+            view: None,
         };
         validate_successful_publication_ack(&response, None, "metadata", &[]).unwrap();
     }
@@ -7644,6 +7647,7 @@ mod tests {
             success: true,
             new_head: None,
             message: "x".repeat(STAGED_PUBLICATION_RESPONSE_MAX_BYTES),
+            view: None,
         })
         .unwrap();
         assert!(oversized.len() > STAGED_PUBLICATION_RESPONSE_MAX_BYTES);

@@ -4,7 +4,7 @@
 # and keep writing `use oak_core::...`.
 [package]
 name = "oakvcs-core"
-version = "0.108.2"
+version = "0.109.0"
 edition = "2021"
 authors = ["Oak Contributors"]
 license = "Apache-2.0"
@@ -29,11 +29,13 @@ ignore = "0.4"
 chrono = { version = "0.4", features = ["serde"] }
 fastcdc = "5"
 diffy = "0.5"
+# `OAK_PROJECT` parsing (shared by the CLI and the server). `preserve_order`
+# keeps `[paths]` rules in file order, which is load-bearing (last match wins).
+toml = { version = "1.1", features = ["preserve_order"] }
 # Local client-side storage (the merged-in oak-storage layer), gated behind
 # the default `local-repo` feature so server-side consumers can take just the
 # data model with `default-features = false`.
 rusqlite = { version = "0.39", features = ["bundled", "blob", "fallible_uint"], optional = true }
-toml = { version = "1.1", optional = true }
 gix = { version = "0.90", default-features = false, features = ["sha1", "max-performance", "index"], optional = true }
 # At-rest compression for the local SQLite store (tree content + blob content).
 # Local-repo only; the server brings its own zstd.
@@ -49,7 +51,7 @@ default = ["local-repo"]
 # on-disk backends (local SQLite + read-only git). Enabled by default — this is
 # what the `oak` CLI uses. Depend with `default-features = false` to get only
 # the data model + hashing (no rusqlite/gix), which is what the Oak server does.
-local-repo = ["dep:rusqlite", "dep:toml", "dep:gix", "dep:zstd", "dep:rayon", "dep:sha2"]
+local-repo = ["dep:rusqlite", "dep:gix", "dep:zstd", "dep:rayon", "dep:sha2"]
 
 [dev-dependencies]
 tempfile = "3.27"
