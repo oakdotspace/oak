@@ -1,0 +1,112 @@
+# SPIKE: run a coding agent as a CI job on one of our own machines. The branch
+# is the unit of work: its description is the prompt, and the job publishes its
+# result back onto the same branch. Nothing here is a product feature yet; the
+# point is to measure dispatch-to-first-edit time and whether a warm build
+# cache on a bigger machine beats working locally.
+#
+# Trigger: scripts/agent-dispatch.sh "<prompt>", or by hand at an exact head:
+#   oak ci trigger --workflow agent --expected-commit HASH --idempotency-key KEY
+# Workflows are read at the triggering commit, so the branch has to carry this
+# file; agent-dispatch.sh adds it to the task branch until it reaches main. It
+# has no `push` trigger, so the job's own push runs ci.yml and not this file.
+#
+# Runner: a dedicated host-mode runner with the `agent` label and capacity 1,
+# which takes no other work:
+#   gitea-runner register --no-interactive --instance https://oak.space \
+#     --token <registration-token> --name studio-agent --labels agent:host
+# The host needs `oak`, `claude` and python3 on PATH, plus the repo's Rust
+# toolchain. Host mode has no container, so the agent can reach anything the
+# runner's user can: run it as a separate user with nothing else in $HOME.
+#
+# Secrets:
+#   OAK_AGENT_API_KEY   Oak API key for the job's clone and push. The task
+#                       token only serves `git` for this commit, so this is a
+#                       stopgap; it isn't scoped to the branch and could merge.
+#   ANTHROPIC_API_KEY   Billed per token, not against a subscription.
+#
+# Settings (optional, in the host's environment or the runner's `runner.envs`,
+# since `vars.*` only reaches protected environments): AGENT_CARGO_TARGET_DIR,
+# AGENT_MAX_TURNS.
+on: [workflow_dispatch]
+
+env:
+  OAK_NO_UPDATE_CHECK: "1"
+
+jobs:
+  agent:
+    runs-on: agent
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: preflight
+        run: |
+          set -euo pipefail
+          command -v oak claude python3
+          oak --version
+          claude --version
+          if [ "$OAK_CI_BRANCH" = main ]; then
+            echo "agent jobs never run on main" >&2
+            exit 1
+          fi
+
+      # Pinned to the dispatched commit, so a branch that moved after dispatch
+      # fails here instead of running the agent on something else.
+      - name: clone
+        env:
+          OAK_API_KEY: ${{ secrets.OAK_AGENT_API_KEY }}
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "${RUNNER_TEMP:-/tmp}/oak-agent.XXXXXX")"
+          echo "AGENT_SCRATCH=$scratch" >> "$GITHUB_ENV"
+          oak clone "$GITHUB_REPOSITORY" "$scratch/repo" --shallow \
+            --branch "$OAK_CI_BRANCH" --expected-head "$OAK_CI_COMMIT"
+
+      - name: agent
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          cd "$AGENT_SCRATCH/repo"
+          # Outside the checkout, so `oak finish` doesn't commit it. A warm
+          # target/ is the main thing this machine has that a laptop doesn't.
+          export CARGO_TARGET_DIR="${AGENT_CARGO_TARGET_DIR:-$HOME/.cache/oak-agent/target}"
+          mkdir -p "$CARGO_TARGET_DIR"
+          oak info --json | python3 -c \
+            'import json, sys; print(json.load(sys.stdin)["branch_description"] or "")' \
+            > "$AGENT_SCRATCH/task.md"
+          if [ ! -s "$AGENT_SCRATCH/task.md" ]; then
+            echo "branch has no description to use as the prompt" >&2
+            exit 1
+          fi
+          {
+            cat "$AGENT_SCRATCH/task.md"
+            echo
+            echo "You are running unattended, so nobody can answer questions."
+            echo "Leave your changes in the working tree; do not run oak commit,"
+            echo "push, finish or merge. When done, write what changed and why"
+            echo "to $AGENT_SCRATCH/desc.md. It becomes the merge message."
+          } | claude -p \
+            --permission-mode acceptEdits \
+            --allowedTools "Bash(cargo:*)" "Bash(make:*)" "Bash(oak status:*)" "Bash(oak diff:*)" \
+            --max-turns "${AGENT_MAX_TURNS:-100}"
+
+      # Runs after a failed or cut-off agent too, so partial work stays on the
+      # branch, and this machine can be wiped without losing anything.
+      - name: publish
+        if: always()
+        env:
+          OAK_API_KEY: ${{ secrets.OAK_AGENT_API_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${AGENT_SCRATCH:-}" ] && [ -d "$AGENT_SCRATCH/repo" ] || exit 0
+          cd "$AGENT_SCRATCH/repo"
+          desc="$AGENT_SCRATCH/desc.md"
+          [ -s "$desc" ] || cp "$AGENT_SCRATCH/task.md" "$desc"
+          oak finish --desc-file "$desc" --json
+
+      - name: cleanup
+        if: always()
+        run: |
+          [ -z "${AGENT_SCRATCH:-}" ] || rm -rf "$AGENT_SCRATCH"
