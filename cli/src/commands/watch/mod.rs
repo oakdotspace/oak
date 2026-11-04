@@ -27,7 +27,7 @@ use crate::commands::config::{self, AgentSyncSettings};
 use crate::output;
 use state::{unix_now, DaemonLock, WatchPaths, WatchState};
 
-/// How long `oak watch start` waits for the spawned daemon to take its lock.
+/// How long `oak watch start` waits for the daemon to record its start.
 const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `oak watch stop` waits for a graceful exit (the daemon sends its
 /// idle heartbeat, bounded at 5s, on the way out).
@@ -254,11 +254,22 @@ fn start_preflight(target: &WatchTarget) -> Result<String> {
 }
 
 /// Start the detached daemon for `path`'s checkout unless one is running.
-/// `wait` blocks (briefly) until it holds its lock; the hook path passes
-/// `false` to stay fast.
+/// `wait` blocks (briefly) until it has recorded its start in `state.json`,
+/// so a following `status` is accurate and `stop` reaches its signal handler;
+/// the hook path passes `false` to stay fast.
 pub(crate) fn ensure_running(target: &WatchTarget, wait: bool) -> Result<WatchStartJson> {
     let branch = start_preflight(target)?;
     if let Some(pid) = target.paths.running_pid() {
+        if wait {
+            // It may have been spawned a moment ago, without waiting (a hook).
+            let deadline = Instant::now() + SPAWN_READY_TIMEOUT;
+            while !target.paths.start_recorded(pid)
+                && target.paths.daemon_running()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
         return Ok(WatchStartJson {
             schema_version: 1,
             kind: "watch_start",
@@ -292,7 +303,7 @@ pub(crate) fn ensure_running(target: &WatchTarget, wait: bool) -> Result<WatchSt
     if wait {
         let deadline = Instant::now() + SPAWN_READY_TIMEOUT;
         loop {
-            if target.paths.running_pid() == Some(child_pid) {
+            if target.paths.start_recorded(child_pid) {
                 break;
             }
             if let Some(status) = child.try_wait().map_err(OakError::Io)? {

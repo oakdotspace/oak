@@ -276,6 +276,11 @@ async fn start_publishes_and_watch_merges_main_pushes_and_reports() {
         std::fs::read_to_string(agent.join("b.txt")).is_ok_and(|b| b == "from main\n")
     })
     .await;
+    // The files change mid-pull; the notice is saved once the pull returns.
+    wait_for("the merge notice", || {
+        h.watch_status(&agent)["unseen_notices"] != 0
+    })
+    .await;
     let notice = h.hook(&agent, "PostToolUse").expect("a merge notice");
     let context = notice["hookSpecificOutput"]["additionalContext"]
         .as_str()
@@ -414,8 +419,9 @@ fn notice_kinds(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Wait until the daemon has written its start state, which it does after
-/// installing its stop-signal handlers.
+/// Wait until a daemon spawned without waiting (a hook, `oak finish`'s
+/// resume) has written its start state, which it does after installing its
+/// stop-signal handlers. `oak watch start` has already waited for this.
 async fn wait_until_looping(dir: &Path) {
     wait_for("the daemon to record its start", || {
         std::fs::read_to_string(dir.join(".oak/watch/state.json"))
@@ -816,7 +822,6 @@ async fn watch_status_and_stop_report_each_lifecycle_state() {
     );
 
     // Stopped.
-    wait_until_looping(&agent).await;
     let stop = h.json(&agent, &["watch", "stop", "--json"]);
     assert_eq!(stop["was_running"], true, "{stop}");
     assert_eq!(stop["stopped"], true, "{stop}");
@@ -981,7 +986,6 @@ async fn hook_session_end_stops_watch_silently() {
     assert!(h.hook_from(&agent, "SessionEnd", "{}").is_none());
 
     h.ok(&agent, &["watch", "start", "--json"]);
-    wait_until_looping(&agent).await;
     assert!(h.hook_from(&agent, "SessionEnd", "{}").is_none());
     wait_for("SessionEnd to stop watch", || {
         h.watch_status(&agent)["running"] == false
@@ -997,7 +1001,6 @@ async fn session_end_leaves_watch_running_for_another_session() {
     let (agent, _branch) = h.task("agent", "Two sessions");
     let _stop = StopWatch(&h, agent.clone());
     h.ok(&agent, &["watch", "start", "--json"]);
-    wait_until_looping(&agent).await;
 
     let session = |id: &str| serde_json::json!({ "session_id": id }).to_string();
     h.hook_from(&agent, "UserPromptSubmit", &session("one"));
@@ -1027,7 +1030,6 @@ async fn watch_stops_when_idle_and_the_next_hook_revives_it() {
         &[("OAK_WATCH_IDLE_SECS", "3")],
     );
     assert!(start.status.success());
-    wait_until_looping(&agent).await;
 
     // A session's hooks keep it alive past the timeout.
     let input = serde_json::json!({ "session_id": "alive" }).to_string();
@@ -1071,7 +1073,6 @@ async fn refused_finish_keeps_watch_and_a_real_finish_stops_it() {
     let (agent, _branch) = h.task("agent", "Finish task");
     let _stop = StopWatch(&h, agent.clone());
     h.ok(&agent, &["watch", "start", "--json"]);
-    wait_until_looping(&agent).await;
 
     let sync_head = agent.join(".oak/SYNC_HEAD");
     std::fs::write(&sync_head, "x").unwrap();

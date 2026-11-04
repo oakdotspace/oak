@@ -17,6 +17,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use oak_core::Result;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,11 @@ const MAX_NOTICES: usize = 50;
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 /// Longest hook session id used as a file name.
 const MAX_SESSION_ID_LEN: usize = 128;
+/// How many times, and how far apart, a starting daemon tries `daemon.lock`.
+/// [`WatchPaths::daemon_running`] probes by taking it for an instant, so one
+/// refusal does not prove a daemon holds it.
+const LOCK_ATTEMPTS: u32 = 20;
+const LOCK_ATTEMPT_GAP: Duration = Duration::from_millis(5);
 /// The `stop_reason` of a daemon that stopped for lack of activity.
 pub const IDLE_STOP_REASON: &str = "idle_timeout";
 
@@ -57,6 +63,13 @@ impl WatchPaths {
     pub fn load_state(&self) -> Option<WatchState> {
         let text = fs::read_to_string(&self.state).ok()?;
         serde_json::from_str(&text).ok()
+    }
+
+    /// Whether daemon `pid` has written its first state. It takes the lock
+    /// earlier, so until now the state still describes the previous daemon.
+    pub fn start_recorded(&self, pid: u32) -> bool {
+        self.load_state()
+            .is_some_and(|state| state.pid == Some(pid))
     }
 
     pub fn save_state(&self, state: &WatchState) -> Result<()> {
@@ -193,10 +206,17 @@ impl DaemonLock {
             .create(true)
             .truncate(false)
             .open(&paths.lock)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        let mut attempts = 1;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if attempts < LOCK_ATTEMPTS => {
+                    attempts += 1;
+                    std::thread::sleep(LOCK_ATTEMPT_GAP);
+                }
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
         }
         fs::write(&paths.pid, std::process::id().to_string())?;
         Ok(Some(Self {
@@ -356,6 +376,26 @@ mod tests {
 
         paths.remove_session("a-1");
         assert!(!paths.any_session_live(60));
+    }
+
+    #[test]
+    fn a_running_probe_does_not_cost_a_new_daemon_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = WatchPaths::new(tmp.path());
+        DaemonLock::acquire(&paths).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    paths.daemon_running();
+                }
+            });
+            let refused = (0..2000)
+                .filter(|_| DaemonLock::acquire(&paths).unwrap().is_none())
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(refused, 0, "a probe is not a daemon");
+        });
     }
 
     #[test]
