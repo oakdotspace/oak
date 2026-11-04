@@ -1337,22 +1337,11 @@ impl MountCore {
             }
             inner.nodes.remove(&child_ino);
 
-            let was_in_base = matches!(
-                child.kind,
-                NodeKind::File {
-                    base_blob: Some(_),
-                    ..
-                }
-            );
-            let removed_overlay_file = inner
-                .overlay
-                .dirty
-                .remove(&child.path)
+            let dirty = inner.overlay.dirty.remove(&child.path);
+            self.record_removal(&mut inner, &child, dirty.is_some());
+            let removed_overlay_file = dirty
                 .filter(|dirty| !dirty.in_place && !dirty.overlay_file.is_empty())
                 .map(|dirty| dirty.overlay_file);
-            if was_in_base && !inner.overlay.deletions.contains(&child.path) {
-                inner.overlay.deletions.push(child.path.clone());
-            }
             (child.path, removed_overlay_file)
         };
         let overlay_path = self
@@ -1393,7 +1382,9 @@ impl MountCore {
     }
 
     /// `rename`: move `(parent, name)` to `(newparent, newname)`, updating the
-    /// overlay's dirty/rename bookkeeping.
+    /// overlay's dirty/rename bookkeeping. A directory takes everything under
+    /// it along: the overlay tracks files by full path, so each one moves
+    /// individually.
     pub fn rename(
         &self,
         parent: u64,
@@ -1401,20 +1392,30 @@ impl MountCore {
         newparent: u64,
         newname: &OsStr,
     ) -> std::result::Result<(), i32> {
-        let (old_path, new_path, child_ino) = {
+        let moves = {
             let mut inner = self.inner.lock().unwrap();
             self.ensure_dir_loaded(&mut inner, parent)?;
             self.ensure_dir_loaded(&mut inner, newparent)?;
             let parent_node = inner.nodes.get(&parent).ok_or(libc::ENOENT)?;
             let &child_ino = parent_node.children.get(name).ok_or(libc::ENOENT)?;
-            let child = inner.nodes.get(&child_ino).cloned().ok_or(libc::ENOENT)?;
             let new_parent_node = inner.nodes.get(&newparent).ok_or(libc::ENOENT)?;
-            let new_path = if new_parent_node.path.is_empty() {
-                newname.to_string_lossy().into_owned()
-            } else {
-                format!("{}/{}", new_parent_node.path, newname.to_string_lossy())
-            };
-            let old_path = child.path.clone();
+            let replaced_ino = new_parent_node.children.get(newname).copied();
+            if replaced_ino == Some(child_ino) {
+                return Ok(());
+            }
+            let new_path = join_path(&new_parent_node.path, &newname.to_string_lossy());
+
+            // Nothing below changes until the content has moved, so a failure
+            // up to here leaves the tree intact.
+            let mut moves = self.plan_moves(&mut inner, child_ino, new_path)?;
+            self.move_overlay_files(&inner, &mut moves)?;
+
+            if let Some(replaced) = replaced_ino.and_then(|ino| inner.nodes.remove(&ino)) {
+                let was_dirty = inner.overlay.dirty.remove(&replaced.path).is_some();
+                if matches!(replaced.kind, NodeKind::File { .. }) {
+                    self.record_removal(&mut inner, &replaced, was_dirty);
+                }
+            }
 
             if let Some(p) = inner.nodes.get_mut(&parent) {
                 p.children.remove(name);
@@ -1423,52 +1424,255 @@ impl MountCore {
                 np.children.insert(newname.to_owned(), child_ino);
             }
             if let Some(node) = inner.nodes.get_mut(&child_ino) {
-                node.path = new_path.clone();
                 node.parent = newparent;
             }
 
-            if let Some(de) = inner.overlay.dirty.remove(&old_path) {
-                let new_overlay = if de.in_place {
-                    de.overlay_file.clone()
-                } else {
-                    state::overlay_filename_for(&new_path)
+            let origins: HashMap<String, String> = inner
+                .overlay
+                .renames
+                .iter()
+                .map(|(from, to)| (to.clone(), from.clone()))
+                .collect();
+            for node_move in &moves {
+                let Some(node) = inner.nodes.get_mut(&node_move.ino) else {
+                    continue;
                 };
-                if !de.in_place && !de.overlay_file.is_empty() {
-                    let from = self.overlay_dir.join(&de.overlay_file);
-                    let to = self.overlay_dir.join(&new_overlay);
-                    let _ = std::fs::rename(&from, &to);
+                node.path = node_move.new_path.clone();
+                let kind = node.kind.clone();
+                if matches!(kind, NodeKind::File { .. }) {
+                    let origin = origins.get(&node_move.old_path).cloned();
+                    self.record_file_move(&mut inner, node_move, &kind, origin);
                 }
-                inner.overlay.dirty.insert(
-                    new_path.clone(),
-                    DirtyEntry {
-                        overlay_file: new_overlay,
-                        mode: de.mode,
-                        in_place: de.in_place,
-                    },
-                );
             }
-            let in_base = matches!(
-                child.kind,
-                NodeKind::File {
-                    base_blob: Some(_),
-                    ..
-                }
-            );
-            if in_base {
-                inner
-                    .overlay
-                    .renames
-                    .insert(old_path.clone(), new_path.clone());
-            }
-            (old_path, new_path, child_ino)
+            moves
         };
-        self.move_xattrs(&old_path, &new_path);
+        for node_move in &moves {
+            self.move_xattrs(&node_move.old_path, &node_move.new_path);
+        }
         self.persist_overlay().map_err(|e| {
             tracing::warn!(?e, "rename: persist overlay-meta");
             libc::EIO
         })?;
-        tracing::debug!(%old_path, %new_path, ino = child_ino, "rename");
+        tracing::debug!(
+            old_path = %moves[0].old_path,
+            new_path = %moves[0].new_path,
+            ino = moves[0].ino,
+            "rename"
+        );
         Ok(())
+    }
+
+    /// Every node that changes path when `ino` moves to `new_path`: the node
+    /// itself first, then everything under it. Loads unread directories on the
+    /// way, since a base file nobody has listed yet moves too.
+    fn plan_moves(
+        &self,
+        inner: &mut Inner,
+        ino: u64,
+        new_path: String,
+    ) -> std::result::Result<Vec<NodeMove>, i32> {
+        let old_path = inner.nodes.get(&ino).ok_or(libc::ENOENT)?.path.clone();
+        let mut moves = vec![NodeMove {
+            ino,
+            old_path,
+            new_path,
+            overlay_moved: false,
+        }];
+        let mut next = 0;
+        while next < moves.len() {
+            let (ino, new_parent) = (moves[next].ino, moves[next].new_path.clone());
+            next += 1;
+            let node = inner.nodes.get(&ino).ok_or(libc::ENOENT)?;
+            if matches!(node.kind, NodeKind::File { .. }) {
+                continue;
+            }
+            self.ensure_dir_loaded(inner, ino)?;
+            let node = inner.nodes.get(&ino).ok_or(libc::ENOENT)?;
+            for (name, child_ino) in &node.children {
+                let child = inner.nodes.get(child_ino).ok_or(libc::ENOENT)?;
+                moves.push(NodeMove {
+                    ino: *child_ino,
+                    old_path: child.path.clone(),
+                    new_path: join_path(&new_parent, &name.to_string_lossy()),
+                    overlay_moved: false,
+                });
+            }
+        }
+        Ok(moves)
+    }
+
+    /// Move each file's overlay content to its new name, undoing the moves
+    /// made so far if one fails. An ignored file has an overlay file but no
+    /// dirty entry (see `is_overlay_tracked`), so the dirty entry can't decide
+    /// whether there's a file to move: reads go by the new path and would miss
+    /// one left under the old name.
+    fn move_overlay_files(
+        &self,
+        inner: &Inner,
+        moves: &mut [NodeMove],
+    ) -> std::result::Result<(), i32> {
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for node_move in moves {
+            let is_file = matches!(
+                inner.nodes.get(&node_move.ino).map(|n| &n.kind),
+                Some(NodeKind::File { .. })
+            );
+            let dirty = inner.overlay.dirty.get(&node_move.old_path);
+            if !is_file || dirty.is_some_and(|de| de.in_place) {
+                continue;
+            }
+            let from =
+                self.overlay_dir
+                    .join(dirty.filter(|de| !de.overlay_file.is_empty()).map_or_else(
+                        || state::overlay_filename_for(&node_move.old_path),
+                        |de| de.overlay_file.clone(),
+                    ));
+            let to = self
+                .overlay_dir
+                .join(state::overlay_filename_for(&node_move.new_path));
+            match std::fs::rename(&from, &to) {
+                Ok(()) => {
+                    node_move.overlay_moved = true;
+                    moved.push((from, to));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(?e, "rename: move overlay file");
+                    for (from, to) in moved.iter().rev() {
+                        let _ = std::fs::rename(to, from);
+                    }
+                    return Err(libc::EIO);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Update the overlay for a file that moved. `origin` is the base path it
+    /// was already renamed from, if any.
+    fn record_file_move(
+        &self,
+        inner: &mut Inner,
+        node_move: &NodeMove,
+        kind: &NodeKind,
+        origin: Option<String>,
+    ) {
+        let NodeMove {
+            old_path,
+            new_path,
+            overlay_moved,
+            ..
+        } = node_move;
+        let &NodeKind::File {
+            ref base_blob,
+            mode,
+            ..
+        } = kind
+        else {
+            return;
+        };
+
+        // Whatever is left at the destination would shadow this file's base
+        // content.
+        if !overlay_moved {
+            let stale = self.overlay_dir.join(state::overlay_filename_for(new_path));
+            let _ = std::fs::remove_file(stale);
+        }
+
+        let dirty = inner.overlay.dirty.remove(old_path);
+        let has_base = base_blob.is_some();
+        if dirty.is_some() && self.hides_base_file(inner, old_path, has_base, origin.is_some()) {
+            record_deletion(&mut inner.overlay, old_path);
+        }
+        if has_base {
+            let from = origin.unwrap_or_else(|| old_path.clone());
+            if &from == new_path {
+                inner.overlay.renames.remove(&from);
+                inner.overlay.deletions.retain(|d| d != new_path);
+            } else {
+                inner.overlay.renames.insert(from, new_path.clone());
+            }
+        }
+
+        let new_overlay = state::overlay_filename_for(new_path);
+        let entry = match dirty {
+            Some(de) => Some(DirtyEntry {
+                overlay_file: if de.in_place {
+                    de.overlay_file
+                } else {
+                    new_overlay
+                },
+                mode: de.mode,
+                in_place: de.in_place,
+            }),
+            // Ignored content renamed onto a tracked path is now a change to
+            // that path, like an atomic save from a temp file.
+            None if *overlay_moved && self.is_overlay_tracked(new_path) => Some(DirtyEntry {
+                overlay_file: new_overlay,
+                mode: mode_str(mode).into(),
+                in_place: false,
+            }),
+            None => None,
+        };
+        if let Some(entry) = entry {
+            inner.overlay.dirty.insert(new_path.clone(), entry);
+            inner.overlay.deletions.retain(|d| d != new_path);
+        }
+    }
+
+    /// Record that the file `node` is gone, so a commit drops every base file
+    /// it stood for: the one it was renamed from, and any under its own path.
+    fn record_removal(&self, inner: &mut Inner, node: &Node, was_dirty: bool) {
+        let has_base = matches!(
+            node.kind,
+            NodeKind::File {
+                base_blob: Some(_),
+                ..
+            }
+        );
+        let origin = inner
+            .overlay
+            .renames
+            .iter()
+            .find(|(_, to)| **to == node.path)
+            .map(|(from, _)| from.clone());
+        let renamed = origin.is_some();
+        let delete_path = (has_base && !renamed)
+            || (was_dirty && self.hides_base_file(inner, &node.path, has_base, renamed));
+        if let Some(origin) = origin {
+            inner.overlay.renames.remove(&origin);
+            record_deletion(&mut inner.overlay, &origin);
+        }
+        if delete_path {
+            record_deletion(&mut inner.overlay, &node.path);
+        }
+    }
+
+    /// Whether a dirty file at `path` sits on top of a base file it didn't
+    /// come from, as after an atomic save. The node's `base_blob` can't say:
+    /// it describes the file that moved in, not what's committed at `path`.
+    fn hides_base_file(&self, inner: &Inner, path: &str, has_base: bool, renamed: bool) -> bool {
+        (!has_base || renamed)
+            && self.base_has_file(inner, path).unwrap_or_else(|e| {
+                tracing::warn!(?e, path, "mount: could not resolve base path");
+                false
+            })
+    }
+
+    /// Whether the head commit has a file at `path`. Resolved from the head
+    /// rather than the root node, whose tree goes stale after a commit (see
+    /// [`Self::reconcile_locked`]).
+    fn base_has_file(&self, inner: &Inner, path: &str) -> Result<bool> {
+        let Some(head) = &inner.last_head else {
+            return Ok(false);
+        };
+        let Some(commit) = self.cache.get_commit(head)? else {
+            return Ok(false);
+        };
+        let entry = self
+            .cache
+            .resolve_path_in_tree(&commit.manifest_hash, path)?;
+        Ok(entry.is_some_and(|entry| entry.kind == TreeEntryKind::Blob))
     }
 
     /// `setattr(size=)`: truncate (or extend) a file to `new_size`. Returns the
@@ -1613,8 +1817,14 @@ impl MountCore {
         // two writes can't interleave (the daemon overwriting a fresh clear
         // would resurrect just-committed entries as phantom dirty files).
         let _lock = state::lock_overlay_meta(&self.state_dir)?;
-        state::save_overlay_meta(&self.state_dir, &inner.overlay)?;
-        inner.last_overlay_sig = overlay_sig(&self.state_dir);
+        // Untracked churn (a Vim swap file, build output) leaves the overlay
+        // unchanged, and a durable rewrite costs several `F_FULLFSYNC`s. Keep
+        // `last_overlay_sig` as is when skipping: an out-of-band writer that
+        // left the same bytes may still need reconciling.
+        if !state::overlay_meta_is_current(&self.state_dir, &inner.overlay)? {
+            state::save_overlay_meta(&self.state_dir, &inner.overlay)?;
+            inner.last_overlay_sig = overlay_sig(&self.state_dir);
+        }
         Ok(())
     }
 
@@ -1754,6 +1964,15 @@ impl MountCore {
         }
         self.cache.get_blob_size(hash).ok().flatten()
     }
+}
+
+/// One node changing path during a [`MountCore::rename`].
+struct NodeMove {
+    ino: u64,
+    old_path: String,
+    new_path: String,
+    /// Whether an overlay file moved with it.
+    overlay_moved: bool,
 }
 
 /// Where a `read` gets its bytes. Resolved without the network; only `Fetch`
@@ -1929,6 +2148,12 @@ fn remove_node(nodes: &mut HashMap<u64, Node>, ino: u64) {
         p.children.remove(&name);
     }
     nodes.remove(&ino);
+}
+
+fn record_deletion(overlay: &mut OverlayMeta, path: &str) {
+    if !overlay.deletions.iter().any(|d| d == path) {
+        overlay.deletions.push(path.to_string());
+    }
 }
 
 fn perm_for(mode: FileMode) -> u16 {
@@ -3008,6 +3233,47 @@ mod tests {
         assert_ne!(before, after);
     }
 
+    #[test]
+    fn untracked_churn_leaves_overlay_meta_untouched() {
+        let (core, _cache, _rt, dir) = build_core(&[("foo.txt", b"BASE\n")]);
+        core.persist_overlay().unwrap();
+        let before = overlay_sig(dir.path());
+
+        core.create(ROOT_INODE, OsStr::new(".DS_Store"), false)
+            .unwrap();
+        core.unlink(ROOT_INODE, OsStr::new(".DS_Store")).unwrap();
+
+        assert_eq!(overlay_sig(dir.path()), before);
+    }
+
+    #[test]
+    fn tracked_changes_still_reach_overlay_meta() {
+        let (core, _cache, _rt, dir) = build_core(&[("foo.txt", b"BASE\n")]);
+        core.persist_overlay().unwrap();
+
+        core.create(ROOT_INODE, OsStr::new("new.txt"), false)
+            .unwrap();
+
+        let meta = state::load_overlay_meta(dir.path()).unwrap();
+        assert!(meta.dirty.contains_key("new.txt"));
+    }
+
+    /// `oak pull` and friends tell the daemon to reconcile by rewriting
+    /// overlay-meta, possibly with identical bytes. Skipping our own write must
+    /// leave that signal pending.
+    #[test]
+    fn skipped_persist_does_not_absorb_external_signal() {
+        let (core, _cache, _rt, dir) = build_core(&[("foo.txt", b"BASE\n")]);
+        core.persist_overlay().unwrap();
+
+        let meta = state::load_overlay_meta(dir.path()).unwrap();
+        state::save_overlay_meta(dir.path(), &meta).unwrap();
+        core.persist_overlay().unwrap();
+
+        let last = core.inner.lock().unwrap().last_overlay_sig;
+        assert_ne!(last, overlay_sig(dir.path()));
+    }
+
     // ---- op-level coverage on the neutral API ---------------------------
 
     #[test]
@@ -3125,6 +3391,384 @@ mod tests {
         assert!(ino_of(&core, "bar.txt").is_some());
         let meta = state::load_overlay_meta(dir.path()).unwrap();
         assert_eq!(meta.renames.get("foo.txt"), Some(&"bar.txt".to_string()));
+    }
+
+    /// Bytes a cold read would serve, with no kernel cache in front of it.
+    fn source_bytes(core: &MountCore, ino: u64) -> Vec<u8> {
+        match core.read_source(ino).unwrap() {
+            ReadSource::Ready(bytes) => bytes,
+            _ => panic!("expected local content"),
+        }
+    }
+
+    fn overlay_files(dir: &TempDir) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(state::overlay_dir(dir.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn create_with(core: &MountCore, parent: u64, name: &str, content: &[u8]) -> u64 {
+        let ino = core.create(parent, OsStr::new(name), false).unwrap().ino;
+        core.write(ino, 0, content).unwrap();
+        ino
+    }
+
+    #[test]
+    fn rename_moves_ignored_overlay_file() {
+        let (core, _cache, _rt, dir) = build_core(&[(".gitignore", b"/target/\n")]);
+        let target = core.mkdir(ROOT_INODE, OsStr::new("target")).unwrap().ino;
+        let a = create_with(&core, target, "a.bin", b"OBJ");
+
+        core.rename(target, OsStr::new("a.bin"), target, OsStr::new("b.bin"))
+            .unwrap();
+
+        assert_eq!(source_bytes(&core, a), b"OBJ");
+        assert_eq!(
+            overlay_files(&dir),
+            vec![state::overlay_filename_for("target/b.bin")]
+        );
+        assert!(!is_dirty(&core, "target/b.bin"));
+    }
+
+    #[test]
+    fn rename_moves_os_metadata_overlay_file() {
+        let (core, _cache, _rt, dir) = build_core(&[("foo.txt", b"BASE\n")]);
+        let fsd = core
+            .mkdir(ROOT_INODE, OsStr::new(".fseventsd"))
+            .unwrap()
+            .ino;
+        let log = create_with(&core, fsd, "one", b"LOG");
+
+        core.rename(fsd, OsStr::new("one"), fsd, OsStr::new("two"))
+            .unwrap();
+
+        assert_eq!(source_bytes(&core, log), b"LOG");
+        assert_eq!(
+            overlay_files(&dir),
+            vec![state::overlay_filename_for(".fseventsd/two")]
+        );
+    }
+
+    #[test]
+    fn write_after_renaming_ignored_file_keeps_its_content() {
+        let (core, _cache, _rt, _dir) = build_core(&[(".gitignore", b"/target/\n")]);
+        let target = core.mkdir(ROOT_INODE, OsStr::new("target")).unwrap().ino;
+        let a = create_with(&core, target, "a.bin", b"HELLO");
+
+        core.rename(target, OsStr::new("a.bin"), target, OsStr::new("b.bin"))
+            .unwrap();
+        core.write(a, 5, b" WORLD").unwrap();
+
+        assert_eq!(source_bytes(&core, a), b"HELLO WORLD");
+    }
+
+    #[test]
+    fn unlink_after_renaming_ignored_file_leaves_no_overlay_file() {
+        let (core, _cache, _rt, dir) = build_core(&[(".gitignore", b"/target/\n")]);
+        let target = core.mkdir(ROOT_INODE, OsStr::new("target")).unwrap().ino;
+        create_with(&core, target, "a.bin", b"OBJ");
+
+        core.rename(target, OsStr::new("a.bin"), target, OsStr::new("b.bin"))
+            .unwrap();
+        core.unlink(target, OsStr::new("b.bin")).unwrap();
+
+        assert!(overlay_files(&dir).is_empty());
+    }
+
+    #[test]
+    fn rename_ignored_file_over_ignored_file_replaces_it() {
+        let (core, _cache, _rt, dir) = build_core(&[(".gitignore", b"/target/\n")]);
+        let target = core.mkdir(ROOT_INODE, OsStr::new("target")).unwrap().ino;
+        let a = create_with(&core, target, "a.bin", b"NEW");
+        let b = create_with(&core, target, "b.bin", b"OLD-LONGER");
+
+        core.rename(target, OsStr::new("a.bin"), target, OsStr::new("b.bin"))
+            .unwrap();
+
+        assert_eq!(ino_of(&core, "target/b.bin"), Some(a));
+        assert_eq!(source_bytes(&core, a), b"NEW");
+        assert!(!core.inner.lock().unwrap().nodes.contains_key(&b));
+
+        core.unlink(target, OsStr::new("b.bin")).unwrap();
+        assert!(overlay_files(&dir).is_empty());
+    }
+
+    /// An editor's atomic save: write an ignored temp file, rename it over the
+    /// real one. The edit must land as a tracked change or commit drops it.
+    #[test]
+    fn rename_ignored_file_over_tracked_file_records_the_edit() {
+        let (core, _cache, _rt, dir) =
+            build_core(&[(".gitignore", b"*.tmp\n"), ("foo.txt", b"BASE\n")]);
+        let tmp = create_with(&core, ROOT_INODE, "foo.txt.tmp", b"EDITED\n");
+        assert!(!is_dirty(&core, "foo.txt.tmp"));
+
+        core.rename(
+            ROOT_INODE,
+            OsStr::new("foo.txt.tmp"),
+            ROOT_INODE,
+            OsStr::new("foo.txt"),
+        )
+        .unwrap();
+
+        assert_eq!(source_bytes(&core, tmp), b"EDITED\n");
+        let meta = state::load_overlay_meta(dir.path()).unwrap();
+        assert_eq!(
+            meta.dirty.get("foo.txt").map(|d| d.overlay_file.clone()),
+            Some(state::overlay_filename_for("foo.txt"))
+        );
+        assert!(!meta.deletions.contains(&"foo.txt".to_string()));
+    }
+
+    #[test]
+    fn rename_clean_base_file_over_dirty_file_serves_the_source() {
+        let (core, _cache, _rt, dir) = build_core(&[("a.txt", b"AAA"), ("b.txt", b"BBB")]);
+        let a = ino_of(&core, "a.txt").unwrap();
+        let b = ino_of(&core, "b.txt").unwrap();
+        core.write(b, 0, b"EDIT").unwrap();
+
+        core.rename(
+            ROOT_INODE,
+            OsStr::new("a.txt"),
+            ROOT_INODE,
+            OsStr::new("b.txt"),
+        )
+        .unwrap();
+
+        assert_eq!(source_bytes(&core, a), b"AAA");
+        assert!(overlay_files(&dir).is_empty());
+        let meta = state::load_overlay_meta(dir.path()).unwrap();
+        assert!(meta.dirty.is_empty());
+        assert_eq!(meta.renames.get("a.txt"), Some(&"b.txt".to_string()));
+        // The base `b.txt` is gone, or the commit would hold the path twice.
+        assert!(meta.deletions.contains(&"b.txt".to_string()));
+    }
+
+    #[test]
+    fn rename_onto_itself_keeps_the_file() {
+        let (core, _cache, _rt, dir) = build_core(&[(".gitignore", b"/target/\n")]);
+        let target = core.mkdir(ROOT_INODE, OsStr::new("target")).unwrap().ino;
+        let a = create_with(&core, target, "a.bin", b"OBJ");
+
+        core.rename(target, OsStr::new("a.bin"), target, OsStr::new("a.bin"))
+            .unwrap();
+
+        assert_eq!(ino_of(&core, "target/a.bin"), Some(a));
+        assert_eq!(source_bytes(&core, a), b"OBJ");
+        assert_eq!(
+            overlay_files(&dir),
+            vec![state::overlay_filename_for("target/a.bin")]
+        );
+    }
+
+    /// The paths `oak commit` would write for this mount's current overlay,
+    /// duplicates included.
+    fn committed_paths(cache: &SqliteRepository, dir: &TempDir) -> Vec<String> {
+        let commit = cache.get_commit(&head_of(cache)).unwrap().unwrap();
+        let base = cache.get_manifest(&commit.manifest_hash).unwrap().unwrap();
+        let overlay = state::load_overlay_meta(dir.path()).unwrap();
+        let dirty_blobs = overlay
+            .dirty
+            .keys()
+            .map(|path| (path.clone(), Hash("dirty".into())))
+            .collect();
+        super::super::build_committed_manifest(&base, &overlay, &dirty_blobs)
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect()
+    }
+
+    fn rename_at_root(core: &MountCore, from: &str, to: &str) {
+        core.rename(ROOT_INODE, OsStr::new(from), ROOT_INODE, OsStr::new(to))
+            .unwrap();
+    }
+
+    #[test]
+    fn unlink_after_atomic_save_deletes_the_base_file() {
+        let (core, cache, _rt, dir) = build_core(&[("foo.txt", b"BASE\n")]);
+        create_with(&core, ROOT_INODE, "tmp", b"EDITED\n");
+        rename_at_root(&core, "tmp", "foo.txt");
+
+        core.unlink(ROOT_INODE, OsStr::new("foo.txt")).unwrap();
+
+        assert!(committed_paths(&cache, &dir).is_empty());
+    }
+
+    #[test]
+    fn renaming_away_after_atomic_save_deletes_the_base_file() {
+        let (core, cache, _rt, dir) = build_core(&[("foo.txt", b"BASE\n")]);
+        create_with(&core, ROOT_INODE, "tmp", b"EDITED\n");
+        rename_at_root(&core, "tmp", "foo.txt");
+
+        rename_at_root(&core, "foo.txt", "bar.txt");
+
+        assert_eq!(committed_paths(&cache, &dir), vec!["bar.txt"]);
+    }
+
+    #[test]
+    fn unlink_after_renaming_base_file_deletes_it() {
+        let (core, cache, _rt, dir) = build_core(&[("foo.txt", b"BASE\n")]);
+        rename_at_root(&core, "foo.txt", "bar.txt");
+
+        core.unlink(ROOT_INODE, OsStr::new("bar.txt")).unwrap();
+
+        assert!(committed_paths(&cache, &dir).is_empty());
+        let meta = state::load_overlay_meta(dir.path()).unwrap();
+        assert_eq!(meta.deletions, vec!["foo.txt".to_string()]);
+    }
+
+    #[test]
+    fn renaming_base_file_twice_records_one_rename() {
+        let (core, cache, _rt, dir) = build_core(&[("a.txt", b"AAA")]);
+        rename_at_root(&core, "a.txt", "b.txt");
+        rename_at_root(&core, "b.txt", "c.txt");
+
+        assert_eq!(committed_paths(&cache, &dir), vec!["c.txt"]);
+        let meta = state::load_overlay_meta(dir.path()).unwrap();
+        assert_eq!(meta.renames.len(), 1);
+        assert_eq!(meta.renames.get("a.txt"), Some(&"c.txt".to_string()));
+    }
+
+    #[test]
+    fn renaming_base_file_back_leaves_no_change() {
+        let (core, cache, _rt, dir) = build_core(&[("a.txt", b"AAA")]);
+        rename_at_root(&core, "a.txt", "b.txt");
+        rename_at_root(&core, "b.txt", "a.txt");
+
+        assert_eq!(committed_paths(&cache, &dir), vec!["a.txt"]);
+        let meta = state::load_overlay_meta(dir.path()).unwrap();
+        assert!(meta.renames.is_empty());
+        assert!(meta.deletions.is_empty());
+    }
+
+    #[test]
+    fn swapping_two_base_files_commits_both() {
+        let (core, cache, _rt, dir) = build_core(&[("a.txt", b"AAA"), ("b.txt", b"BBB")]);
+        let a = ino_of(&core, "a.txt").unwrap();
+        rename_at_root(&core, "a.txt", "tmp");
+        rename_at_root(&core, "b.txt", "a.txt");
+        rename_at_root(&core, "tmp", "b.txt");
+
+        assert_eq!(committed_paths(&cache, &dir), vec!["a.txt", "b.txt"]);
+        assert_eq!(ino_of(&core, "b.txt"), Some(a));
+        let meta = state::load_overlay_meta(dir.path()).unwrap();
+        assert_eq!(meta.renames.get("a.txt"), Some(&"b.txt".to_string()));
+        assert_eq!(meta.renames.get("b.txt"), Some(&"a.txt".to_string()));
+    }
+
+    #[test]
+    fn rename_over_a_renamed_file_drops_what_it_replaced() {
+        let (core, cache, _rt, dir) = build_core(&[("a.txt", b"AAA"), ("x.txt", b"XXX")]);
+        rename_at_root(&core, "x.txt", "b.txt");
+
+        rename_at_root(&core, "a.txt", "b.txt");
+
+        assert_eq!(committed_paths(&cache, &dir), vec!["b.txt"]);
+        let meta = state::load_overlay_meta(dir.path()).unwrap();
+        assert_eq!(meta.renames.get("a.txt"), Some(&"b.txt".to_string()));
+        assert!(meta.deletions.contains(&"x.txt".to_string()));
+    }
+
+    #[test]
+    fn unlink_after_external_commit_sees_the_new_base() {
+        let (core, cache, _rt, dir) = build_core(&[("foo.txt", b"BASE\n")]);
+        external_commit(
+            &cache,
+            dir.path(),
+            &[("foo.txt", b"BASE\n"), ("new.txt", b"NEW\n")],
+        );
+        core.reconcile_if_external_change();
+        create_with(&core, ROOT_INODE, "tmp", b"EDITED\n");
+        rename_at_root(&core, "tmp", "new.txt");
+
+        core.unlink(ROOT_INODE, OsStr::new("new.txt")).unwrap();
+
+        assert_eq!(committed_paths(&cache, &dir), vec!["foo.txt"]);
+    }
+
+    #[test]
+    fn directory_rename_moves_every_file_under_it() {
+        let (core, cache, _rt, dir) = build_core(&[
+            ("d/edited.txt", b"BASE"),
+            ("d/clean.txt", b"CLEAN"),
+            ("d/sub/deep/never_opened.txt", b"DEEP"),
+            ("keep.txt", b"KEEP"),
+        ]);
+        let edited = ino_of(&core, "d/edited.txt").unwrap();
+        core.write(edited, 0, b"EDIT").unwrap();
+        let d = ino_of(&core, "d").unwrap();
+        create_with(&core, d, "new.txt", b"NEW");
+
+        rename_at_root(&core, "d", "e");
+
+        assert_eq!(
+            committed_paths(&cache, &dir),
+            vec![
+                "e/clean.txt",
+                "e/edited.txt",
+                "e/new.txt",
+                "e/sub/deep/never_opened.txt",
+                "keep.txt",
+            ]
+        );
+        assert_eq!(source_bytes(&core, edited), b"EDIT");
+        let deep = ino_of(&core, "e/sub/deep/never_opened.txt").unwrap();
+        assert_eq!(core.read_full(deep).unwrap().unwrap(), b"DEEP");
+        let inner = core.inner.lock().unwrap();
+        assert_eq!(inner.nodes[&deep].path, "e/sub/deep/never_opened.txt");
+        assert_eq!(
+            inner.overlay.dirty["e/new.txt"].overlay_file,
+            state::overlay_filename_for("e/new.txt")
+        );
+    }
+
+    #[test]
+    fn directory_rename_moves_ignored_overlay_files() {
+        let (core, _cache, _rt, dir) = build_core(&[(".gitignore", b"/target/\n")]);
+        let target = core.mkdir(ROOT_INODE, OsStr::new("target")).unwrap().ino;
+        let working = core.mkdir(target, OsStr::new("s-working")).unwrap().ino;
+        let dep = create_with(&core, working, "dep.bin", b"DEP");
+
+        core.rename(
+            target,
+            OsStr::new("s-working"),
+            target,
+            OsStr::new("s-final"),
+        )
+        .unwrap();
+
+        assert_eq!(source_bytes(&core, dep), b"DEP");
+        assert_eq!(
+            overlay_files(&dir),
+            vec![state::overlay_filename_for("target/s-final/dep.bin")]
+        );
+        core.unlink(working, OsStr::new("dep.bin")).unwrap();
+        assert!(overlay_files(&dir).is_empty());
+    }
+
+    #[test]
+    fn directory_rename_carries_xattrs_of_files_under_it() {
+        let (core, _cache, _rt, dir) = build_core(&[("d/a.txt", b"AAA")]);
+        let a = ino_of(&core, "d/a.txt").unwrap();
+        core.set_xattr(a, "user.tag", b"v", XattrPolicy::Always)
+            .unwrap();
+
+        rename_at_root(&core, "d", "e");
+
+        assert_eq!(core.get_xattr(a, "user.tag").unwrap(), b"v");
+        assert!(state::load_xattrs(dir.path()).contains_key("e/a.txt"));
+    }
+
+    #[test]
+    fn renaming_a_renamed_directory_keeps_one_rename_per_file() {
+        let (core, cache, _rt, dir) = build_core(&[("d/a.txt", b"AAA")]);
+        rename_at_root(&core, "d", "e");
+        rename_at_root(&core, "e", "f");
+
+        assert_eq!(committed_paths(&cache, &dir), vec!["f/a.txt"]);
     }
 
     #[test]

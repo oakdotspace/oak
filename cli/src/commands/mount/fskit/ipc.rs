@@ -15,16 +15,21 @@
 //! byte transport changes. See `macos/OakFS/README.md`.
 
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::protocol::{Op, Reply};
 use super::server::MountServer;
 
 const MAX_FRAME: u32 = 256 * 1024 * 1024; // 256 MiB ceiling, guards against junk lengths
+
+/// How long the accept loop waits for a connection before rechecking its
+/// shutdown flag. This only bounds shutdown: `poll` returns as soon as a
+/// connection arrives.
+const ACCEPT_POLL_TIMEOUT_MS: libc::c_int = 100;
 
 /// Write one length-prefixed frame.
 pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
@@ -119,7 +124,10 @@ fn accept_loop(listener: UnixListener, server: Arc<MountServer>, shutdown: Arc<A
                 });
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
+                if let Err(e) = wait_for_connection(&listener) {
+                    tracing::warn!(?e, "fskit ipc poll failed");
+                    break;
+                }
             }
             Err(e) => {
                 tracing::warn!(?e, "fskit ipc accept failed");
@@ -127,6 +135,28 @@ fn accept_loop(listener: UnixListener, server: Arc<MountServer>, shutdown: Arc<A
             }
         }
     }
+}
+
+/// Block until `listener` has a pending connection or
+/// [`ACCEPT_POLL_TIMEOUT_MS`] elapses. The broker opens one connection per VFS
+/// op, so this has to wake on arrival: sleeping between accepts instead adds
+/// the whole sleep to every op, because each op's connection lands just after
+/// the previous one was served.
+fn wait_for_connection(listener: &UnixListener) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `fd` is a valid `pollfd` that outlives the call, and the count
+    // passed is exactly the one entry it points to.
+    if unsafe { libc::poll(&mut fd, 1, ACCEPT_POLL_TIMEOUT_MS) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 fn serve_connection(mut stream: UnixStream, server: Arc<MountServer>) -> io::Result<()> {

@@ -263,7 +263,10 @@ pub fn load_xattrs(state_dir: &Path) -> XattrMap {
 pub fn save_xattrs(state_dir: &Path, xattrs: &XattrMap) -> Result<()> {
     let txt = serde_json::to_string(xattrs)
         .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
-    crate::atomic_file::write_atomic(&xattrs_path(state_dir), txt)
+    // Not synced: the kernel stamps xattrs on every created file, so a durable
+    // write here would flush the drive cache for each one. A crash can lose
+    // recent xattrs, which `load_xattrs` already tolerates.
+    crate::atomic_file::write_worktree_file(&xattrs_path(state_dir), txt.as_bytes(), 0o644)
 }
 
 pub fn sync_state_path(state_dir: &Path) -> PathBuf {
@@ -551,10 +554,22 @@ pub fn load_overlay_meta(state_dir: &Path) -> Result<OverlayMeta> {
     Ok(meta)
 }
 
+fn overlay_meta_json(meta: &OverlayMeta) -> Result<String> {
+    serde_json::to_string_pretty(meta)
+        .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))
+}
+
+/// Whether `overlay-meta.json` already holds exactly `meta`.
+pub fn overlay_meta_is_current(state_dir: &Path, meta: &OverlayMeta) -> Result<bool> {
+    let txt = overlay_meta_json(meta)?;
+    Ok(fs::read(overlay_meta_path(state_dir)).is_ok_and(|on_disk| on_disk == txt.as_bytes()))
+}
+
+/// Always rewrites the file, even with identical contents: out-of-band
+/// commands rely on the new mtime to make the daemon reconcile.
 pub fn save_overlay_meta(state_dir: &Path, meta: &OverlayMeta) -> Result<()> {
     let path = overlay_meta_path(state_dir);
-    let txt = serde_json::to_string_pretty(meta)
-        .map_err(|e| OakError::Io(std::io::Error::other(e.to_string())))?;
+    let txt = overlay_meta_json(meta)?;
     // Atomic write: the daemon and out-of-band CLI processes read this file
     // concurrently, and a torn read would parse-fail and drop overlay state.
     crate::atomic_file::write_atomic(&path, txt)

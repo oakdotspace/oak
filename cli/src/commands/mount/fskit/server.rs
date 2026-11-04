@@ -373,6 +373,40 @@ mod tests {
         (MountServer::new(Arc::new(core)), rt, dir)
     }
 
+    /// The broker opens a fresh connection for every VFS op, so any delay in
+    /// noticing one is paid on every op. A 20 ms accept poll made opening a
+    /// file in Vim, which creates a swap file, take seconds.
+    #[test]
+    fn fresh_connections_are_accepted_without_delay() {
+        use crate::commands::mount::fskit::ipc::{read_frame, write_frame, IpcServer};
+        use std::os::unix::net::UnixStream;
+
+        let (srv, _rt, dir) = server_with(&[]);
+        let socket = dir.path().join("fskit.sock");
+        let _ipc = IpcServer::start(&socket, Arc::new(srv)).unwrap();
+        let frame = serde_json::to_vec(&Op::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        })
+        .unwrap();
+
+        let mut elapsed: Vec<_> = (0..21)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let mut stream = UnixStream::connect(&socket).unwrap();
+                write_frame(&mut stream, &frame).unwrap();
+                read_frame(&mut stream).unwrap().unwrap();
+                started.elapsed()
+            })
+            .collect();
+        elapsed.sort();
+
+        let median = elapsed[elapsed.len() / 2];
+        assert!(
+            median < std::time::Duration::from_millis(10),
+            "median round trip on a fresh connection was {median:?}"
+        );
+    }
+
     #[test]
     fn hello_reports_daemon_protocol_version() {
         let (srv, _rt, _dir) = server_with(&[]);
