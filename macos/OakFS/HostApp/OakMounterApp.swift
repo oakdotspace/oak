@@ -305,32 +305,22 @@ private extension View {
 }
 
 /// The Oak brand mark — the pixel-art compass glyph from the oak.space web
-/// chrome (`OAK_MARK_SVG`), redrawn as crisp cells in ink (white) inside a
+/// chrome (`OAK_MARK_SVG`), redrawn in ink (white) inside a
 /// square tile, matching the homepage, which renders the glyph in
-/// `text-oak-ink` and inverts its hero tree to white. A literal reproduction of
-/// the 19×19 grid so it matches the site exactly.
+/// `text-oak-ink` and inverts its hero tree to white. The same outline as the
+/// site, from `OakMarkShape`.
 private struct AppMark: View {
-    // (x, y, width, height) cells on the 19×19 grid, straight from OAK_MARK_SVG.
-    private static let cells: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
-        (9, 0, 1, 1), (8, 1, 3, 1), (7, 2, 5, 1), (6, 3, 7, 1), (9, 4, 1, 1), (9, 5, 1, 1),
-        (3, 6, 1, 1), (6, 6, 7, 1), (15, 6, 1, 1),
-        (2, 7, 2, 1), (6, 7, 7, 1), (15, 7, 2, 1),
-        (1, 8, 3, 1), (6, 8, 3, 1), (10, 8, 3, 1), (15, 8, 3, 1),
-        (0, 9, 8, 1), (11, 9, 8, 1),
-        (1, 10, 3, 1), (6, 10, 3, 1), (10, 10, 3, 1), (15, 10, 3, 1),
-        (2, 11, 2, 1), (6, 11, 7, 1), (15, 11, 2, 1),
-        (3, 12, 1, 1), (6, 12, 7, 1), (15, 12, 1, 1),
-        (9, 13, 1, 1), (9, 14, 1, 1),
-        (6, 15, 7, 1), (7, 16, 5, 1), (8, 17, 3, 1), (9, 18, 1, 1),
-    ]
-
     var body: some View {
         Canvas { ctx, size in
-            let u = size.width / 19.0
-            for c in Self.cells {
-                let rect = CGRect(x: c.0 * u, y: c.1 * u, width: c.2 * u, height: c.3 * u)
-                ctx.fill(Path(rect), with: .color(Theme.ink))
-            }
+            let u = size.width / OakMarkShape.side
+            var mark = Path()
+            OakMarkShape.trace(
+                scale: u,
+                start: { mark.closeSubpath(); mark.move(to: $0) },
+                curve: { mark.addQuadCurve(to: $0, control: $1) }
+            )
+            mark.closeSubpath()
+            ctx.fill(mark, with: .color(Theme.ink))
         }
         .padding(11)
         .background(Theme.panel)
