@@ -716,24 +716,45 @@ fn save_mounter_build(path: &Path, build: &str) -> Result<()> {
 /// `OAK_NO_MOUNT_TRAY` is set or the app isn't installed. Best-effort.
 #[cfg(target_os = "macos")]
 pub fn launch_status_app() {
+    open_status_app();
+}
+
+/// Run `open` for `launch_status_app`, returning false only if it failed.
+#[cfg(target_os = "macos")]
+fn open_status_app() -> bool {
     if std::env::var_os("OAK_NO_MOUNT_TRAY").is_some() {
-        return;
+        return true;
     }
     let Some(app) = mounter_app_dirs()
         .into_iter()
         .map(|d| d.join(APP_BUNDLE))
         .find(|p| p.is_dir())
     else {
-        return;
+        return true;
     };
-    let _ = Command::new("/usr/bin/open")
+    Command::new("/usr/bin/open")
         .arg("-g")
         .arg(&app)
         .args(["--args", "--background"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Start the app again after `stop_mounter_app`. LaunchServices keeps refusing
+/// `open` (error -600) for about a second after the old instance exits, so
+/// retry rather than leave the menu-bar extra gone. Retrying instead of
+/// `open -n` can't start a second copy. Best-effort: the next mount starts it.
+#[cfg(target_os = "macos")]
+fn relaunch_status_app() {
+    for _ in 0..40 {
+        if open_status_app() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 /// Foreground preflight, run by `oak mount` before it spawns the mount daemon:
@@ -832,7 +853,7 @@ pub async fn upgrade_mounter(release: &str, build: &str) -> Result<()> {
         save_mounter_build(&path, build)?;
     }
     if stop_mounter_app(&dir) {
-        launch_status_app();
+        relaunch_status_app();
     }
     output::success(&format!("Updated \"{APP_BUNDLE}\" in {}.", dir.display()));
     Ok(())
