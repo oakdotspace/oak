@@ -155,6 +155,6 @@ Next (docs/release-on-oak-ci.md):
     can't be approved: System Settings → Energy → "Prevent automatic sleeping".
   * An org owner binds the runner uuid above to the `production` and
     `nightly` environments and adds the release secrets to both.
-  * For nightly builds, install the daily deploy:
-    scripts/nightly-schedule-setup.sh
+  * For nightly builds, set the `nightly` channel to a daily timer on the
+    repo's Runners page.
 NEXT

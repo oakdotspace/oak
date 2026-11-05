@@ -40,8 +40,8 @@ which keeps clients up to 0.106.0 updating, since they read GitHub's
 
 ## Nightly builds
 
-[`.oak/workflows/nightly.yml`](../.oak/workflows/nightly.yml) builds the head
-of `main` once a day on the release runner, with the same script
+[`.oak/workflows/nightly.yml`](../.oak/workflows/nightly.yml) builds the
+newest verified commit on `main` once a day on the release runner, with the same script
 (`RELEASE_CHANNEL=nightly`). It ships every target and the notarized app,
 stamped `OAK_BUILD_CHANNEL=nightly` and
 `OAK_BUILD_ID=YYYYMMDD.<first 8 hex of the Oak commit>`, and minisigned with
@@ -69,17 +69,19 @@ its trusted comment, and installs the binary only after it verifies against
 that signature. A nightly binary's first `oak mount` on a Mac installs the
 nightly OakMount app.
 
-Oak CI doesn't fire `schedule:` triggers, so a LaunchAgent on the release Mac
-deploys the `nightly` environment every day at 02:17 local time (one-time
-setup step 4). When every platform already serves a nightly of `main`'s head,
-the run stops after the preflight. To publish one now:
+The `nightly` channel publishes itself on a daily timer at 10:17 UTC (one-time
+setup step 4). Timers are in UTC, so this doesn't move with daylight saving. The
+timer picks the newest commit on `main` that passed Verify and skips the day when
+that commit has already been published, so a red `main` means an older nightly
+or none. When every platform already serves a nightly of the commit, the run
+stops after the preflight. To publish one now:
 
 ```sh
 oak ci deploy -e nightly --workflow nightly --yes
 ```
 
-Set the environment variable `NIGHTLY_FORCE=true` to rebuild an unchanged
-`main`, or `RELEASE_DRY_RUN=true` to build and sign without publishing.
+Set the environment variable `NIGHTLY_FORCE=true` and publish by hand to
+rebuild an unchanged `main`, or `RELEASE_DRY_RUN=true` to build and sign without publishing.
 
 ## One-time setup
 
@@ -144,8 +146,8 @@ on every branch.
 In the same place, create `nightly`:
 
 - **Branches:** `main`.
-- **Required reviewers:** keep it on and add the account the release Mac's
-  `oak` is logged in as (step 4 deploys as that account).
+- **Required reviewers:** keep it on and add whoever may publish a nightly by
+  hand.
 - **Runners:** bind the same runner uuid. A runner can serve several
   environments; it still runs one job at a time.
 - **Secrets:** the same values as `production`: `OAK_ADMIN_API_KEY`,
@@ -156,16 +158,14 @@ In the same place, create `nightly`:
 
 ### 4. The nightly schedule
 
-On the release Mac, logged in to oak.space as the reviewer from step 3:
+On the repo's **Runners** page, choose **Configure** on `nightly`, pick **Daily
+timer**, and set the time in UTC. The timer publishes as whoever saves this, so
+that person must keep write access to the repo. **Pause auto-publish** in the
+same place stops it without changing anything else.
 
-```sh
-scripts/nightly-schedule-setup.sh ~/oak-nightly   # an oak clone of oak/oak
-```
-
-It previews tonight's deploy and installs the `space.oak.nightly-deploy`
-LaunchAgent, which runs `oak ci deploy -e nightly --workflow nightly --yes`
-daily (`NIGHTLY_HOUR` / `NIGHTLY_MINUTE` change the time) and logs to
-`~/oak-runner/logs/nightly-deploy.log`. `--remove` uninstalls it.
+A release Mac set up before the timer may still have the
+`space.oak.nightly-deploy` LaunchAgent. Remove it with
+`scripts/nightly-schedule-setup.sh --remove`.
 
 ## Each release
 

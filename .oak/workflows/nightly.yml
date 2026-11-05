@@ -1,6 +1,6 @@
 # Build, sign, and publish the nightly `oak` on Oak's own macOS release
-# runner: every CLI target and the notarized OakMount app, built from the head
-# of `main`, stamped as a nightly build, minisigned with the release key, and
+# runner: every CLI target and the notarized OakMount app, built from the
+# newest verified commit on `main`, stamped as a nightly build, minisigned with the release key, and
 # staged on oak.space as the release version `nightly`. That version is never
 # promoted, so /api/releases/latest, install.sh and stable `oak upgrade` never
 # see it; `oak upgrade --channel nightly` asks for it by name.
@@ -13,10 +13,9 @@
 # nothing is built; set the environment variable NIGHTLY_FORCE=true to rebuild
 # anyway.
 #
-# Trigger: a deploy to this repo's `nightly` environment:
+# Trigger: the `nightly` channel's daily timer, set on the repo's Runners page
+# so a commit can't change it. To publish one by hand:
 #   oak ci deploy --environment nightly --workflow nightly --yes
-# Oak CI doesn't fire `schedule:` triggers, so the release Mac runs that
-# command once a day from a LaunchAgent (scripts/nightly-schedule-setup.sh).
 #
 # Runner: the release runner (host mode, `macos` + `arm64`), bound to
 # `nightly` as well as `production`. It runs one job at a time, so a nightly

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Superseded: the `nightly` channel now publishes on its own daily timer, set
+# on the repo's Runners page. Kept so a release Mac can run --remove.
+#
 # Deploy the nightly build once a day from the release Mac. Oak CI accepts a
 # `schedule:` trigger but never fires it, so a LaunchAgent
 # (space.oak.nightly-deploy) runs
