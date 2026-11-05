@@ -390,6 +390,81 @@ async fn tags_only_point_at_main() {
     assert_eq!(remote["tags"][0]["draft"], true);
 }
 
+/// A shallow clone holds only main's head, so a tag one commit behind it names
+/// a commit that is not local. The tag cache has to accept that: the clone
+/// succeeds, the tag stays listed, and a later pull keeps working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shallow_clone_keeps_a_tag_behind_head() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let home = root.join("home");
+    let a = root.join("a");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&a).unwrap();
+    let (_serve, base) = start_serve(&root.join("serve-data")).await;
+
+    ok(oak(&home, &a, &["init", "."]), "init");
+    std::fs::write(a.join("README.md"), "one\n").unwrap();
+    ok(oak(&home, &a, &["commit"]), "commit");
+    ok(oak(&home, &a, &["desc", "first"]), "desc");
+    ok(
+        oak(
+            &home,
+            &a,
+            &["push", "--repo", "oak/shallow", "-r", &base, "--json"],
+        ),
+        "push",
+    );
+    ok(oak(&home, &a, &["merge", "--json"]), "merge");
+    let created = json(&ok(
+        oak(&home, &a, &["release", "create", "v1.0.0", "--json"]),
+        "release create",
+    ));
+    let tagged = created["tag"]["commit"].as_str().unwrap().to_string();
+
+    // Move main past the tagged commit.
+    ok(oak(&home, &a, &["switch", "-c", "second"]), "switch");
+    std::fs::write(a.join("README.md"), "two\n").unwrap();
+    ok(oak(&home, &a, &["commit"]), "commit two");
+    ok(oak(&home, &a, &["desc", "second"]), "desc two");
+    ok(oak(&home, &a, &["push", "--json"]), "push two");
+    ok(oak(&home, &a, &["merge", "--json"]), "merge two");
+
+    let url = format!("{base}/oak/shallow");
+    let dest = root.join("shallow");
+    ok(
+        oak(
+            &home,
+            &root,
+            &["clone", &url, dest.to_str().unwrap(), "--shallow", "--json"],
+        ),
+        "shallow clone",
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join("README.md")).unwrap(),
+        "two\n"
+    );
+
+    // The precondition this test exists for: the tagged commit really is
+    // absent from the shallow clone.
+    {
+        let repo = SqliteRepository::open(&dest.join(".oak/oak.db")).unwrap();
+        assert!(
+            repo.get_commit(&Hash(tagged.clone())).unwrap().is_none(),
+            "shallow clone should not hold the tagged commit"
+        );
+    }
+
+    let listed = json(&ok(
+        oak(&home, &dest, &["release", "list", "--offline", "--json"]),
+        "release list",
+    ));
+    assert_eq!(listed["tags"][0]["name"], "v1.0.0", "{listed}");
+    assert_eq!(listed["tags"][0]["commit"], tagged.as_str(), "{listed}");
+
+    ok(oak(&home, &dest, &["pull", "--json"]), "pull");
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")

@@ -361,6 +361,11 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/sqlite/0017_tag_releases.sql"),
         required: true,
     },
+    Migration {
+        version: "0018_drop_tags_commit_fk",
+        sql: include_str!("migrations/sqlite/0018_drop_tags_commit_fk.sql"),
+        required: true,
+    },
 ];
 
 /// zstd level for at-rest compression. 3 is the default — fast, and tree
@@ -5773,6 +5778,108 @@ mod tests {
         repo.set_current_branch("main").unwrap();
         let name = repo.get_current_branch_name().unwrap().unwrap();
         assert_eq!(name, "main");
+    }
+
+    fn missing_commit_release(name: &str, commit_hash: &str) -> crate::LocalRelease {
+        crate::LocalRelease {
+            name: name.to_string(),
+            commit_hash: commit_hash.to_string(),
+            title: Some("Behind head".to_string()),
+            notes: None,
+            prerelease: false,
+            finalized: true,
+            created_by: "bot".to_string(),
+            created_at: "2026-11-05T00:00:00+00:00".to_string(),
+            published_at: Some("2026-11-05T00:00:00+00:00".to_string()),
+            revision: 1,
+            synced: true,
+            assets: vec![],
+        }
+    }
+
+    /// A shallow clone holds a tag whose commit it never downloaded.
+    #[test]
+    fn synced_tag_may_name_a_commit_that_is_not_local() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        repo.set_foreign_keys(true).unwrap();
+        let absent = "ab".repeat(32);
+
+        repo.replace_synced_releases(&[missing_commit_release("v1.0", &absent)])
+            .unwrap();
+        repo.upsert_synced_release(&missing_commit_release("v1.1", &absent))
+            .unwrap();
+        repo.create_tag("local", &Hash(absent.clone())).unwrap();
+
+        let mut names: Vec<_> = repo
+            .list_releases()
+            .unwrap()
+            .into_iter()
+            .inspect(|tag| assert_eq!(tag.commit_hash, absent))
+            .map(|tag| tag.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["local", "v1.0", "v1.1"]);
+    }
+
+    /// A repo created before the foreign key was dropped keeps its tags, with
+    /// every column intact, and leaves enforcement as the connection set it.
+    #[test]
+    fn tag_foreign_key_migration_preserves_existing_tags() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("oak.db");
+        drop(SqliteRepository::open(&path).unwrap());
+
+        // Put the database back to the schema before the migration.
+        let conn = Connection::open(&path).unwrap();
+        let commit = "cd".repeat(32);
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF;
+             DROP TABLE tags;
+             CREATE TABLE tags (
+                 name TEXT PRIMARY KEY,
+                 commit_hash TEXT NOT NULL,
+                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                 title TEXT,
+                 notes TEXT,
+                 is_prerelease INTEGER NOT NULL DEFAULT 0,
+                 finalized INTEGER NOT NULL DEFAULT 0,
+                 published_at TEXT,
+                 created_by TEXT NOT NULL DEFAULT '',
+                 revision INTEGER NOT NULL DEFAULT 0,
+                 synced INTEGER NOT NULL DEFAULT 0,
+                 FOREIGN KEY (commit_hash) REFERENCES commits(hash)
+             );
+             INSERT INTO tags VALUES ('v1.0', '{commit}', '2026-11-01T00:00:00+00:00',
+                 'Title', 'Notes', 1, 1, '2026-11-02T00:00:00+00:00', 'bot', 7, 1);
+             DELETE FROM schema_migrations WHERE version = '0018_drop_tags_commit_fk';"
+        ))
+        .unwrap();
+        drop(conn);
+
+        let repo = SqliteRepository::open(&path).unwrap();
+        let tag = repo.get_release("v1.0").unwrap().unwrap();
+        assert_eq!(tag.commit_hash, commit);
+        assert_eq!(tag.title.as_deref(), Some("Title"));
+        assert_eq!(tag.notes.as_deref(), Some("Notes"));
+        assert!(tag.prerelease);
+        assert!(tag.finalized);
+        assert_eq!(tag.created_by, "bot");
+        assert_eq!(tag.revision, 7);
+        assert!(tag.synced);
+
+        let conn = repo.conn.lock().unwrap();
+        let fks: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_list('tags')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fks, 0);
+        let enforced: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(enforced, 1, "the migration must not change enforcement");
     }
 
     #[test]
