@@ -1471,8 +1471,8 @@ pub struct Tag {
 }
 
 /// A tag with its optional release metadata, as mirrored locally from the
-/// server (`/pull?tags=v1`). A tag and a release are one object: a bare tag
-/// simply has no title, notes or assets. Timestamps are RFC 3339 strings as
+/// server (`/pull?tags=v1`). Every tag is a release; title, notes and assets
+/// are optional. Timestamps are RFC 3339 strings as
 /// the server sent them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalRelease {
@@ -1490,17 +1490,6 @@ pub struct LocalRelease {
     /// False for a tag created locally rather than synced from the server.
     pub synced: bool,
     pub assets: Vec<LocalReleaseAsset>,
-}
-
-impl LocalRelease {
-    /// Whether the tag carries release metadata (matches the server's rule).
-    pub fn is_release(&self) -> bool {
-        self.title.is_some()
-            || self.notes.as_deref().is_some_and(|n| !n.is_empty())
-            || !self.assets.is_empty()
-            || self.published_at.is_none() && self.synced
-            || self.prerelease
-    }
 }
 
 /// Check a tag name against the rules the server enforces (git's refname

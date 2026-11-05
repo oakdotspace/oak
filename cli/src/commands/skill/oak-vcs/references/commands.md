@@ -565,9 +565,9 @@ for the repo.
 
 ```bash
 oak release create v1.2.0 dist/*.tar.gz --title "1.2.0" --notes-file NOTES.md --json
-oak tag create checkpoint                     # bare tag on main's head
+oak tag create checkpoint                     # no title or files, on main's head
 oak release create v1.1.9 --commit 3fa2c1 --draft   # older main commit, draft
-oak release list [--kind release|tag] [--offline] --json
+oak release list [--limit N] [--offline] --json
 oak release view v1.2.0 [--offline] --json
 oak release edit v1.2.0 --publish | --finalize | --title T | --clear-notes
 oak release upload v1.2.0 extra.zip [--as NAME] --json
@@ -769,8 +769,8 @@ withheld files.
 
 ### oak export DEST [-b BRANCH] [--git-branch NAME] [-f]
 Replay the branch's linear history into a fresh **git** repo, preserving
-author + timestamp, plus every cached tag that points into it (releases as
-annotated tags carrying title + notes, bare tags lightweight). The documented
+author + timestamp, plus every cached tag that points into it (annotated
+when it has a title or notes, otherwise lightweight). The documented
 escape hatch off Oak.
 
 ### oak export --tree-only --at HEAD|FULL_HASH DEST [--json] [--max-files N] [--max-bytes B]

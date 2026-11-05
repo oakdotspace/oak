@@ -12,8 +12,8 @@
 //!   - Symlinks are best-effort on Windows.
 //!   - Tags from the local tag cache (`oak pull` keeps it) that point into
 //!     the exported history become `refs/tags/<name>`: annotated, with the
-//!     release title and notes as the message, when the tag is a release;
-//!     lightweight otherwise. Tags elsewhere are left out.
+//!     title and notes as the message, when the tag has either; lightweight
+//!     otherwise. Tags elsewhere are left out.
 //!   - One branch per export. To export multiple branches into one git repo,
 //!     run `oak export` again into the same destination on a different branch
 //!     (manually — flag not exposed).
@@ -277,8 +277,8 @@ fn export_tags(
     Ok(written)
 }
 
-/// The annotated-tag message for a release: its title, then its notes.
-/// `None` for a bare tag, which exports as a lightweight tag.
+/// The annotated-tag message for a tag: its title, then its notes. `None`
+/// when it has neither, which exports as a lightweight tag.
 fn release_tag_message(tag: &oak_core::LocalRelease) -> Option<String> {
     let title = tag
         .title

@@ -32,7 +32,6 @@ fn tag_json(owner: &str, name: &str, tag: &LocalRelease) -> Value {
         "commit": tag.commit_hash,
         "title": tag.title,
         "notes": tag.notes,
-        "is_release": tag.is_release(),
         "draft": tag.published_at.is_none(),
         "prerelease": tag.prerelease,
         "finalized": tag.finalized,
@@ -124,7 +123,6 @@ fn is_on_main(repo: &SqliteRepository, commit: &Hash) -> oak_core::Result<bool> 
 
 #[derive(Deserialize, Default)]
 pub(super) struct ListQuery {
-    kind: Option<String>,
     limit: Option<usize>,
 }
 
@@ -136,16 +134,10 @@ pub(super) async fn list_tags(
     let root = state.root.clone();
     blocking(move || {
         let repo = open_existing(&root, &owner, &name)?;
-        let kind = query.kind.unwrap_or_else(|| "all".into());
         let limit = query.limit.unwrap_or(100).clamp(1, 1000);
         let tags: Vec<Value> = repo
             .list_releases()?
             .iter()
-            .filter(|t| match kind.as_str() {
-                "release" => t.is_release(),
-                "tag" => !t.is_release(),
-                _ => true,
-            })
             .take(limit)
             .map(|t| tag_json(&owner, &name, t))
             .collect();

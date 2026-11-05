@@ -2222,10 +2222,6 @@ enum ReleaseCommands {
     /// List tags and releases (newest first). Reads the server and refreshes
     /// this checkout's cache; `--offline` reads the cache `oak pull` keeps.
     List {
-        /// Which tags to list
-        #[arg(long, value_enum, default_value = "all")]
-        kind: commands::release::Kind,
-
         /// Maximum rows to emit (the payload reports `truncated`)
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10000))]
         limit: u32,
@@ -5942,13 +5938,8 @@ fn main() {
                 };
             use commands::release as rel;
             match action {
-                ReleaseCommands::List {
-                    kind,
-                    limit,
-                    offline,
-                    ..
-                } => {
-                    let result = rt.block_on(rel::list(&target, kind, limit as usize, offline))?;
+                ReleaseCommands::List { limit, offline, .. } => {
+                    let result = rt.block_on(rel::list(&target, limit as usize, offline))?;
                     if args.json {
                         output::print_json(&result)
                     } else {

@@ -169,7 +169,6 @@ async fn releases_round_trip_through_serve_pull_and_clone() {
         "release create",
     ));
     assert_eq!(created["outcome"], "created", "{created}");
-    assert_eq!(created["tag"]["is_release"], true);
     let uploads = created["uploads"].as_array().unwrap();
     assert_eq!(uploads.len(), 2);
     let tarball = uploads.iter().find(|u| u["name"] == "oak.tar.gz").unwrap();
@@ -180,27 +179,26 @@ async fn releases_round_trip_through_serve_pull_and_clone() {
     );
     assert_eq!(created["tag"]["assets"].as_array().unwrap().len(), 2);
 
-    // `oak tag` is the same command; a bare tag is not a release.
+    // `oak tag` is the same command, and a tag with no details lists like any
+    // other release.
     let bare = json(&ok(
         oak(&home, &a, &["tag", "create", "checkpoint", "--json"]),
         "tag create",
     ));
-    assert_eq!(bare["tag"]["is_release"], false);
+    assert!(bare["tag"]["title"].is_null(), "{bare}");
+    assert!(bare["tag"].get("is_release").is_none(), "{bare}");
     let releases = json(&ok(
-        oak(
-            &home,
-            &a,
-            &["release", "list", "--kind", "release", "--json"],
-        ),
+        oak(&home, &a, &["release", "list", "--json"]),
         "list releases",
     ));
-    let names: Vec<&str> = releases["tags"]
+    let mut names: Vec<&str> = releases["tags"]
         .as_array()
         .unwrap()
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["v1.0.0"]);
+    names.sort();
+    assert_eq!(names, vec!["checkpoint", "v1.0.0"]);
 
     // Creating the same tag again is idempotent; a bad name is a usage error.
     let again = oak(&home, &a, &["release", "create", "checkpoint", "--json"]);
@@ -519,7 +517,7 @@ async fn git_tags_survive_clone_push_and_export() {
     assert_eq!(
         git(&out, &["cat-file", "-t", "v0.1.0"]),
         "commit",
-        "bare tags stay lightweight"
+        "a tag with no title or notes stays lightweight"
     );
     assert_eq!(
         git(&out, &["cat-file", "-t", "v0.2.0"]),

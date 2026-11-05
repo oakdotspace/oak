@@ -1,8 +1,8 @@
 //! `oak release` (alias `oak tag`): repository tags, which are also releases.
 //!
-//! A tag is an immutable name on a commit on `main`. Title, notes,
-//! draft/prerelease and assets are optional on any tag, so a bare tag and a
-//! release are the same object. The server owns tags (`/api/{owner}/{name}/
+//! A tag is an immutable name on a commit on `main`, and every tag is a
+//! release: title, notes, draft/prerelease and assets are all optional. The
+//! server owns tags (`/api/{owner}/{name}/
 //! tags`, `release_protocol` v1); `oak pull` and `oak clone` mirror every
 //! published tag and its asset list into the local cache, but never asset
 //! bytes. Assets are fetched only by `oak release download`.
@@ -70,8 +70,6 @@ pub struct TagWire {
     #[serde(default)]
     pub notes: Option<String>,
     #[serde(default)]
-    pub is_release: bool,
-    #[serde(default)]
     pub draft: bool,
     #[serde(default)]
     pub prerelease: bool,
@@ -121,7 +119,6 @@ impl TagWire {
             commit: local.commit_hash.clone(),
             title: local.title.clone(),
             notes: local.notes.clone(),
-            is_release: local.is_release(),
             draft: local.synced && local.published_at.is_none(),
             prerelease: local.prerelease,
             finalized: local.finalized,
@@ -412,26 +409,6 @@ fn quote(arg: &str) -> String {
 
 // ---------------------------------------------------------------- list / view
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum Kind {
-    /// Every tag
-    All,
-    /// Tags that carry release metadata (title, notes, assets, draft, prerelease)
-    Release,
-    /// Bare tags
-    Tag,
-}
-
-impl Kind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Kind::All => "all",
-            Kind::Release => "release",
-            Kind::Tag => "tag",
-        }
-    }
-}
-
 #[derive(Debug, Serialize)]
 pub struct ListJson {
     pub schema_version: u32,
@@ -445,7 +422,7 @@ pub struct ListJson {
     pub recommended_next_commands: Vec<String>,
 }
 
-pub async fn list(target: &Target, kind: Kind, limit: usize, offline: bool) -> Result<ListJson> {
+pub async fn list(target: &Target, limit: usize, offline: bool) -> Result<ListJson> {
     let (source, mut tags, truncated) = if offline {
         let local = target.local.as_ref().ok_or_else(|| {
             OakError::InvalidArgument(
@@ -465,7 +442,7 @@ pub async fn list(target: &Target, kind: Kind, limit: usize, offline: bool) -> R
         let mut before: Option<i64> = None;
         let mut truncated = false;
         loop {
-            let mut url = format!("{}?kind={}&limit=200", target.url("tags"), kind.as_str());
+            let mut url = format!("{}?limit=200", target.url("tags"));
             if let Some(b) = before {
                 url.push_str(&format!("&before={b}"));
             }
@@ -484,7 +461,7 @@ pub async fn list(target: &Target, kind: Kind, limit: usize, offline: bool) -> R
         }
         // A full remote listing refreshes the cache; drafts are not cached
         // because pull never syncs them.
-        if !truncated && kind == Kind::All {
+        if !truncated {
             if let Some(local) = &target.local {
                 let snapshot: Vec<LocalRelease> = out
                     .iter()
@@ -498,11 +475,6 @@ pub async fn list(target: &Target, kind: Kind, limit: usize, offline: bool) -> R
         }
         ("remote", out, truncated)
     };
-    tags.retain(|t| match kind {
-        Kind::All => true,
-        Kind::Release => t.is_release,
-        Kind::Tag => !t.is_release,
-    });
     let truncated = truncated || tags.len() > limit;
     tags.truncate(limit);
     let mut next = Vec::new();
@@ -624,8 +596,7 @@ pub async fn view(target: &Target, name: &str, offline: bool) -> Result<TagJson>
 }
 
 pub fn print_tag(tag: &TagWire) {
-    let kind = if tag.is_release { "Release" } else { "Tag" };
-    let mut header = format!("{kind} {}", tag.name);
+    let mut header = format!("Release {}", tag.name);
     if tag.draft {
         header.push_str(" (draft)");
     }
@@ -1382,26 +1353,21 @@ pub async fn download(
 }
 
 pub fn print_mutation(result: &MutationJson) {
-    let what = if result.tag.is_release {
-        "release"
-    } else {
-        "tag"
-    };
     let line = match result.outcome {
         "created" => format!(
-            "Created {what} {} at {}",
+            "Created release {} at {}",
             result.tag.name,
             &result.tag.commit[..result.tag.commit.len().min(12)]
         ),
-        "unchanged" => format!("The {what} {} already exists", result.tag.name),
-        "deleted" => format!("Deleted {what} {}", result.tag.name),
+        "unchanged" => format!("Release {} already exists", result.tag.name),
+        "deleted" => format!("Deleted release {}", result.tag.name),
         "removed" => format!("Updated assets of {}", result.tag.name),
         "uploaded" => format!(
             "{} now has {} asset(s)",
             result.tag.name,
             result.tag.assets.len()
         ),
-        _ => format!("Updated {what} {}", result.tag.name),
+        _ => format!("Updated release {}", result.tag.name),
     };
     output::success(&line);
     if result.tag.draft && result.outcome != "deleted" {
@@ -1447,7 +1413,6 @@ mod tests {
             assets: vec![],
         };
         let wire = TagWire::from_local(&local);
-        assert!(wire.is_release);
         assert!(!wire.draft);
         assert_eq!(wire.to_local(), local);
     }
