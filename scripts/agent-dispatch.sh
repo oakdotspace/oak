@@ -6,8 +6,9 @@
 # Usage: scripts/agent-dispatch.sh "<prompt>"
 #
 # The first line of the prompt names the branch. Run it from a clean checkout.
-# Until agent.yml reaches main, AGENT_WORKFLOW_FILE points at a copy to commit
-# onto the task branch, since workflows are read at the triggering commit.
+# To try a changed workflow before it reaches main, point AGENT_WORKFLOW_FILE
+# at it (outside the checkout, like a copy of this script, since starting the
+# task switches branches); workflows are read at the triggering commit.
 #
 # Follow it with:
 #   oak ci runs --limit 5
@@ -26,14 +27,13 @@ fi
 oak start "${prompt%%$'\n'*}" --no-push --no-watch
 branch="$(oak branch --show-current)"
 
-if [ ! -f "$workflow" ]; then
-  if [ -z "${AGENT_WORKFLOW_FILE:-}" ]; then
-    echo "$workflow isn't on main yet; set AGENT_WORKFLOW_FILE to a copy" >&2
-    exit 1
-  fi
+# CI pins a commit, and a branch has no head of its own until it has one. The
+# job removes this file before the agent starts.
+echo "Removed by .oak/workflows/agent.yml when the job starts." > .oak-agent-task
+if [ -n "${AGENT_WORKFLOW_FILE:-}" ]; then
   cp "$AGENT_WORKFLOW_FILE" "$workflow"
-  oak commit "$workflow"
 fi
+oak commit
 
 printf '%s\n' "$prompt" | oak desc --file -
 oak push

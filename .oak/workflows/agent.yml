@@ -6,9 +6,9 @@
 #
 # Trigger: scripts/agent-dispatch.sh "<prompt>", or by hand at an exact head:
 #   oak ci trigger --workflow agent --expected-commit HASH --idempotency-key KEY
-# Workflows are read at the triggering commit, so the branch has to carry this
-# file; agent-dispatch.sh adds it to the task branch until it reaches main. It
-# has no `push` trigger, so the job's own push runs ci.yml and not this file.
+# Workflows are read at the triggering commit, so a branch cut from before this
+# file reached main can't run it. It has no `push` trigger, so the job's own
+# push runs ci.yml and not this file.
 #
 # Runner: a dedicated host-mode runner with the `agent` label and capacity 1,
 # which takes no other work:
@@ -69,6 +69,9 @@ jobs:
         run: |
           set -euo pipefail
           cd "$AGENT_SCRATCH/repo"
+          # agent-dispatch.sh's commit only gives the branch a head to pin; its
+          # removal lands with the agent's work.
+          rm -f .oak-agent-task
           # Outside the checkout, so `oak finish` doesn't commit it. A warm
           # target/ is the main thing this machine has that a laptop doesn't.
           export CARGO_TARGET_DIR="${AGENT_CARGO_TARGET_DIR:-$HOME/.cache/oak-agent/target}"
@@ -88,6 +91,7 @@ jobs:
             echo "push, finish or merge. When done, write what changed and why"
             echo "to $AGENT_SCRATCH/desc.md. It becomes the merge message."
           } | claude -p \
+            --add-dir "$AGENT_SCRATCH" \
             --permission-mode acceptEdits \
             --allowedTools "Bash(cargo:*)" "Bash(make:*)" "Bash(oak status:*)" "Bash(oak diff:*)" \
             --max-turns "${AGENT_MAX_TURNS:-100}"
