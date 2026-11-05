@@ -136,7 +136,8 @@ enum Commands {
 
         /// Bypass the server-side CI merge gate. Use only after inspecting
         /// the failed or stuck CI run; this maps to the merge API's
-        /// `?force=1` override.
+        /// `?force=1` override. Project approvals are separate: only an org
+        /// admin can force those, and by default only on the branch page.
         #[arg(long)]
         force: bool,
 
@@ -749,7 +750,7 @@ enum Commands {
 
     /// Approve a branch's changes to a project you maintain.
     ///
-    /// In a company repo, `oak merge` is refused (HTTP 412,
+    /// In a repo with projects, `oak merge` is refused (HTTP 409,
     /// `approvals_required`) until a maintainer of every touched project, who
     /// didn't work on the branch, approves its slice of the diff. Editing that
     /// slice needs a new approval; other pushes keep it.

@@ -2298,6 +2298,9 @@ pub(crate) async fn merge_to_main_via_server(
             .await
             .unwrap_or_default();
         let body = String::from_utf8_lossy(&body);
+        if let Some(refused) = super::approve::merge_refusal(branch_name, body.as_bytes()) {
+            return Err(refused);
+        }
         return Err(server_merge_conflict_error(branch_name, &body));
     }
     if !status.is_success() {
@@ -3569,6 +3572,24 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_force_says_why_without_quoting_the_server() {
+        let body = |policy: &str| {
+            format!(
+                r#"{{"error":"remote text","code":"approvals_required","force_policy":"{policy}"}}"#
+            )
+        };
+        let message = |policy: &str| {
+            super::super::approve::merge_refusal("feature", body(policy).as_bytes())
+                .unwrap()
+                .to_string()
+        };
+        assert!(message("browser").contains("on the branch page"));
+        assert!(message("nobody").contains("doesn't let anyone"));
+        assert!(message("any_credential").contains("only an org admin"));
+        assert!(!message("<script>").contains("--force"));
+    }
+
+    #[test]
     fn approvals_412_never_waits_for_ci() {
         let typed = br#"{"error":"remote text","code":"approvals_required","retryable":false,
             "missing_approvals":[{"project":"web","path":"apps/web","maintainers":["@alice"]},
@@ -3576,6 +3597,7 @@ mod tests {
             "hidden_missing_approvals":2}"#;
         let refused = super::super::approve::merge_refusal("feature", typed).unwrap();
         let message = refused.to_string();
+        assert!(!message.contains("--force"), "{message}");
         assert!(message.contains("web (@alice)"), "{message}");
         assert!(message.contains("only an org admin"), "{message}");
         assert!(message.contains("2 project(s) you can't read"), "{message}");

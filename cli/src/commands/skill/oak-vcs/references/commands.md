@@ -640,17 +640,20 @@ repos without projects.
 
 ### Approvals
 
-In a company repo, a merge needs one approval per touched project, from a
-maintainer of it or of an enclosing project who didn't work on the branch
-(unless the project sets `self_approve`). Who may approve comes from `main`'s
-`OAK_PROJECT` files, never the branch's. Pushing keeps an approval as long as
-that project's slice of the diff is unchanged.
+In a repo with projects, a merge needs one approval per touched project, from
+a maintainer of it or of an enclosing project who didn't work on the branch
+(unless the project sets `self_approve`). Paths no project covers count as
+`(root)`, which org owners and admins approve. Who may approve comes from
+`main`'s `OAK_PROJECT` files, never the branch's. Pushing keeps an approval as
+long as that project's slice of the diff is unchanged.
 
 `oak merge` is refused with exit 1 and code `approvals_required`, carrying
 `missing_approvals` (`project`, `path`, `maintainers`). `--wait` doesn't wait:
-nothing but an approval clears it. `oak queue add` refuses the same way. An
-org admin's `oak merge --force` gets past it, audited; a project with no
-maintainers can only land that way.
+nothing but an approval clears it. `oak queue add` refuses the same way. Who
+may force past it is a repo setting (Settings → Access): by default an org
+admin, on the branch page only, so `oak merge --force` doesn't. It can also
+allow an org admin's own credentials, or no one. A force is audited, and a
+project with no maintainers can only land that way.
 
 ```bash
 oak approve feature --project web --json   # one project
@@ -661,7 +664,8 @@ oak approve --repo acme/company --branch feature --json   # no checkout
 An approval comes from a person: the branch page, or an API key created with
 the `Review` scope under Settings → API keys (`OAK_API_KEY=<key> oak approve`).
 `oak login` tokens, ordinary keys and service accounts are refused with
-`review_key_required`. **Agents: never approve.** Report who needs to.
+`review_key_required`. From a project checkout, an approval covers only
+projects wholly in your view. **Agents: never approve.** Report who needs to.
 
 ### Cloning a project (a view)
 

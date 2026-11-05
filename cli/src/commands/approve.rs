@@ -74,8 +74,9 @@ pub fn parse_missing(value: &Value) -> Vec<MissingApproval> {
         .collect()
 }
 
-/// The `oak merge` refusal for a 412 typed `approvals_required`, or `None` for
-/// any other 412 (CI, findings, a proxy). Waiting never clears this one.
+/// The `oak merge` refusal for a 409 (a 412 from an older server) typed
+/// `approvals_required`, or `None` for any other (CI, findings, a proxy).
+/// Waiting never clears this one.
 pub fn merge_refusal(branch: &str, body: &[u8]) -> Option<OakError> {
     let value: Value = serde_json::from_slice(body).ok()?;
     if value.get("code").and_then(Value::as_str) != Some("approvals_required") {
@@ -91,7 +92,7 @@ pub fn merge_refusal(branch: &str, body: &[u8]) -> Option<OakError> {
         .iter()
         .map(|m| match m.maintainers.as_slice() {
             [] => format!(
-                "{} (no maintainers: only an org admin's `oak merge --force` lands it)",
+                "{} (no maintainers: only an org admin can force it)",
                 m.project
             ),
             who => format!("{} ({})", m.project, who.join(", ")),
@@ -105,12 +106,26 @@ pub fn merge_refusal(branch: &str, body: &[u8]) -> Option<OakError> {
     } else {
         needs.join("; ")
     };
+    // Only this typed value is read, and only known values are rendered.
+    let force_note = match value.get("force_policy").and_then(Value::as_str) {
+        Some("browser") => {
+            " `--force` didn't get past this: in this repo an org admin forces approvals on the \
+             branch page."
+        }
+        Some("nobody") => {
+            " `--force` didn't get past this: this repo doesn't let anyone force approvals."
+        }
+        Some("any_credential") => {
+            " `--force` didn't get past this: only an org admin can force approvals."
+        }
+        _ => "",
+    };
     Some(OakError::ApprovalRefused {
         code: "approvals_required".to_string(),
         message: format!(
             "Merge refused: branch '{branch}' needs maintainer approval: {needs}. Waiting won't \
              clear this: ask a maintainer who didn't work on the branch to approve it, on the \
-             branch page or with `oak approve {branch}`."
+             branch page or with `oak approve {branch}`.{force_note}"
         ),
         missing,
         hidden,
