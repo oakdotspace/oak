@@ -15,8 +15,9 @@ use crate::output;
 /// branch and working tree are left untouched unless the refreshed main
 /// history proves the current branch was already squash-merged on the
 /// server. In that case we mirror `oak merge` locally: close the merged
-/// branch, switch to a fresh branch parented onto main, and reset the
-/// worktree only when it is clean.
+/// branch and switch to a fresh branch parented onto main. A clean worktree
+/// is reset to main; a dirty one keeps every file, and the new branch stays
+/// on a commit that matches them.
 ///
 /// `main` is the only branch fetched today because it's the only branch
 /// that lives server-only and gets out of sync with the local DB. Other

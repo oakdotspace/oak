@@ -3846,7 +3846,7 @@ impl Repository for SqliteRepository {
         &self,
         closed_branch: &str,
         new_branch: &Branch,
-        main_head: &Hash,
+        seed_head: &Hash,
     ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
@@ -3874,12 +3874,12 @@ impl Repository for SqliteRepository {
         .map_err(|e| OakError::Database(e.to_string()))?;
         tx.execute(
             "INSERT OR REPLACE INTO branch_heads (branch_name, head_hash) VALUES (?1, ?2)",
-            params![new_branch.name, main_head.as_str()],
+            params![new_branch.name, seed_head.as_str()],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         tx.execute(
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
-            params![MetadataKey::Head.as_str(), main_head.as_str()],
+            params![MetadataKey::Head.as_str(), seed_head.as_str()],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         tx.execute(

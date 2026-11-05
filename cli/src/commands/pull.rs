@@ -1697,6 +1697,7 @@ async fn run_once(
     let mut parent_sync_error_code = None;
     let mut conflict_count = None;
     let mut pruned = Vec::new();
+    let mut reconciled_behind_parent = false;
     let parent_sync = if let Some(count) = fetch_conflict {
         conflict_count = Some(count);
         deferred_error = Some(OakError::MergeConflict(count));
@@ -1725,6 +1726,7 @@ async fn run_once(
         {
             Ok(Some(reconciled)) => {
                 super::merge::print_remote_merge_reconcile(&reconciled);
+                reconciled_behind_parent = reconciled.behind_main;
                 ParentSyncState::ReconciledMergedBranch
             }
             Ok(None) => {
@@ -1773,17 +1775,18 @@ async fn run_once(
     };
 
     let after = observe_pull_state(path)?;
-    let parent_synced = matches!(
-        parent_sync,
-        ParentSyncState::UpToDate
-            | ParentSyncState::FastForward
-            | ParentSyncState::Merged
-            | ParentSyncState::ReconciledMergedBranch
-            | ParentSyncState::NoParent
-            | ParentSyncState::ParentEmpty
-            | ParentSyncState::NoCommits
-            | ParentSyncState::Updated
-    );
+    let parent_synced = !reconciled_behind_parent
+        && matches!(
+            parent_sync,
+            ParentSyncState::UpToDate
+                | ParentSyncState::FastForward
+                | ParentSyncState::Merged
+                | ParentSyncState::ReconciledMergedBranch
+                | ParentSyncState::NoParent
+                | ParentSyncState::ParentEmpty
+                | ParentSyncState::NoCommits
+                | ParentSyncState::Updated
+        );
     let convergence = match parent_sync {
         ParentSyncState::Conflict => "conflict",
         _ if conflict_count.is_some() => "conflict",

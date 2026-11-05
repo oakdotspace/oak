@@ -2865,6 +2865,9 @@ pub(crate) struct RemoteMergeReconcile {
     pub closed_branch: String,
     pub new_branch: String,
     pub reset_worktree: bool,
+    /// Uncommitted work kept the new branch on the merged tip, because main
+    /// has moved past it and the files on disk still hold the older tree.
+    pub behind_main: bool,
 }
 
 pub(crate) fn print_remote_merge_reconcile(reconciled: &RemoteMergeReconcile) {
@@ -2877,6 +2880,12 @@ pub(crate) fn print_remote_merge_reconcile(reconciled: &RemoteMergeReconcile) {
     ));
     if reconciled.reset_worktree {
         output::info("Updated working tree to latest main.");
+    } else if reconciled.behind_main {
+        output::warning(
+            "Preserved uncommitted changes on the new branch, which stays at the merged \
+             commit because main has moved on. Run `oak commit`, then `oak pull` to bring in \
+             main.",
+        );
     } else {
         output::warning("Preserved uncommitted changes on the new branch.");
     }
@@ -2902,9 +2911,19 @@ pub(crate) enum RemoteMergeReconcileScope<'a> {
 /// refreshed: the squash commit on `main` carries the merged branch tip in
 /// `merge_parent_hash`. When we see that ancestry locally, perform the same
 /// branch transition as `oak merge`: close the old branch, create a fresh
-/// branch parented onto `main`, point it at main's current head, and switch to
-/// it. Clean worktrees are reset to main; dirty worktrees are left untouched so
-/// uncommitted edits move onto the fresh branch instead of being discarded.
+/// branch parented onto `main`, and switch to it.
+///
+/// A clean worktree is reset to main and the new branch starts at main's head.
+/// A dirty worktree is never touched, so the new branch has to start at a
+/// commit whose tree matches the files on disk: main's head when its tree
+/// equals the merged tip's, otherwise the merged tip itself. Starting at main
+/// there would show everything main gained since as uncommitted changes, and
+/// the next `oak commit` would revert it. A later `oak pull` merges main in
+/// from the merged tip, which main's squash commit records as its merge parent.
+///
+/// That seed is still a merged tip, so the next fetch plans this reconcile
+/// again. A dirty branch with no commits of its own has nothing to retire and
+/// stays put; once clean it moves to main like any other.
 pub(crate) fn apply_remote_merge_reconcile(
     lock: &WorkdirLock,
     repo: &dyn Repository,
@@ -2925,10 +2944,10 @@ pub(crate) fn apply_remote_merge_reconcile(
         return Ok(None);
     }
 
+    let Some(main_commit) = repo.get_commit(&plan.main_head)? else {
+        return Ok(None);
+    };
     let main_manifest = if working_tree_clean {
-        let Some(main_commit) = repo.get_commit(&plan.main_head)? else {
-            return Ok(None);
-        };
         let Some(main_manifest) = repo.get_manifest(&main_commit.manifest_hash)? else {
             return Ok(None);
         };
@@ -2936,13 +2955,28 @@ pub(crate) fn apply_remote_merge_reconcile(
     } else {
         None
     };
+    let behind_main = if working_tree_clean {
+        false
+    } else {
+        let Some(branch_commit) = repo.get_commit(&plan.branch_head)? else {
+            return Ok(None);
+        };
+        branch_commit.manifest_hash != main_commit.manifest_hash
+    };
+    if behind_main && repo.count_commits_for_branch(&plan.branch_name)? == 0 {
+        return Ok(None);
+    }
 
     let branch_name = plan.branch_name;
-    let main_head = plan.main_head;
+    let seed_head = if behind_main {
+        plan.branch_head
+    } else {
+        plan.main_head
+    };
 
     let new_branch_name = next_open_personal_branch_name(repo)?;
     let new_br = oak_core::Branch::new(new_branch_name.clone(), None, Some("main".to_string()));
-    repo.reconcile_remote_merge_branch_state(&branch_name, &new_br, &main_head)?;
+    repo.reconcile_remote_merge_branch_state(&branch_name, &new_br, &seed_head)?;
     // The merged branch's work is on main now — drop the closed tombstone
     // the reconcile transaction left behind (best-effort; backends without
     // delete support keep the closed row).
@@ -2956,6 +2990,7 @@ pub(crate) fn apply_remote_merge_reconcile(
         closed_branch: branch_name,
         new_branch: new_branch_name,
         reset_worktree: working_tree_clean,
+        behind_main,
     }))
 }
 

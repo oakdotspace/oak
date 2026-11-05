@@ -242,7 +242,7 @@ pub trait Repository: Send + Sync {
     fn set_branch_head(&self, name: &str, hash: &Hash) -> Result<()>;
 
     /// Atomically close a remotely-merged branch, create the fresh current
-    /// branch, and point branch/HEAD metadata at `main_head`.
+    /// branch, and point branch/HEAD metadata at `seed_head`.
     ///
     /// Default impl calls individual methods (not atomic across calls). SQLite
     /// overrides with a true single-transaction impl.
@@ -250,12 +250,12 @@ pub trait Repository: Send + Sync {
         &self,
         closed_branch: &str,
         new_branch: &Branch,
-        main_head: &Hash,
+        seed_head: &Hash,
     ) -> Result<()> {
         self.update_branch_status(closed_branch, BranchStatus::Closed)?;
         self.store_branch(new_branch)?;
-        self.set_branch_head(&new_branch.name, main_head)?;
-        self.set_head(main_head)?;
+        self.set_branch_head(&new_branch.name, seed_head)?;
+        self.set_head(seed_head)?;
         self.set_current_branch(&new_branch.name)
     }
 
