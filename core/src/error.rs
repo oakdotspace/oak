@@ -316,6 +316,18 @@ pub enum OakError {
         refresh_commands: Vec<String>,
     },
 
+    /// The approvals gate or `oak approve` refused (`code` says why). Waiting
+    /// never clears it.
+    #[error("{message}")]
+    ApprovalRefused {
+        code: String,
+        message: String,
+        missing: Vec<MissingApproval>,
+        /// Other projects missing an approval, which the caller can't read.
+        hidden: usize,
+        recommended_next_commands: Vec<String>,
+    },
+
     /// A view checkout (Projects) holds work outside its view: the server
     /// would refuse the push, so it's caught before the commit.
     #[error("{} path(s) outside this checkout's view (first: {}); widen the view to include them (`oak view add`), or remove them", paths.len(), paths.first().map(String::as_str).unwrap_or_default())]
@@ -325,6 +337,15 @@ pub enum OakError {
         projects: Vec<String>,
         recommended_next_commands: Vec<String>,
     },
+}
+
+/// A project a merge still needs a maintainer's approval for.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MissingApproval {
+    pub project: String,
+    pub path: String,
+    /// Who can approve; empty when no one can.
+    pub maintainers: Vec<String>,
 }
 
 pub type Result<T> = std::result::Result<T, OakError>;

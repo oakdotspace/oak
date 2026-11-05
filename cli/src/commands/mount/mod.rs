@@ -3442,7 +3442,14 @@ async fn mount_impact(
         cfg.owner.clone(),
     ))
     .await;
-    super::project::impact_for(Some(server), cache, &paths)
+    let approvals = super::project::fetch_approvals((
+        cfg.remote_url.clone(),
+        cfg.owner.clone(),
+        cfg.repo.clone(),
+        cfg.virtual_branch.clone(),
+    ))
+    .await;
+    super::project::impact_for(Some(server), cache, &paths).map(|i| i.with_approvals(approvals))
 }
 
 async fn preflight_mount_finish_remote_status(

@@ -2265,6 +2265,9 @@ pub(crate) async fn merge_to_main_via_server(
         if let Some(open) = findings_gate_refusal(&body) {
             return Err(OakError::Server(findings_gate_message(branch_name, open)));
         }
+        if let Some(refused) = super::approve::merge_refusal(branch_name, &body) {
+            return Err(refused);
+        }
         let gate_msg = "HTTP 412 Precondition Failed".to_string();
         let Some(deadline) = deadline else {
             return Err(OakError::Server(format!(
@@ -3528,6 +3531,37 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("private remote text"), "{message}");
+    }
+
+    #[test]
+    fn approvals_412_never_waits_for_ci() {
+        let typed = br#"{"error":"remote text","code":"approvals_required","retryable":false,
+            "missing_approvals":[{"project":"web","path":"apps/web","maintainers":["@alice"]},
+                                 {"project":"lab","path":"lab","maintainers":[]}],
+            "hidden_missing_approvals":2}"#;
+        let refused = super::super::approve::merge_refusal("feature", typed).unwrap();
+        let message = refused.to_string();
+        assert!(message.contains("web (@alice)"), "{message}");
+        assert!(message.contains("only an org admin"), "{message}");
+        assert!(message.contains("2 project(s) you can't read"), "{message}");
+        assert!(!message.contains("remote text"), "{message}");
+        let OakError::ApprovalRefused {
+            missing, hidden, ..
+        } = refused
+        else {
+            panic!("typed refusal");
+        };
+        assert_eq!((missing.len(), hidden), (2, 2));
+
+        // Everything else stays with the CI gate's handling.
+        for body in [
+            &br#"{"error":"CI is running"}"#[..],
+            br#"{"code":"findings_open"}"#,
+            b"<html>412</html>",
+            b"",
+        ] {
+            assert!(super::super::approve::merge_refusal("feature", body).is_none());
+        }
     }
 
     #[test]

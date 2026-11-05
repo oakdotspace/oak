@@ -332,9 +332,14 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
             Some(source) => Some(super::project::server_index_for(source).await),
             None => None,
         };
+        let approvals = match super::project::approvals_source(repo.as_ref()) {
+            Some(source) => super::project::fetch_approvals(source).await,
+            None => None,
+        };
         super::project::branch_changed_paths(repo.as_ref(), &ctx.work_tree)
             .ok()
             .and_then(|paths| super::project::impact_for(server, repo.as_ref(), &paths))
+            .map(|impact| impact.with_approvals(approvals))
     } else {
         None
     };

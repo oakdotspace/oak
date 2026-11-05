@@ -1149,10 +1149,14 @@ pub struct ImpactJson {
     /// Projects that depend on a touched one but aren't touched themselves:
     /// places the branch could break that the agent may not see.
     pub dependents_affected: Vec<DependentJson>,
-    /// Approvals the merge still needs. Always empty while project approvals
-    /// aren't enforced (`approvals_enforced: false`).
+    /// Projects still needing an approval, as far as the server said.
     pub missing_approvals: Vec<String>,
+    /// The server gates this branch on approvals. `false` also when it wasn't
+    /// asked (`oak status`) or didn't answer; `caveats` says so.
     pub approvals_enforced: bool,
+    /// Each touched project's approval state, when the server answered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<Value>,
     /// Workflow files of the touched projects (what CI will run).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<String>,
@@ -1234,6 +1238,7 @@ fn impact_over<'a>(index: &Index, paths: impl IntoIterator<Item = &'a str>) -> O
         dependents_affected,
         missing_approvals: Vec::new(),
         approvals_enforced: false,
+        approvals: Vec::new(),
         workflows,
         caveats: Vec::new(),
     })
@@ -1316,6 +1321,67 @@ pub fn impact_for(
     Some(impact)
 }
 
+/// Which branch of which repo a checkout's approvals live on:
+/// `(remote, owner, repo, branch)`.
+pub fn approvals_source(repo: &dyn Repository) -> Option<(String, String, String, String)> {
+    use oak_core::MetadataKey;
+    Some((
+        repo.get_metadata(MetadataKey::RemoteUrl).ok().flatten()?,
+        repo.get_metadata(MetadataKey::RepoOwner).ok().flatten()?,
+        repo.get_metadata(MetadataKey::RepoName).ok().flatten()?,
+        repo.get_current_branch_name().ok().flatten()?,
+    ))
+}
+
+/// The server's approval state for a branch; `None` when it can't say (not
+/// pushed, an older server, offline).
+pub async fn fetch_approvals(
+    (remote, owner, repo, branch): (String, String, String, String),
+) -> Option<Value> {
+    let url = format!(
+        "{}/api/{}/{}/branches/{}/approvals",
+        remote.trim_end_matches('/'),
+        urlencoding::encode(&owner),
+        urlencoding::encode(&repo),
+        super::branch_api_segment(&branch),
+    );
+    let mut request = crate::http::api_client()
+        .get(url)
+        .timeout(crate::http::read_only_probe_timeout());
+    if let Some(token) = super::credentials::effective_token(&remote) {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json().await.ok()
+}
+
+impl ImpactJson {
+    /// Fold in the server's approval state, or say it's unknown.
+    pub fn with_approvals(mut self, approvals: Option<Value>) -> Self {
+        let Some(approvals) = approvals else {
+            self.caveats.push(
+                "approval state is unknown here; the branch may not be pushed, or the server \
+                 didn't answer"
+                    .to_string(),
+            );
+            return self;
+        };
+        self.approvals_enforced = approvals["enforced"].as_bool() == Some(true);
+        self.missing_approvals = super::approve::parse_missing(&approvals)
+            .into_iter()
+            .map(|m| m.project)
+            .collect();
+        self.approvals = approvals["projects"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        self
+    }
+}
+
 /// A cheap gate before reading the project index on hot paths: a root
 /// `OAK_PROJECT` (a company repo) or a view checkout.
 pub fn may_have_projects(repo: &dyn Repository, work_tree: &Path) -> bool {
@@ -1357,7 +1423,8 @@ fn impact_command(rt: &tokio::runtime::Runtime, work_tree: &Path, json: bool) ->
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     let paths = branch_changed_paths(&repo, &ctx.work_tree)?;
     let server = server_index_source(&repo).map(|source| rt.block_on(server_index_for(source)));
-    let impact = impact_for(server, &repo, &paths);
+    let approvals = approvals_source(&repo).and_then(|source| rt.block_on(fetch_approvals(source)));
+    let impact = impact_for(server, &repo, &paths).map(|i| i.with_approvals(approvals));
     if json {
         #[derive(Serialize)]
         struct ImpactCommandJson {
@@ -1405,6 +1472,12 @@ fn impact_command(rt: &tokio::runtime::Runtime, work_tree: &Path, json: bool) ->
             d.name,
             d.depends_on.join(", "),
             d.maintainers.join(", ")
+        ));
+    }
+    if !impact.missing_approvals.is_empty() {
+        output::print_line(&format!(
+            "still needs approval: {}",
+            impact.missing_approvals.join(", ")
         ));
     }
     for c in &impact.caveats {
@@ -1487,6 +1560,16 @@ mod impact_tests {
             ]
         );
         assert!(!impact.approvals_enforced && impact.missing_approvals.is_empty());
+        let impact = impact.with_approvals(Some(serde_json::json!({
+            "enforced": true,
+            "projects": [{"project": "ui", "approved": false}],
+            "missing_approvals": [{"project": "ui", "path": "libs/ui", "maintainers": ["@a"]}],
+        })));
+        assert!(impact.approvals_enforced);
+        assert_eq!(impact.missing_approvals, ["ui"]);
+        assert_eq!(impact.approvals.len(), 1);
+        let unknown = impact.clone().with_approvals(None);
+        assert!(unknown.caveats.iter().any(|c| c.contains("unknown")));
 
         // Touching a dependent too: it's touched, not "affected".
         let impact = impact_over(&index, ["libs/ui/a", "apps/web/b"]).unwrap();

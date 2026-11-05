@@ -44,7 +44,9 @@ pub use diff::{
     FileDiff, FileStatus, Hunk, DEFAULT_CONTEXT_LINES, MAX_TEXT_DIFF_BYTES,
 };
 pub use engine::{detect_engine, GameEngine};
-pub use error::{CommitPhaseError, FinishPhaseError, FinishPreflightError, OakError, Result};
+pub use error::{
+    CommitPhaseError, FinishPhaseError, FinishPreflightError, MissingApproval, OakError, Result,
+};
 pub use hash::{hash_bytes, hash_string, Hash, HashKind};
 pub use hash_format::HashFormat;
 pub use ignore::{is_system_metadata_path, IgnorePatterns, TRACKED_OAK_FILES};

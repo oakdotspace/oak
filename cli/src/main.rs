@@ -746,6 +746,49 @@ enum Commands {
         action: CiCommands,
     },
 
+    /// Approve a branch's changes to a project you maintain.
+    ///
+    /// In a company repo, `oak merge` is refused (HTTP 412,
+    /// `approvals_required`) until a maintainer of every touched project, who
+    /// didn't work on the branch, approves its slice of the diff. Editing that
+    /// slice needs a new approval; other pushes keep it.
+    ///
+    /// An approval comes from a person: use the branch page, or an API key
+    /// created with the `Review` scope under Settings → API keys
+    /// (`OAK_API_KEY=<key> oak approve`). `oak login` tokens, ordinary keys and
+    /// service accounts are refused. With no --project, approves every touched
+    /// project you may. Run from a checkout, or name the target with --repo.
+    Approve {
+        /// The branch (defaults to the current one).
+        #[arg(value_name = "BRANCH", conflicts_with = "branch_flag")]
+        branch: Option<String>,
+
+        /// The branch, as `oak queue` and `oak findings` take it.
+        #[arg(long = "branch", value_name = "NAME")]
+        branch_flag: Option<String>,
+
+        /// Approve one project.
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
+
+        /// The head you reviewed (defaults to this checkout's); a branch that
+        /// has moved since is refused.
+        #[arg(long, value_name = "HASH")]
+        head: Option<String>,
+
+        /// The repository as OWNER/NAME, instead of this checkout's.
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+
+        /// Remote server URL (with --repo).
+        #[arg(short, long)]
+        remote: Option<String>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Review findings on a branch: what a reviewer posted against it.
     ///
     /// When the server enforces findings for the repo, `oak merge` is refused
@@ -3108,10 +3151,10 @@ enum ProjectCommands {
     },
 
     /// The blast radius of the current branch: the projects it touches
-    /// (with maintainers and workflows) and every project depending on
-    /// them. From a view checkout this asks the server, so dependents outside
-    /// the view count too. Read-only. The same block rides on
-    /// `oak status --json`, `oak finish --json` and `oak merge --json`.
+    /// (with maintainers, workflows and approval state) and every project
+    /// depending on them. From a view checkout this asks the server, so
+    /// dependents outside the view count too. Read-only. The same block rides
+    /// on `oak status --json`, `oak finish --json` and `oak merge --json`.
     Impact,
 
     /// Projects whose name, path or description contains a term.
@@ -3203,7 +3246,9 @@ fn command_outputs_structured(command: &Commands) -> bool {
             action: AuthCommands::Status { json, .. },
         } => *json,
         Commands::Release { action } => action.target().json,
-        Commands::Project { json, .. } | Commands::View { json, .. } => *json,
+        Commands::Project { json, .. }
+        | Commands::View { json, .. }
+        | Commands::Approve { json, .. } => *json,
         Commands::Ls { json, .. } | Commands::Cat { json, .. } | Commands::Grep { json, .. } => {
             *json
         }
@@ -3326,6 +3371,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         } => true,
         Commands::Release { action } if action.target().json => true,
         Commands::Project { json: true, .. }
+        | Commands::Approve { json: true, .. }
         | Commands::View { json: true, .. }
         | Commands::Ls { json: true, .. }
         | Commands::Cat { json: true, .. }
@@ -5452,6 +5498,26 @@ fn main() {
         },
 
         Commands::Archive { output } => commands::archive::run(&cwd, output.as_deref()),
+
+        Commands::Approve {
+            branch,
+            branch_flag,
+            project,
+            head,
+            repo,
+            remote,
+            json,
+        } => rt.block_on(commands::approve::run(
+            &cwd,
+            &commands::findings::TargetArgs {
+                repo,
+                branch: branch.or(branch_flag),
+                remote,
+            },
+            project.as_deref(),
+            head.as_deref(),
+            json,
+        )),
 
         Commands::Queue(QueueArgs { action }) => match action {
             QueueCommands::Add {

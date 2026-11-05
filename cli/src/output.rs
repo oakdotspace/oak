@@ -632,6 +632,12 @@ pub struct JsonErrorBody {
     pub retryable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outside_view: Option<OutsideViewJson>,
+    /// `approvals_required` only: the projects still needing an approval.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_approvals: Vec<oak_core::MissingApproval>,
+    /// `approvals_required` only: others, which you can't read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden_missing_approvals: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -938,6 +944,11 @@ impl JsonErrorEnvelope {
             oak_core::OakError::DescriptionStale {
                 refresh_commands, ..
             } => ("description_stale", refresh_commands.clone(), None, None),
+            oak_core::OakError::ApprovalRefused {
+                code,
+                recommended_next_commands,
+                ..
+            } => (code.as_str(), recommended_next_commands.clone(), None, None),
             oak_core::OakError::PathOutsideView {
                 recommended_next_commands,
                 ..
@@ -964,8 +975,18 @@ impl JsonErrorEnvelope {
                 branch: None,
                 retryable: None,
                 outside_view: None,
+                missing_approvals: Vec::new(),
+                hidden_missing_approvals: None,
             },
         };
+        if let oak_core::OakError::ApprovalRefused {
+            missing, hidden, ..
+        } = err
+        {
+            envelope.error.missing_approvals = missing.clone();
+            envelope.error.hidden_missing_approvals = (*hidden > 0).then_some(*hidden);
+            envelope.error.retryable = Some(false);
+        }
         if let oak_core::OakError::PathOutsideView {
             paths, projects, ..
         } = err
