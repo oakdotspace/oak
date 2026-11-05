@@ -324,7 +324,7 @@ async fn deploy_dry_run_never_authorizes() {
     assert!(doc.get("authorization").is_none());
     assert_eq!(
         doc["recommended_next_commands"],
-        json!(["oak ci deploy -e production --workflow .oak/workflows/release-macos.yml --branch main --yes --json"])
+        json!(["oak ci publish -e production --workflow .oak/workflows/release-macos.yml --branch main --yes --json"])
     );
 }
 

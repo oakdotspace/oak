@@ -285,7 +285,7 @@ content). (`oak ci status`: `0` passed, `1` failed or no runs,
 `3` still running. `oak ci wait`: `0` passed, `1` failed, `3` timed out
 (or, with `--current`, no run dispatched yet for the head);
 an absent requested run or a head mismatch fails closed with `6`.
-`oak ci deploy`: `0` authorized, `1` not ready/declined/run failed,
+`oak ci publish`: `0` authorized, `1` not ready/declined/run failed,
 `2` needs `--yes`, `3` wait timed out, `6` refused or caller can't approve.)
 
 ## Reference files — read when the task needs them

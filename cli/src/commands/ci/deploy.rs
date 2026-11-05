@@ -1,5 +1,10 @@
-//! `oak ci deploy` — authorize one run of a protected environment's release
-//! workflow.
+//! `oak ci publish` (also `oak ci deploy`) — authorize one run of a channel's
+//! publish workflow. A channel is what the API calls a protected environment.
+//!
+//! `--commit HASH` republishes an older commit instead of the head: the server
+//! requires it to be on `main` with a passing Verify, and
+//! `--pause-auto-publish` also pauses the channel, so the next merge or timer
+//! doesn't replace it.
 //!
 //! A protected environment (configured on the server: the branches that may
 //! deploy, pinned workflows, reviewers, bound runners) only ever runs a
@@ -105,6 +110,9 @@ pub struct ReleasePreview {
     pub ready: bool,
     #[serde(default)]
     pub problems: Vec<String>,
+    /// This previews an older commit rather than the branch head.
+    #[serde(default)]
+    pub republish: bool,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -119,6 +127,10 @@ pub struct ReleaseAuthorizationRequest {
     pub workflow_hash: String,
     pub event: String,
     pub policy_version: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub republish: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pause_auto_publish: bool,
 }
 
 /// `POST …/ci/release-authorizations` receipt.
@@ -212,6 +224,8 @@ impl ReleasePreview {
             workflow_hash: self.workflow_hash.clone(),
             event: self.event.clone(),
             policy_version: self.policy_version,
+            republish: false,
+            pause_auto_publish: false,
         })
     }
 
@@ -245,6 +259,7 @@ impl CiClient {
         environment: &str,
         workflow: Option<&str>,
         branch: Option<&str>,
+        commit: Option<&str>,
     ) -> Result<ReleasePreview> {
         let url = format!(
             "{}/environments/{}/release-preview",
@@ -257,6 +272,9 @@ impl CiClient {
         }
         if let Some(branch) = branch {
             query.push(("branch", branch));
+        }
+        if let Some(commit) = commit {
+            query.push(("commit", commit));
         }
         let response = self
             .authed(crate::http::api_client().get(url))
@@ -314,7 +332,7 @@ impl CiClient {
                 return Err(unconfirmed(&message));
             }
             let hint = if status == reqwest::StatusCode::CONFLICT {
-                ". Something changed since the preview (branch head, workflow source, or environment policy) or you cannot approve it; run `oak ci deploy` again to review the current values"
+                ". Something changed since the preview (branch head, workflow source, or environment policy) or you cannot approve it; run `oak ci publish` again to review the current values"
             } else {
                 ""
             };
@@ -354,6 +372,9 @@ pub struct DeployOptions {
     pub environment: String,
     pub workflow: Option<String>,
     pub branch: Option<String>,
+    /// `--commit`: republish this commit instead of the head.
+    pub commit: Option<String>,
+    pub pause_auto_publish: bool,
     pub yes: bool,
     pub dry_run: bool,
     /// `--wait[=MIN]`: minutes to wait for the authorized run (`0` polls once).
@@ -440,8 +461,13 @@ struct DeployJson<'a> {
 /// workflow path, branch), plus `flags`. A later run still re-previews: the
 /// branch head may move in between.
 fn deploy_command(preview: &ReleasePreview, flags: &str) -> String {
+    let commit = if preview.republish {
+        format!(" --commit {}", output::shell_quote(&preview.commit))
+    } else {
+        String::new()
+    };
     format!(
-        "oak ci deploy -e {} --workflow {} --branch {}{flags}",
+        "oak ci publish -e {} --workflow {} --branch {}{commit}{flags}",
         output::shell_quote(&preview.environment),
         output::shell_quote(&preview.workflow_path),
         output::shell_quote(&preview.branch),
@@ -449,7 +475,7 @@ fn deploy_command(preview: &ReleasePreview, flags: &str) -> String {
 }
 
 fn validate_options(options: &DeployOptions) -> Result<()> {
-    let bad = |what: &str| OakError::InvalidArgument(format!("oak ci deploy: invalid {what}"));
+    let bad = |what: &str| OakError::InvalidArgument(format!("oak ci publish: invalid {what}"));
     if !plain_name(&options.environment) || options.environment.contains('/') {
         return Err(bad("--environment"));
     }
@@ -459,9 +485,21 @@ fn validate_options(options: &DeployOptions) -> Result<()> {
     if options.branch.as_deref().is_some_and(|b| !plain_name(b)) {
         return Err(bad("--branch"));
     }
+    if options
+        .commit
+        .as_deref()
+        .is_some_and(|c| !canonical_hash(c))
+    {
+        return Err(bad("--commit (it must be a full 64-character hash)"));
+    }
+    if options.pause_auto_publish && options.commit.is_none() {
+        return Err(OakError::InvalidArgument(
+            "oak ci publish: --pause-auto-publish needs --commit".into(),
+        ));
+    }
     if options.dry_run && options.wait_minutes.is_some() {
         return Err(OakError::InvalidArgument(
-            "oak ci deploy: --wait has nothing to wait for with --dry-run".into(),
+            "oak ci publish: --wait has nothing to wait for with --dry-run".into(),
         ));
     }
     Ok(())
@@ -577,13 +615,25 @@ pub async fn deploy(path: &Path, options: &DeployOptions) -> Result<i32> {
             &options.environment,
             options.workflow.as_deref(),
             options.branch.as_deref(),
+            options.commit.as_deref(),
         )
         .await?;
-    let request = preview.authorization_request(
+    let mut request = preview.authorization_request(
         &options.environment,
         options.workflow.as_deref(),
         options.branch.as_deref(),
     )?;
+    if let Some(commit) = options.commit.as_deref() {
+        // A server without republish ignores `commit` and previews the head.
+        if preview.commit != commit {
+            return Err(OakError::Server(format!(
+                "The server previewed {} instead of the commit you named; it may not support republishing, and nothing was authorized",
+                short(&preview.commit)
+            )));
+        }
+        request.republish = true;
+        request.pause_auto_publish = options.pause_auto_publish;
+    }
     let json_flag = if options.json { " --json" } else { "" };
 
     if !options.json {
@@ -765,6 +815,7 @@ mod tests {
             can_authorize: true,
             ready: true,
             problems: Vec::new(),
+            republish: false,
             extra: serde_json::Map::new(),
         }
     }
@@ -829,6 +880,37 @@ mod tests {
     }
 
     #[test]
+    fn a_republish_keeps_its_commit_in_the_recommended_command() {
+        let mut p = preview();
+        p.republish = true;
+        assert!(deploy_command(&p, " --yes").contains(&format!(" --commit {}", p.commit)));
+    }
+
+    #[test]
+    fn a_republish_names_a_full_commit_and_pausing_needs_one() {
+        let base = DeployOptions {
+            environment: "production".to_string(),
+            ..DeployOptions::default()
+        };
+        assert!(validate_options(&DeployOptions {
+            commit: Some("a".repeat(64)),
+            pause_auto_publish: true,
+            ..base.clone()
+        })
+        .is_ok());
+        assert!(validate_options(&DeployOptions {
+            commit: Some("abc123".to_string()),
+            ..base.clone()
+        })
+        .is_err());
+        assert!(validate_options(&DeployOptions {
+            pause_auto_publish: true,
+            ..base
+        })
+        .is_err());
+    }
+
+    #[test]
     fn readiness_is_checked_before_the_caller() {
         let mut p = preview();
         assert_eq!(blocker(&p), None);
@@ -846,7 +928,7 @@ mod tests {
         let mut p = preview();
         assert_eq!(
             deploy_command(&p, " --yes --json"),
-            "oak ci deploy -e production --workflow .oak/workflows/release-macos.yml --branch main --yes --json"
+            "oak ci publish -e production --workflow .oak/workflows/release-macos.yml --branch main --yes --json"
         );
         p.branch = "feature x".into();
         assert!(deploy_command(&p, "").ends_with("--branch 'feature x'"));

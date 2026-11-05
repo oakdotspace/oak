@@ -741,7 +741,7 @@ enum Commands {
     /// These subcommands are the visibility and recovery surface for that
     /// gate: list runs, check the gate for the current branch head, read
     /// step logs, and re-dispatch a run that failed for infra reasons.
-    /// `oak ci deploy` authorizes a protected-environment release run.
+    /// `oak ci publish` authorizes one publish to a channel.
     Ci {
         #[command(subcommand)]
         action: CiCommands,
@@ -1725,9 +1725,10 @@ enum CiCommands {
     /// confirmation needed but no --yes (no TTY, or --json); 3 --wait timed
     /// out; 6 server/auth refusal, including a caller who cannot approve
     /// this environment.
+    #[command(name = "publish", visible_alias = "deploy")]
     Deploy {
-        /// Protected environment to deploy to (e.g. production).
-        #[arg(short = 'e', long, value_name = "ENV")]
+        /// Channel to publish to (e.g. production, nightly).
+        #[arg(short = 'e', long, visible_alias = "channel", value_name = "CHANNEL")]
         environment: String,
 
         /// Release workflow name or path (default: the one workflow that
@@ -1738,6 +1739,16 @@ enum CiCommands {
         /// Branch whose head to release (server default: main).
         #[arg(long)]
         branch: Option<String>,
+
+        /// Republish this older commit (full hash) instead of the head. It
+        /// must be on main and have passed Verify.
+        #[arg(long, value_name = "HASH")]
+        commit: Option<String>,
+
+        /// With --commit, also pause the channel's auto-publish, so the next
+        /// merge or timer doesn't replace the commit you just republished.
+        #[arg(long, requires = "commit")]
+        pause_auto_publish: bool,
 
         /// Authorize without the interactive confirmation (required without
         /// a TTY and with --json).
@@ -5773,6 +5784,8 @@ fn main() {
                 environment,
                 workflow,
                 branch,
+                commit,
+                pause_auto_publish,
                 yes,
                 dry_run,
                 wait,
@@ -5783,6 +5796,8 @@ fn main() {
                     environment,
                     workflow,
                     branch,
+                    commit,
+                    pause_auto_publish,
                     yes,
                     dry_run,
                     wait_minutes: wait,
@@ -7043,7 +7058,7 @@ fn print_help() {
     );
     print_cmd(
         "ci",
-        "runs|status|wait|logs|trigger|rerun|cancel|approve|deploy [--json]",
+        "runs|status|wait|logs|trigger|rerun|cancel|approve|publish [--json]",
         "Inspect and re-run server CI (the merge gate)",
         BLUE,
     );
@@ -7072,7 +7087,7 @@ fn print_help() {
         "Release a run held by path permissions",
     );
     print_sub(
-        "deploy -e ENV [--workflow W] [--yes|--dry-run] [--wait[=MIN]]",
+        "publish -e CHANNEL [--workflow W] [--commit HASH] [--yes|--dry-run] [--wait[=MIN]]",
         "Authorize a protected-environment release",
     );
 

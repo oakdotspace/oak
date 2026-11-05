@@ -87,8 +87,9 @@ oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
 oak ci cancel --superseded --json      # dry run: older in-flight push runs on this branch
 oak ci cancel --superseded --yes --json # cancel those, each via the exact-run path
 oak ci approve RUN_ID --commit HASH --json # release a run held for approval (path permissions)
-oak ci deploy -e ENV --dry-run --json  # preview a protected-environment release; never authorizes
-oak ci deploy -e ENV --yes --json      # authorize exactly the previewed values (add --wait[=MIN])
+oak ci publish -e CHANNEL --dry-run --json  # preview a publish; never authorizes
+oak ci publish -e CHANNEL --yes --json      # authorize exactly the previewed values (add --wait[=MIN])
+oak ci publish -e CHANNEL --commit HASH --pause-auto-publish --yes  # republish an older verified commit
 ```
 
 All take `--json`.
@@ -222,7 +223,7 @@ unchanged on retry. `--branch` defaults to the current branch, so durable agent
 workflows should pass it explicitly. Optional `--workflow STEM` narrows selection;
 omitted selects all ordinary workflows. Protected deployment workflows are excluded
 server-side; this command does not issue release authorizations
-(`oak ci deploy` does).
+(`oak ci publish` does).
 
 The server compares the expected head atomically with run creation. JSON reports
 `protocol`, `branch`, `commit_hash`, every `run_ids` value, and `replayed`, plus an
@@ -314,17 +315,19 @@ not blindly retried. Network errors, HTTP 408, 5xx, redirects, and malformed suc
 responses are likewise unconfirmed. Diagnostics never echo response bodies or
 redirect targets because those can contain credentials or private logs.
 
-## oak ci deploy — protected-environment releases
+## oak ci publish — publishing to a channel
 
 ```bash
-oak ci deploy -e ENV [--workflow NAME] [--branch BRANCH] [--yes|--dry-run] [--wait[=MIN]] [--json]
+oak ci publish -e CHANNEL [--workflow NAME] [--branch BRANCH] [--commit HASH [--pause-auto-publish]] [--yes|--dry-run] [--wait[=MIN]] [--json]
 ```
 
-A protected environment (e.g. `production`) runs its release workflow only
-through an explicit release authorization, never on a push. `oak ci deploy`
-first fetches the server's release preview — the branch head commit
+A channel (e.g. `production`; the API calls it an environment) runs its publish
+workflow only through a release authorization, never on a push. A channel can
+also auto-publish on its own, after each verified commit or on a daily timer;
+this command is for manual-publish and for rollback. `oak ci deploy` is an
+alias. `oak ci publish` first fetches the server's release preview — the branch head commit
 (`--branch`, default `main`), the workflow path and blob hash (`--workflow`,
-default: the one workflow that deploys to ENV), the event, the environment's
+default: the one workflow that publishes to CHANNEL), the event, the channel's
 policy version, its reviewers, whether a bound runner is online, and any
 `problems` — then, after confirmation, POSTs those exact values. The server
 refuses (409) if the head, workflow source, or policy moved since the

@@ -17,10 +17,10 @@ fn handwritten_top_level_help_exposes_integrity_workflows() {
         "change      capture",
         "export CAPTURE_ID --output FILE",
         "cancel RUN_ID --commit HASH",
-        "runs|status|wait|logs|trigger|rerun|cancel|approve|deploy",
+        "runs|status|wait|logs|trigger|rerun|cancel|approve|publish",
         "approve RUN_ID --commit HASH",
         "forget [DEST] [-f] | --orphaned",
-        "deploy -e ENV",
+        "publish -e CHANNEL",
         "inventory [ROOT]",
         "file        inspect --at HEAD|HASH --json PATH",
     ] {

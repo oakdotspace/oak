@@ -63,7 +63,7 @@ These are interactive without flags and will hang or fail unattended:
 | `oak clone` (picker) | `oak clone ORG/REPO` (`--json` for one acquisition receipt) |
 | `oak split` (editor) | `oak split --plan FILE` (or `-` for stdin) |
 | `oak reset` / `oak restore` (confirm) | add `-f` |
-| `oak ci deploy` (confirm) | add `--yes` (or `--dry-run` to only preview) |
+| `oak ci publish` (confirm) | add `--yes` (or `--dry-run` to only preview) |
 | first `oak push` of a new repo (org picker) | `oak push --repo ORG/REPO` |
 
 ## Scripting without parsing
