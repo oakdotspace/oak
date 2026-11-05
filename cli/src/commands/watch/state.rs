@@ -290,6 +290,15 @@ pub struct WatchState {
     pub last_push_at: Option<u64>,
     #[serde(default)]
     pub last_push_error: Option<String>,
+    /// How sharing uncommitted work went: `shared`, `unsupported` (404: the
+    /// server lacks it or its flag is off), `forbidden`, `refused`,
+    /// `waiting_for_push`, or `error`. `None` while the setting is off.
+    #[serde(default)]
+    pub working: Option<String>,
+    #[serde(default)]
+    pub working_files: Option<usize>,
+    #[serde(default)]
+    pub working_skipped: Option<usize>,
     #[serde(default)]
     pub conflict: Option<PendingConflict>,
     /// A main head whose merge the agent aborted: auto-pull waits for main

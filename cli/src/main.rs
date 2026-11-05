@@ -272,9 +272,10 @@ enum Commands {
     },
 
     /// Read or change agent-sync settings (watch.enabled, watch.auto_pull,
-    /// watch.auto_push). Precedence: env (OAK_WATCH, OAK_WATCH_AUTO_PULL,
+    /// watch.auto_push, watch.share_working). Precedence: env (OAK_WATCH, OAK_WATCH_AUTO_PULL,
     /// OAK_WATCH_AUTO_PUSH) > repo config > global ~/.oak/config.json >
-    /// your oak.space preference > default (true).
+    /// your oak.space preference > default (true; watch.share_working is off
+    /// by default, and sends uncommitted text files to the branch page).
     Config {
         #[command(subcommand)]
         action: ConfigCommands,
@@ -2801,7 +2802,7 @@ enum WatchCommands {
 enum ConfigCommands {
     /// Print a key's effective value (or, with --global, the global file's).
     Get {
-        /// watch.enabled, watch.auto_pull, or watch.auto_push
+        /// watch.enabled, watch.auto_pull, watch.auto_push, or watch.share_working
         key: String,
 
         /// Read ~/.oak/config.json only.
@@ -2816,7 +2817,7 @@ enum ConfigCommands {
     /// Set a key in this checkout's repo config (or, with --global, in
     /// ~/.oak/config.json).
     Set {
-        /// watch.enabled, watch.auto_pull, or watch.auto_push
+        /// watch.enabled, watch.auto_pull, watch.auto_push, or watch.share_working
         key: String,
 
         /// true/false (also on/off, yes/no, 1/0)
@@ -2833,7 +2834,7 @@ enum ConfigCommands {
 
     /// Remove a key from the repo config (or, with --global, the global file).
     Unset {
-        /// watch.enabled, watch.auto_pull, or watch.auto_push
+        /// watch.enabled, watch.auto_pull, watch.auto_push, or watch.share_working
         key: String,
 
         /// Edit ~/.oak/config.json instead of the repo config.
@@ -7150,7 +7151,7 @@ fn print_help() {
     print_cmd(
         "config",
         "get|set|unset|list [--global] [KEY [VALUE]]",
-        "Agent-sync settings (watch.enabled, watch.auto_pull, watch.auto_push)",
+        "Agent-sync settings (watch.enabled, watch.auto_pull, watch.auto_push, watch.share_working)",
         WHITE,
     );
     print_cmd(

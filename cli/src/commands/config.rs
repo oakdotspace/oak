@@ -1,16 +1,20 @@
 //! `oak config` and the agent-sync settings it manages.
 //!
-//! Three boolean keys control `oak watch` (see `commands::watch`):
+//! Four boolean keys control `oak watch` (see `commands::watch`):
 //!
 //! - `watch.enabled`   — run the watch daemon at all (`oak start`, the
 //!   SessionStart hook)
 //! - `watch.auto_pull` — merge main into the branch when it moves
 //! - `watch.auto_push` — publish every new local commit
+//! - `watch.share_working` — show uncommitted text files on the branch page.
+//!   Unlike the others this is off by default and has no oak.space preference
+//!   layer, since it sends files nobody chose to publish
 //!
 //! Each key resolves through five layers; the first that sets it wins:
 //!
 //! 1. the environment (`OAK_WATCH`, `OAK_WATCH_AUTO_PULL`,
-//!    `OAK_WATCH_AUTO_PUSH`; `1/true/yes/on` or `0/false/no/off`)
+//!    `OAK_WATCH_AUTO_PUSH`, `OAK_WATCH_SHARE_WORKING`; `1/true/yes/on` or
+//!    `0/false/no/off`)
 //! 2. the checkout's repo config (`MetadataKey::WatchConfig`)
 //! 3. the global config, `~/.oak/config.json`
 //! 4. the signed-in user's oak.space preference
@@ -37,13 +41,15 @@ pub enum ConfigKey {
     WatchEnabled,
     WatchAutoPull,
     WatchAutoPush,
+    WatchShareWorking,
 }
 
 impl ConfigKey {
-    pub const ALL: [ConfigKey; 3] = [
+    pub const ALL: [ConfigKey; 4] = [
         ConfigKey::WatchEnabled,
         ConfigKey::WatchAutoPull,
         ConfigKey::WatchAutoPush,
+        ConfigKey::WatchShareWorking,
     ];
 
     pub fn name(self) -> &'static str {
@@ -51,6 +57,7 @@ impl ConfigKey {
             ConfigKey::WatchEnabled => "watch.enabled",
             ConfigKey::WatchAutoPull => "watch.auto_pull",
             ConfigKey::WatchAutoPush => "watch.auto_push",
+            ConfigKey::WatchShareWorking => "watch.share_working",
         }
     }
 
@@ -60,6 +67,7 @@ impl ConfigKey {
             ConfigKey::WatchEnabled => "enabled",
             ConfigKey::WatchAutoPull => "auto_pull",
             ConfigKey::WatchAutoPush => "auto_push",
+            ConfigKey::WatchShareWorking => "share_working",
         }
     }
 
@@ -68,16 +76,25 @@ impl ConfigKey {
             ConfigKey::WatchEnabled => "OAK_WATCH",
             ConfigKey::WatchAutoPull => "OAK_WATCH_AUTO_PULL",
             ConfigKey::WatchAutoPush => "OAK_WATCH_AUTO_PUSH",
+            ConfigKey::WatchShareWorking => "OAK_WATCH_SHARE_WORKING",
         }
     }
 
-    /// Field of the server's `agent_sync` preference object.
-    fn server_field(self) -> &'static str {
+    /// Field of the server's `agent_sync` preference object, for keys that
+    /// have one.
+    fn server_field(self) -> Option<&'static str> {
         match self {
-            ConfigKey::WatchEnabled => "watch",
-            ConfigKey::WatchAutoPull => "auto_pull",
-            ConfigKey::WatchAutoPush => "auto_push",
+            ConfigKey::WatchEnabled => Some("watch"),
+            ConfigKey::WatchAutoPull => Some("auto_pull"),
+            ConfigKey::WatchAutoPush => Some("auto_push"),
+            ConfigKey::WatchShareWorking => None,
         }
+    }
+
+    /// The value when no layer sets the key. Sharing sends unpublished files
+    /// off the machine, so it never turns on by itself.
+    fn default_value(self) -> bool {
+        !matches!(self, ConfigKey::WatchShareWorking)
     }
 
     pub fn parse(name: &str) -> Result<Self> {
@@ -128,6 +145,7 @@ pub struct AgentSyncSettings {
     pub enabled: Setting,
     pub auto_pull: Setting,
     pub auto_push: Setting,
+    pub share_working: Setting,
 }
 
 impl AgentSyncSettings {
@@ -136,6 +154,7 @@ impl AgentSyncSettings {
             ConfigKey::WatchEnabled => self.enabled,
             ConfigKey::WatchAutoPull => self.auto_pull,
             ConfigKey::WatchAutoPush => self.auto_push,
+            ConfigKey::WatchShareWorking => self.share_working,
         }
     }
 }
@@ -166,6 +185,7 @@ impl Layers {
             enabled: self.resolve_key(ConfigKey::WatchEnabled, env_bool),
             auto_pull: self.resolve_key(ConfigKey::WatchAutoPull, env_bool),
             auto_push: self.resolve_key(ConfigKey::WatchAutoPush, env_bool),
+            share_working: self.resolve_key(ConfigKey::WatchShareWorking, env_bool),
         }
     }
 
@@ -183,7 +203,7 @@ impl Layers {
             .into_iter()
             .find_map(|(value, source)| value.map(|value| Setting { value, source }))
             .unwrap_or(Setting {
-                value: true,
+                value: key.default_value(),
                 source: Source::Default,
             })
     }
@@ -315,7 +335,7 @@ pub struct ServerPreferences {
 
 impl ServerPreferences {
     fn get(&self, key: ConfigKey) -> Option<bool> {
-        match key.server_field() {
+        match key.server_field()? {
             "watch" => self.watch,
             "auto_pull" => self.auto_pull,
             _ => self.auto_push,
@@ -687,6 +707,50 @@ mod tests {
             global,
             server,
         }
+    }
+
+    #[test]
+    fn sharing_work_needs_an_explicit_opt_in() {
+        let no_env = |_: &str| None;
+        assert_eq!(
+            Layers::default().resolve_key(ConfigKey::WatchShareWorking, no_env),
+            Setting {
+                value: false,
+                source: Source::Default
+            },
+            "the one key that isn't on by default"
+        );
+        // A server preference can't turn it on: it has no such field.
+        let server_only = layers(
+            Value::Null,
+            Value::Null,
+            Some(ServerPreferences {
+                watch: Some(true),
+                auto_pull: Some(true),
+                auto_push: Some(true),
+            }),
+        );
+        assert!(
+            !server_only
+                .resolve_key(ConfigKey::WatchShareWorking, no_env)
+                .value
+        );
+        let repo_on = layers(
+            serde_json::json!({"watch": {"share_working": true}}),
+            Value::Null,
+            None,
+        );
+        assert_eq!(
+            repo_on.resolve_key(ConfigKey::WatchShareWorking, no_env),
+            Setting {
+                value: true,
+                source: Source::Repo
+            }
+        );
+        assert_eq!(
+            ConfigKey::parse("watch.share_working").unwrap(),
+            ConfigKey::WatchShareWorking
+        );
     }
 
     #[test]

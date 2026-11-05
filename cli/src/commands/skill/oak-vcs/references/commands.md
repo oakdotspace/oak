@@ -552,6 +552,14 @@ the effective value and its source. Precedence: env (`OAK_WATCH`,
 `OAK_WATCH_AUTO_PULL`, `OAK_WATCH_AUTO_PUSH`) > repo > global > oak.space
 preference (Settings → Agent sync) > default.
 
+`watch.share_working` (env `OAK_WATCH_SHARE_WORKING`) is the exception: off by
+default and with no oak.space preference. When on, `oak watch` sends this
+checkout's uncommitted text files to the branch page within seconds, before
+any commit. It skips ignored files, binary files, files over 1 MiB and
+credential-shaped names (`.env`, `*.pem`, `id_rsa`), and clears them when the
+work is committed or watch stops. `oak watch status --json` reports `working`
+(`shared`, `waiting_for_push`, `unsupported`, `forbidden`, `refused`, `error`).
+
 ## Releases and tags
 
 A tag and a release are one object: an immutable name on a commit on

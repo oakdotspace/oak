@@ -171,6 +171,8 @@ oak config list --json            # effective watch.enabled/auto_pull/auto_push 
 
 Settings resolve env (`OAK_WATCH`, `OAK_WATCH_AUTO_PULL`, `OAK_WATCH_AUTO_PUSH`)
 > repo config > global config > your oak.space preference > default (on).
+`watch.share_working` is the exception: off by default, and when on, watch
+sends uncommitted text files to the branch page before any commit.
 Watch only runs in regular checkouts linked to a remote, never in mounts.
 
 ## git → oak translation

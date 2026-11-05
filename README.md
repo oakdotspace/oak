@@ -144,6 +144,11 @@ with `oak config set watch.enabled false` (`--global` for every repo,
 `OAK_WATCH=0` for one shell, or the Agent sync section of oak.space settings);
 `watch.auto_pull` and `watch.auto_push` toggle its two halves.
 
+To let people follow uncommitted work from the branch page, turn on
+`oak config set watch.share_working true`. It's off by default because watch
+then sends changed text files to the server as they're saved, before any
+commit. Ignored files, binary files and credential-shaped names stay local.
+
 ## CI and the merge gate
 
 An Oak server runs CI natively from workflow files at `.oak/workflows/*.yml`,

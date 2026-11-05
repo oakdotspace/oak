@@ -16,6 +16,7 @@ mod daemon;
 pub mod hook;
 mod sse;
 pub mod state;
+mod working;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -93,6 +94,16 @@ pub struct WatchStatusJson {
     pub last_push_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_push_error: Option<String>,
+    /// `shared`, `unsupported`, `forbidden`, `refused`, `waiting_for_push`, or
+    /// `error`. Absent while `watch.share_working` is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working: Option<String>,
+    /// Files in the last snapshot sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_files: Option<usize>,
+    /// Changed files left out of it: binary, too large, or credential-shaped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_skipped: Option<usize>,
     /// A parent-sync conflict watch produced that still awaits resolution.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict: Option<state::PendingConflict>,
@@ -146,6 +157,9 @@ fn status_report(target: &WatchTarget) -> WatchStatusJson {
         last_pushed_head: state.last_pushed_head.clone(),
         last_push_at: state.last_push_at,
         last_push_error: state.last_push_error.clone(),
+        working: state.working.clone().filter(|_| running),
+        working_files: state.working_files.filter(|_| running),
+        working_skipped: state.working_skipped.filter(|_| running),
         conflict,
         sync_in_progress,
         last_error: state.last_error.clone(),
@@ -183,6 +197,7 @@ pub fn status(path: &Path, json: bool) -> Result<()> {
         ("watch.enabled", report.settings.enabled),
         ("watch.auto_pull", report.settings.auto_pull),
         ("watch.auto_push", report.settings.auto_push),
+        ("watch.share_working", report.settings.share_working),
     ] {
         output::item(&format!(
             "{name} = {} ({})",
@@ -201,6 +216,13 @@ pub fn status(path: &Path, json: bool) -> Result<()> {
     }
     if let Some(error) = &report.last_push_error {
         output::item(&format!("last push error: {error}"));
+    }
+    if let Some(working) = &report.working {
+        output::item(&format!(
+            "uncommitted work: {working} ({} file(s) sent, {} left out)",
+            report.working_files.unwrap_or(0),
+            report.working_skipped.unwrap_or(0),
+        ));
     }
     if let Some(conflict) = &report.conflict {
         output::warning(&format!(

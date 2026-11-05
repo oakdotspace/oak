@@ -671,6 +671,41 @@ async fn falls_back_to_polling_when_events_activity_and_preferences_are_404() {
     assert_eq!(h.watch_status(&agent)["transport"], "poll");
 }
 
+/// `oak serve` has no working endpoint, like a server without the flag. The
+/// daemon degrades without touching anything else it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_work_is_off_by_default_and_degrades_on_a_404() {
+    let h = Harness::start().await;
+    h.seeded_main(&[("a.txt", "one\n")]);
+    let (agent, _branch) = h.task("agent", "Share task");
+    let _stop = StopWatch(&h, agent.clone());
+    std::fs::write(agent.join("a.txt"), "two\n").unwrap();
+
+    let status = h.watch_status(&agent);
+    assert_eq!(status["settings"]["share_working"]["value"], false);
+    assert_eq!(status["settings"]["share_working"]["source"], "default");
+    assert!(status.get("working").is_none(), "{status}");
+
+    let out = h.oak_env(&agent, &["watch", "stop", "--json"], None, &[]);
+    assert!(out.status.success());
+    let out = h.oak_env(
+        &agent,
+        &["watch", "start", "--json"],
+        None,
+        &[("OAK_WATCH_SHARE_WORKING", "1")],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wait_for("sharing to degrade", || {
+        h.watch_status(&agent)["working"] == "unsupported"
+    })
+    .await;
+    assert_eq!(h.watch_status(&agent)["running"], true);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watch_refuses_mounts_and_git_backed_repositories() {
     let h = Harness::start().await;

@@ -123,6 +123,8 @@ These are interactive without flags and will hang or fail unattended:
   overrides. Only set it for the server you intend to authenticate to.
 - `OAK_REPO` — `ORG/REPO` for `oak push --repo` (first-push linking without
   a TTY).
+- `OAK_WATCH_SHARE_WORKING` — boolean that overrides `watch.share_working`
+  (off by default; sends uncommitted text files to the branch page).
 - `OAK_WATCH`, `OAK_WATCH_AUTO_PULL`, `OAK_WATCH_AUTO_PUSH` — booleans that
   override `watch.enabled` / `watch.auto_pull` / `watch.auto_push` (see
   `oak config`); e.g. `OAK_WATCH=0` keeps `oak start` and the hooks from

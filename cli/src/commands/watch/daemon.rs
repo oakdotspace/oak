@@ -13,6 +13,11 @@
 //! - **Push** every 5s when the branch head differs from the last pushed
 //!   head.
 //! - **Heartbeat** `POST .../activity` every 60s (ttl 120s); idle on exit.
+//! - **Share** with `watch.share_working` on: scan for uncommitted text files
+//!   every 2s and `PUT .../working` when they changed, or every 60s as a
+//!   keepalive. Cleared on exit, on leaving the branch, and when the setting
+//!   goes off. A slow scan stretches its own interval, so a huge tree isn't
+//!   rescanned constantly. See [`super::working`].
 //! - **Idle exit** after 4h (`OAK_WATCH_IDLE_SECS`, 0 to disable) with neither
 //!   a hook from an agent session nor a commit, so an agent that died without
 //!   `SessionEnd` does not leave a branch syncing and Active forever. The hook
@@ -33,12 +38,22 @@ use tokio::sync::mpsc;
 
 use super::sse::{self, StreamSignal};
 use super::state::{unix_now, PendingConflict, WatchPaths, WatchState, IDLE_STOP_REASON};
+use super::working;
 use crate::commands::config::{self, AgentSyncSettings};
 
 const TICK: Duration = Duration::from_secs(1);
 const PUSH_INTERVAL: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 const HEARTBEAT_TTL_SECS: u64 = 120;
+const WORKING_INTERVAL: Duration = Duration::from_secs(2);
+/// The server drops a snapshot after 120s without a resend.
+const WORKING_KEEPALIVE: Duration = Duration::from_secs(60);
+/// A scan may take at most this share of the daemon's time: `1 / N`.
+const WORKING_SCAN_SHARE: u32 = 10;
+/// Wait for `maybe_push` to publish the head a snapshot refers to.
+const WORKING_PUSH_WAIT: Duration = Duration::from_secs(5);
+/// Back off after the server refuses a snapshot's content.
+const WORKING_REFUSED_WAIT: Duration = Duration::from_secs(60);
 /// Poll cadence without the event stream (older servers, `oak serve`).
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Safety poll while the stream is connected, for missed events.
@@ -133,6 +148,7 @@ impl Backoff {
     }
 }
 
+#[derive(Clone)]
 struct Remote {
     url: String,
     owner: String,
@@ -171,9 +187,23 @@ struct Daemon {
     heartbeat_ok_once: bool,
     next_prefs: Instant,
 
+    next_working: Instant,
+    working_backoff: Backoff,
+    working_label: String,
+    /// What the server holds for this checkout, when it holds anything.
+    working_sent: Option<SentWorking>,
+
     idle_timeout: Option<Duration>,
     last_activity: u64,
     seen_head: Option<Hash>,
+}
+
+/// The snapshot the server last accepted.
+struct SentWorking {
+    branch: String,
+    head: String,
+    fingerprint: String,
+    at: Instant,
 }
 
 /// Run the daemon in this process until it exits. The caller has already
@@ -230,6 +260,10 @@ pub(crate) async fn run(work_tree: &Path, oak_dir: &Path) -> Result<()> {
         heartbeat_backoff: Backoff::new(Duration::from_secs(30)),
         heartbeat_ok_once: false,
         next_prefs: now,
+        next_working: now,
+        working_backoff: Backoff::new(Duration::from_secs(5)),
+        working_label: working::client_label(work_tree),
+        working_sent: None,
         idle_timeout: idle_timeout(),
         last_activity: unix_now(),
         seen_head,
@@ -245,6 +279,7 @@ pub(crate) async fn run(work_tree: &Path, oak_dir: &Path) -> Result<()> {
     let exit = daemon.run_loop(shutdown).await;
     log(&format!("oak watch stopping: {exit:?}"));
     daemon.stream_task.abort();
+    daemon.clear_working().await;
     if daemon.heartbeat_ok_once {
         let _ = send_activity(&daemon.client, &daemon.remote, &daemon.branch, "idle").await;
     }
@@ -277,6 +312,9 @@ pub(crate) async fn run(work_tree: &Path, oak_dir: &Path) -> Result<()> {
 fn reset_branch_state(state: &mut WatchState) {
     state.last_pushed_head = None;
     state.last_push_error = None;
+    state.working = None;
+    state.working_files = None;
+    state.working_skipped = None;
     state.conflict = None;
     state.skip_main_head = None;
     state.last_pull_result = None;
@@ -402,6 +440,10 @@ impl Daemon {
                 self.heartbeat().await;
                 self.save();
             }
+            if Instant::now() >= self.next_working {
+                self.maybe_share_working().await;
+                self.save();
+            }
         }
     }
 
@@ -460,14 +502,17 @@ impl Daemon {
                 let old = std::mem::replace(&mut self.branch, branch);
                 if self.heartbeat_ok_once {
                     let client = self.client.clone();
-                    let remote = Remote {
-                        url: self.remote.url.clone(),
-                        owner: self.remote.owner.clone(),
-                        name: self.remote.name.clone(),
-                        api_key: self.remote.api_key.clone(),
-                    };
+                    let remote = self.remote.clone();
                     tokio::spawn(async move {
                         let _ = send_activity(&client, &remote, &old, "idle").await;
+                    });
+                }
+                if let Some(sent) = self.working_sent.take() {
+                    let client = self.client.clone();
+                    let remote = self.remote.clone();
+                    let label = self.working_label.clone();
+                    tokio::spawn(async move {
+                        let _ = clear_snapshot(&client, &remote, &sent, &label).await;
                     });
                 }
                 reset_branch_state(&mut self.state);
@@ -481,6 +526,7 @@ impl Daemon {
                 self.check_requested = true;
                 self.next_push = Instant::now();
                 self.next_heartbeat = Instant::now();
+                self.next_working = Instant::now();
             }
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -876,6 +922,133 @@ impl Daemon {
         }
     }
 
+    /// Send the checkout's uncommitted text files if they changed. Everything
+    /// here is best effort: a failure only leaves the branch page behind.
+    async fn maybe_share_working(&mut self) {
+        self.next_working = Instant::now() + WORKING_INTERVAL;
+        if !self.settings.share_working.value {
+            self.clear_working().await;
+            self.state.working = None;
+            self.state.working_files = None;
+            self.state.working_skipped = None;
+            return;
+        }
+        // Mid-commit or mid-merge the tree is about to change anyway.
+        if self.operation_in_progress() || self.workdir_locked() {
+            return;
+        }
+
+        let started = Instant::now();
+        let (oak_dir, work_tree) = (self.oak_dir.clone(), self.work_tree.clone());
+        let scanned =
+            tokio::task::spawn_blocking(move || working::scan(&oak_dir, &work_tree)).await;
+        let spent = started.elapsed();
+        let (head, snapshot) = match scanned {
+            Ok(Ok(Some((head, snapshot)))) => (head.to_string(), snapshot),
+            Ok(Ok(None)) => return,
+            Ok(Err(error)) => {
+                log(&format!("could not scan the working tree: {error}"));
+                self.next_working = Instant::now() + self.working_backoff.fail();
+                return;
+            }
+            Err(error) => {
+                log(&format!("working tree scan failed: {error}"));
+                self.next_working = Instant::now() + self.working_backoff.fail();
+                return;
+            }
+        };
+        self.next_working = Instant::now() + WORKING_INTERVAL.max(spent * WORKING_SCAN_SHARE);
+        self.state.working_skipped = Some(snapshot.skipped);
+
+        if snapshot.files.is_empty() {
+            self.clear_working().await;
+            self.state.working = Some("shared".to_string());
+            self.state.working_files = Some(0);
+            return;
+        }
+        let fingerprint = snapshot.fingerprint(&head);
+        if self.working_sent.as_ref().is_some_and(|sent| {
+            sent.fingerprint == fingerprint && sent.at.elapsed() < WORKING_KEEPALIVE
+        }) {
+            return;
+        }
+
+        let sent = working::put_working(
+            &self.client,
+            &self.remote.url,
+            &self.remote.repo_path(),
+            &self.branch,
+            self.remote.api_key.as_deref(),
+            &head,
+            &self.working_label,
+            &snapshot.files,
+        )
+        .await;
+        match sent {
+            Ok(status) if status.is_success() => {
+                self.working_backoff.reset();
+                self.state.working = Some("shared".to_string());
+                self.state.working_files = Some(snapshot.files.len());
+                self.working_sent = Some(SentWorking {
+                    branch: self.branch.clone(),
+                    head,
+                    fingerprint,
+                    at: Instant::now(),
+                });
+            }
+            // The head isn't on the server yet; `maybe_push` will get it there.
+            Ok(status) if status == reqwest::StatusCode::CONFLICT => {
+                self.state.working = Some("waiting_for_push".to_string());
+                self.next_working = Instant::now() + WORKING_PUSH_WAIT;
+            }
+            Ok(status) if matches!(status.as_u16(), 401 | 403 | 404) => {
+                self.state.working = Some(
+                    if status.as_u16() == 404 {
+                        "unsupported"
+                    } else {
+                        "forbidden"
+                    }
+                    .to_string(),
+                );
+                self.next_working = Instant::now() + UNSUPPORTED_RETRY;
+            }
+            Ok(status) if matches!(status.as_u16(), 413 | 422) => {
+                log(&format!("server refused the working snapshot: {status}"));
+                self.state.working = Some("refused".to_string());
+                self.next_working = Instant::now() + WORKING_REFUSED_WAIT;
+            }
+            Ok(status) => {
+                self.state.working = Some("error".to_string());
+                let wait = self.working_backoff.fail();
+                log(&format!(
+                    "sharing work failed ({status}); retrying in {wait:?}"
+                ));
+                self.next_working = Instant::now() + wait;
+            }
+            Err(error) => {
+                self.state.working = Some("error".to_string());
+                let wait = self.working_backoff.fail();
+                log(&format!(
+                    "sharing work failed ({error}); retrying in {wait:?}"
+                ));
+                self.next_working = Instant::now() + wait;
+            }
+        }
+    }
+
+    /// Clear what the server holds. It goes under the head that was shared,
+    /// because after a commit the new head may not be pushed yet, and the
+    /// server refuses a head it doesn't have.
+    async fn clear_working(&mut self) {
+        let Some(sent) = self.working_sent.take() else {
+            return;
+        };
+        let cleared = clear_snapshot(&self.client, &self.remote, &sent, &self.working_label).await;
+        if !cleared.is_ok_and(|status| status.is_success()) {
+            log("could not clear the shared work; the server will expire it");
+        }
+    }
+
     async fn heartbeat(&mut self) {
         match send_activity(&self.client, &self.remote, &self.branch, "active").await {
             Ok(status) if status.is_success() => {
@@ -988,6 +1161,25 @@ fn source_tag(source: config::Source) -> &'static str {
 }
 
 /// `POST /api/{owner}/{name}/branches/{branch}/activity`.
+async fn clear_snapshot(
+    client: &reqwest::Client,
+    remote: &Remote,
+    sent: &SentWorking,
+    label: &str,
+) -> std::result::Result<reqwest::StatusCode, reqwest::Error> {
+    working::put_working(
+        client,
+        &remote.url,
+        &remote.repo_path(),
+        &sent.branch,
+        remote.api_key.as_deref(),
+        &sent.head,
+        label,
+        &[],
+    )
+    .await
+}
+
 async fn send_activity(
     client: &reqwest::Client,
     remote: &Remote,

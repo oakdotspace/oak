@@ -332,6 +332,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_WATCH_SHARE_WORKING",
+        category: "agent_sync",
+        policy: ValuePolicy::Shown,
+        description: "Boolean: overrides watch.share_working (oak watch sends uncommitted text files to the branch page; off by default).",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_WATCH_POLL_SECS",
         category: "agent_sync",
         policy: ValuePolicy::Shown,
@@ -649,13 +656,15 @@ pub fn run(cwd: &std::path::Path, json: bool) -> Result<()> {
     }
     let sync = &report.agent_sync.settings;
     crate::output::print_line(&format!(
-        "oak watch: enabled={} ({}), auto_pull={} ({}), auto_push={} ({}){}",
+        "oak watch: enabled={} ({}), auto_pull={} ({}), auto_push={} ({}), share_working={} ({}){}",
         sync.enabled.value,
         sync.enabled.source.describe(),
         sync.auto_pull.value,
         sync.auto_pull.source.describe(),
         sync.auto_push.value,
         sync.auto_push.source.describe(),
+        sync.share_working.value,
+        sync.share_working.source.describe(),
         match report.agent_sync.running {
             Some(true) => "; running for this checkout",
             Some(false) => "; not running for this checkout",

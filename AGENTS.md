@@ -42,6 +42,7 @@ oak pull --branch-only # refresh only this branch + description; skips parent sy
 oak start "task summary"           # start every task here: branch from main, described, pushed, `oak watch` running
 oak watch status --json            # live-sync daemon: merges main in, pushes commits, reports conflicts via hooks
 oak config set watch.enabled false # turn watch off here (--global: ~/.oak/config.json; env OAK_WATCH=0)
+oak config set watch.share_working true # show uncommitted text files on the branch page (off by default)
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files)
 oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files)
 oak switch -c --clean              # create a clean generated branch, discarding dirty files
