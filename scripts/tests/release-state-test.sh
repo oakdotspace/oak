@@ -718,6 +718,45 @@ expect_prune "no tags array -> refused" 1 "" 1
 printf 'not json' > "$TMP/tags.json"
 expect_prune "unparseable listing -> refused" 1 "" 1
 
+# ---------------------------------------- nightly prerelease requirements
+expect_blocker() { # NAME KEY_PRESENT OAK_BIN WANT_RC WANT_SUBSTRING
+  local out rc
+  out=$(nightly_prerelease_blocker "$2" "$3"); rc=$?
+  if [ "$rc" -eq "$4" ] && [[ "$out" == *"$5"* ]] && { [ "$4" -ne 0 ] || [ -z "$out" ]; }; then
+    ok "blocker: $1"
+  else
+    bad "blocker: $1 (rc=$rc, out='$out')"
+  fi
+}
+FAKE_OAK="$TMP/oak"
+printf '#!/bin/sh\n' > "$FAKE_OAK"
+chmod +x "$FAKE_OAK"
+expect_blocker "key and CLI -> ready" true "$FAKE_OAK" 0 ""
+expect_blocker "no key" "" "$FAKE_OAK" 1 "OAK_RELEASE_API_KEY"
+expect_blocker "no CLI, names the path" true "$TMP/absent" 1 "the oak CLI (looked for '$TMP/absent'"
+expect_blocker "neither names both" false "$TMP/absent" 1 "OAK_RELEASE_API_KEY secret and the oak CLI"
+
+# publish_nightly_release itself must fail the run, not warn and carry on: run
+# the real function with no CLI, and check it stops before touching the server.
+publish_without_cli() {
+  (
+    die() { echo "error: $*" >&2; exit 1; }
+    warn() { echo "warning: $*" >&2; }
+    oak_release() { echo "oak_release called" >&2; }
+    eval "$(sed -n '/^publish_nightly_release() {$/,/^}$/p' scripts/release-oak-ci.sh)"
+    OAK_API_KEY=key OAK_BIN="$TMP/absent" EXPECTED=()
+    publish_nightly_release 20261105.aaaaaaaa
+    echo "kept going" >&2
+  ) 2>&1
+}
+out=$(publish_without_cli); rc=$?
+if [ "$rc" -eq 1 ] && [[ "$out" == *"can't create the Oak prerelease nightly-20261105.aaaaaaaa"* ]] \
+  && [[ "$out" != *"kept going"* ]] && [[ "$out" != *"oak_release called"* ]]; then
+  ok "publish_nightly_release fails without the CLI"
+else
+  bad "publish_nightly_release without the CLI (rc=$rc): $out"
+fi
+
 echo
 echo "release-state tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -57,7 +57,11 @@ artifact attached, so the Releases page lists it. Only the newest seven stay
 `oak upgrade` doesn't read these tags, so this step can't affect clients. It
 runs after the channel has updated: if it fails the run fails, but a retry
 stops at "already serves this commit", and the next commit's nightly is the
-next prerelease. Without `OAK_RELEASE_API_KEY` the run warns and skips it.
+next prerelease. A run that builds also fails if it can't attempt this step:
+without `OAK_RELEASE_API_KEY`, or without the `oak` CLI on the runner's account
+(`OAK_BIN`), the preflight warns and publishing fails right after the channel
+updates. Fix what's missing, then deploy with `NIGHTLY_FORCE=true` to publish
+that build's prerelease.
 
 Users opt in with `oak upgrade --channel nightly`. The client fetches
 `/api/releases/nightly/<platform>/minisig`, reads the version and build from

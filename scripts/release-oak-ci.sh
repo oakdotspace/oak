@@ -380,10 +380,13 @@ preflight_nightly() {
     [ "${!flag:-false}" = "true" ] || missing="$missing $name"
   done
   [ -z "$missing" ] || die "a nightly needs these environment secrets:$missing. Add them in Settings -> Environments -> nightly, or set RELEASE_DRY_RUN=true."
-  # Not a hard requirement: the update channel works without the prerelease.
-  if [ "${HAS_OAK_RELEASE_API_KEY:-false}" != "true" ] || [ ! -x "$OAK_BIN" ]; then
-    warn "no OAK_RELEASE_API_KEY or oak CLI: this nightly updates the channel but creates no Oak prerelease."
-  fi
+  # Not checked as a hard requirement here: the update channel shouldn't stop
+  # over a prerelease, so a build still ships, and publish then fails the run.
+  # shellcheck source=scripts/release-state.sh
+  source scripts/release-state.sh
+  local blocker
+  blocker=$(nightly_prerelease_blocker "${HAS_OAK_RELEASE_API_KEY:-false}" "$OAK_BIN") \
+    || warn "missing $blocker: a nightly built by this run updates the channel, then fails because it can't create the Oak prerelease."
 
   local code
   code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$OAK_URL/api/releases/stage" -H 'Content-Type: application/json' -d '{}')
@@ -800,13 +803,11 @@ publish_nightly() {
 # commit on one day reuses the name, so a leftover draft is replaced and a
 # published one left alone. Then drop nightlies past NIGHTLY_KEEP.
 publish_nightly_release() {
-  local build="$1" tag="nightly-$1" state assets=() f name
-  if [ -z "${OAK_API_KEY:-}" ] || [ ! -x "$OAK_BIN" ]; then
-    warn "no OAK_RELEASE_API_KEY or oak CLI: skipping the Oak prerelease."
-    return 0
-  fi
+  local build="$1" tag="nightly-$1" state assets=() f name blocker
   # shellcheck source=scripts/release-state.sh
   source scripts/release-state.sh
+  blocker=$(nightly_prerelease_blocker "${OAK_API_KEY:+true}" "$OAK_BIN") \
+    || die "can't create the Oak prerelease $tag: missing $blocker. The channel already serves $build. Fix this (docs/release-on-oak-ci.md), then deploy with NIGHTLY_FORCE=true to publish it."
   for f in "${EXPECTED[@]}"; do
     [ -f "target/releases/$f" ] || die "target/releases/$f is missing; a nightly prerelease ships all ${#EXPECTED[@]} assets."
     assets+=("$f")

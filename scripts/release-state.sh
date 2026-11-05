@@ -330,6 +330,21 @@ release_tag_state() {
   esac
 }
 
+# nightly_prerelease_blocker KEY_PRESENT OAK_BIN
+#
+# What stops this run creating the nightly's Oak prerelease. KEY_PRESENT is
+# "true" when OAK_RELEASE_API_KEY has a value; OAK_BIN is the runner's `oak`.
+#   stdout  what's missing, for the caller's message (nothing when ready)
+#   return  0 ready, 1 blocked
+nightly_prerelease_blocker() {
+  local missing=""
+  [ "$1" = true ] || missing="the OAK_RELEASE_API_KEY secret"
+  [ -x "$2" ] || missing="${missing:+$missing and }the oak CLI (looked for '$2' as the runner's user)"
+  [ -n "$missing" ] || return 0
+  echo "$missing"
+  return 1
+}
+
 # nightly_tags_to_prune LIST_JSON_FILE KEEP
 #
 # Prints, one per line, the published nightly prereleases past the newest KEEP

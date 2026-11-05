@@ -26,7 +26,8 @@
 #   OAK_ADMIN_API_KEY            oak.space release staging
 #   OAK_RELEASE_API_KEY          oak.space API key with write access to
 #                                OAK_REPO: publishes the nightly prerelease.
-#                                Without it the run only updates the channel
+#                                Without it the run updates the channel,
+#                                then fails
 #   MINISIGN_SECKEY, MINISIGN_PASSWORD
 #   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_KEYCHAIN_PASSWORD
 #   MACOS_SIGN_IDENTITY          optional cross-check of the derived identity
