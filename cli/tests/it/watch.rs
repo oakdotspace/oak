@@ -513,11 +513,12 @@ async fn conflict_pauses_auto_pull_and_resolution_or_main_moving_resumes_it() {
         status["conflict"].is_null() && status["last_pushed_head"] == h.head(&agent)
     })
     .await;
-    assert!(
-        daemon_log(&agent).contains("conflict resolved; auto-pull resumed"),
-        "{}",
-        daemon_log(&agent)
-    );
+    // Status stops reporting the conflict once SYNC_HEAD is gone, and the push
+    // can land before the daemon's next check settles it, so wait for that too.
+    wait_for("the conflict to be settled", || {
+        daemon_log(&agent).contains("conflict resolved; auto-pull resumed")
+    })
+    .await;
     let remote = h.api(&format!("/api/acme/demo/branches/{branch}")).await;
     assert_eq!(remote["head"], h.head(&agent), "{remote}");
 
