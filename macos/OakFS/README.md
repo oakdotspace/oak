@@ -61,7 +61,9 @@ The app runs as a menu-bar agent (no Dock icon). `oak mount` launches it in the
 background whenever a mount comes up (set `OAK_NO_MOUNT_TRAY=1` to skip), so the
 oak icon — with a count of live mounts — shows a mount is running. Its dropdown
 lists each mount with its branch, pending work and cache size, and can open or
-unmount it; it also reports whether the OakFS extension is enabled and whether
+unmount it. **Mount Repository…** opens a window that searches your repos and
+every public repo and mounts the one you pick at `~/oaktree/<owner>/<repo>`
+(the parent folder can be changed there). The dropdown also reports whether the OakFS extension is enabled and whether
 the `com.oakvcs.mount` broker answers.
 
 Once enabled, `oak mount <org>/<repo> <dest>` works through the FSKit backend.
@@ -116,5 +118,6 @@ match the SDK you build against — check the FSKit Swift interface
 | `Extension/OakFS.entitlements` | fskit + sandbox + mach-lookup |
 | `HostApp/OakMounterApp.swift` | "Oak Mount" host app that carries the extension; setup window |
 | `HostApp/StatusMenu.swift` | menu-bar extra: live mounts (open/unmount/remount/forget), extension + broker health, cache size, open-at-login |
+| `HostApp/RepoPicker.swift` | "Mount Repository" window: searches `oak repo list --json`, starts `oak mount` |
 | `HostApp/MountMonitor.swift` | state behind the menu, read from `oak mount list --json` and health probes |
 | `project.yml` | XcodeGen spec for the app + extension |

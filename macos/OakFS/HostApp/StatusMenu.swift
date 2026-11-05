@@ -3,7 +3,8 @@
 // Makes a running `oak mount` obvious: the oak mark sits in the menu bar with
 // a count of live mounts beside it, and the dropdown lists every mount with
 // its repo, virtual branch, pending work and cache size, plus actions to open
-// or unmount it. Below that, the health of everything a mount depends on: the
+// or unmount it, and an item opens the window that starts a new mount. Below
+// that, the health of everything a mount depends on: the
 // OakFS extension, the XPC broker, and the `oak` CLI itself.
 
 import AppKit
@@ -131,6 +132,11 @@ final class WindowRouter {
         openWindow?(id: OakMounterApp.setupWindowID)
     }
 
+    func showMount() {
+        NSApp.activate()
+        openWindow?(id: OakMounterApp.mountWindowID)
+    }
+
     /// At launch: show the setup window when the extension needs enabling, or
     /// on the very first launch the user started themselves. `oak mount`
     /// launches the app with `--background`, which only gets a window when
@@ -165,7 +171,6 @@ struct StatusMenu: View {
 
         if live.isEmpty {
             Text("No active mounts")
-            Text("Run `oak mount <org>/<repo>` to start one")
         } else {
             Section("Active Mounts") {
                 ForEach(live) { MountMenu(mount: $0, monitor: monitor) }
@@ -177,6 +182,9 @@ struct StatusMenu: View {
                 ForEach(inactive) { InactiveMountMenu(mount: $0, monitor: monitor) }
             }
         }
+
+        Button("Mount Repository…") { WindowRouter.shared.showMount() }
+            .keyboardShortcut("m")
 
         if live.count > 1 {
             Button("Unmount All Clean Mounts") { Actions.unmountAllClean(monitor) }

@@ -367,6 +367,17 @@ final class MountMonitor {
         return await perform(mount, args, timeout: 180)
     }
 
+    /// `oak mount --remote <remote> <spec> <dest>` — returns once the mount is live.
+    func mount(spec: String, at dest: URL, remote: String) async -> OakCLI.Output {
+        guard let cli = await locateCLI() else {
+            return OakCLI.Output(status: -1, stdout: "", stderr: "Couldn't find the `oak` CLI.")
+        }
+        let args = ["mount", "--remote", remote, spec, dest.path]
+        let out = await Task.detached { OakCLI.run(cli, args, timeout: 180) }.value
+        await refresh()
+        return out
+    }
+
     /// `oak mount forget <dest>` — drops the registration, keeps state on disk.
     func forget(_ mount: MountEntry) async -> OakCLI.Output {
         await perform(mount, ["mount", "forget", mount.mountPoint], timeout: 30)
@@ -399,6 +410,12 @@ final class MountMonitor {
     }
 
     // MARK: Helpers
+
+    /// The CLI path, searching for it if diagnostics haven't found one yet.
+    func locateCLI() async -> URL? {
+        if cliPath == nil { cliPath = await Task.detached { OakCLI.locate() }.value }
+        return cliPath
+    }
 
     private func watchMountsRoot() {
         let fd = open(Self.mountsRoot.path, O_EVTONLY)

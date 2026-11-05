@@ -8,7 +8,7 @@
 // It also offers a one-button "enable" affordance and reports whether the
 // OakFS module is currently registered with the system. Everything else
 // (mounting, the filesystem) is driven by the `oak` CLI; this app does not need
-// to run to mount.
+// to run to mount, though RepoPicker.swift can start a mount from a window.
 //
 // It runs as a menu-bar agent (LSUIElement): the menu-bar extra in
 // StatusMenu.swift shows the live mounts and the extension's health, and
@@ -29,6 +29,7 @@ import SwiftUI
 @main
 struct OakMounterApp: App {
     static let setupWindowID = "setup"
+    static let mountWindowID = "mount"
 
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var monitor = MountMonitor.shared
@@ -43,12 +44,19 @@ struct OakMounterApp: App {
 
         Window("Oak Mount", id: Self.setupWindowID) {
             ContentView(monitor: monitor)
-                .frame(width: 480, height: 580)
+                .frame(width: 480, height: 630)
                 .preferredColorScheme(.dark)
         }
         .windowResizability(.contentSize)
         // Opened on demand by WindowRouter, never just because the app launched
         // (`oak mount` launches it in the background).
+        .defaultLaunchBehavior(.suppressed)
+
+        Window("Mount Repository", id: Self.mountWindowID) {
+            MountRepositoryView(monitor: monitor)
+                .frame(minWidth: 480, idealWidth: 560, minHeight: 420, idealHeight: 600)
+                .preferredColorScheme(.dark)
+        }
         .defaultLaunchBehavior(.suppressed)
     }
 }
@@ -73,7 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// `text-oak-ink` and inverts its hero tree to white, so this app is monochrome
 /// too. Secondary text is white dialed down in opacity, matching the page's
 /// `text-home-fg/80` · `/55`.
-private enum Theme {
+enum Theme {
     // Core — the homepage's dark-mode palette: pure-white ink on pure black.
     static let bg = Color(red: 0, green: 0, blue: 0)                 // #000000  --home-bg
     static let panel = Color(red: 0.039, green: 0.039, blue: 0.039) // #0A0A0A  card fill (≈ --hp-paper)
@@ -171,6 +179,7 @@ struct ContentView: View {
                 statusCard
                 stepsCard
                 mountsLine
+                mountButton
                 Spacer(minLength: 0)
                 footer
             }
@@ -260,6 +269,17 @@ struct ContentView: View {
             : "\(plural(live, "active mount")) — manage them from the oak icon in the menu bar.")
             .font(Theme.mono(11.5))
             .foregroundStyle(Theme.inkSoft)
+    }
+
+    private var mountButton: some View {
+        Button { WindowRouter.shared.showMount() } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "externaldrive.badge.plus")
+                Text("Mount a Repository…")
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(PrimaryButtonStyle())
     }
 
     private var footer: some View {
