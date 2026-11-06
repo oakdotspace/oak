@@ -89,8 +89,6 @@ mod review_missing_ancestry;
 mod serve_workflows;
 mod server_review_api;
 mod shallow_parent_refresh;
-mod space;
-mod space_inventory_verify;
 mod sparse;
 mod sparse_restricted;
 mod split;

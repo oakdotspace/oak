@@ -72,7 +72,7 @@ struct RepoListWireRow {
     updated_at: Option<String>,
 }
 
-/// One row of `oak repo list --json` / `oak space repos --json`.
+/// One row of `oak repo list --json`.
 #[derive(Debug, Serialize)]
 pub struct RepoListEntryJson {
     /// Null when the server did not report an owner for this row.

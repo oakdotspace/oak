@@ -112,7 +112,7 @@ fn dest_slug(dest: &Path) -> String {
 /// UI and the squash-merge message read as the task rather than an opaque id.
 ///
 /// Normally that's the mount dir's leaf (`dest_slug`), so `oak mount
-/// acme/blog ./fix-login` yields `fix-login--<id>`. But the space convention
+/// acme/blog ./fix-login` yields `fix-login--<id>`. But a common layout
 /// mounts each repo at `<task>/<repo>` (e.g. `org-home-routing/oakspace`),
 /// where the leaf is just the repo name and carries no task info — every task
 /// on the same repo would collapse to the indistinguishable `oakspace--<id>`.
@@ -1241,7 +1241,7 @@ pub async fn serve(
             // base commit until the user makes their first commit in the mount.
             // Name is `<task-slug>--<id8>` so the web UI shows something tied to
             // the task instead of the opaque mount id — the task directory in the
-            // `<task>/<repo>` space layout, or the mount dir's leaf otherwise
+            // `<task>/<repo>` layout, or the mount dir's leaf otherwise
             // (see `task_slug`). The description defaults to the slug too — that
             // becomes the squash-merge commit message if the user doesn't edit it
             // post-push.
@@ -2965,7 +2965,7 @@ pub async fn push_plan_json(dest: &Path, force: bool) -> Result<()> {
     .await
 }
 
-// Record the head we just pushed so teardown (`end`, `space clean`, the
+// Record the head we just pushed so teardown (`end`, the
 // worktree-remove hook) can tell safely-on-the-server from
 // committed-but-unpushed work. Best-effort: a failure here only makes
 // teardown more conservative.
@@ -4208,15 +4208,15 @@ mod tests {
 
     #[test]
     fn task_slug_prefers_task_dir_when_leaf_is_repo() {
-        // The space layout `<task>/<repo>`: the leaf is just the repo, so the
+        // The layout `<task>/<repo>`: the leaf is just the repo, so the
         // branch should be named after the task dir, not the repo. This is the
         // case that otherwise collapsed every task to `oakspace--<id>`.
         assert_eq!(
-            task_slug(Path::new("/space/org-home-routing/oakspace"), "oakspace"),
+            task_slug(Path::new("/work/org-home-routing/oakspace"), "oakspace"),
             "org-home-routing"
         );
         assert_eq!(
-            task_slug(Path::new("/space/bw-repo-avatars/oakspace"), "oakspace"),
+            task_slug(Path::new("/work/bw-repo-avatars/oakspace"), "oakspace"),
             "bw-repo-avatars"
         );
     }
@@ -4225,10 +4225,7 @@ mod tests {
     fn task_slug_keeps_task_named_leaf() {
         // When the leaf already names the task (e.g. `oak mount acme/blog
         // ./fix-login`), keep it — the parent is irrelevant.
-        assert_eq!(
-            task_slug(Path::new("/space/fix-login"), "blog"),
-            "fix-login"
-        );
+        assert_eq!(task_slug(Path::new("/work/fix-login"), "blog"), "fix-login");
         // A worktree-hook path like `.claude/worktrees/<name>`: leaf isn't the
         // repo, so the worktree name wins (never the `worktrees` parent).
         assert_eq!(

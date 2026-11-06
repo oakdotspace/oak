@@ -430,7 +430,7 @@ fn desc_json_missing_file_fails_nonzero_with_envelope() {
 }
 
 // ---------------------------------------------------------------------------
-// oak repo list --json / oak space repos --json (fb-165)
+// oak repo list --json (fb-165)
 // ---------------------------------------------------------------------------
 
 async fn repo_server() -> MockServer {
@@ -494,24 +494,6 @@ async fn repo_list_json_shape_filter_and_bound() {
         .as_str()
         .unwrap()
         .contains("--limit 2"));
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-#[tokio::test]
-async fn space_repos_json_shares_the_repo_list_payload() {
-    let server = repo_server().await;
-    let fixture = Fixture::new();
-    let uri = server.uri();
-    let output = tokio::task::spawn_blocking(move || {
-        fixture.run_with_key(&["space", "repos", "acme", "--json", "--remote", &uri])
-    })
-    .await
-    .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let value = json(&output);
-    assert_eq!(value["org"], "acme");
-    assert_eq!(value["count"], 2);
-    assert_eq!(value["repos"][1]["full_name"], "acme/beta");
 }
 
 #[tokio::test]

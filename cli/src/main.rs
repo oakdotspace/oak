@@ -1113,17 +1113,6 @@ enum Commands {
         remote: Option<String>,
     },
 
-    /// Manage Oak spaces: directories where an agent works across one org's
-    /// repos, mounting whichever repos a task needs. Each task is a subdirectory
-    /// holding one `oak mount` per repo it touches, each on its own virtual
-    /// branch — like git worktrees, but without a full clone behind each one
-    /// (mounts hydrate content lazily) and spanning a whole org.
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    Space {
-        #[command(subcommand)]
-        action: SpaceCommands,
-    },
-
     /// Manage the bundled agent skill: Oak ships a `SKILL.md` (plus reference
     /// files) in the open Agent Skills format that teaches coding agents like
     /// Claude Code how to drive Oak. The files are baked into this binary, so
@@ -2095,79 +2084,6 @@ enum ConflictCommands {
     },
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-#[derive(Subcommand)]
-enum SpaceCommands {
-    /// Observe local checkouts and mounts; does not certify cleanup safety.
-    Inventory {
-        root: Option<PathBuf>,
-        /// Maximum filesystem entries examined (including directories).
-        #[arg(long, default_value_t=1000, value_parser=clap::value_parser!(u32).range(1..=10000))]
-        max_entries: u32,
-        #[arg(long, default_value_t=3, value_parser=clap::value_parser!(u8).range(0..=16))]
-        max_depth: u8,
-        #[arg(long)]
-        json: bool,
-        /// Also report each checkout's working tree (clean/dirty + change
-        /// count) and unpublished commit count, observed under that
-        /// checkout's workdir lock through a read-only database; a checkout
-        /// whose lock is held is reported `unverified` with a reason. Local
-        /// evidence only: it never certifies a directory is safe to delete.
-        #[arg(long)]
-        verify_local: bool,
-        /// Also report CI state for each checkout's exact head (one bounded
-        /// recent-runs listing per repository, at most 20 repositories).
-        #[arg(long)]
-        include_ci: bool,
-    },
-    /// Scaffold a new Oak space for an org. Creates the space directory
-    /// (default `./<org>`) with an `AGENTS.md` explaining how to run tasks
-    /// across the org's repos, a `CLAUDE.md` pointer, a `.claude/settings.json`,
-    /// and a `.oak-space` marker recording the org.
-    New {
-        /// Org slug (e.g. `oak`). A legacy `org/repo` spec is accepted too —
-        /// only the org segment is used.
-        #[arg(value_name = "ORG")]
-        spec: String,
-
-        /// Directory to create the space in. Defaults to `./<org>`.
-        dest: Option<PathBuf>,
-
-        /// Remote server URL
-        #[arg(short, long)]
-        remote: Option<String>,
-    },
-
-    /// List the repos in the space's org so you can pick which to mount for a
-    /// task. With no ORG, reads the `.oak-space` marker from the current
-    /// directory (or an ancestor).
-    Repos {
-        /// Org slug to list. Defaults to the current space's org.
-        #[arg(value_name = "ORG")]
-        org: Option<String>,
-
-        /// Remote server URL
-        #[arg(short, long)]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON (same shape as `oak repo list --json`)
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Tear down finished mounts in a space — those whose working tree is
-    /// clean (committed + pushed). Dirty mounts are left alone unless
-    /// `--force` is given. Operates on the current directory by default.
-    Clean {
-        /// Space directory to clean. Defaults to the current directory.
-        dest: Option<PathBuf>,
-
-        /// Also tear down mounts with uncommitted changes, discarding them.
-        #[arg(short, long)]
-        force: bool,
-    },
-}
-
 #[derive(Subcommand)]
 enum RepoCommands {
     /// List the repositories visible to you on the remote. Without a login
@@ -2975,8 +2891,8 @@ enum MountCommands {
     },
 
     /// Claude Code `WorktreeCreate` hook: mount <spec> at the worktree path
-    /// read from the hook's stdin JSON, then print the path. Wired into an
-    /// Oak space's `.claude/settings.json`; not meant to be run by hand.
+    /// read from the hook's stdin JSON, then print the path. Wired into a
+    /// project's `.claude/settings.json`; not meant to be run by hand.
     #[command(hide = true)]
     WorktreeCreate {
         /// Remote server URL
@@ -3232,9 +3148,6 @@ fn command_outputs_structured(command: &Commands) -> bool {
         }
         | Commands::Environment { json }
         | Commands::Export { json, .. } => *json,
-        Commands::Space {
-            action: SpaceCommands::Inventory { json, .. } | SpaceCommands::Repos { json, .. },
-        } => *json,
         Commands::Status {
             json,
             compact,
@@ -3367,10 +3280,6 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         }
         | Commands::Environment { json: true }
         | Commands::Export { json: true, .. } => true,
-        Commands::Space {
-            action:
-                SpaceCommands::Inventory { json: true, .. } | SpaceCommands::Repos { json: true, .. },
-        } => true,
         Commands::Repo {
             action:
                 RepoCommands::List { json: true, .. } | RepoCommands::Visibility { json: true, .. },
@@ -6487,43 +6396,6 @@ fn main() {
             }
         })(),
 
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        Commands::Space { action } => match action {
-            SpaceCommands::Inventory {
-                root,
-                max_entries,
-                max_depth,
-                json,
-                verify_local,
-                include_ci,
-            } => rt.block_on(commands::spaces::inventory::run_with_options(
-                root.as_deref().unwrap_or(&cwd),
-                commands::spaces::inventory::InventoryOptions {
-                    max_entries,
-                    max_depth,
-                    json,
-                    verify_local,
-                    include_ci,
-                },
-            )),
-            SpaceCommands::New { spec, dest, remote } => (|| {
-                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                rt.block_on(commands::spaces::new(&spec, dest.as_deref(), &cwd, &remote))
-            })(),
-            SpaceCommands::Repos { org, remote, json } => (|| {
-                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                if json {
-                    rt.block_on(commands::spaces::repos_json(org.as_deref(), &cwd, &remote))
-                        .and_then(|listing| output::print_json(&listing))
-                } else {
-                    rt.block_on(commands::spaces::repos(org.as_deref(), &cwd, &remote))
-                }
-            })(),
-            SpaceCommands::Clean { dest, force } => {
-                commands::spaces::clean(dest.as_deref(), &cwd, force)
-            }
-        },
-
         Commands::Skill { action } => match action {
             SkillCommands::Install { global } => commands::skill::install(global, &cwd),
         },
@@ -7115,21 +6987,6 @@ fn print_help() {
             "forget [DEST] [-f] | --orphaned",
             "Drop stale mount registrations",
         );
-        print_cmd(
-            "space",
-            "new ORG [DIR]",
-            "Scaffold an agent space for an org (one task per dir)",
-            MAGENTA,
-        );
-        print_sub(
-            "repos [ORG] [--json]",
-            "List the org's repos to mount for a task",
-        );
-        print_sub(
-            "inventory [ROOT] [--max-entries N --max-depth N --verify-local --include-ci --json]",
-            "Observe local checkouts and mounts without certifying cleanup",
-        );
-        print_sub("clean [DIR] [-f]", "Tear down finished mounts in a space");
     }
 
     print_group("More", WHITE);

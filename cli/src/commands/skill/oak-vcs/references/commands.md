@@ -938,5 +938,5 @@ is live; rerun after unmounting. `oak environment --json` reports the channel
 (`background_network.update_check.channel`) and a nightly binary's
 `oak_build_channel` / `oak_build_id`.
 
-Mount and space commands: see [mounts-and-spaces.md](mounts-and-spaces.md).
+Mount commands: see [mounts.md](mounts.md).
 CI commands: see [ci-and-merging.md](ci-and-merging.md).

@@ -139,38 +139,14 @@ on. The rules:
   block until you are done (the trees are temporary) — e.g.
   `OAK_DIFF_TOOL="code --wait --diff"`.
 
-## What an Oak Space is
+## Parallel tasks with mounts
 
-An **Oak space** is a directory where an agent mounts a repo once per
-task. You create it with:
-
-```bash
-oak space new <org> [dir]   # e.g. oak space new acme
-```
-
-Inside that directory, **every task gets its own subdirectory**, and each
-repo subdirectory is a separate `oak mount` on its own virtual branch. So a
-space for the `acme` org might hold:
-
-```
-blog/                  # the space (created by `oak space new acme/blog`)
-├── AGENTS.md          # how to run tasks in this space
-├── CLAUDE.md          # one-line `@AGENTS.md` import (for Claude Code)
-├── .claude/
-│   └── settings.json  # worktree hooks → oak mount
-├── new-page/          # task 1 — a mount on branch new-page--<id>
-└── restyle/           # task 2 — a mount on branch restyle--<id>
-```
-
-### Why not just use git worktrees?
-
-Spaces fill the same role git worktrees do for parallel agent work —
-isolated, concurrent checkouts that don't step on each other — **without
-the downsides of a full clone per worktree.** Each mount is a lazy,
-content-defined view: file content hydrates on demand instead of being
-copied up front, so creating a new task directory is near-instant and
-cheap on disk, even for large or binary-heavy repos. One task = one
-mount = one virtual branch, all under a single space directory.
+An `oak mount` fills the same role a git worktree does for parallel agent
+work — an isolated, concurrent checkout on its own virtual branch — **without
+a full clone behind it.** Each mount is a lazy, content-defined view: file
+content hydrates on demand instead of being copied up front, so starting a
+task is near-instant and cheap on disk, even for large or binary-heavy repos.
+One task = one mount = one virtual branch.
 
 ### Worktree hook integration
 
@@ -184,22 +160,14 @@ an `oak mount` (on a fresh virtual branch) instead of a `git worktree`;
 on cleanup the mount is torn down only when it holds no uncommitted or
 unpushed work — in-flight work is left in place, never discarded.
 
-Note that the `.claude/settings.json` written by `oak space new` does
-**not** wire these hooks: a space spans a whole org, and the create hook
-needs a fixed `<owner>/<repo>`, which only a single-repo project can pin
-down. A space's settings ship agent permissions and a Stop hook instead;
-add the worktree hooks yourself in a repo-specific settings file if you
-want them.
-
 Other agents that support create/remove worktree hooks work the same
 way — point the "create" hook at `oak mount worktree-create <owner>/<repo>`
 (it reads the worktree path from stdin JSON and prints it back) and the
 "remove" hook at `oak mount worktree-remove`.
 
-## Working in a space
+## Working in a mount
 
-The full per-task workflow ships inside each space as `AGENTS.md`. In
-short:
+The per-task workflow, in short:
 
 ```bash
 oak mount <owner>/<repo> ./<slug>   # start a task (detached; returns once live)
@@ -218,21 +186,11 @@ after publish succeeds. It is a multi-leg saga, not a rollback-atomic
 transaction. Explicitly rejected legs can name a manual retry, but an
 unconfirmed publication has no retry command: use `oak agent state --refresh
 --json --compact` to inspect its durable local operation record before deciding
-what to do. From the space root, use
-`oak mount finish ./<slug>/<repo> --desc-file <file> --json`.
+what to do. From outside the mount, use
+`oak mount finish ./<slug> --desc-file <file> --json`.
 
-To sweep up any mounts left behind, clean every finished mount in the
-space at once:
-
-```bash
-oak space clean [dir] [--force]
-```
-
-`oak space clean` tears down mounts whose working tree is clean (already
-committed and pushed/merged). Mounts with in-flight work — uncommitted changes,
-commits not yet pushed, or retained publication records — are skipped so it is
-never lost; `--force` discards and removes those too. Use `oak mount list` to see
-active mounts and their virtual branches.
+Use `oak mount list` to see active mounts and their virtual branches, and
+`oak mount end <dir>` to tear one down.
 
 ## Working on the Oak source in this repo
 
@@ -243,11 +201,7 @@ This repository *is* the Oak CLI. When changing it:
   `/Users/mrmrs/o/benchmarks`, or `/Users/mrmrs/o/oakspace`. Work in an
   isolated `worker-mrmrs-*` checkout and report the full worker path with
   every branch, commit, and validation result.
-- The `oak space` command lives in
-  [cli/src/commands/spaces/](cli/src/commands/spaces/); its templates
-  (`AGENTS.md.tmpl`, `settings.json.tmpl`) are `include_str!`'d into the
-  binary, so editing a template changes what `oak space new` writes.
-- Likewise the `oak-vcs` agent skill (what `oak skill install` writes into
+- The `oak-vcs` agent skill (what `oak skill install` writes into
   `.claude/skills/`) is canonical in
   [cli/src/commands/skill/oak-vcs/](cli/src/commands/skill/oak-vcs/) and
   `include_str!`'d into the binary — keep it in sync when CLI flags or

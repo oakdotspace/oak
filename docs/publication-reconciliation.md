@@ -110,7 +110,7 @@ oak agent publication forget OPERATION_ID --acknowledge-unknown --json
 
 This command performs no network request, never runs automatically, requires a
 canonical UUID, and refuses a record still owned by a live process. Non-force
-mount teardown and `oak space clean` preserve mounts with retained publication
+mount teardown preserves mounts with retained publication
 evidence. Force teardown remains the explicit destructive override.
 
 ## Evidence limits

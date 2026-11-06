@@ -53,7 +53,7 @@ fn sanitize_component(s: &str) -> String {
 
 /// Directory holding the shared cache for one repo. Lives next to the
 /// per-mount state dirs (whose names are uuids, so `repo-cache` can't
-/// collide) and is never touched by `oak mount end` / `oak space clean`.
+/// collide) and is never touched by `oak mount end`.
 pub fn repo_cache_dir(remote_url: &str, owner: &str, repo: &str) -> Result<PathBuf> {
     Ok(state::mounts_root()?
         .join("repo-cache")

@@ -79,30 +79,6 @@ impl WorkdirLock {
         }
     }
 
-    /// Take the lock only if it is free right now, for read-only inspection of
-    /// a checkout this process does not own (`oak space inventory
-    /// --verify-local`). Unlike [`WorkdirLock::acquire`] it never creates the
-    /// `.oak` directory and never reaps another process's lock file, even one
-    /// whose owner looks dead: an inspector must not repair or steal state.
-    pub fn try_acquire_for_inspection(oak_dir: &Path) -> Result<Self> {
-        let lock_path = oak_dir.join("wdlock");
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                if let Err(e) = write!(file, "{}", std::process::id()) {
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(OakError::Io(e));
-                }
-                Ok(WorkdirLock { lock_path })
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(OakError::RepoLocked),
-            Err(e) => Err(OakError::Io(e)),
-        }
-    }
-
     /// Acquire an exclusive lock, waiting briefly if another live process owns
     /// it. This keeps short concurrent write operations from forcing callers
     /// into expensive process-level retry loops.

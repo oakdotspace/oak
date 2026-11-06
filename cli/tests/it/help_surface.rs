@@ -21,7 +21,6 @@ fn handwritten_top_level_help_exposes_integrity_workflows() {
         "approve RUN_ID --commit HASH",
         "forget [DEST] [-f] | --orphaned",
         "publish -e CHANNEL",
-        "inventory [ROOT]",
         "file        inspect --at HEAD|HASH --json PATH",
     ] {
         assert!(help.contains(expected), "missing {expected:?} in:\n{help}");

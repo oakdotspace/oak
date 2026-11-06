@@ -187,20 +187,6 @@ impl ScanPolicy {
         }
     }
 
-    /// Status semantics without any database write: reads (but never
-    /// refreshes) the stat cache and keeps dirty bytes only in memory. Used to
-    /// inspect other checkouts through a read-only connection
-    /// (`oak space inventory --verify-local`).
-    const fn inspection() -> Self {
-        Self {
-            use_cache: true,
-            store_misses: false,
-            update_cache: false,
-            verify_stable: false,
-            retain_unstored: true,
-        }
-    }
-
     const fn fingerprint() -> Self {
         Self {
             use_cache: false,
@@ -2221,33 +2207,6 @@ fn scan_changes_vs_manifest(
         ScanPolicy::status()
     };
     scan_changes_vs_manifest_with_policy(repo, work_tree, old_manifest, policy)
-}
-
-/// The status change set computed without any database write, for a
-/// read-only connection to another checkout. Same scan, rename, sparse,
-/// restricted and known-loss rules as `oak status`; the stat cache is read
-/// but never refreshed. Returns `(changes, effective_head, branch)`.
-pub(crate) fn compute_changes_read_only(
-    repo: &dyn Repository,
-    work_tree: &Path,
-) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
-    let branch_name = repo.get_current_branch_name().ok().flatten();
-    let head = match &branch_name {
-        Some(name) => resolve_effective_head(repo, name)?,
-        None => repo.get_head()?,
-    };
-    let old_manifest = manifest_for_head_or_empty(
-        repo,
-        head.as_ref(),
-        branch_name.as_deref().unwrap_or("HEAD"),
-    )?;
-    let (changes, _) = scan_changes_vs_manifest_with_policy(
-        repo,
-        work_tree,
-        &old_manifest,
-        ScanPolicy::inspection(),
-    )?;
-    Ok((changes, head, branch_name))
 }
 
 fn scan_changes_vs_manifest_with_policy(

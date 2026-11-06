@@ -5,7 +5,7 @@
 //! Agent Skills format that Claude Code (and other skill-aware agents)
 //! auto-discover from `.claude/skills/`. The canonical copy lives in
 //! [`cli/src/commands/skill/oak-vcs/`](.) and is `include_str!`'d into the
-//! binary — the same pattern as the space templates — so an installed skill
+//! binary, so an installed skill
 //! always documents exactly the CLI version that wrote it, and re-running
 //! `oak skill install` after `oak upgrade` brings the docs along.
 //!
@@ -13,9 +13,9 @@
 //! `.claude/skills/oak-vcs/` — project-level, committed with the repo so every
 //! collaborator's agent picks it up. `--global` targets
 //! `~/.claude/skills/oak-vcs/` instead, covering every project on the machine
-//! (including mounts and spaces, whose directories are created on the fly).
+//! (including mounts, whose directories are created on the fly).
 //!
-//! Unlike the space scaffolding, installation *overwrites* stale copies: these
+//! Installation *overwrites* stale copies: these
 //! files are documentation of the CLI itself, managed by `oak`, and drifting
 //! out of date is worse than stomping local edits (which belong upstream in
 //! this directory instead). Unchanged files are left untouched so re-installs
@@ -46,8 +46,8 @@ const SKILL_FILES: &[(&str, &str)] = &[
         include_str!("oak-vcs/references/commands.md"),
     ),
     (
-        "references/mounts-and-spaces.md",
-        include_str!("oak-vcs/references/mounts-and-spaces.md"),
+        "references/mounts.md",
+        include_str!("oak-vcs/references/mounts.md"),
     ),
     (
         "references/ci-and-merging.md",

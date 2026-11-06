@@ -1206,8 +1206,8 @@ async fn unlink_remote_and_json_are_identical_before_or_after_the_subcommand() {
     assert_eq!(stdout(&before), stdout(&after));
 }
 
-/// The submit path is load-bearing: every AGENTS.md in every Oak space tells
-/// agents to run `oak feedback -m "..."`. Adding subcommands must not have
+/// The submit path is load-bearing: agent instructions tell agents to run
+/// `oak feedback -m "..."`. Adding subcommands must not have
 /// changed one byte of what that sends.
 #[tokio::test]
 async fn bare_feedback_still_submits_unchanged() {

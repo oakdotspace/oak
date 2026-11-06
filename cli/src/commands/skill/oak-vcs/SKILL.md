@@ -8,8 +8,8 @@ description: >-
   and before starting any task in one (`oak start`).
   An Oak repo has a `.oak/` directory and NO `.git` — if `.git` is missing but
   `.oak/` exists, git commands will fail or corrupt state; use `oak` instead.
-  Also use whenever the user mentions Oak, oak.space, `oak mount`, an "Oak
-  space", or a virtual branch, and when finishing/publishing agent work in
+  Also use whenever the user mentions Oak, oak.space, `oak mount`, or a
+  virtual branch, and when finishing/publishing agent work in
   such a repo.
 ---
 
@@ -49,7 +49,7 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
 7. **Worktree-style parallelism uses mounts, not clones.** `oak mount`
    presents a repo as a lazy virtual filesystem on its own virtual branch —
    near-instant to create even for huge repos. Details:
-   [references/mounts-and-spaces.md](references/mounts-and-spaces.md).
+   [references/mounts.md](references/mounts.md).
 8. **Clone proof is bounded and structural.** Clone negotiates a metadata-only
    preflight even when credentials are present, then hash-verifies transferred
    objects during pull. Budget-only exhaustion is *inconclusive* (exit `8`),
@@ -292,10 +292,10 @@ an absent requested run or a head mismatch fails closed with `6`.
 
 - [references/commands.md](references/commands.md) — full command and flag
   reference for every subcommand. Read when you need a flag not shown above.
-- [references/mounts-and-spaces.md](references/mounts-and-spaces.md) — lazy
-  virtual-filesystem mounts, Oak spaces (org-wide multi-task directories),
-  the mount finish saga, and Claude Code worktree-hook integration. Read
-  before any `oak mount` / `oak space` work or when working inside a mount.
+- [references/mounts.md](references/mounts.md) — lazy
+  virtual-filesystem mounts, the mount finish saga, and Claude Code
+  worktree-hook integration. Read before any `oak mount` work or when
+  working inside a mount.
 - [references/ci-and-merging.md](references/ci-and-merging.md) — the CI merge
   gate, `oak ci` subcommands, waiting out or bypassing the gate, and
   checkout-free branch review. Read before merging or when a merge is
