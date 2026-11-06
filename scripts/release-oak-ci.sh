@@ -32,9 +32,11 @@
 #   prepare          toolchain + targets; prints KEY=VALUE lines for $GITHUB_ENV
 #   preflight        tools, secrets, version, server capability, release mode
 #                    (state in target/release-ci/)
-#   build-macos      darwin-arm64 + darwin-x86_64, ad-hoc signed
+#   build-macos      darwin-arm64 + darwin-x86_64, ad-hoc signed, plus the
+#                    engine header and fixtures tarball
 #   build-linux      linux-x86_64 + linux-arm64 (container)
 #   build-windows    windows-x86_64 (cargo-xwin)
+#                    (each build phase builds the CLI and the engine library)
 #   sign-macos       signing keychain from the P12; Developer ID codesign
 #   build-app        provisioning profiles; signed OakMount app (xcodebuild)
 #   notarize         notarize + staple the app; OakMount.zip
@@ -106,8 +108,20 @@ PROFILE_DIRS=(
 # removes them.
 LEGACY_PROFILE_FILES=(oak-release-mount.provisionprofile oak-release-oakfsext.provisionprofile)
 
+# The editor extensions' library, header and conformance fixtures
+# (docs/engine-contract.md). They ship on the Oak release only: nothing stages
+# them on oak.space, and no client installs them, so they're outside SHA256SUMS
+# and minisign. An extension's oak-engine.lock pins each by content hash, which
+# `oak release download` verifies.
+ENGINE_ASSETS=(
+  oak-engine-darwin-arm64.dylib oak-engine-darwin-x86_64.dylib
+  oak-engine-linux-x86_64.so oak-engine-linux-arm64.so
+  oak-engine-windows-x86_64.dll
+  oak_engine.h oak-engine-fixtures.tar.gz
+)
+
 # Every asset of a stable release, and the client-installed subset that
-# SHA256SUMS covers (the sets release-staging.yml uses).
+# SHA256SUMS covers (the CLI and app sets release-staging.yml uses).
 EXPECTED=(
   oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64
   oak-windows-x86_64.exe
@@ -116,6 +130,7 @@ EXPECTED=(
   oak-windows-x86_64.exe.minisig
   OakMount.zip OakMount.zip.minisig
   SHA256SUMS
+  "${ENGINE_ASSETS[@]}"
 )
 SUMMED=(
   oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64
@@ -451,6 +466,8 @@ phase_build_linux() {
   mkdir -p target/releases
   docker cp "$cid:/src/target/releases/oak-linux-x86_64" target/releases/oak-linux-x86_64
   docker cp "$cid:/src/target/releases/oak-linux-arm64" target/releases/oak-linux-arm64
+  docker cp "$cid:/src/target/releases/oak-engine-linux-x86_64.so" target/releases/oak-engine-linux-x86_64.so
+  docker cp "$cid:/src/target/releases/oak-engine-linux-arm64.so" target/releases/oak-engine-linux-arm64.so
 }
 
 phase_build_windows() {
@@ -600,11 +617,18 @@ phase_verify() {
   file oak-linux-x86_64 | grep -q 'ELF 64-bit LSB.*x86-64' || die "oak-linux-x86_64 is not an x86-64 ELF."
   file oak-linux-arm64 | grep -q 'ELF 64-bit LSB.*ARM aarch64' || die "oak-linux-arm64 is not an aarch64 ELF."
   file oak-windows-x86_64.exe | grep -q 'PE32+ executable.*x86-64' || die "oak-windows-x86_64.exe is not an x86-64 PE."
+  [ "$(lipo -archs oak-engine-darwin-arm64.dylib)" = arm64 ] || die "oak-engine-darwin-arm64.dylib is not arm64."
+  [ "$(lipo -archs oak-engine-darwin-x86_64.dylib)" = x86_64 ] || die "oak-engine-darwin-x86_64.dylib is not x86_64."
+  file oak-engine-linux-x86_64.so | grep -q 'ELF 64-bit LSB.*x86-64' || die "oak-engine-linux-x86_64.so is not an x86-64 ELF."
+  file oak-engine-linux-arm64.so | grep -q 'ELF 64-bit LSB.*ARM aarch64' || die "oak-engine-linux-arm64.so is not an aarch64 ELF."
+  file oak-engine-windows-x86_64.dll | grep -q 'PE32+ executable.*x86-64' || die "oak-engine-windows-x86_64.dll is not an x86-64 PE."
+  grep -q 'oak_engine_call' oak_engine.h || die "oak_engine.h doesn't declare oak_engine_call."
+  tar -tzf oak-engine-fixtures.tar.gz | grep -q '^conformance/cli_parse.json$' || die "oak-engine-fixtures.tar.gz has no cli_parse.json."
   if [ ! -f "$STATE_DIR/sign_identity" ]; then
     echo "Unsigned dry run: architectures and version check out."
     return 0
   fi
-  for b in oak-darwin-arm64 oak-darwin-x86_64; do
+  for b in oak-darwin-arm64 oak-darwin-x86_64 oak-engine-darwin-arm64.dylib oak-engine-darwin-x86_64.dylib; do
     codesign --verify --strict --verbose=2 "$b"
     info="$(codesign --display --verbose=4 "$b" 2>&1)"
     grep -q '^Authority=Developer ID Application' <<<"$info" || { echo "$info"; die "$b is not Developer ID signed."; }

@@ -11,6 +11,8 @@ One run produces everything a release ships:
 | `oak-linux-x86_64`, `oak-linux-arm64` | `make build-release-linux` in a Linux container on the Mac's colima ([`scripts/release-linux.Dockerfile`](../scripts/release-linux.Dockerfile)); fuser needs a Linux host |
 | `oak-windows-x86_64.exe` | `make build-release-windows-xwin` (cargo-xwin cross-compile) |
 | `OakMount.zip` | `make macos-app`, notarized and stapled |
+| `oak-engine-<target>.{dylib,so,dll}` | The same build targets, with `-p oakvcs-engine`; the dylibs are codesigned with the CLI |
+| `oak_engine.h`, `oak-engine-fixtures.tar.gz` | `make package-release-engine`, during `build-macos` |
 | `*.minisig`, `SHA256SUMS` | `make sign-release`, checked against the CLI's `RELEASE_PUBKEY` |
 
 Publishing has the same order and checks as
@@ -21,7 +23,12 @@ staging on oak.space, byte-level verification of both channels, promotion,
 confirmation, then the release is published and its asset list finalized. The
 notes are `docs/release-X.Y.Z.md` when it exists. The release appears at
 `https://oak.space/oak/oak/releases`, and `oak release download vX.Y.Z` fetches
-its assets. The GitHub workflow stays as a fallback; don't run both for the
+its assets. The engine assets ([docs/engine-contract.md](engine-contract.md)) are
+on the Oak release only: they aren't staged on oak.space, and they're outside
+minisign and `SHA256SUMS` because extensions pin them by content hash. All of
+this lives in the Makefile and `scripts/release-oak-ci.sh`, so it needs no
+change to `release.yml` or `nightly.yml` and no re-pin. The GitHub workflow
+stays as a fallback, without these assets; don't run both for the
 same version at once. crates.io publishing
 ([`.oak/workflows/publish-crates.yml`](../.oak/workflows/publish-crates.yml))
 and the nightly channel (below) run on the same Mac.

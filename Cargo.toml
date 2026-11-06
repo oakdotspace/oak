@@ -5,11 +5,17 @@
 #                         standalone — e.g. a Unity integration depends on just
 #                         this with `default-features = false`)
 #   cli/  → oakvcs-cli   (the `oak` binary)
+#   engine/ → oakvcs-engine (the C library the editor extensions load; never
+#                         published, see docs/engine-contract.md)
 #
 # The closed-source server lives in a separate private repo (`oakspace`) and
 # consumes `oakvcs-core` from crates.io, so nothing here depends on it.
 [workspace]
-members = ["core", "cli"]
+members = ["core", "cli", "engine"]
+# A plain `cargo build` leaves the engine library out. It must build on its own
+# (`-p oakvcs-engine`): built alongside the CLI, feature unification would turn
+# oak-core's `local-repo` on for it.
+default-members = ["core", "cli"]
 resolver = "2"
 
 [workspace.package]

@@ -1,8 +1,9 @@
 # Oak CLI — build / install / release.
 #
-# Run from the workspace root. This repo is a Cargo workspace with two members:
-# `core/` (oakvcs-core) and `cli/` (oakvcs-cli, which produces the `oak`
-# binary). The CLI depends on `oak-core` via an in-workspace path, so no
+# Run from the workspace root. This repo is a Cargo workspace with three members:
+# `core/` (oakvcs-core), `cli/` (oakvcs-cli, which produces the `oak` binary) and
+# `engine/` (oakvcs-engine, the library the editor extensions load, built only
+# with an explicit `-p`; see the root Cargo.toml). The CLI depends on `oak-core` via an in-workspace path, so no
 # `[patch.crates-io]` is needed — a plain build resolves core from ./core.
 
 CARGO ?= $(shell if command -v cargo >/dev/null 2>&1; then command -v cargo; elif [ -x "$(HOME)/.cargo/bin/cargo" ]; then printf '%s\n' "$(HOME)/.cargo/bin/cargo"; else printf '%s\n' cargo; fi)
@@ -72,10 +73,15 @@ NOTARY_PROFILE ?= oak-notary
 # Release version, e.g. v0.94.0 — derived from the workspace package version.
 VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/[" ]/,"");split($$0,a,"=");print a[2];exit}' Cargo.toml)
 
+# The line-coverage floor for oakvcs-engine: docs/engine-contract.md's bar.
+ENGINE_COVERAGE_MIN ?= 90
+
 .PHONY: build install test fmt lint check ci macos-app \
+        engine-pure engine-coverage \
         release-proof test-release-scripts \
         build-release-all build-release-macos build-release-linux \
         build-release-windows build-release-windows-xwin \
+        package-release-engine \
         sign-release sign-release-macos notarize-mac \
         upload-release promote-release release-preflight-artifacts \
         release-publish release-all
@@ -133,10 +139,26 @@ check: fmt lint test
 # under nextest so each test gets its own process — the mount tests share a
 # process-global OAK_MOUNTS_ROOT env var and race under `cargo test`'s in-process
 # threads, but pass cleanly when isolated. Needs `cargo install cargo-nextest`.
-ci:
+ci: engine-pure engine-coverage
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 	$(CARGO) nextest run --workspace
+
+# oakvcs-engine links no storage, async runtime or network stack. A dependency
+# that brings one in is a contract change, not a Cargo.lock detail.
+engine-pure:
+	@tree="$$($(CARGO) tree -p oakvcs-engine -e normal --prefix none)"; \
+	if printf '%s\n' "$$tree" | grep -E '^(rusqlite|gix|tokio|reqwest|hyper|rayon|zstd) '; then \
+		echo "Error: oakvcs-engine must stay pure; the crates above must not be in its dependency tree."; \
+		exit 1; \
+	fi
+
+# The merge gate's coverage check, also in .oak/workflows/ci.yml. Counts only
+# engine/: oak-core has its own tests. Needs `cargo install cargo-llvm-cov` and
+# `rustup component add llvm-tools-preview`.
+engine-coverage:
+	$(CARGO) llvm-cov -p oakvcs-engine --summary-only --fail-under-lines $(ENGINE_COVERAGE_MIN) \
+		--ignore-filename-regex '(^|/)(core|cli)/'
 
 # Non-mutating launch/release readiness proof. This mirrors the source checks
 # and crates.io dry-run semantics in .oak/workflows/publish-crates.yml:
@@ -213,9 +235,29 @@ build-release-macos:
 	@echo "Building darwin-x86_64..."
 	$(CARGO) build --release --target x86_64-apple-darwin
 	cp target/x86_64-apple-darwin/release/oak target/releases/oak-darwin-x86_64
+	@echo "Building the engine library for both darwin arches..."
+	$(CARGO) build --release --package oakvcs-engine --target aarch64-apple-darwin
+	cp target/aarch64-apple-darwin/release/liboak_engine.dylib target/releases/oak-engine-darwin-arm64.dylib
+	install_name_tool -id @rpath/oak-engine-darwin-arm64.dylib target/releases/oak-engine-darwin-arm64.dylib
+	$(CARGO) build --release --package oakvcs-engine --target x86_64-apple-darwin
+	cp target/x86_64-apple-darwin/release/liboak_engine.dylib target/releases/oak-engine-darwin-x86_64.dylib
+	install_name_tool -id @rpath/oak-engine-darwin-x86_64.dylib target/releases/oak-engine-darwin-x86_64.dylib
+	@$(MAKE) --no-print-directory package-release-engine
 	@$(MAKE) --no-print-directory sign-release-macos
 
-# Developer ID code signing for the two darwin binaries build-release-macos
+# The engine library's platform-independent assets: the C header and a tarball
+# of the conformance fixtures each extension replays through its own binding.
+# gzip -n and the sorted name list keep the tarball's listing stable.
+package-release-engine:
+	@mkdir -p target/releases
+	cp engine/include/oak_engine.h target/releases/oak_engine.h
+	cd engine/fixtures && COPYFILE_DISABLE=1 tar -cf - $$(ls conformance/*.json | sort) \
+		| gzip -n > ../../target/releases/oak-engine-fixtures.tar.gz
+
+# Everything codesigned on darwin: the two CLI binaries and the engine library.
+DARWIN_SIGNED = oak-darwin-arm64 oak-darwin-x86_64 oak-engine-darwin-arm64.dylib oak-engine-darwin-x86_64.dylib
+
+# Developer ID code signing for the darwin artifacts build-release-macos
 # leaves in target/releases/. Its own target so a signing pass can run without
 # invoking cargo: .oak/workflows/release.yml builds first and imports the
 # certificate only afterwards, so no crate build script ever runs while the
@@ -233,7 +275,7 @@ build-release-macos:
 # shipped ad-hoc-signed binaries into a stable release run.
 sign-release-macos:
 	@[ "$$(uname -s)" = "Darwin" ] || { echo "Error: sign-release-macos must run on macOS."; exit 1; }
-	@for b in oak-darwin-arm64 oak-darwin-x86_64; do \
+	@for b in $(DARWIN_SIGNED); do \
 		[ -f "target/releases/$$b" ] || { echo "Error: target/releases/$$b is missing — run 'make build-release-macos' first."; exit 1; }; \
 	done
 	@if [ -z "$(SIGN_IDENTITY)" ]; then \
@@ -246,7 +288,7 @@ sign-release-macos:
 			echo "Derive the current one with scripts/derive-sign-identity.sh. Refusing to fall back to ad-hoc signing."; \
 			exit 1; \
 		fi; \
-		for b in oak-darwin-arm64 oak-darwin-x86_64; do \
+		for b in $(DARWIN_SIGNED); do \
 			echo "Signing $$b (Developer ID)..."; \
 			codesign --force --timestamp --options runtime --sign "$(SIGN_IDENTITY)" "target/releases/$$b" || exit 1; \
 			codesign --verify --strict --verbose=1 "target/releases/$$b" || exit 1; \
@@ -283,6 +325,11 @@ build-release-linux:
 	@echo "Building linux-arm64 (glibc $(GLIBC_VER))..."
 	ulimit -n 65536 && $(CARGO) zigbuild --release --package oakvcs-cli --target aarch64-unknown-linux-gnu.$(GLIBC_VER)
 	cp target/aarch64-unknown-linux-gnu/release/oak target/releases/oak-linux-arm64
+	@echo "Building the engine library for both linux arches (glibc $(GLIBC_VER))..."
+	ulimit -n 65536 && $(CARGO) zigbuild --release --package oakvcs-engine --target x86_64-unknown-linux-gnu.$(GLIBC_VER)
+	cp target/x86_64-unknown-linux-gnu/release/liboak_engine.so target/releases/oak-engine-linux-x86_64.so
+	ulimit -n 65536 && $(CARGO) zigbuild --release --package oakvcs-engine --target aarch64-unknown-linux-gnu.$(GLIBC_VER)
+	cp target/aarch64-unknown-linux-gnu/release/liboak_engine.so target/releases/oak-engine-linux-arm64.so
 	@echo "Verify the binaries do not hard-link libfuse:  ldd target/releases/oak-linux-x86_64 | grep -i fuse  (expect no output)"
 
 # Windows half of the release: the x86_64 windows-msvc binary. The `oak mount`
@@ -303,6 +350,8 @@ build-release-windows:
 	@rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-msvc" || { echo "Error: rust target x86_64-pc-windows-msvc not installed. Install with: rustup target add x86_64-pc-windows-msvc"; exit 1; }
 	$(CARGO) build --release --package oakvcs-cli --target x86_64-pc-windows-msvc
 	cp target/x86_64-pc-windows-msvc/release/oak.exe target/releases/oak-windows-x86_64.exe
+	$(CARGO) build --release --package oakvcs-engine --target x86_64-pc-windows-msvc
+	cp target/x86_64-pc-windows-msvc/release/oak_engine.dll target/releases/oak-engine-windows-x86_64.dll
 
 # The same windows-x86_64 binary cross-compiled from macOS (or Linux) with
 # cargo-xwin, which fetches the MSVC CRT + Windows SDK libraries (accepting
@@ -323,6 +372,8 @@ build-release-windows-xwin:
 	@mkdir -p target/releases
 	PATH="$(LLVM_BIN):$$PATH" $(CARGO_XWIN) build --release --locked --package oakvcs-cli --target x86_64-pc-windows-msvc
 	cp target/x86_64-pc-windows-msvc/release/oak.exe target/releases/oak-windows-x86_64.exe
+	PATH="$(LLVM_BIN):$$PATH" $(CARGO_XWIN) build --release --locked --package oakvcs-engine --target x86_64-pc-windows-msvc
+	cp target/x86_64-pc-windows-msvc/release/oak_engine.dll target/releases/oak-engine-windows-x86_64.dll
 
 # minisign-sign every release artifact in target/releases/ that clients verify
 # directly, writing a <artifact>.minisig sidecar next to each. Run automatically
