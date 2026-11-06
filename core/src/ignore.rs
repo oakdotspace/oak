@@ -162,6 +162,12 @@ impl IgnorePatterns {
         {
             return false;
         }
+        // A project's own: `<project>/.oak/workflows/`.
+        if let Some((_, rest)) = path_str.split_once("/.oak/") {
+            if rest == "workflows" || rest == "workflows/" || rest.starts_with("workflows/") {
+                return false;
+            }
+        }
 
         // The `.oak` directory itself must not be ignored as a *directory* so
         // the working-tree walker can descend into it and see the
@@ -229,6 +235,10 @@ mod tests {
         // and its files are not ignored — unlike the rest of `.oak/`.
         assert!(!patterns.is_ignored(Path::new(".oak/workflows"), true));
         assert!(!patterns.is_ignored(Path::new(".oak/workflows/ci.yml"), false));
+        assert!(!patterns.is_ignored(Path::new("apps/web/.oak"), true));
+        assert!(!patterns.is_ignored(Path::new("apps/web/.oak/workflows"), true));
+        assert!(!patterns.is_ignored(Path::new("apps/web/.oak/workflows/ci.yml"), false));
+        assert!(patterns.is_ignored(Path::new("apps/web/.oak/oak.db"), false));
         assert!(!patterns.is_ignored(Path::new(".oak/workflows/deploy.yaml"), false));
         // Other `.oak/` contents remain ignored.
         assert!(patterns.is_ignored(Path::new(".oak/oak.db"), false));

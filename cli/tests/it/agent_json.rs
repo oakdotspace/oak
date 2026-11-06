@@ -6200,6 +6200,25 @@ fn switch_remote_flag_behaves_like_plain_switch() {
 }
 
 #[test]
+fn a_projects_workflows_are_tracked_and_the_rest_of_its_oak_dir_is_not() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path();
+    assert!(oak(root, &["init", "."]).status.success());
+    std::fs::create_dir_all(root.join("apps/web/.oak/workflows")).unwrap();
+    std::fs::write(root.join("apps/web/.oak/workflows/ci.yml"), "x\n").unwrap();
+    std::fs::write(root.join("apps/web/.oak/oak.db"), "not tracked\n").unwrap();
+
+    let out = oak(root, &["status", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let status = stdout(&out);
+    assert!(
+        status.contains("apps/web/.oak/workflows/ci.yml"),
+        "{status}"
+    );
+    assert!(!status.contains("oak.db"), "{status}");
+}
+
+#[test]
 fn incomplete_oak_dir_guidance_is_safe_and_init_completes_it() {
     // QA F3/F4: a `.oak/` with tracked content but no oak.db must never be
     // "removed"; `oak init` completes it in place, and the message names the

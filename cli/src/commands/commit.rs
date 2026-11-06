@@ -402,6 +402,15 @@ fn scan_working_dir_inner(
             }
 
             if is_real_dir && relative_path.file_name().is_some_and(|name| name == ".oak") {
+                // Metadata too, except a project's own workflows.
+                let workflows = path.join("workflows");
+                if let Ok(md) = fs::symlink_metadata(&workflows) {
+                    if md.file_type().is_dir()
+                        && !ignore.is_ignored(&relative_path.join("workflows"), true)
+                    {
+                        subdirs.push(workflows);
+                    }
+                }
                 continue;
             }
 
