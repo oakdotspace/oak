@@ -430,6 +430,7 @@ pub mod log_remote;
 pub mod login;
 pub mod logout;
 pub mod maintenance;
+pub mod mcp;
 pub mod merge;
 pub mod merge_safety;
 pub mod merge_tree;

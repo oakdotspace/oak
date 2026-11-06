@@ -56,6 +56,7 @@ oak release create v1.2.0 dist/* --title T --notes-file F --json # tag main + at
 oak release list|view NAME [--offline] --json # tags/releases; pull syncs metadata, never asset bytes
 oak release download v1.2.0 [ASSET...] -d DIR --json # fetch assets on demand, verified by content hash
 oak auth status --json             # credential source (never the secret), identity, admin reachability
+oak mcp [--allow-write]             # MCP server over stdio: read-only tools; the flag adds commit, desc, push. Never merges or closes
 oak project list|show|which|deps|search --json # projects (OAK_PROJECT dirs) at HEAD: owners, deps, dependents
 oak project list acme --json        # the server's project index for an org's company repo (no checkout)
 oak clone acme/web                  # a project of acme's company repo: cloned as its view (dir + deps)

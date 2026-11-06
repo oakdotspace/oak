@@ -903,6 +903,16 @@ enum Commands {
         remote: Option<String>,
     },
 
+    /// Run an MCP server over stdio, so an agent's MCP client can use Oak
+    ///
+    /// Add it to a client as the command `oak mcp`, started in the repo. Tools
+    /// are read-only by default. Merging and closing are never exposed.
+    Mcp {
+        /// Also offer the tools that commit, set the description, and push
+        #[arg(long)]
+        allow_write: bool,
+    },
+
     /// Print the logged-in username for an Oak server
     Whoami {
         /// Remote server URL
@@ -3738,6 +3748,7 @@ fn main() {
         cli.command,
         Commands::Upgrade { .. }
             | Commands::Completions { .. }
+            | Commands::Mcp { .. }
             | Commands::File { .. }
             | Commands::Refs { .. }
             | Commands::Tree { .. }
@@ -5770,6 +5781,8 @@ fn main() {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
             commands::logout::run(&remote)
         })(),
+
+        Commands::Mcp { allow_write } => commands::mcp::run(allow_write),
 
         Commands::Whoami { remote } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;

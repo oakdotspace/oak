@@ -940,3 +940,10 @@ is live; rerun after unmounting. `oak environment --json` reports the channel
 
 Mount commands: see [mounts.md](mounts.md).
 CI commands: see [ci-and-merging.md](ci-and-merging.md).
+
+## MCP server
+
+`oak mcp` serves Oak's read tools over stdio to an MCP client, run from the
+repo. `oak mcp --allow-write` adds `oak_commit`, `oak_desc` and `oak_push`.
+Merging and closing are not exposed. Use the CLI when you have a shell: the
+tools wrap the same `--json` commands.

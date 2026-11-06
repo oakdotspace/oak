@@ -149,6 +149,21 @@ To let people follow uncommitted work from the branch page, turn on
 then sends changed text files to the server as they're saved, before any
 commit. Ignored files, binary files and credential-shaped names stay local.
 
+## Using Oak from an MCP client
+
+`oak mcp` is an [MCP](https://modelcontextprotocol.io) server over stdio, for
+agents that reach tools through MCP rather than a shell. Start it in the repo.
+With Claude Code:
+
+```bash
+claude mcp add oak -- oak mcp
+```
+
+The tools are read-only: status, diffs, history, branch triage and review, CI
+runs and logs, findings, and the merge queue. `oak mcp --allow-write` adds
+commit, set description, and push. Merging and closing a branch are never
+offered, so they stay a deliberate step.
+
 ## CI and the merge gate
 
 An Oak server runs CI natively from workflow files at `.oak/workflows/*.yml`,

@@ -52,6 +52,7 @@ mod integrity_clone;
 mod integrity_evidence;
 mod local_inspection;
 mod materialize;
+mod mcp;
 mod merge_json_framing;
 mod metadata_sync_outcomes;
 mod mount_core;
