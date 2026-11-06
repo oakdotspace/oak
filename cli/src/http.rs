@@ -1006,6 +1006,11 @@ mod tests {
                 for _ in 0..2 {
                     let response = super::api_client().get(&url).send().await.unwrap();
                     assert_eq!(response.status(), reqwest::StatusCode::OK);
+                    drop(response);
+                    // The connection task returns the socket to the idle pool
+                    // after `send` resolves. Without this wait, the next request
+                    // can win that race and dial a new connection.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             })
         };
