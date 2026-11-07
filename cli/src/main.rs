@@ -3050,6 +3050,34 @@ enum ViewCommands {
 
 #[derive(Subcommand)]
 enum ProjectCommands {
+    /// Bring a standalone repo into the company repo as a project, with its
+    /// history. The source is archived, and its name then leads to the
+    /// project. Org owners and admins only; with the default force policy
+    /// the start has to come from the web.
+    Import {
+        /// The repo to import, as ORG/REPO.
+        #[arg(value_name = "ORG/REPO")]
+        source: String,
+        /// Where it goes in the company repo (e.g. `apps/web`).
+        #[arg(long, value_name = "PATH")]
+        into: String,
+        /// Show what it would do. Changes nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Start it and return without following it.
+        #[arg(long)]
+        no_wait: bool,
+    },
+
+    /// Carry this checkout's work to the project its repo became: a new
+    /// checkout beside this one, with this branch's commits as one commit and
+    /// dirty files left dirty. This checkout isn't touched.
+    Adopt {
+        /// Where to put the new checkout (default: beside this one).
+        #[arg(long, value_name = "DIR")]
+        into: Option<std::path::PathBuf>,
+    },
+
     /// List every project: name, path, description (with --json: the full
     /// record per project, paged).
     List {
@@ -5327,6 +5355,24 @@ fn main() {
             use commands::project::{ProjectAction, Source};
             let mut org = org;
             let action = match action {
+                ProjectCommands::Import {
+                    source,
+                    into,
+                    dry_run,
+                    no_wait,
+                } => {
+                    return rt.block_on(commands::project_move::import(
+                        remote_arg_or_env_or_default(remote.as_deref())?,
+                        &source,
+                        &into,
+                        dry_run,
+                        !no_wait,
+                        json,
+                    ));
+                }
+                ProjectCommands::Adopt { into } => {
+                    return rt.block_on(commands::project_move::adopt(&cwd, into, json));
+                }
                 ProjectCommands::List {
                     org_name: positional,
                     fields,

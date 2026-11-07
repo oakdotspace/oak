@@ -364,9 +364,25 @@ fn walk_history_from_branch_filtered(
     walk_ancestry_filtered(repo, head, cap, keep)
 }
 
+/// The closed branch a project import keeps a repo's rewritten history on.
+const IMPORTED_HISTORY_PREFIX: &str = "imported-history-";
+
+/// A merge that brought a repo in as a project: its history continues through
+/// the merge parent, so it reads as this project's own log. An ordinary squash
+/// merge's parent is left alone: the squash is the history there.
+fn imported_history(repo: &dyn Repository, commit: &Commit) -> Result<Option<Hash>> {
+    let Some(merge_parent) = &commit.merge_parent_hash else {
+        return Ok(None);
+    };
+    Ok(repo
+        .get_commit(merge_parent)?
+        .filter(|parent| parent.branch_name.starts_with(IMPORTED_HISTORY_PREFIX))
+        .map(|parent| parent.hash))
+}
+
 /// Walk `head`'s parent chain newest-first, collecting commits `keep`
 /// accepts, until `cap` matches are found or the chain ends. Cycle-guarded
-/// via a seen set. The early exit is a contract, not an optimization:
+/// via a seen set. Imported history is walked where it landed. The early exit is a contract, not an optimization:
 /// callers pass predicates that read blobs, so "stop at the cap" is what
 /// keeps `oak log -n 1 -G pat` from diffing an entire history.
 fn walk_ancestry_filtered(
@@ -378,18 +394,24 @@ fn walk_ancestry_filtered(
     let mut commits = Vec::new();
     let mut seen: HashSet<Hash> = HashSet::new();
     let mut cur = head;
+    // Where to carry on when an imported history runs out.
+    let mut resume: Vec<Hash> = Vec::new();
     let mut stop = HistoryWalkStop::Complete;
-    while let Some(hash) = cur {
+    while let Some(hash) = cur.take().or_else(|| resume.pop()) {
         if cap.is_some_and(|cap| commits.len() >= cap) {
             stop = HistoryWalkStop::CapReached;
             break;
         }
         if !seen.insert(hash.clone()) {
-            break;
+            continue;
         }
         match repo.get_commit(&hash)? {
             Some(commit) => {
                 cur = commit.parent_hash.clone();
+                if let Some(imported) = imported_history(repo, &commit)? {
+                    resume.extend(cur.take());
+                    cur = Some(imported);
+                }
                 if keep(&commit)? {
                     commits.push(commit);
                 }

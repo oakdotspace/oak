@@ -439,6 +439,7 @@ pub mod merge_tree;
 pub mod mount;
 pub mod open;
 pub mod project;
+pub mod project_move;
 pub mod pull;
 pub mod push;
 pub mod queue;
