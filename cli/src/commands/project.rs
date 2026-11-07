@@ -1151,6 +1151,9 @@ pub struct ImpactJson {
     pub dependents_affected: Vec<DependentJson>,
     /// Projects still needing an approval, as far as the server said.
     pub missing_approvals: Vec<String>,
+    /// Projects you can't read that also still need one. They block the merge
+    /// the same, and are never named.
+    pub hidden_missing_approvals: usize,
     /// The server gates this branch on approvals. `false` also when it wasn't
     /// asked (`oak status`) or didn't answer; `caveats` says so.
     pub approvals_enforced: bool,
@@ -1237,6 +1240,7 @@ fn impact_over<'a>(index: &Index, paths: impl IntoIterator<Item = &'a str>) -> O
         touched_projects,
         dependents_affected,
         missing_approvals: Vec::new(),
+        hidden_missing_approvals: 0,
         approvals_enforced: false,
         approvals: Vec::new(),
         workflows,
@@ -1374,6 +1378,9 @@ impl ImpactJson {
             .into_iter()
             .map(|m| m.project)
             .collect();
+        // Projects this caller can't read are never named. They still block.
+        self.hidden_missing_approvals =
+            approvals["hidden_missing_approvals"].as_u64().unwrap_or(0) as usize;
         self.approvals = approvals["projects"]
             .as_array()
             .cloned()
@@ -1480,6 +1487,12 @@ fn impact_command(rt: &tokio::runtime::Runtime, work_tree: &Path, json: bool) ->
             impact.missing_approvals.join(", ")
         ));
     }
+    if impact.hidden_missing_approvals > 0 {
+        output::print_line(&format!(
+            "still needs approval: {} project(s) you can't read",
+            impact.hidden_missing_approvals
+        ));
+    }
     for c in &impact.caveats {
         output::warning(c);
     }
@@ -1564,9 +1577,11 @@ mod impact_tests {
             "enforced": true,
             "projects": [{"project": "ui", "approved": false}],
             "missing_approvals": [{"project": "ui", "path": "libs/ui", "maintainers": ["@a"]}],
+            "hidden_missing_approvals": 2,
         })));
         assert!(impact.approvals_enforced);
         assert_eq!(impact.missing_approvals, ["ui"]);
+        assert_eq!(impact.hidden_missing_approvals, 2);
         assert_eq!(impact.approvals.len(), 1);
         let unknown = impact.clone().with_approvals(None);
         assert!(unknown.caveats.iter().any(|c| c.contains("unknown")));

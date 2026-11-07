@@ -84,6 +84,10 @@ async fn send(target: &Target, req: reqwest::RequestBuilder) -> Result<Value> {
     let status = response.status();
     let body = bounded_body(response).await?;
     if !status.is_success() {
+        // The same typed refusal and exit code as `oak merge`.
+        if let Some(refused) = super::approve::merge_refusal(&target.branch, &body) {
+            return Err(refused);
+        }
         return Err(refusal(target, status, &body));
     }
     let value: Value = serde_json::from_slice(&body)
