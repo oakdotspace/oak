@@ -11,6 +11,7 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use super::merge_check::{self, MergeCheckJson, MergeCheckTarget};
 use crate::output;
 
 /// Default number of concurrent chunk uploads.
@@ -3976,6 +3977,10 @@ struct PushJson {
     current_branch_pushed_head: Option<String>,
     current_branch_push_checked: bool,
     review_url: String,
+    /// Whether the pushed branch still merges into its parent. Absent when
+    /// the branch has no merge target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge_check: Option<MergeCheckJson>,
     recommended_next_commands: Vec<String>,
 }
 
@@ -4289,6 +4294,72 @@ pub async fn run(
     Ok(())
 }
 
+/// `oak push`: [`run`], then say whether the branch just published conflicts
+/// with its parent. Background pushers keep plain [`run`]: nobody is there to
+/// act on the answer, and the check spends review quota.
+pub async fn run_with_merge_check(
+    path: &Path,
+    remote_url: Option<&str>,
+    force: bool,
+    repo_spec: Option<&str>,
+) -> Result<()> {
+    if let Some(ctx) = super::git_remote::git_backend(path) {
+        return super::git_remote::push(&ctx, remote_url, force, false);
+    }
+    let remote = resolve_push_remote(path, remote_url)?;
+    let outcome =
+        run_resolved_with_outcome(path, &remote.url, remote.persist, force, repo_spec).await?;
+    if let Some(check) = merge_check_for_outcome(path, &outcome).await {
+        check.report(&outcome.branch);
+    }
+    Ok(())
+}
+
+/// The post-push verdict for a checkout push, or `None` when there is nothing
+/// to judge.
+async fn merge_check_for_outcome(
+    path: &Path,
+    outcome: &PushCommandOutcome,
+) -> Option<MergeCheckJson> {
+    merge_check_for_head(
+        path,
+        &outcome.remote,
+        &outcome.owner,
+        &outcome.repo_name,
+        &outcome.branch,
+        outcome.current_branch_pushed_head.as_deref()?,
+    )
+    .await
+}
+
+/// The post-push verdict for `branch` at `head`, authenticated the way a push
+/// from the checkout at `path` is. Advisory: see [`super::merge_check`].
+pub(crate) async fn merge_check_for_head(
+    path: &Path,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    branch: &str,
+    head: &str,
+) -> Option<MergeCheckJson> {
+    let db_path = crate::resolve::resolve(path).ok()?.db_path().ok()?;
+    let repo = SqliteRepository::open(&db_path).ok()?;
+    let target = merge_check::merge_target(&repo, branch)?;
+    let token = super::credentials::effective_token_for_repository(remote, &repo);
+    Some(
+        merge_check::check(MergeCheckTarget {
+            remote_url: remote,
+            owner,
+            repo_name,
+            token,
+            branch,
+            target: &target,
+            head,
+        })
+        .await,
+    )
+}
+
 /// Structured wrapper over the ordinary push protocol. The protocol and
 /// old-server compatibility remain exactly those of [`run`]; this suppresses
 /// narration and emits one append-only outcome only after publication
@@ -4312,13 +4383,32 @@ pub async fn run_json(
     let result =
         run_resolved_with_outcome(path, &remote.url, remote.persist, force, repo_spec).await;
     let _narration = output::end_capture();
-    print_push_receipt(result?)
+    let outcome = result?;
+    let check = merge_check_for_outcome(path, &outcome).await;
+    print_push_receipt(outcome, check)
 }
 
 /// Emit the `oak push --json` receipt for a successful publication. Shared by
 /// the checkout path and mounts so both report the same contract.
-fn print_push_receipt(outcome: PushCommandOutcome) -> Result<()> {
+fn print_push_receipt(
+    outcome: PushCommandOutcome,
+    merge_check: Option<MergeCheckJson>,
+) -> Result<()> {
     let review_url = super::branch_web_url(&outcome.remote, &outcome.repo, &outcome.branch);
+    // Conflicts come first: CI on a branch that cannot merge is not the
+    // next thing to look at.
+    let mut recommended_next_commands = merge_check
+        .as_ref()
+        .filter(|check| check.has_conflicts())
+        .map(|check| check.recommended_next_commands.clone())
+        .unwrap_or_default();
+    recommended_next_commands.extend([
+        "oak ci status --json".to_string(),
+        format!(
+            "oak branch review {} --remote --merge-preview --json",
+            outcome.branch
+        ),
+    ]);
 
     output::print_json(&PushJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
@@ -4335,13 +4425,8 @@ fn print_push_receipt(outcome: PushCommandOutcome) -> Result<()> {
         current_branch_pushed_head: outcome.current_branch_pushed_head,
         current_branch_push_checked: true,
         review_url,
-        recommended_next_commands: vec![
-            "oak ci status --json".to_string(),
-            format!(
-                "oak branch review {} --remote --merge-preview --json",
-                outcome.branch
-            ),
-        ],
+        merge_check,
+        recommended_next_commands,
     })
 }
 
@@ -4357,6 +4442,7 @@ pub(crate) async fn push_json_for_repo(
     owner: &str,
     repo_name: &str,
     branch: &str,
+    merge_target: &str,
     api_key: Option<&str>,
 ) -> Result<Option<Hash>> {
     output::begin_capture();
@@ -4374,15 +4460,33 @@ pub(crate) async fn push_json_for_repo(
     let _narration = output::end_capture();
     let publication = result?;
     let head = publication.current_branch_pushed_head.clone();
-    print_push_receipt(PushCommandOutcome {
-        remote: remote.to_string(),
-        repo: format!("{owner}/{repo_name}"),
-        owner: owner.to_string(),
-        repo_name: repo_name.to_string(),
-        branch: branch.to_string(),
-        published: publication.published,
-        current_branch_pushed_head: head.as_ref().map(ToString::to_string),
-    })?;
+    let check = match head.as_ref() {
+        Some(head) => Some(
+            merge_check::check(MergeCheckTarget {
+                remote_url: remote,
+                owner,
+                repo_name,
+                token: api_key.map(ToString::to_string),
+                branch,
+                target: merge_target,
+                head: head.as_str(),
+            })
+            .await,
+        ),
+        None => None,
+    };
+    print_push_receipt(
+        PushCommandOutcome {
+            remote: remote.to_string(),
+            repo: format!("{owner}/{repo_name}"),
+            owner: owner.to_string(),
+            repo_name: repo_name.to_string(),
+            branch: branch.to_string(),
+            published: publication.published,
+            current_branch_pushed_head: head.as_ref().map(ToString::to_string),
+        },
+        check,
+    )?;
     Ok(head)
 }
 
@@ -4667,6 +4771,16 @@ pub(crate) async fn run_resolved(
     run_resolved_with_outcome(path, remote_url, persist_remote, force, repo_spec)
         .await
         .map(|_| ())
+}
+
+/// [`run_resolved`] plus the post-push verdict, for `oak commit --push`.
+pub(crate) async fn run_resolved_checked(
+    path: &Path,
+    remote_url: &str,
+    persist_remote: bool,
+) -> Result<Option<MergeCheckJson>> {
+    let outcome = run_resolved_with_outcome(path, remote_url, persist_remote, false, None).await?;
+    Ok(merge_check_for_outcome(path, &outcome).await)
 }
 
 async fn run_resolved_with_outcome(

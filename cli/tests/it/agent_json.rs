@@ -3065,9 +3065,15 @@ async fn commit_push_json_quiet_contacts_remote_and_reports_publish() {
     assert_eq!(json["published"], true);
     assert_eq!(json["remote_contacted"], true);
     assert_eq!(json["unpushed_commit_count"], 0);
+    let protocol_requests = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| !request.url.path().ends_with("/merge-preview"))
+        .count();
     assert_eq!(
-        server.received_requests().await.unwrap().len(),
-        3,
+        protocol_requests, 3,
         "commit --push should perform the push protocol once"
     );
 }

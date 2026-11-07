@@ -227,6 +227,30 @@ async fn get_json(target: &ReviewTarget, branch: &str, rest: &str) -> Result<Ans
     }
 }
 
+/// The raw `merge-preview` body for `branch` pinned at `head` against the live
+/// `against` head, or `None` from a server without the review API.
+pub(crate) async fn merge_verdict(
+    identity: RemoteIdentity,
+    branch: &str,
+    against: &str,
+    head: &str,
+) -> Result<Option<Value>> {
+    let target = ReviewTarget {
+        identity,
+        repo_arg: None,
+        in_checkout: true,
+    };
+    let rest = format!(
+        "branches/{}/merge-preview?against={}&branch_head={head}",
+        urlencoding::encode(branch),
+        urlencoding::encode(against),
+    );
+    Ok(match get_json(&target, branch, &rest).await? {
+        Answer::Served(body) => Some(body),
+        Answer::OlderServer => None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Wire shapes
 // ---------------------------------------------------------------------------

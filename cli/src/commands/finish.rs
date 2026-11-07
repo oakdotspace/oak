@@ -28,6 +28,9 @@ pub struct FinishJson {
     /// it. Absent when the repo has no projects.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impact: Option<super::project::ImpactJson>,
+    /// Whether the finished branch still merges into its parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_check: Option<super::merge_check::MergeCheckJson>,
 }
 
 pub async fn run(path: &Path, description: &str) -> Result<()> {
@@ -47,7 +50,11 @@ pub async fn run(path: &Path, description: &str) -> Result<()> {
         }
         return Ok(());
     }
-    run_inner(path, description).await.map(|_| ())
+    let finished = run_inner(path, description).await?;
+    if let Some(check) = &finished.merge_check {
+        check.report(&finished.branch);
+    }
+    Ok(())
 }
 
 pub async fn run_json(path: &Path, description: &str) -> Result<FinishJson> {
@@ -343,6 +350,20 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     } else {
         None
     };
+    let merge_check = match head_after.as_deref() {
+        Some(head) => {
+            crate::commands::push::merge_check_for_head(
+                &ctx.work_tree,
+                &remote_preflight.remote,
+                &remote_preflight.owner,
+                &remote_preflight.repo_name,
+                &branch_name,
+                head,
+            )
+            .await
+        }
+        None => None,
+    };
     output::success(&format!("Finished branch '{branch_name}'"));
     Ok(FinishJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
@@ -363,6 +384,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
         unpushed_before,
         unpushed_after,
         impact,
+        merge_check,
     })
 }
 

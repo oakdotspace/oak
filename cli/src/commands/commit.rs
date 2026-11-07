@@ -871,6 +871,9 @@ pub struct CommitJson {
     pub paths_sample: Vec<String>,
     pub paths_sample_omitted: usize,
     pub unpushed_commit_count: usize,
+    /// Whether the pushed branch still merges into its parent (`--push`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_check: Option<super::merge_check::MergeCheckJson>,
     pub next_commands: Vec<String>,
 }
 
@@ -886,6 +889,7 @@ struct CommitOutcome {
     head_after: Option<String>,
     changes: Vec<FileChange>,
     unpushed_commit_count: usize,
+    merge_check: Option<super::merge_check::MergeCheckJson>,
 }
 
 impl CommitOutcome {
@@ -912,11 +916,19 @@ impl CommitOutcome {
                 .len()
                 .saturating_sub(output::COMPACT_CHANGE_LIMIT),
             unpushed_commit_count: self.unpushed_commit_count,
-            next_commands: commit_next_commands(
-                self.unpushed_commit_count,
-                self.pushed,
-                self.remote_configured,
-            ),
+            merge_check: self.merge_check.clone(),
+            next_commands: self
+                .merge_check
+                .as_ref()
+                .filter(|check| check.has_conflicts())
+                .map(|check| check.recommended_next_commands.clone())
+                .unwrap_or_else(|| {
+                    commit_next_commands(
+                        self.unpushed_commit_count,
+                        self.pushed,
+                        self.remote_configured,
+                    )
+                }),
         }
     }
 }
@@ -934,6 +946,7 @@ pub(crate) fn commit_json(
     head_after: Option<String>,
     changes: &[FileChange],
     unpushed_commit_count: usize,
+    merge_check: Option<super::merge_check::MergeCheckJson>,
 ) -> CommitJson {
     CommitOutcome {
         committed,
@@ -946,6 +959,7 @@ pub(crate) fn commit_json(
         head_after,
         changes: changes.to_vec(),
         unpushed_commit_count,
+        merge_check,
     }
     .json()
 }
@@ -1091,6 +1105,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
             head_after: parent_hash.as_ref().map(|h| h.to_string()),
             changes: Vec::new(),
             unpushed_commit_count: unmerged_commit_count(repo.as_ref(), &branch_name)?,
+            merge_check: None,
         };
         finalize_commit_outcome(
             &work_tree,
@@ -1176,6 +1191,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
             head_after: parent_hash.as_ref().map(|h| h.to_string()),
             changes: Vec::new(),
             unpushed_commit_count: unmerged_commit_count(repo.as_ref(), &branch_name)?,
+            merge_check: None,
         };
         finalize_commit_outcome(
             &work_tree,
@@ -1252,6 +1268,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         head_after: Some(commit_hash.to_string()),
         changes: changes.clone(),
         unpushed_commit_count: unmerged_commit_count(repo.as_ref(), &branch_name)?,
+        merge_check: None,
     };
 
     finalize_commit_outcome(
@@ -1332,47 +1349,56 @@ fn finalize_commit_outcome(
 
     if opts.push && outcome.unpushed_commit_count > 0 {
         outcome.remote_contacted = true;
-        if let Err(err) = push_pending_commits(work_tree, repo, opts.json || opts.quiet) {
-            let remaining = unmerged_commit_count(repo, &outcome.branch)
-                .unwrap_or(outcome.unpushed_commit_count);
-            let (message, retry_command, manual_recovery_commands) =
-                if let OakError::PublicationUnconfirmed {
-                    reconciliation_commands,
-                    ..
-                } = &err
-                {
-                    let mut commands = reconciliation_commands.clone();
-                    commands.push("oak status --json".to_string());
-                    (
-                        format!(
+        let suppress_output = opts.json || opts.quiet;
+        match push_pending_commits(work_tree, suppress_output) {
+            Ok(check) => {
+                if let (Some(check), false) = (&check, suppress_output) {
+                    check.report(&outcome.branch);
+                }
+                outcome.merge_check = check;
+            }
+            Err(err) => {
+                let remaining = unmerged_commit_count(repo, &outcome.branch)
+                    .unwrap_or(outcome.unpushed_commit_count);
+                let (message, retry_command, manual_recovery_commands) =
+                    if let OakError::PublicationUnconfirmed {
+                        reconciliation_commands,
+                        ..
+                    } = &err
+                    {
+                        let mut commands = reconciliation_commands.clone();
+                        commands.push("oak status --json".to_string());
+                        (
+                            format!(
                             "commit saved locally, but publication outcome is unconfirmed: {err}"
                         ),
-                        None,
-                        commands,
-                    )
-                } else {
-                    (
-                        format!(
+                            None,
+                            commands,
+                        )
+                    } else {
+                        (
+                            format!(
                             "commit saved locally, but push failed: {err}. Retry with `oak push`."
                         ),
-                        Some("oak push".to_string()),
-                        vec!["oak status --json".to_string(), "oak push".to_string()],
-                    )
-                };
-            return Err(OakError::CommitPhaseFailed(Box::new(CommitPhaseError {
-                phase: "push".to_string(),
-                committed: outcome.committed,
-                pushed: false,
-                published: false,
-                remote_contacted: true,
-                branch: outcome.branch.clone(),
-                head_before: outcome.head_before.clone(),
-                head_after: outcome.head_after.clone(),
-                unpushed_commit_count: remaining,
-                message,
-                retry_command,
-                manual_recovery_commands,
-            })));
+                            Some("oak push".to_string()),
+                            vec!["oak status --json".to_string(), "oak push".to_string()],
+                        )
+                    };
+                return Err(OakError::CommitPhaseFailed(Box::new(CommitPhaseError {
+                    phase: "push".to_string(),
+                    committed: outcome.committed,
+                    pushed: false,
+                    published: false,
+                    remote_contacted: true,
+                    branch: outcome.branch.clone(),
+                    head_before: outcome.head_before.clone(),
+                    head_after: outcome.head_after.clone(),
+                    unpushed_commit_count: remaining,
+                    message,
+                    retry_command,
+                    manual_recovery_commands,
+                })));
+            }
         }
         outcome.pushed = true;
         outcome.published = true;
@@ -1476,34 +1502,29 @@ fn preflight_push_after_commit(work_tree: &Path, repo: &dyn Repository) -> Resul
 
 fn push_pending_commits(
     work_tree: &Path,
-    _repo: &dyn Repository,
     suppress_output: bool,
-) -> Result<()> {
+) -> Result<Option<super::merge_check::MergeCheckJson>> {
     if let Some(ctx) = super::git_remote::git_backend(work_tree) {
-        return super::git_remote::push_after_commit(&ctx, suppress_output);
+        return super::git_remote::push_after_commit(&ctx, suppress_output).map(|()| None);
     }
     let remote = push::resolve_push_remote(work_tree, None)?;
     output::vlog(&format!("commit: --push to {}", remote.url));
     let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
     if suppress_output {
         output::begin_capture();
-        let result = rt.block_on(push::run_resolved(
+        let result = rt.block_on(push::run_resolved_checked(
             work_tree,
             &remote.url,
             remote.persist,
-            false,
-            None,
         ));
         let _captured = output::end_capture();
         result
     } else {
         output::print_line("");
-        rt.block_on(push::run_resolved(
+        rt.block_on(push::run_resolved_checked(
             work_tree,
             &remote.url,
             remote.persist,
-            false,
-            None,
         ))
     }
 }

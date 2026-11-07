@@ -1806,6 +1806,30 @@ pub struct MountFinishJson {
     /// depends on it. Absent when the repo has no projects.
     #[serde(skip_serializing_if = "Option::is_none")]
     impact: Option<super::project::ImpactJson>,
+    /// Whether the mount's branch still merges into its base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge_check: Option<super::merge_check::MergeCheckJson>,
+}
+
+/// The post-push verdict for a mount's virtual branch, judged against the
+/// branch the mount was based on.
+async fn mount_merge_check(
+    cfg: &MountConfig,
+    token: Option<String>,
+    head: Option<&str>,
+) -> Option<super::merge_check::MergeCheckJson> {
+    Some(
+        super::merge_check::check(super::merge_check::MergeCheckTarget {
+            remote_url: &cfg.remote_url,
+            owner: &cfg.owner,
+            repo_name: &cfg.repo,
+            token,
+            branch: &cfg.virtual_branch,
+            target: &cfg.base_branch,
+            head: head?,
+        })
+        .await,
+    )
 }
 
 pub(crate) fn mount_context_json(cfg: &MountConfig) -> MountContextJson {
@@ -2604,6 +2628,7 @@ pub async fn commit_with_options(
     let mut unpushed = unpushed_commits_checked(&state_dir).unwrap_or(usize::from(committed));
     let mut pushed = false;
     let mut remote_contacted = false;
+    let mut merge_check = None;
     if push_after && unpushed > 0 {
         remote_contacted = true;
         let silent = json || quiet;
@@ -2659,6 +2684,12 @@ pub async fn commit_with_options(
         }
         pushed = true;
         unpushed = 0;
+        let (cfg, _) = config_for_dest(dest)?;
+        let token = token_for_mount(&cfg, &state_dir);
+        merge_check = mount_merge_check(&cfg, token, head_after.as_deref()).await;
+        if let (Some(check), false) = (&merge_check, silent) {
+            check.report(&cfg.virtual_branch);
+        }
     }
     if json {
         output::print_json(&super::commit::commit_json(
@@ -2671,6 +2702,7 @@ pub async fn commit_with_options(
             head_after,
             &report.changes,
             unpushed,
+            merge_check,
         ))?;
     }
     Ok(())
@@ -2922,6 +2954,21 @@ pub async fn push(dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `oak push` inside a mount: [`push`], then say whether the virtual branch
+/// conflicts with its base.
+pub async fn push_with_merge_check(dest: &Path) -> Result<()> {
+    push(dest).await?;
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    let cache = SqliteRepository::open_relaxed(&cache_db_path(&state_dir))?;
+    let head = cache.get_branch_head(&cfg.virtual_branch)?;
+    let token = token_for_mount(&cfg, &state_dir);
+    let check = mount_merge_check(&cfg, token, head.as_ref().map(Hash::as_str)).await;
+    if let Some(check) = check {
+        check.report(&cfg.virtual_branch);
+    }
+    Ok(())
+}
+
 /// `oak push --json` inside a mount: publish the virtual branch and print the
 /// same receipt a checkout's `oak push --json` does.
 pub async fn push_json(dest: &Path) -> Result<()> {
@@ -2935,6 +2982,7 @@ pub async fn push_json(dest: &Path) -> Result<()> {
         &cfg.owner,
         &cfg.repo,
         &cfg.virtual_branch,
+        &cfg.base_branch,
         token.as_deref(),
     )
     .await?;
@@ -3153,7 +3201,11 @@ async fn recover_mount_push_if_remote_has_head(
 /// commit any active overlay edits, push all committed work, then end the
 /// mount without `--force`. Every failure path leaves the mount state intact.
 pub async fn finish(path: &Path, description: &str) -> Result<()> {
-    finish_inner(path, description).await.map(|_| ())
+    let finished = finish_inner(path, description).await?;
+    if let Some(check) = &finished.merge_check {
+        check.report(&finished.virtual_branch);
+    }
+    Ok(())
 }
 
 pub async fn finish_json(path: &Path, description: &str) -> Result<MountFinishJson> {
@@ -3364,6 +3416,12 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
         .map(|h| h.to_string());
     let unpushed_after = state::unpushed_commit_count(&state_dir);
     let impact = mount_impact(&cfg, &cache, &dest).await;
+    let merge_check = mount_merge_check(
+        &cfg,
+        token_for_mount(&cfg, &state_dir),
+        head_after.as_deref(),
+    )
+    .await;
     let result = MountFinishJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         repo: MountRepoJson {
@@ -3392,6 +3450,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
         unpushed_before,
         unpushed_after,
         impact,
+        merge_check,
     };
 
     end(&dest, false).map_err(|e| {

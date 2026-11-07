@@ -4853,7 +4853,7 @@ fn main() {
                 if json {
                     rt.block_on(commands::mount::push_json(&dest))
                 } else {
-                    rt.block_on(commands::mount::push(&dest))
+                    rt.block_on(commands::mount::push_with_merge_check(&dest))
                 }
             } else {
                 if json {
@@ -4864,7 +4864,7 @@ fn main() {
                         repo.as_deref(),
                     ))
                 } else {
-                    rt.block_on(commands::push::run(
+                    rt.block_on(commands::push::run_with_merge_check(
                         &cwd,
                         remote.as_deref(),
                         force,

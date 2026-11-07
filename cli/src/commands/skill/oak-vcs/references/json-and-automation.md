@@ -98,6 +98,12 @@ These are interactive without flags and will hang or fail unattended:
   admit within the bounded wait is exit 6, code `integrity_admission_busy`.
 - `oak status --porcelain` (alias `-s`) — stable compact changed-path rows.
 - `oak commit --json --quiet` — machine-readable checkpoint, silent no-op.
+- After a publish, `oak push`, `oak commit --push`, `oak finish` and their
+  mount forms ask the server whether the branch still merges into its parent.
+  Receipts carry `merge_check.status`: `clean`, `conflicts` (with
+  `conflict_files` and `recommended_next_commands`) or `unknown` (with
+  `reason`). Human output warns on stderr. The check is advisory: conflicts
+  do not change the exit code, because the push itself succeeded.
 - `oak push --json` — machine-readable publication receipt; the next offline
   `oak agent state --json` uses its repository-bound local pushed-head receipt.
   `--refresh` remains authoritative and durably replaces contradicted receipt

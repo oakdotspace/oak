@@ -432,6 +432,7 @@ pub mod logout;
 pub mod maintenance;
 pub mod mcp;
 pub mod merge;
+pub mod merge_check;
 pub mod merge_safety;
 pub mod merge_tree;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

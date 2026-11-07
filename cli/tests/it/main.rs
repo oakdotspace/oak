@@ -66,6 +66,7 @@ mod pull_local_commit_preservation;
 mod pull_receipts;
 mod pull_tree_diff;
 mod push;
+mod push_merge_check;
 mod qa1_head_only_merge_base;
 mod qa_l1_findings;
 mod qa_l1_round2;

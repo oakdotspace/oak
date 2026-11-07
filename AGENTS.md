@@ -33,7 +33,7 @@ oak change capture --json [paths...] # store immutable local change objects with
 oak log             # show commit history
 oak log --remote --json -n 20 # remote main first-parent history (verified; merge_source_branch, feedback_refs; --from continues)
 oak push            # publish the current branch to the remote
-oak push --json     # publish and return the exact branch/head receipt
+oak push --json     # publish and return the exact branch/head receipt; merge_check reports conflicts with main
 oak push --plan --json # read-only: outgoing commits/edges + blobs the server already has, via push's planner
 oak pull            # bring the current branch up to date
 oak pull --json     # same, one receipt on stdout: heads, parent heads, description, convergence

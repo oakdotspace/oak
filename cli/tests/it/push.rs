@@ -8,6 +8,18 @@ use tempfile::TempDir;
 use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+/// Requests that are part of the push protocol, leaving out the advisory
+/// post-push conflict check.
+async fn protocol_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| !request.url.path().ends_with("/merge-preview"))
+        .count()
+}
+
 async fn run_linked_push_json_with_response(
     response: ResponseTemplate,
 ) -> (TempDir, std::process::Output, String, String, usize) {
@@ -69,7 +81,7 @@ async fn run_linked_push_json_with_response_and_receipt_obstruction(
     .unwrap();
     let requests = server.received_requests().await.unwrap();
     assert_eq!(
-        requests.len(),
+        protocol_requests(&server).await,
         3,
         "durability tracking must not add normal-path HTTP requests"
     );
@@ -4108,7 +4120,7 @@ async fn push_json_distinguishes_an_exact_head_noop_from_publication() {
         assert!(!stderr.contains(secret), "stderr leaked {secret}");
         assert!(!receipt.contains(secret), "receipt leaked {secret}");
     }
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(protocol_requests(&server).await, 2);
 
     server.reset().await;
     Mock::given(method("GET"))

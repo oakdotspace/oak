@@ -87,7 +87,7 @@ oak desc --file f.md --json       # receipt: local_saved + remote_synced (true/f
 oak desc --append "follow-up"      # append after a blank line; refuses (exit 5) if local desc is stale vs remote
 oak open --print                  # print the branch/repo web URL (no browser); --json adds identity
 oak push                          # publish the branch to the server
-oak push --json                   # publish with exact branch/head receipt
+oak push --json                   # publish with exact branch/head receipt; merge_check reports conflicts with main
 oak push --plan --json            # read-only preview of what push would send (no mutation)
 oak merge --wait                  # squash-merge into main once CI passes
 ```
