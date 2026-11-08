@@ -554,11 +554,193 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
     if std::io::stdout().is_terminal() {
         output::success(&format!("Created branch '{branch_name}' (parent: 'main')"));
     } else {
-        // Branches always parent onto main (the flat model), so "from 'main'"
-        // carries no information for a piped reader — drop it.
+        // `oak switch -c` always parents onto main (stacking is the separate
+        // `--stack` path), so "from 'main'" carries no information for a
+        // piped reader — drop it.
         output::print_line(&format!("Created branch '{branch_name}'"));
     }
 
+    Ok(())
+}
+
+/// Which branch `oak switch -c --stack` / `--parent` stacks onto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StackParent {
+    /// `--stack`: the current branch.
+    Current,
+    /// `--parent BRANCH`.
+    Named(String),
+}
+
+impl StackParent {
+    /// `None` means an ordinary, unstacked branch off main (including an
+    /// explicit `--parent main`).
+    pub fn from_flags(stack: bool, parent: Option<String>) -> Option<Self> {
+        match parent {
+            Some(p) if p == oak_core::DEFAULT_BRANCH => None,
+            Some(p) => Some(Self::Named(p)),
+            None if stack => Some(Self::Current),
+            None => None,
+        }
+    }
+}
+
+/// Look up a local branch row for [`oak_core::validate_stack_parent`].
+pub fn local_stack_node(repo: &dyn Repository, name: &str) -> Option<oak_core::StackNode> {
+    repo.get_branch(name)
+        .ok()
+        .flatten()
+        .map(|b| oak_core::StackNode {
+            parent_branch: b.parent_branch,
+            open: b.status == BranchStatus::Open,
+        })
+}
+
+/// The chain of parents from `branch` down to the trunk, tip first:
+/// `["b", "a", "main"]` for `main <- a <- b`. Stops at a branch that isn't
+/// known locally, and is bounded by [`oak_core::MAX_STACK_DEPTH`].
+pub fn stack_chain(repo: &dyn Repository, branch: &str) -> Vec<String> {
+    let mut chain = vec![branch.to_string()];
+    let mut next = repo
+        .get_branch(branch)
+        .ok()
+        .flatten()
+        .and_then(|b| b.parent_branch);
+    while let Some(name) = next {
+        if chain.contains(&name) || chain.len() > oak_core::MAX_STACK_DEPTH {
+            break;
+        }
+        next = if name == oak_core::DEFAULT_BRANCH {
+            None
+        } else {
+            repo.get_branch(&name)
+                .ok()
+                .flatten()
+                .and_then(|b| b.parent_branch)
+        };
+        chain.push(name);
+    }
+    chain
+}
+
+/// The stack to show for `branch`, trunk first (`["main", "a", "b"]`), or
+/// `None` when it isn't stacked (it parents straight onto main, or has no
+/// parent).
+pub fn stack_for_display(repo: &dyn Repository, branch: &str) -> Option<Vec<String>> {
+    let mut chain = stack_chain(repo, branch);
+    if chain.len() < 3 {
+        return None;
+    }
+    chain.reverse();
+    Some(chain)
+}
+
+/// Create a branch stacked on another open branch and switch to it. This is
+/// `oak switch -c [NAME] --stack` (stack on the current branch) and
+/// `oak switch -c [NAME] --parent BRANCH`.
+///
+/// The new branch starts at the parent's head and records the parent as its
+/// `parent_branch`, so `oak pull` syncs from the parent, `oak diff --branch`
+/// shows only this branch's own work, and the server restacks it onto the
+/// parent's parent once the parent lands.
+pub fn create_stacked(
+    path: &Path,
+    name: Option<&str>,
+    parent: StackParent,
+    policy: WorktreePolicy,
+) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+    let root = ctx.work_tree.clone();
+    let repo = ctx.open()?;
+    let current = repo.get_current_branch_name()?;
+
+    let parent_name = match parent {
+        StackParent::Named(name) => name,
+        StackParent::Current => match current.clone() {
+            Some(c) if c != oak_core::DEFAULT_BRANCH => c,
+            _ => {
+                return Err(OakError::InvalidArgument(
+                    "--stack stacks the new branch on the current branch, but you're not on a \
+                     feature branch; use `oak switch -c` for a branch off main"
+                        .to_string(),
+                ))
+            }
+        },
+    };
+
+    if repo.get_branch(&parent_name)?.is_none() {
+        return Err(OakError::InvalidArgument(format!(
+            "can't stack on '{parent_name}': no such local branch. Run `oak switch \
+             {parent_name}` once to fetch it, then come back and stack on it"
+        )));
+    }
+    let branch_name = match name {
+        Some(name) => {
+            super::branch::validate_branch_name(name)?;
+            if repo.get_branch(name)?.is_some() {
+                return Err(OakError::BranchAlreadyExists(name.to_string()));
+            }
+            name.to_string()
+        }
+        None => super::merge::next_open_personal_branch_name(repo.as_ref())?,
+    };
+    oak_core::validate_stack_parent(&branch_name, Some(&parent_name), |n| {
+        local_stack_node(repo.as_ref(), n)
+    })
+    .map_err(|e| OakError::InvalidArgument(format!("can't stack '{branch_name}': {e}")))?;
+
+    let stacking_on_current = current.as_deref() == Some(parent_name.as_str());
+    let parent_head = repo.get_branch_head(&parent_name)?;
+    let seed_head = if stacking_on_current {
+        // The worktree is the parent's state (plus any edits, which carry
+        // over exactly like `oak switch -c`). HEAD is the parent's head.
+        repo.get_head()?.or(parent_head)
+    } else {
+        parent_head
+    };
+    let Some(seed_head) = seed_head else {
+        return Err(OakError::InvalidArgument(format!(
+            "'{parent_name}' has no commits yet; commit on it before stacking a branch on it"
+        )));
+    };
+
+    if !stacking_on_current {
+        // Moving to another branch's snapshot: carrying dirty edits across an
+        // unrelated tree would misattribute them, so require a clean tree
+        // unless the caller asked to discard.
+        let holds = if policy == WorktreePolicy::Discard {
+            WorktreeHolds::Unknown
+        } else if worktree_is_clean_without_storing_blobs(repo.as_ref(), &root)? {
+            WorktreeHolds::after_clean_guard(repo.as_ref())?
+        } else {
+            return Err(OakError::UncommittedChanges);
+        };
+        let seed_root = root_for_head(repo.as_ref(), Some(&seed_head))?;
+        let plan = WorkingDirMove::plan(repo.as_ref(), &holds, &seed_root)?;
+        plan.require_blobs(repo.as_ref())?;
+        plan.apply(&lock, &root, repo.as_ref())?;
+    } else if policy == WorktreePolicy::Discard {
+        let seed_root = root_for_head(repo.as_ref(), Some(&seed_head))?;
+        WorkingDirMove::plan(repo.as_ref(), &WorktreeHolds::Unknown, &seed_root)?.apply(
+            &lock,
+            &root,
+            repo.as_ref(),
+        )?;
+    }
+
+    let branch = oak_core::Branch::new(branch_name.clone(), None, Some(parent_name.clone()));
+    repo.store_branch(&branch)?;
+    repo.set_branch_head(&branch_name, &seed_head)?;
+    repo.set_head(&seed_head)?;
+    repo.set_current_branch(&branch_name)?;
+
+    let mut chain = stack_chain(repo.as_ref(), &branch_name);
+    chain.reverse();
+    output::success(&format!(
+        "Created branch '{branch_name}' stacked on '{parent_name}' ({})",
+        chain.join(" <- ")
+    ));
     Ok(())
 }
 
@@ -743,7 +925,7 @@ fn prompt_create_and_switch(
     let mut options: Vec<String> = Vec::new();
     let mut kinds: Vec<ParentKind> = Vec::new();
     if let Some(ref c) = current {
-        options.push(format!("Current branch ('{c}')"));
+        options.push(format!("Stack on the current branch ('{c}')"));
         kinds.push(ParentKind::Current);
     }
     if can_fetch_main {
@@ -769,7 +951,15 @@ fn prompt_create_and_switch(
     };
 
     match kinds[idx] {
-        ParentKind::Current => super::branch::new_branch(path, name, None, None, None),
+        ParentKind::Current => match current.as_deref() {
+            Some(c) if c != oak_core::DEFAULT_BRANCH => create_stacked(
+                path,
+                Some(name),
+                StackParent::Current,
+                WorktreePolicy::Carry,
+            ),
+            _ => super::branch::new_branch(path, name, None, None, None),
+        },
         ParentKind::ServerMain => {
             // Fetch main's head + manifest + missing blobs into local
             // storage, then create the branch parented onto `main` and

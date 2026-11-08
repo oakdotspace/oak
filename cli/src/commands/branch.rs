@@ -10,8 +10,8 @@ use crate::output;
 
 /// Create a new branch.
 ///
-/// Default behavior: parent is the current branch; the branch is seeded
-/// at no specific commit (its effective head walks up to the parent).
+/// Default behavior: parent is the trunk (`main`); the branch is seeded at
+/// no specific commit.
 ///
 /// With `from`: seed the branch at the given commit (full hash or short
 /// prefix), update the working tree to that commit's manifest, and set
@@ -19,10 +19,8 @@ use crate::output;
 /// specific commit" — e.g. when local state has drifted from the server
 /// and a closed branch is in the way.
 ///
-/// With `parent_override`: pin the parent branch explicitly instead of
-/// using the current branch. Useful when seeding from a commit while
-/// detached, or when you want a personal branch parented onto `main`
-/// regardless of where you currently are.
+/// With `parent_override`: stack the branch on another open branch (validated
+/// with [`oak_core::validate_stack_parent`]). `main` or empty means the trunk.
 pub fn new_branch(
     path: &Path,
     name: &str,
@@ -64,23 +62,19 @@ pub fn new_branch(
         None => None,
     };
 
-    // Flat branching model: every branch is parented onto the trunk
-    // (`main`), never onto another feature branch. We no longer inherit the
-    // current branch as the parent — that's what produced confusing stacked
-    // branch-on-branch relationships. An explicit `--parent` is only honored
-    // when it names the trunk (or is empty); anything else is rejected.
-    if let Some(p) = parent_override {
-        if !p.is_empty() && p != oak_core::DEFAULT_BRANCH {
-            return Err(OakError::InvalidArgument(format!(
-                "branches can only be parented onto the trunk ('{trunk}'); \
-                 parenting onto another branch ('{p}') isn't allowed — Oak uses \
-                 a flat branch-per-task model where every branch merges back \
-                 into '{trunk}'",
-                trunk = oak_core::DEFAULT_BRANCH,
-            )));
+    // A branch parents onto the trunk unless an explicit, non-empty
+    // `parent_override` stacks it on another open branch. The current branch
+    // is never inherited implicitly: stacking is always asked for.
+    let parent = match parent_override {
+        Some(p) if !p.is_empty() && p != oak_core::DEFAULT_BRANCH => {
+            oak_core::validate_stack_parent(name, Some(p), |n| {
+                super::switch::local_stack_node(repo.as_ref(), n)
+            })
+            .map_err(|e| OakError::InvalidArgument(format!("can't stack '{name}': {e}")))?;
+            Some(p.to_string())
         }
-    }
-    let parent = Some(oak_core::DEFAULT_BRANCH.to_string());
+        _ => Some(oak_core::DEFAULT_BRANCH.to_string()),
+    };
 
     // Plan the move to the seed's snapshot and check its blobs before the
     // branch row is stored, so a missing blob leaves no half-created branch

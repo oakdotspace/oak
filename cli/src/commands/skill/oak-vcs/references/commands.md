@@ -435,7 +435,29 @@ what to retry.
 - `-c, --create [NAME]` — create off latest available main (generated name if
   omitted); keeps dirty files; falls back to local main if remote unreachable
 - `--clean` — discard working-tree changes and start from fresh main
+- `-c NAME --stack` — stack the new branch on the current branch instead of
+  main (starts at its head; dirty files carry over)
+- `-c NAME --parent BRANCH` — stack on another open local branch (needs a
+  clean tree, or `--clean`); `--parent main` is an ordinary branch
 - Bare `oak switch` is an interactive picker — avoid unattended
+
+### Stacked branches
+A stacked branch's parent is another open branch (`main <- a <- b`), so its
+work builds on unmerged work.
+- `oak diff --branch`, `oak status`, and review show only the branch's own
+  work against its parent.
+- `oak pull` fetches the parent from the remote and merges it in, the same
+  way a `main`-parented branch merges `main`.
+- `oak push` refuses until the parent is on the remote. Push the bottom of
+  the stack first.
+- Land bottom-up. `oak merge` on a stacked branch refuses and names the
+  bottom branch. When a branch lands (or closes), the server restacks its
+  open children onto its own parent; the merge JSON lists them in
+  `restacked_branches`. `oak pull` in a child then adopts the new parent and
+  merges it in; the pull receipt reports `restacked_from`.
+- `oak merge --into-parent` folds a stacked branch into its parent locally
+  instead.
+- The merge queue only lands branches parented on `main`.
 
 ### oak desc [TEXT] | --file FILE
 Set the current branch description (`-` for stdin). This becomes the
@@ -487,12 +509,14 @@ drop <hash>      # omit
 split <branch>   # start a new branch off main; later picks go there
 ```
 
-Picks before the first `split` rewrite the source branch in place. Branches
-are flat, so each split segment must stand alone on main — a dependent
+Picks before the first `split` rewrite the source branch in place. Split
+segments are parented on main, so each must stand alone on main — a dependent
 segment conflicts and **nothing is written**. Preview with `--dry-run`.
 
 ### oak merge [BRANCH]
-Squash-merge into the parent, server-side, CI-gated. See
+Squash-merge into `main`, server-side, CI-gated. A stacked branch is refused:
+land the bottom of its stack first (see [Stacked branches](#stacked-branches)),
+or fold it into its parent locally with `--into-parent`. See
 [ci-and-merging.md](ci-and-merging.md) for the gate, `--wait`, `--force`,
 `--dry-run --json`, and `--continue`/`--abort`.
 
@@ -532,7 +556,9 @@ establishes a baseline; subsequent remote edits refresh automatically.
 Responses that started before a newer local metadata update cannot overwrite
 or acknowledge that update. Retry `oak pull` for a fresh description snapshot.
 
-Fetch the current branch, then merge in the parent branch.
+Fetch the current branch, then merge in the parent branch. A stacked parent
+is fetched from the remote first. If it has landed or closed, the branch is
+restacked onto that parent's parent, and that is what gets merged in.
 - `-f` — discard local commits not on remote; sync to remote HEAD
 - `--continue` / `--abort` — resume/abandon a conflicted parent-sync
 

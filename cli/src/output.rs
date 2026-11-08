@@ -1079,6 +1079,10 @@ pub struct StatusJson {
     pub branch: Option<String>,
     pub branch_description: Option<String>,
     pub parent: Option<String>,
+    /// Present only for a stacked branch: its stack from the trunk up,
+    /// ending with this branch (`["main", "a", "b"]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack: Option<Vec<String>>,
     pub head: Option<String>,
     pub branch_status: Option<String>,
     pub unmerged_commit_count: usize,
@@ -1149,6 +1153,10 @@ pub struct StatusCompactJson {
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Present only for a stacked branch: its stack from the trunk up,
+    /// ending with this branch (`["main", "a", "b"]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1194,6 +1202,10 @@ pub struct InfoJson {
     pub branch: Option<String>,
     pub branch_description: Option<String>,
     pub parent: Option<String>,
+    /// Present only for a stacked branch: its stack from the trunk up,
+    /// ending with this branch (`["main", "a", "b"]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack: Option<Vec<String>>,
     pub head: Option<String>,
     pub branch_status: Option<String>,
     pub repo_owner: Option<String>,

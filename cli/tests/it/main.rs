@@ -17,6 +17,7 @@ mod agent_json;
 mod approve;
 mod blob_fetch;
 mod branch_assessment_robustness;
+mod branch_stacking;
 mod branch_train;
 mod case_renames;
 mod change_capture;

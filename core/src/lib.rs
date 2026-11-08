@@ -1305,20 +1305,116 @@ pub fn parse_stored_timestamp(value: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-/// The repository trunk. Oak's branching model is intentionally *flat*:
-/// branch-per-task off the trunk, and merge lands the branch back onto the
-/// trunk. A branch is never stacked on another feature branch — that creates
-/// confusing parent chains (a branch that can't merge cleanly until its parent
-/// merges first) and is exactly the relationship we forbid. The merge,
-/// "behind main", and default-head logic all assume this single trunk.
+/// The repository trunk. Every branch ultimately lands here: a branch either
+/// parents directly onto the trunk, or is *stacked* on another open branch
+/// whose chain of parents ends at the trunk (`main <- a <- b`). Stacks land
+/// bottom-up: when a stacked branch's parent merges (or closes), the server
+/// restacks it onto the parent's own parent, so it eventually parents onto
+/// the trunk again.
 pub const DEFAULT_BRANCH: &str = "main";
 
-/// Whether `parent` is a legal parent for a branch under the flat model. The
-/// only allowed parent is the trunk ([`DEFAULT_BRANCH`]); `None` is allowed for
-/// the trunk itself (which has no parent). Every other value — i.e. parenting a
-/// branch onto another feature branch — is rejected.
-pub fn is_allowed_parent(parent: Option<&str>) -> bool {
-    matches!(parent, None | Some(DEFAULT_BRANCH))
+/// How deep a stack may be (branches between the trunk and the tip,
+/// inclusive). Bounds parent-chain walks against corrupt or cyclic metadata.
+pub const MAX_STACK_DEPTH: usize = 32;
+
+/// Why a proposed parent is not a legal place to stack a branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StackParentError {
+    /// The parent name is empty.
+    Empty,
+    /// A branch can't be its own parent.
+    SelfParent,
+    /// The parent branch isn't known.
+    Missing(String),
+    /// The parent branch is closed (merged or abandoned).
+    Closed(String),
+    /// Following parents from the proposed parent comes back to the branch
+    /// (or loops), so the stack would never reach the trunk.
+    Cycle(Vec<String>),
+    /// The chain is longer than [`MAX_STACK_DEPTH`].
+    TooDeep,
+}
+
+impl std::fmt::Display for StackParentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "the parent branch name is empty"),
+            Self::SelfParent => write!(f, "a branch can't be stacked on itself"),
+            Self::Missing(p) => write!(f, "parent branch '{p}' doesn't exist"),
+            Self::Closed(p) => write!(
+                f,
+                "parent branch '{p}' is closed; stack on an open branch (or on '{DEFAULT_BRANCH}')"
+            ),
+            Self::Cycle(chain) => write!(
+                f,
+                "stacking would create a cycle ({}); every stack must end at '{DEFAULT_BRANCH}'",
+                chain.join(" -> ")
+            ),
+            Self::TooDeep => write!(
+                f,
+                "the stack would be deeper than {MAX_STACK_DEPTH} branches"
+            ),
+        }
+    }
+}
+
+/// What [`validate_stack_parent`] needs to know about one branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackNode {
+    pub parent_branch: Option<String>,
+    pub open: bool,
+}
+
+/// Check that `branch` may be parented onto `parent`.
+///
+/// `None` and the trunk are always fine. Otherwise the parent must exist and
+/// be open, and following parents from it (via `lookup`, which returns `None`
+/// for an unknown branch) must reach the trunk without revisiting `branch` or
+/// any other branch. Ancestors above the parent only need to exist; a closed
+/// ancestor is tolerated because the server restacks its children lazily.
+pub fn validate_stack_parent(
+    branch: &str,
+    parent: Option<&str>,
+    mut lookup: impl FnMut(&str) -> Option<StackNode>,
+) -> std::result::Result<(), StackParentError> {
+    let Some(parent) = parent else {
+        return Ok(());
+    };
+    if parent == DEFAULT_BRANCH {
+        return Ok(());
+    }
+    if parent.is_empty() {
+        return Err(StackParentError::Empty);
+    }
+    if parent == branch {
+        return Err(StackParentError::SelfParent);
+    }
+    let node = lookup(parent).ok_or_else(|| StackParentError::Missing(parent.to_string()))?;
+    if !node.open {
+        return Err(StackParentError::Closed(parent.to_string()));
+    }
+    let mut chain = vec![branch.to_string(), parent.to_string()];
+    let mut next = node.parent_branch;
+    while let Some(name) = next {
+        if name == DEFAULT_BRANCH {
+            return Ok(());
+        }
+        if chain.contains(&name) {
+            chain.push(name);
+            return Err(StackParentError::Cycle(chain));
+        }
+        if chain.len() > MAX_STACK_DEPTH {
+            return Err(StackParentError::TooDeep);
+        }
+        chain.push(name.clone());
+        next = match lookup(&name) {
+            Some(node) => node.parent_branch,
+            // An ancestor we can't see (not fetched locally): the server
+            // validated it when it was pushed. Stop here.
+            None => return Ok(()),
+        };
+    }
+    Ok(())
 }
 
 /// A single rename event in the server's append-only rename log.
@@ -1532,17 +1628,87 @@ pub struct LocalReleaseAsset {
 mod tests {
     use super::*;
 
+    fn stack_lookup<'a>(
+        rows: &'a [(&'a str, Option<&'a str>, bool)],
+    ) -> impl FnMut(&str) -> Option<StackNode> + 'a {
+        move |name| {
+            rows.iter()
+                .find(|(n, _, _)| *n == name)
+                .map(|(_, parent, open)| StackNode {
+                    parent_branch: parent.map(str::to_string),
+                    open: *open,
+                })
+        }
+    }
+
     #[test]
-    fn test_allowed_parent_is_trunk_only() {
-        // The trunk itself (no parent) is allowed.
-        assert!(is_allowed_parent(None));
-        // Parenting onto the trunk is allowed.
-        assert!(is_allowed_parent(Some(DEFAULT_BRANCH)));
-        assert!(is_allowed_parent(Some("main")));
-        // Parenting onto any other branch is rejected — no stacked branches.
-        assert!(!is_allowed_parent(Some("feature-x")));
-        assert!(!is_allowed_parent(Some("some-task--ab12cd34")));
-        assert!(!is_allowed_parent(Some("")));
+    fn stack_parent_trunk_and_none_always_allowed() {
+        assert_eq!(validate_stack_parent("b", None, |_| None), Ok(()));
+        assert_eq!(
+            validate_stack_parent("b", Some(DEFAULT_BRANCH), |_| None),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn stack_parent_accepts_open_chain_to_trunk() {
+        let rows = [("a", Some("main"), true), ("b", Some("a"), true)];
+        assert_eq!(
+            validate_stack_parent("c", Some("b"), stack_lookup(&rows)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn stack_parent_rejects_bad_parents() {
+        let rows = [
+            ("a", Some("main"), true),
+            ("gone", Some("main"), false),
+            ("b", Some("a"), true),
+        ];
+        assert_eq!(
+            validate_stack_parent("x", Some(""), stack_lookup(&rows)),
+            Err(StackParentError::Empty)
+        );
+        assert_eq!(
+            validate_stack_parent("a", Some("a"), stack_lookup(&rows)),
+            Err(StackParentError::SelfParent)
+        );
+        assert_eq!(
+            validate_stack_parent("x", Some("nope"), stack_lookup(&rows)),
+            Err(StackParentError::Missing("nope".into()))
+        );
+        assert_eq!(
+            validate_stack_parent("x", Some("gone"), stack_lookup(&rows)),
+            Err(StackParentError::Closed("gone".into()))
+        );
+        // Re-parenting `a` onto its own child `b` loops.
+        assert!(matches!(
+            validate_stack_parent("a", Some("b"), stack_lookup(&rows)),
+            Err(StackParentError::Cycle(_))
+        ));
+    }
+
+    #[test]
+    fn stack_parent_rejects_runaway_chains() {
+        let names: Vec<String> = (0..=MAX_STACK_DEPTH + 1).map(|i| format!("b{i}")).collect();
+        let rows: Vec<(&str, Option<&str>, bool)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let parent = if i == 0 {
+                    "main"
+                } else {
+                    names[i - 1].as_str()
+                };
+                (n.as_str(), Some(parent), true)
+            })
+            .collect();
+        let tip = names.last().unwrap().as_str();
+        assert_eq!(
+            validate_stack_parent("new", Some(tip), stack_lookup(&rows)),
+            Err(StackParentError::TooDeep)
+        );
     }
 
     #[test]

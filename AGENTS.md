@@ -46,6 +46,7 @@ oak config set watch.share_working true # show uncommitted text files on the bra
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files)
 oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files)
 oak switch -c --clean              # create a clean generated branch, discarding dirty files
+oak switch -c part-2 --stack       # stack a new branch on the current branch (lands after it)
 oak desc "what this branch does"   # set the current branch's description
 oak desc --file F --json           # description receipt: local_saved, remote_synced (true/false/"unknown"/"not_linked")
 oak desc --append "more" --json    # append after a blank line; refuses (description_stale + state; exit 5, or 6 if remote unreadable) when local is pending/stale
@@ -103,8 +104,9 @@ edit is intended. A 412 means refresh and reconcile; an UNCONFIRMED outcome may
 have committed. Never automatically retry or overwrite using a refreshed token.
 The CLI neither activates the server feature nor falls back to legacy PATCH.
 
-Branches are flat: every branch parents directly onto `main` (you can't stack
-one branch on another). Commits carry no message — the **branch description**
+Branches parent onto `main` unless stacked: `oak switch -c NAME --stack` (or
+`--parent BRANCH`) builds on unmerged work. Stacks land bottom-up: merge the
+bottom branch, and the server restacks the rest onto `main`. Commits carry no message — the **branch description**
 (`oak desc`) is the narrative and becomes the squash-merge message. Your work
 is isolated until you `oak push`, `oak commit --push`, or `oak merge`. `oak
 switch -c` uses recently refreshed local `main` immediately; otherwise it

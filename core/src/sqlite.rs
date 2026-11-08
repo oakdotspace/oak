@@ -1456,6 +1456,8 @@ impl SqliteRepository {
 
     /// Pull preserves existing local lifecycle decisions (e.g. an unsynced
     /// close) while refreshing descriptions that have no pending local edit.
+    /// The parent branch is the exception: the server owns it (it restacks a
+    /// branch when its parent lands), so a non-null remote parent always wins.
     /// Returns false if the response predates this branch's local generation.
     pub fn reconcile_pulled_branch_metadata(
         &self,
@@ -1506,7 +1508,7 @@ impl SqliteRepository {
                description = CASE WHEN branches.description_generation <= ?8 AND branches.description_pending = 0 THEN excluded.description ELSE branches.description END, \
                description_pending = CASE WHEN branches.description_generation <= ?8 AND branches.description IS excluded.description THEN 0 ELSE branches.description_pending END, \
                description_generation = CASE WHEN branches.description_generation <= ?8 AND (branches.description_pending = 0 OR branches.description IS excluded.description) THEN ?9 ELSE branches.description_generation END, \
-               parent_branch = CASE WHEN ?7 THEN excluded.parent_branch ELSE branches.parent_branch END, \
+               parent_branch = CASE WHEN ?7 OR excluded.parent_branch IS NOT NULL THEN excluded.parent_branch ELSE branches.parent_branch END, \
                status = CASE WHEN ?7 THEN excluded.status ELSE branches.status END, \
                close_reason = CASE WHEN ?7 THEN excluded.close_reason ELSE branches.close_reason END, \
                created_at = CASE WHEN ?7 THEN excluded.created_at ELSE branches.created_at END",
@@ -3655,6 +3657,16 @@ impl Repository for SqliteRepository {
         conn.execute(
             "UPDATE branches SET status = ?1 WHERE name = ?2",
             params![status.as_str(), name],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn set_branch_parent(&self, name: &str, parent: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE branches SET parent_branch = ?1 WHERE name = ?2",
+            params![parent, name],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(())

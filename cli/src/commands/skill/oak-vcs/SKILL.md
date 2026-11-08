@@ -32,8 +32,13 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    description** is the narrative of the work: set it with
    `oak desc "..."` or `oak desc --file <f>` (or `-` for stdin). It becomes
    the squash-merge message when the branch lands on main.
-3. **Branches are flat.** Every branch parents directly onto `main`. You
-   cannot stack a branch on another branch.
+3. **Branches parent onto `main` unless you stack them.** `oak switch -c`
+   always branches off `main`. To build on unmerged work, stack explicitly:
+   `oak switch -c NAME --stack` (on the current branch) or `--parent BRANCH`.
+   Stacks land bottom-up: `oak merge` the bottom branch; the server restacks
+   the branches above it onto `main`, and `oak pull` in each brings it up to
+   date. `oak merge` on a stacked branch refuses and names the branch to land
+   first. Details: [references/commands.md](references/commands.md#stacked-branches).
 4. **`oak commit` itself is local, but `oak watch` publishes it.** On a task
    begun with `oak start`, the watch daemon pushes each new commit within
    seconds. Without watch, publishing is explicit: `oak push`,
@@ -100,6 +105,7 @@ oak start "fix the auth redirect" # branch from latest main named after the task
 oak switch -c fix-auth-redirect   # new branch off latest available main (keeps dirty files)
 oak switch -c                     # same, with a generated name
 oak switch -c --clean             # new branch, discard dirty files, fresh main
+oak switch -c part-2 --stack      # new branch stacked on the current branch (not main)
 oak switch my-feature             # switch to an existing branch (fetches if remote-only)
 oak pull                          # update current branch: fetch it, then merge in parent
 oak pull --json                   # same, one receipt: heads before/after, description, convergence

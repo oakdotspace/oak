@@ -41,21 +41,97 @@ pub async fn run(
     force: bool,
     json: bool,
 ) -> Result<()> {
+    run_with_stack_policy(
+        path,
+        continue_merge,
+        abort_merge,
+        branch,
+        wait,
+        force,
+        json,
+        StackedMerge::FoldIntoParent,
+    )
+    .await
+}
+
+/// What `oak merge` does with a branch stacked on another feature branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackedMerge {
+    /// Refuse and explain the bottom-up landing flow (the CLI default).
+    Refuse,
+    /// Merge it into its parent branch locally (`oak merge --into-parent`).
+    FoldIntoParent,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_stack_policy(
+    path: &Path,
+    continue_merge: bool,
+    abort_merge: bool,
+    branch: Option<&str>,
+    wait: Option<std::time::Duration>,
+    force: bool,
+    json: bool,
+    stacked: StackedMerge,
+) -> Result<()> {
     if !continue_merge && !abort_merge {
         if let Some(ctx) = super::git_remote::git_backend(path) {
             return super::git_remote::merge(&ctx);
         }
     }
-    match run_once(path, continue_merge, abort_merge, branch, wait, force, json).await {
+    match run_once(
+        path,
+        continue_merge,
+        abort_merge,
+        branch,
+        wait,
+        force,
+        json,
+        stacked,
+    )
+    .await
+    {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             let old = super::stored_remote_url(path)?.unwrap_or_default();
             super::follow_remote_move(path, &old, &origin)?;
-            run_once(path, continue_merge, abort_merge, branch, wait, force, json).await
+            run_once(
+                path,
+                continue_merge,
+                abort_merge,
+                branch,
+                wait,
+                force,
+                json,
+                stacked,
+            )
+            .await
         }
         result => result,
     }
 }
 
+/// The refusal for `oak merge` on a stacked branch: names the stack and the
+/// branch to land first.
+fn stacked_merge_refusal(repo: &dyn Repository, branch_name: &str, parent: &str) -> OakError {
+    let mut chain = super::switch::stack_chain(repo, branch_name);
+    chain.reverse();
+    // chain = [main, bottom, ..., parent, branch]; the bottom is what lands first.
+    let bottom = chain
+        .iter()
+        .find(|b| b.as_str() != oak_core::DEFAULT_BRANCH)
+        .cloned()
+        .unwrap_or_else(|| parent.to_string());
+    OakError::InvalidArgument(format!(
+        "'{branch_name}' is stacked on '{parent}' ({stack}). Stacks land bottom-up: \
+         merge '{bottom}' first (`oak switch {bottom} && oak merge`); the server then \
+         restacks the branches above it, and `oak pull` here brings '{branch_name}' up to \
+         date with its new parent. To fold '{branch_name}' into '{parent}' instead, run \
+         `oak merge --into-parent`.",
+        stack = chain.join(" <- "),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_once(
     path: &Path,
     continue_merge: bool,
@@ -64,6 +140,7 @@ async fn run_once(
     wait: Option<std::time::Duration>,
     force: bool,
     json: bool,
+    stacked: StackedMerge,
 ) -> Result<()> {
     if branch.is_some() && (continue_merge || abort_merge) {
         return Err(OakError::InvalidArgument(
@@ -143,6 +220,14 @@ async fn run_once(
             json,
         )
         .await;
+    }
+
+    if stacked == StackedMerge::Refuse {
+        return Err(stacked_merge_refusal(
+            repo.as_ref(),
+            &branch_name,
+            &parent_name,
+        ));
     }
 
     if force || json {
@@ -3142,6 +3227,16 @@ pub(crate) fn prune_merged_branches(repo: &dyn Repository) -> Result<Vec<String>
             continue;
         }
         let merged = match repo.get_branch_head(&br.name)? {
+            // An open branch with no commits of its own sits at its parent's
+            // head. When that parent is a stacked branch that just landed, the
+            // head is a merge tip, but the child is unmerged work-to-be (it was
+            // restacked onto main, not merged). Keep it.
+            Some(_)
+                if br.status == BranchStatus::Open
+                    && repo.count_commits_for_branch(&br.name)? == 0 =>
+            {
+                false
+            }
             Some(head) => merge_tips.contains(&head),
             // A closed branch with no head has no commits to lose.
             None => br.status == BranchStatus::Closed,

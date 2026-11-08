@@ -1093,12 +1093,10 @@ pub async fn serve(
         "Resolving HEAD for '{}/{}' on {}...",
         owner, name, remote
     ));
-    // Flat branching model: every branch parents directly onto the trunk, so a
-    // mount comes in exactly two shapes — a brand-new virtual branch forked
+    // A mount comes in exactly two shapes — a brand-new virtual branch forked
     // off the trunk head (the default), or an *existing* remote branch whose
-    // history the mount continues (`--branch <name>`; the branch's parent is
-    // still the trunk, so flatness holds — this is continuing a branch, not
-    // stacking one on another).
+    // history the mount continues (`--branch <name>`), keeping that branch's
+    // parent, which may be another branch when it is stacked.
     let existing_branch = branch.filter(|b| *b != oak_core::DEFAULT_BRANCH);
     let (base_branch, base_commit, mounted) = match existing_branch {
         Some(requested) => {
@@ -2350,6 +2348,7 @@ pub fn status_compact_json(dest: &Path) -> Result<()> {
         schema_version: crate::work_state::SCHEMA_VERSION,
         branch,
         parent,
+        stack: None,
         head,
         branch_status,
         dirty: change_count > 0,

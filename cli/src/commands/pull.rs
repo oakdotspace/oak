@@ -1343,6 +1343,11 @@ pub struct PullJson {
     pub head_before: Option<String>,
     pub head_after: Option<String>,
     pub parent: Option<String>,
+    /// Set when the pull restacked the branch: its parent landed or closed
+    /// and it now sits on `parent`. Names the parent it had before. Then
+    /// `parent_head_before` is that old parent's head.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restacked_from: Option<String>,
     /// Local parent head before the pull (the last observed remote head).
     pub parent_head_before: Option<String>,
     /// Local parent head after the pull. Equals `parent_head_before` when
@@ -1854,6 +1859,10 @@ async fn run_once(
             .map(|(owner, name)| format!("{owner}/{name}"))
     };
 
+    // Same branch, different parent: the pull restacked it.
+    let restacked =
+        before.branch == after.branch && before.parent.is_some() && after.parent != before.parent;
+
     let receipt = PullJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         remote: (!remote_url.is_empty())
@@ -1863,7 +1872,12 @@ async fn run_once(
         branch_after: after.branch.clone(),
         head_before: hex(before.head.as_ref()),
         head_after: hex(after.head.as_ref()),
-        parent: before.parent.clone().or_else(|| after.parent.clone()),
+        parent: if restacked {
+            after.parent.clone()
+        } else {
+            before.parent.clone().or_else(|| after.parent.clone())
+        },
+        restacked_from: restacked.then(|| before.parent.clone()).flatten(),
         parent_head_before: hex(before.parent_head.as_ref()),
         parent_head_after: hex(after.parent_head.as_ref()),
         commits_fetched,

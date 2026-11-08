@@ -2801,6 +2801,54 @@ struct ServeMergeResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_hash: Option<String>,
     merge_parent_hash: String,
+    /// Open branches that were stacked on the merged branch and now sit on
+    /// its parent (sorted). Always present.
+    restacked_branches: Vec<String>,
+}
+
+/// Check a pushed branch's `parent_branch` against the stacking rules: the
+/// trunk (or none), or an open branch whose parents reach the trunk.
+fn validate_pushed_parent(
+    repo: &dyn Repository,
+    name: &str,
+    parent: Option<&str>,
+) -> std::result::Result<(), ServeError> {
+    oak_core::validate_stack_parent(name, parent, |n| {
+        repo.get_branch(n)
+            .ok()
+            .flatten()
+            .map(|b| oak_core::StackNode {
+                parent_branch: b.parent_branch,
+                open: b.status == BranchStatus::Open,
+            })
+    })
+    .map_err(|e| {
+        let hint = match &e {
+            oak_core::StackParentError::Missing(p) => {
+                format!(" Push '{p}' first (`oak switch {p} && oak push`), then retry.")
+            }
+            oak_core::StackParentError::Closed(_) => {
+                " Run `oak pull` to restack onto its parent.".to_string()
+            }
+            _ => String::new(),
+        };
+        ServeError::bad_request(format!("Can't stack branch '{name}': {e}.{hint}"))
+    })
+}
+
+/// Apply a pushed parent to a branch row that already exists (`store_branch`
+/// never overwrites one): a re-push with a different parent restacks it.
+fn apply_pushed_parent(
+    repo: &dyn Repository,
+    name: &str,
+    parent: Option<&str>,
+) -> std::result::Result<(), ServeError> {
+    if let Some(current) = repo.get_branch(name)? {
+        if current.parent_branch.as_deref() != parent && parent.is_some() {
+            repo.set_branch_parent(name, parent)?;
+        }
+    }
+    Ok(())
 }
 
 /// `POST /api/{owner}/{name}/branches/{branch}/merge` — squash-merge a branch
@@ -2969,6 +3017,10 @@ async fn merge_branch(
         }
         repo.set_branch_head(&parent, &commit.hash)?;
         repo.update_branch_status(&branch, BranchStatus::Closed)?;
+        // Restack: branches stacked on the one that just landed now sit on
+        // its parent. Their heads don't move; `oak pull` merges the new
+        // parent in.
+        let restacked_branches = repo.restack_children(&branch, &parent)?;
         record_published_objects(
             &repo,
             [commit.hash.to_string()],
@@ -2983,6 +3035,7 @@ async fn merge_branch(
             manifest_hash: built.root_hash.to_string(),
             parent_hash: parent_head.map(|hash| hash.to_string()),
             merge_parent_hash: branch_head.to_string(),
+            restacked_branches,
         }))
     })
     .await
@@ -3206,6 +3259,13 @@ async fn push(
                             if let Some(reason) = branch.close_reason.clone() {
                                 repo.update_branch_close_reason(&bd.name, reason)?;
                             }
+                            // Closing a stack's middle restacks the branches
+                            // above it onto its own parent.
+                            let onto = current
+                                .parent_branch
+                                .clone()
+                                .unwrap_or_else(|| oak_core::DEFAULT_BRANCH.to_string());
+                            repo.restack_children(&bd.name, &onto)?;
                         }
                         (BranchStatus::Closed, BranchStatus::Closed) => {
                             if let Some(reason) = branch.close_reason.clone() {
@@ -3226,6 +3286,12 @@ async fn push(
                     }
                 }
             } else {
+                // Closing a branch whose parent has since closed is fine;
+                // only an open branch must sit on a valid stack.
+                if branch.status == BranchStatus::Open {
+                    validate_pushed_parent(&*repo, &bd.name, bd.parent_branch.as_deref())?;
+                }
+                apply_pushed_parent(&*repo, &bd.name, bd.parent_branch.as_deref())?;
                 repo.store_branch(&branch)?;
                 if let Some(desc) = &bd.description {
                     repo.update_branch_description(&bd.name, desc)?;
@@ -3681,6 +3747,9 @@ async fn staged_push_v1(
                     .map_err(|error| ServeError::bad_request(error.to_string()))?,
                 created_at: parse_ts(&req.branch.created_at)?,
             };
+            if branch.status == BranchStatus::Open {
+                validate_pushed_parent(&*repo, &branch.name, branch.parent_branch.as_deref())?;
+            }
             let bulk = super::BulkTxn::begin(&repo)?;
             let current = repo.get_branch_head(&req.branch.name)?;
             if current != expected {
@@ -3701,6 +3770,7 @@ async fn staged_push_v1(
                 .get_mut(&req.stage_id)
                 .expect("session checked above")
                 .state = ServeStageState::Finalizing;
+            apply_pushed_parent(&*repo, &branch.name, branch.parent_branch.as_deref())?;
             repo.store_branch(&branch)?;
             if let Some(description) = &branch.description {
                 repo.update_branch_description(&branch.name, description)?;

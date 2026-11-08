@@ -214,6 +214,7 @@ pub async fn run_receipt(dest: &Path, branch_only: bool, json: bool) -> Result<(
         head_before: hex(head_before.as_ref()),
         head_after: hex(head_after.as_ref()),
         parent: Some(parent),
+        restacked_from: None,
         parent_head_before: hex(parent_head_before.as_ref()),
         parent_head_after: hex(parent_head_after.as_ref()),
         // The branch phase reads the branch row only; a mount never fetches

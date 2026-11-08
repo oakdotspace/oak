@@ -102,7 +102,7 @@ enum Commands {
         quiet: bool,
     },
 
-    /// Squash-merge a branch into main on the server (local for other parents)
+    /// Squash-merge a branch into main on the server (stacks land bottom-up)
     ///
     /// When the parent is main (the normal case) this is a remote mutation,
     /// not a local-only merge: `oak merge` first pushes BRANCH (default: the
@@ -110,9 +110,11 @@ enum Commands {
     /// advancing the remote main and closing the branch; the closed state is
     /// mirrored locally. There is no later `oak push` step. The branch
     /// description becomes the squash commit message, and the merge is gated
-    /// by server-side CI. A current branch whose parent is not main is merged
-    /// into that parent locally instead. Use `--dry-run --json` for a
-    /// read-only local prediction first.
+    /// by server-side CI. A branch stacked on another feature branch can't
+    /// land directly: merge the bottom of the stack first and the server
+    /// restacks the rest onto main (`--into-parent` folds it into its parent
+    /// locally instead). Use `--dry-run --json` for a read-only local
+    /// prediction first.
     Merge {
         /// Continue a merge after resolving conflicts
         #[arg(long)]
@@ -128,6 +130,13 @@ enum Commands {
 
         /// Branch to merge (defaults to current branch)
         branch: Option<String>,
+
+        /// For a branch stacked on another feature branch: merge it into
+        /// that parent branch locally (folding it in) instead of refusing.
+        /// Without this, stacks land bottom-up through `oak merge` on the
+        /// bottom branch.
+        #[arg(long)]
+        into_parent: bool,
 
         /// Emit machine-readable JSON. With --dry-run this emits the merge
         /// prediction; otherwise it emits the actual server merge result.
@@ -167,6 +176,17 @@ enum Commands {
         /// Create a new branch and switch to it. Omit NAME to generate one.
         #[arg(short = 'c', long = "create")]
         create: bool,
+
+        /// With -c: stack the new branch on the current branch instead of
+        /// main. It starts at the current branch's head, merges back into it,
+        /// and is restacked onto main once the current branch lands.
+        #[arg(long, requires = "create", conflicts_with = "parent")]
+        stack: bool,
+
+        /// With -c: stack the new branch on BRANCH (an open feature branch)
+        /// instead of main. `--parent main` is the default, unstacked branch.
+        #[arg(long, value_name = "BRANCH", requires = "create")]
+        parent: Option<String>,
 
         /// Start from latest available main cleanly, discarding current working-tree changes
         #[arg(long)]
@@ -1073,7 +1093,7 @@ enum Commands {
     ///   split <branch>    start a new branch off main; later picks go there
     ///
     /// Picks before the first `split` rewrite the source branch in place.
-    /// Branches are flat in Oak, so each split segment must stand alone on
+    /// Split segments are parented on `main`, so each must stand alone on
     /// `main`; a segment that depends on another conflicts and nothing is
     /// written. Use `--dry-run` to preview the resulting structure.
     ///
@@ -4102,6 +4122,7 @@ fn main() {
             abort,
             dry_run,
             branch,
+            into_parent,
             json,
             force,
             wait,
@@ -4136,7 +4157,7 @@ fn main() {
                     "`oak merge --force` cannot be combined with --continue or --abort".to_string(),
                 ))
             } else {
-                rt.block_on(commands::merge::run(
+                rt.block_on(commands::merge::run_with_stack_policy(
                     &cwd,
                     r#continue,
                     abort,
@@ -4144,6 +4165,11 @@ fn main() {
                     wait.map(|minutes| std::time::Duration::from_secs(minutes.max(1) * 60)),
                     force,
                     json,
+                    if into_parent {
+                        commands::merge::StackedMerge::FoldIntoParent
+                    } else {
+                        commands::merge::StackedMerge::Refuse
+                    },
                 ))
             }
         }
@@ -4151,6 +4177,8 @@ fn main() {
         Commands::Switch {
             name,
             create,
+            stack,
+            parent,
             clean,
             discard,
             detach,
@@ -4175,9 +4203,17 @@ fn main() {
                 } else {
                     let policy =
                         commands::switch::WorktreePolicy::from_clean_flag(clean || discard);
-                    match name {
-                        Some(name) => commands::switch::create(&cwd, &name, policy),
-                        None => commands::switch::fresh(&cwd, policy),
+                    match commands::switch::StackParent::from_flags(stack, parent) {
+                        Some(stack_parent) => commands::switch::create_stacked(
+                            &cwd,
+                            name.as_deref(),
+                            stack_parent,
+                            policy,
+                        ),
+                        None => match name {
+                            Some(name) => commands::switch::create(&cwd, &name, policy),
+                            None => commands::switch::fresh(&cwd, policy),
+                        },
                     }
                 }
             } else if discard {

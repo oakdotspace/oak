@@ -82,8 +82,8 @@ EOF
 
 Every commit on the branch must appear exactly once (`pick` or `drop`).
 Picks before the first `split` rewrite the source branch; each `split NAME`
-starts a new branch off main for the later picks. Branches are flat, so each
-segment must stand alone against main — a dependent segment conflicts and
+starts a new branch off main for the later picks. Split segments are
+parented on main, so each segment must stand alone against main — a dependent segment conflicts and
 nothing at all is written (the operation is atomic). Preview with
 `--dry-run`, then run without it.
 
