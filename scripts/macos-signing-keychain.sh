@@ -2,8 +2,7 @@
 # Create or destroy the ephemeral Developer ID signing keychain on a
 # PERSISTENT macOS runner — the one .oak/workflows/release.yml uses.
 #
-# GitHub's hosted macOS runners are thrown away after every job, so
-# .github/workflows/_build-cli.yml can import the P12 and walk away. Oak's
+# Unlike a hosted CI runner that is thrown away after every job, Oak's
 # native release runner is a long-lived Mac: a keychain left on disk, or left
 # in the user's keychain search list, outlives the job, and the next job on
 # that machine (or anything else running as that user) could sign with it.

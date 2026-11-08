@@ -1,8 +1,7 @@
 # Release Readiness
 
 Stable releases build and publish on Oak CI's macOS release runner; see
-[release-on-oak-ci.md](release-on-oak-ci.md). The GitHub `release-staging.yml`
-workflow remains as a fallback.
+[release-on-oak-ci.md](release-on-oak-ci.md).
 
 Run the non-mutating release proof before dispatching release or crate-publish
 workflows:
@@ -39,7 +38,7 @@ fine but is the wrong keypair fails the proof — artifacts it signed would be
 refused by `oak upgrade` and first-run `oak mount` installs.
 
 Without `REQUIRE_RELEASE_SIGNING=1`, the proof warns and skips the signing
-smoke when no key is available. Release CI still fails closed: `release-staging.yml`
+smoke when no key is available. Release CI still fails closed: `.oak/workflows/release.yml`
 requires `MINISIGN_SECKEY`, signs every client-installed artifact, and uploads
 the signed bundle as a workflow artifact on dry runs.
 

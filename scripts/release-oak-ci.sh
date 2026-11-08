@@ -13,9 +13,9 @@
 #   windows  cross-compiled with cargo-xwin (make build-release-windows-xwin)
 #   app      the OakMount app: xcodebuild, signed, notarized, stapled
 #
-# Publishing has the mode table and fail-closed order of
-# .github/workflows/release-staging.yml, with the repo's own Oak release
-# (`oak release`, the tag vX.Y.Z on oak/oak) in place of a GitHub release:
+# Publishing uses the mode table in scripts/release-state.sh and a fail-closed
+# order, with the repo's own Oak release (`oak release`, the tag vX.Y.Z on
+# oak/oak):
 # draft release -> stage on oak.space -> byte-verify both channels -> promote
 # -> confirm -> publish and finalize the release. The tag points at the Oak
 # commit being released. Release writes use OAK_API_KEY (an API key with write
@@ -121,7 +121,7 @@ ENGINE_ASSETS=(
 )
 
 # Every asset of a stable release, and the client-installed subset that
-# SHA256SUMS covers (the CLI and app sets release-staging.yml uses).
+# SHA256SUMS covers (the CLI and app sets).
 EXPECTED=(
   oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64
   oak-windows-x86_64.exe
@@ -329,7 +329,7 @@ phase_preflight() {
   done
   [ -z "$missing" ] || die "a stable release needs these environment secrets:$missing. Add them in Settings -> Environments -> production, or set RELEASE_DRY_RUN=true."
 
-  # Server capability probes: release-staging.yml's advisory fast-fail. The
+  # Server capability probes: an advisory fast-fail. The
   # staging and promote endpoints themselves are the real guard.
   # shellcheck source=scripts/release-state.sh
   source scripts/release-state.sh

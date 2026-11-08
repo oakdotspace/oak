@@ -32,7 +32,7 @@ GLIBC_VER ?= 2.31
 #     silence was the incident.
 # CI derives the value from the imported P12 rather than configuring it
 # (scripts/derive-sign-identity.sh over `security find-identity` output — see
-# .github/workflows/_build-cli.yml), so it can never drift from the actual
+# scripts/release-oak-ci.sh), so it can never drift from the actual
 # certificate. For a local signed build, pass it explicitly:
 #   make build-release-macos SIGN_IDENTITY=<sha1>
 # and find your <sha1> with:
@@ -134,8 +134,8 @@ lint:
 
 check: fmt lint test
 
-# Non-mutating verification, mirroring the GitHub Actions CI
-# (.github/workflows/ci.yml): fmt is checked (not rewritten), and tests run
+# Non-mutating verification, mirroring Oak CI
+# (.oak/workflows/ci.yml): fmt is checked (not rewritten), and tests run
 # under nextest so each test gets its own process — the mount tests share a
 # process-global OAK_MOUNTS_ROOT env var and race under `cargo test`'s in-process
 # threads, but pass cleanly when isolated. Needs `cargo install cargo-nextest`.
@@ -203,8 +203,7 @@ test-release-scripts:
 # refuses to compile from a non-Linux host — its build.rs panics with "Building
 # without libfuse is only supported on Linux" — so the darwin and linux halves
 # must each run on their own native host. build-release-macos must run on macOS;
-# build-release-linux must run on Linux. The GitHub Actions release workflow
-# (.github/workflows/release-staging.yml) does exactly this, one job per OS.
+# build-release-linux must run on Linux.
 # Ordering is encoded in the RECIPE BODY, not a prerequisite list: recipe
 # lines run sequentially even under `make -j` (prerequisite siblings do NOT —
 # parallel make is free to run them concurrently, which previously let
@@ -618,8 +617,8 @@ release-publish:
 # preflight/staging while builds and signing still run, staging whatever
 # stale bytes sit in target/releases/; recipe lines cannot be reordered.
 # NOTE: this local path promotes immediately after staging with no
-# independent verification pass between — the release workflow (release-staging.yml)
-# is the recommended route; it byte-verifies every staged asset against the
+# independent verification pass between — the release workflow
+# (.oak/workflows/release.yml) is the recommended route; it byte-verifies every staged asset against the
 # build before promoting.
 # Usage: make release-all VERSION=v0.94.0 OAK_ADMIN_API_KEY=your-key
 release-all:

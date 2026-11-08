@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared release promotion-state predicate — the SINGLE definition used by
-# .github/workflows/release-staging.yml and scripts/release-oak-ci.sh (mode
+# scripts/release-oak-ci.sh (mode
 # detection, stage-step fallback, promote confirmation) and available to
 # operators locally. Sourced, not executed.
 #
@@ -158,8 +158,7 @@ release_promotion_state() {
 
 # release_decide_mode CHANNEL_STATE PROMO_STATE
 #
-# The release-mode decision table, factored out of release-staging.yml so it is
-# directly testable. CHANNEL_STATE is absent|draft|published: the release
+# The release-mode decision table, factored out so it is directly testable. CHANNEL_STATE is absent|draft|published: the release
 # page's state (the GitHub release read with gh, or the Oak release read by
 # release_tag_state);
 # PROMO_STATE is promoted|unpromoted (as printed by release_promotion_state —
@@ -192,7 +191,7 @@ release_decide_mode() {
 # release_draft_action IS_DRAFT TARGET_COMMITISH CURRENT_SHA
 #
 # What a fresh-mode run may do with an EXISTING GitHub release, factored out
-# of release-staging.yml for testability. Encodes two invariants: a published release
+# for testability. Encodes two invariants: a published release
 # is never demoted, and assets built by this run never publish under a tag
 # that would point at an older commit (tag provenance).
 #   stdout "clobber"                — draft already targets this run's SHA
@@ -219,7 +218,7 @@ release_draft_action() {
 
 # release_spot_check_sha256 VERSION BASE PAYLOAD_FILE
 #
-# Post-promote defense-in-depth, factored out of release-staging.yml for testability.
+# Post-promote defense-in-depth, factored out for testability.
 # NOT a re-verification: staged bytes are content-addressed and immutable
 # server-side, and the full byte comparison already ran pre-promote. This
 # cheaply re-GETs each attested platform's /sha256 endpoint (no downloads)

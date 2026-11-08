@@ -15,9 +15,7 @@ One run produces everything a release ships:
 | `oak_engine.h`, `oak-engine-fixtures.tar.gz` | `make package-release-engine`, during `build-macos` |
 | `*.minisig`, `SHA256SUMS` | `make sign-release`, checked against the CLI's `RELEASE_PUBKEY` |
 
-Publishing has the same order and checks as
-[`release-staging.yml`](../.github/workflows/release-staging.yml), with the
-repo's own Oak release in place of a GitHub release: a draft release `vX.Y.Z`
+Publishing uses the repo's own Oak release: a draft release `vX.Y.Z`
 on `oak/oak` (tagged at the commit being released, every asset attached),
 staging on oak.space, byte-level verification of both channels, promotion,
 confirmation, then the release is published and its asset list finalized. The
@@ -207,8 +205,8 @@ A release Mac set up before the timer may still have the
 ## When a run fails
 
 Deploy again. The preflight step reads both channels before building
-anything and picks the mode, using the same table and helpers as
-`release-staging.yml` (`scripts/release-state.sh`):
+anything and picks the mode, using the table and helpers in
+`scripts/release-state.sh`:
 
 | Oak release | oak.space | Mode |
 |---|---|---|
