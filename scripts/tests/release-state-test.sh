@@ -757,6 +757,43 @@ else
   bad "publish_nightly_release without the CLI (rc=$rc): $out"
 fi
 
+# Pruning old nightlies runs the real CLI, whose `release delete` refuses
+# without --yes. The first prune (nightly #8, 2026-11-08) failed that way and
+# the refusal went to /dev/null. Stub the CLI with the same rule and check the
+# oldest nightly is deleted and the run succeeds.
+publish_and_prune() {
+  (
+    die() { echo "error: $*" >&2; exit 1; }
+    warn() { echo "warning: $*" >&2; }
+    oak_release_state() { echo published; }
+    oak_release() {
+      case "$1" in
+        list) printf '{"source":"remote","tags":[%s]}' "$NIGHTLIES" ;;
+        delete)
+          case " $* " in
+            *" --yes "*) echo "deleted $2" >&2 ;;
+            *) echo '{"error":"re-run with --yes"}'; return 2 ;;
+          esac ;;
+        *) echo "unexpected oak_release $*" >&2; return 1 ;;
+      esac
+    }
+    eval "$(sed -n '/^publish_nightly_release() {$/,/^}$/p' scripts/release-oak-ci.sh)"
+    set +u # bash 3.2 treats an empty EXPECTED[@] as unbound
+    printf '#!/bin/sh\n' > "$TMP/oak-stub" && chmod +x "$TMP/oak-stub"
+    OAK_API_KEY=key OAK_BIN="$TMP/oak-stub" EXPECTED=() STATE_DIR="$TMP" NIGHTLY_KEEP=2
+    publish_nightly_release 20261103.cccccccc
+  ) 2>&1
+}
+nj() { printf '{"name":"nightly-%s","prerelease":true,"draft":false,"published_at":"%s"}' "$1" "${1:0:8}"; }
+NIGHTLIES="$(nj 20261101.aaaaaaaa),$(nj 20261102.bbbbbbbb),$(nj 20261103.cccccccc)"
+out=$(publish_and_prune); rc=$?
+if [ "$rc" -eq 0 ] && [[ "$out" == *"deleted nightly-20261101.aaaaaaaa"* ]] \
+  && [[ "$out" != *"deleted nightly-20261102"* ]]; then
+  ok "publish_nightly_release prunes old nightlies with --yes"
+else
+  bad "publish_nightly_release prune (rc=$rc): $out"
+fi
+
 echo
 echo "release-state tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

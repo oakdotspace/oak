@@ -844,7 +844,7 @@ publish_nightly_release() {
     draft|absent)
       if [ "$state" = draft ]; then
         echo "Deleting the draft prerelease $tag an earlier run left."
-        oak_release delete "$tag" --json >/dev/null || die "can't delete the draft prerelease $tag (details above)."
+        oak_release delete "$tag" --yes --json >&2 || die "can't delete the draft prerelease $tag (details above)."
       fi
       (cd target/releases && oak_release create "$tag" --draft --prerelease --commit "$(state_get commit)" \
         --title "Nightly $build" --notes "Build of \`main\` at $(state_get commit). Rolling; deleted after $NIGHTLY_KEEP newer nightlies." \
@@ -863,7 +863,7 @@ publish_nightly_release() {
     || die "can't read the nightly prereleases (details above)."
   while IFS= read -r name; do
     echo "Deleting old nightly $name."
-    oak_release delete "$name" --json >/dev/null || die "can't delete $name (details above)."
+    oak_release delete "$name" --yes --json >&2 || die "can't delete $name (details above)."
   done < "$STATE_DIR/nightly-prune"
 }
 
@@ -883,7 +883,7 @@ publish_draft() {
     absent) ;;
     draft)
       echo "Deleting the draft release $version an earlier run left."
-      oak_release delete "$version" --json >/dev/null || die "can't delete the draft release $version (details above)."
+      oak_release delete "$version" --yes --json >&2 || die "can't delete the draft release $version (details above)."
       ;;
     *) die "release $version is already $state; fresh mode never changes a live release (published mid-run?). Deploy again so preflight picks the right mode." ;;
   esac
