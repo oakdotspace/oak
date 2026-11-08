@@ -515,18 +515,40 @@ pub(crate) fn write_sync_conflict_state(
     merged.store(repo)?;
 
     // Write the files the merge changed relative to the tree on disk
-    // (`worktree_root`); the merge's deletions land at `--continue`.
-    merge_tree::apply_tree_diff(
-        lock,
-        root,
+    // (`worktree_root`) and remove the ones it dropped — the parent's
+    // deletions and the old side of its renames — as a clean sync would.
+    // Leaving them would keep files on disk that match the branch HEAD, so
+    // `oak status` can't show them, while builds and tests still see them.
+    // A dropped file with local modifications stays on disk; `--continue`
+    // reports it as an unrelated local change.
+    let mut diff = merge_tree::WorktreeDiff::plan(
         repo,
         &[],
         worktree_root,
         &merged.root,
-        merge_tree::Removed::Keep,
+        merge_tree::Removed::Delete,
         branch_name,
         parent_name,
     )?;
+    if !diff.dropped().entries.is_empty() {
+        let dropped: std::collections::HashSet<&str> = diff
+            .dropped()
+            .entries
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        let modified: std::collections::HashSet<String> = super::commit::dirty_paths_in_scope(
+            repo,
+            root,
+            diff.dropped(),
+            &|path| dropped.contains(path),
+            &|_| false,
+        )?
+        .into_iter()
+        .collect();
+        diff.keep_dropped(&modified);
+    }
+    diff.apply(lock, root, repo)?;
 
     let state = SyncState {
         merged_manifest_hash: merged.root.0.clone(),

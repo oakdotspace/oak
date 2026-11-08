@@ -243,6 +243,131 @@ async fn conflicting_merge_lands_after_resolution() {
     assert_eq!(read(&d, "README.md"), "ours and theirs\n");
 }
 
+/// A conflicted `oak pull` must still land the parent's deletions and the
+/// old side of its renames: files `main` dropped since the fork, which the
+/// branch never touched, are gone from disk while the conflict is open and
+/// stay gone after `--continue` (they used to linger unreported, matching
+/// the branch HEAD, and break builds that scan the tree).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicted_pull_removes_files_parent_deleted() {
+    let h = Harness::start().await;
+    let seed = h.publish_seed_repo(&[
+        ("README.md", "hello\n"),
+        ("src/main.rs", "fn main() {}\n"),
+        ("src/old_name.rs", "pub fn moved() {}\n"),
+        ("gone/only.rs", "pub fn only() {}\n"),
+    ]);
+    h.ok(&seed, &["desc", "initial import"]);
+    assert_eq!(h.json(&seed, &["merge", "--json"])["merged"], true);
+
+    let b = h.clone("b", &[]);
+    let c = h.clone("c", &[]);
+    // The branch forks before `main` moves and only edits README.md, so the
+    // pull below conflicts there.
+    push_branch(&h, &c, "theirs", &[("README.md", "theirs\n")]);
+
+    // `main` deletes two files the other branch never touches, renames a
+    // third, and edits README.md.
+    h.ok(&b, &["switch", "-c", "cleanup"]);
+    std::fs::remove_file(b.join("src/main.rs")).unwrap();
+    std::fs::remove_file(b.join("gone/only.rs")).unwrap();
+    std::fs::remove_dir(b.join("gone")).unwrap();
+    std::fs::rename(b.join("src/old_name.rs"), b.join("src/new_name.rs")).unwrap();
+    write(&b, "README.md", "ours\n");
+    h.ok(&b, &["desc", "cleanup work"]);
+    h.ok(&b, &["commit"]);
+    h.ok(&b, &["push", "--json"]);
+    assert_eq!(h.json(&b, &["merge", "--json"])["merged"], true);
+
+    let pulled = h.oak(&c, &["pull"]);
+    assert_eq!(pulled.status.code(), Some(5), "{pulled:?}");
+    assert!(read(&c, "README.md").contains("<<<<<<<"));
+
+    let stale = ["src/main.rs", "src/old_name.rs", "gone/only.rs"];
+    for path in stale {
+        assert!(
+            !c.join(path).exists(),
+            "{path} should be gone while the conflict is open"
+        );
+    }
+    assert!(
+        !c.join("gone").exists(),
+        "emptied directory should be pruned"
+    );
+    assert_eq!(read(&c, "src/new_name.rs"), "pub fn moved() {}\n");
+
+    write(&c, "README.md", "ours and theirs\n");
+    h.ok(&c, &["pull", "--continue"]);
+    for path in stale {
+        assert!(
+            !c.join(path).exists(),
+            "{path} should stay gone after --continue"
+        );
+    }
+    assert_eq!(read(&c, "src/new_name.rs"), "pub fn moved() {}\n");
+    assert_eq!(read(&c, "README.md"), "ours and theirs\n");
+
+    // The recorded commit is the merge result, and a plain commit afterwards
+    // has nothing to sweep up.
+    h.ok(&c, &["push"]);
+    assert_eq!(h.json(&c, &["merge", "--json"])["merged"], true);
+    let d = h.clone("d", &[]);
+    for path in stale {
+        assert!(!d.join(path).exists(), "{path} resurrected on main");
+    }
+    assert_eq!(read(&d, "src/new_name.rs"), "pub fn moved() {}\n");
+    assert_eq!(read(&d, "README.md"), "ours and theirs\n");
+}
+
+/// The conflict write-out removes only dropped files that still match the
+/// branch HEAD: an uncommitted edit to a file `main` deleted stays on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicted_pull_keeps_locally_modified_file_parent_deleted() {
+    let h = Harness::start().await;
+    seeded_main(&h);
+    let b = h.clone("b", &[]);
+    let c = h.clone("c", &[]);
+    push_branch(&h, &c, "theirs", &[("README.md", "theirs\n")]);
+
+    h.ok(&b, &["switch", "-c", "cleanup"]);
+    std::fs::remove_file(b.join("src/main.rs")).unwrap();
+    write(&b, "README.md", "ours\n");
+    h.ok(&b, &["desc", "cleanup work"]);
+    h.ok(&b, &["commit"]);
+    h.ok(&b, &["push", "--json"]);
+    assert_eq!(h.json(&b, &["merge", "--json"])["merged"], true);
+
+    write(&c, "src/main.rs", "fn main() { local_edit(); }\n");
+    let pulled = h.oak(&c, &["pull"]);
+    assert_eq!(pulled.status.code(), Some(5), "{pulled:?}");
+    assert_eq!(read(&c, "src/main.rs"), "fn main() { local_edit(); }\n");
+}
+
+/// `oak pull --abort` restores the files the conflict write-out removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_pull_restores_files_parent_deleted() {
+    let h = Harness::start().await;
+    seeded_main(&h);
+    let b = h.clone("b", &[]);
+    let c = h.clone("c", &[]);
+    push_branch(&h, &c, "theirs", &[("README.md", "theirs\n")]);
+
+    h.ok(&b, &["switch", "-c", "cleanup"]);
+    std::fs::remove_file(b.join("src/main.rs")).unwrap();
+    write(&b, "README.md", "ours\n");
+    h.ok(&b, &["desc", "cleanup work"]);
+    h.ok(&b, &["commit"]);
+    h.ok(&b, &["push", "--json"]);
+    assert_eq!(h.json(&b, &["merge", "--json"])["merged"], true);
+
+    let pulled = h.oak(&c, &["pull"]);
+    assert_eq!(pulled.status.code(), Some(5), "{pulled:?}");
+    assert!(!c.join("src/main.rs").exists());
+    h.ok(&c, &["pull", "--abort"]);
+    assert_eq!(read(&c, "src/main.rs"), "fn main() {}\n");
+    assert_eq!(read(&c, "README.md"), "theirs\n");
+}
+
 /// Rename syncs to the server and stays clonable; remote review and fenced
 /// remote close work against the live listing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

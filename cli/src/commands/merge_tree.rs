@@ -242,7 +242,7 @@ pub(crate) enum Removed {
     /// Delete them (when unmodified files, never directories) and prune the
     /// directories that empties — a merge landing.
     Delete,
-    /// Leave them: a conflict write-out, whose deletions land at
+    /// Leave them: `oak merge`'s conflict write-out, whose deletions land at
     /// `--continue`.
     Keep,
 }
@@ -329,6 +329,20 @@ impl WorktreeDiff {
     /// The files [`Self::apply`] writes.
     pub(crate) fn target(&self) -> &Manifest {
         &self.target
+    }
+
+    /// The tracked files the new snapshot drops ([`Removed::Delete`] removes
+    /// them from disk).
+    pub(crate) fn dropped(&self) -> &Manifest {
+        &self.dropped
+    }
+
+    /// Leave `paths` on disk even under [`Removed::Delete`]: dropped files
+    /// with local modifications a conflict write-out must not destroy.
+    pub(crate) fn keep_dropped(&mut self, paths: &HashSet<String>) {
+        if !paths.is_empty() {
+            self.dropped.entries.retain(|e| !paths.contains(&e.path));
+        }
     }
 
     /// Write the planned files (and, for [`Removed::Delete`], remove the

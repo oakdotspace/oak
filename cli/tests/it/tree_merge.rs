@@ -279,8 +279,9 @@ async fn local_merge_moves_worktree_by_tree_diff() {
 
 /// A content conflict pauses the sync with the tree-level result recorded:
 /// SYNC_STATE names a stored root holding both sides' clean changes and the
-/// markered file, the write-out lands only what the merge changed, and
-/// `--continue` commits the resolution plus the deferred deletion.
+/// markered file, the write-out lands only what the merge changed
+/// (including the parent's deletion), and `--continue` commits the
+/// resolution.
 #[tokio::test(flavor = "current_thread")]
 async fn sync_conflict_records_tree_result_and_continue_commits_it() {
     let temp = TempDir::new().unwrap();
@@ -353,8 +354,8 @@ async fn sync_conflict_records_tree_result_and_continue_commits_it() {
     assert_eq!(read(temp.path(), "src/lib/app.rs"), markered);
     assert_eq!(read(temp.path(), "d4/f3.txt"), "parent\n");
     assert!(
-        temp.path().join("d3/f2.txt").exists(),
-        "deletions land at --continue"
+        !temp.path().join("d3/f2.txt").exists(),
+        "the parent's deletion lands with the conflict write-out"
     );
 
     fs::write(temp.path().join("src/lib/app.rs"), "a\nB\nc\n").unwrap();

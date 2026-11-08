@@ -30,7 +30,7 @@ pub enum DeleteScope<'a> {
     /// a fast-forward (pull) that must preserve the user's untracked files
     /// while still applying upstream deletions.
     TrackedRemoved { old: &'a Manifest },
-    /// Delete nothing (merge/sync conflict write-out).
+    /// Delete nothing (`oak merge` conflict write-out).
     Nothing,
 }
 
