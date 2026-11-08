@@ -235,6 +235,30 @@ The repo defaults to the current checkout's. Setting the current value is a
 no-op (`"changed": false` in JSON). Exit `6` when the repo is not found, the
 caller isn't allowed, or the server is unreachable.
 
+### oak site SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
+Oak Pages: static sites served at `https://NAME.oak.page/` from a folder of a
+repo's `main` branch. Names are globally unique DNS labels (lowercase letters,
+digits, inner `-`, max 63, no `--` at characters 3-4); one repo can have many
+sites. The repo defaults to the current checkout's. `--json` prints the
+server's JSON unchanged.
+
+```bash
+oak site check docs                       # is the name free? (exit 1 when taken)
+oak site create docs --dir public --spa   # prints https://docs.oak.page/
+oak site list [--org ORG]                 # this repo's sites, or an organization's
+oak site show docs
+oak site set docs --dir site --no-spa
+oak site set docs --password-user ann --password-file pw.txt   # or --no-password
+oak site rename docs handbook
+oak site deploys docs
+oak site redeploy docs                    # exit 1 if the deploy fails
+oak site rollback docs [--to ID]
+oak site rm docs --yes
+oak open --site docs                      # open https://docs.oak.page/
+```
+
+Server errors exit `6` with the server's message; bad names exit `2`.
+
 ### oak doctor --repo ORG/REPO [-r URL] --verify metadata [--json]
 Inspect remote commit/tree/blob/mapping integrity. `--verify metadata` is the
 cheap structural mode. Physical `existence`/`bytes` modes require login;
@@ -805,8 +829,9 @@ userinfo/query stripped), plus background network behaviour: the once-per-24h up
 ### oak archive [-o OUTPUT]
 Zip archive of the tree.
 
-### oak open
-Open the repo on the server in a browser.
+### oak open [--site NAME] [--print|--json]
+Open the repo on the server in a browser, or with `--site NAME` the Oak
+Pages site at `https://NAME.oak.page/` (JSON `target: "pages_site"`).
 
 ### oak feedback [-m TEXT|--file FILE]
 Send feedback to the Oak team. Non-interactive callers must pass `-m` or

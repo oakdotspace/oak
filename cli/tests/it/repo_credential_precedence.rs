@@ -52,18 +52,10 @@ fn oak_command(home: &Path, cwd: &Path) -> tokio::process::Command {
 #[tokio::test]
 async fn site_request_prefers_repo_token_when_environment_is_blank() {
     let server = MockServer::start().await;
-    Mock::given(method("PUT"))
-        .and(path("/api/orgs/oak/site"))
+    Mock::given(method("GET"))
+        .and(path("/api/oak/repo/pages/sites"))
         .and(header("authorization", format!("Bearer {REPO_TOKEN}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "organization_slug": "oak",
-            "repo_name": "repo",
-            "branch": "main",
-            "source_dir": "/",
-            "url": "https://oak.example/",
-            "created_at": "2026-01-01T00:00:00Z",
-            "updated_at": "2026-01-01T00:00:00Z"
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sites": [] })))
         .expect(1)
         .mount(&server)
         .await;
@@ -75,7 +67,7 @@ async fn site_request_prefers_repo_token_when_environment_is_blank() {
     write_account_credential(home.path(), &server.uri());
 
     let output = oak_command(home.path(), &checkout)
-        .args(["site", "enable", "--remote", &server.uri()])
+        .args(["site", "list", "--remote", &server.uri()])
         .output()
         .await
         .unwrap();

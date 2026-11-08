@@ -58,7 +58,7 @@ pub struct VisibilityJson {
 }
 
 /// Resolve `(owner, name)` from `--repo` or the cwd's linked repo.
-fn resolve_repo(work_path: &Path, repo_arg: Option<&str>) -> Result<(String, String)> {
+pub(super) fn resolve_repo(work_path: &Path, repo_arg: Option<&str>) -> Result<(String, String)> {
     if let Some(spec) = repo_arg {
         return parse_owner_repo(spec);
     }
@@ -73,7 +73,7 @@ fn resolve_repo(work_path: &Path, repo_arg: Option<&str>) -> Result<(String, Str
 
 /// Remote precedence: explicit flag/env (already folded in by the caller),
 /// then the checkout's stored remote, then the public default.
-fn resolve_remote(work_path: &Path, explicit: Option<&str>) -> String {
+pub(super) fn resolve_remote(work_path: &Path, explicit: Option<&str>) -> String {
     if let Some(remote) = explicit {
         return remote.trim_end_matches('/').to_string();
     }

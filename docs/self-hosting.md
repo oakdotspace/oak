@@ -38,6 +38,8 @@ oak clone http://oak.internal:8080/acme/app
   visibility` reports and changes, but it is not enforced: anyone holding the
   token can read and write every repo.
 - **No CI.** `oak ci runs` is always empty, and merges are never CI-gated.
+- **No Oak Pages.** `oak site` talks to oak.space's Pages API, which
+  `oak serve` doesn't implement.
 - **No event stream, activity heartbeat, or user preferences.** `oak watch`
   falls back to polling main every 30 s (`OAK_WATCH_POLL_SECS`), skips the
   Active heartbeat, and uses only local `oak config` settings.

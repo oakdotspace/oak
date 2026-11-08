@@ -608,7 +608,8 @@ enum Commands {
         action: BlobCommands,
     },
 
-    /// Static-site (Pages-style) management
+    /// Oak Pages: static sites served at https://NAME.oak.page/ from a
+    /// folder of a repo's main branch
     Site {
         #[command(subcommand)]
         action: SiteCommands,
@@ -981,6 +982,10 @@ enum Commands {
         /// Emit the URL and repository identity as JSON without launching a browser
         #[arg(long)]
         json: bool,
+
+        /// Open the Oak Pages site NAME (https://NAME.oak.page/) instead
+        #[arg(long, value_name = "NAME")]
+        site: Option<String>,
     },
 
     /// Send feedback or a feature request to the Oak team
@@ -3014,57 +3019,244 @@ enum MountCommands {
     },
 }
 
+/// Flags shared by every `oak site` subcommand.
+#[derive(clap::Args, Clone, Default)]
+struct SiteTargetArgs {
+    /// Repository as OWNER/NAME (default: this checkout's repo)
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: Option<String>,
+
+    /// Remote server URL
+    #[arg(short, long)]
+    remote: Option<String>,
+
+    /// Print the server's JSON response
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand)]
 enum SiteCommands {
-    /// Enable Pages-style hosting for an organization, serving the chosen
-    /// repo's `main` branch at <organization>.<base_domain>/. Defaults:
-    /// source=/. From inside a checkout, the repo and organization are
-    /// inferred from the cwd; pass --repo org/repo to override.
-    Enable {
-        /// Repo to publish (org/repo). Defaults to the repo for the
-        /// current directory. The org is the organization whose site is
-        /// being configured.
-        #[arg(short, long, value_name = "ORG/REPO")]
-        repo: Option<String>,
-        /// Remote server URL
-        #[arg(long)]
-        remote: Option<String>,
-        /// Branch whose head is served (default: main; currently always main)
-        #[arg(short, long)]
-        branch: Option<String>,
-        /// Repo-relative source directory (default: /)
-        #[arg(short, long)]
-        source: Option<String>,
-    },
-
-    /// Disable Pages hosting for an organization.
-    Disable {
-        /// Organization slug to operate on. Defaults to the organization owning
-        /// the current directory's repo.
-        #[arg(short, long)]
-        organization: Option<String>,
-        /// Remote server URL
-        #[arg(long)]
-        remote: Option<String>,
-    },
-
-    /// Show the site config for an organization.
-    Show {
-        /// Organization slug to operate on. Defaults to the organization owning
-        /// the current directory's repo.
-        #[arg(short, long)]
-        organization: Option<String>,
-        /// Remote server URL
-        #[arg(long)]
-        remote: Option<String>,
-    },
-
-    /// List all organization sites the caller can see.
+    /// List this repo's sites (or an organization's, with --org)
     List {
-        /// Remote server URL
-        #[arg(long)]
-        remote: Option<String>,
+        /// List every site of this organization instead of this repo's
+        #[arg(long, value_name = "ORG")]
+        org: Option<String>,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
     },
+
+    /// Create a site serving a folder of this repo's main branch at
+    /// https://NAME.oak.page/
+    Create {
+        /// Globally unique site name (lowercase letters, digits, '-')
+        name: String,
+
+        /// Repo-relative folder to serve (default: /)
+        #[arg(long, value_name = "PATH")]
+        dir: Option<String>,
+
+        /// Serve /index.html for paths that match no file (single-page apps)
+        #[arg(long)]
+        spa: bool,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Show a site's settings and live deployment
+    Show {
+        name: String,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Rename a site (its URL changes to https://NEW.oak.page/)
+    Rename {
+        name: String,
+
+        /// The new site name
+        new_name: String,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Change a site's folder, SPA fallback, or password protection
+    Set {
+        name: String,
+
+        /// Repo-relative folder to serve
+        #[arg(long, value_name = "PATH")]
+        dir: Option<String>,
+
+        /// Turn the single-page-app fallback on
+        #[arg(long, conflicts_with = "no_spa")]
+        spa: bool,
+
+        /// Turn the single-page-app fallback off
+        #[arg(long)]
+        no_spa: bool,
+
+        /// Require HTTP basic auth with this username (needs --password-file)
+        #[arg(
+            long,
+            value_name = "USER",
+            requires = "password_file",
+            conflicts_with = "no_password"
+        )]
+        password_user: Option<String>,
+
+        /// File holding the basic-auth password ('-' for stdin; needs --password-user)
+        #[arg(
+            long,
+            value_name = "FILE",
+            requires = "password_user",
+            conflicts_with = "no_password"
+        )]
+        password_file: Option<PathBuf>,
+
+        /// Remove password protection
+        #[arg(long)]
+        no_password: bool,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Delete a site; its name becomes available to others
+    #[command(alias = "delete")]
+    Rm {
+        name: String,
+
+        /// Confirm the deletion
+        #[arg(long, short = 'y')]
+        yes: bool,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// List a site's deployments (newest first)
+    Deploys {
+        name: String,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Deploy the current main again (exit 1 if the deploy fails)
+    Redeploy {
+        name: String,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Make an earlier deployment live again (default: the previous one)
+    Rollback {
+        name: String,
+
+        /// Deployment ID to roll back to
+        #[arg(long, value_name = "ID")]
+        to: Option<i64>,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Check whether a site name is available (exit 1 if it is not)
+    Check {
+        name: String,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+}
+
+impl SiteCommands {
+    fn target(&self) -> &SiteTargetArgs {
+        match self {
+            SiteCommands::List { target, .. }
+            | SiteCommands::Create { target, .. }
+            | SiteCommands::Show { target, .. }
+            | SiteCommands::Rename { target, .. }
+            | SiteCommands::Set { target, .. }
+            | SiteCommands::Rm { target, .. }
+            | SiteCommands::Deploys { target, .. }
+            | SiteCommands::Redeploy { target, .. }
+            | SiteCommands::Rollback { target, .. }
+            | SiteCommands::Check { target, .. } => target,
+        }
+    }
+
+    /// Split into the shared target flags and the action `commands::site`
+    /// runs. Reads `--password-file` here, so a bad file is a usage error.
+    fn into_action(self) -> oak_core::Result<(SiteTargetArgs, commands::site::SiteAction, bool)> {
+        use commands::site::{PasswordChange, SiteAction};
+        let mut confirmed = true;
+        let (target, action) = match self {
+            SiteCommands::List { org, target } => (target, SiteAction::List { org }),
+            SiteCommands::Create {
+                name,
+                dir,
+                spa,
+                target,
+            } => (target, SiteAction::Create { name, dir, spa }),
+            SiteCommands::Show { name, target } => (target, SiteAction::Show { name }),
+            SiteCommands::Rename {
+                name,
+                new_name,
+                target,
+            } => (target, SiteAction::Rename { name, new_name }),
+            SiteCommands::Set {
+                name,
+                dir,
+                spa,
+                no_spa,
+                password_user,
+                password_file,
+                no_password,
+                target,
+            } => {
+                let spa = match (spa, no_spa) {
+                    (true, _) => Some(true),
+                    (_, true) => Some(false),
+                    _ => None,
+                };
+                let password = match (password_user, password_file) {
+                    (Some(username), Some(file)) => Some(PasswordChange::Set {
+                        username,
+                        password: commands::site::read_password_file(&file)?,
+                    }),
+                    _ if no_password => Some(PasswordChange::Remove),
+                    _ => None,
+                };
+                (
+                    target,
+                    SiteAction::Set {
+                        name,
+                        dir,
+                        spa,
+                        password,
+                    },
+                )
+            }
+            SiteCommands::Rm { name, yes, target } => {
+                confirmed = yes;
+                (target, SiteAction::Rm { name })
+            }
+            SiteCommands::Deploys { name, target } => (target, SiteAction::Deploys { name }),
+            SiteCommands::Redeploy { name, target } => (target, SiteAction::Redeploy { name }),
+            SiteCommands::Rollback { name, to, target } => {
+                (target, SiteAction::Rollback { name, to })
+            }
+            SiteCommands::Check { name, target } => (target, SiteAction::Check { name }),
+        };
+        Ok((target, action, confirmed))
+    }
 }
 
 #[derive(Subcommand)]
@@ -3232,6 +3424,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
             action: AuthCommands::Status { json, .. },
         } => *json,
         Commands::Release { action } => action.target().json,
+        Commands::Site { action } => action.target().json,
         Commands::Access { json, .. }
         | Commands::Owners { json, .. }
         | Commands::Team { json, .. }
@@ -3356,6 +3549,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
             action: AuthCommands::Status { json: true, .. },
         } => true,
         Commands::Release { action } if action.target().json => true,
+        Commands::Site { action } if action.target().json => true,
         Commands::Access { json: true, .. }
         | Commands::Owners { json: true, .. }
         | Commands::Team { json: true, .. }
@@ -5258,49 +5452,38 @@ fn main() {
             } => commands::change::export(&cwd, &capture_id, &output, json),
         },
 
-        Commands::Site { action } => match action {
-            SiteCommands::Enable {
-                repo,
-                remote,
-                branch,
-                source,
-            } => (|| {
-                let remote = remote_arg_or_env(remote.as_deref())?;
-                rt.block_on(commands::site::enable(
-                    &cwd,
-                    repo.as_deref(),
-                    remote.as_deref(),
-                    branch.as_deref(),
-                    source.as_deref(),
-                ))
-            })(),
-            SiteCommands::Disable {
-                organization,
-                remote,
-            } => (|| {
-                let remote = remote_arg_or_env(remote.as_deref())?;
-                rt.block_on(commands::site::disable(
-                    &cwd,
-                    organization.as_deref(),
-                    remote.as_deref(),
-                ))
-            })(),
-            SiteCommands::Show {
-                organization,
-                remote,
-            } => (|| {
-                let remote = remote_arg_or_env(remote.as_deref())?;
-                rt.block_on(commands::site::show(
-                    &cwd,
-                    organization.as_deref(),
-                    remote.as_deref(),
-                ))
-            })(),
-            SiteCommands::List { remote } => (|| {
-                let remote = remote_arg_or_env(remote.as_deref())?;
-                rt.block_on(commands::site::list(&cwd, remote.as_deref()))
-            })(),
-        },
+        Commands::Site { action } => (|| {
+            let (target, action, confirmed) = action.into_action()?;
+            if let commands::site::SiteAction::Rm { name } = &action {
+                if !confirmed {
+                    if target.json || !output::can_prompt() {
+                        return Err(oak_core::OakError::InvalidArgument(format!(
+                            "deleting a site takes its URL offline; re-run with --yes to delete '{name}'"
+                        )));
+                    }
+                    output::print_raw(&format!(
+                        "Delete site {name}? Its URL stops working and the name can be taken. [y/N] "
+                    ));
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        output::info("Cancelled; nothing was deleted.");
+                        return Ok(());
+                    }
+                }
+            }
+            let remote = remote_arg_or_env(target.remote.as_deref())?;
+            match rt.block_on(commands::site::run(
+                &cwd,
+                target.repo.as_deref(),
+                remote.as_deref(),
+                target.json,
+                action,
+            ))? {
+                0 => Ok(()),
+                code => output::exit_process(code),
+            }
+        })(),
 
         Commands::Sparse { action, json } => (|| {
             use commands::sparse::SparseAction;
@@ -6158,13 +6341,14 @@ fn main() {
             }
         })(),
 
-        Commands::Open { print, json } => {
+        Commands::Open { print, json, site } => {
+            let site = site.as_deref();
             if json {
-                commands::open::run_json(&cwd)
+                commands::open::run_json(&cwd, site)
             } else if print {
-                commands::open::run_print(&cwd)
+                commands::open::run_print(&cwd, site)
             } else {
-                commands::open::run(&cwd)
+                commands::open::run(&cwd, site)
             }
         }
 
@@ -7219,6 +7403,168 @@ mod tests {
             "http://127.0.0.1:8080/acme/..",
         ] {
             assert!(split_oak_repo_url(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    fn parse_site(args: &[&str]) -> SiteCommands {
+        match Cli::try_parse_from(args)
+            .expect("args should parse")
+            .command
+        {
+            Commands::Site { action } => action,
+            _ => panic!("expected the Site subcommand"),
+        }
+    }
+
+    #[test]
+    fn site_subcommands_share_repo_remote_and_json_flags() {
+        let cmd = parse_site(&[
+            "oak",
+            "site",
+            "create",
+            "docs",
+            "--dir",
+            "public",
+            "--spa",
+            "--repo",
+            "acme/web",
+            "-r",
+            "https://example.test",
+            "--json",
+        ]);
+        let target = cmd.target().clone();
+        assert_eq!(target.repo.as_deref(), Some("acme/web"));
+        assert_eq!(target.remote.as_deref(), Some("https://example.test"));
+        assert!(target.json);
+        let (_, action, confirmed) = cmd.into_action().unwrap();
+        assert!(confirmed);
+        assert!(matches!(
+            action,
+            commands::site::SiteAction::Create { ref name, ref dir, spa: true }
+                if name == "docs" && dir.as_deref() == Some("public")
+        ));
+
+        let (_, action, _) = parse_site(&["oak", "site", "list", "--org", "acme"])
+            .into_action()
+            .unwrap();
+        assert!(
+            matches!(action, commands::site::SiteAction::List { org: Some(ref o) } if o == "acme")
+        );
+
+        let (_, action, _) = parse_site(&["oak", "site", "rollback", "docs", "--to", "42"])
+            .into_action()
+            .unwrap();
+        assert!(matches!(
+            action,
+            commands::site::SiteAction::Rollback { to: Some(42), .. }
+        ));
+
+        let (_, action, _) = parse_site(&["oak", "site", "rename", "docs", "handbook"])
+            .into_action()
+            .unwrap();
+        assert!(matches!(
+            action,
+            commands::site::SiteAction::Rename { ref new_name, .. } if new_name == "handbook"
+        ));
+    }
+
+    #[test]
+    fn site_rm_needs_yes_to_be_confirmed() {
+        let (_, _, confirmed) = parse_site(&["oak", "site", "rm", "docs"])
+            .into_action()
+            .unwrap();
+        assert!(!confirmed);
+        let (_, _, confirmed) = parse_site(&["oak", "site", "rm", "docs", "--yes"])
+            .into_action()
+            .unwrap();
+        assert!(confirmed);
+    }
+
+    #[test]
+    fn site_set_maps_spa_and_password_flags() {
+        use commands::site::{PasswordChange, SiteAction};
+        let temp = tempfile::TempDir::new().unwrap();
+        let pw = temp.path().join("pw");
+        std::fs::write(&pw, "hunter2\n").unwrap();
+        let pw = pw.to_str().unwrap();
+
+        let (_, action, _) = parse_site(&[
+            "oak",
+            "site",
+            "set",
+            "docs",
+            "--no-spa",
+            "--password-user",
+            "ann",
+            "--password-file",
+            pw,
+        ])
+        .into_action()
+        .unwrap();
+        match action {
+            SiteAction::Set {
+                spa, password, dir, ..
+            } => {
+                assert_eq!(spa, Some(false));
+                assert_eq!(dir, None);
+                assert_eq!(
+                    password,
+                    Some(PasswordChange::Set {
+                        username: "ann".into(),
+                        password: "hunter2".into()
+                    })
+                );
+            }
+            _ => panic!("expected Set"),
+        }
+
+        let (_, action, _) = parse_site(&["oak", "site", "set", "docs", "--no-password"])
+            .into_action()
+            .unwrap();
+        assert!(matches!(
+            action,
+            SiteAction::Set {
+                password: Some(PasswordChange::Remove),
+                spa: None,
+                ..
+            }
+        ));
+
+        for bad in [
+            &["oak", "site", "set", "docs", "--spa", "--no-spa"][..],
+            &["oak", "site", "set", "docs", "--password-user", "ann"],
+            &["oak", "site", "set", "docs", "--password-file", "f"],
+            &[
+                "oak",
+                "site",
+                "set",
+                "docs",
+                "--no-password",
+                "--password-user",
+                "a",
+                "--password-file",
+                "f",
+            ],
+            &["oak", "site", "enable"],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad).is_err(),
+                "{bad:?} should not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn open_accepts_a_pages_site() {
+        match Cli::try_parse_from(["oak", "open", "--site", "docs", "--print"])
+            .unwrap()
+            .command
+        {
+            Commands::Open { site, print, .. } => {
+                assert_eq!(site.as_deref(), Some("docs"));
+                assert!(print);
+            }
+            _ => panic!("expected Open"),
         }
     }
 

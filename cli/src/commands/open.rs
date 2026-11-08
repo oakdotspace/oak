@@ -12,7 +12,9 @@ pub struct OpenTargetJson {
     /// The URL `oak open` launches.
     pub url: String,
     /// `branch` (the current branch's page), `repo` (repository home: the
-    /// branch is closed, unpublished, or detached), or `site` (no checkout).
+    /// branch is closed, unpublished, or detached), `site` (the oak.space
+    /// home page: no checkout), or `pages_site` (`--site NAME`: an Oak Pages
+    /// site at https://NAME.oak.page/).
     pub target: &'static str,
     pub branch: Option<String>,
     #[serde(flatten)]
@@ -84,8 +86,25 @@ pub fn resolve_target(path: &Path) -> Result<OpenTargetJson> {
     }
 }
 
-pub fn run(path: &Path) -> Result<()> {
-    let url = resolve_target(path)?.url;
+/// What `oak open [--site NAME]` would open. With a site name, the target is
+/// that Oak Pages site and no checkout is consulted.
+pub fn resolve(path: &Path, site: Option<&str>) -> Result<OpenTargetJson> {
+    let Some(name) = site else {
+        return resolve_target(path);
+    };
+    super::site::validate_site_name(name)?;
+    Ok(OpenTargetJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        url: super::site::site_url(name),
+        target: "pages_site",
+        branch: None,
+        identity: super::RepoIdentityJson::default(),
+        launched: false,
+    })
+}
+
+pub fn run(path: &Path, site: Option<&str>) -> Result<()> {
+    let url = resolve(path, site)?.url;
 
     open::that(&url).map_err(|e| OakError::Io(std::io::Error::other(e)))?;
 
@@ -94,15 +113,15 @@ pub fn run(path: &Path) -> Result<()> {
 }
 
 /// `oak open --print`: the URL alone on stdout; no browser.
-pub fn run_print(path: &Path) -> Result<()> {
-    let target = resolve_target(path)?;
+pub fn run_print(path: &Path, site: Option<&str>) -> Result<()> {
+    let target = resolve(path, site)?;
     output::print_line(&target.url);
     Ok(())
 }
 
 /// `oak open --json`: the URL plus identity as one JSON document; no browser.
-pub fn run_json(path: &Path) -> Result<()> {
-    output::print_json(&resolve_target(path)?)
+pub fn run_json(path: &Path, site: Option<&str>) -> Result<()> {
+    output::print_json(&resolve(path, site)?)
 }
 
 /// Whether the branch page on the server is worth linking to. Returns `false`
@@ -131,6 +150,19 @@ mod tests {
         assert_eq!(target.target, "site");
         assert!(!target.launched);
         assert_eq!(target.identity.web_url, None);
+    }
+
+    #[test]
+    fn site_flag_opens_the_pages_url_without_a_checkout() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = resolve(temp.path(), Some("docs")).unwrap();
+        assert_eq!(target.target, "pages_site");
+        assert_eq!(target.url, "https://docs.oak.page/");
+        assert!(!target.launched);
+        assert!(matches!(
+            resolve(temp.path(), Some("Not_Valid")).unwrap_err(),
+            OakError::InvalidArgument(_)
+        ));
     }
 
     #[test]
@@ -165,7 +197,7 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         crate::commands::init::run(temp.path(), false).unwrap();
 
-        let err = run(temp.path()).unwrap_err();
+        let err = run(temp.path(), None).unwrap_err();
         assert!(matches!(
             resolve_target(temp.path()).unwrap_err(),
             OakError::Config(_)
