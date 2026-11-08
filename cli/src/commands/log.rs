@@ -364,11 +364,11 @@ fn walk_history_from_branch_filtered(
     walk_ancestry_filtered(repo, head, cap, keep)
 }
 
-/// The closed branch a project import keeps a repo's rewritten history on.
+/// The closed branch a repo move keeps the moved repo's rewritten history on.
 const IMPORTED_HISTORY_PREFIX: &str = "imported-history-";
 
-/// A merge that brought a repo in as a project: its history continues through
-/// the merge parent, so it reads as this project's own log. An ordinary squash
+/// A merge that moved a repo into a directory: its history continues through
+/// the merge parent, so it reads as that directory's own log. An ordinary squash
 /// merge's parent is left alone: the squash is the history there.
 fn imported_history(repo: &dyn Repository, commit: &Commit) -> Result<Option<Hash>> {
     let Some(merge_parent) = &commit.merge_parent_hash else {

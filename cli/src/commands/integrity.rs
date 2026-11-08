@@ -1151,12 +1151,6 @@ async fn probe_clone_preflight_capability(
 /// What a clone preflight says when the server has no such repo (or hides it).
 const CLONE_REPO_NOT_FOUND: &str = "was not found or the presented credential was rejected";
 
-/// Did a clone fail because the server has no repo by that name? `oak clone
-/// ORG/NAME` then asks whether `NAME` is a project instead.
-pub fn is_clone_repo_not_found(error: &OakError) -> bool {
-    matches!(error, OakError::Server(message) if message.contains(CLONE_REPO_NOT_FOUND))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn preflight_clone_with_policy_and_verification(
     remote: &str,

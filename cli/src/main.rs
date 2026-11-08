@@ -136,7 +136,7 @@ enum Commands {
 
         /// Bypass the server-side CI merge gate. Use only after inspecting
         /// the failed or stuck CI run; this maps to the merge API's
-        /// `?force=1` override. Project approvals are separate: only an org
+        /// `?force=1` override. Boundary approvals are separate: only an org
         /// admin can force those, and by default only on the branch page.
         #[arg(long)]
         force: bool,
@@ -629,44 +629,76 @@ enum Commands {
         json: bool,
     },
 
-    /// Show or change the view a project checkout holds (`oak clone
-    /// ORG/PROJECT` makes one): which paths are on disk and on the wire.
-    /// Changing it re-acquires the checkout under the new view, so it refuses
-    /// while there is uncommitted, untracked or unpushed work.
-    View {
-        #[command(subcommand)]
-        action: Option<ViewCommands>,
+    /// List a repo's ownership boundaries: each directory with its owner
+    /// team, whether a change there needs that team's approval (`required`,
+    /// `advisory` or `off`), and who may read and write it. Boundaries live on
+    /// the server; ones over directories you can't read aren't listed.
+    Access {
+        /// The repository as OWNER/NAME, instead of this checkout's.
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+
+        /// Remote server URL (with --repo).
+        #[arg(short, long)]
+        remote: Option<String>,
 
         /// Emit machine-readable JSON.
-        #[arg(long, global = true)]
+        #[arg(long)]
         json: bool,
     },
 
-    /// Discover the projects of a company repo (directories with an
-    /// `OAK_PROJECT` file): what exists, what each needs, what depends on it,
-    /// and who owns a path. Inside a checkout it reads the project files
-    /// committed at HEAD; `--org ORG` reads the server's index instead (no
-    /// checkout needed).
-    Project {
-        #[command(subcommand)]
-        action: ProjectCommands,
+    /// Who owns a path: the deepest ownership boundary covering it. With
+    /// --branch, the boundaries the current branch touches, with their owner
+    /// teams, approval settings and approval state (the same block rides on
+    /// `oak finish --json` and `oak merge --json`). Read-only.
+    Owners {
+        /// A repo-relative path.
+        #[arg(
+            value_name = "PATH",
+            required_unless_present = "branch",
+            conflicts_with = "branch"
+        )]
+        path: Option<String>,
+
+        /// The boundaries the current branch touches.
+        #[arg(long)]
+        branch: bool,
+
+        /// The repository as OWNER/NAME, instead of this checkout's.
+        #[arg(long, value_name = "OWNER/NAME", conflicts_with = "branch")]
+        repo: Option<String>,
+
+        /// Remote server URL (with --repo).
+        #[arg(short, long)]
+        remote: Option<String>,
 
         /// Emit machine-readable JSON.
-        #[arg(long, global = true)]
+        #[arg(long)]
         json: bool,
+    },
 
-        /// Read the server's project index for this org's company repo
-        /// instead of the local checkout.
+    /// An org's teams: lists of people that ownership boundaries name
+    /// (`@team/web`). A member of a sub-team counts as a member of every team
+    /// above it; a team's maintainers run it and every team below it.
+    Team {
+        #[command(subcommand)]
+        action: TeamCommands,
+
+        /// The org (default: this checkout's).
         #[arg(long, global = true, value_name = "ORG")]
         org: Option<String>,
 
-        /// Server for `--org` (defaults to OAK_REMOTE, then oak.space).
+        /// Remote server URL (defaults to OAK_REMOTE, then oak.space).
         #[arg(long, global = true, value_name = "URL")]
         remote: Option<String>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long, global = true)]
+        json: bool,
     },
 
     /// List a directory on the remote without a clone or checkout change
-    /// (e.g. another project you don't have locally). Permission-filtered by
+    /// (e.g. a directory outside a partial checkout). Permission-filtered by
     /// the server; never changes refs or the working tree.
     Ls {
         /// Repo-relative directory (default: the repo root).
@@ -748,18 +780,18 @@ enum Commands {
         action: CiCommands,
     },
 
-    /// Approve a branch's changes to a project you maintain.
+    /// Approve a branch's changes inside ownership boundaries your team owns.
     ///
-    /// In a repo with projects, `oak merge` is refused (HTTP 409,
-    /// `approvals_required`) until a maintainer of every touched project, who
-    /// didn't work on the branch, approves its slice of the diff. Editing that
-    /// slice needs a new approval; other pushes keep it.
+    /// Where a boundary's approval setting is `required`, `oak merge` is
+    /// refused (HTTP 409, `approvals_required`) until someone in its owner
+    /// team, who didn't work on the branch, approves the branch's changes
+    /// there. Editing them needs a new approval; other pushes keep it.
     ///
     /// An approval comes from a person: use the branch page, or an API key
     /// created with the `Review` scope under Settings → API keys
     /// (`OAK_API_KEY=<key> oak approve`). `oak login` tokens, ordinary keys and
-    /// service accounts are refused. With no --project, approves every touched
-    /// project you may. Run from a checkout, or name the target with --repo.
+    /// service accounts are refused. With no --path, approves every touched
+    /// boundary you may. Run from a checkout, or name the target with --repo.
     Approve {
         /// The branch (defaults to the current one).
         #[arg(value_name = "BRANCH", conflicts_with = "branch_flag")]
@@ -769,9 +801,9 @@ enum Commands {
         #[arg(long = "branch", value_name = "NAME")]
         branch_flag: Option<String>,
 
-        /// Approve one project.
-        #[arg(long, value_name = "NAME")]
-        project: Option<String>,
+        /// Approve one boundary, named by its directory.
+        #[arg(long = "path", value_name = "DIR")]
+        boundary: Option<String>,
 
         /// The head you reviewed (defaults to this checkout's); a branch that
         /// has moved since is refused.
@@ -940,7 +972,7 @@ enum Commands {
         action: AuthCommands,
     },
 
-    /// Open the project in the web browser
+    /// Open the repository in the web browser
     Open {
         /// Print the URL instead of launching a browser
         #[arg(long, conflicts_with = "json")]
@@ -1111,12 +1143,12 @@ enum Commands {
         #[arg(short, long)]
         branch: Option<String>,
 
-        /// Mount a view holding this project (and its deps) of the org's
-        /// company repo; repeat for several projects in one mount, e.g.
-        /// `oak mount acme --project web --project api ./task`. `oak mount
-        /// ORG/PROJECT` alone mounts one project's view.
-        #[arg(long = "project", value_name = "NAME")]
-        projects: Vec<String>,
+        /// Mount only this directory (repeatable or comma-separated), e.g.
+        /// `oak mount acme/mono --path apps/web --path libs/ui ./task`. Needs
+        /// a server that serves partial checkouts of the repo; the other
+        /// directories aren't in the mount at all.
+        #[arg(long = "path", value_name = "DIR")]
+        paths: Vec<String>,
 
         /// Remote server URL.
         #[arg(short, long)]
@@ -1698,7 +1730,7 @@ enum CiCommands {
         json: bool,
     },
 
-    /// Approve a run the server held because the repo's `OAK_PROJECT` rules
+    /// Approve a run the server held because the repo's access boundaries
     /// keep its author from reading every path. Only a writer with full read access
     /// can approve, never the run's own author; approvals are audit-logged.
     Approve {
@@ -2137,6 +2169,53 @@ enum RepoCommands {
         /// Remote server URL
         #[arg(short, long)]
         remote: Option<String>,
+    },
+
+    /// Move a repo, with its history, into a directory of another repo. The
+    /// source is archived and records where it went; the directory gets an
+    /// ownership boundary owned by --owner-team. Org owners and admins only;
+    /// with the default force policy the start has to come from the web.
+    Move {
+        /// The repo to move, as ORG/REPO.
+        #[arg(value_name = "ORG/REPO")]
+        source: String,
+
+        /// Where it goes: ORG/REPO:PATH (e.g. `acme/mono:apps/web`).
+        #[arg(long, value_name = "ORG/REPO:PATH")]
+        into: String,
+
+        /// The team that owns the directory afterwards.
+        #[arg(long, value_name = "TEAM")]
+        owner_team: String,
+
+        /// Show what it would do. Changes nothing.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Start it and return without following it.
+        #[arg(long)]
+        no_wait: bool,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Remote server URL
+        #[arg(short, long)]
+        remote: Option<String>,
+    },
+
+    /// Carry this checkout's work to where its repo moved: a new checkout of
+    /// that directory beside this one, with this branch's commits as one
+    /// commit and dirty files left dirty. This checkout isn't touched.
+    Adopt {
+        /// Where to put the new checkout (default: beside this one).
+        #[arg(long, value_name = "DIR")]
+        into: Option<std::path::PathBuf>,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2991,6 +3070,7 @@ enum SiteCommands {
 #[derive(Subcommand)]
 enum SparseCommands {
     /// Show the active cone (default when no subcommand is given).
+    #[command(alias = "show")]
     List {
         /// Emit machine-readable JSON.
         #[arg(long)]
@@ -3014,6 +3094,15 @@ enum SparseCommands {
         paths: Vec<String>,
     },
 
+    /// Remove path prefixes from the cone, then re-sync the working tree,
+    /// deleting the files that leave it. Refuses (changing nothing) while
+    /// uncommitted or untracked files sit in the old cone.
+    Remove {
+        /// Path prefixes to drop (e.g. `libs/shared`).
+        #[arg(value_name = "PREFIX", required = true)]
+        paths: Vec<String>,
+    },
+
     /// Drop the cone and return to a full checkout, downloading every file
     /// that was outside it. Refuses (changing nothing) while uncommitted or
     /// untracked files sit anywhere in the working tree.
@@ -3021,109 +3110,42 @@ enum SparseCommands {
 }
 
 #[derive(Subcommand)]
-enum ViewCommands {
-    /// The view's paths, id and the projects it holds (the default).
-    Show,
-    /// Widen the view: add directories and/or projects (with their deps
-    /// unless --no-deps).
-    Add {
-        /// Repo-relative directories to add.
-        #[arg(value_name = "PATH")]
-        paths: Vec<String>,
-        /// Projects to add (repeatable).
-        #[arg(long = "project", value_name = "NAME")]
-        projects: Vec<String>,
-        /// Add only the projects' own directories, not their deps.
-        #[arg(long)]
-        no_deps: bool,
-    },
-    /// Narrow the view: drop directories and/or projects.
-    Remove {
-        /// Repo-relative directories to drop.
-        #[arg(value_name = "PATH")]
-        paths: Vec<String>,
-        /// Projects to drop (their directories; deps stay).
-        #[arg(long = "project", value_name = "NAME")]
-        projects: Vec<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum ProjectCommands {
-    /// Bring a standalone repo into the company repo as a project, with its
-    /// history. The source is archived, and its name then leads to the
-    /// project. Org owners and admins only; with the default force policy
-    /// the start has to come from the web.
-    Import {
-        /// The repo to import, as ORG/REPO.
-        #[arg(value_name = "ORG/REPO")]
-        source: String,
-        /// Where it goes in the company repo (e.g. `apps/web`).
-        #[arg(long, value_name = "PATH")]
-        into: String,
-        /// Show what it would do. Changes nothing.
-        #[arg(long)]
-        dry_run: bool,
-        /// Start it and return without following it.
-        #[arg(long)]
-        no_wait: bool,
-    },
-
-    /// Carry this checkout's work to the project its repo became: a new
-    /// checkout beside this one, with this branch's commits as one commit and
-    /// dirty files left dirty. This checkout isn't touched.
-    Adopt {
-        /// Where to put the new checkout (default: beside this one).
-        #[arg(long, value_name = "DIR")]
-        into: Option<std::path::PathBuf>,
-    },
-
-    /// List every project: name, path, description (with --json: the full
-    /// record per project, paged).
-    List {
-        /// Read this org's server index (same as `--org ORG`).
-        #[arg(value_name = "ORG")]
-        org_name: Option<String>,
-        /// Keep only these fields of each record (e.g. `name,path,description`).
-        #[arg(long, value_name = "FIELDS")]
-        fields: Option<String>,
-        /// Page size for --json (default 200).
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Records to skip for --json.
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-    },
-
-    /// One project's record: maintainers, access, deps, dependents, workflows.
+enum TeamCommands {
+    /// Every team in the org, as a tree.
+    List,
+    /// One team: its parent, maintainers and members.
     Show {
-        /// Project name.
-        name: String,
+        /// Team slug (e.g. `web`).
+        slug: String,
     },
-
-    /// Which project owns a path (the deepest one whose directory covers it).
-    Which {
-        /// A path, relative to the current directory or the repo root.
-        path: String,
+    /// Create a team. A top-level team needs an org owner or admin; a
+    /// sub-team needs a maintainer of the team above it.
+    Create {
+        /// Team slug (e.g. `web`).
+        slug: String,
+        /// Make it a sub-team of this team.
+        #[arg(long, value_name = "TEAM")]
+        parent: Option<String>,
+        /// What the team is for.
+        #[arg(long)]
+        description: Option<String>,
     },
-
-    /// What a project needs (its dep closure) and what depends on it.
-    Deps {
-        /// Project name.
-        name: String,
+    /// Add someone to a team (or change whether they maintain it).
+    Add {
+        /// Team slug.
+        slug: String,
+        /// Username.
+        username: String,
+        /// Make them a maintainer: they run this team and its sub-teams.
+        #[arg(long)]
+        maintainer: bool,
     },
-
-    /// The blast radius of the current branch: the projects it touches
-    /// (with maintainers, workflows and approval state) and every project
-    /// depending on them. From a view checkout this asks the server, so
-    /// dependents outside the view count too. Read-only. The same block rides
-    /// on `oak status --json`, `oak finish --json` and `oak merge --json`.
-    Impact,
-
-    /// Projects whose name, path or description contains a term.
-    Search {
-        /// Case-insensitive search term.
-        term: String,
+    /// Remove someone from a team.
+    Remove {
+        /// Team slug.
+        slug: String,
+        /// Username.
+        username: String,
     },
 }
 
@@ -3200,14 +3222,19 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Close { json, .. } => *json,
         Commands::Desc { json, .. } | Commands::Open { json, .. } => *json,
         Commands::Repo {
-            action: RepoCommands::List { json, .. } | RepoCommands::Visibility { json, .. },
+            action:
+                RepoCommands::List { json, .. }
+                | RepoCommands::Visibility { json, .. }
+                | RepoCommands::Move { json, .. }
+                | RepoCommands::Adopt { json, .. },
         }
         | Commands::Auth {
             action: AuthCommands::Status { json, .. },
         } => *json,
         Commands::Release { action } => action.target().json,
-        Commands::Project { json, .. }
-        | Commands::View { json, .. }
+        Commands::Access { json, .. }
+        | Commands::Owners { json, .. }
+        | Commands::Team { json, .. }
         | Commands::Approve { json, .. } => *json,
         Commands::Ls { json, .. } | Commands::Cat { json, .. } | Commands::Grep { json, .. } => {
             *json
@@ -3320,15 +3347,19 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         | Commands::Export { json: true, .. } => true,
         Commands::Repo {
             action:
-                RepoCommands::List { json: true, .. } | RepoCommands::Visibility { json: true, .. },
+                RepoCommands::List { json: true, .. }
+                | RepoCommands::Visibility { json: true, .. }
+                | RepoCommands::Move { json: true, .. }
+                | RepoCommands::Adopt { json: true, .. },
         }
         | Commands::Auth {
             action: AuthCommands::Status { json: true, .. },
         } => true,
         Commands::Release { action } if action.target().json => true,
-        Commands::Project { json: true, .. }
+        Commands::Access { json: true, .. }
+        | Commands::Owners { json: true, .. }
+        | Commands::Team { json: true, .. }
         | Commands::Approve { json: true, .. }
-        | Commands::View { json: true, .. }
         | Commands::Ls { json: true, .. }
         | Commands::Cat { json: true, .. }
         | Commands::Grep { json: true, .. } => true,
@@ -3806,7 +3837,7 @@ fn main() {
             }
         );
 
-    // A view checkout (Projects) sends its view on every request, so the
+    // A view checkout sends its view on every request, so the
     // server answers in the view commits it holds. Commands that create a
     // checkout start from no view: cloning the same repo in full from inside
     // a view checkout must not inherit it.
@@ -5075,13 +5106,13 @@ fn main() {
                         } else {
                             cwd.join(dest)
                         };
-                        let clone = |target: &str| {
+                        let clone = |target: &str, cone: Option<oak_core::SparseCone>| {
                             rt.block_on(commands::repo::clone_repo_with_seed(
                                 &remote,
                                 target,
                                 &full_dest,
                                 shallow,
-                                sparse.clone(),
+                                cone,
                                 branch.as_deref(),
                                 expected_head.as_deref(),
                                 commands::integrity::CloneIntegrityPolicy {
@@ -5093,41 +5124,33 @@ fn main() {
                                 from.as_deref(),
                             ))
                         };
-                        match clone(&name) {
-                            // No repo by that name: `org/name` may be a
-                            // project of the org's company repo (the two share
-                            // one namespace). If so, clone that repo as the
-                            // project's view. Asked only after the repo lookup
-                            // fails, so an ordinary clone makes no extra
-                            // request.
-                            Err(e)
-                                if sparse.is_none()
-                                    && from.is_none()
-                                    && commands::integrity::is_clone_repo_not_found(&e) =>
-                            {
-                                match rt
-                                    .block_on(commands::project::resolve_project(&remote, &name))
-                                {
-                                    Some(project) => {
-                                        let view = oak_cli::http::ActiveView {
-                                            repo: project.repo.clone(),
-                                            spec: project.view.clone().unwrap_or_default(),
-                                        };
-                                        if !json {
-                                            output::info(&format!(
-                                                "{name} is a project of {}: cloning its view (its directory plus deps)",
-                                                project.repo
-                                            ));
-                                        }
-                                        oak_cli::http::set_active_view(Some(view.clone()));
-                                        clone(&project.repo).and_then(|()| {
-                                            commands::project::record_view(&full_dest, &view)
-                                        })
-                                    }
-                                    None => Err(e),
-                                }
+                        // `--path` against a server that serves partial
+                        // checkouts of this repo: a view, which leaves the
+                        // other directories out of the tree entirely rather
+                        // than only withholding their content.
+                        let view = sparse.as_ref().and_then(|cone| {
+                            let target = commands::access::RepoTarget::for_spec(&remote, &name)?;
+                            if !rt.block_on(commands::access::serves_views(&target)) {
+                                return None;
                             }
-                            other => other,
+                            let spec = oak_core::ViewSpec::new(
+                                cone.prefixes(),
+                                [] as [&str; 0],
+                                oak_core::view::DEFAULT_SPINE_FILES,
+                            )
+                            .ok()?;
+                            Some(oak_cli::http::ActiveView {
+                                repo: target.slug(),
+                                spec: spec.to_canonical(),
+                            })
+                        });
+                        match view {
+                            Some(view) => {
+                                oak_cli::http::set_active_view(Some(view.clone()));
+                                clone(&name, None)
+                                    .and_then(|()| commands::view::record_view(&full_dest, &view))
+                            }
+                            None => clone(&name, sparse.clone()),
                         }
                     }
                 }
@@ -5288,130 +5311,122 @@ fn main() {
                 }
                 Some(SparseCommands::Set { paths }) => SparseAction::Set { paths },
                 Some(SparseCommands::Add { paths }) => SparseAction::Add { paths },
+                Some(SparseCommands::Remove { paths }) => SparseAction::Remove { paths },
                 Some(SparseCommands::Disable) => SparseAction::Disable,
             };
-            // A project view is this server's sparse checkout: act on it.
+            // A view is this server's sparse checkout: act on it.
             if commands::view::is_view_checkout(&cwd) {
                 use commands::view::ViewAction;
-                let (action, json) =
-                    match action {
-                        SparseAction::List { json } => (ViewAction::Show, json),
-                        SparseAction::Add { paths } => (
-                            ViewAction::Add {
-                                paths: paths
-                                    .iter()
-                                    .flat_map(|p| p.split(','))
-                                    .filter(|p| !p.trim().is_empty())
-                                    .map(str::to_string)
-                                    .collect(),
-                                projects: Vec::new(),
-                                no_deps: true,
-                            },
-                            false,
-                        ),
-                        SparseAction::Set { paths } => (ViewAction::Set { paths }, false),
-                        SparseAction::Disable => return Err(oak_core::OakError::InvalidArgument(
-                            "this checkout is a project view: widen it with `oak view add`, or \
-                             `oak clone` the repo itself for a full checkout"
+                let split = |paths: Vec<String>| -> Vec<String> {
+                    paths
+                        .iter()
+                        .flat_map(|p| p.split(','))
+                        .filter(|p| !p.trim().is_empty())
+                        .map(str::to_string)
+                        .collect()
+                };
+                let (action, json) = match action {
+                    SparseAction::List { json } => (ViewAction::Show, json),
+                    SparseAction::Add { paths } => (
+                        ViewAction::Add {
+                            paths: split(paths),
+                        },
+                        json,
+                    ),
+                    SparseAction::Remove { paths } => (
+                        ViewAction::Remove {
+                            paths: split(paths),
+                        },
+                        json,
+                    ),
+                    SparseAction::Set { paths } => (ViewAction::Set { paths }, json),
+                    SparseAction::Disable => {
+                        return Err(oak_core::OakError::InvalidArgument(
+                            "this is a partial checkout from the server: add directories with \
+                             `oak sparse add`, or `oak clone` the repo without --path for a \
+                             full checkout"
                                 .to_string(),
-                        )),
-                    };
+                        ))
+                    }
+                };
                 return commands::view::run(&cwd, &rt, action, json);
             }
             commands::sparse::run(&cwd, action)
         })(),
 
-        Commands::View { action, json } => {
-            use commands::view::ViewAction;
-            let action = match action {
-                None | Some(ViewCommands::Show) => Ok(ViewAction::Show),
-                Some(ViewCommands::Add {
-                    paths,
-                    projects,
-                    no_deps,
-                }) if !(paths.is_empty() && projects.is_empty()) => Ok(ViewAction::Add {
-                    paths,
-                    projects,
-                    no_deps,
-                }),
-                Some(ViewCommands::Remove { paths, projects })
-                    if !(paths.is_empty() && projects.is_empty()) =>
-                {
-                    Ok(ViewAction::Remove { paths, projects })
-                }
-                Some(_) => Err(oak_core::OakError::InvalidArgument(
-                    "name at least one PATH or --project".to_string(),
-                )),
-            };
-            action.and_then(|action| commands::view::run(&cwd, &rt, action, json))
-        }
+        Commands::Access { repo, remote, json } => (|| {
+            let target =
+                commands::access::RepoTarget::resolve(&cwd, repo.as_deref(), remote.as_deref())?;
+            rt.block_on(commands::access::access(target, json))
+        })(),
 
-        Commands::Project {
-            action,
+        Commands::Owners {
+            path,
+            branch,
+            repo,
+            remote,
             json,
+        } => (|| {
+            if branch {
+                return rt.block_on(commands::access::branch_impact(&cwd, json));
+            }
+            let target =
+                commands::access::RepoTarget::resolve(&cwd, repo.as_deref(), remote.as_deref())?;
+            rt.block_on(commands::access::owners(
+                target,
+                path.as_deref().unwrap_or_default(),
+                json,
+            ))
+        })(),
+
+        Commands::Team {
+            action,
             org,
             remote,
+            json,
         } => (|| {
-            use commands::project::{ProjectAction, Source};
-            let mut org = org;
+            use commands::team::TeamAction;
+            let (org, remote) = match org {
+                Some(org) => (org, remote_arg_or_env_or_default(remote.as_deref())?),
+                None => {
+                    let target =
+                        commands::access::RepoTarget::resolve(&cwd, None, None).map_err(|_| {
+                            oak_core::OakError::InvalidArgument(
+                                "name the org with --org ORG (or run this in a checkout)"
+                                    .to_string(),
+                            )
+                        })?;
+                    let remote = match remote.as_deref() {
+                        Some(_) => remote_arg_or_env_or_default(remote.as_deref())?,
+                        None => target.remote.clone(),
+                    };
+                    (target.owner, remote)
+                }
+            };
             let action = match action {
-                ProjectCommands::Import {
-                    source,
-                    into,
-                    dry_run,
-                    no_wait,
-                } => {
-                    return rt.block_on(commands::project_move::import(
-                        remote_arg_or_env_or_default(remote.as_deref())?,
-                        &source,
-                        &into,
-                        dry_run,
-                        !no_wait,
-                        json,
-                    ));
-                }
-                ProjectCommands::Adopt { into } => {
-                    return rt.block_on(commands::project_move::adopt(&cwd, into, json));
-                }
-                ProjectCommands::List {
-                    org_name: positional,
-                    fields,
-                    limit,
-                    offset,
-                } => {
-                    org = org.or(positional);
-                    ProjectAction::List {
-                        fields,
-                        limit,
-                        offset,
-                    }
-                }
-                ProjectCommands::Show { name } => ProjectAction::Show { name },
-                ProjectCommands::Which { path } => ProjectAction::Which { path },
-                ProjectCommands::Deps { name } => ProjectAction::Deps { name },
-                ProjectCommands::Search { term } => ProjectAction::Search { term },
-                ProjectCommands::Impact => ProjectAction::Impact,
+                TeamCommands::List => TeamAction::List,
+                TeamCommands::Show { slug } => TeamAction::Show { slug },
+                TeamCommands::Create {
+                    slug,
+                    parent,
+                    description,
+                } => TeamAction::Create {
+                    slug,
+                    parent,
+                    description,
+                },
+                TeamCommands::Add {
+                    slug,
+                    username,
+                    maintainer,
+                } => TeamAction::Add {
+                    slug,
+                    username,
+                    maintainer,
+                },
+                TeamCommands::Remove { slug, username } => TeamAction::Remove { slug, username },
             };
-            let source = match org {
-                Some(org) => {
-                    let org = org.trim().to_string();
-                    if org.is_empty()
-                        || org
-                            .chars()
-                            .any(|c| c == '/' || c == '\\' || c.is_whitespace() || c.is_control())
-                    {
-                        return Err(oak_core::OakError::InvalidArgument(format!(
-                            "Expected an org slug (e.g. `acme`), got '{org}'"
-                        )));
-                    }
-                    Source::Remote {
-                        remote: remote_arg_or_env_or_default(remote.as_deref())?,
-                        org,
-                    }
-                }
-                None => Source::Local,
-            };
-            commands::project::run(&cwd, &rt, source, action, json)
+            rt.block_on(commands::team::run(remote, &org, action, json))
         })(),
 
         Commands::Ls {
@@ -5477,7 +5492,7 @@ fn main() {
         Commands::Approve {
             branch,
             branch_flag,
-            project,
+            boundary,
             head,
             repo,
             remote,
@@ -5489,7 +5504,7 @@ fn main() {
                 branch: branch.or(branch_flag),
                 remote,
             },
-            project.as_deref(),
+            boundary.as_deref(),
             head.as_deref(),
             json,
         )),
@@ -5901,6 +5916,33 @@ fn main() {
             }
         })(),
 
+        Commands::Repo {
+            action:
+                RepoCommands::Move {
+                    source,
+                    into,
+                    owner_team,
+                    dry_run,
+                    no_wait,
+                    json,
+                    remote,
+                },
+        } => (|| {
+            rt.block_on(commands::repo_move::move_repo(
+                remote_arg_or_env_or_default(remote.as_deref())?,
+                &source,
+                &into,
+                &owner_team,
+                dry_run,
+                !no_wait,
+                json,
+            ))
+        })(),
+
+        Commands::Repo {
+            action: RepoCommands::Adopt { into, json },
+        } => rt.block_on(commands::repo_move::adopt(&cwd, into, json)),
+
         Commands::Release { action } => (|| {
             let args = action.target().clone();
             let remote = remote_arg_or_env(args.remote.as_deref())?;
@@ -6288,7 +6330,7 @@ fn main() {
             spec,
             dest,
             branch,
-            projects,
+            paths,
             remote,
         } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
@@ -6371,7 +6413,6 @@ fn main() {
                 }
                 Some(MountCommands::WorktreeCreate { remote, spec }) => (|| {
                     let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                    // `acme/web` may name a project of acme's company repo.
                     let (spec, view, _) =
                         rt.block_on(commands::mount::resolve_mount_target(&remote, &spec, &[]))?;
                     commands::mount::worktree::worktree_create(&remote, &spec, view.as_deref())
@@ -6428,13 +6469,7 @@ fn main() {
                             // Resolve a bare `<repo>` to `<username>/<repo>` from
                             // the logged-in identity, exactly like `oak clone`;
                             // `<org>/<repo>` is used verbatim.
-                            // With `--project`, a bare spec is the org.
-                            let resolved = if projects.is_empty() {
-                                commands::repo::resolve_repo_spec(&remote, &spec)
-                            } else {
-                                Ok(spec)
-                            };
-                            match resolved {
+                            match commands::repo::resolve_repo_spec(&remote, &spec) {
                                 Ok(resolved) => {
                                     let abs_dest =
                                         dest.map(|d| if d.is_absolute() { d } else { cwd.join(d) });
@@ -6444,7 +6479,7 @@ fn main() {
                                         abs_dest,
                                         &cwd,
                                         branch.as_deref(),
-                                        &projects,
+                                        &paths,
                                     ))
                                 }
                                 Err(e) => Err(e),
@@ -6814,7 +6849,7 @@ fn print_help() {
     print_cmd("reset", "[PATH] [-f]", "Discard uncommitted changes", GREEN);
     print_cmd(
         "sparse",
-        "[list|set|add|disable] [PATHS]",
+        "[show|set|add|remove|disable] [PATHS]",
         "Manage a sparse (partial) checkout cone",
         GREEN,
     );
@@ -6846,15 +6881,21 @@ fn print_help() {
         CYAN,
     );
     print_cmd(
-        "project",
-        "list|show|which|deps|search [--json]",
-        "Projects (OAK_PROJECT dirs): owners, deps, dependents",
+        "access",
+        "[--json]",
+        "Ownership boundaries: owner team, approvals, readers",
         CYAN,
     );
     print_cmd(
-        "view",
-        "show|add|remove [PATH] [--project P] [--json]",
-        "Show or change a project checkout's view",
+        "owners",
+        "PATH | --branch [--json]",
+        "Who owns a path; what the branch touches",
+        CYAN,
+    );
+    print_cmd(
+        "team",
+        "list|show|create|add|remove [--json]",
+        "The org's teams (nested) and their members",
         CYAN,
     );
     print_cmd(
@@ -6931,8 +6972,8 @@ fn print_help() {
     );
     print_cmd(
         "repo",
-        "list [--org ORG] [--limit N] [--json]",
-        "List repositories visible to you on the remote",
+        "list|visibility|move|adopt [--json]",
+        "List repos; move one into a directory of another",
         BLUE,
     );
     print_cmd(
@@ -7071,7 +7112,7 @@ fn print_help() {
     print_cmd(
         "open",
         "[--print|--json]",
-        "Open the project in a browser (or just print its URL)",
+        "Open the repo in a browser (or just print its URL)",
         WHITE,
     );
     print_cmd(

@@ -286,9 +286,6 @@ pub enum OakError {
         op: &'static str,
     },
 
-    #[error("Project '{0}' not found in this repository")]
-    ProjectNotFound(String),
-
     #[error("Team '{0}' not found in this organization")]
     TeamNotFound(String),
 
@@ -296,7 +293,7 @@ pub enum OakError {
     InvalidArgument(String),
 
     /// The server withheld content because a path-based permission rule
-    /// denies this user (an `OAK_PROJECT` rule). Not a data gap —
+    /// denies this user (an access boundary on the server). Not a data gap —
     /// the fix is an access grant, not a re-pull. The message names what was
     /// withheld (paths when known, blob hashes otherwise).
     #[error("{0}")]
@@ -323,29 +320,29 @@ pub enum OakError {
         code: String,
         message: String,
         missing: Vec<MissingApproval>,
-        /// Other projects missing an approval, which the caller can't read.
+        /// Other boundaries missing an approval, which the caller can't read.
         hidden: usize,
         recommended_next_commands: Vec<String>,
     },
 
-    /// A view checkout (Projects) holds work outside its view: the server
-    /// would refuse the push, so it's caught before the commit.
-    #[error("{} path(s) outside this checkout's view (first: {}); widen the view to include them (`oak view add`), or remove them", paths.len(), paths.first().map(String::as_str).unwrap_or_default())]
+    /// A partial checkout (a view) holds work outside its directories: the
+    /// server would refuse the push, so it's caught before the commit.
+    #[error("{} path(s) outside this checkout's directories (first: {}); add them (`oak sparse add DIR`), or remove them", paths.len(), paths.first().map(String::as_str).unwrap_or_default())]
     PathOutsideView {
         paths: Vec<String>,
-        /// Projects owning those paths, where readable.
-        projects: Vec<String>,
         recommended_next_commands: Vec<String>,
     },
 }
 
-/// A project a merge still needs a maintainer's approval for.
+/// An ownership boundary a merge still needs an approval for.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MissingApproval {
-    pub project: String,
+    /// The boundary's directory (`""` is the repo root).
     pub path: String,
-    /// Who can approve; empty when no one can.
-    pub maintainers: Vec<String>,
+    /// The team that owns it.
+    pub owner_team: String,
+    /// Who can approve (principals such as `@team/web`); empty when no one can.
+    pub approvers: Vec<String>,
 }
 
 pub type Result<T> = std::result::Result<T, OakError>;

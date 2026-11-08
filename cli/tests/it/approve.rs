@@ -48,43 +48,46 @@ const TARGET: &[&str] = &["--repo", "acme/company", "--branch", "feature"];
 const URL: &str = "/api/acme/company/branches/feature/approvals";
 
 #[tokio::test]
-async fn approve_sends_the_project_and_reports_what_is_left() {
+async fn approve_sends_the_boundary_and_reports_what_is_left() {
     let server = MockServer::builder().start().await;
     Mock::given(method("POST"))
         .and(path(URL))
         .and(header("authorization", "Bearer oak_reviewkey"))
         .and(body_partial_json(
-            json!({"project": "web", "expected_head": HEAD}),
+            json!({"path": "apps/web", "expected_head": HEAD}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "branch": "feature",
             "head": HEAD,
             "enforced": true,
-            "projects": [
-                {"project": "web", "path": "apps/web", "approved": true},
-                {"project": "ui", "path": "libs/ui", "approved": false},
+            "boundaries": [
+                {"id": 1, "path": "apps/web", "owner_team": "web", "approval": "required", "approved": true},
+                {"id": 2, "path": "libs/ui", "owner_team": "design", "approval": "required", "approved": false},
             ],
             "missing_approvals": [
-                {"project": "ui", "path": "libs/ui", "maintainers": ["@group/design"]},
+                {"path": "libs/ui", "owner_team": "design", "approvers": ["@team/design"]},
             ],
         })))
         .mount(&server)
         .await;
     let temp = tempfile::TempDir::new().unwrap();
-    let mut args = vec!["approve", "--project", "web", "--head", HEAD];
+    let mut args = vec!["approve", "--path", "/apps/web/", "--head", HEAD];
     args.extend_from_slice(TARGET);
 
     let mut with_json = args.clone();
     with_json.push("--json");
     let out = run(temp.path(), &server.uri(), &with_json).await;
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(stdout_json(&out)["missing_approvals"][0]["project"], "ui");
+    assert_eq!(stdout_json(&out)["missing_approvals"][0]["path"], "libs/ui");
 
     let out = run(temp.path(), &server.uri(), &args).await;
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("✓ web"), "{text}");
-    assert!(text.contains("still needs ui (@group/design)"), "{text}");
+    assert!(text.contains("✓ apps/web/"), "{text}");
+    assert!(
+        text.contains("still needs libs/ui/ (@team/design)"),
+        "{text}"
+    );
 }
 
 /// The capability check answers an unscoped key before the handler, with no
@@ -121,7 +124,7 @@ async fn self_approval_keeps_its_code_and_a_moved_branch_says_to_pull() {
     let server = MockServer::builder().start().await;
     Mock::given(method("POST"))
         .and(path(URL))
-        .and(body_partial_json(json!({"project": "web"})))
+        .and(body_partial_json(json!({"path": "apps/web"})))
         .respond_with(ResponseTemplate::new(403).set_body_json(json!({
             "error": "You wrote part of this branch", "code": "self_approval",
         })))
@@ -129,15 +132,15 @@ async fn self_approval_keeps_its_code_and_a_moved_branch_says_to_pull() {
         .await;
     Mock::given(method("POST"))
         .and(path(URL))
-        .and(body_partial_json(json!({"project": "ui"})))
+        .and(body_partial_json(json!({"path": "libs/ui"})))
         .respond_with(ResponseTemplate::new(409).set_body_json(json!({
             "error": "Branch 'feature' moved", "code": "branch_moved",
         })))
         .mount(&server)
         .await;
     let temp = tempfile::TempDir::new().unwrap();
-    for (project, code) in [("web", "self_approval"), ("ui", "branch_moved")] {
-        let mut args = vec!["approve", "--json", "--project", project];
+    for (boundary, code) in [("apps/web", "self_approval"), ("libs/ui", "branch_moved")] {
+        let mut args = vec!["approve", "--json", "--path", boundary];
         args.extend_from_slice(TARGET);
         let out = run(temp.path(), &server.uri(), &args).await;
         let body: Value = serde_json::from_slice(&out.stderr)

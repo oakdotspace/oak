@@ -8,9 +8,9 @@ use crate::error::Result;
 /// in-progress markers) is repository state and never tracked. `.oak/workflows/`
 /// is a tracked *directory* and is handled separately.
 ///
-/// `.oak/PERMISSIONS` is the retired path-permissions file (path rules now
-/// live only in `OAK_PROJECT` files). Servers no longer read it; it stays
-/// trackable so history that contains one still checks out.
+/// `.oak/PERMISSIONS` is the retired path-permissions file (access rules now
+/// live on the server, as ownership boundaries). Servers no longer read it;
+/// it stays trackable so history that contains one still checks out.
 pub const TRACKED_OAK_FILES: &[&str] = &[".oak/attributes", ".oak/PERMISSIONS"];
 
 /// OS-generated metadata files and directories that should never be tracked.
@@ -162,12 +162,6 @@ impl IgnorePatterns {
         {
             return false;
         }
-        // A project's own: `<project>/.oak/workflows/`.
-        if let Some((_, rest)) = path_str.split_once("/.oak/") {
-            if rest == "workflows" || rest == "workflows/" || rest.starts_with("workflows/") {
-                return false;
-            }
-        }
 
         // The `.oak` directory itself must not be ignored as a *directory* so
         // the working-tree walker can descend into it and see the
@@ -236,8 +230,8 @@ mod tests {
         assert!(!patterns.is_ignored(Path::new(".oak/workflows"), true));
         assert!(!patterns.is_ignored(Path::new(".oak/workflows/ci.yml"), false));
         assert!(!patterns.is_ignored(Path::new("apps/web/.oak"), true));
-        assert!(!patterns.is_ignored(Path::new("apps/web/.oak/workflows"), true));
-        assert!(!patterns.is_ignored(Path::new("apps/web/.oak/workflows/ci.yml"), false));
+        // Only the repo root's: a nested `.oak/workflows/` is ignored.
+        assert!(patterns.is_ignored(Path::new("apps/web/.oak/workflows/ci.yml"), false));
         assert!(patterns.is_ignored(Path::new("apps/web/.oak/oak.db"), false));
         assert!(!patterns.is_ignored(Path::new(".oak/workflows/deploy.yaml"), false));
         // Other `.oak/` contents remain ignored.

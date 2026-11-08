@@ -61,7 +61,7 @@ fn refusal(target: &Target, status: reqwest::StatusCode, body: &[u8]) -> OakErro
     let hint = match code {
         Some("branch_moved") => " — push the branch (`oak push`) so the queue tests what you have",
         Some("queue_disabled") => " — use `oak merge`",
-        Some("approvals_required") => " — see `oak project impact --json`",
+        Some("approvals_required") => " — see `oak owners --branch --json`",
         _ => "",
     };
     let detail = match (message, code) {

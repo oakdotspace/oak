@@ -2117,10 +2117,10 @@ struct MergeSuccessJson<'a> {
     parent_hash: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_parent_hash: Option<&'a str>,
-    /// Projects (Projects/views): what the merged branch touched and who
-    /// depends on it. Absent when the repo has no projects.
+    /// The ownership boundaries the merged branch touched, with their
+    /// approval state. Absent when the repo has no boundaries.
     #[serde(skip_serializing_if = "Option::is_none")]
-    impact: Option<super::project::ImpactJson>,
+    impact: Option<super::access::ImpactJson>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -2224,13 +2224,9 @@ pub(crate) async fn merge_to_main_via_server(
     let submitted_branch_head = repo.get_branch_head(branch_name)?;
     let reconciliation_commands = merge_publication_reconciliation_commands(branch_name);
     // The blast radius, read before the merge retires the branch.
-    let impact = if json && super::project::may_have_projects(repo, root) {
-        let paths = super::project::branch_changed_paths(repo, root).unwrap_or_default();
-        let server = match super::project::server_index_source(repo) {
-            Some(source) => Some(super::project::server_index_for(source).await),
-            None => None,
-        };
-        super::project::impact_for(server, repo, &paths)
+    let impact = if json {
+        let paths = super::access::branch_changed_paths(repo, root).unwrap_or_default();
+        super::access::impact_for(repo, &paths).await
     } else {
         None
     };
@@ -3592,15 +3588,18 @@ mod tests {
     #[test]
     fn approvals_412_never_waits_for_ci() {
         let typed = br#"{"error":"remote text","code":"approvals_required","retryable":false,
-            "missing_approvals":[{"project":"web","path":"apps/web","maintainers":["@alice"]},
-                                 {"project":"lab","path":"lab","maintainers":[]}],
+            "missing_approvals":[{"path":"apps/web","owner_team":"web","approvers":["@team/web"]},
+                                 {"path":"lab","owner_team":"lab","approvers":[]}],
             "hidden_missing_approvals":2}"#;
         let refused = super::super::approve::merge_refusal("feature", typed).unwrap();
         let message = refused.to_string();
         assert!(!message.contains("--force"), "{message}");
-        assert!(message.contains("web (@alice)"), "{message}");
+        assert!(message.contains("apps/web/ (@team/web)"), "{message}");
         assert!(message.contains("only an org admin"), "{message}");
-        assert!(message.contains("2 project(s) you can't read"), "{message}");
+        assert!(
+            message.contains("2 boundary(ies) you can't see"),
+            "{message}"
+        );
         assert!(!message.contains("remote text"), "{message}");
         let OakError::ApprovalRefused {
             missing, hidden, ..

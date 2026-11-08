@@ -30,6 +30,8 @@ pub enum SparseAction {
     Set { paths: Vec<String> },
     /// Union these prefixes into the existing cone.
     Add { paths: Vec<String> },
+    /// Drop these prefixes from the existing cone.
+    Remove { paths: Vec<String> },
     /// Drop the cone entirely and return to a full checkout.
     Disable,
 }
@@ -64,6 +66,36 @@ pub fn run(cwd: &Path, action: SparseAction) -> Result<()> {
             if next.is_none() {
                 return Err(OakError::InvalidArgument(
                     "`oak sparse add` needs at least one path prefix".to_string(),
+                ));
+            }
+            apply_cone(&ctx.oak_dir, &root, &repo, &current, next)
+        }
+        SparseAction::Remove { paths } => {
+            let Some(cone) = &current else {
+                return Err(OakError::InvalidArgument(
+                    "this is a full checkout: there's no cone to remove from (`oak sparse set` \
+                     makes one)"
+                        .to_string(),
+                ));
+            };
+            let drop: Vec<String> = SparseCone::new(paths.iter().flat_map(|p| p.split(',')))
+                .map(|c| c.prefixes().to_vec())
+                .unwrap_or_default();
+            if let Some(missing) = drop.iter().find(|d| !cone.prefixes().contains(d)) {
+                return Err(OakError::InvalidArgument(format!(
+                    "'{missing}' isn't in the cone (see `oak sparse show`)"
+                )));
+            }
+            let next = SparseCone::new(
+                cone.prefixes()
+                    .iter()
+                    .filter(|p| !drop.contains(p))
+                    .map(String::as_str),
+            );
+            if next.is_none() {
+                return Err(OakError::InvalidArgument(
+                    "that would leave the cone empty; use `oak sparse disable` for a full checkout"
+                        .to_string(),
                 ));
             }
             apply_cone(&ctx.oak_dir, &root, &repo, &current, next)

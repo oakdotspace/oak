@@ -602,12 +602,11 @@ pub struct JsonErrorEnvelope {
     pub error: JsonErrorBody,
 }
 
-/// `path_outside_view` only: what lies outside the view, and the projects
-/// owning it (where readable).
+/// `path_outside_view` only: what lies outside a partial checkout's
+/// directories.
 #[derive(Debug, Serialize)]
 pub struct OutsideViewJson {
     pub paths: Vec<String>,
-    pub projects: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -632,7 +631,7 @@ pub struct JsonErrorBody {
     pub retryable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outside_view: Option<OutsideViewJson>,
-    /// `approvals_required` only: the projects still needing an approval.
+    /// `approvals_required` only: the boundaries still needing an approval.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_approvals: Vec<oak_core::MissingApproval>,
     /// `approvals_required` only: others, which you can't read.
@@ -987,13 +986,9 @@ impl JsonErrorEnvelope {
             envelope.error.hidden_missing_approvals = (*hidden > 0).then_some(*hidden);
             envelope.error.retryable = Some(false);
         }
-        if let oak_core::OakError::PathOutsideView {
-            paths, projects, ..
-        } = err
-        {
+        if let oak_core::OakError::PathOutsideView { paths, .. } = err {
             envelope.error.outside_view = Some(OutsideViewJson {
                 paths: paths.clone(),
-                projects: projects.clone(),
             });
         }
         if let oak_core::OakError::DescriptionStale { branch, state, .. } = err {
@@ -1110,11 +1105,6 @@ pub struct StatusJson {
     /// converging with its parent; cleared by the next full `oak pull`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
-    /// Projects (Projects/views): what the branch touches and who depends on
-    /// it, from this checkout's project index. Absent when the repo has no
-    /// projects.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub impact: Option<crate::commands::project::ImpactJson>,
 }
 
 /// The branch still needs a parent sync (fb-314).

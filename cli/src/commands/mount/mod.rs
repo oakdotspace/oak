@@ -900,9 +900,9 @@ pub async fn mount_one(
     dest: Option<PathBuf>,
     cwd: &Path,
     branch: Option<&str>,
-    projects: &[String],
+    paths: &[String],
 ) -> Result<()> {
-    let (spec, view, leaf) = resolve_mount_target(remote, spec, projects).await?;
+    let (spec, view, leaf) = resolve_mount_target(remote, spec, paths).await?;
     let spec = spec.as_str();
     let dest = dest.unwrap_or_else(|| cwd.join(&leaf));
     // "Already mounted" only when something actually serves files there. A
@@ -927,63 +927,42 @@ pub async fn mount_one(
     Ok(())
 }
 
-/// What `oak mount SPEC [--project P]...` mounts: `(ORG/REPO, view, leaf)`,
-/// where `leaf` names the default destination. With `--project`, `spec` is
-/// the org (or a project of it) and the view is the union of the projects'
-/// views — one mount, one branch for everything the task touches. Without
-/// it, an `ORG/NAME` naming a project (not a repo) mounts the project's view
-/// of its company repo, as `oak clone` does; anything else mounts as before.
+/// What `oak mount ORG/REPO [--path DIR]...` mounts: `(ORG/REPO, view,
+/// leaf)`, where `leaf` names the default destination. With `--path`, the
+/// mount holds only those directories (a view), which needs a server that
+/// serves partial checkouts of the repo; without it, the whole repo.
 pub async fn resolve_mount_target(
     remote: &str,
     spec: &str,
-    projects: &[String],
+    paths: &[String],
 ) -> Result<(String, Option<String>, String)> {
-    let (org, first) = match spec.split_once('/') {
-        Some((org, name)) => (org.to_string(), Some(name.to_string())),
-        None => (spec.to_string(), None),
+    let (_, leaf) = super::parse_owner_repo(spec)?;
+    let Some(cone) = oak_core::SparseCone::new(paths.iter().flat_map(|p| p.split(','))) else {
+        return Ok((spec.to_string(), None, leaf));
     };
-    if projects.is_empty() {
-        let (_, leaf) = super::parse_owner_repo(spec)?;
-        return Ok(match super::project::resolve_project(remote, spec).await {
-            Some(resolved) => (resolved.repo, resolved.view, leaf),
-            None => (spec.to_string(), None, leaf),
-        });
+    let target = super::access::RepoTarget::for_spec(remote, spec)
+        .ok_or_else(|| OakError::InvalidArgument(format!("expected ORG/REPO, got {spec:?}")))?;
+    if !super::access::serves_views(&target).await {
+        return Err(OakError::InvalidArgument(format!(
+            "{spec} doesn't serve partial mounts (teams aren't on for it); mount the whole repo \
+             without --path"
+        )));
     }
-    let names: Vec<String> = first.into_iter().chain(projects.iter().cloned()).collect();
-    let mut repo: Option<String> = None;
-    let mut view: Option<oak_core::ViewSpec> = None;
-    for name in &names {
-        let resolved = super::project::resolve_project(remote, &format!("{org}/{name}"))
-            .await
-            .ok_or_else(|| {
-                OakError::InvalidArgument(format!(
-                    "no project named {name:?} in {org} that you can read (see `oak project list {org}`)"
-                ))
-            })?;
-        match &repo {
-            Some(r) if !r.eq_ignore_ascii_case(&resolved.repo) => {
-                return Err(OakError::InvalidArgument(format!(
-                    "projects {:?} and {name:?} live in different repos ({r}, {}); mount them separately",
-                    names[0], resolved.repo
-                )));
-            }
-            _ => repo = Some(resolved.repo.clone()),
-        }
-        let this = oak_core::ViewSpec::parse(resolved.view.as_deref().unwrap_or_default())
-            .map_err(|e| OakError::Server(format!("project view: {e}")))?;
-        view = Some(match view {
-            Some(v) => v
-                .union(&this)
-                .map_err(|e| OakError::Server(format!("project view: {e}")))?,
-            None => this,
-        });
-    }
-    let repo = repo.expect("at least one project");
-    Ok((
-        repo,
-        view.map(|v| v.to_canonical()),
-        slugify(&names.join("-")),
-    ))
+    let view = oak_core::ViewSpec::new(
+        cone.prefixes(),
+        [] as [&str; 0],
+        oak_core::view::DEFAULT_SPINE_FILES,
+    )
+    .map_err(|e| OakError::InvalidArgument(e.to_string()))?;
+    let leaf = slugify(&format!(
+        "{leaf}-{}",
+        cone.prefixes()
+            .iter()
+            .map(|p| p.rsplit('/').next().unwrap_or(p))
+            .collect::<Vec<_>>()
+            .join("-")
+    ));
+    Ok((spec.to_string(), Some(view.to_canonical()), leaf))
 }
 
 /// The error `oak switch` reports from inside a mount. A mount serves exactly
@@ -1802,10 +1781,10 @@ pub struct MountFinishJson {
     dirty_overlay: DirtyOverlayJson,
     unpushed_before: usize,
     unpushed_after: usize,
-    /// Projects (Projects/views): what the mount's branch touches and who
-    /// depends on it. Absent when the repo has no projects.
+    /// The ownership boundaries the mount's branch touches, with their
+    /// approval state. Absent when the repo has no boundaries.
     #[serde(skip_serializing_if = "Option::is_none")]
-    impact: Option<super::project::ImpactJson>,
+    impact: Option<super::access::ImpactJson>,
     /// Whether the mount's branch still merges into its base.
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_check: Option<super::merge_check::MergeCheckJson>,
@@ -2767,7 +2746,7 @@ fn commit_overlay(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<MountCom
         let head = cache.get_branch_head(&cfg.virtual_branch)?;
         return Ok(nothing("No changes to commit in the given paths", head));
     }
-    // A project view mount holds only its view; see `oak commit`.
+    // A partial mount holds only its directories; see `oak commit`.
     let outside = crate::commands::view::outside_view(
         &cache,
         overlay
@@ -2777,7 +2756,7 @@ fn commit_overlay(dest: &Path, cwd: &Path, paths: &[PathBuf]) -> Result<MountCom
             .chain(overlay.renames.values().map(String::as_str)),
     );
     if !outside.is_empty() {
-        return Err(crate::commands::view::outside_view_error(&cache, outside));
+        return Err(crate::commands::view::outside_view_error(outside));
     }
 
     // Resolve the current head of the virtual branch (which is what we'll
@@ -3470,17 +3449,22 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
 }
 
 /// The impact block for a mount's branch: its contribution since the commit
-/// the mount started from, against the server's project index (the mount
-/// cache holds file content only lazily). Only for project views and company
-/// repos (a root `OAK_PROJECT`).
+/// the mount started from, over the repo's ownership boundaries on the server
+/// (`None` when it has none).
 async fn mount_impact(
     cfg: &MountConfig,
     cache: &SqliteRepository,
-    dest: &Path,
-) -> Option<super::project::ImpactJson> {
-    if cfg.view.is_none() && !dest.join(oak_core::PROJECT_FILE).is_file() {
-        return None;
-    }
+    _dest: &Path,
+) -> Option<super::access::ImpactJson> {
+    let target = super::access::RepoTarget::for_spec(
+        &cfg.remote_url,
+        &format!("{}/{}", cfg.owner, cfg.repo),
+    )?;
+    let boundaries =
+        super::access::fetch_boundaries(&target, crate::http::read_only_probe_timeout())
+            .await
+            .ok()
+            .flatten()?;
     let paths = (|| -> Result<Vec<String>> {
         let base = Hash(cfg.base_commit.clone());
         let head = cache.get_branch_head(&cfg.virtual_branch)?;
@@ -3496,19 +3480,15 @@ async fn mount_impact(
         Ok(paths)
     })()
     .ok()?;
-    let server = super::project::server_index_for((
-        cfg.remote_url.trim_end_matches('/').to_string(),
-        cfg.owner.clone(),
-    ))
-    .await;
-    let approvals = super::project::fetch_approvals((
+    let approvals = super::access::fetch_approvals((
         cfg.remote_url.clone(),
         cfg.owner.clone(),
         cfg.repo.clone(),
         cfg.virtual_branch.clone(),
     ))
     .await;
-    super::project::impact_for(Some(server), cache, &paths).map(|i| i.with_approvals(approvals))
+    super::access::impact_over(&boundaries, paths.iter().map(String::as_str))
+        .map(|i| i.with_approvals(approvals))
 }
 
 async fn preflight_mount_finish_remote_status(

@@ -12,6 +12,7 @@
 //!
 //! Add a new test file by dropping it in this directory and listing it below.
 
+mod access_remote;
 mod agent_json;
 mod approve;
 mod blob_fetch;
@@ -60,7 +61,6 @@ mod mount_lifecycle;
 mod mount_remote;
 mod mount_ungated;
 mod piped_output;
-mod project_remote;
 mod pull;
 mod pull_local_commit_preservation;
 mod pull_receipts;

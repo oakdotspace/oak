@@ -286,3 +286,59 @@ fn sparse_set_refuses_dirty_tree() {
         "expected a dirty-tree error, got: {err}"
     );
 }
+
+#[test]
+fn sparse_remove_drops_one_prefix_and_refuses_to_empty_the_cone() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    init_repo(root);
+
+    write_file(root, "src/app.rs", "a\n");
+    write_file(root, "docs/guide.md", "b\n");
+    oak_cli::commands::commit::run(root).unwrap();
+
+    oak_cli::commands::sparse::run(
+        root,
+        SparseAction::Set {
+            paths: vec!["src,docs".to_string()],
+        },
+    )
+    .unwrap();
+    assert!(root.join("docs/guide.md").exists());
+
+    oak_cli::commands::sparse::run(
+        root,
+        SparseAction::Remove {
+            paths: vec!["docs/".to_string()],
+        },
+    )
+    .unwrap();
+    assert!(!root.join("docs/guide.md").exists(), "docs/ left the cone");
+    assert!(root.join("src/app.rs").exists());
+    assert_eq!(
+        open_repo(root)
+            .get_metadata(MetadataKey::SparsePaths)
+            .unwrap()
+            .as_deref(),
+        Some("src")
+    );
+
+    let not_there = oak_cli::commands::sparse::run(
+        root,
+        SparseAction::Remove {
+            paths: vec!["infra".to_string()],
+        },
+    );
+    assert!(not_there.is_err());
+    let empty = oak_cli::commands::sparse::run(
+        root,
+        SparseAction::Remove {
+            paths: vec!["src".to_string()],
+        },
+    );
+    assert!(
+        empty.is_err(),
+        "removing the last prefix would empty the cone"
+    );
+    assert_eq!(head_paths(root), ["docs/guide.md", "src/app.rs"]);
+}

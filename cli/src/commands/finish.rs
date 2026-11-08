@@ -24,10 +24,10 @@ pub struct FinishJson {
     pub description_synced: bool,
     pub unpushed_before: usize,
     pub unpushed_after: usize,
-    /// Projects (Projects/views): what the branch touches and who depends on
-    /// it. Absent when the repo has no projects.
+    /// The ownership boundaries the branch touches, with their approval
+    /// state. Absent when the repo has no boundaries.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub impact: Option<super::project::ImpactJson>,
+    pub impact: Option<super::access::ImpactJson>,
     /// Whether the finished branch still merges into its parent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_check: Option<super::merge_check::MergeCheckJson>,
@@ -334,21 +334,9 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     let head_after = crate::commands::commit::resolve_effective_head(repo.as_ref(), &branch_name)?
         .map(|h| h.to_string());
     let branch_url = branch_web_url(repo.as_ref(), &branch_name)?;
-    let impact = if super::project::may_have_projects(repo.as_ref(), &ctx.work_tree) {
-        let server = match super::project::server_index_source(repo.as_ref()) {
-            Some(source) => Some(super::project::server_index_for(source).await),
-            None => None,
-        };
-        let approvals = match super::project::approvals_source(repo.as_ref()) {
-            Some(source) => super::project::fetch_approvals(source).await,
-            None => None,
-        };
-        super::project::branch_changed_paths(repo.as_ref(), &ctx.work_tree)
-            .ok()
-            .and_then(|paths| super::project::impact_for(server, repo.as_ref(), &paths))
-            .map(|impact| impact.with_approvals(approvals))
-    } else {
-        None
+    let impact = match super::access::branch_changed_paths(repo.as_ref(), &ctx.work_tree) {
+        Ok(paths) => super::access::impact_for(repo.as_ref(), &paths).await,
+        Err(_) => None,
     };
     let merge_check = match head_after.as_deref() {
         Some(head) => {

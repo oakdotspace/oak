@@ -1,5 +1,5 @@
 //! `oak ls --remote` and `oak grep --remote`: look at paths outside this
-//! checkout (another project, say) without widening it.
+//! checkout (a directory outside a partial checkout, say) without widening it.
 //!
 //! Both are read-only and never touch refs, branch rows or working files.
 //! They go through the server's permission-checked routes, so a path the
@@ -200,7 +200,7 @@ pub async fn ls_remote(
     }
     if !dir.is_empty() {
         recommended_next_commands.push(format!(
-            "oak project which {} --json",
+            "oak owners {} --json",
             crate::commands::review::shell_quote_path(&dir)
         ));
     }

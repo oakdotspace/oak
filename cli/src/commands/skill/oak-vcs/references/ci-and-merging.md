@@ -283,7 +283,7 @@ only for your own branch.
 
 ### Runs held for approval
 
-In a repo whose `OAK_PROJECT` files restrict paths, CI checks out the whole tree with the
+In a repo whose ownership boundaries restrict paths, CI checks out the whole tree with the
 repo's secrets. So when a run's author (the pusher, or whoever triggered it)
 can't read every path, the server creates the run but **holds** it: no
 snapshot, no runner, no secrets. The run reads `queued` with

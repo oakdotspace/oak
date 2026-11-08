@@ -10,6 +10,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Branches](#branches): start, branch, switch, desc, finish, close, split, merge, findings
 - [Sync](#sync): push, pull, fetch, watch, config
 - [Releases and tags](#releases-and-tags): release (alias tag) list, view, create, edit, delete, upload, download, push
+- [Teams and ownership boundaries](#teams-and-ownership-boundaries): access, owners, team, approve, partial checkouts, repo move/adopt
 - [Sparse checkouts](#sparse-checkouts)
 - [More](#more): export, archive, open, feedback, environment, completions, upgrade
 - [Pinned local file evidence](#pinned-local-file-evidence): file inspect, tree inspect, refs inspect
@@ -596,129 +597,122 @@ oak release delete v1.2.0 --yes
   different existing file without `--force`; an identical file is reported
   `already_present`.
 
-## Projects
+## Teams and ownership boundaries
 
-In a company repo, a **project** is a directory with an `OAK_PROJECT` file
-at its root (name, maintainers, readers/writers, deps, per-path rules). A
-path belongs to the deepest project whose directory covers it. Inside a
-checkout these commands read the project files committed at HEAD — offline,
-no server call. With `--org ORG` (or `oak project list ORG`) they read the
-server's index of the org's company repo instead, with no checkout at all;
-records then also carry `my_access` (`read|write|maintain`), `bytes` and
-`last_changed_at`, and projects you can't read are only counted
-(`hidden_projects`), never named:
+A repo's access rules live on the server as **ownership boundaries**: a
+directory, the team that owns it, an approval setting (`required`,
+`advisory` or `off`), whether owners may approve their own branch, and who
+may read and write it (`readers`/`writers`; `null` means everyone who can
+read the repo, or the directory). A path belongs to the deepest boundary
+covering it. Access only narrows going down: you read a path only if every
+boundary above it lets you. These commands always ask the server, with your
+credentials, and a boundary over a directory you can't read isn't listed:
 
 ```bash
-oak project list acme --json --fields name,path,description  # remote, no checkout
-oak project list --json --fields name,path,description  # cheap first look (paged: --limit/--offset)
-oak project search billing --json   # name/path/description match
-oak project show web --json         # maintainers, readers, writers, deps, dep_closure, dependents, workflows
-oak project deps web --json         # what it needs and what depends on it (dependents_closure)
-oak project which src/app.ts --json # which project owns a path, with its maintainers
-oak project impact --json           # what the current branch touches and who depends on it
+oak access --json                         # every boundary you can see (--repo OWNER/NAME: no checkout)
+oak owners apps/web/src/app.ts --json     # the deepest boundary covering a path
+oak owners --branch --json                # what the current branch touches, with approval state
+oak team list --json                      # the org's teams (--org ORG outside a checkout)
+oak team show web --json                  # members, maintainers, parent chain (`ancestors`)
+oak team create design --parent eng       # a sub-team (a maintainer of eng may)
+oak team add web alice [--maintainer]     # or change whether someone maintains it
+oak team remove web alice
 ```
 
-Before finishing a change that touches a project with dependents, say so in
-the branch description: `dependents_closure` lists places you can't see but
-could break. A project file outside your sparse cone (or withheld by path
-permissions) appears under `unavailable`, not as a project.
+Teams nest: a member of a sub-team counts as a member of every team above
+it, and a team's maintainers run it and every team below it. Boundaries are
+edited on the repo's Access settings page or over the API, never in a
+commit.
 
-### Impact: the blast radius of a branch
+### Impact: what a branch touches
 
-`oak project impact --json` is read-only. From the branch's changes
+`oak owners --branch --json` is read-only. From the branch's changes
 (committed since the fork point, plus uncommitted work) it reports
-`touched_projects` (with maintainers and `changed_files`),
-`dependents_affected` (projects depending on a touched one, with
-`depends_on` naming which), the touched projects' `workflows`,
-`approvals_enforced`, `missing_approvals` and each project's `approvals`
-state. From a view checkout it reads the server's index, so dependents
-outside the view count too. The same `impact` block rides on `oak finish
---json`, `oak mount finish --json` and `oak merge --json`. `oak status
---json` carries it without the server's data, so it says nothing about
-approvals; use `oak project impact --json` for those. The block is absent in
-repos without projects.
+`touched_boundaries` (`path`, `owner_team`, `approval`, `approvers`,
+`changed_files`, `approved`), `approvals_enforced`, `missing_approvals`
+(boundary paths) and `hidden_missing_approvals` (ones you can't see, never
+named). The same `impact` block rides on `oak finish --json`,
+`oak mount finish --json` and `oak merge --json`. It is absent in repos
+without boundaries.
 
 ### Approvals
 
-In a repo with projects, a merge needs one approval per touched project, from
-a maintainer of it or of an enclosing project who didn't work on the branch
-(unless the project sets `self_approve`). Paths no project covers count as
-`(root)`, which org owners and admins approve. Who may approve comes from
-`main`'s `OAK_PROJECT` files, never the branch's. Pushing keeps an approval as
-long as that project's slice of the diff is unchanged.
+Where a touched boundary's approval is `required`, a merge needs an approval
+from its owner team, from someone who didn't work on the branch (unless the
+boundary allows `self_approve`). `advisory` boundaries show an approval is
+wanted but don't block; `off` ones say nothing. Pushing keeps an approval as
+long as the branch's changes inside that boundary are unchanged.
 
 `oak merge` is refused with exit 1 and code `approvals_required`, carrying
-`missing_approvals` (`project`, `path`, `maintainers`). `--wait` doesn't wait:
-nothing but an approval clears it. `oak queue add` refuses the same way. Who
-may force past it is a repo setting (Settings → Access): by default an org
-admin, on the branch page only, so `oak merge --force` doesn't. It can also
-allow an org admin's own credentials, or no one. A force is audited, and a
-project with no maintainers can only land that way.
+`missing_approvals` (`path`, `owner_team`, `approvers`). `--wait` doesn't
+wait: nothing but an approval clears it. `oak queue add` refuses the same
+way. Who may force past it is a repo setting (Settings → Access): by default
+an org admin, on the branch page only, so `oak merge --force` doesn't. It can
+also allow an org admin's own credentials, or no one. A force is audited.
 
 ```bash
-oak approve feature --project web --json   # one project
-oak approve feature --json                 # every touched project you may
-oak approve --repo acme/company --branch feature --json   # no checkout
+oak approve feature --path apps/web --json   # one boundary
+oak approve feature --json                   # every touched boundary you may
+oak approve --repo acme/mono --branch feature --json   # no checkout
 ```
 
 An approval comes from a person: the branch page, or an API key created with
 the `Review` scope under Settings → API keys (`OAK_API_KEY=<key> oak approve`).
 `oak login` tokens, ordinary keys and service accounts are refused with
-`review_key_required`. From a project checkout, an approval covers only
-projects wholly in your view. **Agents: never approve.** Report who needs to.
+`review_key_required`. **Agents: never approve.** Report who needs to.
 
-### Cloning a project (a view)
+### Partial checkouts (views)
 
-`oak clone ORG/NAME` checks whether `NAME` is a project of the org's company
-repo. If it is, it clones that repo **as the project's view**: the project's
-directory plus its deps, the spine `AGENTS.md`/`CLAUDE.md` files, and nothing
-else — sibling projects aren't on disk or on the wire. The checkout records
-the view and every later command (pull, push, merge, `oak ls --remote`, …)
-sends it, so commits stay view commits locally while the server lands full
-commits that keep everything outside the view intact. Clone the company repo
-itself (`oak clone ORG/COMPANY`) for a full checkout.
+`oak clone ORG/REPO --path DIR` (repeatable or comma-separated) against a
+server with boundaries for the repo gives a **view**: those directories plus
+the spine `AGENTS.md`/`CLAUDE.md` files, and nothing else on disk or on the
+wire. The checkout records the view and every later command (pull, push,
+merge, `oak ls --remote`, …) sends it, so commits stay view commits locally
+while the server lands full commits that keep everything outside the view
+intact. Elsewhere `--path` makes an ordinary sparse cone (see below).
 
 ```bash
-oak clone acme/web            # acme/web is a project: cloned as its view
-cd web && oak project which apps/web/src/app.ts
-oak mount acme/web ./task     # the same view as a lazy mount
-oak mount acme --project web --project api ./task   # one view holding both (+ deps)
+oak clone acme/mono --path apps/web --path libs/ui
+oak mount acme/mono --path apps/web --path libs/ui ./task   # the same as a lazy mount
+oak sparse show --json            # in a view: include/exclude prefixes, spine files
+oak sparse add libs/shared        # widen
+oak sparse remove apps/web/legacy # narrow; part of an included dir becomes an exclude
 ```
 
-Prefer **one view holding every project the task touches** (one mount, one
-branch, one merge, one CI evaluation) over several mounts.
+Prefer **one checkout holding every directory the task touches** (one mount,
+one branch, one merge, one CI evaluation) over several.
 
-### oak view [show|add|remove] [--json]
-
-```bash
-oak view show --json                      # include/exclude prefixes, spine files, projects held
-oak view add --project billing --json     # widen: the project plus its deps
-oak view add --project billing --no-deps  # just that project's directory
-oak view add libs/shared                  # any directory
-oak view remove --project billing         # narrow; part of an included dir becomes an exclude
-```
-
-Changing the view changes every commit hash, so it re-acquires the checkout
-under the new view (a clone of the same repo and branch next to it, reusing
-local content) and moves the working tree over. It **refuses** while there
-are uncommitted or untracked files (exit 4) or commits the server doesn't
-have — commit and `oak push` first. In a view checkout `oak sparse
-list|add|set` act on the view (`oak sparse disable` refuses: clone the repo
-itself for a full checkout).
+Changing a view's directories changes every commit hash, so it re-acquires
+the checkout (a clone of the same repo and branch next to it, reusing local
+content) and moves the working tree over. It **refuses** while there are
+uncommitted or untracked files (exit 4) or commits the server doesn't have —
+commit and `oak push` first. `oak sparse disable` refuses in a view: clone the
+repo without `--path` for a full checkout.
 
 ### path_outside_view
 
-A file written outside the view can't be committed: `oak commit` (and
-`oak commit` in a view mount) exits 4 with error code `path_outside_view`,
-an `outside_view` block (`paths`, plus the owning `projects` when you can
-read them) and `recommended_next_commands` such as `oak view add --project
-ui`. Run those; don't work around it by recreating files elsewhere. Build
-errors about a missing sibling directory are the same signal: find the owner
-with `oak project which PATH --org ORG --json`.
+A file written outside a view can't be committed: `oak commit` (and
+`oak commit` in a partial mount) exits 4 with error code `path_outside_view`,
+an `outside_view` block (`paths`) and `recommended_next_commands` such as
+`oak sparse add libs/ui`. Run those; don't work around it by recreating
+files elsewhere. Build errors about a missing sibling directory are the same
+signal.
+
+### Moving a repo into another
+
+`oak repo move acme/web --into acme/mono:apps/web --owner-team web` asks the
+server to replay `acme/web`'s history into that directory, archive the
+source and give the directory a boundary owned by the team (org owners and
+admins; with the default force policy the start has to come from the web, and
+`--dry-run` shows the plan). An old checkout of the moved repo can carry its
+work over with `oak repo adopt`: it clones the new location beside it,
+commits this branch's changes there as one commit and leaves dirty files
+dirty. A file changed on both sides lands as `<file>.adopted` and the command
+exits 5.
 
 ### Peeking at the remote without widening your checkout
 
-To decide whether you need another project at all, read it on the server.
+To decide whether you need another directory at all, read it on the server.
 These are read-only, permission-filtered (a path you can't read is simply
 absent) and never change refs, the cone or the working tree:
 
@@ -735,17 +729,18 @@ results are redacted by the server, not hash-verified (`verified: false`);
 ## Sparse checkouts
 
 A Perforce-style partial checkout: the cone is your client view, and the
-server's path permissions (`OAK_PROJECT` rules) play the part of protections.
+server's ownership boundaries play the part of protections.
 
 ```bash
 oak clone acme/monorepo --path services/billing,libs/shared  # download only these
 oak sparse add docs/api        # widen: downloads + writes docs/api, then re-syncs
 oak sparse set services/billing # narrow: removes the other paths from disk
+oak sparse remove docs/api     # drop one prefix from the cone
 oak sparse disable             # full checkout (downloads everything)
 oak sparse list --json         # {"sparse":true,"paths":[...]}
 ```
 
-### oak sparse [list|set|add|disable] [--json]
+### oak sparse [list|show|set|add|remove|disable] [--json]
 Scope the working tree to path prefixes (the "cone"). Out-of-cone files stay
 in the repo and are carried forward verbatim by commits, but aren't
 downloaded or written. `set` replaces the cone, `add` extends it, `disable`
@@ -811,7 +806,7 @@ userinfo/query stripped), plus background network behaviour: the once-per-24h up
 Zip archive of the tree.
 
 ### oak open
-Open the project on the server in a browser.
+Open the repo on the server in a browser.
 
 ### oak feedback [-m TEXT|--file FILE]
 Send feedback to the Oak team. Non-interactive callers must pass `-m` or

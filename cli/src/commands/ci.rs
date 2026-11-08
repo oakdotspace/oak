@@ -174,7 +174,7 @@ pub struct CiRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<Vec<CiJob>>,
     /// The server holds a run (no snapshot, runner or secrets) whose author
-    /// can't read every path (`OAK_PROJECT` rules) until a writer with
+    /// can't read every path (access boundaries) until a writer with
     /// full read access approves it. Absent on older servers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_approval: bool,

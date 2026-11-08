@@ -314,7 +314,7 @@ pub fn ensure_crypto_provider() {
     });
 }
 
-/// The view a view checkout holds (Projects). While one is active every API
+/// The view a view checkout holds. While one is active every API
 /// request carries it as `oak-view-*` headers, scoped by `oak-view-repo` to
 /// this checkout's repo (the server ignores them on requests for any other
 /// repo), so pull, push, commits/info, the clone preflight and the branch

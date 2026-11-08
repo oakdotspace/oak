@@ -402,7 +402,8 @@ fn scan_working_dir_inner(
             }
 
             if is_real_dir && relative_path.file_name().is_some_and(|name| name == ".oak") {
-                // Metadata too, except a project's own workflows.
+                // Metadata too (a nested `.oak/workflows/` is ignored: only the
+                // repo root's is tracked).
                 let workflows = path.join("workflows");
                 if let Ok(md) = fs::symlink_metadata(&workflows) {
                     if md.file_type().is_dir()
@@ -1141,12 +1142,12 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         unselected += total - changes.len();
     }
 
-    // A view checkout (Projects) only holds its view: work outside it would
+    // A view checkout only holds its directories: work outside them would
     // be refused by the server's push, so refuse it here, naming the
-    // `oak view add` that brings it in.
+    // `oak sparse add` that brings it in.
     let outside = super::view::outside_view(repo.as_ref(), changes.iter().map(|c| c.path.as_str()));
     if !outside.is_empty() {
-        return Err(super::view::outside_view_error(repo.as_ref(), outside));
+        return Err(super::view::outside_view_error(outside));
     }
 
     // Path permissions: restricted (server-withheld) files were likewise never
@@ -1809,7 +1810,7 @@ pub fn get_status(path: &Path) -> Result<(Vec<FileChange>, Option<Hash>, Option<
 }
 
 /// Compute the working-tree change set against the effective head, honoring the
-/// active project/team scope.
+/// active sparse cone.
 ///
 /// This shares the same scan + manifest-diff + rename-detection pipeline that
 /// `oak status` uses, but persists dirty cache misses for callers that need

@@ -393,6 +393,7 @@ mod tests {
     }
 }
 
+pub mod access;
 pub mod archive;
 pub mod auth_status;
 pub mod blob_fetch;
@@ -438,8 +439,6 @@ pub mod merge_tree;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod mount;
 pub mod open;
-pub mod project;
-pub mod project_move;
 pub mod pull;
 pub mod push;
 pub mod queue;
@@ -447,6 +446,7 @@ pub mod refs;
 pub mod release;
 pub mod remote_read;
 pub mod repo;
+pub mod repo_move;
 pub mod repo_visibility;
 pub mod reset;
 pub mod restore;
@@ -461,6 +461,7 @@ pub mod start;
 pub mod status;
 pub mod switch;
 pub mod sync;
+pub mod team;
 pub mod tree;
 pub mod triage;
 pub mod update_channel;

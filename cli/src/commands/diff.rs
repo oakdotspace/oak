@@ -1502,7 +1502,7 @@ fn print_changes(
 /// drops a path in the set, so `oak status`, `oak diff`, and `oak commit` agree.
 pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange>, String)> {
     // Authoritative change set — identical to `oak status` and to what
-    // `oak commit` will record (honors the active project/team scope, the
+    // `oak commit` will record (honors the active sparse cone, the
     // parent-branch head walk, and counts by blob hash rather than by whether a
     // textual diff happens to render).
     let (changes, head, _branch, worktree_blobs) =

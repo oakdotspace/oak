@@ -269,17 +269,11 @@ pub fn worktree_path_problem(path: &str) -> Option<String> {
             return Some("'.git' path component is reserved".to_string());
         }
         if is_metadata_dir_component(component, ".oak") {
+            // Only at the repo root, so a tree can't plant a nested repo.
             let tracked = *component == ".oak"
-                && if index == 0 {
-                    crate::ignore::TRACKED_OAK_FILES.contains(&path)
-                        || (components.len() > 2 && components[1] == "workflows")
-                } else {
-                    // A project's workflows: `<dir>/.oak/workflows/<file>`,
-                    // and nothing else, so a tree can't plant a nested repo.
-                    components.len() == index + 3
-                        && components[index + 1] == "workflows"
-                        && !components[..index].contains(&".oak")
-                };
+                && index == 0
+                && (crate::ignore::TRACKED_OAK_FILES.contains(&path)
+                    || (components.len() > 2 && components[1] == "workflows"));
             if !tracked {
                 return Some(
                     "only .oak/attributes, .oak/PERMISSIONS, and .oak/workflows/ may be tracked inside .oak"
@@ -1763,7 +1757,6 @@ mod tests {
             ".oak/attributes",
             ".oak/PERMISSIONS",
             ".oak/workflows/ci.yml",
-            "apps/web/.oak/workflows/ci.yml",
             ".oakignore",
             "docs/.oak-notes",
             ".github/workflows/ci.yml",
@@ -1781,6 +1774,7 @@ mod tests {
             ".Oak/attributes",
             ".oak./hooks/pre-commit",
             "sub/.oak/oak.db",
+            "apps/web/.oak/workflows/ci.yml",
             ".oak/workflows/.oak/x",
             ".oak/workflows/.oak/workflows/x",
             "sub/.oak/workflows",

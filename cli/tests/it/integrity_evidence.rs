@@ -144,7 +144,15 @@ async fn clone_preflight(report: Value, arguments: &[&str]) -> std::process::Out
         !destination.exists(),
         "negative preflight creates no destination"
     );
-    let requests = server.received_requests().await.unwrap();
+    // `--path` first asks whether the server serves partial checkouts of the
+    // repo (its boundaries); that read-only probe isn't part of the clone.
+    let requests: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| !r.url.path().ends_with("/boundaries"))
+        .collect();
     assert_eq!(
         requests.len(),
         2,

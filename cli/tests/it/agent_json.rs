@@ -1808,8 +1808,17 @@ async fn finish_desc_file_json_finishes_clean_unpushed_zero_branch() {
     assert_eq!(json["description_synced"], true);
     assert_eq!(json["unpushed_before"], 0);
     assert_eq!(json["unpushed_after"], 0);
+    // The impact block asks for the repo's boundaries (read-only, 404 here:
+    // none); that probe isn't part of finishing.
+    let requests: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| !r.url.path().ends_with("/boundaries"))
+        .collect();
     assert_eq!(
-        server.received_requests().await.unwrap().len(),
+        requests.len(),
         2,
         "finish should preflight the remote repo before metadata sync"
     );
@@ -6206,7 +6215,7 @@ fn switch_remote_flag_behaves_like_plain_switch() {
 }
 
 #[test]
-fn a_projects_workflows_are_tracked_and_the_rest_of_its_oak_dir_is_not() {
+fn only_the_repo_roots_workflows_are_tracked() {
     let temp = tempfile::TempDir::new().unwrap();
     let root = temp.path();
     assert!(oak(root, &["init", "."]).status.success());
@@ -6218,8 +6227,8 @@ fn a_projects_workflows_are_tracked_and_the_rest_of_its_oak_dir_is_not() {
     assert!(out.status.success(), "{}", stderr(&out));
     let status = stdout(&out);
     assert!(
-        status.contains("apps/web/.oak/workflows/ci.yml"),
-        "{status}"
+        !status.contains("apps/web/.oak/workflows/ci.yml"),
+        "a nested .oak/workflows/ isn't tracked: {status}"
     );
     assert!(!status.contains("oak.db"), "{status}");
 }

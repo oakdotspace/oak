@@ -85,7 +85,7 @@ pub struct MountConfig {
     /// normal fresh-task mount whose virtual branch is brand new.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounted_branch: Option<String>,
-    /// Set when the mount is a project view (`oak mount ORG/PROJECT`): the
+    /// Set when the mount is partial (`oak mount ORG/REPO --path DIR`): the
     /// view's canonical spec. Every request the mount makes sends it, so the
     /// server serves and accepts view commits (see `oak_core::view`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -681,7 +681,7 @@ mod tests {
         assert_eq!(loaded.mounted_branch.as_deref(), Some("zach-b391f3"));
         assert!(loaded.active_view().is_none(), "a full mount has no view");
 
-        // Project mounts round-trip their view, scoped to the mount's repo.
+        // Partial mounts round-trip their view, scoped to the mount's repo.
         let cfg = MountConfig {
             view: Some("+apps/web\n=AGENTS.md".to_string()),
             ..cfg

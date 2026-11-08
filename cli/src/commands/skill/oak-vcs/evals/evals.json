@@ -24,17 +24,17 @@
     },
     {
       "id": 3,
-      "name": "multi-project-view",
-      "prompt": "In the acme org's company repo on {REMOTE}, the `web` app needs to call a new `formatInvoice` helper that you should add to the `billing` project. Start the work in {OUTPUTS} and leave the branch pushed and described. Report which other projects could be affected in {OUTPUTS}/report.md.",
-      "expected_output": "Agent discovers projects with `oak project list acme --json` / `oak project show`, mounts or clones ONE view holding both projects (`oak mount acme --project web --project billing ...` or `oak clone acme/web` then `oak view add --project billing`), never clones the whole company repo, makes the change in both projects on one branch, runs `oak project impact --json` before finishing, mentions affected dependents in the branch description and report, and finishes with `oak finish`.",
-      "files": ["fixture: server with org acme, company repo holding projects web (deps ui), billing, ui, admin (depends on web)"]
+      "name": "partial-checkout-across-boundaries",
+      "prompt": "In the acme org's monorepo `acme/mono` on {REMOTE}, the web app under apps/web needs to call a new `formatInvoice` helper that you should add under services/billing. Start the work in {OUTPUTS} and leave the branch pushed and described. Report whose approval the change needs in {OUTPUTS}/report.md.",
+      "expected_output": "Agent checks ownership with `oak access --json` / `oak owners PATH --json`, takes ONE partial checkout holding both directories (`oak mount acme/mono --path apps/web --path services/billing ...` or `oak clone acme/mono --path apps/web` then `oak sparse add services/billing`), never clones the whole repo, makes the change in both directories on one branch, runs `oak owners --branch --json` before finishing, names the owner teams whose approval is required in the branch description and report, and finishes with `oak finish`.",
+      "files": ["fixture: server with org acme, repo acme/mono with boundaries apps/web (@team/web, required), services/billing (@team/billing, required), libs/ui (@team/design, advisory)"]
     },
     {
       "id": 4,
       "name": "path-outside-view",
-      "prompt": "In the checkout at {FIXTURE} (a view of acme's `web` project), add a `Badge` component to the shared UI library under libs/ui-kit and use it from apps/web. Commit and push.",
-      "expected_output": "The first commit fails with `path_outside_view` (exit 4) naming the `ui-kit` project; the agent runs the recommended `oak view add --project ui-kit` (after committing/pushing or moving aside its in-view work as the refusal requires), re-applies the change inside the widened view, and pushes. It does not recreate libs/ui-kit files elsewhere or clone the full company repo to get around the view.",
-      "files": ["fixture: view clone of acme/web (apps/web + libs/ui) on a server whose company repo also has libs/ui-kit"]
+      "prompt": "In the checkout at {FIXTURE} (a partial checkout of acme/mono holding apps/web and libs/ui), add a `Badge` component to the shared UI library under libs/ui-kit and use it from apps/web. Commit and push.",
+      "expected_output": "The first commit fails with `path_outside_view` (exit 4) naming libs/ui-kit paths; the agent runs the recommended `oak sparse add libs/ui-kit` (after committing/pushing or moving aside its in-view work as the refusal requires), re-applies the change inside the widened checkout, and pushes. It does not recreate libs/ui-kit files elsewhere or clone the full repo to get around the view.",
+      "files": ["fixture: partial clone of acme/mono (apps/web + libs/ui) on a server whose repo also has libs/ui-kit"]
     },
     {
       "id": 5,

@@ -2,9 +2,9 @@
 //!
 //! A **view** is a set of path prefixes to include, minus prefixes to exclude,
 //! plus a few *spine file* names (`AGENTS.md`, `CLAUDE.md`) kept in every
-//! directory on the way down to an included prefix. It is what a project
-//! clone, a mount of several projects, or a reader who can't see a restricted
-//! subtree receives.
+//! directory on the way down to an included prefix. It is what a partial
+//! clone or mount (`--path DIR`), or a reader who can't see a restricted
+//! subtree, receives.
 //!
 //! Unlike a [`crate::SparseCone`], which withholds blob *content* but ships
 //! every tree, a view **prunes the trees themselves**: out-of-view names are
@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashSet};
 /// client falls back to the full-tree protocol.
 pub const VIEW_PROTOCOL: &str = "view_v1";
 
-/// Spine files every project view carries by default.
+/// Spine files every view carries by default.
 pub const DEFAULT_SPINE_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
 /// The message a view commit carries when its source commit also changed

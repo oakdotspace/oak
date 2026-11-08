@@ -1,6 +1,7 @@
-//! `oak view` — show or change the view a project checkout holds.
+//! `oak sparse` in a view checkout — show or change the directories it holds.
 //!
-//! A view checkout (`oak clone ORG/PROJECT`) holds view commits: ordinary
+//! A view checkout (`oak clone ORG/REPO --path DIR` against a server that
+//! serves views) holds view commits: ordinary
 //! commits over a pruned tree, which the server derives from the full ones
 //! (see `oak_core::view`). Widening or narrowing the view changes every commit
 //! hash, so this doesn't rewrite history in place. It re-acquires the checkout
@@ -31,12 +32,9 @@ pub enum ViewAction {
     Show,
     Add {
         paths: Vec<String>,
-        projects: Vec<String>,
-        no_deps: bool,
     },
     Remove {
         paths: Vec<String>,
-        projects: Vec<String>,
     },
     /// Exactly these directories (`oak sparse set` in a view checkout).
     Set {
@@ -44,7 +42,7 @@ pub enum ViewAction {
     },
 }
 
-/// Whether the checkout at `cwd` is a project view; `oak sparse` acts on the
+/// Whether the checkout at `cwd` is a view checkout; `oak sparse` acts on the
 /// view there (a view is the sparse checkout of a view-capable server).
 pub fn is_view_checkout(cwd: &Path) -> bool {
     crate::resolve::resolve(cwd)
@@ -64,9 +62,6 @@ struct ViewJson {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     exclude: Vec<String>,
     spine_files: Vec<String>,
-    /// Projects (by the files committed at HEAD) whose directory the view
-    /// includes.
-    projects: Vec<String>,
     /// For a change: what it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     changed: Option<ChangeJson>,
@@ -109,7 +104,7 @@ pub fn run(cwd: &Path, rt: &tokio::runtime::Runtime, action: ViewAction, json: b
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     let Some(active) = crate::http::view_of_checkout(&repo) else {
         return Err(OakError::InvalidArgument(
-            "this is a full checkout, not a view: `oak clone ORG/PROJECT` makes a project view"
+            "this is a full checkout, not a view: `oak clone ORG/REPO --path DIR` makes one"
                 .to_string(),
         ));
     };
@@ -120,35 +115,18 @@ pub fn run(cwd: &Path, rt: &tokio::runtime::Runtime, action: ViewAction, json: b
             drop(repo);
             show(&ctx.work_tree, &active, &spec, None, json)
         }
-        ViewAction::Add {
-            paths,
-            projects,
-            no_deps,
-        } => {
+        ViewAction::Add { paths } => {
             let mut add = Vec::new();
             for p in &paths {
                 add.push(normalize(p)?);
             }
-            for name in &projects {
-                let resolved = resolve(rt, &repo, &active, name)?;
-                if no_deps {
-                    add.push(resolved.path.clone());
-                } else {
-                    let view = ViewSpec::parse(resolved.view.as_deref().unwrap_or_default())
-                        .map_err(|e| OakError::Server(format!("project view: {e}")))?;
-                    add.extend(view.include().iter().cloned());
-                }
-            }
             let next = widen(&spec, add)?;
             change(rt, &ctx.work_tree, repo, &active, &spec, next, json)
         }
-        ViewAction::Remove { paths, projects } => {
+        ViewAction::Remove { paths } => {
             let mut drop_paths = Vec::new();
             for p in &paths {
                 drop_paths.push(normalize(p)?);
-            }
-            for name in &projects {
-                drop_paths.push(resolve(rt, &repo, &active, name)?.path);
             }
             let next = narrow(&spec, drop_paths)?;
             change(rt, &ctx.work_tree, repo, &active, &spec, next, json)
@@ -190,56 +168,33 @@ pub fn outside_view<'a>(
         .collect()
 }
 
-/// The `path_outside_view` error for `paths`: names the projects owning them
-/// (from the server's index, when it answers) and the `oak view add` that
-/// brings them in.
-pub fn outside_view_error(repo: &dyn Repository, paths: Vec<String>) -> OakError {
-    let server = super::project::server_index_source(repo).and_then(|source| {
-        // Commit is synchronous and may run under a runtime: ask from a
-        // thread of its own.
-        std::thread::scope(|scope| {
-            scope
-                .spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .ok()?;
-                    Some(rt.block_on(super::project::server_index_for(source)))
-                })
-                .join()
-                .ok()
-                .flatten()
-        })
-    });
-    let mut projects = BTreeSet::new();
-    let mut dirs = BTreeSet::new();
-    for path in &paths {
-        match server.as_ref().and_then(|s| s.owner_of(path)) {
-            Some((name, dir)) if !dir.is_empty() => {
-                projects.insert(name);
-            }
-            // The root project, or no index: the top directory, if any.
-            _ => {
-                if let Some((top, _)) = path.split_once('/') {
-                    dirs.insert(top.to_string());
-                }
-            }
-        }
-    }
-    let mut recommended_next_commands: Vec<String> = projects
+/// The `path_outside_view` error for `paths`: the `oak sparse add` that
+/// brings their top directories in.
+pub fn outside_view_error(paths: Vec<String>) -> OakError {
+    let dirs: BTreeSet<String> = paths
         .iter()
-        .map(|p| format!("oak view add --project {}", output::shell_quote(p)))
+        .map(|p| match p.rsplit_once('/') {
+            Some((dir, _)) => dir.to_string(),
+            None => p.clone(),
+        })
         .collect();
-    recommended_next_commands.extend(
-        dirs.iter()
-            .map(|d| format!("oak view add {}", output::shell_quote(d))),
-    );
-    recommended_next_commands.push("oak view show --json".to_string());
+    let mut recommended_next_commands: Vec<String> = dirs
+        .iter()
+        .map(|d| format!("oak sparse add {}", output::shell_quote(d)))
+        .collect();
+    recommended_next_commands.push("oak sparse show --json".to_string());
     OakError::PathOutsideView {
         paths,
-        projects: projects.into_iter().collect(),
         recommended_next_commands,
     }
+}
+
+/// Mark the checkout at `work_tree` as holding `view`, so every later command
+/// there sends it.
+pub fn record_view(work_tree: &Path, view: &ActiveView) -> Result<()> {
+    let ctx = crate::resolve::resolve(work_tree)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    repo.set_metadata(MetadataKey::ViewSpec, &view.spec)
 }
 
 /// `spec` with the directories `add` included (and no longer excluded).
@@ -268,7 +223,7 @@ fn narrow(spec: &ViewSpec, drop: Vec<String>) -> Result<ViewSpec> {
                 exclude.insert(p);
             } else {
                 return Err(OakError::InvalidArgument(format!(
-                    "'{p}' isn't in this view (see `oak view show`)"
+                    "'{p}' isn't in this checkout (see `oak sparse show`)"
                 )));
             }
         }
@@ -282,33 +237,6 @@ fn narrow(spec: &ViewSpec, drop: Vec<String>) -> Result<ViewSpec> {
         .map_err(|e| OakError::InvalidArgument(e.to_string()))
 }
 
-/// A project of the view's repo, through the server's resolver (it knows the
-/// projects outside the view, which this checkout doesn't).
-fn resolve(
-    rt: &tokio::runtime::Runtime,
-    repo: &SqliteRepository,
-    active: &ActiveView,
-    name: &str,
-) -> Result<super::project::Resolved> {
-    let remote = repo
-        .get_metadata(MetadataKey::RemoteUrl)?
-        .ok_or_else(|| OakError::InvalidArgument("this checkout has no remote".to_string()))?;
-    let org = active.repo.split('/').next().unwrap_or_default();
-    let resolved = rt
-        .block_on(super::project::resolve_project(
-            &remote,
-            &format!("{org}/{name}"),
-        ))
-        .filter(|r| r.repo.eq_ignore_ascii_case(&active.repo))
-        .ok_or_else(|| {
-            OakError::InvalidArgument(format!(
-                "no project named {name:?} in {} that you can read",
-                active.repo
-            ))
-        })?;
-    Ok(resolved)
-}
-
 fn show(
     work_tree: &Path,
     active: &ActiveView,
@@ -316,35 +244,20 @@ fn show(
     changed: Option<ChangeJson>,
     json: bool,
 ) -> Result<()> {
-    let projects: Vec<String> =
-        SqliteRepository::open(&crate::resolve::resolve(work_tree)?.db_path()?)
-            .and_then(|repo| super::project::load_local(&repo))
-            .map(|local| {
-                local
-                    .index
-                    .projects()
-                    .iter()
-                    .filter(|p| spec.covers(&p.path))
-                    .map(|p| p.file.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+    let _ = work_tree;
     if !json {
         if let Some(c) = &changed {
             output::success(&format!(
-                "View changed: +{} file(s), -{} file(s), on branch {}",
+                "Directories changed: +{} file(s), -{} file(s), on branch {}",
                 c.files_added, c.files_removed, c.branch
             ));
         }
-        output::print_line(&format!("View of {}:", active.repo));
+        output::print_line(&format!("Partial checkout of {}:", active.repo));
         for i in spec.include() {
             output::print_line(&format!("  + {i}"));
         }
         for e in spec.exclude() {
             output::print_line(&format!("  - {e}"));
-        }
-        if !projects.is_empty() {
-            output::print_line(&format!("  projects: {}", projects.join(", ")));
         }
         return Ok(());
     }
@@ -356,7 +269,6 @@ fn show(
         include: spec.include().to_vec(),
         exclude: spec.exclude().to_vec(),
         spine_files: spec.spine_files().to_vec(),
-        projects,
         changed,
         recommended_next_commands: vec!["oak status --json".to_string()],
     })
@@ -389,7 +301,7 @@ fn change(
     json: bool,
 ) -> Result<()> {
     if next.to_canonical() == current.to_canonical() {
-        output::info("The view already looks like that; nothing to change.");
+        output::info("The checkout already holds exactly that; nothing to change.");
         return show(work_tree, active, current, None, json);
     }
     let (branch, old_manifest) = head_manifest(&repo)?;
@@ -470,7 +382,7 @@ fn change(
     if json {
         let _ = output::end_capture();
     }
-    if let Err(e) = acquired.and_then(|()| super::project::record_view(&staging, &next_view)) {
+    if let Err(e) = acquired.and_then(|()| record_view(&staging, &next_view)) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }

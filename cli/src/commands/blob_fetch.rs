@@ -1,6 +1,6 @@
 //! Lazy blob fetch for on-demand hydration.
 //!
-//! A mount (or a scoped `--team`/`--project` clone) only materializes the
+//! A mount (or a sparse `--path` clone) only materializes the
 //! blobs it needs up front — `oak pull` fetches blobs matching the active
 //! scope's filter, so blobs outside that scope are absent locally until
 //! something references them.

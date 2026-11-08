@@ -210,7 +210,7 @@ async fn grep_remote_narrows_to_paths_and_exits_1_on_no_match() {
     assert_eq!(out.status.code(), Some(1), "no match exits 1, like grep");
 }
 
-/// A view checkout (Projects) sends its view on every request, scoped to its
+/// A view checkout sends its view on every request, scoped to its
 /// repo: here the branch list and tree listing `oak ls --remote` makes. A
 /// full checkout sends none.
 #[tokio::test]
@@ -250,44 +250,41 @@ async fn a_view_checkout_sends_its_view_on_every_request() {
     );
 }
 
-/// `oak view`: a full checkout has no view to show or change; a view
+/// `oak sparse` in a view checkout: a full checkout shows no cone; a view
 /// checkout shows its spec, refuses to drop what it doesn't hold, and refuses
 /// to change while it has local work it could lose.
 #[tokio::test]
-async fn oak_view_shows_the_view_and_guards_changes() {
+async fn oak_sparse_shows_a_view_and_guards_changes() {
     let server = MockServer::builder().start().await;
     let checkout = linked_checkout(&server).await;
-    let out = run(checkout.path(), &["view", "show", "--json"]).await;
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "a full checkout is a usage error"
-    );
+    let out = run(checkout.path(), &["sparse", "show", "--json"]).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(json_stdout(&out)["sparse"], false, "a full checkout");
 
     {
         let repo = SqliteRepository::open(&checkout.path().join(".oak/oak.db")).unwrap();
         repo.set_metadata(MetadataKey::ViewSpec, "+apps/web\n+libs/ui\n=AGENTS.md")
             .unwrap();
     }
-    let out = run(checkout.path(), &["view", "show", "--json"]).await;
+    let out = run(checkout.path(), &["sparse", "show", "--json"]).await;
     let body = json_stdout(&out);
     assert_eq!(body["repo"], "acme/company");
     assert_eq!(body["include"], json!(["apps/web", "libs/ui"]));
     assert_eq!(body["spine_files"], json!(["AGENTS.md"]));
 
-    let out = run(checkout.path(), &["view", "remove", "apps/billing"]).await;
+    let out = run(checkout.path(), &["sparse", "remove", "apps/billing"]).await;
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("isn't in this view"),
+        String::from_utf8_lossy(&out.stderr).contains("isn't in this checkout"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
 
     std::fs::write(checkout.path().join("scratch.txt"), "local work\n").unwrap();
-    let out = run(checkout.path(), &["view", "add", "apps/billing"]).await;
+    let out = run(checkout.path(), &["sparse", "add", "apps/billing"]).await;
     assert_eq!(
         out.status.code(),
         Some(4),
-        "dirty work blocks a view change"
+        "dirty work blocks a change to the view"
     );
 }

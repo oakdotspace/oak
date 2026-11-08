@@ -537,21 +537,14 @@ pub struct ViewQuery {
     /// The requested view in [`crate::ViewSpec::to_canonical`] form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
-    /// Project names to build the view from on the server (their
-    /// directories plus transitive deps), comma-separated. Unioned with
-    /// `view` when both are given — so a client needs no local project index
-    /// to clone a project.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub projects: Option<String>,
 }
 
 impl ViewQuery {
-    /// A `view_v1` request for `view` and/or `projects`.
-    pub fn new(view: Option<&crate::ViewSpec>, projects: &[&str]) -> Self {
+    /// A `view_v1` request for `view`.
+    pub fn new(view: Option<&crate::ViewSpec>) -> Self {
         ViewQuery {
             view_protocol: Some(crate::view::VIEW_PROTOCOL.to_string()),
             view: view.map(|v| v.to_canonical()),
-            projects: (!projects.is_empty()).then(|| projects.join(",")),
         }
     }
 
@@ -1341,14 +1334,13 @@ mod tests {
     #[test]
     fn view_query_is_opt_in_and_url_encodable() {
         let view = crate::ViewSpec::new(["apps/web"], ["apps/web/config"], ["AGENTS.md"]).unwrap();
-        let query = ViewQuery::new(Some(&view), &["web", "ui"]);
+        let query = ViewQuery::new(Some(&view));
         assert!(query.is_view_request());
         assert_eq!(
             serde_json::to_value(&query).unwrap(),
             serde_json::json!({
                 "view_protocol": "view_v1",
                 "view": "+apps/web\n-apps/web/config\n=AGENTS.md",
-                "projects": "web,ui",
             })
         );
         let parsed = crate::ViewSpec::parse(query.view.as_deref().unwrap()).unwrap();

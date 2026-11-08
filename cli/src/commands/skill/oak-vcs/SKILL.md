@@ -225,28 +225,28 @@ keep working on the branch. A preflight refusal changes nothing and restarts it.
 **Do not `oak merge` your own branch unless the user explicitly asked you to
 land it.** Pushing makes work reviewable; merging changes main.
 
-## Company repos: projects and views
+## Teams, ownership boundaries and partial checkouts
 
-A company repo holds **projects**: directories with an `OAK_PROJECT` file
-(name, maintainers, readers/writers, deps). `oak clone ORG/PROJECT` and
-`oak mount ORG/PROJECT` give a **view**: the project, its deps and the
-`AGENTS.md`/`CLAUDE.md` spine, nothing else. Recipe:
+A repo can have **ownership boundaries**, set on the server, not in the
+tree: a directory, the team that owns it (`@team/web`), whether a change
+there needs that team's approval (`required`, `advisory` or `off`), and who
+may read and write it. You see everything you can read; directories you
+can't read are simply absent. Recipe:
 
-1. Find candidate projects: `oak project list <org> --json --fields name,path,description`,
-   or `oak project search <term> --org <org> --json`.
-2. `oak project show <name> --org <org> --json` for each candidate: check
-   `my_access`, `deps` and `bytes`. Confirm with `oak cat --remote` /
-   `oak grep --remote` before mounting.
-3. Mount **one** view with every project the task needs:
-   `oak mount <org> --project A --project B ./<slug>`.
-4. If you hit `path_outside_view`, run its `recommended_next_commands`
-   (`oak view add --project X`). Don't work around it by recreating files.
-5. Before finishing, run `oak project impact --json`. If dependents are
-   affected, say so in the branch description, and name the maintainers
-   whose approval is needed in your final report.
-6. Finish as usual. Never try to approve your own branch.
+1. `oak access --json` lists the boundaries; `oak owners PATH --json` names
+   the one covering a path. Peek with `oak ls|cat|grep --remote` before
+   cloning more than you need.
+2. For a big repo, take only the directories the task needs:
+   `oak clone ORG/REPO --path apps/web --path libs/ui`, or
+   `oak mount ORG/REPO --path apps/web --path libs/ui ./<slug>`.
+3. If you hit `path_outside_view`, run its `recommended_next_commands`
+   (`oak sparse add DIR`). Don't work around it by recreating files.
+4. Before finishing, run `oak owners --branch --json` and name the owner
+   teams whose approval is needed in the branch description and your final
+   report.
+5. Finish as usual. Never try to approve your own branch.
 
-Details: [references/commands.md](references/commands.md#projects).
+Details: [references/commands.md](references/commands.md#teams-and-ownership-boundaries).
 
 ## Rules for agents
 

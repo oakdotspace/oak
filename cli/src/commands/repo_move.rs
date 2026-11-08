@@ -1,11 +1,12 @@
-//! `oak project import` and `oak project adopt`: moving a standalone repo into
-//! the company repo as a project (`docs/project-import.md` in oakspace).
+//! `oak repo move` and `oak repo adopt`: moving a repo, with its history,
+//! into a directory of another repo (`docs/moving-repos.md` in oakspace).
 //!
-//! `import` asks the server to run the job and follows it. `adopt` is for a
-//! checkout of a repo that has moved: every request gets a `repo_moved`
-//! answer, and adopt carries this checkout's work to a new project checkout.
+//! `move` asks the server to run the job on the target repo and follows it.
+//! `adopt` is for a checkout of a repo that has moved: the archived repo
+//! records where it went (`moved_to`), and adopt carries this checkout's work
+//! to a new checkout of that directory.
 //!
-//! Adopt never touches the old checkout. It clones the project next to it,
+//! Adopt never touches the old checkout. It clones the directory next to it,
 //! switches to the branch the import recreated (or a new one), and applies two
 //! layers there: what this branch changed since it left `main`, as one commit,
 //! and the dirty files, left dirty. A file that changed on both sides isn't
@@ -53,52 +54,70 @@ fn message(body: &Value, status: reqwest::StatusCode) -> String {
         .unwrap_or_else(|| format!("HTTP {status}"))
 }
 
-/// `oak project import ORG/REPO --into PATH`.
-pub async fn import(
+/// Split `DEST:PATH` (`acme/mono:apps/web`) into the target repo and the
+/// directory.
+fn parse_into(into: &str) -> Result<(String, String)> {
+    let bad = || {
+        OakError::InvalidArgument(format!(
+            "--into must be ORG/REPO:PATH (e.g. acme/mono:apps/web), got {into:?}"
+        ))
+    };
+    let (repo, path) = into.split_once(':').ok_or_else(bad)?;
+    let (org, name) = repo.split_once('/').ok_or_else(bad)?;
+    let path = path.replace('\\', "/").trim_matches('/').to_string();
+    if org.is_empty() || name.is_empty() || name.contains('/') || path.is_empty() {
+        return Err(bad());
+    }
+    Ok((repo.to_string(), path))
+}
+
+/// `oak repo move ORG/REPO --into DEST:PATH --owner-team TEAM`.
+pub async fn move_repo(
     remote: String,
     source: &str,
     into: &str,
+    owner_team: &str,
     dry_run: bool,
     wait: bool,
     json_output: bool,
 ) -> Result<()> {
-    let (org, repo) = source
+    source
         .split_once('/')
-        .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+        .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
         .ok_or_else(|| OakError::InvalidArgument(format!("expected ORG/REPO, got {source:?}")))?;
+    let (dest, path) = parse_into(into)?;
+    let owner_team = owner_team.trim().trim_start_matches("@team/");
+    if owner_team.is_empty() {
+        return Err(OakError::InvalidArgument(
+            "--owner-team needs a team slug".to_string(),
+        ));
+    }
     let remote = remote.trim_end_matches('/').to_string();
     let token = super::credentials::effective_token(&remote);
     let client = crate::http::api_client();
-    let net = |e: reqwest::Error| OakError::Http(format!("project import: {e}"));
+    let net = |e: reqwest::Error| OakError::Http(format!("repo move: {e}"));
 
-    let index = client_request(
-        client.get(format!("{remote}/api/orgs/{org}/projects?limit=1")),
-        token.as_deref(),
-    )
-    .send()
-    .await
-    .map_err(net)?;
-    let (status, body) = read_json(index).await?;
-    let company = body
-        .get("repo")
-        .and_then(Value::as_str)
-        .filter(|_| status.is_success())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            OakError::InvalidArgument(format!("{org} has no company repo you can read"))
-        })?;
-    let imports = format!("{remote}/api/{company}/project-imports");
-    let started = client_request(client.post(&imports), token.as_deref())
-        .json(&json!({"source": repo, "into": into, "dry_run": dry_run}))
+    let moves = format!("{remote}/api/{dest}/repo-moves");
+    let started = client_request(client.post(&moves), token.as_deref())
+        .json(&json!({
+            "source": source,
+            "path": path,
+            "owner_team": owner_team,
+            "dry_run": dry_run,
+        }))
         .send()
         .await
         .map_err(net)?;
     let (status, body) = read_json(started).await?;
     if !status.is_success() {
         return Err(match status {
-            reqwest::StatusCode::UNPROCESSABLE_ENTITY | reqwest::StatusCode::CONFLICT => {
-                OakError::InvalidArgument(message(&body, status))
-            }
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            | reqwest::StatusCode::CONFLICT
+            | reqwest::StatusCode::FORBIDDEN => OakError::InvalidArgument(message(&body, status)),
+            reqwest::StatusCode::NOT_FOUND => OakError::InvalidArgument(format!(
+                "{dest} can't take a moved repo: {} (teams may not be on for it)",
+                message(&body, status)
+            )),
             _ => OakError::Server(message(&body, status)),
         });
     }
@@ -108,8 +127,8 @@ pub async fn import(
     let id = body
         .get("id")
         .and_then(Value::as_i64)
-        .ok_or_else(|| OakError::Server("the server didn't return an import id".to_string()))?;
-    let url = format!("{imports}/{id}");
+        .ok_or_else(|| OakError::Server("the server didn't return a move id".to_string()))?;
+    let url = format!("{moves}/{id}");
     let mut last = body;
     if wait {
         let deadline = std::time::Instant::now() + WAIT_LIMIT;
@@ -122,7 +141,7 @@ pub async fn import(
                 break;
             }
             if std::time::Instant::now() > deadline {
-                return Err(OakError::Http(format!("import {id} is still running")));
+                return Err(OakError::Http(format!("move {id} is still running")));
             }
             tokio::time::sleep(POLL_EVERY).await;
             let polled = client_request(client.get(&url), token.as_deref())
@@ -143,13 +162,13 @@ pub async fn import(
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("running");
-    output::print_line(&format!("Import {id}: {state}"));
+    output::print_line(&format!("Move {id}: {state}"));
     if let Some(error) = last.get("error").and_then(Value::as_str) {
         output::print_line(error);
     }
     if state == "failed" {
         return Err(OakError::Server(format!(
-            "import {id} failed. Retry it with POST {url}/retry or on the web"
+            "move {id} failed. Retry it with POST {url}/retry or on the web"
         )));
     }
     Ok(())
@@ -161,10 +180,10 @@ fn print_plan(plan: &Value, json_output: bool) -> Result<()> {
     }
     let text = |key: &str| plan.get(key).and_then(Value::as_str).unwrap_or_default();
     output::print_line(&format!(
-        "{} becomes project {} at {}",
+        "{} moves to {}, owned by @team/{}",
         text("source"),
-        text("project"),
-        text("prefix")
+        text("path"),
+        text("owner_team")
     ));
     output::print_line(&format!(
         "{} commits, {} open branches{}",
@@ -196,13 +215,17 @@ struct MovedBranch {
     outcome: String,
 }
 
+/// Where an archived repo went: `moved_to` on `GET /api/:owner/:name`.
 #[derive(Debug, Clone, Deserialize)]
 struct Moved {
-    project: String,
+    /// `owner/name` of the repo it moved into.
+    repo: String,
+    /// The directory there.
     path: String,
-    company: String,
-    archive: Option<String>,
+    /// The source `main` the move landed, the fork point for this branch.
+    #[serde(default)]
     source_tip: Option<String>,
+    /// Open branches the move recreated.
     #[serde(default)]
     branches: Vec<MovedBranch>,
 }
@@ -210,10 +233,11 @@ struct Moved {
 #[derive(Debug, Default, Serialize)]
 pub struct Adopted {
     pub schema_version: u32,
-    pub project: String,
+    /// `owner/name` of the repo it moved into.
+    pub repo: String,
     pub path: String,
-    pub company: String,
-    pub archive: Option<String>,
+    /// This checkout's repo, now archived.
+    pub archive: String,
     pub checkout: String,
     pub branch: String,
     /// Files changed by this branch's commits, committed in the new checkout.
@@ -436,7 +460,7 @@ fn oak_run(oak: &Path, cwd: &Path, remote: &str, args: &[&str]) -> Result<()> {
 
 async fn fetch_moved(target: &Target, token: Option<&str>) -> Result<Moved> {
     let url = format!(
-        "{}/api/{}/{}/branches",
+        "{}/api/{}/{}",
         target.remote,
         urlencoding::encode(&target.owner),
         urlencoding::encode(&target.repo),
@@ -446,27 +470,25 @@ async fn fetch_moved(target: &Target, token: Option<&str>) -> Result<Moved> {
         .await
         .map_err(|e| OakError::Http(format!("asking where this repo went: {e}")))?;
     let (status, body) = read_json(response).await?;
-    if status == reqwest::StatusCode::GONE
-        && body.get("code").and_then(Value::as_str) == Some("repo_moved")
-    {
-        return serde_json::from_value(body)
-            .map_err(|_| OakError::Server("the server's move record is unreadable".to_string()));
-    }
-    if status.is_success() {
+    if !status.is_success() {
         return Err(OakError::InvalidArgument(format!(
-            "{}/{} hasn't moved: there's nothing to adopt",
-            target.owner, target.repo
+            "can't tell where {}/{} went: {}",
+            target.owner,
+            target.repo,
+            message(&body, status)
         )));
     }
-    Err(OakError::InvalidArgument(format!(
-        "can't tell where {}/{} went: {}",
-        target.owner,
-        target.repo,
-        message(&body, status)
-    )))
+    match body.get("moved_to") {
+        Some(moved) if !moved.is_null() => serde_json::from_value(moved.clone())
+            .map_err(|_| OakError::Server("the server's move record is unreadable".to_string())),
+        _ => Err(OakError::InvalidArgument(format!(
+            "{}/{} hasn't moved: there's nothing to adopt",
+            target.owner, target.repo
+        ))),
+    }
 }
 
-/// `oak project adopt [--into DIR]`.
+/// `oak repo adopt [--into DIR]`.
 pub async fn adopt(cwd: &Path, into: Option<PathBuf>, json_output: bool) -> Result<()> {
     let target = Target::resolve(cwd, &TargetArgs::default())?;
     let token = super::credentials::effective_token(&target.remote);
@@ -498,7 +520,7 @@ pub async fn adopt(cwd: &Path, into: Option<PathBuf>, json_output: bool) -> Resu
             let name = work_tree
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| moved.project.clone());
+                .unwrap_or_else(|| leaf(&moved.path).to_string());
             work_tree
                 .parent()
                 .unwrap_or(&work_tree)
@@ -513,12 +535,11 @@ pub async fn adopt(cwd: &Path, into: Option<PathBuf>, json_output: bool) -> Resu
     }
     let parent = checkout.parent().unwrap_or(Path::new("."));
     let checkout_arg = checkout.display().to_string();
-    let spec = format!("{}/{}", target.owner, moved.project);
     oak_run(
         &oak,
         parent,
         &target.remote,
-        &["clone", &spec, &checkout_arg],
+        &["clone", &moved.repo, &checkout_arg, "--path", &moved.path],
     )?;
 
     let imported = moved
@@ -537,7 +558,7 @@ pub async fn adopt(cwd: &Path, into: Option<PathBuf>, json_output: bool) -> Resu
             branch.clone()
         }
         None if has_work => {
-            let name = format!("adopt-{}", moved.project);
+            let name = format!("adopt-{}", leaf(&moved.path));
             oak_run(&oak, &checkout, &target.remote, &["switch", "-c", &name])?;
             name
         }
@@ -557,10 +578,9 @@ pub async fn adopt(cwd: &Path, into: Option<PathBuf>, json_output: bool) -> Resu
 
     let report = Adopted {
         schema_version: SCHEMA_VERSION,
-        project: moved.project,
+        repo: moved.repo,
         path: moved.path,
-        company: moved.company,
-        archive: moved.archive,
+        archive: format!("{}/{}", target.owner, target.repo),
         checkout: checkout_arg,
         branch: new_branch,
         committed: carried,
@@ -593,9 +613,26 @@ pub async fn adopt(cwd: &Path, into: Option<PathBuf>, json_output: bool) -> Resu
     }
 }
 
+/// The last component of a directory path.
+fn leaf(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn into_names_a_repo_and_a_directory() {
+        assert_eq!(
+            parse_into("acme/mono:/apps/web/").unwrap(),
+            ("acme/mono".to_string(), "apps/web".to_string())
+        );
+        assert!(parse_into("acme/mono").is_err());
+        assert!(parse_into("acme:apps").is_err());
+        assert!(parse_into("acme/mono:").is_err());
+        assert_eq!(leaf("apps/web"), "web");
+    }
 
     fn carried(path: &str, content: Option<&str>, base: Option<&str>) -> Carried {
         Carried {
@@ -644,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_path_that_would_escape_the_project() {
+    fn refuses_a_path_that_would_escape_the_directory() {
         let dir = tempfile::tempdir().unwrap();
         let (applied, conflicts) =
             apply(dir.path(), &[carried("../escape.txt", Some("x"), None)]).unwrap();

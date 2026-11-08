@@ -240,15 +240,6 @@ fn print_status_json(
         Some(&ctx.work_tree),
         branch_name.as_deref(),
     )?;
-    let touched: Vec<String> = changes
-        .iter()
-        .chain(branch_changes.iter().flat_map(|set| set.changes.iter()))
-        .flat_map(|c| std::iter::once(c.path.clone()).chain(c.old_path.clone()))
-        .collect();
-    let impact = crate::commands::project::may_have_projects(repo, &ctx.work_tree)
-        .then(|| crate::commands::project::impact_for(None, repo, &touched))
-        .flatten();
-
     output::print_json(&output::StatusJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         branch: branch_name,
@@ -266,7 +257,6 @@ fn print_status_json(
         progress_state: progress.json,
         identity,
         parent_sync_deferred,
-        impact,
     })
 }
 

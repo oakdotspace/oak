@@ -1,6 +1,6 @@
-//! `oak approve`: a maintainer's approval of a branch's slice of their
-//! project, the merge gate of a company repo (`/api/:owner/:name/branches/
-//! :branch/approvals`).
+//! `oak approve`: an owner's approval of a branch's changes inside their
+//! ownership boundary, the merge gate of a repo with boundaries
+//! (`/api/:owner/:name/branches/:branch/approvals`).
 //!
 //! An approval has to come from a person. The branch page is one way; the
 //! other is an API key that explicitly lists the `review` scope. The server
@@ -21,10 +21,11 @@ use serde_json::{json, Value};
 use super::findings::{bounded_body, Target, TargetArgs};
 use crate::output;
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// The approvals response schema this CLI reads (version 2: boundaries).
+pub const SCHEMA_VERSION: u32 = 2;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Most missing projects read from a server response.
+/// Most missing approvals read from a server response.
 const MAX_MISSING: usize = 200;
 const MAX_FIELD_CHARS: usize = 200;
 
@@ -59,10 +60,16 @@ pub fn parse_missing(value: &Value) -> Vec<MissingApproval> {
         .take(MAX_MISSING)
         .filter_map(|m| {
             Some(MissingApproval {
-                project: clean(m.get("project")?)?,
-                path: m.get("path").and_then(clean).unwrap_or_default(),
-                maintainers: m
-                    .get("maintainers")
+                path: m
+                    .get("path")?
+                    .as_str()?
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_FIELD_CHARS)
+                    .collect(),
+                owner_team: m.get("owner_team").and_then(clean).unwrap_or_default(),
+                approvers: m
+                    .get("approvers")
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
@@ -90,19 +97,19 @@ pub fn merge_refusal(branch: &str, body: &[u8]) -> Option<OakError> {
         .unwrap_or(0);
     let mut needs: Vec<String> = missing
         .iter()
-        .map(|m| match m.maintainers.as_slice() {
+        .map(|m| match m.approvers.as_slice() {
             [] => format!(
-                "{} (no maintainers: only an org admin can force it)",
-                m.project
+                "{} (no one can approve: only an org admin can force it)",
+                display_path(&m.path)
             ),
-            who => format!("{} ({})", m.project, who.join(", ")),
+            who => format!("{} ({})", display_path(&m.path), who.join(", ")),
         })
         .collect();
     if hidden > 0 {
-        needs.push(format!("{hidden} project(s) you can't read"));
+        needs.push(format!("{hidden} boundary(ies) you can't see"));
     }
     let needs = if needs.is_empty() {
-        "the projects it touches".to_string()
+        "the boundaries it touches".to_string()
     } else {
         needs.join("; ")
     };
@@ -123,13 +130,13 @@ pub fn merge_refusal(branch: &str, body: &[u8]) -> Option<OakError> {
     Some(OakError::ApprovalRefused {
         code: "approvals_required".to_string(),
         message: format!(
-            "Merge refused: branch '{branch}' needs maintainer approval: {needs}. Waiting won't \
-             clear this: ask a maintainer who didn't work on the branch to approve it, on the \
-             branch page or with `oak approve {branch}`.{force_note}"
+            "Merge refused: branch '{branch}' needs approval from the owners of: {needs}. \
+             Waiting won't clear this: ask an owner who didn't work on the branch to approve \
+             it, on the branch page or with `oak approve {branch}`.{force_note}"
         ),
         missing,
         hidden,
-        recommended_next_commands: vec!["oak project impact --json".to_string()],
+        recommended_next_commands: vec!["oak owners --branch --json".to_string()],
     })
 }
 
@@ -150,7 +157,7 @@ fn refusal(target: &Target, status: reqwest::StatusCode, body: &[u8]) -> OakErro
         && matches!(message.as_deref(), None | Some("Not found"))
     {
         return OakError::Server(format!(
-            "No approvals for {}/{}: projects aren't on for this repository, or it isn't visible \
+            "No approvals for {}/{}: teams aren't on for this repository, or it isn't visible \
              to you (HTTP 404)",
             target.owner, target.repo
         ));
@@ -190,14 +197,14 @@ fn refusal(target: &Target, status: reqwest::StatusCode, body: &[u8]) -> OakErro
 pub async fn run(
     path: &Path,
     args: &TargetArgs,
-    project: Option<&str>,
+    boundary: Option<&str>,
     head: Option<&str>,
     json_output: bool,
 ) -> Result<()> {
     let target = Target::resolve(path, args)?;
     let mut body = json!({});
-    if let Some(project) = project {
-        body["project"] = json!(project);
+    if let Some(boundary) = boundary {
+        body["path"] = json!(boundary.replace('\\', "/").trim_matches('/'));
     }
     if let Some(head) = head.or(target.local_head.as_deref()) {
         body["expected_head"] = json!(head);
@@ -225,14 +232,14 @@ pub async fn run(
         return output::print_json(&value);
     }
     for row in value
-        .get("projects")
+        .get("boundaries")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
-        let name = row.get("project").and_then(clean).unwrap_or_default();
+        let path = row.get("path").and_then(Value::as_str).unwrap_or_default();
         if row.get("approved").and_then(Value::as_bool) == Some(true) {
-            output::print_line(&format!("✓ {name}"));
+            output::print_line(&format!("✓ {}", display_path(path)));
         }
     }
     let missing = parse_missing(&value);
@@ -242,9 +249,18 @@ pub async fn run(
     for m in &missing {
         output::print_line(&format!(
             "  still needs {} ({})",
-            m.project,
-            m.maintainers.join(", ")
+            display_path(&m.path),
+            m.approvers.join(", ")
         ));
     }
     Ok(())
+}
+
+/// A boundary's directory as people read it: `/` for the repo root.
+fn display_path(path: &str) -> String {
+    if path.is_empty() {
+        "/".to_string()
+    } else {
+        format!("{path}/")
+    }
 }
