@@ -78,8 +78,8 @@ oak ci wait RUN_ID --commit HASH --summary --json # compact, log-free exact-run 
 oak ci wait --current --json --summary # bind to the checkout head's runs, then wait
 oak ci wait --current --json --events  # same, with JSONL step transitions on stderr
 oak ci runs [--limit N]   # recent runs: id, branch, commit, status, duration
-oak ci logs RUN_ID        # step-by-step logs for a run
-oak ci logs RUN_ID --summary --json # metadata only, no logs or script bodies
+oak ci logs RUN_ID        # step-by-step logs, with each job's and step's duration
+oak ci logs RUN_ID --summary --json # metadata (incl. started_at/finished_at), no logs or script bodies
 oak ci logs RUN_ID --failed --max-bytes 65536 --json # failed steps with bounded log text
 oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --json
 oak ci rerun RUN_ID       # legacy request; returns IDs, not an exact-commit guarantee

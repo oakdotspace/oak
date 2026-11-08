@@ -196,6 +196,10 @@ pub struct CiJob {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conclusion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
     #[serde(default)]
     pub steps: Vec<CiStep>,
     #[serde(flatten)]
@@ -216,6 +220,10 @@ pub struct CiStep {
     pub conclusion: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<String>,
     #[serde(flatten)]
@@ -251,16 +259,8 @@ impl CiRun {
     /// Wall-clock duration between `started_at` and `finished_at`, formatted
     /// compactly ("6m22s"), or "-" when the run hasn't finished.
     fn duration_display(&self) -> String {
-        let (Some(start), Some(end)) = (&self.started_at, &self.finished_at) else {
-            return "-".to_string();
-        };
-        match (
-            chrono::DateTime::parse_from_rfc3339(start),
-            chrono::DateTime::parse_from_rfc3339(end),
-        ) {
-            (Ok(s), Ok(e)) => format_duration_secs((e - s).num_seconds()),
-            _ => "-".to_string(),
-        }
+        span_display(self.started_at.as_deref(), self.finished_at.as_deref())
+            .unwrap_or_else(|| "-".to_string())
     }
 
     /// One compact human line: `#170  ci  merge  main@04170511  success  6m22s`.
@@ -313,6 +313,48 @@ impl CiGateState {
             CiGateState::Running => 3,
         }
     }
+}
+
+impl CiJob {
+    /// `── job test  (success, 4m10s)`; the duration is omitted when the
+    /// server didn't send (or hasn't set) both timestamps.
+    fn header_line(&self) -> String {
+        let outcome = self
+            .conclusion
+            .clone()
+            .unwrap_or_else(|| self.status.clone());
+        let duration = span_display(self.started_at.as_deref(), self.finished_at.as_deref())
+            .map(|d| format!(", {d}"))
+            .unwrap_or_default();
+        format!("── job {}  ({outcome}{duration})", self.name)
+    }
+}
+
+impl CiStep {
+    /// `── test / test  (success, exit 0, 3m46s)`.
+    fn header_line(&self, job_name: &str) -> String {
+        let outcome = self
+            .conclusion
+            .clone()
+            .unwrap_or_else(|| self.status.clone());
+        let exit = self
+            .exit_code
+            .map(|c| format!(", exit {c}"))
+            .unwrap_or_default();
+        let duration = span_display(self.started_at.as_deref(), self.finished_at.as_deref())
+            .map(|d| format!(", {d}"))
+            .unwrap_or_default();
+        format!("── {job_name} / {}  ({outcome}{exit}{duration})", self.name)
+    }
+}
+
+/// Compact wall-clock span between two RFC 3339 timestamps, or `None` when
+/// either is missing or unparseable, or the span is negative.
+fn span_display(start: Option<&str>, end: Option<&str>) -> Option<String> {
+    let start = chrono::DateTime::parse_from_rfc3339(start?).ok()?;
+    let end = chrono::DateTime::parse_from_rfc3339(end?).ok()?;
+    let secs = (end - start).num_seconds();
+    (secs >= 0).then(|| format_duration_secs(secs))
 }
 
 pub(crate) fn format_duration_secs(total: i64) -> String {
@@ -2011,19 +2053,9 @@ pub async fn logs_with_options(
         return Ok(());
     };
     for job in jobs {
+        output::print_line(&job.header_line());
         for step in &job.steps {
-            let outcome = step
-                .conclusion
-                .clone()
-                .unwrap_or_else(|| step.status.clone());
-            let exit = step
-                .exit_code
-                .map(|c| format!(", exit {c}"))
-                .unwrap_or_default();
-            output::print_line(&format!(
-                "── {} / {}  ({outcome}{exit})",
-                job.name, step.name
-            ));
+            output::print_line(&step.header_line(&job.name));
             if let Some(logs) = step.logs.as_deref().filter(|l| !l.is_empty()) {
                 output::print_line(logs.trim_end_matches('\n'));
             }
@@ -3274,5 +3306,66 @@ mod tests {
         assert_eq!(format_duration_secs(382), "6m22s");
         assert_eq!(format_duration_secs(3725), "1h02m");
         assert_eq!(format_duration_secs(-1), "-");
+    }
+
+    #[test]
+    fn job_and_step_times_parse_and_format() {
+        let body = r#"{"id":7,"status":"completed","conclusion":"success",
+            "jobs":[{"id":1,"name":"test","status":"completed","conclusion":"success",
+              "started_at":"2026-11-08T10:00:00Z","finished_at":"2026-11-08T10:04:10Z",
+              "steps":[{"id":2,"name":"test","status":"completed","conclusion":"success",
+                "exit_code":0,"started_at":"2026-11-08T10:00:20Z",
+                "finished_at":"2026-11-08T10:04:06+00:00"},
+               {"id":3,"name":"upload","status":"queued","started_at":null,"finished_at":null},
+               {"id":4,"name":"lint","status":"in_progress","started_at":"2026-11-08T10:04:06Z"}]}]}"#;
+        let run: CiRun = parse_json_lenient(body).unwrap();
+        let job = &run.jobs.as_ref().unwrap()[0];
+        assert_eq!(job.started_at.as_deref(), Some("2026-11-08T10:00:00Z"));
+        assert!(job.extra.is_empty(), "times are typed fields, not extra");
+        assert_eq!(job.header_line(), "── job test  (success, 4m10s)");
+        assert_eq!(
+            job.steps[0].header_line("test"),
+            "── test / test  (success, exit 0, 3m46s)"
+        );
+        // Null or missing times print no duration.
+        assert_eq!(
+            job.steps[1].header_line("test"),
+            "── test / upload  (queued)"
+        );
+        assert_eq!(
+            job.steps[2].header_line("test"),
+            "── test / lint  (in_progress)"
+        );
+
+        // --json passes times through, and omits them when null.
+        let json = serde_json::to_value(&run).unwrap();
+        assert_eq!(json["jobs"][0]["finished_at"], "2026-11-08T10:04:10Z");
+        assert_eq!(
+            json["jobs"][0]["steps"][0]["started_at"],
+            "2026-11-08T10:00:20Z"
+        );
+        assert!(json["jobs"][0]["steps"][1].get("started_at").is_none());
+    }
+
+    #[test]
+    fn older_servers_without_times_still_format() {
+        let body = r#"{"id":7,"status":"completed","jobs":[{"id":1,"name":"build",
+            "status":"completed","conclusion":"failure","steps":[{"id":2,"name":"cargo",
+            "status":"completed","conclusion":"failure","exit_code":101}]}]}"#;
+        let run: CiRun = parse_json_lenient(body).unwrap();
+        let job = &run.jobs.as_ref().unwrap()[0];
+        assert_eq!(job.header_line(), "── job build  (failure)");
+        assert_eq!(
+            job.steps[0].header_line("build"),
+            "── build / cargo  (failure, exit 101)"
+        );
+        assert_eq!(
+            span_display(Some("garbage"), Some("2026-11-08T10:00:00Z")),
+            None
+        );
+        assert_eq!(
+            span_display(Some("2026-11-08T10:00:05Z"), Some("2026-11-08T10:00:00Z")),
+            None
+        );
     }
 }

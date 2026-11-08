@@ -2162,6 +2162,72 @@ async fn ci_logs_survives_raw_control_chars_in_step_logs() {
     assert!(captured.contains("mismatched types"), "got: {captured}");
 }
 
+/// Job and step `started_at`/`finished_at` survive the `--summary`
+/// projection (which drops unknown fields) and render as durations.
+#[tokio::test(flavor = "current_thread")]
+async fn ci_logs_summary_keeps_job_and_step_times() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    fixture_repo(temp.path(), &server.uri());
+
+    let body = serde_json::json!({
+        "id": 160, "workflow_name": "ci", "event": "push", "branch": "b",
+        "commit_hash": "ec1d378a", "status": "completed", "conclusion": "success",
+        "jobs": [{
+            "id": 1, "name": "test", "status": "completed", "conclusion": "success",
+            "started_at": "2026-11-08T10:00:00Z", "finished_at": "2026-11-08T10:04:10Z",
+            "steps": [{
+                "id": 9, "name": "test", "status": "completed", "conclusion": "success",
+                "started_at": "2026-11-08T10:00:20Z", "finished_at": "2026-11-08T10:04:06Z",
+                "logs": "ok"
+            }, {
+                "id": 10, "name": "skipped", "status": "completed", "conclusion": "skipped",
+                "started_at": null, "finished_at": null
+            }]
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/runs/160"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    let summary = oak_cli::commands::ci::LogOptions {
+        summary: true,
+        ..Default::default()
+    };
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::ci::logs_with_options(temp.path(), 160, false, summary)
+        .await
+        .unwrap();
+    let text = oak_cli::output::end_capture();
+    assert!(
+        text.contains("── job test  (success, 4m10s)"),
+        "got: {text}"
+    );
+    assert!(
+        text.contains("── test / test  (success, 3m46s)"),
+        "got: {text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line == "── test / skipped  (skipped)"),
+        "got: {text}"
+    );
+
+    oak_cli::output::begin_capture();
+    oak_cli::commands::ci::logs_with_options(temp.path(), 160, true, summary)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&oak_cli::output::end_capture()).unwrap();
+    let job = &json["run"]["jobs"][0];
+    assert_eq!(job["started_at"], "2026-11-08T10:00:00Z");
+    assert_eq!(job["finished_at"], "2026-11-08T10:04:10Z");
+    assert_eq!(job["steps"][0]["started_at"], "2026-11-08T10:00:20Z");
+    assert_eq!(job["steps"][0]["finished_at"], "2026-11-08T10:04:06Z");
+    assert!(job["steps"][0].get("logs").is_none());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn ci_rerun_dispatches_manual_run_and_reports_new_id() {
     let temp = tempfile::TempDir::new().unwrap();
