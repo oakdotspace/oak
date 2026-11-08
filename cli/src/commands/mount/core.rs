@@ -3267,7 +3267,22 @@ mod tests {
         core.persist_overlay().unwrap();
 
         let meta = state::load_overlay_meta(dir.path()).unwrap();
+        let before = overlay_sig(dir.path());
         state::save_overlay_meta(dir.path(), &meta).unwrap();
+        // Same bytes, so only the mtime tells the rewrite apart, and two
+        // writes can share a filesystem timestamp tick (seen on Linux CI).
+        // Move it explicitly so the external signal is always visible.
+        let path = state::overlay_meta_path(dir.path());
+        let bumped = std::time::UNIX_EPOCH
+            + std::time::Duration::from_nanos(before.mtime_ns as u64)
+            + std::time::Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(bumped)
+            .unwrap();
+        assert_ne!(overlay_sig(dir.path()), before);
         core.persist_overlay().unwrap();
 
         let last = core.inner.lock().unwrap().last_overlay_sig;
