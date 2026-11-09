@@ -369,6 +369,41 @@ On a confirmed CI failure: `oak ci logs <run-id>` → fix → `oak commit` →
 push or merge reports an unconfirmed publication, inspect the exact remote
 branch with the emitted read-only command before deciding whether to retry.
 
+## Did this branch land?
+
+A server merge closes the remote branch and creates a new squash commit on its
+parent. Its hash normally differs from the branch head. A checkout can still
+show the old branch as open until refreshed; local `oak branch list` is not
+proof of the remote state. `needs_pull` means the cached parent moved, which
+can include this branch landing; it does not mean "unmerged".
+
+For a read-only answer, retain the branch name and published head, then read:
+
+```bash
+oak branch show BRANCH --remote --json
+oak log --remote --branch main --json -n 20
+```
+
+Use the actual parent instead of `main` for a stacked branch. The remote
+branch's `closed` status confirms closure, not why it closed. Look for the
+parent log's `merge_parent` matching the exact published branch head and its
+`merge_source_branch` matching the branch. This is squash provenance even
+though the new commit hash differs. If the record is outside the page, follow
+`next_command` until found or `complete` is true. A truncated page without a
+match leaves the answer unconfirmed; a later parent commit does not undo an
+earlier landing.
+
+`oak diff BRANCH_HEAD SQUASH_HEAD --json` can additionally verify equal trees.
+Tree equality or a dry-run with zero changed files establishes matching
+content, not who merged it; changes can arrive independently. Conversely,
+current main may have advanced, so a nonempty diff against today's main does
+not disprove landing. Prefer the merge provenance for the historical answer.
+Do not run `oak close`, repeat the merge, or change the checkout merely to
+answer whether an earlier merge happened.
+
+`oak log HASH` treats HASH as a path; use the remote log's pagination command
+or `oak log --from HASH` for history from a specific commit.
+
 ## Reviewing branches without switching
 
 `oak branch train A B --against main --json` previews independent sibling
