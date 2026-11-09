@@ -761,6 +761,7 @@ struct PlannedObjects {
     blobs: Vec<PlannedBlob>,
     missing_blobs: std::collections::HashSet<Hash>,
     manifest_entries: std::collections::HashMap<Hash, usize>,
+    validation_entries: std::collections::HashMap<Hash, usize>,
     manifest_path_bytes: std::collections::HashMap<Hash, usize>,
     direct_tree_entries: usize,
     tree_metadata_bytes: usize,
@@ -792,6 +793,7 @@ struct PushOperationTotals {
     trees: usize,
     direct_tree_entries: usize,
     resolved_manifest_entries: usize,
+    window_resolved_entries: usize,
     file_changes: usize,
     canonical_metadata_bytes: usize,
     expanded_path_bytes: usize,
@@ -823,6 +825,15 @@ fn push_operation_totals(
         trees: objects.tree_hashes.len(),
         direct_tree_entries: objects.direct_tree_entries,
         resolved_manifest_entries,
+        window_resolved_entries: distinct_roots.iter().fold(0usize, |total, root| {
+            total.saturating_add(
+                objects
+                    .validation_entries
+                    .get(*root)
+                    .copied()
+                    .unwrap_or(usize::MAX),
+            )
+        }),
         file_changes: commits.iter().fold(0usize, |total, commit| {
             total.saturating_add(commit.files.len())
         }),
@@ -882,7 +893,19 @@ fn totals_for_remote_missing_blobs(
     totals
 }
 
+use oak_core::protocol::{
+    STAGED_WINDOW_BUDGET_PROTOCOL, STAGED_WINDOW_MAX_BLOBS,
+    STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES,
+};
+
 fn validate_push_operation_caps(totals: PushOperationTotals) -> Result<()> {
+    validate_push_operation_caps_for_budget(totals, false)
+}
+
+fn validate_push_operation_caps_for_budget(
+    totals: PushOperationTotals,
+    window_budget: bool,
+) -> Result<()> {
     let checks = [
         (
             "commits",
@@ -901,8 +924,16 @@ fn validate_push_operation_caps(totals: PushOperationTotals) -> Result<()> {
         ),
         (
             "resolved manifest entries",
-            totals.resolved_manifest_entries,
-            oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES,
+            if window_budget {
+                totals.window_resolved_entries
+            } else {
+                totals.resolved_manifest_entries
+            },
+            if window_budget {
+                STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES
+            } else {
+                oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES
+            },
         ),
         (
             "file changes",
@@ -924,18 +955,26 @@ fn validate_push_operation_caps(totals: PushOperationTotals) -> Result<()> {
             totals.chunk_refs,
             oak_core::protocol::STAGED_MAX_CHUNK_REFS,
         ),
-        ("blobs", totals.blobs, oak_core::protocol::STAGED_MAX_BLOBS),
+        (
+            "blobs",
+            totals.blobs,
+            if window_budget {
+                STAGED_WINDOW_MAX_BLOBS
+            } else {
+                oak_core::protocol::STAGED_MAX_BLOBS
+            },
+        ),
     ];
     for (dimension, actual, limit) in checks {
         if actual > limit {
             return Err(OakError::InvalidArgument(format!(
-                "push admission phase rejected the whole operation: {dimension} total {actual} exceeds limit {limit}; reduce the outgoing history/content or split it into separate branches. No remote state was mutated"
+                "push admission phase rejected the whole operation: {dimension} total {actual} exceeds limit {limit}; use a server advertising staged_budget_protocol=window_v1 for larger staged operations, or reduce the outgoing history/content to fit the supported cumulative limits. No remote state was mutated"
             )));
         }
     }
     if totals.declared_blob_bytes > oak_core::protocol::STAGED_MAX_DECLARED_BLOB_BYTES {
         return Err(OakError::InvalidArgument(format!(
-            "push admission phase rejected the whole operation: declared blob bytes total {} exceeds limit {}; reduce the outgoing content or split it into separate branches. No remote state was mutated",
+            "push admission phase rejected the whole operation: declared blob bytes total {} exceeds limit {}; reduce the outgoing content to fit this cumulative limit. No remote state was mutated",
             totals.declared_blob_bytes,
             oak_core::protocol::STAGED_MAX_DECLARED_BLOB_BYTES
         )));
@@ -950,6 +989,7 @@ fn staged_protocol_required(totals: PushOperationTotals) -> bool {
         || totals.declared_blob_bytes > STAGED_CLIENT_BLOB_BATCH_BYTES
 }
 
+#[cfg(test)]
 fn select_staged_protocol(totals: PushOperationTotals) -> Result<bool> {
     let staged = staged_protocol_required(totals);
     if staged {
@@ -963,6 +1003,7 @@ enum PushTransport {
     LegacyOrdinary,
     PhaseOneOrdinaryBootstrap,
     StagedReady,
+    StagedWindowReady,
     StagedRequiredUnavailable,
 }
 
@@ -976,6 +1017,7 @@ enum ServerPushCapability {
 #[derive(Debug, Clone, Copy)]
 struct NegotiatedServerPushCapability {
     transport: ServerPushCapability,
+    window_budget: bool,
     content_receipt_enforcement_required: bool,
 }
 
@@ -992,13 +1034,24 @@ async fn select_push_transport(
     totals: PushOperationTotals,
     allow_phase_one_ordinary_bootstrap: bool,
 ) -> Result<PushTransport> {
-    if !select_staged_protocol(totals)? {
+    if !staged_protocol_required(totals) {
         return Ok(PushTransport::LegacyOrdinary);
     }
-    match server_push_capability(client, remote, api_key)
-        .await?
-        .transport
-    {
+    // Refuse even the expanded cumulative budget before any staging. Only
+    // an explicit complete capability set may lift the legacy operation caps.
+    validate_push_operation_caps_for_budget(totals, true)?;
+    let capability = server_push_capability(client, remote, api_key).await?;
+    output::vlog(&format!(
+        "push: admitted operation budget candidate {totals:?}; window_budget={}",
+        capability.window_budget
+    ));
+    if !capability.window_budget {
+        validate_push_operation_caps(totals)?;
+    }
+    match capability.transport {
+        ServerPushCapability::StagedReady if capability.window_budget => {
+            Ok(PushTransport::StagedWindowReady)
+        }
         ServerPushCapability::StagedReady => Ok(PushTransport::StagedReady),
         ServerPushCapability::PhaseOneOrdinaryBootstrap if allow_phase_one_ordinary_bootstrap => {
             Ok(PushTransport::PhaseOneOrdinaryBootstrap)
@@ -2680,6 +2733,137 @@ fn split_staged_commit_batches(
     Ok(batches)
 }
 
+/// Count tree-entry placements, not unique tree objects: the same subtree
+/// referenced by two directories is visited twice by server validation.
+fn validation_cost_for_root(
+    repo: &SqliteRepository,
+    root: &Hash,
+    costs: &mut std::collections::HashMap<Hash, usize>,
+) -> Result<usize> {
+    costs.entry(oak_core::Tree::empty_hash()).or_insert(0);
+    let mut active = std::collections::HashSet::new();
+    let mut stack = vec![(root.clone(), false)];
+    while let Some((hash, expanded)) = stack.pop() {
+        if costs.contains_key(&hash) {
+            continue;
+        }
+        let tree = repo.get_tree(&hash)?.ok_or_else(|| OakError::InvalidArgument(format!("window push requires parent tree {hash}; fetch its history before retrying. No remote state was mutated")))?;
+        if expanded {
+            let mut count = tree.entries.len();
+            for e in &tree.entries {
+                if e.kind == oak_core::TreeEntryKind::Tree {
+                    count = count
+                        .checked_add(*costs.get(&e.hash).ok_or_else(|| {
+                            OakError::InvalidArgument("unresolved child validation budget".into())
+                        })?)
+                        .ok_or_else(|| {
+                            OakError::InvalidArgument("tree validation budget overflow".into())
+                        })?;
+                }
+            }
+            if count > STAGED_MAX_RESOLVED_ENTRIES {
+                return Err(OakError::InvalidArgument(format!("one tree requires {count} validation placements, exceeding the per-window limit {STAGED_MAX_RESOLVED_ENTRIES}; reduce this snapshot before pushing. No remote state was mutated")));
+            }
+            active.remove(&hash);
+            costs.insert(hash, count);
+        } else {
+            if !active.insert(hash.clone()) {
+                return Err(OakError::InvalidArgument(
+                    "cyclic tree validation graph".into(),
+                ));
+            }
+            stack.push((hash, true));
+            for e in tree.entries.iter().rev() {
+                if e.kind == oak_core::TreeEntryKind::Tree {
+                    stack.push((e.hash.clone(), false));
+                }
+            }
+        }
+    }
+    costs
+        .get(root)
+        .copied()
+        .ok_or_else(|| OakError::InvalidArgument("missing root validation budget".into()))
+}
+
+/// Preserve topological commit order while bounding the roots the server
+/// actually traverses, including external parent manifests at each boundary.
+fn split_window_commit_batches(
+    repo: &SqliteRepository,
+    commits: Vec<oak_core::Commit>,
+    costs: &mut std::collections::HashMap<Hash, usize>,
+    path_bytes: &std::collections::HashMap<Hash, usize>,
+) -> Result<Vec<Vec<oak_core::Commit>>> {
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut roots = std::collections::HashSet::new();
+    let mut incoming_roots = std::collections::HashSet::new();
+    let (mut work, mut files, mut metadata, mut paths) = (0usize, 0usize, 0usize, 0usize);
+    for commit in commits {
+        let mut needed = std::collections::HashSet::from([commit.manifest_hash.clone()]);
+        for parent in [
+            commit.parent_hash.as_ref(),
+            commit.merge_parent_hash.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let parent = repo.get_commit(parent)?.ok_or_else(|| OakError::InvalidArgument(format!("window push requires parent commit {parent} for its validation budget; fetch its history before retrying. No remote state was mutated")))?;
+            needed.insert(parent.manifest_hash);
+        }
+        for root in &needed {
+            validation_cost_for_root(repo, root, costs)?;
+        }
+        let commit_metadata =
+            oak_core::protocol::staged_commit_metadata_bytes(&commit_to_wire(&commit));
+        loop {
+            let extra_work = needed
+                .difference(&roots)
+                .fold(0usize, |n, root| n.saturating_add(costs[root]));
+            let extra_paths = if incoming_roots.contains(&commit.manifest_hash) {
+                0
+            } else {
+                path_bytes
+                    .get(&commit.manifest_hash)
+                    .copied()
+                    .ok_or_else(|| {
+                        OakError::InvalidArgument("missing manifest path budget".into())
+                    })?
+            };
+            let fits = current.len() < BOOTSTRAP_BATCH_SIZE
+                && work.saturating_add(extra_work) <= STAGED_MAX_RESOLVED_ENTRIES
+                && files.saturating_add(commit.files.len()) <= STAGED_MAX_FILE_CHANGES
+                && metadata.saturating_add(commit_metadata) <= STAGED_MAX_METADATA_BYTES
+                && paths.saturating_add(extra_paths)
+                    <= oak_core::protocol::STAGED_MAX_EXPANDED_PATH_BYTES;
+            if fits {
+                work += extra_work;
+                files += commit.files.len();
+                metadata += commit_metadata;
+                paths += extra_paths;
+                roots.extend(needed);
+                incoming_roots.insert(commit.manifest_hash.clone());
+                current.push(commit);
+                break;
+            }
+            if current.is_empty() {
+                return Err(OakError::InvalidArgument(format!("commit {} and its parent validation roots exceed one staged window; reduce this snapshot before pushing. No remote state was mutated",commit.hash)));
+            }
+            batches.push(std::mem::take(&mut current));
+            roots.clear();
+            incoming_roots.clear();
+            work = 0;
+            files = 0;
+            metadata = 0;
+            paths = 0;
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    Ok(batches)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_staged_plan(
     repo: &SqliteRepository,
@@ -2690,6 +2874,7 @@ async fn publish_staged_plan(
     force: bool,
     api_key: Option<&str>,
     repo_needs_creation: bool,
+    window_budget: bool,
     expected_head: Option<Hash>,
     target_head: Hash,
     commits: Vec<oak_core::Commit>,
@@ -2701,6 +2886,7 @@ async fn publish_staged_plan(
         tree_hashes,
         blobs,
         manifest_entries,
+        mut validation_entries,
         manifest_path_bytes,
         missing_blobs,
         ..
@@ -2744,6 +2930,11 @@ async fn publish_staged_plan(
     // uploading any content. The resulting local mappings are durable, so the
     // execution phase rematerializes only content-addressed references.
     let blob_batches = preflight_staged_blob_batches(repo, remote_missing_blobs)?;
+    let commit_batches = if window_budget {
+        split_window_commit_batches(repo, commits, &mut validation_entries, &manifest_path_bytes)?
+    } else {
+        split_staged_commit_batches(commits, &manifest_entries, &manifest_path_bytes)?
+    };
     let stage_id = uuid::Uuid::new_v4().simple().to_string();
     let abort_expected_head = expected_head.clone();
     let final_handoff = StagedFinalHandoff::default();
@@ -2760,6 +2951,7 @@ async fn publish_staged_plan(
                 force,
                 api_key,
                 Some(PreplannedBatch {
+                    window_budget,
                     stage_id: Some(stage_id.clone()),
                     expected_head: expected_head.clone(),
                     commits: Vec::new(),
@@ -2785,6 +2977,7 @@ async fn publish_staged_plan(
                 force,
                 api_key,
                 Some(PreplannedBatch {
+                    window_budget,
                     stage_id: Some(stage_id.clone()),
                     expected_head: expected_head.clone(),
                     commits: Vec::new(),
@@ -2799,8 +2992,7 @@ async fn publish_staged_plan(
             ))
             .await?;
         }
-        for batch in split_staged_commit_batches(commits, &manifest_entries, &manifest_path_bytes)?
-        {
+        for batch in commit_batches {
             let batch_len = batch.len();
             Box::pin(push_async_with_endpoint(
                 repo,
@@ -2811,6 +3003,7 @@ async fn publish_staged_plan(
                 force,
                 api_key,
                 Some(PreplannedBatch {
+                    window_budget,
                     stage_id: Some(stage_id.clone()),
                     expected_head: expected_head.clone(),
                     commits: batch,
@@ -2841,6 +3034,7 @@ async fn publish_staged_plan(
             force,
             api_key,
             Some(PreplannedBatch {
+                window_budget,
                 stage_id: Some(stage_id.clone()),
                 expected_head,
                 commits: Vec::new(),
@@ -2972,6 +3166,7 @@ async fn publish_phase_one_ordinary_bootstrap(
             force,
             api_key,
             Some(PreplannedBatch {
+                window_budget: false,
                 stage_id: None,
                 expected_head: None,
                 commits: Vec::new(),
@@ -2997,6 +3192,7 @@ async fn publish_phase_one_ordinary_bootstrap(
             force,
             api_key,
             Some(PreplannedBatch {
+                window_budget: false,
                 stage_id: None,
                 expected_head: None,
                 commits: Vec::new(),
@@ -3021,6 +3217,7 @@ async fn publish_phase_one_ordinary_bootstrap(
         force,
         api_key,
         Some(PreplannedBatch {
+            window_budget: false,
             stage_id: None,
             expected_head: None,
             commits,
@@ -3155,6 +3352,8 @@ fn collect_planned_objects_with_known(
     let mut tree_hashes = Vec::new();
     let mut blobs = Vec::new();
     let mut manifest_entries = std::collections::HashMap::new();
+    let mut validation_entries = std::collections::HashMap::new();
+    validation_entries.insert(oak_core::Tree::empty_hash(), 0usize);
     let mut direct_tree_entries = 0usize;
     let mut tree_metadata_bytes = 0usize;
     for commit in commits {
@@ -3190,7 +3389,19 @@ fn collect_planned_objects_with_known(
                 ))
             })?;
             let mut resolved_entries = 0usize;
+            let mut validation_cost = tree.entries.len();
             for entry in &tree.entries {
+                if entry.kind == oak_core::TreeEntryKind::Tree {
+                    validation_cost = validation_cost
+                        .checked_add(*validation_entries.get(&entry.hash).ok_or_else(|| {
+                            OakError::InvalidArgument(
+                                "child tree validation cost unavailable".into(),
+                            )
+                        })?)
+                        .ok_or_else(|| {
+                            OakError::InvalidArgument("tree validation cost overflow".into())
+                        })?;
+                }
                 match entry.kind {
                     oak_core::TreeEntryKind::Tree => {
                         resolved_entries = resolved_entries
@@ -3232,6 +3443,7 @@ fn collect_planned_objects_with_known(
                 }
             }
             manifest_entries.insert(hash.clone(), resolved_entries);
+            validation_entries.insert(hash.clone(), validation_cost);
             tree_hashes.push(hash);
             continue;
         }
@@ -3308,6 +3520,7 @@ fn collect_planned_objects_with_known(
         blobs,
         missing_blobs,
         manifest_entries,
+        validation_entries,
         manifest_path_bytes,
         direct_tree_entries,
         tree_metadata_bytes,
@@ -3443,6 +3656,7 @@ async fn server_push_capability(
     if matches!(response.status().as_u16(), 404 | 405) {
         return Ok(NegotiatedServerPushCapability {
             transport: ServerPushCapability::Legacy,
+            window_budget: false,
             content_receipt_enforcement_required: false,
         });
     }
@@ -3468,6 +3682,7 @@ async fn server_push_capability(
     if staged_ready {
         return Ok(NegotiatedServerPushCapability {
             transport: ServerPushCapability::StagedReady,
+            window_budget: capability["staged_budget_protocol"] == STAGED_WINDOW_BUDGET_PROTOCOL,
             content_receipt_enforcement_required,
         });
     }
@@ -3484,6 +3699,7 @@ async fn server_push_capability(
         && capability["ordinary_bootstrap_protocol"]
             == oak_core::protocol::ORDINARY_BOOTSTRAP_PROTOCOL;
     Ok(NegotiatedServerPushCapability {
+        window_budget: false,
         transport: if phase_one_ordinary {
             ServerPushCapability::PhaseOneOrdinaryBootstrap
         } else {
@@ -5199,6 +5415,7 @@ enum PreparedChunk {
 }
 
 struct PreplannedBatch {
+    window_budget: bool,
     stage_id: Option<String>,
     expected_head: Option<Hash>,
     commits: Vec<oak_core::Commit>,
@@ -5512,7 +5729,10 @@ async fn push_async_with_endpoint_outcome(
                             Some(&pb),
                         )
                         .await?;
-                    } else if transport == PushTransport::StagedReady {
+                    } else if matches!(
+                        transport,
+                        PushTransport::StagedReady | PushTransport::StagedWindowReady
+                    ) {
                         let main_tip = repo.get_branch_head("main")?.ok_or_else(|| {
                             OakError::InvalidArgument(
                                 "push admission phase lost bootstrap main tip; no remote state was mutated"
@@ -5528,6 +5748,7 @@ async fn push_async_with_endpoint_outcome(
                             force,
                             api_key,
                             repo_needs_creation,
+                            transport == PushTransport::StagedWindowReady,
                             expected_head,
                             main_tip,
                             main_commits,
@@ -5549,6 +5770,7 @@ async fn push_async_with_endpoint_outcome(
                                 force,
                                 api_key,
                                 Some(PreplannedBatch {
+                                    window_budget: false,
                                     stage_id: None,
                                     expected_head: expected_head.clone(),
                                     commits: batch,
@@ -5613,6 +5835,9 @@ async fn push_async_with_endpoint_outcome(
 
     // Build (or consume) the exact topological operation slice. Imported
     // timestamps are provenance, never execution order.
+    let window_budget = preplanned_batch
+        .as_ref()
+        .is_some_and(|batch| batch.window_budget);
     let preplanned_control = preplanned_batch.as_ref().map(|batch| {
         (
             batch.stage_id.clone(),
@@ -5741,7 +5966,10 @@ async fn push_async_with_endpoint_outcome(
                     current_branch_pushed_head: target,
                 });
             }
-            if transport == PushTransport::StagedReady {
+            if matches!(
+                transport,
+                PushTransport::StagedReady | PushTransport::StagedWindowReady
+            ) {
                 let target = repo.get_branch_head(name)?.ok_or_else(|| {
                     OakError::InvalidArgument(format!(
                         "push admission phase lost target head for branch {name}; no remote state was mutated"
@@ -5756,6 +5984,7 @@ async fn push_async_with_endpoint_outcome(
                     force,
                     api_key,
                     repo_needs_creation,
+                    transport == PushTransport::StagedWindowReady,
                     remote_head.clone(),
                     target.clone(),
                     commits,
@@ -6417,7 +6646,9 @@ async fn push_async_with_endpoint_outcome(
     // Staged publication uses a structurally versioned endpoint. Never send
     // staging semantics to legacy `/push`: an old mixed-deployment replica
     // could ignore unknown fields and expose an intermediate side-line head.
-    let request_path = if staged {
+    let request_path = if staged && window_budget {
+        format!("{remote}/api/{endpoint_path}/push/staged-window-v1")
+    } else if staged {
         format!("{remote}/api/{endpoint_path}/push/staged-v1")
     } else {
         format!("{remote}/api/{endpoint_path}/push")
@@ -7600,6 +7831,7 @@ mod tests {
             false,
             Some("test-token"),
             Some(super::PreplannedBatch {
+                window_budget: false,
                 stage_id: Some("staged-final-test".to_string()),
                 expected_head: None,
                 commits: Vec::new(),
@@ -8484,6 +8716,166 @@ mod tests {
                 "expected {spec:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn window_budget_preserves_legacy_and_other_cumulative_caps() {
+        let totals = PushOperationTotals {
+            resolved_manifest_entries: 1_005_000,
+            window_resolved_entries: 1_007_010,
+            blobs: 50_001,
+            ..Default::default()
+        };
+        assert!(validate_push_operation_caps(totals).is_err());
+        assert!(super::validate_push_operation_caps_for_budget(totals, true).is_ok());
+        let exact = PushOperationTotals {
+            window_resolved_entries: super::STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES,
+            blobs: super::STAGED_WINDOW_MAX_BLOBS,
+            ..Default::default()
+        };
+        assert!(super::validate_push_operation_caps_for_budget(exact, true).is_ok());
+        for over in [
+            PushOperationTotals {
+                window_resolved_entries: exact.window_resolved_entries + 1,
+                ..exact
+            },
+            PushOperationTotals {
+                blobs: exact.blobs + 1,
+                ..exact
+            },
+            PushOperationTotals {
+                canonical_metadata_bytes: oak_core::protocol::STAGED_MAX_CANONICAL_METADATA_BYTES
+                    + 1,
+                ..exact
+            },
+        ] {
+            assert!(super::validate_push_operation_caps_for_budget(over, true).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn extended_admission_requires_exact_complete_window_capability() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        for (protocol, ready, allowed) in [
+            ("window_v1", true, true),
+            ("unknown", true, false),
+            ("", true, false),
+            ("window_v1", false, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path("/api/capabilities")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"push_protocol":"staged_v1","staged_capabilities_ready":ready,"staged_session_protocol":"opaque_v1","mapping_proof_protocol":"async_v1","staged_abort_protocol":"v1","staged_budget_protocol":protocol}))).expect(1).mount(&server).await;
+            let totals = PushOperationTotals {
+                blobs: 50_001,
+                ..Default::default()
+            };
+            let result = super::select_push_transport(
+                &crate::http::api_client(),
+                &server.uri(),
+                None,
+                totals,
+                false,
+            )
+            .await;
+            if allowed {
+                assert_eq!(result.unwrap(), super::PushTransport::StagedWindowReady);
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                1,
+                "admission must not mutate remote state"
+            );
+        }
+    }
+
+    #[test]
+    fn window_batches_bound_201_five_thousand_file_roots_and_parent_work() {
+        for placements in [5000usize, 5010] {
+            let (_dir, repo) = temp_repo();
+            let mut commits = Vec::new();
+            let mut costs = std::collections::HashMap::new();
+            let mut paths = std::collections::HashMap::new();
+            let mut parent = None;
+            for index in 0..201 {
+                let root = hash_bytes(format!("root{index}").as_bytes());
+                let commit = Commit::new(
+                    "main".into(),
+                    parent,
+                    None,
+                    root.clone(),
+                    "test".into(),
+                    None,
+                    vec![],
+                )
+                .unwrap();
+                repo.store_commit(&commit).unwrap();
+                costs.insert(root.clone(), placements);
+                paths.insert(root, 50_000);
+                parent = Some(commit.hash.clone());
+                commits.push(commit);
+            }
+            let original: Vec<_> = commits.iter().map(|c| c.hash.clone()).collect();
+            let batches =
+                super::split_window_commit_batches(&repo, commits, &mut costs, &paths).unwrap();
+            assert_eq!(
+                batches.iter().map(Vec::len).collect::<Vec<_>>(),
+                if placements == 5000 {
+                    vec![200, 1]
+                } else {
+                    vec![199, 2]
+                }
+            );
+            for batch in &batches {
+                let mut roots = std::collections::HashSet::new();
+                for c in batch {
+                    roots.insert(c.manifest_hash.clone());
+                    if let Some(parent) = &c.parent_hash {
+                        roots.insert(repo.get_commit(parent).unwrap().unwrap().manifest_hash);
+                    }
+                }
+                assert!(roots.iter().map(|r| costs[r]).sum::<usize>() <= 1_000_000);
+            }
+            assert_eq!(
+                batches
+                    .into_iter()
+                    .flatten()
+                    .map(|c| c.hash)
+                    .collect::<Vec<_>>(),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn window_validation_counts_directory_edges_and_repeated_subtree_placements() {
+        let (_dir, repo) = temp_repo();
+        let blob = repo.put_blob(b"x".to_vec()).unwrap();
+        let leaf = Tree::new(vec![TreeEntry {
+            name: "f".into(),
+            kind: TreeEntryKind::Blob,
+            hash: blob,
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
+        repo.store_tree(&leaf).unwrap();
+        let root = Tree::new(
+            ["a", "b"]
+                .into_iter()
+                .map(|name| TreeEntry {
+                    name: name.into(),
+                    kind: TreeEntryKind::Tree,
+                    hash: leaf.hash.clone(),
+                    mode: FileMode::Regular,
+                })
+                .collect(),
+        )
+        .unwrap();
+        repo.store_tree(&root).unwrap();
+        assert_eq!(
+            super::validation_cost_for_root(&repo, &root.hash, &mut Default::default()).unwrap(),
+            4
+        );
     }
 
     #[test]

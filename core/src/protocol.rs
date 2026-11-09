@@ -47,6 +47,10 @@ pub const STAGED_MAX_EXPANDED_PATH_BYTES: usize = 64 * 1024 * 1024;
 pub const STAGED_MAX_CHUNK_REFS: usize = 1_000_000;
 pub const STAGED_MAX_BLOBS: usize = 50_000;
 pub const STAGED_MAX_DECLARED_BLOB_BYTES: u64 = 25 * 1024 * 1024 * 1024;
+/// Additive bounded-window admission; old staged-v1 keeps its original totals.
+pub const STAGED_WINDOW_BUDGET_PROTOCOL: &str = "window_v1";
+pub const STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES: usize = 16_000_000;
+pub const STAGED_WINDOW_MAX_BLOBS: usize = 250_000;
 pub const STAGED_MAX_ACTIVE_SESSIONS_PER_REPO: usize = 8;
 pub const STAGED_ACTIVE_SESSION_TTL_SECS: i64 = 24 * 60 * 60;
 pub const STAGED_COMPLETED_TOMBSTONE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
@@ -1064,6 +1068,65 @@ where
 #[allow(clippy::too_many_arguments)]
 pub fn validate_staged_closure_over_admitted<FC, FT, FB, FH, FA, FBA>(
     req: &StagedPushRequest,
+    commit_exists: FC,
+    get_tree: FT,
+    verify_blob: FB,
+    get_chunk: FH,
+    tree_admitted: FA,
+    blob_admitted: FBA,
+) -> Result<ValidatedStagedClosure, String>
+where
+    FC: FnMut(&Hash) -> Result<bool, String>,
+    FT: FnMut(&Hash) -> Result<Option<Tree>, String>,
+    FB: FnMut(&Hash) -> Result<bool, String>,
+    FH: FnMut(&Hash) -> Result<Option<Vec<u8>>, String>,
+    FA: FnMut(&Hash) -> bool,
+    FBA: FnMut(&Hash) -> bool,
+{
+    validate_staged_closure_over_admitted_bounded(
+        req,
+        usize::MAX,
+        commit_exists,
+        get_tree,
+        verify_blob,
+        get_chunk,
+        tree_admitted,
+        blob_admitted,
+    )
+}
+
+/// Bound unique immutable-tree validation before processing descendants.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_staged_closure_bounded<FC, FT, FB, FH>(
+    req: &StagedPushRequest,
+    max_entries: usize,
+    commit_exists: FC,
+    get_tree: FT,
+    verify_blob: FB,
+    get_chunk: FH,
+) -> Result<ValidatedStagedClosure, String>
+where
+    FC: FnMut(&Hash) -> Result<bool, String>,
+    FT: FnMut(&Hash) -> Result<Option<Tree>, String>,
+    FB: FnMut(&Hash) -> Result<bool, String>,
+    FH: FnMut(&Hash) -> Result<Option<Vec<u8>>, String>,
+{
+    validate_staged_closure_over_admitted_bounded(
+        req,
+        max_entries,
+        commit_exists,
+        get_tree,
+        verify_blob,
+        get_chunk,
+        |_| false,
+        |_| false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_staged_closure_over_admitted_bounded<FC, FT, FB, FH, FA, FBA>(
+    req: &StagedPushRequest,
+    max_entries: usize,
     mut commit_exists: FC,
     mut get_tree: FT,
     mut verify_blob: FB,
@@ -1247,6 +1310,11 @@ where
         resolved_tree_entries = resolved_tree_entries
             .checked_add(tree.entries.len())
             .ok_or_else(|| "resolved tree entry count overflow".to_string())?;
+        if resolved_tree_entries > max_entries {
+            return Err(format!(
+                "resolved tree traversal exceeds limit {max_entries}"
+            ));
+        }
         for entry in tree.entries {
             match entry.kind {
                 TreeEntryKind::Tree => stack.push(entry.hash),

@@ -57,14 +57,15 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use oak_core::protocol::{
-    tree_data_to_core, tree_to_wire, validate_staged_closure, BlobCheckRequest, BlobCheckResponse,
-    BlobData, BlobInfoRequest, BlobInfoResponse, BlobProofChunk, BlobProofDescriptor,
-    BlobProofFinalizeRequest, BlobProofPagesRequest, BlobProofPagesResponse, BlobProofRequest,
-    BlobProofResponse, BranchPullData, BranchPushData, ChunkCheckRequest, ChunkCheckServerResponse,
-    ChunkDownloadInfo, ChunkDownloadRequest, ChunkDownloadResponse, ChunkRefData, ChunkUploadInfo,
-    ChunkUploadedRequest, CommitData, CommitInfoRequest, CommitInfoResponse, CreateRepoRequest,
-    ErrorResponse, FileChangeData, MappingProofJob, PullQuery, PullResponse, PushRequest,
-    PushResponse, RepoResponse, StagedAbortRequest, StagedAbortResponse, StagedPushRequest,
+    tree_data_to_core, tree_to_wire, validate_staged_closure_bounded, BlobCheckRequest,
+    BlobCheckResponse, BlobData, BlobInfoRequest, BlobInfoResponse, BlobProofChunk,
+    BlobProofDescriptor, BlobProofFinalizeRequest, BlobProofPagesRequest, BlobProofPagesResponse,
+    BlobProofRequest, BlobProofResponse, BranchPullData, BranchPushData, ChunkCheckRequest,
+    ChunkCheckServerResponse, ChunkDownloadInfo, ChunkDownloadRequest, ChunkDownloadResponse,
+    ChunkRefData, ChunkUploadInfo, ChunkUploadedRequest, CommitData, CommitInfoRequest,
+    CommitInfoResponse, CreateRepoRequest, ErrorResponse, FileChangeData, MappingProofJob,
+    PullQuery, PullResponse, PushRequest, PushResponse, RepoResponse, StagedAbortRequest,
+    StagedAbortResponse, StagedPushRequest,
 };
 use oak_core::{
     collect_tree_objects, hash_bytes, Blob, Branch, BranchStatus, ChangeType, ChunkInfo,
@@ -223,6 +224,8 @@ fn staged_totals_are_empty(totals: &ServeStageTotals) -> bool {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct ServeStageSession {
+    #[serde(default)]
+    window_budget: bool,
     branch: String,
     #[serde(default)]
     branch_identity: String,
@@ -461,6 +464,7 @@ fn prune_stage_objects(
 
 fn validate_stage_operation_totals(
     totals: &ServeStageTotals,
+    window_budget: bool,
 ) -> std::result::Result<(), ServeError> {
     let checks = [
         (
@@ -481,7 +485,11 @@ fn validate_stage_operation_totals(
         (
             "resolved manifest entries",
             totals.resolved_manifest_entries,
-            oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES,
+            if window_budget {
+                oak_core::protocol::STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES
+            } else {
+                oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES
+            },
         ),
         (
             "file changes",
@@ -503,7 +511,15 @@ fn validate_stage_operation_totals(
             totals.chunk_refs,
             oak_core::protocol::STAGED_MAX_CHUNK_REFS,
         ),
-        ("blobs", totals.blobs, oak_core::protocol::STAGED_MAX_BLOBS),
+        (
+            "blobs",
+            totals.blobs,
+            if window_budget {
+                oak_core::protocol::STAGED_WINDOW_MAX_BLOBS
+            } else {
+                oak_core::protocol::STAGED_MAX_BLOBS
+            },
+        ),
     ];
     if let Some((dimension, actual, limit)) =
         checks.into_iter().find(|(_, actual, limit)| actual > limit)
@@ -522,33 +538,61 @@ fn validate_stage_operation_totals(
     Ok(())
 }
 
+/// Count every placement, including repeated shared subtrees. Bound work
+/// before scheduling descendants; a compact DAG must not expand unboundedly.
 fn manifest_size_for_stage(
     repo: &SqliteRepository,
     root: &Hash,
     incoming: &HashMap<Hash, Tree>,
+    max_entries: usize,
+    max_paths: usize,
+    window_budget: bool,
 ) -> Result<(usize, usize)> {
     if *root == Tree::empty_hash() {
         return Ok((0, 0));
     }
     let mut entries = 0usize;
     let mut path_bytes = 0usize;
+    let mut visits = 0usize;
     let mut stack = vec![(root.clone(), 0usize)];
     while let Some((hash, prefix_bytes)) = stack.pop() {
+        let stored;
         let tree = match incoming.get(&hash) {
-            Some(tree) => tree.clone(),
-            None => repo
-                .get_tree(&hash)?
-                .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))?,
+            Some(tree) => tree,
+            None => {
+                stored = repo
+                    .get_tree(&hash)?
+                    .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))?;
+                &stored
+            }
         };
-        for entry in tree.entries {
+        for entry in &tree.entries {
+            visits = visits
+                .checked_add(1)
+                .ok_or_else(|| OakError::InvalidArgument("staged traversal overflow".into()))?;
+            // Legacy counts leaves, but path bytes still bound directory-only work.
+            if window_budget || entry.kind != oak_core::TreeEntryKind::Tree {
+                entries = entries.checked_add(1).ok_or_else(|| {
+                    OakError::InvalidArgument("staged entry count overflow".into())
+                })?;
+            }
             let full_path_bytes = prefix_bytes
-                .saturating_add(usize::from(prefix_bytes != 0))
-                .saturating_add(entry.name.len());
-            path_bytes = path_bytes.saturating_add(full_path_bytes);
+                .checked_add(usize::from(prefix_bytes != 0))
+                .and_then(|n| n.checked_add(entry.name.len()))
+                .ok_or_else(|| OakError::InvalidArgument("staged path length overflow".into()))?;
+            path_bytes = path_bytes
+                .checked_add(full_path_bytes)
+                .ok_or_else(|| OakError::InvalidArgument("staged path budget overflow".into()))?;
+            if entries > max_entries
+                || path_bytes > max_paths
+                || visits > oak_core::protocol::STAGED_MAX_EXPANDED_PATH_BYTES
+            {
+                return Err(OakError::InvalidArgument(
+                    "staged manifest traversal budget exceeded".into(),
+                ));
+            }
             if entry.kind == oak_core::TreeEntryKind::Tree {
-                stack.push((entry.hash, full_path_bytes));
-            } else {
-                entries = entries.saturating_add(1);
+                stack.push((entry.hash.clone(), full_path_bytes));
             }
         }
     }
@@ -560,6 +604,7 @@ fn updated_stage_session(
     req: &StagedPushRequest,
     admitted: &oak_core::protocol::ValidatedStagedClosure,
     existing: Option<&ServeStageSession>,
+    window_budget: bool,
 ) -> std::result::Result<(ServeStageSession, StageDelta), ServeError> {
     let staged = StageObjects {
         repo,
@@ -571,6 +616,7 @@ fn updated_stage_session(
     let mut new_chunks = HashSet::new();
     let branch_identity = staged_branch_identity(&req.branch)?;
     let mut session = existing.cloned().unwrap_or_else(|| ServeStageSession {
+        window_budget,
         branch: req.branch.name.clone(),
         branch_identity,
         expected_head: req.expected_branch_head.clone(),
@@ -587,6 +633,9 @@ fn updated_stage_session(
         .iter()
         .map(|tree| (tree.hash.clone(), tree.clone()))
         .collect();
+    let mut request_entries = 0usize;
+    let mut request_paths = 0usize;
+    let mut request_roots = HashSet::new();
     for (wire, commit) in req.commits.iter().zip(&admitted.commits) {
         if session.commits.insert(commit.hash.to_string()) {
             session.totals.commits = session.totals.commits.saturating_add(1);
@@ -599,18 +648,37 @@ fn updated_stage_session(
                 .canonical_metadata_bytes
                 .saturating_add(oak_core::protocol::staged_commit_metadata_bytes(wire));
         }
-        if session
-            .manifest_roots
-            .insert(commit.manifest_hash.to_string())
-        {
-            let (entries, paths) =
-                manifest_size_for_stage(repo, &commit.manifest_hash, &incoming_trees)?;
-            session.totals.resolved_manifest_entries = session
-                .totals
-                .resolved_manifest_entries
-                .saturating_add(entries);
-            session.totals.expanded_path_bytes =
-                session.totals.expanded_path_bytes.saturating_add(paths);
+        if request_roots.insert(commit.manifest_hash.clone()) {
+            let (entries, paths) = manifest_size_for_stage(
+                repo,
+                &commit.manifest_hash,
+                &incoming_trees,
+                oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES
+                    .saturating_sub(request_entries),
+                oak_core::protocol::STAGED_MAX_EXPANDED_PATH_BYTES.saturating_sub(request_paths),
+                window_budget,
+            )?;
+            request_entries = request_entries
+                .checked_add(entries)
+                .ok_or_else(|| ServeError::bad_request("staged request count overflow"))?;
+            request_paths = request_paths
+                .checked_add(paths)
+                .ok_or_else(|| ServeError::bad_request("staged request path overflow"))?;
+            if session
+                .manifest_roots
+                .insert(commit.manifest_hash.to_string())
+            {
+                session.totals.resolved_manifest_entries = session
+                    .totals
+                    .resolved_manifest_entries
+                    .checked_add(entries)
+                    .ok_or_else(|| ServeError::bad_request("staged count overflow"))?;
+                session.totals.expanded_path_bytes = session
+                    .totals
+                    .expanded_path_bytes
+                    .checked_add(paths)
+                    .ok_or_else(|| ServeError::bad_request("staged path overflow"))?;
+            }
         }
     }
     for (wire, tree) in req.trees.iter().zip(&admitted.trees) {
@@ -665,7 +733,7 @@ fn updated_stage_session(
         }
     }
     session.updated_at = chrono::Utc::now().timestamp();
-    validate_stage_operation_totals(&session.totals)?;
+    validate_stage_operation_totals(&session.totals, window_budget)?;
     Ok((session, delta))
 }
 
@@ -1288,6 +1356,7 @@ async fn capabilities() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "push_protocol": "staged_v1",
         "staged_session_protocol": "opaque_v1",
+        "staged_budget_protocol": oak_core::protocol::STAGED_WINDOW_BUDGET_PROTOCOL,
         "staged_capabilities_ready": true,
         "staged_abort_protocol": oak_core::protocol::STAGED_ABORT_PROTOCOL,
         "mapping_proof_protocol": oak_core::protocol::MAPPING_PROOF_PROTOCOL,
@@ -3494,6 +3563,24 @@ async fn staged_push_v1(
     AxPath((owner, name)): AxPath<(String, String)>,
     Json(req): Json<StagedPushRequest>,
 ) -> std::result::Result<Json<PushResponse>, ServeError> {
+    staged_push_with_budget(state, owner, name, req, false).await
+}
+
+async fn staged_push_window_v1(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+    Json(req): Json<StagedPushRequest>,
+) -> std::result::Result<Json<PushResponse>, ServeError> {
+    staged_push_with_budget(state, owner, name, req, true).await
+}
+
+async fn staged_push_with_budget(
+    state: ServeState,
+    owner: String,
+    name: String,
+    req: StagedPushRequest,
+    window_budget: bool,
+) -> std::result::Result<Json<PushResponse>, ServeError> {
     let root = state.root.clone();
     let writer = state.writer(&owner, &name);
     blocking(move || {
@@ -3512,7 +3599,8 @@ async fn staged_push_v1(
         let mut sessions = load_active_stage_sessions(&repo)?;
         let request_branch_identity = staged_branch_identity(&req.branch)?;
         if let Some(session) = sessions.get(&req.stage_id) {
-            if session.branch != req.branch.name
+            if session.window_budget != window_budget
+                || session.branch != req.branch.name
                 || session.branch_identity != request_branch_identity
                 || session.expected_head != req.expected_branch_head
                 || session.force != req.force
@@ -3657,8 +3745,9 @@ async fn staged_push_v1(
                 blobs: Vec::new(),
                 trees: Vec::new(),
             };
-            let final_audit = validate_staged_closure(
+            let final_audit = validate_staged_closure_bounded(
                 &audit,
+                MAX_DIRECT_TREE_ENTRIES,
                 |hash| {
                     Ok(session.commits.contains(hash.as_str())
                         || published.commits.contains(hash.as_str()))
@@ -3849,8 +3938,9 @@ async fn staged_push_v1(
             repo: &repo,
             stage_id: &req.stage_id,
         };
-        let admitted = validate_staged_closure(
+        let admitted = validate_staged_closure_bounded(
             &req,
+            MAX_DIRECT_TREE_ENTRIES,
             |hash| {
                 Ok(session.commits.contains(hash.as_str())
                     || published.commits.contains(hash.as_str()))
@@ -3886,8 +3976,13 @@ async fn staged_push_v1(
                 "staged commits must belong to the target branch",
             ));
         }
-        let (updated_session, delta) =
-            updated_stage_session(&repo, &req, &admitted, sessions.get(&req.stage_id))?;
+        let (updated_session, delta) = updated_stage_session(
+            &repo,
+            &req,
+            &admitted,
+            sessions.get(&req.stage_id),
+            window_budget,
+        )?;
         let prior_session = sessions.get(&req.stage_id).cloned();
 
         let bulk = super::BulkTxn::begin(&repo)?;
@@ -5724,6 +5819,10 @@ fn build_router(state: ServeState) -> Router {
         .route("/api/{owner}/{name}/push", post(push))
         .route("/api/{owner}/{name}/push/staged-v1", post(staged_push_v1))
         .route(
+            "/api/{owner}/{name}/push/staged-window-v1",
+            post(staged_push_window_v1),
+        )
+        .route(
             "/api/{owner}/{name}/push/staged-v1/{stage_id}/abort",
             post(abort_staged_push_v1).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
@@ -6031,7 +6130,199 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use oak_core::protocol::{BlobProofMappingPage, BranchPushData};
-    use oak_core::{Branch, Commit};
+    use oak_core::{Branch, Commit, FileMode};
+
+    #[test]
+    fn window_budget_retains_old_limits_and_checks_exact_boundaries() {
+        for window in [false, true] {
+            let resolved = if window {
+                oak_core::protocol::STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES
+            } else {
+                oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES
+            };
+            let blobs = if window {
+                oak_core::protocol::STAGED_WINDOW_MAX_BLOBS
+            } else {
+                oak_core::protocol::STAGED_MAX_BLOBS
+            };
+            let mut totals = ServeStageTotals {
+                resolved_manifest_entries: resolved,
+                blobs,
+                ..Default::default()
+            };
+            assert!(validate_stage_operation_totals(&totals, window).is_ok());
+            totals.resolved_manifest_entries += 1;
+            assert!(validate_stage_operation_totals(&totals, window).is_err());
+            totals.resolved_manifest_entries -= 1;
+            totals.blobs += 1;
+            assert!(validate_stage_operation_totals(&totals, window).is_err());
+            totals.blobs -= 1;
+            totals.direct_tree_entries = oak_core::protocol::STAGED_MAX_DIRECT_TREE_ENTRIES + 1;
+            assert!(validate_stage_operation_totals(&totals, window).is_err());
+        }
+    }
+
+    #[test]
+    fn window_budget_counts_shared_subtree_placements_and_stops_before_expansion() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("test.db")).unwrap();
+        let leaf = Tree::new(vec![oak_core::TreeEntry {
+            name: "f".into(),
+            kind: oak_core::TreeEntryKind::Blob,
+            hash: hash_bytes(b"x"),
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
+        let mut incoming = HashMap::from([(leaf.hash.clone(), leaf.clone())]);
+        let mut root = leaf;
+        for _ in 0..30 {
+            root = Tree::new(
+                ["a", "b"]
+                    .into_iter()
+                    .map(|name| oak_core::TreeEntry {
+                        name: name.into(),
+                        kind: oak_core::TreeEntryKind::Tree,
+                        hash: root.hash.clone(),
+                        mode: FileMode::Regular,
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            incoming.insert(root.hash.clone(), root.clone());
+        }
+        // Only31 immutable objects encode billions of path placements.
+        let started = std::time::Instant::now();
+        assert!(
+            manifest_size_for_stage(&repo, &root.hash, &incoming, 1000, 1_000_000, true).is_err()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let two = incoming
+            .values()
+            .find(|t| t.entries.len() == 2 && incoming[&t.entries[0].hash].entries.len() == 1)
+            .unwrap();
+        assert_eq!(
+            manifest_size_for_stage(&repo, &two.hash, &incoming, 4, 8, true).unwrap(),
+            (4, 8)
+        );
+        assert!(manifest_size_for_stage(&repo, &two.hash, &incoming, 3, 8, true).is_err());
+        assert!(manifest_size_for_stage(&repo, &two.hash, &incoming, 4, 7, true).is_err());
+    }
+
+    #[test]
+    fn window_budget_replayed_root_does_not_charge_aggregate_again() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("test.db")).unwrap();
+        let tree = Tree::new(vec![oak_core::TreeEntry {
+            name: "f".into(),
+            kind: oak_core::TreeEntryKind::Blob,
+            hash: hash_bytes(b"x"),
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
+        let commit = Commit::new(
+            "main".into(),
+            None,
+            None,
+            tree.hash.clone(),
+            "tester".into(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let req = staged_request(vec![commit_to_wire(&commit)], vec![], vec![]);
+        let admitted = oak_core::protocol::ValidatedStagedClosure {
+            commits: vec![commit],
+            trees: vec![tree],
+            blobs: vec![],
+            resolved_tree_entries: 1,
+        };
+        let (first, _) = updated_stage_session(&repo, &req, &admitted, None, true).unwrap();
+        let (again, _) = updated_stage_session(&repo, &req, &admitted, Some(&first), true).unwrap();
+        assert_eq!(first.totals, again.totals);
+        assert_eq!(again.totals.resolved_manifest_entries, 1);
+        let mut full = first.clone();
+        full.manifest_roots.clear();
+        full.totals.resolved_manifest_entries =
+            oak_core::protocol::STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES;
+        assert!(updated_stage_session(&repo, &req, &admitted, Some(&full), true).is_err());
+        assert_eq!(
+            full.totals.resolved_manifest_entries,
+            oak_core::protocol::STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn window_budget_session_mode_and_final_cas_are_bound_through_replay() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = open_for_write(temp.path(), "oak", "oak").unwrap();
+        let base = spawn_server(temp.path().to_path_buf()).await;
+        let window = format!("{base}/api/oak/oak/push/staged-window-v1");
+        let legacy = format!("{base}/api/oak/oak/push/staged-v1");
+        let commit = Commit::new(
+            "main".into(),
+            None,
+            None,
+            Tree::empty_hash(),
+            "tester".into(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let request = staged_request(vec![commit_to_wire(&commit)], vec![], vec![]);
+        for _ in 0..2 {
+            assert_eq!(
+                test_client()
+                    .post(&window)
+                    .json(&request)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert!(repo.get_branch_head("main").unwrap().is_none());
+        let before = load_active_stage_sessions(&repo).unwrap();
+        assert!(before[&request.stage_id].window_budget);
+        assert_eq!(before[&request.stage_id].totals.commits, 1);
+        assert_eq!(
+            test_client()
+                .post(&legacy)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(load_active_stage_sessions(&repo).unwrap(), before);
+        let mut finalizer = staged_request(vec![], vec![], vec![]);
+        finalizer.finalize = true;
+        finalizer.target_head = Some(commit.hash.to_string());
+        for _ in 0..2 {
+            assert_eq!(
+                test_client()
+                    .post(&window)
+                    .json(&finalizer)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(repo.get_branch_head("main").unwrap(), Some(commit.hash));
+        assert_eq!(
+            test_client()
+                .post(&legacy)
+                .json(&finalizer)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
 
     #[test]
     fn tokenless_server_answers_only_loopback_browser_contexts() {
@@ -6128,7 +6419,7 @@ mod tests {
             },
         ];
         for totals in cases {
-            assert!(validate_stage_operation_totals(&totals).is_err());
+            assert!(validate_stage_operation_totals(&totals, false).is_err());
         }
     }
 

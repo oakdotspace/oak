@@ -183,3 +183,21 @@ oak diff <branch> --json --hunks --max-bytes 60000  # bounded patches
 oak diff <branch> --json --hunks -- path/to/file    # one file's full patch
 oak diff --json --changed-files-limit 50 --changed-files-offset 50  # page summaries
 ```
+
+## Large staged pushes
+
+`oak push` automatically batches a large outgoing closure under one staged
+session and publishes its head with one final compare-and-swap. On servers
+advertising `staged_budget_protocol: "window_v1"` along with the complete
+staged capability set, larger cumulative root-validation and blob budgets are
+available; each request still obeys the original bounded admission limits.
+The planner includes directory placements and parent-root validation when
+splitting commit windows. All other cumulative limits still apply.
+
+Older servers retain the original operation limits. An unsupported window
+endpoint fails without advancing the branch; the client does not switch
+protocols midway, rotate session IDs, or publish a partial history. A single
+snapshot that exceeds a request budget must be reduced; splitting it into
+another branch does not reduce that snapshot. An unconfirmed final publication
+still requires inspection using the receipt's reconciliation commands before
+retrying.
