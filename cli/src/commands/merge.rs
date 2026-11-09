@@ -413,6 +413,15 @@ pub(crate) fn resolve_conflicts_with_markers(
     {
         match (branch_entry, parent_entry) {
             (Some(be), Some(pe)) => {
+                // A symlink's bytes name one target. Never feed them into a
+                // line merge (including regular-file/symlink type conflicts).
+                // Keep the branch object intact until the user picks a side.
+                if be.mode == oak_core::FileMode::Symlink || pe.mode == oak_core::FileMode::Symlink
+                {
+                    entries.push(be);
+                    conflict_paths.push(path);
+                    continue;
+                }
                 // Both modified differently
                 let bb = conflict_blob(repo, &path, &be.blob_hash)?;
                 let pb = conflict_blob(repo, &path, &pe.blob_hash)?;

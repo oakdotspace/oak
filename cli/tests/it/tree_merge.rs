@@ -142,6 +142,48 @@ fn read(dir: &Path, path: &str) -> String {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
+async fn sync_conflicting_symlinks_keep_branch_target_without_text_markers() {
+    let temp = TempDir::new().unwrap();
+    let repo = init_repo(temp.path());
+    let link = |target: &str| ManifestEntry {
+        path: "link".into(),
+        blob_hash: repo.put_blob(target.as_bytes().to_vec()).unwrap(),
+        mode: FileMode::Symlink,
+    };
+    let base = commit(&repo, "dev", None, vec![link("base-target")]);
+    let feature = commit(&repo, "feature", Some(&base), vec![link("branch-target")]);
+    commit(&repo, "dev", Some(&base), vec![link("parent-target")]);
+    check_out_feature(temp.path(), &repo);
+    drop(repo);
+    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OakError::MergeConflict(1)), "{err}");
+    let repo = open_repo(temp.path());
+    assert_eq!(repo.get_branch_head("feature").unwrap(), Some(feature));
+    assert_eq!(
+        fs::read_link(temp.path().join("link")).unwrap(),
+        Path::new("branch-target")
+    );
+    let state: serde_json::Value =
+        serde_json::from_str(&read(temp.path(), ".oak/SYNC_STATE")).unwrap();
+    assert_eq!(state["conflict_paths"], serde_json::json!(["link"]));
+    let manifest = repo
+        .get_manifest(&Hash(
+            state["merged_manifest_hash"].as_str().unwrap().into(),
+        ))
+        .unwrap()
+        .unwrap();
+    let entry = manifest.get("link").unwrap();
+    assert_eq!(entry.mode, FileMode::Symlink);
+    assert_eq!(
+        repo.get_blob(&entry.blob_hash).unwrap().unwrap().content,
+        b"branch-target"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
 async fn sync_content_edit_against_file_to_symlink_change_remains_a_conflict() {
     let temp = TempDir::new().unwrap();
     let repo = init_repo(temp.path());
