@@ -4528,14 +4528,13 @@ async fn push_remote_commit_conflict_returns_one_actionable_error_without_prepri
         .expect(1)
         .mount(&server)
         .await;
-    // Fetched twice: once by the push's concurrent head GET, once by the
-    // self-heal probe re-resolving the branch head.
+    // The dirty worktree defers self-heal before a second head request.
     Mock::given(method("GET"))
         .and(path(format!("/api/oak/oak/branches/{branch_name}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "head": remote_head
         })))
-        .expect(2)
+        .expect(1)
         .mount(&server)
         .await;
     // No /commits/info on this server: the self-heal can't establish that
@@ -4584,12 +4583,21 @@ async fn push_remote_commit_conflict_returns_one_actionable_error_without_prepri
 /// under the branch, with no real work on the remote branch. Push must
 /// re-parent automatically, print exactly one info line, and complete in
 /// the same invocation.
-#[tokio::test(flavor = "current_thread")]
-async fn push_self_heals_when_remote_head_is_a_moved_seed() {
+async fn check_push_moved_seed(dirty: bool, dirty_during_prepare: bool) {
     let temp = TempDir::new().unwrap();
-    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
     let branch_name = "tester-a71b16";
     seed_one_commit(&repo, branch_name);
+    std::fs::write(
+        temp.path().join("hello.txt"),
+        if dirty {
+            "unsaved local work\n"
+        } else {
+            "hello world\n"
+        },
+    )
+    .unwrap();
     let old_tip = repo.get_branch_head(branch_name).unwrap().unwrap();
 
     // The seed's snapshot on the server: one file the branch doesn't have.
@@ -4647,22 +4655,29 @@ async fn push_self_heals_when_remote_head_is_a_moved_seed() {
         .mount(&server)
         .await;
     // The seed is a `main` commit: a seed that moved, not foreign work.
+    let worktree_file = temp.path().join("hello.txt");
+    let info_response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "commits": [{
+            "hash": seed.as_str(),
+            "branch_name": "main",
+            "parent_hash": null,
+            "manifest_hash": root.as_str(),
+            "author": "<remote>",
+            "message": "merged something else",
+            "timestamp": seed_timestamp.to_rfc3339(),
+            "files": []
+        }],
+        "trees": wire_trees
+    }));
     Mock::given(method("POST"))
         .and(path("/api/oak/oak/commits/info"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "commits": [{
-                "hash": seed.as_str(),
-                "branch_name": "main",
-                "parent_hash": null,
-                "manifest_hash": root.as_str(),
-                "author": "<remote>",
-                "message": "merged something else",
-                "timestamp": seed_timestamp.to_rfc3339(),
-                "files": []
-            }],
-            "trees": wire_trees
-        })))
-        .expect(1)
+        .respond_with(move |_: &wiremock::Request| {
+            if dirty_during_prepare {
+                std::fs::write(&worktree_file, "unsaved local work\n").unwrap();
+            }
+            info_response.clone()
+        })
+        .expect(if dirty { 0 } else { 1 })
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -4699,12 +4714,12 @@ async fn push_self_heals_when_remote_head_is_a_moved_seed() {
             "new_head": null,
             "message": "ok"
         })))
-        .expect(1)
+        .expect(if dirty || dirty_during_prepare { 0 } else { 1 })
         .mount(&server)
         .await;
 
     output::begin_capture();
-    oak_cli::commands::push::push_async(
+    let result = oak_cli::commands::push::push_async(
         &repo,
         temp.path(),
         &server.uri(),
@@ -4714,9 +4729,23 @@ async fn push_self_heals_when_remote_head_is_a_moved_seed() {
         false,
         None,
     )
-    .await
-    .expect("push must self-heal a moved seed and complete");
+    .await;
     let captured = output::end_capture();
+    if dirty || dirty_during_prepare {
+        assert!(
+            matches!(result, Err(OakError::RemoteCommitsNotInLocalHistory)),
+            "{result:?}"
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(old_tip.clone()));
+        assert_eq!(repo.get_branch_head(branch_name).unwrap(), Some(old_tip));
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("hello.txt")).unwrap(),
+            "unsaved local work\n"
+        );
+        assert!(!temp.path().join("main.txt").exists());
+        return;
+    }
+    result.expect("clean push must self-heal a moved seed and complete");
 
     // Exactly one re-parent info line, then the piped result line.
     let reparent_lines: Vec<&str> = captured
@@ -4758,6 +4787,21 @@ async fn push_self_heals_when_remote_head_is_a_moved_seed() {
         repo.get_branch_head("main").unwrap().map(|h| h.to_string()),
         Some(seed.to_string())
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn push_self_heals_when_remote_head_is_a_moved_seed() {
+    check_push_moved_seed(false, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn push_dirty_moved_seed_preserves_head_and_worktree() {
+    check_push_moved_seed(true, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn push_moved_seed_rechecks_dirtiness_after_preparation() {
+    check_push_moved_seed(false, true).await;
 }
 
 /// When the remote branch holds real foreign commits (its head is a commit
@@ -4836,9 +4880,11 @@ async fn push_does_not_self_heal_over_foreign_branch_commits() {
 #[tokio::test(flavor = "current_thread")]
 async fn push_self_heals_when_seed_is_already_ingested_but_not_ancestor() {
     let temp = TempDir::new().unwrap();
-    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
     let branch_name = "tester-a71b16";
     seed_one_commit(&repo, branch_name);
+    std::fs::write(temp.path().join("hello.txt"), "hello world\n").unwrap();
     let old_tip = repo.get_branch_head(branch_name).unwrap().unwrap();
 
     // The moved seed, already fully materialized locally (commit row +

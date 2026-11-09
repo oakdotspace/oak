@@ -6753,6 +6753,11 @@ async fn self_heal_diverged_push(
     // working tree against the current head.
     let worktree_clean =
         super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree).unwrap_or(false);
+    if !worktree_clean {
+        // A re-parent changes the base of every working-tree file. Carrying
+        // dirty bytes unchanged can make the next commit revert main's work.
+        return Err(OakError::RemoteCommitsNotInLocalHistory);
+    }
 
     let check = match super::sync::prepare_reparent(repo, remote, owner, repo_name, branch, api_key)
         .await
@@ -6787,15 +6792,17 @@ async fn self_heal_diverged_push(
             // flow that initiated this push), bail with the actionable
             // error rather than leave a clean tree silently out of sync
             // with its new head; the next standalone `oak push` or
-            // `oak pull` heals fully. A dirty tree is carried untouched
-            // (the `oak switch -c` semantics) and needs no lock.
+            // `oak pull` heals fully. Dirty trees were deferred above.
             let lock = crate::resolve::resolve(work_tree)
                 .ok()
                 .and_then(|ctx| crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir).ok());
-            if worktree_clean && lock.is_none() {
-                output::vlog(
-                    "push: self-heal needs the workdir lock for the worktree reset; deferring",
-                );
+            if lock.is_none()
+                || !super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree)
+                    .unwrap_or(false)
+            {
+                // Preparation awaits network I/O. Recheck while holding the
+                // lock so work saved during that wait is never reset away.
+                output::vlog("push: self-heal needs a locked, still-clean worktree; deferring");
                 return Err(OakError::RemoteCommitsNotInLocalHistory);
             }
             super::sync::complete_reparent(
