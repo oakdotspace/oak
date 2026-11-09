@@ -24,7 +24,7 @@ impl WorkdirLock {
     /// happened to be running. The daemon itself never waits on anyone (it
     /// skips its tick instead), so this cannot deadlock.
     pub fn acquire(oak_dir: &Path) -> Result<Self> {
-        Self::acquire_waiting_for_watch(oak_dir, WATCH_HOLDER_WAIT)
+        Self::acquire_waiting_for_watch(oak_dir, WATCH_HOLDER_WAIT, false)
     }
 
     /// [`WorkdirLock::acquire`] without waiting on the watch daemon: for
@@ -32,10 +32,18 @@ impl WorkdirLock {
     /// after push) that skip their optional step when the lock is busy and
     /// must never stall a read-mostly command.
     pub fn try_acquire(oak_dir: &Path) -> Result<Self> {
-        Self::acquire_waiting_for_watch(oak_dir, Duration::ZERO)
+        Self::acquire_waiting_for_watch(oak_dir, Duration::ZERO, false)
     }
 
-    fn acquire_waiting_for_watch(oak_dir: &Path, watch_wait: Duration) -> Result<Self> {
+    pub(crate) fn acquire_for_switch(oak_dir: &Path) -> Result<Self> {
+        Self::acquire_waiting_for_watch(oak_dir, WATCH_HOLDER_WAIT, true)
+    }
+
+    fn acquire_waiting_for_watch(
+        oak_dir: &Path,
+        watch_wait: Duration,
+        recovery: bool,
+    ) -> Result<Self> {
         fs::create_dir_all(oak_dir)?;
         let lock_path = oak_dir.join("wdlock");
         let pid = std::process::id();
@@ -56,7 +64,11 @@ impl WorkdirLock {
                         let _ = fs::remove_file(&lock_path);
                         return Err(OakError::Io(e));
                     }
-                    return Ok(WorkdirLock { lock_path });
+                    let lock = WorkdirLock { lock_path };
+                    if !recovery {
+                        crate::commands::switch::ensure_no_pending(oak_dir)?;
+                    }
+                    return Ok(lock);
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     if reap_if_owner_dead(&lock_path)? {
@@ -463,7 +475,7 @@ mod watch_holder_tests {
         fs::write(&lock_path, &holder_pid).unwrap();
         let started = Instant::now();
         assert!(matches!(
-            WorkdirLock::acquire_waiting_for_watch(&oak_dir, Duration::from_secs(10)),
+            WorkdirLock::acquire_waiting_for_watch(&oak_dir, Duration::from_secs(10), false),
             Err(OakError::RepoLocked)
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -477,7 +489,7 @@ mod watch_holder_tests {
                 fs::remove_file(lock_path).unwrap();
             })
         };
-        let lock = WorkdirLock::acquire_waiting_for_watch(&oak_dir, Duration::from_secs(10))
+        let lock = WorkdirLock::acquire_waiting_for_watch(&oak_dir, Duration::from_secs(10), false)
             .expect("waits for the daemon to release the lock");
         release.join().unwrap();
         drop(lock);
@@ -486,7 +498,7 @@ mod watch_holder_tests {
         fs::write(&lock_path, &holder_pid).unwrap();
         let started = Instant::now();
         assert!(matches!(
-            WorkdirLock::acquire_waiting_for_watch(&oak_dir, Duration::from_millis(200)),
+            WorkdirLock::acquire_waiting_for_watch(&oak_dir, Duration::from_millis(200), false),
             Err(OakError::RepoLocked)
         ));
         assert!(started.elapsed() >= Duration::from_millis(200));

@@ -34,6 +34,7 @@ impl RepoContext {
     /// guards against commands that bypass `open()` and accidentally create an
     /// empty `oak.db` inside a git-backed repo's sidecar dir.
     pub fn db_path(&self) -> Result<PathBuf> {
+        crate::commands::switch::ensure_no_pending(&self.oak_dir)?;
         match &self.backend {
             Backend::Sqlite => Ok(self.oak_dir.join("oak.db")),
             Backend::Git { .. } => Err(OakError::Unsupported {
@@ -49,8 +50,15 @@ impl RepoContext {
     /// Commands that depend on a feature unique to one backend should check
     /// `repo.capabilities()` and fail with a clear message.
     pub fn open(&self) -> Result<Box<dyn Repository>> {
+        crate::commands::switch::ensure_no_pending(&self.oak_dir)?;
+        self.open_for_switch()
+    }
+
+    pub(crate) fn open_for_switch(&self) -> Result<Box<dyn Repository>> {
         match &self.backend {
-            Backend::Sqlite => Ok(Box::new(SqliteRepository::open(&self.db_path()?)?)),
+            Backend::Sqlite => Ok(Box::new(SqliteRepository::open(
+                &self.oak_dir.join("oak.db"),
+            )?)),
             Backend::Git { git_dir } => Ok(Box::new(GitRepository::open(git_dir, &self.oak_dir)?)),
         }
     }

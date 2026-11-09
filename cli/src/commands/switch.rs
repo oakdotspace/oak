@@ -1,3 +1,6 @@
+mod journal;
+pub(crate) use journal::ensure_no_pending;
+
 use std::io::IsTerminal;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,7 +49,7 @@ pub fn run_with_policy(
 ) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let root = &ctx.work_tree;
-    let repo = ctx.open()?;
+    let repo = ctx.open_for_switch()?;
 
     if name.is_none() && detach {
         return Err(OakError::Io(std::io::Error::other(
@@ -63,7 +66,10 @@ pub fn run_with_policy(
     // Every path below that touches the working tree materializes a
     // manifest; hold the workdir lock for all of them, from the dirty check
     // on, so no other Oak writer moves the tree between the two.
-    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+    let lock = WorkdirLock::acquire_for_switch(&ctx.oak_dir)?;
+    if journal::resume(&ctx, &lock, repo.as_ref(), name)? {
+        return Ok(());
+    }
 
     // Check for uncommitted changes first (`--clean` discards them). The
     // clean check proves a clean tree by tree hash, without flattening HEAD.
@@ -103,7 +109,7 @@ pub fn run_with_policy(
         let commit = repo
             .get_commit(&hash)?
             .ok_or_else(|| OakError::CommitNotFound(hash.to_string()))?;
-        switch_working_dir(
+        let journal = switch_working_dir(
             &ctx,
             &lock,
             root,
@@ -111,10 +117,10 @@ pub fn run_with_policy(
             &holds,
             &commit.manifest_hash,
             name,
+            "",
+            Some(hash.clone()),
         )?;
-
-        repo.set_current_branch("")?;
-        repo.set_head(&hash)?;
+        journal.finish(&ctx, repo.as_ref())?;
 
         output::success(&format!("HEAD is now at {} (detached)", hash.short()));
         if let Some(msg) = commit.message.as_deref() {
@@ -141,7 +147,7 @@ pub fn run_with_policy(
     let looks_like_hash = Hash::from_hex(name).is_ok();
     if let Ok(hash) = Hash::from_hex(name) {
         if let Some(commit) = repo.get_commit(&hash)? {
-            switch_working_dir(
+            let journal = switch_working_dir(
                 &ctx,
                 &lock,
                 root,
@@ -149,10 +155,10 @@ pub fn run_with_policy(
                 &holds,
                 &commit.manifest_hash,
                 name,
+                "",
+                Some(hash.clone()),
             )?;
-
-            repo.set_current_branch("")?;
-            repo.set_head(&hash)?;
+            journal.finish(&ctx, repo.as_ref())?;
 
             output::success(&format!("HEAD is now at {} (detached)", hash.short()));
             if let Some(msg) = commit.message.as_deref() {
@@ -206,12 +212,18 @@ fn try_switch_to_branch(
 
     let head_hash = repo.get_branch_head(&branch.name)?;
     let target_root = root_for_head(repo, head_hash.as_ref())?;
-    switch_working_dir(ctx, lock, root, repo, holds, &target_root, &branch.name)?;
-
-    repo.set_current_branch(&branch.name)?;
-    if let Some(ref h) = head_hash {
-        repo.set_head(h)?;
-    }
+    let journal = switch_working_dir(
+        ctx,
+        lock,
+        root,
+        repo,
+        holds,
+        &target_root,
+        &branch.name,
+        &branch.name,
+        head_hash,
+    )?;
+    journal.finish(ctx, repo)?;
 
     output::success(&format!("Switched to branch '{}'", branch.name));
     Ok(true)
@@ -219,6 +231,7 @@ fn try_switch_to_branch(
 
 /// Move the working tree to the snapshot `to` for `oak switch`, first
 /// fetching from the remote the blobs the move writes that aren't local.
+#[allow(clippy::too_many_arguments)]
 fn switch_working_dir(
     ctx: &crate::resolve::RepoContext,
     lock: &WorkdirLock,
@@ -227,12 +240,16 @@ fn switch_working_dir(
     holds: &WorktreeHolds,
     to: &Hash,
     target: &str,
-) -> Result<()> {
+    target_name: &str,
+    target_head: Option<Hash>,
+) -> Result<journal::Journal> {
     let move_plan = WorkingDirMove::plan(repo, holds, to)?;
     // Only the files the move writes need their blobs: a file it leaves
     // alone is already on disk, unchanged.
     ensure_manifest_blobs_available(ctx, move_plan.files(), target)?;
-    move_plan.apply(lock, root, repo)
+    let journal = journal::Journal::begin(ctx, repo, &move_plan, target_name, target_head, None)?;
+    move_plan.apply(lock, root, repo)?;
+    Ok(journal)
 }
 
 fn ensure_manifest_blobs_available(
@@ -530,21 +547,33 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
     );
 
     let materialize = discard || (!dirty && !seeded_from_current && seed_head.is_some());
-    if materialize {
+    let journal = if materialize {
         let seed_root = root_for_head(repo.as_ref(), seed_head.as_ref())?;
-        WorkingDirMove::plan(repo.as_ref(), &holds, &seed_root)?.apply(
-            &lock,
-            &root,
+        let plan = WorkingDirMove::plan(repo.as_ref(), &holds, &seed_root)?;
+        let journal = journal::Journal::begin(
+            &ctx,
             repo.as_ref(),
+            &plan,
+            &branch_name,
+            seed_head.clone(),
+            Some(branch.clone()),
         )?;
-    }
+        plan.apply(&lock, &root, repo.as_ref())?;
+        Some(journal)
+    } else {
+        None
+    };
 
-    repo.store_branch(&branch)?;
-    if let Some(ref head) = seed_head {
-        repo.set_branch_head(&branch_name, head)?;
-        repo.set_head(head)?;
+    if let Some(journal) = journal {
+        journal.finish(&ctx, repo.as_ref())?;
+    } else {
+        repo.store_branch(&branch)?;
+        if let Some(ref head) = seed_head {
+            repo.set_branch_head(&branch_name, head)?;
+            repo.set_head(head)?;
+        }
+        repo.set_current_branch(&branch_name)?;
     }
-    repo.set_current_branch(&branch_name)?;
 
     // Preserving the worktree changes branch metadata only. Leave the stat
     // cache in place and let the next status/diff/commit validate paths with
@@ -705,6 +734,8 @@ pub fn create_stacked(
         )));
     };
 
+    let branch = oak_core::Branch::new(branch_name.clone(), None, Some(parent_name.clone()));
+    let mut journal = None;
     if !stacking_on_current {
         // Moving to another branch's snapshot: carrying dirty edits across an
         // unrelated tree would misattribute them, so require a clean tree
@@ -719,21 +750,37 @@ pub fn create_stacked(
         let seed_root = root_for_head(repo.as_ref(), Some(&seed_head))?;
         let plan = WorkingDirMove::plan(repo.as_ref(), &holds, &seed_root)?;
         plan.require_blobs(repo.as_ref())?;
+        journal = Some(journal::Journal::begin(
+            &ctx,
+            repo.as_ref(),
+            &plan,
+            &branch_name,
+            Some(seed_head.clone()),
+            Some(branch.clone()),
+        )?);
         plan.apply(&lock, &root, repo.as_ref())?;
     } else if policy == WorktreePolicy::Discard {
         let seed_root = root_for_head(repo.as_ref(), Some(&seed_head))?;
-        WorkingDirMove::plan(repo.as_ref(), &WorktreeHolds::Unknown, &seed_root)?.apply(
-            &lock,
-            &root,
+        let plan = WorkingDirMove::plan(repo.as_ref(), &WorktreeHolds::Unknown, &seed_root)?;
+        journal = Some(journal::Journal::begin(
+            &ctx,
             repo.as_ref(),
-        )?;
+            &plan,
+            &branch_name,
+            Some(seed_head.clone()),
+            Some(branch.clone()),
+        )?);
+        plan.apply(&lock, &root, repo.as_ref())?;
     }
 
-    let branch = oak_core::Branch::new(branch_name.clone(), None, Some(parent_name.clone()));
-    repo.store_branch(&branch)?;
-    repo.set_branch_head(&branch_name, &seed_head)?;
-    repo.set_head(&seed_head)?;
-    repo.set_current_branch(&branch_name)?;
+    if let Some(journal) = journal {
+        journal.finish(&ctx, repo.as_ref())?;
+    } else {
+        repo.store_branch(&branch)?;
+        repo.set_branch_head(&branch_name, &seed_head)?;
+        repo.set_head(&seed_head)?;
+        repo.set_current_branch(&branch_name)?;
+    }
 
     let mut chain = stack_chain(repo.as_ref(), &branch_name);
     chain.reverse();

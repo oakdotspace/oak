@@ -1029,3 +1029,20 @@ CI commands: see [ci-and-merging.md](ci-and-merging.md).
 repo. `oak mcp --allow-write` adds `oak_commit`, `oak_desc` and `oak_push`.
 Merging and closing are not exposed. Use the CLI when you have a shell: the
 tools wrap the same `--json` commands.
+
+
+### Recovering an interrupted switch
+
+A switch records durable recovery intent before changing files and updates
+branch references after materialization. If the process is killed, status and
+repository writes report the interrupted switch and name the exact
+`oak switch TARGET` command to resume it. Re-run that command; do not commit the
+partial working tree or delete `.oak/switch-journal.json`.
+
+Recovery checks affected paths against their original and intended contents
+before writing. If an affected path was edited after the interruption, recovery
+stops without changing files. Move that edited path outside the checkout to
+preserve it, then retry. Newly created files outside the recorded switch paths
+are preserved. A prior `--clean` request still authorizes deleting the original
+untracked files recorded by that switch; it does not authorize deleting new
+unrelated files created after the interruption.
