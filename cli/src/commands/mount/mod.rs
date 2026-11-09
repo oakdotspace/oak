@@ -2242,6 +2242,19 @@ pub fn list(json: bool) -> Result<()> {
 // `oak mount status`
 // ---------------------------------------------------------------------------
 
+/// Ordinary checkout status must not mistake a stale mount's cached overlay
+/// for a live working tree. Explicit mount inspection/recovery stays available.
+pub fn require_live_for_status(dest: &Path) -> Result<()> {
+    let (cfg, state_dir) = config_for_dest(dest)?;
+    if mount_status_for(dest, &state_dir) != "live" {
+        return Err(OakError::InvalidArgument(format!(
+            "Mount at '{}' is stale: its filesystem and daemon are not running. Remount with `oak mount {}/{} {:?}` before checking working-tree status; cached mount work is retained.",
+            dest.display(), cfg.owner, cfg.repo, dest
+        )));
+    }
+    Ok(())
+}
+
 pub fn status(dest: &Path) -> Result<()> {
     let (cfg, state_dir) = config_for_dest(dest)?;
     let overlay = load_overlay_meta(&state_dir)?;

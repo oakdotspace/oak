@@ -5027,17 +5027,19 @@ fn main() {
             fingerprint,
         } => {
             if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if json && fingerprint {
-                    commands::mount::status_json_fingerprinted(&dest, &cwd, compact)
-                } else if json && compact {
-                    commands::mount::status_compact_json(&dest)
-                } else if json {
-                    commands::mount::status_json(&dest)
-                } else if porcelain || short {
-                    commands::mount::status_porcelain(&dest)
-                } else {
-                    commands::mount::status(&dest)
-                }
+                commands::mount::require_live_for_status(&dest).and_then(|_| {
+                    if json && fingerprint {
+                        commands::mount::status_json_fingerprinted(&dest, &cwd, compact)
+                    } else if json && compact {
+                        commands::mount::status_compact_json(&dest)
+                    } else if json {
+                        commands::mount::status_json(&dest)
+                    } else if porcelain || short {
+                        commands::mount::status_porcelain(&dest)
+                    } else {
+                        commands::mount::status(&dest)
+                    }
+                })
             } else if json {
                 commands::status::run_json(&cwd, compact, fingerprint)
             } else if porcelain || short {

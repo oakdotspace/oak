@@ -1519,6 +1519,7 @@ fn cli_status_json_compact_routes_inside_mount() {
     dirty_readme(&state_dir);
     let mounts_root = mount::state::mounts_root().unwrap();
 
+    mount::state::save_daemon_pid(&state_dir, std::process::id()).unwrap();
     let out = oak_with_mounts_root(dest, &["status", "--json", "--compact"], &mounts_root);
     assert!(
         out.status.success(),
@@ -2067,6 +2068,7 @@ fn cli_diff_flags_inside_mount() {
         &mounts_root,
     );
     assert_eq!(verify.status.code(), Some(0), "{}", stderr(&verify));
+    mount::state::save_daemon_pid(&state_dir, std::process::id()).unwrap();
     let status = oak_with_mounts_root(dest, &["status", "--json", "--fingerprint"], &mounts_root);
     assert!(status.status.success(), "{}", stderr(&status));
     let json: Value = serde_json::from_str(&stdout(&status)).expect("status JSON");
@@ -2713,4 +2715,41 @@ fn scoped_commit_with_no_matching_overlay_is_a_noop() {
     assert_eq!(head_before, head_after, "branch head should not move");
     let post = mount::state::load_overlay_meta(&state_dir).unwrap();
     assert!(post.dirty.contains_key("README.md"), "overlay untouched");
+}
+
+#[test]
+fn cli_status_refuses_stale_mount_with_remount_guidance() {
+    let temp = TempDir::new().unwrap();
+    let dest = temp.path();
+    let state_dir = build_mount(dest);
+    let mounts_root = mount::state::mounts_root().unwrap();
+    let id = mount::state::lookup_id_for(dest).unwrap();
+    let config = fs::read(mount::state::config_path(&state_dir)).unwrap();
+    for args in [
+        vec!["status"],
+        vec!["status", "--json"],
+        vec!["status", "--json", "--compact"],
+        vec!["status", "--porcelain"],
+        vec!["status", "--json", "--fingerprint"],
+    ] {
+        let out = oak_with_mounts_root(dest, &args, &mounts_root);
+        assert!(
+            !out.status.success(),
+            "stale mount looked healthy: {}",
+            stdout(&out)
+        );
+        let message = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(
+            message.contains("stale")
+                && message.to_lowercase().contains("remount")
+                && message.contains("oak mount"),
+            "{message}"
+        );
+    }
+    assert_eq!(mount::state::lookup_id_for(dest).unwrap(), id);
+    assert_eq!(
+        fs::read(mount::state::config_path(&state_dir)).unwrap(),
+        config
+    );
+    assert!(dest.read_dir().unwrap().next().is_none());
 }

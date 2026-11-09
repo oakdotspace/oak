@@ -782,6 +782,8 @@ fn fake_mount(home: &Path, remote: &str) -> (std::path::PathBuf, std::path::Path
         serde_json::to_vec_pretty(&index).unwrap(),
     )
     .unwrap();
+    // Receipt/status assertions exercise a live mount, not stale recovery.
+    mount::state::save_daemon_pid(&state_dir, std::process::id()).unwrap();
     (destination, mounts_root)
 }
 
