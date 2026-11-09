@@ -4197,6 +4197,57 @@ async fn push_unlinked_noninteractive_is_local_configuration_error() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn refused_push_preserves_existing_or_absent_remote_linkage() {
+    for linked in [false, true] {
+        let temp = TempDir::new().unwrap();
+        oak_cli::commands::init::run(temp.path(), false).unwrap();
+        std::fs::write(temp.path().join("work.txt"), "keep local work").unwrap();
+        oak_cli::commands::commit::run(temp.path()).unwrap();
+        let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+        if linked {
+            repo.set_metadata(MetadataKey::RemoteUrl, "https://original.invalid")
+                .unwrap();
+            repo.set_metadata(MetadataKey::RepoOwner, "original")
+                .unwrap();
+            repo.set_metadata(MetadataKey::RepoName, "original")
+                .unwrap();
+        }
+        let keys = [
+            MetadataKey::RemoteUrl,
+            MetadataKey::RepoOwner,
+            MetadataKey::RepoName,
+        ];
+        let before: Vec<_> = keys
+            .iter()
+            .map(|key| repo.get_metadata(*key).unwrap())
+            .collect();
+        let head = repo.get_head().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let result = oak_cli::commands::push::run(
+            temp.path(),
+            Some(&server.uri()),
+            false,
+            Some("agents/widget"),
+        )
+        .await;
+        assert!(result.is_err());
+        let after: Vec<_> = keys
+            .iter()
+            .map(|key| repo.get_metadata(*key).unwrap())
+            .collect();
+        assert_eq!(
+            after, before,
+            "a rejected push must not relink the checkout"
+        );
+        assert_eq!(repo.get_head().unwrap(), head);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn bare_push_uses_stored_remote_for_linked_repo() {
     let temp = TempDir::new().unwrap();
     oak_cli::commands::init::run(temp.path(), false).unwrap();

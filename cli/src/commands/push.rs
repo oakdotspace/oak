@@ -4888,10 +4888,6 @@ async fn run_once(
     let work_tree = ctx.work_tree.clone();
     let repo = SqliteRepository::open(&db_path)?;
 
-    if persist_remote {
-        super::credentials::set_repository_remote(&repo, remote_url)?;
-    }
-
     // Get current branch name
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
@@ -4899,6 +4895,7 @@ async fn run_once(
     let api_key = super::credentials::effective_token_for_repository(remote_url, &repo);
 
     let owner_meta = repo.get_metadata(MetadataKey::RepoOwner)?;
+    let was_linked = owner_meta.is_some();
     let (owner, repo_name) = if let Some(owner) = owner_meta {
         let name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
             OakError::Config(
@@ -4911,7 +4908,7 @@ async fn run_once(
         // `--repo org/repo` (or OAK_REPO): link non-interactively. The repo
         // is auto-created on the server when the push 404s; ORG must be an
         // existing org slug.
-        link_remote_identity(&repo, remote_url, spec)?
+        parse_remote_identity(spec)?
     } else {
         setup_remote_identity(&repo, remote_url, api_key.as_deref()).await?
     };
@@ -4926,6 +4923,17 @@ async fn run_once(
         api_key.as_deref(),
     )
     .await?;
+    // A requested destination is provisional until the push succeeds. Failed
+    // first pushes and refused remote overrides must preserve existing linkage
+    // (including the credential's original origin binding).
+    if persist_remote {
+        super::credentials::set_repository_remote(&repo, remote_url)?;
+    }
+    if !was_linked {
+        repo.set_metadata(MetadataKey::RepoOwner, &owner)?;
+        repo.set_metadata(MetadataKey::RepoName, &repo_name)?;
+        push_success(&format!("Linked to {owner}/{repo_name} on {remote_url}"));
+    }
     let branch =
         branch_name.ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
     Ok(PushCommandOutcome {
@@ -6896,28 +6904,21 @@ struct OrganizationListResp {
 }
 
 /// Non-interactive first-push linking from `--repo ORG/REPO` (or `OAK_REPO`).
-/// Parses and validates the spec, persists `RepoOwner` + `RepoName`, and lets
+/// Parses and validates the provisional spec without changing local linkage. Lets
 /// the downstream push auto-create the repo on the server when it 404s. ORG
 /// must already be an organization slug you can push to.
-fn link_remote_identity(
-    repo: &SqliteRepository,
-    remote: &str,
-    spec: &str,
-) -> Result<(String, String)> {
+fn parse_remote_identity(spec: &str) -> Result<(String, String)> {
     let (owner, name) = super::parse_owner_repo(spec).map_err(|err| {
         OakError::InvalidArgument(format!(
             "Invalid --repo value '{spec}'. Use ORG/REPO. {err}"
         ))
     })?;
 
-    repo.set_metadata(MetadataKey::RepoOwner, &owner)?;
-    repo.set_metadata(MetadataKey::RepoName, &name)?;
-    push_success(&format!("Linked to {owner}/{name} on {remote}"));
     Ok((owner, name))
 }
 
 /// Interactive first-push setup: pick or create an organization, choose a repo
-/// name, persist `RepoOwner` + `RepoName` to local metadata. The downstream
+/// name, returning a provisional identity without changing local linkage. The downstream
 /// push flow auto-creates the repo on the server when it 404s.
 async fn setup_remote_identity(
     repo: &SqliteRepository,
@@ -7054,11 +7055,6 @@ async fn setup_remote_identity(
         ));
     }
 
-    repo.set_metadata(MetadataKey::RepoOwner, &owner)?;
-    repo.set_metadata(MetadataKey::RepoName, &name)?;
-    output::success(&format!("Linked to {owner}/{name} on {remote}"));
-    output::blank();
-
     Ok((owner, name))
 }
 
@@ -7115,7 +7111,7 @@ mod tests {
     use super::{
         admit_local_blob_descriptor, best_effort_abort_staged_session,
         best_effort_abort_staged_session_with_timeout, collect_planned_objects, commit_to_wire,
-        decode_chunk_response_json, link_remote_identity, materialize_planned_blob_batch,
+        decode_chunk_response_json, materialize_planned_blob_batch, parse_remote_identity,
         plan_outgoing_commits, prepare_staged_mapping_proofs, prove_mapping_set_once,
         publication_reconciliation_context, remote_missing_staged_blobs, select_staged_protocol,
         send_chunk_request_with_busy_retry, send_mapping_proof_request_with_cap,
@@ -8455,26 +8451,13 @@ mod tests {
     }
 
     #[test]
-    fn link_remote_identity_persists_valid_owner_and_repo() {
-        let (_dir, repo) = temp_repo();
-
-        let linked = link_remote_identity(&repo, "https://oak.space", "oak/benchmarks").unwrap();
-
+    fn parse_remote_identity_returns_valid_owner_and_repo() {
+        let linked = parse_remote_identity("oak/benchmarks").unwrap();
         assert_eq!(linked, ("oak".to_string(), "benchmarks".to_string()));
-        assert_eq!(
-            repo.get_metadata(MetadataKey::RepoOwner)
-                .unwrap()
-                .as_deref(),
-            Some("oak")
-        );
-        assert_eq!(
-            repo.get_metadata(MetadataKey::RepoName).unwrap().as_deref(),
-            Some("benchmarks")
-        );
     }
 
     #[test]
-    fn link_remote_identity_rejects_unsafe_specs_without_persisting() {
+    fn parse_remote_identity_rejects_unsafe_specs() {
         for spec in [
             "oak",
             "/repo",
@@ -8489,13 +8472,10 @@ mod tests {
             "oak/repo name",
             "oak/repo/subtree",
         ] {
-            let (_dir, repo) = temp_repo();
             assert!(
-                link_remote_identity(&repo, "https://oak.space", spec).is_err(),
+                parse_remote_identity(spec).is_err(),
                 "expected {spec:?} to be rejected"
             );
-            assert_eq!(repo.get_metadata(MetadataKey::RepoOwner).unwrap(), None);
-            assert_eq!(repo.get_metadata(MetadataKey::RepoName).unwrap(), None);
         }
     }
 

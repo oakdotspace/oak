@@ -217,7 +217,7 @@ async fn push_with_oak_remote_override_never_sends_repository_key() {
 }
 
 #[tokio::test]
-async fn push_with_explicit_remote_never_sends_repository_key_and_pins_binding() {
+async fn refused_explicit_push_preserves_remote_and_never_sends_repository_key() {
     for binding in [KeyBinding::Bound, KeyBinding::Legacy] {
         let origin_a = server_answering(404).await;
         let other = server_answering(404).await;
@@ -231,20 +231,24 @@ async fn push_with_explicit_remote_never_sends_repository_key_and_pins_binding()
         .await;
         assert_contacted_without_auth(&other, "push -r", &output).await;
 
-        // `push -r` persists the new remote, but the key stays bound to the
-        // origin that issued it (legacy checkouts get pinned before rewrite).
+        // The server refused this push: neither the remote nor the legacy
+        // origin binding may change. The provisional destination received no key.
+        assert!(!output.status.success());
+        assert_eq!(authorizations(&origin_a).await.0, 0);
         let repo = fx.db();
         assert_eq!(
             repo.get_metadata(MetadataKey::RemoteUrl)
                 .unwrap()
                 .as_deref(),
-            Some(other.uri().as_str())
-        );
-        assert_eq!(
-            repo.get_metadata(MetadataKey::ApiKeyOrigin)
-                .unwrap()
-                .as_deref(),
             Some(origin_a.uri().as_str())
+        );
+        let expected_binding = match binding {
+            KeyBinding::Bound => Some(origin_a.uri()),
+            KeyBinding::Legacy => None,
+        };
+        assert_eq!(
+            repo.get_metadata(MetadataKey::ApiKeyOrigin).unwrap(),
+            expected_binding
         );
     }
 }
@@ -525,15 +529,23 @@ async fn auth_status_follows_origin_binding_after_retarget() {
         assert_eq!(auth_source(&output), "repository");
         assert_authenticated_with(&origin_a, REPO_TOKEN, "auth status (own origin)", &output).await;
 
-        // `push -r B` persists B as the stored remote; the key stays bound
-        // to A, so auth status must neither send it to B nor claim it.
-        let _ = run(oak_command(fx.home.path(), &fx.checkout).args([
+        // A refused override contacts B without A's key and keeps A linked.
+        let refused = run(oak_command(fx.home.path(), &fx.checkout).args([
             "push",
             "-r",
             &other.uri(),
             "--json",
         ]))
         .await;
+        assert!(!refused.status.success());
+        assert_contacted_without_auth(&other, "refused retarget", &refused).await;
+        assert_eq!(
+            fx.db().get_metadata(MetadataKey::RemoteUrl).unwrap(),
+            Some(origin_a.uri())
+        );
+        // Model the successful-push persistence step explicitly. Auth status
+        // must still withhold A's key from the newly stored destination B.
+        oak_cli::commands::credentials::set_repository_remote(&fx.db(), &other.uri()).unwrap();
         other.reset().await;
         Mock::given(any())
             .respond_with(ResponseTemplate::new(401))
@@ -564,14 +576,30 @@ async fn auth_status_never_sends_an_unbound_legacy_key() {
                 }
             }
         }
-        // Retarget pins the key as unbound and stores B.
-        let _ = run(oak_command(fx.home.path(), &fx.checkout).args([
+        // A refused retarget must not mutate even the legacy origin marker.
+        let refused = run(oak_command(fx.home.path(), &fx.checkout).args([
             "push",
             "-r",
             &other.uri(),
             "--json",
         ]))
         .await;
+        assert!(!refused.status.success());
+        assert_contacted_without_auth(&other, "unbound refused retarget", &refused).await;
+        assert_eq!(
+            fx.db().get_metadata(MetadataKey::ApiKeyOrigin).unwrap(),
+            None
+        );
+        assert_eq!(
+            fx.db()
+                .get_metadata(MetadataKey::RemoteUrl)
+                .unwrap()
+                .as_deref(),
+            Some(stored.unwrap_or(""))
+        );
+        // A successful retarget pins this previously unbound key before
+        // storing B; retain the downstream wire-level non-disclosure check.
+        oak_cli::commands::credentials::set_repository_remote(&fx.db(), &other.uri()).unwrap();
         assert_eq!(
             fx.db()
                 .get_metadata(MetadataKey::ApiKeyOrigin)

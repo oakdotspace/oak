@@ -409,8 +409,8 @@ async fn push_does_not_follow_move_to_untrusted_origin() {
     );
     assert_eq!(
         repo.get_metadata(MetadataKey::RemoteUrl).unwrap(),
-        Some(server.uri()),
-        "the stored remote must not be retargeted at an untrusted origin"
+        None,
+        "a refused redirect must preserve the initially absent stored remote"
     );
 }
 
