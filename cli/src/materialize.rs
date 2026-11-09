@@ -8,18 +8,12 @@
 //! behavior differences between callers are expressed as [`ApplyOpts`], not
 //! forks.
 
+use crate::output;
+use crate::workdir_lock::WorkdirLock;
+use oak_core::{FileMode, IgnorePatterns, Manifest, ManifestEntry, OakError, Repository, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
-#[cfg(unix)]
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use oak_core::{FileMode, IgnorePatterns, Manifest, ManifestEntry, OakError, Repository, Result};
-
-use crate::output;
-use crate::workdir_lock::WorkdirLock;
 
 /// Which on-disk files [`apply_manifest`] deletes.
 pub enum DeleteScope<'a> {
@@ -535,7 +529,7 @@ fn materialize_path_inner(
         {
             use std::os::unix::ffi::OsStrExt;
             let target = std::ffi::OsStr::from_bytes(content);
-            let tmp_path = temp_sibling(file_path)?;
+            let tmp_path = crate::atomic_file::temp_sibling(file_path)?;
             let write_result = (|| -> Result<()> {
                 std::os::unix::fs::symlink(target, &tmp_path)?;
                 fs::rename(&tmp_path, file_path)?;
@@ -649,25 +643,6 @@ fn directory_contains_only_replaceable_paths(
 fn dir_has_entries(path: &Path) -> Result<bool> {
     let mut entries = fs::read_dir(path)?;
     Ok(entries.next().transpose()?.is_some())
-}
-
-#[cfg(unix)]
-fn temp_sibling(path: &Path) -> Result<PathBuf> {
-    let file_name = path.file_name().ok_or_else(|| {
-        OakError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "materialize path has no file name",
-        ))
-    })?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    Ok(path.with_file_name(format!(
-        ".{}.oak-tmp-{}-{nonce}",
-        file_name.to_string_lossy(),
-        std::process::id()
-    )))
 }
 
 /// Delete files not in the manifest (and matching the caller's filter),
@@ -997,6 +972,22 @@ mod tests {
     use super::*;
     use oak_core::{FileMode, Hash, Manifest, ManifestEntry, SqliteRepository};
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_maximum_length_filename_for_every_mode() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("x".repeat(255));
+        for mode in [FileMode::Regular, FileMode::Executable, FileMode::Symlink] {
+            materialize_path(&path, mode, b"target").unwrap();
+            if mode == FileMode::Symlink {
+                assert_eq!(fs::read_link(&path).unwrap(), Path::new("target"));
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), b"target");
+            }
+        }
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
 
     #[cfg(unix)]
     #[test]

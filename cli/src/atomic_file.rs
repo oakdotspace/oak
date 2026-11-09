@@ -1,7 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
 
 use oak_core::{OakError, Result};
 
@@ -31,21 +30,7 @@ pub fn write_atomic_private(path: &Path, contents: impl AsRef<[u8]>) -> Result<(
 /// macOS `sync_all` is `F_FULLFSYNC` (a drive-cache flush), and two of them per
 /// file made a 200-file clone take ~2 s.
 pub fn write_worktree_file(path: &Path, contents: &[u8], perm: u32) -> Result<()> {
-    let file_name = path.file_name().ok_or_else(|| {
-        OakError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic write path has no file name",
-        ))
-    })?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let tmp_path = path.with_file_name(format!(
-        ".{}.tmp-{}-{nonce}",
-        file_name.to_string_lossy(),
-        std::process::id()
-    ));
+    let tmp_path = temp_sibling(path)?;
 
     let write_result = (|| -> Result<()> {
         let mut options = OpenOptions::new();
@@ -105,15 +90,14 @@ fn write_atomic_private_noclobber_with_sync<T>(
             format!("output parent {} does not exist", parent.display()),
         )));
     }
-    let file_name = path.file_name().ok_or_else(|| {
-        OakError::Io(io::Error::new(
+    if path.file_name().is_none() {
+        return Err(OakError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             "atomic write path has no file name",
-        ))
-    })?;
-    let prefix = format!(".{}.tmp-", file_name.to_string_lossy());
+        )));
+    }
     let mut temp = tempfile::Builder::new()
-        .prefix(&prefix)
+        .prefix(".oak.tmp-")
         .tempfile_in(parent)?;
     #[cfg(unix)]
     {
@@ -147,22 +131,7 @@ fn write_atomic_impl(path: &Path, contents: impl AsRef<[u8]>, private: bool) -> 
     })?;
     fs::create_dir_all(parent)?;
 
-    let file_name = path.file_name().ok_or_else(|| {
-        OakError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic write path has no file name",
-        ))
-    })?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let tmp_name = format!(
-        ".{}.tmp-{}-{nonce}",
-        file_name.to_string_lossy(),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
+    let tmp_path = temp_sibling(path)?;
 
     let write_result = (|| -> Result<()> {
         let mut file = create_temp_file(&tmp_path, private)?;
@@ -178,6 +147,18 @@ fn write_atomic_impl(path: &Path, contents: impl AsRef<[u8]>, private: bool) -> 
         let _ = fs::remove_file(&tmp_path);
     }
     write_result
+}
+
+/// Keep the sibling component bounded even when the destination uses NAME_MAX.
+/// A random name also separates simultaneous writes to different destinations.
+pub(crate) fn temp_sibling(path: &Path) -> Result<PathBuf> {
+    if path.file_name().is_none() {
+        return Err(OakError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "atomic write path has no file name",
+        )));
+    }
+    Ok(path.with_file_name(format!(".oak.tmp-{}", uuid::Uuid::new_v4())))
 }
 
 fn create_temp_file(path: &Path, private: bool) -> io::Result<File> {
@@ -208,6 +189,24 @@ fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writers_accept_maximum_length_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x".repeat(255));
+        write_atomic(&path, "public").unwrap();
+        write_atomic_private(&path, "private").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"private");
+        fs::remove_file(&path).unwrap();
+        write_atomic_private_noclobber(&path, |file| {
+            file.write_all(b"no clobber")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"no clobber");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn write_atomic_creates_and_replaces_file() {
