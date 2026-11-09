@@ -3414,6 +3414,29 @@ async fn remote_branch_diff(
     })
 }
 
+/// A successful earlier fetch is cached evidence, not a live observation by
+/// this review. Only main has a persisted check timestamp today.
+fn cached_main_checked_at(repo: &dyn Repository, against: &str) -> Result<Option<u64>> {
+    if against != DEFAULT_BRANCH
+        || repo
+            .get_metadata(oak_core::MetadataKey::RemoteUrl)?
+            .is_none()
+        || repo
+            .get_metadata(oak_core::MetadataKey::MainLastFetchIntegrityError)?
+            .is_some_and(|e| !e.is_empty())
+    {
+        return Ok(None);
+    }
+    let checked = repo
+        .get_metadata(oak_core::MetadataKey::MainLastCheckedAt)?
+        .and_then(|value| value.parse::<u64>().ok());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    Ok(checked.filter(|at| *at > 0 && *at <= now))
+}
+
 /// `rt` enables the read-only exact-head CI lookup that fills `checks`
 /// (fb-120); `None` reports `checks.state = "not_queried"`.
 pub fn branch_review_json(
@@ -3452,6 +3475,10 @@ pub fn branch_review_json(
     };
     if dirty_file_count.is_some_and(|count| count > 0) {
         guard_dirty_current_worktree(repo.as_ref(), branch, &mut triage)?;
+    }
+    let cached_main_checked_at = cached_main_checked_at(repo.as_ref(), against)?;
+    if cached_main_checked_at.is_some() {
+        triage.recommended_action_detail.remote_freshness = "cached".to_string();
     }
     let ci = match rt {
         Some(rt) => rt.block_on(CiEvidence::observe_for_repo(repo.as_ref())),
@@ -3498,9 +3525,10 @@ pub fn branch_review_json(
     );
     let mut caveats = comparison.caveats.clone();
     caveats.extend(tree_evidence.extra_caveats.clone());
-    caveats.push(
-        "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
-    );
+    caveats.push(match cached_main_checked_at {
+        Some(checked) => format!("This review uses cached main checked against the remote at Unix time {checked}; this review did not fetch, and remote branch state may be newer."),
+        None => "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
+    });
     if crate::commands::triage::window_incomplete(&triage.checks) {
         caveats.push(crate::commands::triage::CHECKS_WINDOW_INCOMPLETE_CAVEAT.to_string());
     }

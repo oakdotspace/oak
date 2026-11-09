@@ -845,3 +845,55 @@ async fn fb334_budget_followups_keep_line_numbers() {
         .filter(|c| c.contains(" -- "))
         .all(|c| c.contains("--line-numbers")));
 }
+
+#[test]
+fn local_review_reports_prior_fetch_as_cached_with_observation_time() {
+    let fx = local();
+    fx.repo
+        .set_metadata(MetadataKey::RemoteUrl, "https://example.test")
+        .unwrap();
+    let now = chrono::Utc::now().timestamp().to_string();
+    fx.repo
+        .set_metadata(MetadataKey::MainLastCheckedAt, &now)
+        .unwrap();
+    let review = || {
+        capture(|| {
+            oak_cli::commands::review::branch_review_json(
+                &fx.root, "feature", true, "main", None, 0, None,
+            )
+        })
+    };
+    let value = review();
+    assert_eq!(
+        value["recommended_action_detail"]["remote_freshness"],
+        "cached"
+    );
+    assert!(value["caveats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().unwrap().contains(&now)));
+    fx.repo
+        .set_metadata(
+            MetadataKey::MainLastFetchIntegrityError,
+            "incomplete ancestry",
+        )
+        .unwrap();
+    assert!(
+        oak_cli::commands::review::branch_review_json(
+            &fx.root, "feature", true, "main", None, 0, None
+        )
+        .is_err(),
+        "integrity failure must still refuse review"
+    );
+    fx.repo
+        .set_metadata(MetadataKey::MainLastFetchIntegrityError, "")
+        .unwrap();
+    fx.repo
+        .set_metadata(MetadataKey::MainLastCheckedAt, "not-a-time")
+        .unwrap();
+    assert_eq!(
+        review()["recommended_action_detail"]["remote_freshness"],
+        "unknown"
+    );
+}
