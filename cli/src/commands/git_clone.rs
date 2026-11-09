@@ -373,8 +373,8 @@ pub(crate) fn convert_history(
         //
         // `files` is left empty: the manifest already captures the full state
         // and oak's diff tooling derives per-file changes from manifest pairs
-        // when needed. Computing real diffs here would multiply the import
-        // cost without changing behavior the user can observe.
+        // when needed; log also derives its display/filter index lazily. This
+        // keeps import bounded and repairs display for existing imports.
         let commit_obj = Commit::with_timestamp(
             "main".to_string(),
             parent_hash,

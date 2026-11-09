@@ -716,6 +716,101 @@ fn log_filters_history_by_path() {
 }
 
 #[test]
+fn log_derives_missing_imported_change_index_without_rewriting_history() {
+    use oak_core::{FileMode, ManifestEntry, Repository, SqliteRepository};
+    let temp = tempfile::tempdir().unwrap();
+    assert!(oak(temp.path(), &["init"]).status.success());
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+    let mut parent = None;
+    let mut hashes = Vec::new();
+    for content in ["first\n", "second\n", "third\n", "third\n"] {
+        let blob = repo.put_blob(content.as_bytes().to_vec()).unwrap();
+        let root = repo
+            .put_manifest(vec![ManifestEntry {
+                path: "a.txt".into(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let hash = repo
+            .put_commit(
+                branch.clone(),
+                parent,
+                None,
+                root,
+                "imported".into(),
+                Some("imported commit".into()),
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head(&branch, &hash).unwrap();
+        repo.set_head(&hash).unwrap();
+        hashes.push(hash.clone());
+        parent = Some(hash);
+    }
+    drop(repo);
+    let filtered = oak(temp.path(), &["log", "a.txt", "--json"]);
+    assert!(filtered.status.success(), "{:?}", filtered);
+    let rows: serde_json::Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 3, "{rows}");
+    assert!(rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["files_changed"] == 1));
+    let picked = oak(temp.path(), &["log", "a.txt", "-S", "second", "--json"]);
+    assert!(picked.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&picked.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2, "{rows}");
+    let verbose = oak(temp.path(), &["log", "-v"]);
+    assert!(verbose.status.success());
+    assert!(String::from_utf8_lossy(&verbose.stdout).contains("a.txt"));
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    for hash in hashes {
+        assert!(repo.get_commit(&hash).unwrap().unwrap().files.is_empty());
+    }
+}
+
+#[test]
+fn log_missing_imported_parent_does_not_invent_added_files() {
+    use oak_core::{FileMode, Hash, ManifestEntry, Repository, SqliteRepository};
+    let temp = tempfile::tempdir().unwrap();
+    assert!(oak(temp.path(), &["init"]).status.success());
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+    let blob = repo.put_blob(b"unchanged\n".to_vec()).unwrap();
+    let root = repo
+        .put_manifest(vec![ManifestEntry {
+            path: "a.txt".into(),
+            blob_hash: blob,
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
+    let hash = repo
+        .put_commit(
+            branch.clone(),
+            Some(Hash::from_hex(&"a".repeat(64)).unwrap()),
+            None,
+            root,
+            "imported".into(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head(&branch, &hash).unwrap();
+    repo.set_head(&hash).unwrap();
+    drop(repo);
+    let output = oak(temp.path(), &["log", "a.txt", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows, serde_json::json!([]));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("is not local"));
+}
+
+#[test]
 fn path_filtered_log_limit_returns_latest_matches_without_full_history_hint() {
     let temp = fixture_repo();
     let dir = temp.path();

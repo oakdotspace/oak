@@ -76,7 +76,8 @@ pub fn run(
 
     let mut pickaxe =
         searching.then(|| Pickaxe::new(repo.as_ref(), search, regex, &path_filters, false));
-    let mut keep = |commit: &Commit| -> Result<bool> {
+    let mut keep = |commit: &mut Commit| -> Result<bool> {
+        derive_display_files(repo.as_ref(), commit)?;
         if !path_filters.is_empty()
             && !commit
                 .files
@@ -106,11 +107,11 @@ pub fn run(
             let mut all = repo.get_all_commits()?;
             all.reverse();
             let mut kept = Vec::new();
-            for commit in all {
+            for mut commit in all {
                 if cap.is_some_and(|cap| kept.len() >= cap) {
                     break;
                 }
-                if keep(&commit)? {
+                if keep(&mut commit)? {
                     kept.push(commit);
                 }
             }
@@ -231,7 +232,8 @@ pub fn run_json(
     let mut pickaxe =
         searching.then(|| Pickaxe::new(repo.as_ref(), search, regex, &path_filters, true));
     let mut matched_paths: HashMap<String, Vec<String>> = HashMap::new();
-    let mut keep = |commit: &Commit| -> Result<bool> {
+    let mut keep = |commit: &mut Commit| -> Result<bool> {
+        derive_display_files(repo.as_ref(), commit)?;
         if !path_filters.is_empty()
             && !commit
                 .files
@@ -262,11 +264,11 @@ pub fn run_json(
             let mut all = repo.get_all_commits()?;
             all.reverse();
             let mut kept = Vec::new();
-            for commit in all {
+            for mut commit in all {
                 if limit.is_some_and(|cap| kept.len() >= cap) {
                     break;
                 }
-                if keep(&commit)? {
+                if keep(&mut commit)? {
                     kept.push(commit);
                 }
             }
@@ -300,6 +302,46 @@ pub fn run_json(
         .collect();
 
     output::print_json(&json)
+}
+
+/// Older Git imports deliberately omitted the per-commit file index. Derive
+/// that display data from the verified trees, including for repositories
+/// imported before this fix. Never rewrite stored commits or their hashes.
+fn derive_display_files(repo: &dyn Repository, commit: &mut Commit) -> Result<()> {
+    if !commit.files.is_empty() {
+        return Ok(());
+    }
+    let parent_root = match &commit.parent_hash {
+        Some(hash) => match repo.get_commit(hash)? {
+            Some(parent) => Some(parent.manifest_hash),
+            None => {
+                output::warning(&format!(
+                    "File changes for {} are unavailable: parent {} is not local",
+                    commit.hash.short(),
+                    hash.short()
+                ));
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+    let changes = oak_core::diff_trees(
+        parent_root.as_ref(),
+        Some(&commit.manifest_hash),
+        &mut |hash| super::merge_tree::fetch_tree(repo, hash, "log parent", "log commit"),
+        &oak_core::RenameConfig::default(),
+    );
+    match changes {
+        Ok(files) => commit.files = files,
+        Err(oak_core::OakError::IncompleteManifestData { .. }) => {
+            output::warning(&format!(
+                "File changes for {} are unavailable: required history trees are not local",
+                commit.hash.short()
+            ));
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(())
 }
 
 /// `oak log` positionals are path filters, not revisions (fb-246). When a
@@ -358,7 +400,7 @@ fn walk_history_from_branch_filtered(
     repo: &dyn Repository,
     branch_name: &str,
     cap: Option<usize>,
-    keep: impl FnMut(&Commit) -> Result<bool>,
+    keep: impl FnMut(&mut Commit) -> Result<bool>,
 ) -> Result<HistoryWalk> {
     let head = resolve_effective_head(repo, branch_name)?;
     walk_ancestry_filtered(repo, head, cap, keep)
@@ -389,7 +431,7 @@ fn walk_ancestry_filtered(
     repo: &dyn Repository,
     head: Option<Hash>,
     cap: Option<usize>,
-    mut keep: impl FnMut(&Commit) -> Result<bool>,
+    mut keep: impl FnMut(&mut Commit) -> Result<bool>,
 ) -> Result<HistoryWalk> {
     let mut commits = Vec::new();
     let mut seen: HashSet<Hash> = HashSet::new();
@@ -406,13 +448,13 @@ fn walk_ancestry_filtered(
             continue;
         }
         match repo.get_commit(&hash)? {
-            Some(commit) => {
+            Some(mut commit) => {
                 cur = commit.parent_hash.clone();
                 if let Some(imported) = imported_history(repo, &commit)? {
                     resume.extend(cur.take());
                     cur = Some(imported);
                 }
-                if keep(&commit)? {
+                if keep(&mut commit)? {
                     commits.push(commit);
                 }
             }

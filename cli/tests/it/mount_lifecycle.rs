@@ -1684,7 +1684,8 @@ fn cli_log_filters_work_inside_mount() {
         (vec!["log", "--json", "-S", "needle"], 1),
         (vec!["log", "--json", "-G", "nee+dle"], 1),
         (vec!["log", "--json", "-S", "absent-term"], 0),
-        (vec!["log", "--json", "README.md"], 0),
+        // The initial fixture omits its file index; log derives README from its tree.
+        (vec!["log", "--json", "README.md"], 1),
     ] {
         let out = oak_with_mounts_root(dest, &args, &mounts_root);
         assert!(
@@ -1696,6 +1697,10 @@ fn cli_log_filters_work_inside_mount() {
         let json: Value = serde_json::from_str(&stdout(&out)).expect("log JSON");
         let rows = json.as_array().unwrap();
         assert_eq!(rows.len(), expected, "{args:?}: {json}");
+        if args.contains(&"README.md") {
+            assert_eq!(rows[0]["description_or_subject"], "initial");
+            assert_eq!(rows[0]["files_changed"], 1);
+        }
         if expected == 1 && args.contains(&"-S") {
             assert_eq!(rows[0]["pickaxe_matched_paths"], json!(["docs/notes.md"]));
         }
