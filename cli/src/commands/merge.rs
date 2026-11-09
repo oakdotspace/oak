@@ -453,19 +453,32 @@ pub(crate) fn resolve_conflicts_with_markers(
                 } else {
                     None
                 };
-                let base_text = match base {
+                let base_bytes = match base {
                     Some(entry) => {
                         let blob = conflict_blob(repo, &path, &entry.blob_hash)?;
-                        String::from_utf8(blob.content).unwrap_or_default()
+                        blob.content
                     }
-                    None => String::new(),
+                    None => Vec::new(),
                 };
 
+                // NUL-containing bytes are binary even when valid UTF-8.
+                // The merge base is also an input: invalid base bytes must
+                // not silently become an empty text ancestor.
+                if [&base_bytes, &bb.content, &pb.content]
+                    .iter()
+                    .any(|bytes| oak_core::diff::is_binary(bytes))
+                {
+                    entries.push(be);
+                    binary_conflict_paths.push(path);
+                    continue;
+                }
+
+                let base_text = String::from_utf8(base_bytes);
                 let branch_text = String::from_utf8(bb.content.clone());
                 let parent_text = String::from_utf8(pb.content.clone());
 
-                match (branch_text, parent_text) {
-                    (Ok(bt), Ok(pt)) => {
+                match (base_text, branch_text, parent_text) {
+                    (Ok(base_text), Ok(bt), Ok(pt)) => {
                         let merged =
                             create_conflict_content(&base_text, &bt, &pt, branch_name, parent_name);
                         // Both sides editing the same file only means the

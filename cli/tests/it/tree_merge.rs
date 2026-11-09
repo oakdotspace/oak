@@ -947,3 +947,40 @@ async fn sync_conflict_on_restricted_content_names_the_access_problem() {
     assert!(err.to_string().contains("secret/s.txt"), "{err}");
     assert!(err.to_string().contains("ask an org admin"), "{err}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn sync_binary_conflicts_preserve_branch_bytes_including_nul_utf8() {
+    for (base_bytes, ours, theirs) in [
+        (
+            b"base\0".as_slice(),
+            b"ours\0".as_slice(),
+            b"theirs\0".as_slice(),
+        ),
+        (
+            b"base\xff".as_slice(),
+            b"ours".as_slice(),
+            b"theirs".as_slice(),
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        let file = |bytes: &[u8]| entry("data", &repo.put_blob(bytes.to_vec()).unwrap());
+        let base = commit(&repo, "dev", None, vec![file(base_bytes)]);
+        let feature = commit(&repo, "feature", Some(&base), vec![file(ours)]);
+        commit(&repo, "dev", Some(&base), vec![file(theirs)]);
+        check_out_feature(temp.path(), &repo);
+        drop(repo);
+        let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OakError::MergeConflict(1)), "{err}");
+        assert_eq!(
+            open_repo(temp.path()).get_branch_head("feature").unwrap(),
+            Some(feature)
+        );
+        assert_eq!(fs::read(temp.path().join("data")).unwrap(), ours);
+        let state: serde_json::Value =
+            serde_json::from_str(&read(temp.path(), ".oak/SYNC_STATE")).unwrap();
+        assert_eq!(state["conflict_paths"], serde_json::json!(["data"]));
+    }
+}
