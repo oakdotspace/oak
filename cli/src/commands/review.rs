@@ -7577,6 +7577,11 @@ struct AncestryDiagnosticJson {
     below_proven_base: serde_json::Value,
     #[serde(skip_serializing_if = "is_false")]
     truncated: bool,
+    /// False when a verified tip-to-tip path proves the base and only a
+    /// bounded sample of irrelevant older ancestry was inspected. Counts
+    /// then describe observed gaps, not all gaps in the repository history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    residual_scan_complete: Option<bool>,
 }
 
 fn ancestry_diagnostic(
@@ -7592,6 +7597,7 @@ fn ancestry_diagnostic(
     };
     let (certificate, left_walk, right_walk) =
         crate::commands::merge::certify_common_ancestor(repo, left, right)?;
+    let scan_complete = left_walk.residual_scan_complete() && right_walk.residual_scan_complete();
     let mut residual: Vec<Hash> = left_walk
         .missing_edges()
         .iter()
@@ -7600,7 +7606,7 @@ fn ancestry_diagnostic(
         .collect();
     let (resolution, proven_base, missing, link_gaps, below) = match certificate {
         CommonAncestorCertificate::Certified(base) => {
-            if residual.is_empty() {
+            if residual.is_empty() && scan_complete {
                 return Ok(None);
             }
             (
@@ -7646,7 +7652,10 @@ fn ancestry_diagnostic(
     Ok(Some(AncestryDiagnosticJson {
         resolution,
         proven_base,
-        truncated: missing_count > missing.len() || link_gap_count > link_gaps.len(),
+        truncated: !scan_complete
+            || missing_count > missing.len()
+            || link_gap_count > link_gaps.len(),
+        residual_scan_complete: (!scan_complete).then_some(false),
         missing,
         missing_count,
         link_gaps,

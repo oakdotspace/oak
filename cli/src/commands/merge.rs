@@ -773,15 +773,17 @@ pub(crate) fn find_lca_manifest_for_lazy_cache(
         None => repo.get_branch_head(branch_b)?,
     };
     if let (Some(left), Some(right)) = (&left, &right) {
-        let a = collect_ancestors_from_head(repo, left)?;
-        let b = collect_ancestors_from_head(repo, right)?;
-        if best_base_set(&a, &b).len() > 1 {
-            // The lazy planner cannot carry a synthesized blob overlay or
-            // unresolved virtual-base conflicts. Never silently fall back to
-            // one arbitrary base. A normal clone uses the shared overlay.
-            return Err(OakError::InvalidArgument(
+        if nearby_ancestor_base(repo, left, right)?.is_none() {
+            let a = collect_ancestors_from_head(repo, left)?;
+            let b = collect_ancestors_from_head(repo, right)?;
+            if best_base_set(&a, &b).len() > 1 {
+                // The lazy planner cannot carry a synthesized blob overlay or
+                // unresolved virtual-base conflicts. Never silently fall back to
+                // one arbitrary base. A normal clone uses the shared overlay.
+                return Err(OakError::InvalidArgument(
                 "criss-cross merge requires a combined base; pull this branch in a regular clone, then refresh the mount".into(),
             ));
+            }
         }
     }
     match resolve_merge_base_impl(repo, branch_a, branch_b, branch_b_head, false)? {
@@ -988,6 +990,11 @@ pub(crate) fn resolve_merge_base_identity_from_heads(
     branch_b: &str,
     branch_b_head: Option<&Hash>,
 ) -> Result<MergeBaseIdentity> {
+    if let (Some(left), Some(right)) = (branch_a_head, branch_b_head) {
+        if let Some(base) = nearby_ancestor_base(repo, left, right)? {
+            return Ok(MergeBaseIdentity::Commit(base));
+        }
+    }
     // Collect ancestor hashes for both branches
     let a_walk = match branch_a_head {
         Some(head) => collect_ancestors_from_head(repo, head)?,
@@ -1200,11 +1207,16 @@ pub(crate) struct AncestorWalk {
     parents: HashMap<String, Vec<Hash>>,
     first_parents: HashMap<String, Hash>,
     missing_edges: Vec<Hash>,
+    residual_scan_incomplete: bool,
 }
 
 impl AncestorWalk {
     pub(crate) fn missing_edges(&self) -> &[Hash] {
         &self.missing_edges
+    }
+
+    pub(crate) fn residual_scan_complete(&self) -> bool {
+        !self.residual_scan_incomplete
     }
 }
 
@@ -1285,6 +1297,9 @@ pub(crate) fn virtual_merge_base(
     let (Some(left), Some(right)) = (left, right) else {
         return Ok(None);
     };
+    if nearby_ancestor_base(repo, left, right)?.is_some() {
+        return Ok(None);
+    }
     let a = collect_ancestors_from_head(repo, left)?;
     let b = collect_ancestors_from_head(repo, right)?;
     let best = best_base_set(&a, &b);
@@ -1607,11 +1622,56 @@ pub(crate) fn certify_common_ancestor_from_walks(
 }
 
 /// Certify the merge base / fork point of two heads on the local graph.
+/// Prove a nearby tip-to-tip ancestor relationship without walking older
+/// history. A verified path from one tip to the other makes the older tip
+/// the unique best common ancestor even if other ancestry edges are absent.
+/// Failure to find such a path is not evidence of non-ancestry.
+pub(crate) fn nearby_ancestor_base(
+    repo: &dyn Repository,
+    left: &Hash,
+    right: &Hash,
+) -> Result<Option<Hash>> {
+    for (descendant, ancestor) in [(left, right), (right, left)] {
+        let mut cursor = descendant.clone();
+        let mut seen = HashSet::new();
+        for _ in 0..64 {
+            if !seen.insert(cursor.clone()) {
+                break;
+            }
+            let Some(commit) = repo.get_commit(&cursor)? else {
+                break;
+            };
+            if &cursor == ancestor {
+                return Ok(Some(cursor));
+            }
+            // Preserve the existing conservative incomplete-merge-ancestry
+            // contract. The fast path only covers a simple first-parent
+            // chain; any merge before the target uses the full verifier.
+            if commit.merge_parent_hash.is_some() {
+                break;
+            }
+            let Some(parent) = commit.parent_hash else {
+                break;
+            };
+            cursor = parent;
+        }
+    }
+    Ok(None)
+}
+
+/// Certification is independent of the optional residual-history diagnostic.
 pub(crate) fn certify_common_ancestor(
     repo: &dyn Repository,
     a_head: &Hash,
     b_head: &Hash,
 ) -> Result<(CommonAncestorCertificate, AncestorWalk, AncestorWalk)> {
+    if let Some(base) = nearby_ancestor_base(repo, a_head, b_head)? {
+        return Ok((
+            CommonAncestorCertificate::Certified(base),
+            collect_ancestors_bounded(repo, a_head, Some(64))?,
+            collect_ancestors_bounded(repo, b_head, Some(64))?,
+        ));
+    }
     let a_walk = collect_ancestors_from_head(repo, a_head)?;
     let b_walk = collect_ancestors_from_head(repo, b_head)?;
     Ok((
@@ -1633,6 +1693,14 @@ fn all_missing_edges(a_walk: &AncestorWalk, b_walk: &AncestorWalk) -> Vec<Hash> 
 /// Collect ancestor commit hashes starting from a specific head hash using BFS.
 /// Follows both parent_hash and merge_parent_hash to correctly traverse the DAG.
 fn collect_ancestors_from_head(repo: &dyn Repository, head: &Hash) -> Result<AncestorWalk> {
+    collect_ancestors_bounded(repo, head, None)
+}
+
+fn collect_ancestors_bounded(
+    repo: &dyn Repository,
+    head: &Hash,
+    limit: Option<usize>,
+) -> Result<AncestorWalk> {
     let mut ancestors = Vec::new();
     let mut parents = HashMap::new();
     let mut first_parents = HashMap::new();
@@ -1642,6 +1710,10 @@ fn collect_ancestors_from_head(repo: &dyn Repository, head: &Hash) -> Result<Anc
     queue.push_back(head.clone());
 
     while let Some(hash) = queue.pop_front() {
+        if limit.is_some_and(|limit| visited.len() >= limit) {
+            queue.push_front(hash);
+            break;
+        }
         if !visited.insert(hash.to_string()) {
             continue;
         }
@@ -1666,6 +1738,7 @@ fn collect_ancestors_from_head(repo: &dyn Repository, head: &Hash) -> Result<Anc
         parents,
         first_parents,
         missing_edges,
+        residual_scan_incomplete: !queue.is_empty(),
     })
 }
 
@@ -3697,6 +3770,70 @@ pub(crate) fn next_open_personal_branch_name(repo: &dyn Repository) -> Result<St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ancestor_tip_proof_bounds_irrelevant_history_scans() {
+        use oak_core::{Commit, Repository, SqliteRepository, Tree};
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let mut parent = None;
+        for _ in 0..160 {
+            let commit = Commit::new(
+                "main".into(),
+                parent,
+                None,
+                Tree::empty_hash(),
+                "test".into(),
+                None,
+                vec![],
+            )
+            .unwrap();
+            repo.store_commit(&commit).unwrap();
+            parent = Some(commit.hash);
+        }
+        let target = parent.unwrap();
+        let child = Commit::new(
+            "feature".into(),
+            Some(target.clone()),
+            None,
+            Tree::empty_hash(),
+            "test".into(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        repo.store_commit(&child).unwrap();
+        let (certificate, left, right) =
+            super::certify_common_ancestor(&repo, &child.hash, &target).unwrap();
+        assert_eq!(
+            certificate,
+            super::CommonAncestorCertificate::Certified(target)
+        );
+        assert!(
+            left.ancestors.len() <= 64 && right.ancestors.len() <= 64,
+            "a verified ancestor tip needs no unbounded residual scan"
+        );
+        assert!(!left.residual_scan_complete() && !right.residual_scan_complete());
+        let sibling = Commit::new(
+            "other".into(),
+            child.parent_hash.clone(),
+            None,
+            Tree::empty_hash(),
+            "other".into(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        repo.store_commit(&sibling).unwrap();
+        assert_eq!(
+            super::nearby_ancestor_base(&repo, &child.hash, &sibling.hash).unwrap(),
+            None
+        );
+        let (_, left, right) =
+            super::certify_common_ancestor(&repo, &child.hash, &sibling.hash).unwrap();
+        assert!(left.residual_scan_complete() && right.residual_scan_complete());
+        assert!(left.ancestors.len() > 64 && right.ancestors.len() > 64);
+    }
+
     use super::*;
     use oak_core::FileChange;
     use std::sync::atomic::{AtomicUsize, Ordering};

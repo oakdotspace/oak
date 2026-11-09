@@ -132,6 +132,11 @@ patch. Branch diff/review JSON says what its rows prove with `evidence_kind`
 `basis: "snapshot_absence"` means "absent on the branch", not "the branch
 deleted it". `ancestry_diagnostic` names missing ancestry edges and whether
 they can matter for the merge base (`below_proven_base: true|"unknown"`).
+When a verified straight ancestry path proves one compared tip is the base,
+older ancestry diagnostics are bounded. `residual_scan_complete: false` with
+`truncated: true` means gap counts cover only the inspected sample; it does
+not mean all old history is present. The merge-base proof itself is complete.
+Divergent or uncertain ancestry still requires the full certification walk.
 
 ## Live sync: `oak watch`
 
