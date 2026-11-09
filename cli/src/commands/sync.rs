@@ -452,6 +452,17 @@ fn complete_sync(
         _ => None,
     };
 
+    // Publish refs only after the working tree accepted the planned update.
+    // In particular, an untracked obstruction must not advance HEAD and make
+    // a later pull claim that a failed materialization is already applied.
+    match (worktree, diff) {
+        (_, Some(diff)) => diff.apply(lock, root, repo)?,
+        (SyncWorktree::Reset(manifest), _) => {
+            crate::commands::reset::reset_to_manifest(lock, root, repo, manifest)?
+        }
+        _ => {}
+    }
+
     let author = super::commit::get_author();
 
     // Create sync commit on the CURRENT branch (not the parent). Sync
@@ -471,15 +482,6 @@ fn complete_sync(
         chrono::Utc::now(),
         file_changes,
     )?;
-
-    // Update working directory to synced state
-    match (worktree, diff) {
-        (_, Some(diff)) => diff.apply(lock, root, repo)?,
-        (SyncWorktree::Reset(manifest), _) => {
-            crate::commands::reset::reset_to_manifest(lock, root, repo, manifest)?
-        }
-        _ => {}
-    }
 
     output::success(&format!(
         "Synced branch '{branch_name}' from '{parent_name}'"
@@ -5350,6 +5352,52 @@ mod canonical_main_tests {
     /// ref. When materialization fails (standing in for a crash mid-write),
     /// the branch still points at the old tip — never at a re-parent commit
     /// the worktree did not reach.
+    #[test]
+    fn complete_sync_keeps_head_and_worktree_when_materialization_is_blocked() {
+        let temp = TempDir::new().unwrap();
+        let repo = open_linked_worktree_repo(&temp, "http://127.0.0.1:9");
+        let old_tip = seed_empty_topic_at_old_main(&repo, temp.path());
+        let old_root = repo.get_commit(&old_tip).unwrap().unwrap().manifest_hash;
+        let mut entries = repo.get_manifest(&old_root).unwrap().unwrap().entries;
+        let blob = repo.put_blob(b"new".to_vec()).unwrap();
+        entries.extend([
+            ManifestEntry {
+                path: "a-new".into(),
+                blob_hash: blob.clone(),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "z-obstruction".into(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            },
+        ]);
+        fs::create_dir(temp.path().join("z-obstruction")).unwrap();
+        fs::write(temp.path().join("z-obstruction/scratch"), b"keep").unwrap();
+        let merged = MergedTree::from_entries(&entries).unwrap();
+        let lock = WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+        assert!(complete_sync(
+            &lock,
+            &repo,
+            temp.path(),
+            "topic",
+            "main",
+            Some(old_tip.clone()),
+            Some(old_tip.clone()),
+            &merged,
+            SyncWorktree::Diff(&old_root)
+        )
+        .is_err());
+        assert_eq!(repo.get_head().unwrap(), Some(old_tip.clone()));
+        assert_eq!(repo.get_branch_head("topic").unwrap(), Some(old_tip));
+        assert!(!temp.path().join("a-new").exists());
+        assert_eq!(fs::read(temp.path().join("tracked.txt")).unwrap(), b"old\n");
+        assert_eq!(
+            fs::read(temp.path().join("z-obstruction/scratch")).unwrap(),
+            b"keep"
+        );
+    }
+
     #[test]
     fn complete_reparent_publishes_ref_only_after_materialization() {
         let temp = TempDir::new().unwrap();

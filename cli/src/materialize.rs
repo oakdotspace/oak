@@ -131,6 +131,21 @@ pub fn apply_manifest(
     }
     validate_worktree_paths(target, &matches)?;
 
+    // File/directory transitions must be checked as a whole before writing
+    // any entry. Only tracked blockers may be removed; a late untracked
+    // obstruction must not leave earlier files partially updated.
+    let blockers = directory_transition_blockers(
+        root,
+        repo,
+        target,
+        &matches,
+        opts.missing_blobs,
+        &replaceable_paths,
+    )?;
+    for path in blockers {
+        fs::remove_file(root.join(path))?;
+    }
+
     // Materialize every matching entry, collecting a fresh stat-cache row per
     // regular file. The cache is keyed by path only and shared across every
     // branch in the working dir, so a row left over from another branch's
@@ -579,6 +594,76 @@ impl<'a> ReplaceablePaths<'a> {
         ReplaceablePaths { repo, old }
     }
 
+    fn entry(&self, path: &str) -> Result<Option<ManifestEntry>> {
+        if let Some(entry) = self
+            .old
+            .and_then(|old| old.entries.iter().find(|e| e.path == path))
+        {
+            return Ok(Some(entry.clone()));
+        }
+        let Some(head) = self.repo.get_head()? else {
+            return Ok(None);
+        };
+        let Some(commit) = self.repo.get_commit(&head)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .repo
+            .resolve_path_in_tree(&commit.manifest_hash, path)?
+            .filter(|entry| entry.kind != oak_core::TreeEntryKind::Tree)
+            .map(|entry| ManifestEntry {
+                path: path.into(),
+                blob_hash: entry.hash,
+                mode: entry.mode,
+            }))
+    }
+
+    // Path membership alone cannot authorize removing a tracked obstruction:
+    // its bytes or executable bit may contain unsaved local work.
+    fn unchanged(&self, root: &Path, path: &str) -> Result<bool> {
+        use std::io::Read;
+        let Some(entry) = self.entry(path)? else {
+            return Ok(false);
+        };
+        let Some(blob) = self.repo.get_blob(&entry.blob_hash)? else {
+            return Ok(false);
+        };
+        let path = root.join(path);
+        let md = match fs::symlink_metadata(&path) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if md.file_type().is_symlink() {
+            return Ok(entry.mode == FileMode::Symlink
+                && fs::read_link(&path)?.as_os_str().as_encoded_bytes() == blob.content);
+        }
+        if !md.is_file() || entry.mode == FileMode::Symlink {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if (md.permissions().mode() & 0o111 != 0) != (entry.mode == FileMode::Executable) {
+                return Ok(false);
+            }
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Ok(false);
+        }
+        let mut content = Vec::new();
+        file.read_to_end(&mut content)?;
+        Ok(content == blob.content)
+    }
+
     /// The replaceable paths at or under `dir` (repo-relative).
     fn under(&self, dir: &str) -> Result<HashSet<String>> {
         let prefix = format!("{dir}/");
@@ -609,6 +694,83 @@ impl<'a> ReplaceablePaths<'a> {
         }
         Ok(paths)
     }
+}
+
+fn directory_transition_blockers(
+    root: &Path,
+    repo: &dyn Repository,
+    target: &Manifest,
+    matches: &dyn Fn(&str) -> bool,
+    missing: MissingBlobs,
+    replaceable: &ReplaceablePaths<'_>,
+) -> Result<HashSet<String>> {
+    let mut blockers = HashSet::new();
+    for entry in &target.entries {
+        if !matches(&entry.path)
+            || (matches!(missing, MissingBlobs::Skip) && !repo.has_blob(&entry.blob_hash)?)
+        {
+            continue;
+        }
+        let mut relative = String::new();
+        let components: Vec<_> = entry.path.split('/').collect();
+        let mut parent_missing = false;
+        for component in &components[..components.len() - 1] {
+            if !relative.is_empty() {
+                relative.push('/');
+            }
+            relative.push_str(component);
+            match fs::symlink_metadata(root.join(&relative)) {
+                Ok(md) if md.is_dir() => {}
+                // Never inspect descendants through a link. The write path
+                // replaces the link before creating its real directories.
+                Ok(md) if md.file_type().is_symlink() => {
+                    if !replaceable.unchanged(root, &relative)? {
+                        return Err(OakError::DirtyWorkingTree(format!("refusing to replace modified or untracked path '{relative}' with a directory")));
+                    }
+                    parent_missing = true;
+                    break;
+                }
+                Ok(md) if md.is_file() && replaceable.unchanged(root, &relative)? => {
+                    blockers.insert(relative.clone());
+                    parent_missing = true;
+                    break;
+                }
+                Ok(_) => {
+                    return Err(OakError::DirtyWorkingTree(format!(
+                    "refusing to replace modified or untracked path '{relative}' with a directory"
+                )))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    parent_missing = true;
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if parent_missing {
+            continue;
+        }
+        let path = root.join(&entry.path);
+        match fs::symlink_metadata(&path) {
+            Ok(md) if md.is_dir() && dir_has_entries(&path)? => {
+                let tracked = replaceable.under(&entry.path)?;
+                if !directory_contains_only_replaceable_paths(&path, root, &tracked)? {
+                    return Err(OakError::DirtyWorkingTree(format!(
+                        "refusing to replace non-empty directory '{}' with a tracked file",
+                        path.display()
+                    )));
+                }
+                for tracked_path in &tracked {
+                    if !replaceable.unchanged(root, tracked_path)? {
+                        return Err(OakError::DirtyWorkingTree(format!("refusing to replace directory containing modified tracked path '{tracked_path}'")));
+                    }
+                }
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    Ok(blockers)
 }
 
 fn directory_contains_only_replaceable_paths(
@@ -1028,11 +1190,28 @@ mod tests {
                 blob_hash: blob.clone(),
                 mode: FileMode::Regular,
             }]);
+            let link_blob = repo
+                .put_blob(outside.as_os_str().as_encoded_bytes().to_vec())
+                .unwrap();
             let old = Manifest::new(vec![ManifestEntry {
                 path: "x".into(),
-                blob_hash: blob,
+                blob_hash: link_blob,
                 mode: FileMode::Symlink,
             }]);
+            let old_root = repo.put_manifest(old.entries.clone()).unwrap();
+            let head = repo
+                .put_commit(
+                    "topic".into(),
+                    None,
+                    None,
+                    old_root,
+                    "tester".into(),
+                    None,
+                    chrono::Utc::now(),
+                    vec![],
+                )
+                .unwrap();
+            repo.set_head(&head).unwrap();
             let opts = ApplyOpts {
                 delete: if tracked_delete {
                     DeleteScope::TrackedRemoved { old: &old }
@@ -1299,6 +1478,150 @@ mod tests {
             "unexpected error: {msg}"
         );
         assert!(tracked_path.join("scratch.txt").exists());
+    }
+
+    #[test]
+    fn apply_manifest_handles_tracked_file_to_deep_directory() {
+        for relative in ["p", "a/b"] {
+            for tracked_delete in [false, true] {
+                let temp = TempDir::new().unwrap();
+                let oak_dir = temp.path().join(".oak");
+                fs::create_dir(&oak_dir).unwrap();
+                let lock = WorkdirLock::acquire(&oak_dir).unwrap();
+                let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+                let blob = repo.put_blob(b"old".to_vec()).unwrap();
+                let old = Manifest::new(vec![ManifestEntry {
+                    path: relative.into(),
+                    blob_hash: blob,
+                    mode: FileMode::Regular,
+                }]);
+                let manifest = repo.put_manifest(old.entries.clone()).unwrap();
+                let commit = repo
+                    .put_commit(
+                        "topic".into(),
+                        None,
+                        None,
+                        manifest,
+                        "tester".into(),
+                        None,
+                        chrono::Utc::now(),
+                        vec![],
+                    )
+                    .unwrap();
+                repo.set_head(&commit).unwrap();
+                let old_path = temp.path().join(relative);
+                fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+                fs::write(&old_path, b"old").unwrap();
+                let blob = repo.put_blob(b"new".to_vec()).unwrap();
+                let target = Manifest::new(vec![ManifestEntry {
+                    path: format!("{relative}/deep/file"),
+                    blob_hash: blob,
+                    mode: FileMode::Regular,
+                }]);
+                let opts = ApplyOpts {
+                    delete: if tracked_delete {
+                        DeleteScope::TrackedRemoved { old: &old }
+                    } else {
+                        DeleteScope::Untracked
+                    },
+                    ..ApplyOpts::default()
+                };
+                apply_manifest(&lock, temp.path(), &repo, &target, opts).unwrap();
+                assert_eq!(fs::read(old_path.join("deep/file")).unwrap(), b"new");
+            }
+        }
+    }
+
+    #[test]
+    fn transition_preflight_preserves_dirty_tracked_ancestors_and_descendants() {
+        for directory_to_file in [false, true] {
+            for tracked_delete in [false, true] {
+                let temp = TempDir::new().unwrap();
+                let root = temp.path().join("work");
+                fs::create_dir(&root).unwrap();
+                let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+                let lock = WorkdirLock::acquire(temp.path()).unwrap();
+                let old_path = if directory_to_file { "z/child" } else { "z" };
+                let target_path = if directory_to_file { "z" } else { "z/child" };
+                let blob = repo.put_blob(b"tracked".to_vec()).unwrap();
+                let old = Manifest::new(vec![ManifestEntry {
+                    path: old_path.into(),
+                    blob_hash: blob.clone(),
+                    mode: FileMode::Regular,
+                }]);
+                let manifest = repo.put_manifest(old.entries.clone()).unwrap();
+                let head = repo
+                    .put_commit(
+                        "topic".into(),
+                        None,
+                        None,
+                        manifest,
+                        "tester".into(),
+                        None,
+                        chrono::Utc::now(),
+                        vec![],
+                    )
+                    .unwrap();
+                repo.set_head(&head).unwrap();
+                fs::create_dir_all(root.join(old_path).parent().unwrap()).unwrap();
+                fs::write(root.join(old_path), b"unsaved local edits").unwrap();
+                fs::write(root.join("a"), b"before").unwrap();
+                let target = Manifest::new(vec![
+                    ManifestEntry {
+                        path: "a".into(),
+                        blob_hash: blob.clone(),
+                        mode: FileMode::Regular,
+                    },
+                    ManifestEntry {
+                        path: target_path.into(),
+                        blob_hash: blob,
+                        mode: FileMode::Regular,
+                    },
+                ]);
+                let opts = ApplyOpts {
+                    delete: if tracked_delete {
+                        DeleteScope::TrackedRemoved { old: &old }
+                    } else {
+                        DeleteScope::Untracked
+                    },
+                    ..ApplyOpts::default()
+                };
+                assert!(apply_manifest(&lock, &root, &repo, &target, opts).is_err());
+                assert_eq!(
+                    fs::read(root.join(old_path)).unwrap(),
+                    b"unsaved local edits"
+                );
+                assert_eq!(fs::read(root.join("a")).unwrap(), b"before");
+                assert_eq!(repo.get_head().unwrap(), Some(head));
+            }
+        }
+    }
+
+    #[test]
+    fn transition_preflight_preserves_earlier_files_and_untracked_blockers() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a"), b"before").unwrap();
+        fs::write(root.join("z"), b"untracked").unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let lock = WorkdirLock::acquire(temp.path()).unwrap();
+        let blob = repo.put_blob(b"after".to_vec()).unwrap();
+        let target = Manifest::new(vec![
+            ManifestEntry {
+                path: "a".into(),
+                blob_hash: blob.clone(),
+                mode: FileMode::Regular,
+            },
+            ManifestEntry {
+                path: "z/child".into(),
+                blob_hash: blob,
+                mode: FileMode::Regular,
+            },
+        ]);
+        assert!(apply_manifest(&lock, &root, &repo, &target, ApplyOpts::default()).is_err());
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"before");
+        assert_eq!(fs::read(root.join("z")).unwrap(), b"untracked");
     }
 
     #[test]
