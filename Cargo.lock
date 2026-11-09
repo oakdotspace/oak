@@ -2864,6 +2864,7 @@ dependencies = [
  "fastcdc",
  "gix",
  "ignore",
+ "libc",
  "rayon",
  "rusqlite",
  "serde",

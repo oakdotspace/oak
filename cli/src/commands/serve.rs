@@ -949,6 +949,13 @@ impl ServeError {
 
 impl IntoResponse for ServeError {
     fn into_response(self) -> Response {
+        if self.status == StatusCode::INSUFFICIENT_STORAGE {
+            return (
+                self.status,
+                Json(serde_json::json!({"error": self.message, "code": "disk_full"})),
+            )
+                .into_response();
+        }
         match self.conflict_paths {
             Some(conflict_paths) => (
                 self.status,
@@ -971,6 +978,11 @@ impl IntoResponse for ServeError {
 
 impl From<OakError> for ServeError {
     fn from(e: OakError) -> Self {
+        if matches!(&e, OakError::DiskFull { .. })
+            || matches!(&e, OakError::Io(error) if error.kind() == std::io::ErrorKind::StorageFull)
+        {
+            return ServeError::new(StatusCode::INSUFFICIENT_STORAGE, e.to_string());
+        }
         ServeError::internal(e.to_string())
     }
 }
@@ -9905,5 +9917,33 @@ mod tests {
         assert_eq!(broken["head_affected"], true);
         assert_eq!(broken["findings"][0]["code"], "missing_blob");
         assert_eq!(broken["findings"][0]["affected"][0]["path"], "lost.bin");
+    }
+}
+
+#[cfg(test)]
+mod storage_diagnostic_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exhausted_storage_returns_507_and_typed_json() {
+        let response = ServeError::from(OakError::DiskFull {
+            path: "repo.oakdb".into(),
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["code"], "disk_full");
+        assert!(value["error"].as_str().unwrap().contains("repo.oakdb"));
+        let io = ServeError::from(OakError::Io(std::io::Error::from(
+            std::io::ErrorKind::StorageFull,
+        )));
+        assert_eq!(io.status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(
+            ServeError::from(OakError::Database("schema mismatch".into())).status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

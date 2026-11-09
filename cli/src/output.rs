@@ -801,6 +801,10 @@ impl JsonErrorEnvelope {
                     None,
                 )
             }
+            oak_core::OakError::DiskFull { .. } => ("disk_full", Vec::new(), None, None),
+            oak_core::OakError::Io(error) if error.kind() == std::io::ErrorKind::StorageFull => {
+                ("disk_full", Vec::new(), None, None)
+            }
             oak_core::OakError::InvalidArgument(_) | oak_core::OakError::InvalidPath(_) => {
                 ("invalid_argument", Vec::new(), None, None)
             }

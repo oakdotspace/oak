@@ -50,7 +50,10 @@ default = ["local-repo"]
 # on-disk backends (local SQLite + read-only git). Enabled by default — this is
 # what the `oak` CLI uses. Depend with `default-features = false` to get only
 # the data model + hashing (no rusqlite/gix), which is what the Oak server does.
-local-repo = ["dep:rusqlite", "dep:gix", "dep:zstd", "dep:rayon", "dep:sha2"]
+local-repo = ["dep:rusqlite", "dep:gix", "dep:zstd", "dep:rayon", "dep:sha2", "dep:libc"]
 
 [dev-dependencies]
 tempfile = "3.27"
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }

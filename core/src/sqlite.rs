@@ -883,6 +883,59 @@ fn validate_capture_base_in_connection(
     Ok(())
 }
 
+/// SQLite can report CANTOPEN when a full filesystem prevents WAL/SHM
+/// creation. Consult free space only after that specific failure; permissions
+/// and malformed database errors must retain their original diagnosis.
+fn sqlite_open_error(path: &Path, error: rusqlite::Error) -> OakError {
+    if matches!(&error, rusqlite::Error::SqliteFailure(code, _) if code.code == rusqlite::ErrorCode::DiskFull)
+    {
+        return OakError::DiskFull {
+            path: path.display().to_string(),
+        };
+    }
+    diagnose_open_storage_error(path, OakError::Database(error.to_string()))
+}
+
+fn diagnose_open_storage_error(path: &Path, error: OakError) -> OakError {
+    let OakError::Database(message) = &error else {
+        return error;
+    };
+    let sqlite_full = message == "database or disk is full";
+    let may_be_full = message.starts_with("unable to open database file")
+        || message.starts_with("disk I/O error");
+    if sqlite_full || (may_be_full && filesystem_is_full(path)) {
+        OakError::DiskFull {
+            path: path.display().to_string(),
+        }
+    } else {
+        error
+    }
+}
+
+#[cfg(unix)]
+fn filesystem_is_full(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(existing) = path.ancestors().find(|p| p.exists()) else {
+        return false;
+    };
+    let Ok(path) = std::ffi::CString::new(existing.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: path is NUL terminated and stats points to writable storage.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: statvfs initialized stats on success.
+    let stats = unsafe { stats.assume_init() };
+    stats.f_bavail == 0
+}
+
+#[cfg(not(unix))]
+fn filesystem_is_full(_path: &Path) -> bool {
+    false
+}
+
 impl SqliteRepository {
     /// Run `f` inside one read transaction when the connection isn't already
     /// in one. In WAL mode every autocommit statement takes and releases the
@@ -976,20 +1029,23 @@ impl SqliteRepository {
 
     /// Open or create a SQLite repository at the given path
     pub fn open(db_path: &Path) -> Result<Self> {
-        let conn = Connection::open(db_path).map_err(|e| OakError::Database(e.to_string()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        harden_db_file_permissions(db_path);
+        (|| -> Result<Self> {
+            let conn = Connection::open(db_path).map_err(|e| sqlite_open_error(db_path, e))?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| sqlite_open_error(db_path, e))?;
+            harden_db_file_permissions(db_path);
 
-        // Enable WAL mode for concurrent multi-process access
-        conn.execute_batch("PRAGMA journal_mode=WAL;")
-            .map_err(|e| OakError::Database(e.to_string()))?;
+            // Enable WAL mode for concurrent multi-process access
+            conn.execute_batch("PRAGMA journal_mode=WAL;")
+                .map_err(|e| sqlite_open_error(db_path, e))?;
 
-        run_migrations(&conn)?;
+            run_migrations(&conn)?;
 
-        Ok(SqliteRepository {
-            conn: Mutex::new(conn),
-        })
+            Ok(SqliteRepository {
+                conn: Mutex::new(conn),
+            })
+        })()
+        .map_err(|error| diagnose_open_storage_error(db_path, error))
     }
 
     /// Open or create a SQLite repository at the given path with foreign-key
@@ -1003,16 +1059,19 @@ impl SqliteRepository {
     /// per-mount store — relaxing FK enforcement is safe there because
     /// nothing else points at it.
     pub fn open_relaxed(db_path: &Path) -> Result<Self> {
-        let conn = Connection::open(db_path).map_err(|e| OakError::Database(e.to_string()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        harden_db_file_permissions(db_path);
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF;")
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        run_migrations(&conn)?;
-        Ok(SqliteRepository {
-            conn: Mutex::new(conn),
-        })
+        (|| -> Result<Self> {
+            let conn = Connection::open(db_path).map_err(|e| sqlite_open_error(db_path, e))?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| sqlite_open_error(db_path, e))?;
+            harden_db_file_permissions(db_path);
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF;")
+                .map_err(|e| sqlite_open_error(db_path, e))?;
+            run_migrations(&conn)?;
+            Ok(SqliteRepository {
+                conn: Mutex::new(conn),
+            })
+        })()
+        .map_err(|error| diagnose_open_storage_error(db_path, error))
     }
 
     pub fn database_path(&self) -> Result<PathBuf> {
@@ -7396,5 +7455,29 @@ mod tests {
             .load_serve_mapping_proof_header("active-upload")
             .unwrap()
             .is_some());
+    }
+}
+
+#[cfg(test)]
+mod storage_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_full_becomes_typed_path_diagnostic() {
+        let sqlite = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        );
+        let error = sqlite_open_error(Path::new("repo/.oak/oak.db"), sqlite);
+        assert!(matches!(error, OakError::DiskFull { path } if path == "repo/.oak/oak.db"));
+    }
+
+    #[test]
+    fn missing_database_parent_is_not_misreported_as_full() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("missing/oak.db");
+        let error = SqliteRepository::open(&path).err().unwrap();
+        assert!(matches!(error, OakError::Database(_)), "{error}");
+        assert!(!path.exists());
     }
 }

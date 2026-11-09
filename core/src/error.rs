@@ -55,6 +55,9 @@ impl std::fmt::Display for CommitPhaseError {
 
 #[derive(Error, Debug)]
 pub enum OakError {
+    #[error("Disk full at '{path}': no free storage is available for the repository database or its journal")]
+    DiskFull { path: String },
+
     #[error(
         "Repository not found. Run 'oak init' to create a repository here, or 'oak clone <repo>' to clone an existing one."
     )]
