@@ -24,7 +24,11 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-async fn merge_with_refresh(json: bool, fail_raw: bool) -> (tempfile::TempDir, Output, String) {
+async fn merge_with_refresh(
+    json: bool,
+    fail_raw: bool,
+    wait: bool,
+) -> (tempfile::TempDir, Output, String) {
     let temp = tempfile::TempDir::new().unwrap();
     assert!(oak(temp.path(), &["init", "."]).status.success());
     std::fs::write(temp.path().join("tracked.txt"), "before\n").unwrap();
@@ -80,13 +84,28 @@ async fn merge_with_refresh(json: bool, fail_raw: bool) -> (tempfile::TempDir, O
         .await;
     let receipt = serde_json::json!({"message":"merged remotely", "commit_hash":merged_head,
         "manifest_hash":tree.hash.to_string(), "parent_hash":old.to_string(), "merge_parent_hash":old.to_string()});
+    if wait {
+        Mock::given(method("GET"))
+            .and(path("/api/qa/repo/ci/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id":42,"event":"push","commit_hash":old.to_string(),"status":"completed","conclusion":"success"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let gate_checked = AtomicBool::new(false);
     Mock::given(method("POST"))
         .and(path(format!("/api/qa/repo/branches/{branch}/merge")))
         .respond_with(move |_: &wiremock::Request| {
+            if wait && !gate_checked.swap(true, Ordering::SeqCst) {
+                return ResponseTemplate::new(412)
+                    .set_body_json(serde_json::json!({"error":"CI pending"}));
+            }
             landed.store(true, Ordering::SeqCst);
             ResponseTemplate::new(200).set_body_json(&receipt)
         })
-        .expect(1)
+        .expect(if wait { 2 } else { 1 })
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -116,7 +135,11 @@ async fn merge_with_refresh(json: bool, fail_raw: bool) -> (tempfile::TempDir, O
     let output = tokio::task::spawn_blocking(move || {
         oak(
             &dir,
-            if json {
+            if json && wait {
+                &["merge", "--wait=1", "--json"]
+            } else if wait {
+                &["merge", "--wait=1"]
+            } else if json {
                 &["merge", "--json"]
             } else {
                 &["merge"]
@@ -130,7 +153,7 @@ async fn merge_with_refresh(json: bool, fail_raw: bool) -> (tempfile::TempDir, O
 
 #[tokio::test]
 async fn merge_json_refresh_materializes_files_without_stdout_narration() {
-    let (temp, output, merged_head) = merge_with_refresh(true, false).await;
+    let (temp, output, merged_head) = merge_with_refresh(true, false, false).await;
     assert!(
         output.status.success(),
         "{}",
@@ -161,7 +184,7 @@ async fn merge_json_refresh_materializes_files_without_stdout_narration() {
 
 #[tokio::test]
 async fn merge_human_refresh_preserves_stdout_progress() {
-    let (temp, output, _) = merge_with_refresh(false, false).await;
+    let (temp, output, _) = merge_with_refresh(false, false, false).await;
     assert!(
         output.status.success(),
         "{}",
@@ -178,7 +201,7 @@ async fn merge_human_refresh_preserves_stdout_progress() {
 
 #[tokio::test]
 async fn merge_json_refresh_failure_preserves_server_success_and_json_framing() {
-    let (temp, output, merged_head) = merge_with_refresh(true, true).await;
+    let (temp, output, merged_head) = merge_with_refresh(true, true, false).await;
     assert!(
         output.status.success(),
         "{}",
@@ -194,4 +217,34 @@ async fn merge_json_refresh_failure_preserves_server_success_and_json_framing() 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Updating 'main'"));
     assert!(stderr.contains("Couldn't refresh main locally (merge succeeded on server)"));
+}
+
+#[tokio::test]
+async fn merge_json_wait_keeps_ci_success_off_stdout() {
+    let (_temp, output, merged_head) = merge_with_refresh(true, false, true).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be one JSON document: {e}; {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(receipt["merged"], true);
+    assert_eq!(receipt["commit_hash"], merged_head);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CI passed"));
+}
+
+#[tokio::test]
+async fn merge_human_wait_keeps_ci_success_visible() {
+    let (_temp, output, _) = merge_with_refresh(false, false, true).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("CI passed"));
 }

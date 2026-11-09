@@ -2632,7 +2632,7 @@ async fn wait_for_ci_gate_with_interval(
             }
             Ok(Some(run)) => match run.gate_state() {
                 CiGateState::Success => {
-                    output::success(&format!(
+                    output::info(&format!(
                         "CI passed for {branch_name}@{short} (run #{}) — merging.",
                         run.id
                     ));
