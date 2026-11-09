@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::access::RepoTarget;
-use super::findings::bounded_body;
+use super::branch_target::bounded_body;
 use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;

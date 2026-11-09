@@ -44,7 +44,6 @@ mod diff_evidence;
 mod diff_patch_fidelity;
 mod feedback_links;
 mod file_inspect;
-mod findings;
 mod finish_description_sync;
 mod git_backend;
 mod help_surface;

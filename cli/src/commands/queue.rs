@@ -7,7 +7,7 @@
 //! queue requires it, `oak merge` onto `main` is refused with
 //! `merge_queue_required`.
 //!
-//! Targets resolve like `oak findings`: the checkout's remote, repo and
+//! Targets resolve via `branch_target`: the checkout's remote, repo and
 //! current branch, or `--repo OWNER/NAME --branch NAME` from anywhere.
 
 use std::path::Path;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use oak_core::{OakError, Result};
 use serde_json::{json, Value};
 
-use super::findings::{bounded_body, shell_word, Target, TargetArgs};
+use super::branch_target::{bounded_body, shell_word, Target, TargetArgs};
 use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;

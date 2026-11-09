@@ -34,7 +34,7 @@
 //! transfer between owner namespaces, and `/api/orgs`, which lists owner
 //! directories so the interactive first `oak push` can pick one. Hosted-only
 //! surfaces stay absent: there is no CI (runs list is always empty and merges
-//! are never gated), no web UI, no feedback, sites, findings, users, or path
+//! are never gated), no web UI, no feedback, sites, users, or path
 //! permissions. See `docs/self-hosting.md`.
 
 #[path = "serve_tags.rs"]

@@ -2748,17 +2748,12 @@ pub(crate) async fn merge_to_main_via_server(
         if resp.status() != reqwest::StatusCode::PRECONDITION_FAILED {
             break resp;
         }
-        // A 412 is a gate refusal, not an ambiguous mutation outcome. The
-        // review-findings gate types its refusal (`code: findings_open`);
-        // waiting for CI never clears it, so say what does. Only the typed
-        // code and count are read — never render the remote body: proxies
-        // and custom servers may include private diagnostics in it.
+        // A 412 is a gate refusal, not an ambiguous mutation outcome. Only
+        // typed codes are read — never render the remote body: proxies and
+        // custom servers may include private diagnostics in it.
         let body = crate::http::bounded_publication_body(resp)
             .await
             .unwrap_or_default();
-        if let Some(open) = findings_gate_refusal(&body) {
-            return Err(OakError::Server(findings_gate_message(branch_name, open)));
-        }
         if let Some(refused) = super::approve::merge_refusal(branch_name, &body) {
             return Err(refused);
         }
@@ -3261,39 +3256,6 @@ async fn recover_already_closed_branch(
         })?;
     }
     Ok(())
-}
-
-/// The open-finding count from a 412 typed `findings_open` by the server's
-/// review-findings gate, or `None` for any other 412 (the CI gate, a proxy).
-/// Only the code and the integer are read; no remote text is kept.
-fn findings_gate_refusal(body: &[u8]) -> Option<i64> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    if value.get("code").and_then(serde_json::Value::as_str) != Some("findings_open") {
-        return None;
-    }
-    Some(
-        value
-            .get("open_findings")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0)
-            .max(0),
-    )
-}
-
-fn findings_gate_message(branch_name: &str, open: i64) -> String {
-    let count = if open > 0 {
-        format!(
-            "{open} open important review finding{}",
-            if open == 1 { "" } else { "s" }
-        )
-    } else {
-        "open important review findings".to_string()
-    };
-    format!(
-        "Merge refused: branch '{branch_name}' has {count}. Waiting for CI won't clear this — fix \
-         each one (a later review round marks it fixed) or resolve it with a reason. See them with \
-         `oak findings list --branch {branch_name} --state open`."
-    )
 }
 
 /// Render a server-side squash-merge conflict (HTTP 409) with its bounded
@@ -4069,76 +4031,6 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn merge_wait_does_not_poll_ci_for_a_findings_refusal() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let oak_dir = temp.path().join(".oak");
-        std::fs::create_dir_all(&oak_dir).unwrap();
-        let repo = oak_core::SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
-        let manifest = repo.put_manifest(Vec::new()).unwrap();
-        let feature = oak_core::Commit::new(
-            "feature".to_string(),
-            None,
-            None,
-            manifest,
-            "tester".to_string(),
-            None,
-            Vec::new(),
-        )
-        .unwrap();
-        repo.store_branch(&oak_core::Branch::new(
-            "feature".to_string(),
-            None,
-            Some("main".to_string()),
-        ))
-        .unwrap();
-        repo.store_commit(&feature).unwrap();
-        repo.set_branch_head("feature", &feature.hash).unwrap();
-        repo.set_current_branch("feature").unwrap();
-
-        let server = MockServer::start().await;
-        repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
-            .unwrap();
-        repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
-        repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
-        Mock::given(method("GET"))
-            .and(path("/api/oak/oak/ci/runs"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(0)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/branches/feature/merge"))
-            .respond_with(ResponseTemplate::new(412).set_body_json(serde_json::json!({
-                "error": "private remote text",
-                "code": "findings_open",
-                "retryable": false,
-                "open_findings": 3,
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir).unwrap();
-        let error = merge_to_main_via_server(
-            &lock,
-            &repo,
-            temp.path(),
-            "feature",
-            Some(std::time::Duration::from_secs(30)),
-            false,
-            false,
-        )
-        .await
-        .expect_err("a findings refusal is not something waiting fixes");
-        let message = error.to_string();
-        assert!(
-            message.contains("3 open important review findings"),
-            "{message}"
-        );
-        assert!(!message.contains("private remote text"), "{message}");
-    }
-
     #[test]
     fn a_refused_force_says_why_without_quoting_the_server() {
         let body = |policy: &str| {
@@ -4190,25 +4082,6 @@ mod tests {
         ] {
             assert!(super::super::approve::merge_refusal("feature", body).is_none());
         }
-    }
-
-    #[test]
-    fn findings_gate_412_is_told_apart_from_the_ci_gate() {
-        let typed = br#"{"error":"remote text","code":"findings_open","open_findings":2,"retryable":false}"#;
-        assert_eq!(findings_gate_refusal(typed), Some(2));
-        // The CI gate's plain 412, a proxy page, and an empty body are not it.
-        assert_eq!(findings_gate_refusal(br#"{"error":"CI is running"}"#), None);
-        assert_eq!(findings_gate_refusal(b"<html>412</html>"), None);
-        assert_eq!(findings_gate_refusal(b""), None);
-
-        let message = findings_gate_message("feature", 2);
-        assert!(message.contains("2 open important review findings"));
-        assert!(message.contains("oak findings list --branch feature --state open"));
-        assert!(
-            !message.contains("remote text"),
-            "remote text must not be echoed"
-        );
-        assert!(findings_gate_message("feature", 1).contains("1 open important review finding."));
     }
 
     #[test]

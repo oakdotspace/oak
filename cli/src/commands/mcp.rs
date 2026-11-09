@@ -385,26 +385,6 @@ const TOOLS: &[Tool] = &[
         },
     },
     Tool {
-        name: "oak_findings_list",
-        description: "Review findings on a branch, blocking ones first.",
-        params: &[
-            param("branch", "string", "Branch (default: the current branch)"),
-            param(
-                "state",
-                "string",
-                "Only this state: open, fixed or resolved",
-            ),
-        ],
-        write: false,
-        ok_codes: JSON_OK,
-        shape: None,
-        build: |args| {
-            Ok(Invocation::new(&["findings", "list", "--json"])
-                .option("--branch", string(args, "branch")?)
-                .option("--state", string(args, "state")?))
-        },
-    },
-    Tool {
         name: "oak_queue_status",
         description: "The merge queue: queued entries, trains under test, recent results.",
         params: &[param("branch", "string", "Branch to highlight")],
@@ -774,7 +754,6 @@ mod tests {
             let error = build("oak_branch_review", json!({ "branch": branch })).unwrap_err();
             assert!(error.contains("branch"), "{error}");
         }
-        assert!(build("oak_findings_list", json!({ "state": "--repo=x" })).is_err());
         assert!(build("oak_log", json!({ "branch": "--all" })).is_err());
     }
 

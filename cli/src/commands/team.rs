@@ -11,7 +11,7 @@ use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::findings::bounded_body;
+use super::branch_target::bounded_body;
 use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;

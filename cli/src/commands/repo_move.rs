@@ -22,7 +22,7 @@ use oak_core::{Commit, FileMode, Hash, Manifest, OakError, Repository, Result, S
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::findings::{bounded_body, Target, TargetArgs};
+use super::branch_target::{bounded_body, Target, TargetArgs};
 use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;

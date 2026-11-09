@@ -45,7 +45,7 @@ oak clone http://oak.internal:8080/acme/app
   Active heartbeat, and uses only local `oak config` settings.
 - **No web UI.** Review links that `push`/`finish` print point at pages
   `oak serve` doesn't have.
-- **No findings, feedback, sites, path permissions, webhooks, or git
+- **No feedback, sites, path permissions, webhooks, or git
   smart-HTTP.** Use `oak export` to produce a git repository.
 
 ## Operations

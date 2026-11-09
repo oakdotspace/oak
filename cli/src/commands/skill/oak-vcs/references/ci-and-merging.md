@@ -44,24 +44,8 @@ oak queue remove                  # take it back out
 Pushing a queued branch is fine: it is re-tested at the new head, keeping its
 place. Ejection reasons: `ci_failed` (read it with `oak ci logs`, fix, push,
 re-queue), `conflict` (`oak pull`, resolve, push, re-queue), `merge_refused`
-(findings, access). Queueing is landing: the same agent norm as `oak merge`
+(access, approvals). Queueing is landing: the same agent norm as `oak merge`
 applies.
-
-## Review findings
-
-Servers that enforce review findings also refuse a merge (HTTP 412, code
-`findings_open`) while the branch has an open `important` finding. `oak merge`
-says so and does not wait: `--wait` and `--force` never clear it.
-
-```bash
-oak findings list --state open --json   # what blocks the merge, with locations
-```
-
-Fix each finding and push; the next review round reports it fixed. If a
-finding is wrong or intentional, resolve it with a reason instead
-(`oak findings resolve fd-12 --reason wrong --note "..."`) — but only when you
-are sure, and never for `security` or `approach` findings, which a person
-resolves on the branch page.
 
 **Agent norm: don't merge your own branch unless the user explicitly asked
 you to land it.** `oak push` / `oak finish` make work reviewable; `oak merge`

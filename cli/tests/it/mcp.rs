@@ -83,7 +83,7 @@ fn a_client_can_handshake_and_read_the_repo() {
     assert_eq!(replies.len(), 4, "{replies:?}");
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "oak");
-    assert!(replies[1]["result"]["tools"].as_array().unwrap().len() >= 12);
+    assert!(replies[1]["result"]["tools"].as_array().unwrap().len() >= 11);
 
     assert_eq!(replies[2]["result"]["isError"], false, "{:?}", replies[2]);
     let status: Value = serde_json::from_str(text(&replies[2])).unwrap();

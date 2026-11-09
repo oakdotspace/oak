@@ -7,7 +7,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Create or get a repo](#create-or-get-a-repo): init, clone
 - [Working tree](#working-tree): status, diff, commit, restore, reset, change capture/export
 - [Branches & tasks](#branches--tasks): branch, start, switch, stacked branches, desc, finish, close, split
-- [Review & merge](#review--merge): merge, findings (approvals: [Teams](#approvals))
+- [Review & merge](#review--merge): merge (approvals: [Teams](#approvals))
 - [History & inspection](#history--inspection): log, hash, info, agent state, file/tree/refs inspect
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch, watch, config
@@ -375,8 +375,8 @@ segment conflicts and **nothing is written**. Preview with `--dry-run`.
 
 ## Review & merge
 
-Findings, ownership-boundary approvals ([Approvals](#approvals)) and CI gate
-the merge; see [ci-and-merging.md](ci-and-merging.md).
+Ownership-boundary approvals ([Approvals](#approvals)) and CI gate the
+merge; see [ci-and-merging.md](ci-and-merging.md).
 
 ### oak merge [BRANCH]
 Squash-merge into `main`, server-side, CI-gated. A stacked branch is refused:
@@ -384,22 +384,6 @@ land the bottom of its stack first (see [Stacked branches](#stacked-branches)),
 or fold it into its parent locally with `--into-parent`. See
 [ci-and-merging.md](ci-and-merging.md) for the gate, `--wait`, `--force`,
 `--dry-run --json`, and `--continue`/`--abort`.
-
-### oak findings list|post|resolve|reopen [--json]
-Review findings a reviewer posted on a branch. On servers that enforce them,
-an open `important` finding blocks the merge (see
-[ci-and-merging.md](ci-and-merging.md#review-findings)). Defaults to the current
-branch; `--repo OWNER/NAME --branch NAME [--remote URL]` works without a checkout.
-
-```bash
-oak findings list --state open --json           # blocking findings first
-oak findings post --file round.json --json      # one review round; --expected-head defaults to the branch head
-oak findings resolve fd-12 --reason wrong --note "lock is held by the caller" --expected-revision 1
-oak findings reopen fd-12
-```
-
-`--reason` is `intentional`, `wrong`, or `not_worth_it`. `security` and
-`approach` findings can only be resolved by a person on the branch page.
 
 ## History & inspection
 

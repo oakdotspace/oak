@@ -7,7 +7,7 @@
 //! refuses the credentials an agent normally holds (`oak login` tokens,
 //! unscoped keys, service accounts), and this command says what to do instead.
 //!
-//! Targets resolve like `oak findings`: the checkout's remote, repo and
+//! Targets resolve like `oak queue` (`branch_target`): the checkout's remote, repo and
 //! branch, or `--repo OWNER/NAME --branch NAME` from anywhere. From a checkout
 //! the approval names the head this checkout has, so a branch that moved since
 //! is refused rather than approved unseen.
@@ -18,7 +18,7 @@ use std::time::Duration;
 use oak_core::{MissingApproval, OakError, Result};
 use serde_json::{json, Value};
 
-use super::findings::{bounded_body, Target, TargetArgs};
+use super::branch_target::{bounded_body, Target, TargetArgs};
 use crate::output;
 
 /// The approvals response schema this CLI reads (version 2: boundaries).
@@ -82,7 +82,7 @@ pub fn parse_missing(value: &Value) -> Vec<MissingApproval> {
 }
 
 /// The `oak merge` refusal for a 409 (a 412 from an older server) typed
-/// `approvals_required`, or `None` for any other (CI, findings, a proxy).
+/// `approvals_required`, or `None` for any other (CI, a proxy).
 /// Waiting never clears this one.
 pub fn merge_refusal(branch: &str, body: &[u8]) -> Option<OakError> {
     let value: Value = serde_json::from_slice(body).ok()?;
