@@ -135,11 +135,24 @@ pub(crate) fn merge_roots(
     parent_root: &Hash,
     branch_name: &str,
     parent_name: &str,
+    heads: (Option<&Hash>, Option<&Hash>),
 ) -> Result<TreeMerge> {
     let mut fetch = |hash: &Hash| fetch_tree(repo, hash, branch_name, parent_name);
-    let outcome = oak_core::three_way_merge_trees(base_root, branch_root, parent_root, &mut fetch)?;
-    let resolution =
+    let mut outcome =
+        oak_core::three_way_merge_trees(base_root, branch_root, parent_root, &mut fetch)?;
+    let ambiguous = super::merge::ambiguous_merge_base_conflicts(repo, heads.0, heads.1)?;
+    outcome
+        .conflicts
+        .retain(|c| !ambiguous.iter().any(|a| a.path == c.path));
+    let mut resolution =
         resolve_tree_conflicts(repo, base_root, outcome.conflicts, branch_name, parent_name)?;
+    for conflict in ambiguous {
+        resolution.conflict_paths.push(conflict.path);
+        if let Some(entry) = conflict.branch_entry.or(conflict.parent_entry) {
+            resolution.entries.push(entry);
+        }
+    }
+    resolution.conflict_paths.sort();
     let created = outcome.trees;
     let edited = {
         let index = pending(&created);

@@ -5331,7 +5331,16 @@ fn merge_preview_from_evidence(
         ));
     };
 
-    let base_manifest = if let Some(content) = content {
+    let mut base_blobs = HashMap::new();
+    let virtual_base = crate::commands::merge::virtual_merge_base(
+        repo,
+        branch_head.as_ref(),
+        Some(parent_head_hash),
+    )?;
+    let base_manifest = if let Some(base) = virtual_base {
+        base_blobs = base.blobs;
+        base.manifest
+    } else if let Some(content) = content {
         content.base().clone()
     } else {
         match crate::commands::merge::resolve_merge_base_from_heads(
@@ -5346,6 +5355,10 @@ fn merge_preview_from_evidence(
                 crate::commands::merge::MergeBaseResolution::CommonAncestor(base_manifest)
                 | crate::commands::merge::MergeBaseResolution::DeclaredRoot(base_manifest),
             ) => base_manifest,
+            Ok(crate::commands::merge::MergeBaseResolution::Virtual(base)) => {
+                base_blobs = base.blobs;
+                base.manifest
+            }
             Ok(crate::commands::merge::MergeBaseResolution::Unavailable(reason)) => {
                 caveats.push(merge_base_unavailable_caveat(parent_name, &reason));
                 return Ok(unavailable_merge_preview(
@@ -5379,17 +5392,34 @@ fn merge_preview_from_evidence(
         }
         Err(err) => return Err(err),
     };
-    let outcome = crate::commands::merge_tree::merge_manifests(
+    let mut outcome = crate::commands::merge_tree::merge_manifests(
         repo,
         &HashMap::new(),
         &base_manifest,
         &branch_manifest,
         &parent_manifest,
     );
+    let ambiguous = crate::commands::merge::ambiguous_merge_base_conflicts(
+        repo,
+        branch_head.as_ref(),
+        Some(parent_head_hash),
+    )?;
+    outcome
+        .clean_entries
+        .retain(|e| !ambiguous.iter().any(|c| c.path == e.path));
+    outcome
+        .conflicts
+        .retain(|c| !ambiguous.iter().any(|a| a.path == c.path));
     let target_risk =
-        target_risk_from_manifest_conflicts(repo, &base_manifest, &outcome.conflicts)?;
-    let prediction =
-        predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, parent_name)?;
+        target_risk_from_manifest_conflicts(repo, &base_blobs, &base_manifest, &outcome.conflicts)?;
+    let mut prediction = predict_conflicts_with(
+        &base_manifest,
+        outcome.conflicts,
+        branch,
+        parent_name,
+        |hash| overlay_bytes(repo, &base_blobs, hash),
+    )?;
+    add_ambiguous_predictions(&mut prediction, ambiguous);
     // The predicted merged tree is the manifest-level clean entries plus the
     // modify/modify files whose *content* merged cleanly. Without the latter,
     // a file edited on both sides in disjoint regions is absent from the
@@ -6336,9 +6366,14 @@ fn predict_merge_against(
         against,
         Some(against_head),
     )?;
+    let mut base_blobs = HashMap::new();
     let base_manifest = match resolution {
         crate::commands::merge::MergeBaseResolution::CommonAncestor(base_manifest)
         | crate::commands::merge::MergeBaseResolution::DeclaredRoot(base_manifest) => base_manifest,
+        crate::commands::merge::MergeBaseResolution::Virtual(base) => {
+            base_blobs = base.blobs;
+            base.manifest
+        }
         crate::commands::merge::MergeBaseResolution::Unavailable(reason) => {
             return Ok(PredictedMergeAgainst {
                 available: false,
@@ -6366,14 +6401,29 @@ fn predict_merge_against(
         }
         Err(err) => return Err(err),
     };
-    let outcome = crate::commands::merge_tree::merge_manifests(
+    let mut outcome = crate::commands::merge_tree::merge_manifests(
         repo,
         &HashMap::new(),
         &base_manifest,
         branch_manifest,
         &against_manifest,
     );
-    let prediction = predict_conflicts(repo, &base_manifest, outcome.conflicts, branch, against)?;
+    let ambiguous = crate::commands::merge::ambiguous_merge_base_conflicts(
+        repo,
+        branch_head,
+        Some(against_head),
+    )?;
+    outcome
+        .clean_entries
+        .retain(|e| !ambiguous.iter().any(|c| c.path == e.path));
+    outcome
+        .conflicts
+        .retain(|c| !ambiguous.iter().any(|a| a.path == c.path));
+    let mut prediction =
+        predict_conflicts_with(&base_manifest, outcome.conflicts, branch, against, |hash| {
+            overlay_bytes(repo, &base_blobs, hash)
+        })?;
+    add_ambiguous_predictions(&mut prediction, ambiguous);
     let mut conflict_paths: Vec<String> = prediction
         .conflict_files
         .iter()
@@ -7166,16 +7216,19 @@ struct MergePrediction {
     merged_blobs: HashMap<Hash, Vec<u8>>,
 }
 
-fn predict_conflicts(
-    repo: &dyn Repository,
-    base_manifest: &Manifest,
-    conflicts: Vec<MergeConflict>,
-    branch_name: &str,
-    parent_name: &str,
-) -> Result<MergePrediction> {
-    predict_conflicts_with(base_manifest, conflicts, branch_name, parent_name, |hash| {
-        bytes_for_hash(repo, Some(hash))
-    })
+fn add_ambiguous_predictions(prediction: &mut MergePrediction, conflicts: Vec<MergeConflict>) {
+    for conflict in conflicts {
+        prediction.conflict_files.push(ConflictFileJson {
+            path: conflict.path,
+            conflict_type: "ambiguous_merge_base",
+        });
+        if let Some(entry) = conflict.branch_entry.or(conflict.parent_entry) {
+            prediction.resolved_entries.push(entry);
+        }
+    }
+    prediction
+        .conflict_files
+        .sort_by(|a, b| a.path.cmp(&b.path));
 }
 
 fn predict_conflicts_with(
@@ -7264,13 +7317,25 @@ fn predict_conflicts_with(
     })
 }
 
+fn overlay_bytes(
+    repo: &dyn Repository,
+    blobs: &HashMap<Hash, Vec<u8>>,
+    hash: &Hash,
+) -> Result<Option<Vec<u8>>> {
+    match blobs.get(hash) {
+        Some(bytes) => Ok(Some(bytes.clone())),
+        None => bytes_for_hash(repo, Some(hash)),
+    }
+}
+
 fn target_risk_from_manifest_conflicts(
     repo: &dyn Repository,
+    blobs: &HashMap<Hash, Vec<u8>>,
     base_manifest: &Manifest,
     conflicts: &[MergeConflict],
 ) -> Result<TargetRisk> {
     for conflict in conflicts {
-        match conflict_reverts_target(repo, base_manifest, conflict)? {
+        match conflict_reverts_target(repo, blobs, base_manifest, conflict)? {
             Some(true) => return Ok(TargetRisk::RevertsTargetExact),
             Some(false) => {}
             None => return Ok(TargetRisk::Unknown),
@@ -7281,6 +7346,7 @@ fn target_risk_from_manifest_conflicts(
 
 fn conflict_reverts_target(
     repo: &dyn Repository,
+    blobs: &HashMap<Hash, Vec<u8>>,
     base_manifest: &Manifest,
     conflict: &MergeConflict,
 ) -> Result<Option<bool>> {
@@ -7306,10 +7372,10 @@ fn conflict_reverts_target(
                 return Ok(Some(false));
             }
 
-            let Some(branch_bytes) = bytes_for_hash(repo, Some(&branch_entry.blob_hash))? else {
+            let Some(branch_bytes) = overlay_bytes(repo, blobs, &branch_entry.blob_hash)? else {
                 return Ok(None);
             };
-            let Some(parent_bytes) = bytes_for_hash(repo, Some(&parent_entry.blob_hash))? else {
+            let Some(parent_bytes) = overlay_bytes(repo, blobs, &parent_entry.blob_hash)? else {
                 return Ok(None);
             };
 
@@ -7321,7 +7387,7 @@ fn conflict_reverts_target(
             };
 
             let base_text = match base_entry {
-                Some(entry) => match bytes_for_hash(repo, Some(&entry.blob_hash))? {
+                Some(entry) => match overlay_bytes(repo, blobs, &entry.blob_hash)? {
                     Some(bytes) => match String::from_utf8(bytes) {
                         Ok(text) => text,
                         Err(_) => return Ok(None),

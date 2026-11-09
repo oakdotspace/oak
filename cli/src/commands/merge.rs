@@ -294,6 +294,7 @@ async fn run_once(
         &parent_root,
         &branch_name,
         &parent_name,
+        (Some(&branch_head), parent_head.as_ref()),
     )?;
     let total_conflicts = merge.conflict_count();
     refuse_conflicts_outside_cone(
@@ -729,6 +730,17 @@ pub(crate) fn find_lca_root_with_parent(
     branch_b: &str,
     branch_b_head: Option<&Hash>,
 ) -> Result<Hash> {
+    let left = repo.get_branch_head(branch_a)?;
+    let right = match branch_b_head {
+        Some(head) => Some(head.clone()),
+        None => repo.get_branch_head(branch_b)?,
+    };
+    if let Some(base) = virtual_merge_base(repo, left.as_ref(), right.as_ref())? {
+        for bytes in base.blobs.into_values() {
+            repo.put_blob(bytes)?;
+        }
+        return repo.put_manifest(base.manifest.entries);
+    }
     match resolve_merge_base_identity(repo, branch_a, branch_b, branch_b_head)? {
         MergeBaseIdentity::Commit(hash) => {
             let commit = repo.get_commit(&hash)?.ok_or_else(|| {
@@ -755,15 +767,34 @@ pub(crate) fn find_lca_manifest_for_lazy_cache(
     branch_b: &str,
     branch_b_head: Option<&Hash>,
 ) -> Result<Manifest> {
+    let left = repo.get_branch_head(branch_a)?;
+    let right = match branch_b_head {
+        Some(head) => Some(head.clone()),
+        None => repo.get_branch_head(branch_b)?,
+    };
+    if let (Some(left), Some(right)) = (&left, &right) {
+        let a = collect_ancestors_from_head(repo, left)?;
+        let b = collect_ancestors_from_head(repo, right)?;
+        if best_base_set(&a, &b).len() > 1 {
+            // The lazy planner cannot carry a synthesized blob overlay or
+            // unresolved virtual-base conflicts. Never silently fall back to
+            // one arbitrary base. A normal clone uses the shared overlay.
+            return Err(OakError::InvalidArgument(
+                "criss-cross merge requires a combined base; pull this branch in a regular clone, then refresh the mount".into(),
+            ));
+        }
+    }
     match resolve_merge_base_impl(repo, branch_a, branch_b, branch_b_head, false)? {
         MergeBaseResolution::CommonAncestor(manifest)
         | MergeBaseResolution::DeclaredRoot(manifest) => Ok(manifest),
+        MergeBaseResolution::Virtual(base) => Ok(base.manifest),
         MergeBaseResolution::Unavailable(reason) => Err(reason.to_error(branch_a, branch_b)),
     }
 }
 
 pub(crate) enum MergeBaseResolution {
     CommonAncestor(Manifest),
+    Virtual(VirtualMergeBase),
     DeclaredRoot(Manifest),
     Unavailable(MergeBaseUnavailable),
 }
@@ -874,6 +905,9 @@ fn resolve_merge_base_impl_from_heads(
     branch_b_head: Option<&Hash>,
     require_blobs: bool,
 ) -> Result<MergeBaseResolution> {
+    if let Some(base) = virtual_merge_base(repo, branch_a_head, branch_b_head)? {
+        return Ok(MergeBaseResolution::Virtual(base));
+    }
     let hash = match resolve_merge_base_identity_from_heads(
         repo,
         branch_a,
@@ -1189,6 +1223,267 @@ pub(crate) enum CommonAncestorCertificate {
     },
     /// No common ancestor is visible locally.
     NoCommonAncestor,
+}
+
+/// A recursive merge base is display/merge data, never a commit. Synthesized
+/// bytes stay in memory for prediction; mutating callers may store their
+/// content-addressed blobs and tree without inventing history.
+pub(crate) struct VirtualMergeBase {
+    pub manifest: Manifest,
+    pub blobs: HashMap<Hash, Vec<u8>>,
+    pub conflicts: HashSet<String>,
+}
+
+fn base_manifest(repo: &dyn Repository, head: &Hash) -> Result<Manifest> {
+    let commit = repo.get_commit(head)?.ok_or_else(|| {
+        incomplete_ancestry_error("merge bases", "ancestor", std::slice::from_ref(head))
+    })?;
+    repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
+        incomplete_manifest_error("merge bases", "ancestor", &[commit.manifest_hash])
+    })
+}
+
+fn union_ancestors(repo: &dyn Repository, heads: &[Hash]) -> Result<AncestorWalk> {
+    let mut out = AncestorWalk::default();
+    let mut seen = HashSet::new();
+    for head in heads {
+        let walk = collect_ancestors_from_head(repo, head)?;
+        out.ancestors.extend(
+            walk.ancestors
+                .into_iter()
+                .filter(|h| seen.insert(h.clone())),
+        );
+        out.parents.extend(walk.parents);
+        out.first_parents.extend(walk.first_parents);
+        out.missing_edges.extend(walk.missing_edges);
+    }
+    Ok(out)
+}
+
+fn best_base_set(a: &AncestorWalk, b: &AncestorWalk) -> Vec<Hash> {
+    let b_set: HashSet<&Hash> = b.ancestors.iter().collect();
+    let common: HashSet<&Hash> = a.ancestors.iter().filter(|h| b_set.contains(h)).collect();
+    let dominated: HashSet<&Hash> = common
+        .iter()
+        .flat_map(|h| a.parents.get(h.as_str()).into_iter().flatten())
+        .filter(|h| common.contains(h))
+        .collect();
+    let mut best: Vec<Hash> = common
+        .iter()
+        .filter(|h| !dominated.contains(**h))
+        .map(|h| (*h).clone())
+        .collect();
+    best.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    best
+}
+
+pub(crate) fn virtual_merge_base(
+    repo: &dyn Repository,
+    left: Option<&Hash>,
+    right: Option<&Hash>,
+) -> Result<Option<VirtualMergeBase>> {
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(None);
+    };
+    let a = collect_ancestors_from_head(repo, left)?;
+    let b = collect_ancestors_from_head(repo, right)?;
+    let best = best_base_set(&a, &b);
+    if best.len() < 2 {
+        return Ok(None);
+    }
+    if !a.missing_edges.is_empty() || !b.missing_edges.is_empty() {
+        return Err(incomplete_ancestry_error(
+            "criss-cross branch",
+            "parent",
+            &all_missing_edges(&a, &b),
+        ));
+    }
+    combine_base_set(repo, &best, 0).map(Some)
+}
+
+fn base_for_groups(
+    repo: &dyn Repository,
+    left: &[Hash],
+    right: &[Hash],
+    depth: usize,
+) -> Result<VirtualMergeBase> {
+    let a = union_ancestors(repo, left)?;
+    let b = union_ancestors(repo, right)?;
+    if !a.missing_edges.is_empty() || !b.missing_edges.is_empty() {
+        return Err(incomplete_ancestry_error(
+            "criss-cross bases",
+            "ancestor",
+            &all_missing_edges(&a, &b),
+        ));
+    }
+    combine_base_set(repo, &best_base_set(&a, &b), depth)
+}
+
+fn combine_base_set(
+    repo: &dyn Repository,
+    heads: &[Hash],
+    depth: usize,
+) -> Result<VirtualMergeBase> {
+    if depth > 64 {
+        return Err(OakError::InvalidArgument(
+            "criss-cross merge-base recursion exceeds 64 levels".into(),
+        ));
+    }
+    let Some(first) = heads.first() else {
+        return Ok(VirtualMergeBase {
+            manifest: Manifest::empty(),
+            blobs: HashMap::new(),
+            conflicts: HashSet::new(),
+        });
+    };
+    let mut merged = VirtualMergeBase {
+        manifest: base_manifest(repo, first)?,
+        blobs: HashMap::new(),
+        conflicts: HashSet::new(),
+    };
+    for (i, head) in heads.iter().enumerate().skip(1) {
+        // An in-memory merge of the first i bases has those commits as its
+        // parents. Its ancestry is their union, not whichever base came first.
+        let ancestor = base_for_groups(repo, &heads[..i], std::slice::from_ref(head), depth + 1)?;
+        let next = VirtualMergeBase {
+            manifest: base_manifest(repo, head)?,
+            blobs: HashMap::new(),
+            conflicts: HashSet::new(),
+        };
+        merged = merge_virtual_bases(repo, ancestor, merged, next)?;
+    }
+    Ok(merged)
+}
+
+fn same_entry(a: Option<&ManifestEntry>, b: Option<&ManifestEntry>) -> bool {
+    a.map(|e| (&e.blob_hash, e.mode)) == b.map(|e| (&e.blob_hash, e.mode))
+}
+
+fn merge_virtual_bases(
+    repo: &dyn Repository,
+    base: VirtualMergeBase,
+    left: VirtualMergeBase,
+    right: VirtualMergeBase,
+) -> Result<VirtualMergeBase> {
+    let mut blobs = base.blobs;
+    blobs.extend(left.blobs);
+    blobs.extend(right.blobs);
+    let outcome = merge_tree::merge_manifests(
+        repo,
+        &HashMap::new(),
+        &base.manifest,
+        &left.manifest,
+        &right.manifest,
+    );
+    let mut entries = outcome.clean_entries;
+    let mut conflicts = left.conflicts;
+    conflicts.extend(right.conflicts);
+    conflicts.extend(
+        base.conflicts
+            .into_iter()
+            .filter(|p| !same_entry(left.manifest.get(p), right.manifest.get(p))),
+    );
+    for conflict in outcome.conflicts {
+        let mut clean = None;
+        if !conflicts.contains(&conflict.path) {
+            if let (Some(ours), Some(theirs)) = (&conflict.branch_entry, &conflict.parent_entry) {
+                let ancestor = base.manifest.get(&conflict.path);
+                let mode = if ours.mode == theirs.mode {
+                    Some(ours.mode)
+                } else if ancestor.map(|e| e.mode) == Some(ours.mode) {
+                    Some(theirs.mode)
+                } else if ancestor.map(|e| e.mode) == Some(theirs.mode) {
+                    Some(ours.mode)
+                } else {
+                    None
+                };
+                if let Some(mode) = mode.filter(|_| {
+                    [Some(ours), Some(theirs), ancestor]
+                        .into_iter()
+                        .flatten()
+                        .all(|e| e.mode != FileMode::Symlink)
+                }) {
+                    let bytes = |entry: Option<&ManifestEntry>| -> Result<Vec<u8>> {
+                        let Some(entry) = entry else {
+                            return Ok(Vec::new());
+                        };
+                        if let Some(bytes) = blobs.get(&entry.blob_hash) {
+                            return Ok(bytes.clone());
+                        }
+                        repo.get_blob(&entry.blob_hash)?
+                            .map(|b| b.content)
+                            .ok_or_else(|| {
+                                incomplete_blob_error(
+                                    "virtual merge base",
+                                    std::slice::from_ref(&entry.blob_hash),
+                                )
+                            })
+                    };
+                    let (a, b, c) = (bytes(ancestor)?, bytes(Some(ours))?, bytes(Some(theirs))?);
+                    if ![&a, &b, &c].iter().any(|b| oak_core::diff::is_binary(b)) {
+                        if let (Ok(a), Ok(b), Ok(c)) = (
+                            std::str::from_utf8(&a),
+                            std::str::from_utf8(&b),
+                            std::str::from_utf8(&c),
+                        ) {
+                            let merged = create_conflict_content(a, b, c, "base-a", "base-b");
+                            if !merged.conflicted {
+                                let content = merged.content.into_bytes();
+                                let hash = oak_core::hash_bytes(&content);
+                                blobs.insert(hash.clone(), content);
+                                clean = Some(ManifestEntry {
+                                    path: conflict.path.clone(),
+                                    blob_hash: hash,
+                                    mode,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(entry) = clean {
+            entries.push(entry);
+        } else {
+            conflicts.insert(conflict.path);
+            if let Some(entry) = conflict.branch_entry.or(conflict.parent_entry) {
+                entries.push(entry);
+            }
+        }
+    }
+    Ok(VirtualMergeBase {
+        manifest: Manifest::new(entries),
+        blobs,
+        conflicts,
+    })
+}
+
+/// Unresolved virtual-base conflicts require an explicit final resolution;
+/// an identical decision on both final tips is already a resolution.
+pub(crate) fn ambiguous_merge_base_conflicts(
+    repo: &dyn Repository,
+    left: Option<&Hash>,
+    right: Option<&Hash>,
+) -> Result<Vec<MergeConflict>> {
+    let Some(base) = virtual_merge_base(repo, left, right)? else {
+        return Ok(Vec::new());
+    };
+    let ours = base_manifest(repo, left.expect("virtual base has both heads"))?;
+    let theirs = base_manifest(repo, right.expect("virtual base has both heads"))?;
+    let mut paths: Vec<String> = base
+        .conflicts
+        .into_iter()
+        .filter(|p| !same_entry(ours.get(p), theirs.get(p)))
+        .collect();
+    paths.sort();
+    Ok(paths
+        .into_iter()
+        .map(|path| MergeConflict {
+            branch_entry: ours.get(&path).cloned(),
+            parent_entry: theirs.get(&path).cloned(),
+            path,
+        })
+        .collect())
 }
 
 /// Certify the merge base of two local ancestry walks.
@@ -1541,6 +1836,7 @@ fn recompute_merge_state(
         &parent_root,
         branch_name,
         parent_name,
+        (Some(&branch_head), Some(&parent_head)),
     )?;
     merge.merged.store(repo)?;
 
@@ -4079,6 +4375,41 @@ mod tests {
             },
             blob_hash,
         )
+    }
+
+    #[test]
+    fn lazy_cache_refuses_multiple_bases_before_selecting_one() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let root = repo.put_manifest(Vec::new()).unwrap();
+        let commit = |branch: &str, parent: Option<Hash>, merge_parent: Option<Hash>| {
+            let hash = repo
+                .put_commit(
+                    branch.into(),
+                    parent,
+                    merge_parent,
+                    root.clone(),
+                    "tester".into(),
+                    None,
+                    chrono::Utc::now(),
+                    vec![],
+                )
+                .unwrap();
+            repo.set_branch_head(branch, &hash).unwrap();
+            hash
+        };
+        for name in ["left", "right"] {
+            repo.store_branch(&oak_core::Branch::new(name.into(), None, None))
+                .unwrap();
+        }
+        let a = commit("left", None, None);
+        let b = commit("left", Some(a.clone()), None);
+        let c = commit("right", Some(a), None);
+        commit("left", Some(b.clone()), Some(c.clone()));
+        let right = commit("right", Some(c), Some(b));
+        let error =
+            find_lca_manifest_for_lazy_cache(&repo, "left", "right", Some(&right)).unwrap_err();
+        assert!(error.to_string().contains("regular clone"), "{error}");
     }
 
     #[test]

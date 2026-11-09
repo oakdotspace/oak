@@ -984,3 +984,220 @@ async fn sync_binary_conflicts_preserve_branch_bytes_including_nul_utf8() {
         assert_eq!(state["conflict_paths"], serde_json::json!(["data"]));
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn criss_cross_ambiguous_resolutions_conflict_but_identical_resolutions_merge() {
+    for variant in [
+        "delete",
+        "text",
+        "binary",
+        "mode",
+        "symlink",
+        "same",
+        "same-delete",
+    ] {
+        let temp = TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        let a_blob = repo.put_blob(b"base\n".to_vec()).unwrap();
+        let b_blob = repo
+            .put_blob(if variant == "binary" {
+                b"\0changed".to_vec()
+            } else {
+                b"changed\n".to_vec()
+            })
+            .unwrap();
+        let original = vec![entry("file", &a_blob)];
+        let a = commit(&repo, "dev", None, original.clone());
+        let mut b_entries = vec![entry("file", &b_blob)];
+        let mut c_entries = if matches!(variant, "delete" | "same-delete" | "mode") {
+            vec![]
+        } else if matches!(variant, "text" | "binary" | "symlink") {
+            let alternate = repo
+                .put_blob(if variant == "binary" {
+                    b"\0alternate".to_vec()
+                } else {
+                    b"alternate\n".to_vec()
+                })
+                .unwrap();
+            vec![entry("file", &alternate)]
+        } else {
+            original
+        };
+        if variant == "mode" {
+            b_entries[0].blob_hash = a_blob.clone();
+            b_entries[0].mode = FileMode::Executable;
+        }
+        if variant == "symlink" {
+            b_entries[0].mode = FileMode::Symlink;
+            c_entries[0].mode = FileMode::Symlink;
+        }
+        let b = commit(&repo, "dev", Some(&a), b_entries.clone());
+        let c = commit(&repo, "feature", Some(&a), c_entries.clone());
+        let mut ours = if variant == "same" {
+            b_entries.clone()
+        } else {
+            c_entries.clone()
+        };
+        let mut theirs = if variant == "same-delete" {
+            vec![]
+        } else {
+            b_entries
+        };
+        let unrelated = repo.put_blob(b"unrelated\n".to_vec()).unwrap();
+        ours.push(entry("ours", &unrelated));
+        theirs.push(entry("theirs", &unrelated));
+        let make_tip = |name: &str, p: &Hash, mp: &Hash, entries: Vec<ManifestEntry>| {
+            let root = repo.put_manifest(entries).unwrap();
+            let tip = repo
+                .put_commit(
+                    name.into(),
+                    Some(p.clone()),
+                    Some(mp.clone()),
+                    root,
+                    "tester".into(),
+                    None,
+                    chrono::Utc::now(),
+                    vec![],
+                )
+                .unwrap();
+            repo.set_branch_head(name, &tip).unwrap();
+            tip
+        };
+        let tip = make_tip("feature", &b, &c, ours);
+        make_tip("dev", &c, &b, theirs);
+        check_out_feature(temp.path(), &repo);
+        drop(repo);
+        let counts = || {
+            let db = rusqlite::Connection::open(temp.path().join(".oak/oak.db")).unwrap();
+            ["commits", "trees", "blobs"].map(|table| {
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+            })
+        };
+        let before_counts = counts();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(["branch", "review", "feature", "--merge-preview", "--json"])
+            .current_dir(temp.path())
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let review: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            counts(),
+            before_counts,
+            "preview must not persist synthetic base objects"
+        );
+        let conflict = !matches!(variant, "same" | "same-delete");
+        assert_eq!(
+            review["merge_preview"]["clean"], !conflict,
+            "{variant}: {review}"
+        );
+        let result = oak_cli::commands::sync::sync_from_parent(temp.path()).await;
+        let repo = open_repo(temp.path());
+        if conflict {
+            assert!(result.is_err(), "{variant}");
+            assert_eq!(repo.get_head().unwrap(), Some(tip));
+            let state: serde_json::Value =
+                serde_json::from_slice(&fs::read(temp.path().join(".oak/SYNC_STATE")).unwrap())
+                    .unwrap();
+            assert!(state["conflict_paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x == "file"));
+        } else {
+            result.unwrap();
+            assert!(temp.path().join("ours").exists());
+            assert!(temp.path().join("theirs").exists());
+            assert_eq!(temp.path().join("file").exists(), variant == "same");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn criss_cross_clean_base_edits_preserve_either_later_revert() {
+    for revert_first in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        let initial = repo.put_blob(b"first0\nmiddle\nlast0\n".to_vec()).unwrap();
+        let first = repo.put_blob(b"first1\nmiddle\nlast0\n".to_vec()).unwrap();
+        let last = repo.put_blob(b"first0\nmiddle\nlast1\n".to_vec()).unwrap();
+        let both = repo.put_blob(b"first1\nmiddle\nlast1\n".to_vec()).unwrap();
+        let a = commit(&repo, "dev", None, vec![entry("file", &initial)]);
+        let b = commit(&repo, "dev", Some(&a), vec![entry("file", &first)]);
+        let c = commit(&repo, "feature", Some(&a), vec![entry("file", &last)]);
+        let make_merge = |name: &str, p: &Hash, mp: &Hash, entries: Vec<ManifestEntry>| {
+            let root = repo.put_manifest(entries).unwrap();
+            let tip = repo
+                .put_commit(
+                    name.into(),
+                    Some(p.clone()),
+                    Some(mp.clone()),
+                    root,
+                    "tester".into(),
+                    None,
+                    chrono::Utc::now(),
+                    vec![],
+                )
+                .unwrap();
+            repo.set_branch_head(name, &tip).unwrap();
+            tip
+        };
+        make_merge(
+            "feature",
+            &b,
+            &c,
+            vec![entry("file", &both), entry("ours", &initial)],
+        );
+        let merged = make_merge("dev", &c, &b, vec![entry("file", &both)]);
+        let expected = if revert_first { &last } else { &first };
+        commit(&repo, "dev", Some(&merged), vec![entry("file", expected)]);
+        let expected_bytes = repo.get_blob(expected).unwrap().unwrap().content;
+        check_out_feature(temp.path(), &repo);
+        drop(repo);
+        let counts = || {
+            let db = rusqlite::Connection::open(temp.path().join(".oak/oak.db")).unwrap();
+            ["commits", "trees", "blobs"].map(|table| {
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+            })
+        };
+        let before_counts = counts();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(["branch", "review", "feature", "--merge-preview", "--json"])
+            .current_dir(temp.path())
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let review: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(review["merge_preview"]["clean"], true, "{review}");
+        assert_eq!(
+            counts(),
+            before_counts,
+            "virtual base prediction must not write objects"
+        );
+        oak_cli::commands::sync::sync_from_parent(temp.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(temp.path().join("file")).unwrap(),
+            expected_bytes,
+            "revert_first={revert_first}"
+        );
+        assert!(temp.path().join("ours").exists());
+    }
+}

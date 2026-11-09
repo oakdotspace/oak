@@ -258,6 +258,7 @@ pub(crate) async fn sync_from_parent_for_pull(
         &parent_root,
         &branch_name,
         &parent_name,
+        (Some(&branch_head), parent_head.as_ref()),
     )?;
     let conflict_paths = &merge.conflict_paths;
     let binary_conflict_paths = &merge.binary_conflict_paths;
@@ -1191,6 +1192,7 @@ pub(crate) async fn prepare_reparent(
         &seed_root,
         branch_name,
         &seed_commit.branch_name,
+        (Some(&old_tip), Some(&seed)),
     )?;
 
     Ok(ReparentCheck::Ready(Box::new(ReparentPlan {
