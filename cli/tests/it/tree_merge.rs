@@ -140,6 +140,101 @@ fn read(dir: &Path, path: &str) -> String {
     fs::read_to_string(dir.join(path)).unwrap()
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn sync_content_edit_against_file_to_symlink_change_remains_a_conflict() {
+    let temp = TempDir::new().unwrap();
+    let repo = init_repo(temp.path());
+    let file = |content: &str, mode| ManifestEntry {
+        path: "f".into(),
+        blob_hash: repo.put_blob(content.as_bytes().to_vec()).unwrap(),
+        mode,
+    };
+    let base = commit(&repo, "dev", None, vec![file("base", FileMode::Regular)]);
+    let feature = commit(
+        &repo,
+        "feature",
+        Some(&base),
+        vec![file("ours", FileMode::Regular)],
+    );
+    commit(
+        &repo,
+        "dev",
+        Some(&base),
+        vec![file("base", FileMode::Symlink)],
+    );
+    check_out_feature(temp.path(), &repo);
+    drop(repo);
+    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OakError::MergeConflict(1)), "{err}");
+    assert_eq!(
+        open_repo(temp.path()).get_branch_head("feature").unwrap(),
+        Some(feature)
+    );
+    assert!(fs::symlink_metadata(temp.path().join("f"))
+        .unwrap()
+        .is_file());
+    assert_eq!(read(temp.path(), "f"), "ours");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn sync_combines_content_edit_with_parent_executable_bit_change() {
+    use std::os::unix::fs::PermissionsExt;
+    for (old_mode, new_mode) in [
+        (FileMode::Regular, FileMode::Executable),
+        (FileMode::Executable, FileMode::Regular),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        let base_blob = repo.put_blob(b"base\n".to_vec()).unwrap();
+        let edited_blob = repo.put_blob(b"branch edit\n".to_vec()).unwrap();
+        let file = |blob_hash: Hash, mode| ManifestEntry {
+            path: "script.sh".into(),
+            blob_hash,
+            mode,
+        };
+        let base = commit(&repo, "dev", None, vec![file(base_blob.clone(), old_mode)]);
+        let feature = commit(
+            &repo,
+            "feature",
+            Some(&base),
+            vec![file(edited_blob.clone(), old_mode)],
+        );
+        let parent = commit(&repo, "dev", Some(&base), vec![file(base_blob, new_mode)]);
+        check_out_feature(temp.path(), &repo);
+        drop(repo);
+        oak_cli::commands::sync::sync_from_parent(temp.path())
+            .await
+            .unwrap();
+        let repo = open_repo(temp.path());
+        let head = repo.get_branch_head("feature").unwrap().unwrap();
+        assert_ne!(head, feature, "mode-only parent edit must create the merge");
+        let merged = repo.get_commit(&head).unwrap().unwrap();
+        assert_eq!(merged.merge_parent_hash, Some(parent));
+        let manifest = repo.get_manifest(&merged.manifest_hash).unwrap().unwrap();
+        let actual = manifest.get("script.sh").unwrap();
+        assert_eq!(actual.mode, new_mode);
+        assert_eq!(actual.blob_hash, edited_blob);
+        assert_eq!(read(temp.path(), "script.sh"), "branch edit\n");
+        let expected = if new_mode == FileMode::Executable {
+            0o755
+        } else {
+            0o644
+        };
+        assert_eq!(
+            fs::metadata(temp.path().join("script.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            expected
+        );
+    }
+}
+
 /// A one-sided parent change merges and lands on disk without reading the
 /// directories neither side touched: their trees and blobs can be missing
 /// locally. The working tree moves by the diff, so an untracked file

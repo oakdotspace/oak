@@ -422,7 +422,29 @@ pub(crate) fn resolve_conflicts_with_markers(
                 // content — there's no base to diff against, so feed an
                 // empty string and let diffy treat the whole file as the
                 // conflict.
-                let base_text = match base_entry(&path)? {
+                let base = base_entry(&path)?;
+                // Content and mode are independent three-way values. A
+                // branch content edit must not discard the parent's chmod.
+                // A symlink is a different object type, not a permission bit.
+                let regular = |mode| {
+                    matches!(
+                        mode,
+                        oak_core::FileMode::Regular | oak_core::FileMode::Executable
+                    )
+                };
+                let chmod_only = regular(be.mode)
+                    && regular(pe.mode)
+                    && base.as_ref().is_some_and(|e| regular(e.mode));
+                let mode = if be.mode == pe.mode {
+                    Some(be.mode)
+                } else if chmod_only && base.as_ref().is_some_and(|e| e.mode == be.mode) {
+                    Some(pe.mode)
+                } else if chmod_only && base.as_ref().is_some_and(|e| e.mode == pe.mode) {
+                    Some(be.mode)
+                } else {
+                    None
+                };
+                let base_text = match base {
                     Some(entry) => {
                         let blob = conflict_blob(repo, &path, &entry.blob_hash)?;
                         String::from_utf8(blob.content).unwrap_or_default()
@@ -448,9 +470,9 @@ pub(crate) fn resolve_conflicts_with_markers(
                         entries.push(ManifestEntry {
                             path: path.clone(),
                             blob_hash,
-                            mode: be.mode,
+                            mode: mode.unwrap_or(be.mode),
                         });
-                        if merged.conflicted {
+                        if merged.conflicted || mode.is_none() {
                             conflict_paths.push(path);
                         }
                     }
