@@ -713,7 +713,14 @@ fn scan_relative_path(path: &Path, strict: bool) -> Result<String> {
     if strict {
         return capture_path_string(path);
     }
-    // Ordinary commands retain their established lossy-path behavior.
+    // On Unix a backslash is a literal filename byte. Normalizing it would
+    // commit a different path (or alias another file) while reporting success.
+    #[cfg(unix)]
+    if path.as_os_str().as_encoded_bytes().contains(&b'\\') {
+        return Err(OakError::InvalidPath(format!(
+            "Oak cannot represent the literal backslash in path {path:?}; rename the path before committing it"
+        )));
+    }
     Ok(path.to_string_lossy().replace('\\', "/"))
 }
 

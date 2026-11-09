@@ -3964,6 +3964,25 @@ fn test_commit_rejects_tab_in_filename() {
     assert!(msg.contains("tab"), "error should say why: {msg}");
 }
 
+#[cfg(unix)]
+#[test]
+fn test_commit_rejects_literal_backslash_before_path_normalization() {
+    for name in ["back\\slash", "trailing\\", "dir\\name/file"] {
+        let temp = TempDir::new().unwrap();
+        init_repo(temp.path());
+        let path = temp.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "literal filename").unwrap();
+
+        let err = oak_cli::commands::commit::run(temp.path()).unwrap_err();
+        assert!(matches!(err, oak_core::OakError::InvalidPath(_)), "{err}");
+        assert!(err.to_string().contains("backslash"), "{err}");
+        let repo = open_repo(temp.path());
+        assert!(repo.get_branch_head(DEFAULT_BRANCH).unwrap().is_none());
+        assert_eq!(fs::read_to_string(path).unwrap(), "literal filename");
+    }
+}
+
 #[test]
 fn test_commit_rejects_newline_in_directory_name() {
     // A hostile *directory* name corrupts every path beneath it; the scan

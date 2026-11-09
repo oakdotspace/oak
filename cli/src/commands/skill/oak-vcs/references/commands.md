@@ -365,6 +365,11 @@ itself, but a running `oak watch` pushes each new commit within seconds.
 - `--no-verify` — skip pre-/post-commit hooks
 - `--json --quiet` — machine-readable, no human text
 
+Oak's canonical tree paths cannot represent literal backslashes in Unix
+filenames. Working-tree scans reject those paths with `InvalidPath` (exit 2)
+before committing; rename the file or directory first. Windows directory
+separators still normalize to `/`. Ignored paths are not scanned.
+
 ### oak restore [PATHS] [-s COMMIT] [-f]
 Restore files to HEAD (or `--source` commit) state. `-f` skips confirmation.
 
