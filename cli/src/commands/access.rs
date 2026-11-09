@@ -135,7 +135,7 @@ impl RepoTarget {
         format!("{}/{}", self.owner, self.repo)
     }
 
-    fn url(&self, tail: &str) -> String {
+    pub(crate) fn url(&self, tail: &str) -> String {
         format!(
             "{}/api/{}/{}/{tail}",
             self.remote,
@@ -145,7 +145,19 @@ impl RepoTarget {
     }
 
     fn get(&self, url: String, timeout: Duration) -> reqwest::RequestBuilder {
-        let req = crate::http::api_client().get(url).timeout(timeout);
+        self.request(reqwest::Method::GET, url, timeout)
+    }
+
+    /// A request to `url` carrying the caller's credentials.
+    pub(crate) fn request(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        timeout: Duration,
+    ) -> reqwest::RequestBuilder {
+        let req = crate::http::api_client()
+            .request(method, url)
+            .timeout(timeout);
         match &self.token {
             Some(token) => req.header("authorization", format!("Bearer {token}")),
             None => req,

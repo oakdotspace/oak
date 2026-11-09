@@ -2548,6 +2548,11 @@ pub(crate) async fn pull_async_with_stats(
         "known_loss_protocol={}",
         super::known_loss::KNOWN_LOSS_PROTOCOL
     ));
+    // Accept retention-expired history (older servers ignore the parameter).
+    params.push(format!(
+        "retention_protocol={}",
+        oak_core::protocol::RETENTION_PROTOCOL
+    ));
     // Ask for the tag/release snapshot. Older servers ignore the parameter
     // and omit `tags`, which leaves the local tag cache untouched.
     params.push(format!("tags={}", oak_core::protocol::RELEASE_PROTOCOL_V1));

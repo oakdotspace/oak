@@ -3420,6 +3420,75 @@ fn switch_to_known_lost_version_removes_stale_tracked_bytes() {
 }
 
 #[test]
+fn restore_from_a_known_lost_version_says_so_instead_of_claiming_success() {
+    // `oak restore PATH --source OLD` where OLD's version of PATH expired on
+    // the server (retention) or was declared lost: the file on disk holds
+    // other bytes, so this must not report "already at source state".
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+    let lost_hash = hash_bytes(b"expired build v1");
+    let old_manifest = Manifest::new(vec![oak_core::ManifestEntry {
+        path: "build/app.bin".to_string(),
+        blob_hash: lost_hash.clone(),
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&old_manifest).unwrap();
+    let old = Commit::new(
+        DEFAULT_BRANCH.to_string(),
+        None,
+        None,
+        old_manifest.hash,
+        "tester".to_string(),
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    repo.store_commit(&old).unwrap();
+    let current_blob = repo.put_blob(b"build v4".to_vec()).unwrap();
+    let current_manifest = Manifest::new(vec![oak_core::ManifestEntry {
+        path: "build/app.bin".to_string(),
+        blob_hash: current_blob,
+        mode: FileMode::Regular,
+    }]);
+    repo.store_manifest(&current_manifest).unwrap();
+    let current = Commit::new(
+        DEFAULT_BRANCH.to_string(),
+        Some(old.hash.clone()),
+        None,
+        current_manifest.hash,
+        "tester".to_string(),
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    repo.store_commit(&current).unwrap();
+    repo.set_branch_head(DEFAULT_BRANCH, &current.hash).unwrap();
+    repo.set_head(&current.hash).unwrap();
+    repo.set_metadata(MetadataKey::KnownLostBlobs, lost_hash.as_str())
+        .unwrap();
+    write_file(temp.path(), "build/app.bin", "build v4");
+
+    let error = oak_cli::commands::restore::run(
+        temp.path(),
+        &[std::path::PathBuf::from("build/app.bin")],
+        Some(old.hash.as_str()),
+        true,
+    )
+    .expect_err("restoring a version the server no longer stores must not succeed silently");
+    assert!(
+        error.to_string().contains("no longer stored on the server"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("build/app.bin"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("build/app.bin")).unwrap(),
+        "build v4",
+        "the current bytes stay"
+    );
+}
+
+#[test]
 fn test_switch_detach_flag() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());

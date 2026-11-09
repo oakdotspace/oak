@@ -650,6 +650,28 @@ enum Commands {
         json: bool,
     },
 
+    /// Keep only the newest versions of files under a directory. Older
+    /// versions keep their commits and history, but the server stops serving
+    /// their content and reclaims the storage. Content a branch head, a
+    /// release, or a file outside the rule still uses is always kept. Rules
+    /// live on the server; changing one needs an organization owner or admin.
+    Retention {
+        #[command(subcommand)]
+        action: Option<RetentionCommands>,
+
+        /// The repository as OWNER/NAME, instead of this checkout's.
+        #[arg(long, value_name = "OWNER/NAME", global = true)]
+        repo: Option<String>,
+
+        /// Remote server URL (with --repo).
+        #[arg(short, long, global = true)]
+        remote: Option<String>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+
     /// List a repo's ownership boundaries: each directory with its owner
     /// team, whether a change there needs that team's approval (`required`,
     /// `advisory` or `off`), and who may read and write it. Boundaries live on
@@ -3280,6 +3302,27 @@ impl SiteCommands {
 }
 
 #[derive(Subcommand)]
+enum RetentionCommands {
+    /// List the rules and what they have expired (the default).
+    List,
+    /// Create or change the rule for a directory (`/` or `""` for the
+    /// whole repo). The deepest matching rule wins.
+    Set {
+        /// The directory.
+        path: String,
+        /// How many versions of each file keep their content (at least 1).
+        #[arg(long, value_name = "N")]
+        keep: i64,
+    },
+    /// Remove the rule for a directory. Versions it expired come back
+    /// unless their storage has been reclaimed.
+    Remove {
+        /// The directory.
+        path: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum SparseCommands {
     /// Show the active cone (default when no subcommand is given).
     #[command(alias = "show")]
@@ -3446,6 +3489,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Release { action } => action.target().json,
         Commands::Site { action } => action.target().json,
         Commands::Access { json, .. }
+        | Commands::Retention { json, .. }
         | Commands::Owners { json, .. }
         | Commands::Team { json, .. }
         | Commands::Approve { json, .. } => *json,
@@ -3571,6 +3615,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         Commands::Release { action } if action.target().json => true,
         Commands::Site { action } if action.target().json => true,
         Commands::Access { json: true, .. }
+        | Commands::Retention { json: true, .. }
         | Commands::Owners { json: true, .. }
         | Commands::Team { json: true, .. }
         | Commands::Approve { json: true, .. }
@@ -5571,6 +5616,25 @@ fn main() {
                 return commands::view::run(&cwd, &rt, action, json);
             }
             commands::sparse::run(&cwd, action)
+        })(),
+
+        Commands::Retention {
+            action,
+            repo,
+            remote,
+            json,
+        } => (|| {
+            let target =
+                commands::access::RepoTarget::resolve(&cwd, repo.as_deref(), remote.as_deref())?;
+            match action.unwrap_or(RetentionCommands::List) {
+                RetentionCommands::List => rt.block_on(commands::retention::list(target, json)),
+                RetentionCommands::Set { path, keep } => {
+                    rt.block_on(commands::retention::set(target, &path, keep, json))
+                }
+                RetentionCommands::Remove { path } => {
+                    rt.block_on(commands::retention::remove(target, &path, json))
+                }
+            }
         })(),
 
         Commands::Access { repo, remote, json } => (|| {

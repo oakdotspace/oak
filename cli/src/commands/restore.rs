@@ -104,7 +104,15 @@ pub fn run(
             continue;
         }
         if scope.is_withheld(&entry.path) {
-            if !root.join(&entry.path).exists() {
+            // Report it whenever restore would have changed it: the file is
+            // missing, or (restoring from another commit) it holds other
+            // content than the source version, which can't be fetched. A
+            // silent skip there claimed "already at source state".
+            let on_disk = root.join(&entry.path);
+            let differs = source.is_some()
+                && on_disk.is_file()
+                && repo.hash_blob_content(&fs::read(&on_disk)?) != entry.blob_hash;
+            if !on_disk.exists() || differs {
                 withheld_skipped.push(entry.path.clone());
             }
             continue;

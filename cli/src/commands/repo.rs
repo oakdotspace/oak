@@ -821,14 +821,18 @@ fn validate_pull_missing_content(
     preflight: &std::collections::HashSet<String>,
     declared: &[oak_core::protocol::MissingContentData],
 ) -> Result<Vec<String>> {
-    let hashes = parse_pull_missing_content(declared)?;
-    if &hashes != preflight {
+    let (operator, retention) = split_pull_missing_content(declared)?;
+    // Operator-adjudicated loss is bound into the preflight snapshot and has
+    // to match it exactly. Retention-expired versions are policy the server
+    // reports at pull time, and the selected head never needs them
+    // (`validate_known_loss_absent_from_selected_head` checks).
+    if &operator != preflight {
         return Err(OakError::Server(
             "pull missing_content did not exactly match the snapshot-bound integrity preflight; retry clone"
                 .to_string(),
         ));
     }
-    let mut ordered: Vec<String> = hashes.into_iter().collect();
+    let mut ordered: Vec<String> = operator.into_iter().chain(retention).collect();
     ordered.sort();
     Ok(ordered)
 }
@@ -909,22 +913,46 @@ fn validate_pinned_pull_selection(
     Ok(Some((selected.name.clone(), head)))
 }
 
+/// Every hash a pull declared missing, whatever the reason.
 pub(super) fn parse_pull_missing_content(
     declared: &[oak_core::protocol::MissingContentData],
 ) -> Result<std::collections::HashSet<String>> {
-    let mut hashes = std::collections::HashSet::with_capacity(declared.len());
+    let (operator, retention) = split_pull_missing_content(declared)?;
+    Ok(operator.into_iter().chain(retention).collect())
+}
+
+/// A pull's missing content as `(operator-adjudicated, retention-expired)`.
+/// Any other reason, kind or a duplicate fails the pull.
+pub(super) fn split_pull_missing_content(
+    declared: &[oak_core::protocol::MissingContentData],
+) -> Result<(
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+)> {
+    let mut seen = std::collections::HashSet::with_capacity(declared.len());
+    let mut operator = std::collections::HashSet::new();
+    let mut retention = std::collections::HashSet::new();
     for item in declared {
+        let bucket = match item.reason_code.as_str() {
+            oak_core::protocol::OPERATOR_LOSS_REASON => &mut operator,
+            oak_core::protocol::RETENTION_EXPIRED_REASON => &mut retention,
+            _ => {
+                return Err(OakError::Server(
+                    "pull returned an invalid or duplicate missing_content item".to_string(),
+                ))
+            }
+        };
         if item.kind != "blob"
-            || item.reason_code != super::known_loss::OPERATOR_LOSS_REASON
             || oak_core::Hash::from_hex(&item.hash).is_err()
-            || !hashes.insert(item.hash.clone())
+            || !seen.insert(item.hash.clone())
         {
             return Err(OakError::Server(
-                "pull returned an invalid or duplicate report_v1 missing_content item".to_string(),
+                "pull returned an invalid or duplicate missing_content item".to_string(),
             ));
         }
+        bucket.insert(item.hash.clone());
     }
-    Ok(hashes)
+    Ok((operator, retention))
 }
 
 async fn request_clone_pull(
@@ -975,6 +1003,9 @@ async fn request_clone_pull(
             super::integrity::SPARSE_MATERIALIZATION_PROTOCOL,
         )]);
     }
+    // Retention-expired history is reported, not refused; older servers
+    // ignore the parameter.
+    req = req.query(&[("retention_protocol", oak_core::protocol::RETENTION_PROTOCOL)]);
     // Tag/release metadata only (never asset bytes); older servers ignore it.
     req = req.query(&[("tags", oak_core::protocol::RELEASE_PROTOCOL_V1)]);
     req.send()
@@ -1329,11 +1360,12 @@ async fn get_single_repo(
         .as_ref()
         .map(|(_, head)| head)
         .or(response_head.as_ref());
+    let declared_missing: std::collections::HashSet<String> = known_lost.iter().cloned().collect();
     super::pull::validate_known_loss_absent_from_selected_head(
         &repo,
         &pull_resp,
         content_head,
-        &preflight.known_lost_blob_hashes,
+        &declared_missing,
     )
     .inspect_err(|_| cleanup())?;
     super::known_loss::record_known_lost_blobs(&repo, &known_lost).inspect_err(|_| cleanup())?;
@@ -2283,5 +2315,50 @@ mod tests {
         }];
         assert!(validate_pull_missing_content(&expected, &unknown).is_err());
         assert!(validate_pull_missing_content(&expected, &[]).is_err());
+    }
+
+    #[test]
+    fn retention_expired_content_rides_alongside_the_preflight_disposition() {
+        let lost = "ab".repeat(32);
+        let expired = "cd".repeat(32);
+        let item = |hash: &str, reason: &str| MissingContentData {
+            kind: "blob".to_string(),
+            hash: hash.to_string(),
+            reason_code: reason.to_string(),
+        };
+        let expected = std::collections::HashSet::from([lost.clone()]);
+        let declared = vec![
+            item(&lost, "operator_adjudicated_loss"),
+            item(&expired, "retention_expired"),
+        ];
+        // Retention entries aren't in the preflight's loss set, and don't
+        // need to be; operator loss still has to match it exactly.
+        assert_eq!(
+            validate_pull_missing_content(&expected, &declared).unwrap(),
+            vec![lost.clone(), expired.clone()]
+        );
+        assert!(validate_pull_missing_content(
+            &std::collections::HashSet::new(),
+            &[item(&expired, "retention_expired")]
+        )
+        .is_ok());
+        assert!(
+            validate_pull_missing_content(&expected, &[item(&expired, "retention_expired")])
+                .is_err()
+        );
+        // Unknown reasons and duplicates still fail.
+        assert!(validate_pull_missing_content(
+            &std::collections::HashSet::new(),
+            &[item(&expired, "something_else")]
+        )
+        .is_err());
+        assert!(validate_pull_missing_content(
+            &expected,
+            &[
+                item(&lost, "operator_adjudicated_loss"),
+                item(&lost, "retention_expired")
+            ]
+        )
+        .is_err());
     }
 }

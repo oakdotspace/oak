@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use oak_core::{Manifest, MetadataKey, Repository, Result};
 
 pub const KNOWN_LOSS_PROTOCOL: &str = oak_core::protocol::KNOWN_LOSS_PROTOCOL;
-pub const OPERATOR_LOSS_REASON: &str = "operator_adjudicated_loss";
+pub const OPERATOR_LOSS_REASON: &str = oak_core::protocol::OPERATOR_LOSS_REASON;
 
 pub fn record_known_lost_blobs(repo: &dyn Repository, hashes: &[String]) -> Result<()> {
     if hashes.is_empty() {
@@ -80,7 +80,7 @@ pub fn known_lost_paths_in_manifest(repo: &dyn Repository, manifest: &Manifest) 
 
 pub fn warning(count: usize) -> String {
     format!(
-        "{count} historical blob version(s) are permanently unavailable on the server; Oak preserved repository history metadata and skipped only declared missing content"
+        "{count} historical file version(s) are no longer stored on the server (expired by the repository's retention rules, or lost); Oak kept the history and skipped only that content"
     )
 }
 

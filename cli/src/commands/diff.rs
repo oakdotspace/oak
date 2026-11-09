@@ -1740,12 +1740,21 @@ fn read_blob_bytes(repo: &dyn Repository, hash: &Hash) -> Result<Vec<u8>> {
     if hash == &oak_core::hash_bytes(&[]) {
         return Ok(Vec::new());
     }
-    repo.get_blob(hash)?
-        .map(|b| b.content)
-        .ok_or_else(|| OakError::IncompleteBlobData {
+    match repo.get_blob(hash)? {
+        Some(blob) => Ok(blob.content),
+        // The server declared this version gone (retention or adjudicated
+        // loss): fetching again won't help, so don't suggest it.
+        None if super::known_loss::load_known_lost_blobs(repo).contains(hash.as_str()) => {
+            Err(OakError::InvalidArgument(format!(
+                "blob {hash} is a historical version the server no longer stores (expired by \
+                 the repository's retention rules, or lost), so it can't be diffed"
+            )))
+        }
+        None => Err(OakError::IncompleteBlobData {
             context: "diff content".to_string(),
             missing: hash.to_string(),
-        })
+        }),
+    }
 }
 
 fn read_worktree_bytes(work_tree: &Path, rel: &str) -> Result<Vec<u8>> {

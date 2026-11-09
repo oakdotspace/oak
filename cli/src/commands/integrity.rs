@@ -431,6 +431,12 @@ async fn fetch_report(
     if let Some(protocol) = options.known_loss_protocol {
         query.push(("known_loss_protocol", protocol.to_string()));
     }
+    // Retention-expired content is policy, not damage: a server that has it
+    // leaves it out of the findings (older servers ignore the parameter).
+    query.push((
+        "retention_protocol",
+        oak_core::protocol::RETENTION_PROTOCOL.to_string(),
+    ));
     let mut request = client.get(url).query(&query);
     if let Some(token) = auth_token {
         request = request.header("authorization", format!("Bearer {token}"));

@@ -86,6 +86,7 @@ mod remote_read;
 mod repo_credential_precedence;
 mod repo_visibility;
 mod restore_head;
+mod retention;
 mod review_base_hydration;
 mod review_cold_content;
 mod review_evidence_ergonomics;

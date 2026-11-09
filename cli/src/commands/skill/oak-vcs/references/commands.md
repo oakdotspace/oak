@@ -12,6 +12,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Releases and tags](#releases-and-tags): release (alias tag) list, view, create, edit, delete, upload, download, push
 - [Teams and ownership boundaries](#teams-and-ownership-boundaries): access, owners, team, approve, partial checkouts, repo move/adopt
 - [Sparse checkouts](#sparse-checkouts)
+- [Retention](#retention): retention list, set, remove; expired history versions
 - [More](#more): export, archive, open, feedback, environment, completions, upgrade
 - [Pinned local file evidence](#pinned-local-file-evidence): file inspect, tree inspect, refs inspect
 
@@ -821,6 +822,36 @@ Recovery is an access grant, not a repair: once an admin grants access,
 plain `oak pull` (even with nothing new upstream) downloads and writes the
 newly readable files. Never `oak pull --force` or `oak reset` to "fix"
 withheld files.
+
+## Retention
+
+A repo can keep only the newest versions of the files under a directory
+(the server's `retention` flag). Older versions keep their commits, trees
+and history, so every hash still verifies, but the server stops serving
+their content and later reclaims the storage. Content that a branch head, a
+release, or a file outside the rule still uses is always kept, so the
+current tree is never affected.
+
+### oak retention [list|set|remove] [--repo ORG/REPO] [-r URL] [--json]
+```bash
+oak retention --json                       # the rules, what they expired, can_edit
+oak retention set build/out --keep 3       # newest 3 versions of each file under build/out/
+oak retention set / --keep 50              # a whole-repo rule; the deepest matching rule wins
+oak retention remove build/out             # expired versions come back unless already reclaimed
+```
+Changing a rule needs an owner or admin of the repo's organization. Rules
+take effect on the server's next retention run (a change queues one).
+
+### Expired versions in clone, pull and diff
+Pull and clone send `retention_protocol=expired_v1`, and the server lists
+expired versions in `missing_content` with reason `retention_expired`. Oak
+records them with the known-lost content: clone and pull skip them and warn
+`N historical file version(s) are no longer stored on the server ...`,
+`oak switch`/`oak restore --source` to an old commit skip those files, and
+`oak diff` against such a version says the server no longer stores it.
+This is policy, not damage: don't `oak pull --force`, `oak doctor` or
+re-clone to "fix" it. Older Oak versions get an HTTP 409 asking them to
+upgrade (or to clone `--shallow`) when history they need has expired.
 
 ## More
 

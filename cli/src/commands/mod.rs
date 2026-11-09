@@ -451,6 +451,7 @@ pub mod repo_visibility;
 pub mod reset;
 pub mod restore;
 pub mod restricted;
+pub mod retention;
 pub mod review;
 pub mod serve;
 pub mod site;

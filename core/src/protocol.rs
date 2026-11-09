@@ -53,6 +53,16 @@ pub const STAGED_COMPLETED_TOMBSTONE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 pub const STAGED_ABORT_PROTOCOL: &str = "v1";
 pub const STAGED_ABORTED_STATE: &str = "aborted";
 pub const KNOWN_LOSS_PROTOCOL: &str = "report_v1";
+/// `retention_protocol=expired_v1`: the client accepts `missing_content`
+/// entries with reason [`RETENTION_EXPIRED_REASON`] — historical file versions
+/// whose content the server's retention rules expired. Servers without
+/// retention ignore the parameter.
+pub const RETENTION_PROTOCOL: &str = "expired_v1";
+/// `missing_content[].reason_code` for content operator adjudication declared
+/// permanently unavailable.
+pub const OPERATOR_LOSS_REASON: &str = "operator_adjudicated_loss";
+/// `missing_content[].reason_code` for content a retention rule expired.
+pub const RETENTION_EXPIRED_REASON: &str = "retention_expired";
 pub const MAPPING_PROOF_PROTOCOL: &str = "async_v1";
 pub const ORDINARY_BOOTSTRAP_PROTOCOL: &str = "headless_preload_v1";
 pub const MAPPING_PROOF_MAX_BLOBS: usize = 128;
@@ -373,6 +383,10 @@ pub struct PullQuery {
     /// pull behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known_loss_protocol: Option<String>,
+    /// Explicit opt-in to retention-expired reports
+    /// ([`RETENTION_PROTOCOL`]). Omitted for legacy peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_protocol: Option<String>,
 }
 
 /// Branch pull data (branch-like container metadata).
@@ -397,10 +411,12 @@ pub struct BranchRenameData {
     pub renamed_at: String,
 }
 
-/// Content deliberately omitted because an operator has adjudicated legacy
-/// bytes as permanently unavailable. This is distinct from access-restricted
-/// content and from unexpected corruption, both of which retain their existing
-/// behavior.
+/// Content deliberately omitted: an operator adjudicated legacy bytes as
+/// permanently unavailable ([`OPERATOR_LOSS_REASON`], under
+/// [`KNOWN_LOSS_PROTOCOL`]), or a retention rule expired a historical version
+/// ([`RETENTION_EXPIRED_REASON`], only to clients that sent
+/// [`RETENTION_PROTOCOL`]). This is distinct from access-restricted content and
+/// from unexpected corruption, both of which retain their existing behavior.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct MissingContentData {
     pub kind: String,
@@ -1742,13 +1758,17 @@ mod tests {
             since_rename_id: 0,
             depth: None,
             known_loss_protocol: None,
+            retention_protocol: None,
         };
         let legacy = serde_json::to_value(&query).unwrap();
         assert!(legacy.get("known_loss_protocol").is_none());
+        assert!(legacy.get("retention_protocol").is_none());
 
         query.known_loss_protocol = Some("report_v1".to_string());
+        query.retention_protocol = Some(RETENTION_PROTOCOL.to_string());
         let opted_in = serde_json::to_value(&query).unwrap();
         assert_eq!(opted_in["known_loss_protocol"], "report_v1");
+        assert_eq!(opted_in["retention_protocol"], "expired_v1");
     }
 
     #[test]

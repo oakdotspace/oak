@@ -60,6 +60,7 @@ oak release download v1.2.0 [ASSET...] -d DIR --json # fetch assets on demand, v
 oak auth status --json             # credential source (never the secret), identity, admin reachability
 oak mcp [--allow-write]             # MCP server over stdio: read-only tools; the flag adds commit, desc, push. Never merges or closes
 oak access --json                   # ownership boundaries (server-side): dir, owner team, approval, readers/writers
+oak retention set build/out --keep 3 # keep only the newest 3 versions of files there (list|set|remove, --json)
 oak owners PATH --json              # the deepest boundary covering a path
 oak owners --branch --json          # boundaries the branch touches + approval state (also on finish/merge --json)
 oak team list|show|create|add|remove --json # the org's teams (nested: sub-team members count for the parent)
