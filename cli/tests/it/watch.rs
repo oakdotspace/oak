@@ -557,6 +557,13 @@ async fn dirty_work_is_checkpointed_before_main_is_merged_in() {
         std::fs::read_to_string(agent.join("b.txt")).is_ok_and(|b| b == "from main\n")
     })
     .await;
+    // Materialization writes b.txt before the sync commit advances HEAD.
+    // The daemon saves this notice only after pull returns successfully, so
+    // wait for it before asking status to compare the worktree with HEAD.
+    wait_for("the checkpointed pull to finish", || {
+        notice_kinds(&agent).contains(&"main_merged".to_string())
+    })
+    .await;
     // Nothing was lost or left dirty: the work was committed, then merged.
     assert_eq!(
         std::fs::read_to_string(agent.join("a.txt")).unwrap(),
