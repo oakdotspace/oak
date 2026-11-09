@@ -156,7 +156,7 @@ async fn review_response(
         .await
         .unwrap()
         .into_iter()
-        .filter(|r| !r.url.path().ends_with("/ci/runs"))
+        .filter(|r| !r.url.path().ends_with("/ci/runs") && !r.url.path().ends_with("/ci/checks"))
         .collect();
     let blobs: Vec<_> = requests
         .iter()
@@ -366,7 +366,7 @@ async fn review_empty_blob(parent: &str) {
             .await
             .unwrap()
             .iter()
-            .filter(|r| !r.url.path().ends_with("/ci/runs"))
+            .filter(|r| !r.url.path().ends_with("/ci/runs") && !r.url.path().ends_with("/ci/checks"))
             .count(),
         1,
         "empty content is known without raw GET"

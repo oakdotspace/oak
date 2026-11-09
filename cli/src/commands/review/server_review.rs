@@ -1151,8 +1151,9 @@ async fn server_branch_review(
     triage.unique_contribution.changed_file_count = net_page.changed_file_count;
     triage.unique_contribution.changed_paths_sample =
         net_rows.iter().take(20).map(|r| r.path.clone()).collect();
-    let ci = CiEvidence::observe_for_remote(&target.identity).await;
-    apply_checks(&mut triage, ci.checks_for(branch, Some(&pins.branch_head)));
+    let checks =
+        CiEvidence::exact_for_remote(&target.identity, branch, Some(&pins.branch_head)).await;
+    apply_checks(&mut triage, checks);
 
     let page_command = |limit: usize| {
         review_page_command(

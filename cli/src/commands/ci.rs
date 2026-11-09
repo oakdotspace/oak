@@ -447,6 +447,16 @@ pub struct CiClient {
     pub token: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ExactChecksReceipt {
+    schema_version: u32,
+    branch: String,
+    commit: String,
+    publication_bound: bool,
+    pub state: String,
+    gate_passed: bool,
+}
+
 impl CiClient {
     /// Ordinary CI only: capability discovery cannot fall back to a mutation
     /// whose exact-head/idempotency semantics have not been advertised.
@@ -587,6 +597,49 @@ impl CiClient {
             Some(t) => req.header("authorization", format!("Bearer {t}")),
             None => req,
         }
+    }
+
+    /// Read the server's exact current-publication gate. A missing endpoint
+    /// permits the conservative legacy listing fallback; other failures do not.
+    pub(crate) async fn exact_checks(
+        &self,
+        branch: &str,
+        head: &str,
+    ) -> Result<Option<ExactChecksReceipt>> {
+        let runs = self.runs_url();
+        let base = runs.strip_suffix("/runs").expect("runs URL suffix");
+        let response = self
+            .authed(crate::http::api_client().get(format!("{base}/checks")))
+            .query(&[("branch", branch), ("commit", head)])
+            .send()
+            .await
+            .map_err(|_| OakError::Http("Exact CI gate request failed".into()))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(OakError::Server(
+                "Exact CI gate unavailable or branch head changed".into(),
+            ));
+        }
+        let body = bounded_ci_body(response).await?;
+        let receipt: ExactChecksReceipt = serde_json::from_str(&body)
+            .map_err(|_| OakError::Server("Invalid exact CI gate response".into()))?;
+        if receipt.schema_version != 1
+            || receipt.branch != branch
+            || receipt.commit != head
+            || !receipt.publication_bound
+            || !matches!(
+                receipt.state.as_str(),
+                "success" | "running" | "failure" | "no_runs"
+            )
+            || receipt.gate_passed != matches!(receipt.state.as_str(), "success" | "no_runs")
+        {
+            return Err(OakError::Server(
+                "Exact CI gate receipt is not bound to this publication".into(),
+            ));
+        }
+        Ok(Some(receipt))
     }
 
     /// `GET /ci/runs?limit=N` — recent runs, newest first.

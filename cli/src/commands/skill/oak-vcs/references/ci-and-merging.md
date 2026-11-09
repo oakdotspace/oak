@@ -433,6 +433,16 @@ directory. Only a server without that API makes the CLI fall back to local
 evidence, which needs a checkout. A 429 means slow down; a 503 means the
 server is busy — retry after `Retry-After`.
 
+Single-branch review reads `checks` from the server's exact current-publication
+CI gate when supported (`source: "server_exact_publication_gate"`). The receipt
+is bound to the requested branch and commit, includes pending CI dispatch and
+all workflows that the merge gate considers, and avoids a bounded recent-runs
+scan. `no_runs` does not set `known_passed`: it does not prove tests ran. A moved
+head, invalid receipt, or server failure leaves checks unavailable. Older
+servers (404) fall back to the conservative recent-runs window; batch triage
+still uses that shared window and may report `scan_window_incomplete`. CI
+success alone never overrides unsafe merge evidence or authorizes landing.
+
 Both carry a four-tree `merge_safety` verdict (see `docs/merge-safety.md`):
 `invariant_violations` lists paths whose target-side state the predicted
 merge would destroy — a violation makes the dry-run exit 5 and review

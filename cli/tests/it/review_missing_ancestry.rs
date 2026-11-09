@@ -223,7 +223,7 @@ async fn scenario(base_cached: bool, shape: &str) -> serde_json::Value {
         .await
         .unwrap()
         .into_iter()
-        .filter(|r| !r.url.path().ends_with("/ci/runs"))
+        .filter(|r| !r.url.path().ends_with("/ci/runs") && !r.url.path().ends_with("/ci/checks"))
         .collect();
     let info: Vec<_> = requests
         .iter()

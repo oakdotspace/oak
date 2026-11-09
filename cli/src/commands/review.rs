@@ -3480,12 +3480,18 @@ pub fn branch_review_json(
     if cached_main_checked_at.is_some() {
         triage.recommended_action_detail.remote_freshness = "cached".to_string();
     }
-    let ci = match rt {
-        Some(rt) => rt.block_on(CiEvidence::observe_for_repo(repo.as_ref())),
-        None => CiEvidence::NotQueried(crate::commands::triage::CHECKS_REASON_NOT_REQUESTED),
-    };
     let head = comparison.branch_head.as_ref().map(ToString::to_string);
-    apply_checks(&mut triage, ci.checks_for(branch, head.as_deref()));
+    let checks = match rt {
+        Some(rt) => rt.block_on(CiEvidence::exact_for_repo(
+            repo.as_ref(),
+            branch,
+            head.as_deref(),
+        )),
+        None => crate::commands::triage::ChecksJson::not_queried(
+            crate::commands::triage::CHECKS_REASON_NOT_REQUESTED,
+        ),
+    };
+    apply_checks(&mut triage, checks);
     let dirty_merge_withheld = dirty_file_count.is_some_and(|count| count > 0)
         && std::mem::take(&mut triage.merge_allowed);
     let preview = if merge_preview {
@@ -3538,7 +3544,7 @@ pub fn branch_review_json(
                 .to_string(),
         );
     }
-    if matches!(ci, CiEvidence::Listed { .. }) {
+    if triage.checks.scan_limit.is_some() {
         caveats.push(
             "checks were read (read-only) from the CI runs listing and bound to the exact local branch head; a head that was never pushed has no run."
                 .to_string(),
@@ -3640,9 +3646,9 @@ pub async fn remote_branch_review_json(
         &merge_preview_data,
     )?;
     // Output-only: exact-head CI evidence for the pinned remote head.
-    let ci = CiEvidence::observe_for_remote(&workspace.remote).await;
     let pinned = comparison.branch_head.as_ref().map(ToString::to_string);
-    apply_checks(&mut triage, ci.checks_for(branch, pinned.as_deref()));
+    let checks = CiEvidence::exact_for_remote(&workspace.remote, branch, pinned.as_deref()).await;
+    apply_checks(&mut triage, checks);
     let mut preview = if merge_preview {
         let preview_next_command = changed_files_limit.map(|limit| {
             review_page_command(

@@ -59,16 +59,18 @@ pub enum TargetRisk {
 
 /// Required-check evidence for one exact branch head (fb-120/fb-327).
 ///
-/// This is an observation of the CI runs listing, bound to the exact head
-/// commit; it is never authorization. `known_passed` is true only for a
-/// concluded success of the newest run per workflow at that exact commit.
+/// Single-branch review prefers the server's current-publication gate;
+/// older servers and batch triage use a conservative bounded runs listing.
+/// Evidence is bound to the exact head and is never authorization. No-runs
+/// gate acceptance does not claim tests passed.
 #[derive(Debug, Serialize)]
 pub struct ChecksJson {
     pub required: bool,
     pub known_passed: bool,
     /// `ci_run:<id>@<head>` when a run at the exact head decided the state,
     /// `ci_runs_listing` when the listing was read but held no run for the
-    /// head, `unavailable` when CI could not be read, null when not queried.
+    /// head, `server_exact_publication_gate` for an authoritative receipt,
+    /// `unavailable` when CI could not be read, null when not queried.
     pub source: Option<String>,
     /// `success`, `failure`, `running`, `no_runs`, `unavailable`, or
     /// `not_queried`.
@@ -1496,6 +1498,77 @@ pub(crate) enum CiEvidence {
 }
 
 impl CiEvidence {
+    pub(crate) async fn exact_for_repo(
+        repo: &dyn Repository,
+        branch: &str,
+        head: Option<&str>,
+    ) -> ChecksJson {
+        match repo.get_metadata(MetadataKey::RemoteUrl) {
+            Ok(None) => return ChecksJson::not_queried(CHECKS_REASON_NO_REMOTE),
+            Err(_) => {
+                return Self::Unavailable("remote_metadata_unreadable".into())
+                    .checks_for(branch, head)
+            }
+            Ok(Some(_)) => {}
+        }
+        match crate::commands::ci::CiClient::from_open_repo(repo) {
+            Ok(client) => Self::exact_with_client(client, branch, head).await,
+            Err(_) => {
+                Self::Unavailable("repository_identity_unavailable".into()).checks_for(branch, head)
+            }
+        }
+    }
+
+    pub(crate) async fn exact_for_remote(
+        remote: &RemoteIdentity,
+        branch: &str,
+        head: Option<&str>,
+    ) -> ChecksJson {
+        Self::exact_with_client(
+            crate::commands::ci::CiClient {
+                remote: remote.remote_url.clone(),
+                owner: remote.owner.clone(),
+                repo: remote.repo_name.clone(),
+                token: remote.token.clone(),
+            },
+            branch,
+            head,
+        )
+        .await
+    }
+
+    async fn exact_with_client(
+        client: crate::commands::ci::CiClient,
+        branch: &str,
+        head: Option<&str>,
+    ) -> ChecksJson {
+        let Some(head) = head else {
+            return Self::Unavailable("branch_head_unavailable".into()).checks_for(branch, head);
+        };
+        match tokio::time::timeout(CHECKS_TIMEOUT, client.exact_checks(branch, head)).await {
+            Ok(Ok(Some(receipt))) => ChecksJson {
+                source: Some("server_exact_publication_gate".into()),
+                binding: Some("current_publication_for_exact_commit_on_branch"),
+                head: Some(head.to_string()),
+                known_passed: receipt.state == "success",
+                state: match receipt.state.as_str() {
+                    "success" => "success",
+                    "running" => "running",
+                    "failure" => "failure",
+                    _ => "no_runs",
+                },
+                reason: None,
+                ..ChecksJson::not_queried("")
+            },
+            Ok(Ok(None)) => Self::observe(client).await.checks_for(branch, Some(head)),
+            Ok(Err(_)) => Self::Unavailable("exact_ci_gate_rejected_or_invalid".into())
+                .checks_for(branch, Some(head)),
+            Err(_) => {
+                Self::Unavailable("ci_request_timed_out".into()).checks_for(branch, Some(head))
+            }
+        }
+    }
+
     /// Read the runs listing once for a local checkout. No remote → not
     /// queried; any failure → unavailable (never a guess).
     pub(crate) async fn observe_for_repo(repo: &dyn Repository) -> Self {
@@ -1777,6 +1850,131 @@ fn unreadable_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exact_test_client(server: &wiremock::MockServer) -> crate::commands::ci::CiClient {
+        crate::commands::ci::CiClient {
+            remote: server.uri(),
+            owner: "o".into(),
+            repo: "r".into(),
+            token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_publication_gate_does_not_scan_runs_and_preserves_all_states() {
+        use wiremock::{
+            matchers::{method, path, query_param},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let head = "a".repeat(64);
+        for state in ["success", "running", "failure", "no_runs"] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/o/r/ci/checks"))
+                .and(query_param("branch", "feature"))
+                .and(query_param("commit", &head))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "schema_version":1,"branch":"feature","commit":head,"publication_bound":true,
+                    "state":state,"gate_passed": matches!(state,"success"|"no_runs")
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path("/api/o/r/ci/runs"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let checks =
+                CiEvidence::exact_with_client(exact_test_client(&server), "feature", Some(&head))
+                    .await;
+            assert_eq!(checks.state, state);
+            assert_eq!(checks.known_passed, state == "success");
+            assert_eq!(
+                checks.source.as_deref(),
+                Some("server_exact_publication_gate")
+            );
+            assert_eq!(checks.head.as_deref(), Some(head.as_str()));
+            assert!(checks.scan_limit.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_publication_gate_rejects_wrong_binding_and_invalid_protocol() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let head = "a".repeat(64);
+        for (field, value) in [
+            ("schema_version", serde_json::json!(2)),
+            ("branch", serde_json::json!("other")),
+            ("commit", serde_json::json!("b".repeat(64))),
+            ("publication_bound", serde_json::json!(false)),
+            ("gate_passed", serde_json::json!(false)),
+            ("state", serde_json::json!("unknown")),
+        ] {
+            let server = MockServer::start().await;
+            let mut receipt = serde_json::json!({"schema_version":1,"branch":"feature","commit":head,"publication_bound":true,"state":"success","gate_passed":true});
+            receipt[field] = value;
+            Mock::given(path("/api/o/r/ci/checks"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+                .mount(&server)
+                .await;
+            Mock::given(path("/api/o/r/ci/runs"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let checks =
+                CiEvidence::exact_with_client(exact_test_client(&server), "feature", Some(&head))
+                    .await;
+            assert_eq!(checks.state, "unavailable", "{field}");
+            assert!(!checks.known_passed);
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_publication_gate_http_errors_never_fall_back_to_old_success() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let head = "a".repeat(64);
+        for status in [401, 403, 409, 500] {
+            let server = MockServer::start().await;
+            Mock::given(path("/api/o/r/ci/checks"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            Mock::given(path("/api/o/r/ci/runs"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let checks =
+                CiEvidence::exact_with_client(exact_test_client(&server), "feature", Some(&head))
+                    .await;
+            assert_eq!(checks.state, "unavailable");
+            assert!(!checks.known_passed);
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_publication_gate_older_server_retains_incomplete_window_guard() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let head = "a".repeat(64);
+        let runs: Vec<_> = (1..=200).map(|id| serde_json::json!({"id":id,"branch":"feature","commit_hash":head,"workflow":"test","status":"completed","conclusion":"success"})).collect();
+        Mock::given(path("/api/o/r/ci/checks"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/o/r/ci/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(runs))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let checks =
+            CiEvidence::exact_with_client(exact_test_client(&server), "feature", Some(&head)).await;
+        assert_eq!(checks.state, "unavailable");
+        assert!(!checks.known_passed);
+        assert_eq!(checks.reason.as_deref(), Some(CHECKS_WINDOW_INCOMPLETE));
+    }
 
     #[test]
     fn merge_allowed_requires_every_gate_not_ci_alone() {

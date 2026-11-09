@@ -185,6 +185,24 @@ async fn review_maps_the_server_verdict() {
         })))
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oak/oak/ci/checks"))
+        .and(query_param("branch", "feature"))
+        .and(query_param("commit", BH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "schema_version":1,"branch":"feature","commit":BH,
+            "publication_bound":true,"state":"success","gate_passed":true
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // This endpoint can contain hundreds of unrelated runs; exact review
+    // must not scan it or infer completeness from its window.
+    Mock::given(path("/api/oak/oak/ci/runs"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
     let empty = tempfile::tempdir().unwrap();
     let repo = format!("{}/oak/oak", server.uri());
 
@@ -216,6 +234,10 @@ async fn review_maps_the_server_verdict() {
     assert_eq!(json["mergeability"], "clean");
     assert_eq!(json["contribution"], "contributes");
     assert_eq!(json["vcs_merge_safe"], true);
+    assert_eq!(json["checks"]["state"], "success");
+    assert_eq!(json["checks"]["source"], "server_exact_publication_gate");
+    assert_eq!(json["checks"]["head"], BH);
+    assert_eq!(json["merge_allowed"], true);
 }
 
 /// A server without the review routes answers a bare 404: with a checkout
