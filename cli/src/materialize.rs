@@ -182,6 +182,11 @@ pub fn apply_manifest(
         if restricted.contains(entry.blob_hash.as_str()) {
             materialized_restricted.push(entry.blob_hash.as_str());
         }
+        // Check every ancestor before even reading for preservation. Opening
+        // only the final component with O_NOFOLLOW still follows a stale
+        // symlink above it and can mistake external bytes for this tree's file.
+        // Missing/withheld entries have already skipped this work above.
+        create_parent_dirs(root, &entry.path)?;
         if let Some(md) = matching_regular_file(&file_path, entry.mode, &blob.content) {
             // Cache the metadata that was checked with these bytes, not a new
             // path stat that might already describe an external writer's edit.
@@ -199,9 +204,6 @@ pub fn apply_manifest(
             }
             continue;
         }
-        // Only now, so a skipped file doesn't leave an empty directory
-        // behind (a tree diff, unlike a full sweep, doesn't prune it).
-        create_parent_dirs(root, &entry.path)?;
         materialize_path_for_apply(
             root,
             &file_path,
@@ -1005,6 +1007,45 @@ mod tests {
         assert!(fs::symlink_metadata(root.join("x")).unwrap().is_dir());
         assert!(root.join("x/sub").is_dir());
         assert!(!outside.join("sub").exists(), "wrote through the symlink");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_never_preserves_equal_files_through_symlink_ancestors() {
+        for tracked_delete in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().join("work");
+            let outside = temp.path().join("outside");
+            fs::create_dir(&root).unwrap();
+            fs::create_dir_all(outside.join("sub")).unwrap();
+            fs::write(outside.join("sub/file"), b"target").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("x")).unwrap();
+            let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+            let lock = WorkdirLock::acquire(temp.path()).unwrap();
+            let blob = repo.put_blob(b"target".to_vec()).unwrap();
+            let target = Manifest::new(vec![ManifestEntry {
+                path: "x/sub/file".into(),
+                blob_hash: blob.clone(),
+                mode: FileMode::Regular,
+            }]);
+            let old = Manifest::new(vec![ManifestEntry {
+                path: "x".into(),
+                blob_hash: blob,
+                mode: FileMode::Symlink,
+            }]);
+            let opts = ApplyOpts {
+                delete: if tracked_delete {
+                    DeleteScope::TrackedRemoved { old: &old }
+                } else {
+                    DeleteScope::Untracked
+                },
+                ..ApplyOpts::default()
+            };
+            apply_manifest(&lock, &root, &repo, &target, opts).unwrap();
+            assert!(fs::symlink_metadata(root.join("x")).unwrap().is_dir());
+            assert_eq!(fs::read(root.join("x/sub/file")).unwrap(), b"target");
+            assert_eq!(fs::read(outside.join("sub/file")).unwrap(), b"target");
+        }
     }
 
     #[test]
