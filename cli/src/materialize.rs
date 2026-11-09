@@ -264,6 +264,15 @@ pub fn apply_manifest(
                 if !matches(&entry.path) || target_paths.contains(entry.path.as_str()) {
                     continue;
                 }
+                oak_core::validate_worktree_path(&entry.path)?;
+                let parent = Path::new(&entry.path).parent().unwrap_or(Path::new(""));
+                if !real_directory_chain(root, parent)? {
+                    // An ancestor was replaced by a target file or symlink.
+                    // The old descendant no longer belongs to this worktree;
+                    // even lstat on its leaf would traverse that ancestor.
+                    report.deleted.push(entry.path.clone());
+                    continue;
+                }
                 let file_path = root.join(&entry.path);
                 match fs::symlink_metadata(&file_path) {
                     // lstat: delete the file or symlink itself, never what a
@@ -1091,6 +1100,23 @@ fn clean_empty_dirs(path: &Path, ignore: &IgnorePatterns) -> Result<()> {
     Ok(())
 }
 
+/// Prove every component is an actual directory without following symlinks.
+/// A missing/non-directory component means this lexical descendant is gone
+/// from the worktree, even if following a replacement link could find it.
+fn real_directory_chain(root: &Path, relative: &Path) -> Result<bool> {
+    let mut directory = root.to_path_buf();
+    for component in relative.components() {
+        directory.push(component);
+        match fs::symlink_metadata(&directory) {
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
+}
+
 /// Targeted version of [`clean_empty_dirs`] for fast-forwards: walk up from
 /// each deleted path, removing now-empty parent directories, without touching
 /// empty directories the user created elsewhere. Also used by the
@@ -1108,7 +1134,7 @@ pub(crate) fn prune_emptied_dirs(
         };
         while dir.starts_with(root) && dir != *root {
             let rel_dir = dir.strip_prefix(root).unwrap();
-            if ignore.is_ignored(rel_dir, true) {
+            if ignore.is_ignored(rel_dir, true) || !real_directory_chain(root, rel_dir)? {
                 break;
             }
             match fs::read_dir(&dir) {
@@ -1136,6 +1162,69 @@ mod tests {
     use super::*;
     use oak_core::{FileMode, Hash, Manifest, ManifestEntry, SqliteRepository};
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_removal_never_follows_a_newly_materialized_symlink_ancestor() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("link/sub")).unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(root.join("link/sub/child"), b"tracked").unwrap();
+        fs::write(outside.join("sub/child"), b"outside sentinel").unwrap();
+        let oak_dir = root.join(".oak");
+        fs::create_dir(&oak_dir).unwrap();
+        let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+        let lock = WorkdirLock::acquire(&oak_dir).unwrap();
+        let old = Manifest::new(vec![ManifestEntry {
+            path: "link/sub/child".into(),
+            blob_hash: repo.put_blob(b"tracked".to_vec()).unwrap(),
+            mode: FileMode::Regular,
+        }]);
+        let target = Manifest::new(vec![ManifestEntry {
+            path: "link".into(),
+            blob_hash: repo
+                .put_blob(outside.as_os_str().as_encoded_bytes().to_vec())
+                .unwrap(),
+            mode: FileMode::Symlink,
+        }]);
+        apply_manifest(
+            &lock,
+            &root,
+            &repo,
+            &target,
+            ApplyOpts {
+                delete: DeleteScope::TrackedRemoved { old: &old },
+                ..ApplyOpts::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_link(root.join("link")).unwrap(), outside);
+        assert_eq!(
+            fs::read(outside.join("sub/child")).unwrap(),
+            b"outside sentinel"
+        );
+        assert!(outside.join("sub").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruning_never_walks_a_symlink_ancestor() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let ignore = IgnorePatterns::new(&root).unwrap();
+        prune_emptied_dirs(&root, &ignore, &["link/sub/deleted".into()]).unwrap();
+        assert!(
+            outside.join("sub").is_dir(),
+            "pruned an external directory through a link"
+        );
+        assert_eq!(fs::read_link(root.join("link")).unwrap(), outside);
+    }
 
     #[cfg(unix)]
     #[test]
