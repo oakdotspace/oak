@@ -949,6 +949,14 @@ impl ServeError {
 
 impl IntoResponse for ServeError {
     fn into_response(self) -> Response {
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            return (
+                self.status,
+                [(axum::http::header::RETRY_AFTER, "1")],
+                Json(serde_json::json!({"error": self.message, "code": "database_busy"})),
+            )
+                .into_response();
+        }
         if self.status == StatusCode::INSUFFICIENT_STORAGE {
             return (
                 self.status,
@@ -978,6 +986,15 @@ impl IntoResponse for ServeError {
 
 impl From<OakError> for ServeError {
     fn from(e: OakError) -> Self {
+        // The repository currently preserves SQLite errors as strings. Match
+        // only SQLite's exact contention messages: corruption and arbitrary
+        // database failures must not become retryable. The client already
+        // retries 503 for bounded, explicitly idempotent object transfers.
+        if matches!(&e, OakError::Database(message) if matches!(message.as_str(),
+            "database is locked" | "database table is locked" | "database schema is locked"))
+        {
+            return ServeError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
+        }
         if matches!(&e, OakError::DiskFull { .. })
             || matches!(&e, OakError::Io(error) if error.kind() == std::io::ErrorKind::StorageFull)
         {
@@ -5935,6 +5952,82 @@ pub async fn run(dir: PathBuf, host: IpAddr, port: u16, token: Option<String>) -
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idempotent_chunk_upload_recovers_after_sqlite_writer_releases() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let bytes = b"contended chunk";
+        let hash = oak_core::hash_bytes(bytes);
+        let repo = super::open_for_write(&root, "oak", "oak").unwrap();
+        repo.store_chunk(&hash, bytes).unwrap();
+        drop(repo);
+        let base = spawn_server(root.clone()).await;
+        let connection =
+            rusqlite::Connection::open(super::repo_db_path(&root, "oak", "oak").unwrap()).unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5700));
+            connection.execute_batch("ROLLBACK").unwrap();
+        });
+        let started = std::time::Instant::now();
+        let response = crate::http::send_idempotent_with_retry_until(
+            test_client()
+                .put(format!("{base}/api/oak/oak/chunks/{hash}"))
+                .body(bytes.to_vec()),
+            "contended chunk upload",
+            tokio::time::Instant::now() + std::time::Duration::from_secs(12),
+        )
+        .await
+        .unwrap();
+        release.join().unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(started.elapsed() < std::time::Duration::from_secs(12));
+        assert_eq!(
+            super::open_existing(&root, "oak", "oak")
+                .unwrap()
+                .get_chunk(&hash)
+                .unwrap()
+                .unwrap(),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_contention_is_retryable_without_reclassifying_other_errors() {
+        use axum::response::IntoResponse;
+        for message in [
+            "database is locked",
+            "database table is locked",
+            "database schema is locked",
+        ] {
+            let response = super::ServeError::from(oak_core::OakError::Database(message.into()))
+                .into_response();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(response.headers()["retry-after"], "1");
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "database_busy");
+        }
+        for message in [
+            "database disk image is malformed",
+            "no such table: chunks",
+            "database is locked: unrelated context",
+        ] {
+            let response = super::ServeError::from(oak_core::OakError::Database(message.into()))
+                .into_response();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            assert!(!response.headers().contains_key("retry-after"));
+        }
+    }
+
     use super::*;
     use chrono::Utc;
     use oak_core::protocol::{BlobProofMappingPage, BranchPushData};
