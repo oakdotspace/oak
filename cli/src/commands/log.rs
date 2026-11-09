@@ -740,7 +740,7 @@ use crossterm::{
 };
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 
 use crate::commands::keys::{self, Nav, SpaceKey};
@@ -774,6 +774,7 @@ struct App {
     /// Computing a diff opens the repo and reads blobs, so we build a commit's
     /// detail once on first view and reuse it as the cursor moves around.
     detail_cache: HashMap<usize, Vec<Line<'static>>>,
+    detail_layouts: HashMap<usize, layout::DetailLayout>,
     search_active: bool,
     search_query: String,
     quit: bool,
@@ -798,6 +799,7 @@ impl App {
             focus: Focus::List,
             detail_scroll: 0,
             detail_cache: HashMap::new(),
+            detail_layouts: HashMap::new(),
             search_active: false,
             search_query: String::new(),
             quit: false,
@@ -867,8 +869,7 @@ impl App {
     }
 
     fn scroll_detail(&mut self, delta: i32) {
-        let next = self.detail_scroll as i32 + delta;
-        self.detail_scroll = next.max(0) as usize; // upper bound clamped at draw
+        self.detail_scroll = self.detail_scroll.saturating_add_signed(delta as isize);
     }
 
     /// Build (and memoize) the right-pane content for a commit: metadata header,
@@ -1103,46 +1104,7 @@ fn style_diff_line(line: &str) -> Style {
     }
 }
 
-/// The concatenated plain text of a styled `Line`, used only for measuring how
-/// many terminal rows it occupies once wrapped.
-fn line_plain_text(line: &Line<'_>) -> String {
-    line.spans.iter().map(|s| s.content.as_ref()).collect()
-}
-
-/// Count how many terminal rows `text` occupies when word-wrapped to `width`,
-/// approximating ratatui's `Wrap { trim: false }`. Greedy by words, breaking any
-/// single word longer than the width. An empty line still occupies one row.
-fn wrapped_rows(text: &str, width: usize) -> usize {
-    if width == 0 {
-        return 1;
-    }
-    let mut rows = 1usize;
-    let mut col = 0usize;
-    for word in text.split(' ') {
-        let wlen = word.chars().count();
-        if wlen > width {
-            // Long word: flush the current row, then break the word across rows.
-            if col > 0 {
-                rows += 1;
-            }
-            let mut remaining = wlen;
-            while remaining > width {
-                rows += 1;
-                remaining -= width;
-            }
-            col = remaining;
-        } else {
-            let needed = if col == 0 { wlen } else { wlen + 1 };
-            if col + needed > width {
-                rows += 1;
-                col = wlen;
-            } else {
-                col += needed;
-            }
-        }
-    }
-    rows
-}
+mod layout;
 
 /// RAII guard for the TUI's terminal state. `enter` switches the terminal into
 /// raw mode + the alternate screen; `Drop` restores it. Because `Drop` runs on
@@ -1187,15 +1149,20 @@ fn run_tui(
 
     let mut app = App::new(commits, branch_name, ctx);
 
+    let mut redraw = true;
     while !app.quit {
-        terminal.draw(|f| draw(f, &mut app))?;
-
+        if redraw {
+            terminal.draw(|f| draw(f, &mut app))?;
+            redraw = false;
+        }
         if event::poll(std::time::Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    handle_key(&mut app, key);
+                    redraw = true;
                 }
-                handle_key(&mut app, key);
+                Event::Resize(_, _) => redraw = true,
+                _ => {}
             }
         }
     }
@@ -1503,37 +1470,28 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
-    // Clone the cached lines so we can mutate `app.detail_scroll` afterwards
-    // without holding an immutable borrow of the cache.
-    let lines = app.detail_lines(commit_idx).clone();
-
-    let inner_width = area.width.saturating_sub(2) as usize;
-    let content_height = area.height.saturating_sub(2) as usize;
-
-    // Clamp the scroll to the wrapped height so `G` / PageDown can't scroll past
-    // the end into blank space. ratatui's own `line_count` is behind an unstable
-    // feature, so we count wrapped rows ourselves (close enough for clamping).
-    let total: usize = lines
-        .iter()
-        .map(|l| wrapped_rows(&line_plain_text(l), inner_width))
-        .sum();
-    let max_scroll = total.saturating_sub(content_height);
-    if app.detail_scroll > max_scroll {
-        app.detail_scroll = max_scroll;
+    app.detail_lines(commit_idx);
+    let inner_width = area.width.saturating_sub(2);
+    let content_height = usize::from(area.height.saturating_sub(2));
+    let lines = &app.detail_cache[&commit_idx];
+    let layout = app
+        .detail_layouts
+        .entry(commit_idx)
+        .or_insert_with(|| layout::DetailLayout::new(lines, inner_width));
+    if layout.width != inner_width {
+        *layout = layout::DetailLayout::new(lines, inner_width);
     }
-    let scroll = app.detail_scroll.min(u16::MAX as usize) as u16;
-
-    let para = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(border_style)
-                .title(title),
-        )
-        .wrap(Wrap { trim: false })
-        .scroll((scroll, 0));
-
-    f.render_widget(para, area);
+    app.detail_scroll = app
+        .detail_scroll
+        .min(layout.row_count().saturating_sub(content_height));
+    let visible = layout.visible(lines, app.detail_scroll, content_height);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    layout::render_rows(&visible, inner, f.buffer_mut());
 }
 
 #[cfg(test)]
@@ -1907,6 +1865,66 @@ mod key_tests {
 
     fn ctrl(app: &mut App, c: char) {
         press(app, KeyCode::Char(c), KeyModifiers::CONTROL);
+    }
+
+    #[test]
+    fn detail_bottom_reaches_rows_beyond_u16() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = app_with(1);
+        let mut lines: Vec<Line<'static>> = (0..70_000)
+            .map(|i| Line::from(format!("row {i}")))
+            .collect();
+        lines.push(Line::from("END OF LARGE DIFF"));
+        app.detail_cache.insert(0, lines);
+        app.detail_scroll = usize::MAX;
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|f| draw_detail(f, &mut app, f.area()))
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(
+            screen.contains("END OF LARGE DIFF"),
+            "bottom must show the last row"
+        );
+    }
+
+    #[test]
+    fn detail_layout_rebuilds_for_resize_and_keeps_focus_style() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = app_with(1);
+        app.focus = Focus::Detail;
+        app.detail_cache.insert(
+            0,
+            vec![
+                Line::from("long words that wrap on resize"),
+                Line::from("END"),
+            ],
+        );
+        for width in [40, 9, 1, 40] {
+            app.detail_scroll = usize::MAX;
+            let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
+            terminal
+                .draw(|f| draw_detail(f, &mut app, f.area()))
+                .unwrap();
+            assert_eq!(app.detail_layouts[&0].width, width.saturating_sub(2));
+            if width > 2 {
+                assert_eq!(terminal.backend().buffer()[(0, 1)].fg, Color::Cyan);
+                let screen: String = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(screen.contains("END"));
+            }
+        }
     }
 
     /// Space advances by a screenful of the *current* pane height, so the
