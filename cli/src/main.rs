@@ -3992,7 +3992,11 @@ fn read_desc_input(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() <= 1 || (args.len() == 2 && (args[1] == "--help" || args[1] == "-h")) {
+    // Bare `oak`, `oak --help`/`-h`, and `oak help` all show the curated
+    // overview below; `oak help <command>` falls through to clap's
+    // per-command help.
+    if args.len() <= 1 || (args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h" | "help"))
+    {
         print_help();
         // Help exits without reaching the result epilogue below, so it must
         // do its own stdout-health check: a genuine write failure means the
@@ -7054,109 +7058,192 @@ fn print_help() {
     // commands read as a block and the color itself hints at what's affected:
     //   BRIGHT_GREEN  the day-one happy path
     //   GREEN         local working tree / repo creation
-    //   CYAN          read-only inspection (history)
-    //   YELLOW        branch manipulation (moves HEAD around)
-    //   BLUE          talks to the server / network
+    //   YELLOW        branches and tasks (moves HEAD around)
+    //   RED           review and landing on main (gates the merge)
+    //   CYAN          read-only inspection (history, refs, remote peeks)
+    //   BLUE          talks to the server: sync, account, teams, CI, sites
     //   MAGENTA       mounts & virtual filesystems
     //   WHITE         misc utilities
     // The group heading is tinted the same color as its commands.
+    //
+    // Keep this list in sync with the clap `Commands` enum: every
+    // user-facing top-level command should appear in exactly one group.
 
     // The baseline flow — what most people want on day one.
     help_line(&format!("{BRIGHT_GREEN}{BOLD}Getting started{RESET}"));
-    help_line(&format!(
-        "  {BRIGHT_GREEN}oak init{RESET}     Create a repository in the current directory"
-    ));
-    help_line(&format!(
-        "  {BRIGHT_GREEN}oak start \"SUMMARY\"{RESET}  Start a task: a live branch, kept merged and pushed"
-    ));
-    help_line(&format!(
-        "  {BRIGHT_GREEN}oak commit{RESET}   Checkpoint your work locally"
-    ));
-    help_line(&format!(
-        "  {BRIGHT_GREEN}oak push --repo ORG/REPO{RESET}  Publish to a specific org/repo"
-    ));
+    for (cmd, desc) in [
+        ("oak init", "Create a repository in the current directory"),
+        ("oak clone ORG/REPO", "Or clone an existing one"),
+        (
+            "oak start \"SUMMARY\"",
+            "Start a task: a live branch, kept merged and pushed",
+        ),
+        ("oak commit", "Checkpoint your work locally"),
+        ("oak merge", "Squash-merge the task onto main"),
+        (
+            "oak push --repo ORG/REPO",
+            "First push of a new repo: link it to an org/repo",
+        ),
+    ] {
+        help_line(&format!("  {BRIGHT_GREEN}{cmd:<26}{RESET}{desc}"));
+    }
 
     // Full command reference, grouped by intent. `print_group` prefixes each
     // heading with a blank line, so the spacing stays uniform without manual
     // `println!()`s between groups.
-    print_group("Start a repo", GREEN);
-    print_cmd("init", "[PATH]", "Initialize a repository", GREEN);
+    print_group("Create or get a repo", GREEN);
+    print_cmd(
+        "init",
+        "[PATH] [--git]",
+        "Initialize a repository (--git: git-backed)",
+        GREEN,
+    );
     print_cmd(
         "clone",
         "[ORG/REPO] [--branch NAME [--expected-head FULL] | --detached] [--path PREFIX] [--shallow] [--allow-unverified-integrity] [--allow-legacy-scope]",
-        "Clone a repo, or pick one",
+        "Clone a repo, or pick one interactively",
         GREEN,
     );
 
-    print_group("Snapshot changes", GREEN);
+    print_group("Working tree", GREEN);
     print_cmd(
         "status",
         "[--json|--porcelain|--short]",
         "Show working tree status",
         GREEN,
     );
-    print_cmd("info", "--json", "Show repo/branch metadata", GREEN);
-    print_cmd(
-        "agent state",
-        "--json [--compact] [--refresh]",
-        "Show agent-oriented preflight state",
-        GREEN,
-    );
-    print_cmd(
-        "conflict",
-        "status|show --json",
-        "Inspect in-progress conflict state",
-        GREEN,
-    );
     print_cmd(
         "diff",
-        "[PATHS] [--json|--print|--stat|--name-only]",
-        "Browse working-tree changes vs HEAD",
+        "[PATHS] [--against REF] [--json|--print|--stat|--name-only]",
+        "Browse changes vs HEAD, a branch, or a commit",
         GREEN,
     );
     print_cmd(
         "commit",
-        "[--push] [--json --quiet]",
+        "[PATHS] [--push] [--json --quiet]",
         "Checkpoint locally; --push publishes explicitly",
         GREEN,
     );
     print_cmd(
-        "change",
-        "capture [PATHS] [--json] | export CAPTURE_ID --output FILE [--json]",
-        "Capture immutable changes or export one self-contained local archive",
-        GREEN,
-    );
-    print_cmd(
         "restore",
-        "[PATHS] [-s SRC]",
+        "[PATHS] [-s SRC] [-f]",
         "Restore files from HEAD or a commit",
         GREEN,
     );
     print_cmd("reset", "[PATH] [-f]", "Discard uncommitted changes", GREEN);
     print_cmd(
-        "sparse",
-        "[show|set|add|remove|disable] [PATHS]",
-        "Manage a sparse (partial) checkout cone",
+        "conflict",
+        "status|show|take [--json]",
+        "Inspect or resolve in-progress conflicts",
+        GREEN,
+    );
+    print_cmd(
+        "change",
+        "capture [PATHS] | export CAPTURE_ID --output FILE",
+        "Capture uncommitted changes without committing; export one",
         GREEN,
     );
 
-    print_group("History", CYAN);
+    print_group("Branches & tasks", YELLOW);
+    print_cmd(
+        "start",
+        "\"SUMMARY\" [--name NAME] [--no-push] [--no-watch] [--clean]",
+        "Start a task: new branch from main, pushed, watched",
+        YELLOW,
+    );
+    print_cmd(
+        "switch",
+        "[-c [--stack|--parent B]] [NAME] [--clean] [-d]",
+        "Switch, create (optionally stacked), or detach a branch",
+        YELLOW,
+    );
+    print_cmd(
+        "branch",
+        "[list|show|diff|review|triage|train|rename|close] [--json]",
+        "List, inspect, review, or rename branches",
+        YELLOW,
+    );
+    print_cmd(
+        "desc",
+        "[TEXT | --file FILE] [--append] [--json]",
+        "Set the current branch description",
+        YELLOW,
+    );
+    print_cmd(
+        "finish",
+        "[--desc TEXT | --desc-file FILE] [--json]",
+        "Finalize with preflight, push, and description sync",
+        YELLOW,
+    );
+    print_cmd(
+        "close",
+        "[NAME... | --remote B@HEAD...] [--reason R]",
+        "Close a branch (or several, exact-head fenced)",
+        YELLOW,
+    );
+    print_cmd(
+        "split",
+        "[--from BRANCH] [--plan FILE|-] [--dry-run]",
+        "Split a branch's commits into independent branches",
+        YELLOW,
+    );
+    print_cmd(
+        "checkout",
+        "HASH",
+        "Detach HEAD at a commit (full hash or unique prefix)",
+        YELLOW,
+    );
+
+    print_group("Review & merge", RED);
+    print_cmd(
+        "findings",
+        "list|post|resolve|reopen [--json]",
+        "Review findings on a branch (they can gate the merge)",
+        RED,
+    );
+    print_cmd(
+        "approve",
+        "[BRANCH] [--path DIR] [--json]",
+        "Approve a branch's changes in boundaries your team owns",
+        RED,
+    );
+    print_cmd(
+        "merge",
+        "[BRANCH] [--wait[=MIN]] [--into-parent] [--continue|--abort|--dry-run] [--json]",
+        "Server squash-merge onto main (advances main, closes branch)",
+        RED,
+    );
+    print_cmd(
+        "queue",
+        "add|status|remove [BRANCH]",
+        "Use the merge queue instead of merging directly",
+        RED,
+    );
+
+    print_group("History & inspection", CYAN);
     print_cmd(
         "log",
-        "[-n N] [-v|--oneline] [--json]",
+        "[PATHS] [-n N] [-v|--oneline] [-S TERM|-G RE] [--json]",
         "Show commit history",
         CYAN,
     );
     print_cmd("hash", "", "Print the current HEAD commit hash", CYAN);
+    print_cmd("info", "[--json]", "Show repo/branch metadata", CYAN);
+    print_cmd(
+        "agent state",
+        "--json [--compact] [--refresh]",
+        "Agent-oriented preflight state and next actions",
+        CYAN,
+    );
     print_cmd(
         "file",
-        "inspect --at HEAD|HASH --json PATH [--output FILE]",
-        "Verify bounded local committed-file evidence",
+        "inspect --at HEAD|HASH --json PATH [--remote] [--output FILE]",
+        "Verify one committed file's bytes",
         CYAN,
     );
     print_cmd(
         "tree",
-        "inspect --at HEAD|HASH --json [--max-files N --max-bytes B]",
+        "inspect --at HEAD|HASH [--max-files N --max-bytes B] [--json]",
         "List a pinned tree's paths, modes, sizes, SHA-256",
         CYAN,
     );
@@ -7166,87 +7253,43 @@ fn print_help() {
         "Local refs from one snapshot, disagreements flagged",
         CYAN,
     );
+
+    print_group("Partial checkouts", CYAN);
     print_cmd(
-        "access",
-        "[--json]",
-        "Ownership boundaries: owner team, approvals, readers",
-        CYAN,
-    );
-    print_cmd(
-        "owners",
-        "PATH | --branch [--json]",
-        "Who owns a path; what the branch touches",
-        CYAN,
-    );
-    print_cmd(
-        "team",
-        "list|show|create|add|remove [--json]",
-        "The org's teams (nested) and their members",
+        "sparse",
+        "[list|set|add|remove|disable] [PATHS]",
+        "Manage a sparse (partial) checkout cone",
         CYAN,
     );
     print_cmd(
         "ls|cat|grep",
-        "--remote [PATH|PATTERN] [--json]",
+        "--remote [PATH|PATTERN] [--rev REV] [--json]",
         "Peek at the remote without widening your checkout",
         CYAN,
     );
 
-    print_group("Branches", YELLOW);
-    print_cmd(
-        "branch",
-        "[list|show|diff|review|triage|train|rename] [--json]",
-        "List, inspect, review, or rename branches",
-        YELLOW,
-    );
-    print_cmd(
-        "switch",
-        "[-c] [NAME] [--clean] [-d]",
-        "Switch, create, or detach a branch",
-        YELLOW,
-    );
-    print_cmd(
-        "desc",
-        "[TEXT | --file FILE] [--append] [--json]",
-        "Set current branch description",
-        YELLOW,
-    );
-    print_cmd(
-        "start",
-        "\"SUMMARY\" [--name NAME] [--no-push] [--no-watch] [--clean] [--json]",
-        "Start a task: new branch from main, pushed, watched",
-        YELLOW,
-    );
-    print_cmd(
-        "finish",
-        "--desc-file FILE [--json]",
-        "Finalize with preflight, push, and description sync",
-        YELLOW,
-    );
-    print_cmd(
-        "close",
-        "[NAME | --remote B@HEAD...]",
-        "Close a branch (or several, exact-head fenced)",
-        YELLOW,
-    );
-    print_cmd(
-        "findings",
-        "list|post|resolve|reopen [--json]",
-        "Review findings on a branch (they can gate the merge)",
-        YELLOW,
-    );
-    print_cmd(
-        "split",
-        "[--plan FILE|-] [--dry-run]",
-        "Split a branch's commits into independent branches",
-        YELLOW,
-    );
-    print_cmd(
-        "merge",
-        "[--wait[=MIN]] [--continue|--abort|--dry-run --json]",
-        "Onto main: server squash-merge (advances remote main, closes branch)",
-        YELLOW,
-    );
     print_group("Sync with the server", BLUE);
+    print_cmd(
+        "push",
+        "[-r URL] [-f] [--repo ORG/REPO] [--plan] [--json]",
+        "Push commits to the remote",
+        BLUE,
+    );
+    print_cmd(
+        "pull",
+        "[--continue|--abort] [--branch-only] [-f] [--json]",
+        "Fetch this branch, then merge in its parent",
+        BLUE,
+    );
+    print_cmd("fetch", "[-r URL]", "Refresh the local copy of main", BLUE);
+    print_cmd(
+        "watch",
+        "[start|stop|status] [--foreground] [--json]",
+        "Keep this branch merged with main and pushed",
+        BLUE,
+    );
+
+    print_group("Account & repos", BLUE);
     print_cmd("login", "[-r URL]", "Log in to an Oak server", BLUE);
     print_cmd("logout", "[-r URL]", "Log out of an Oak server", BLUE);
     print_cmd("whoami", "[-r URL]", "Show the logged-in username", BLUE);
@@ -7258,66 +7301,53 @@ fn print_help() {
     );
     print_cmd(
         "repo",
-        "list|visibility|move|adopt [--json]",
-        "List repos; move one into a directory of another",
+        "list [--org ORG] [--limit N] [--json]",
+        "List repositories visible to you on the remote",
         BLUE,
     );
-    print_cmd(
-        "",
-        "visibility [public|private] [--repo ORG/REPO] [--json]",
+    print_sub(
+        "visibility [public|private] [--repo ORG/REPO]",
         "Show or change whether a repo is public",
-        BLUE,
-    );
-    print_cmd(
-        "release",
-        "list|view|create|edit|delete|upload|download [--json]",
-        "Tags and releases (alias `oak tag`); assets download on demand",
-        BLUE,
     );
     print_sub(
-        "create NAME [FILE...] [--title T] [--notes N] [--draft]",
-        "Tag main (or --commit HASH on main), attach assets",
+        "move ORG/REPO --into ORG/REPO:PATH --owner-team T",
+        "Move a repo, with history, into another repo's directory",
     );
-    print_sub("upload NAME FILE...", "Attach assets via the chunk store");
-    print_sub("push", "Publish tags kept by `oak clone <git-url>`");
     print_sub(
-        "download NAME [ASSET...] [-d DIR]",
-        "Fetch assets, verified by content hash",
+        "adopt [--into DIR]",
+        "Follow a moved repo with a new checkout",
     );
     print_cmd(
-        "push",
-        "[-r URL] [-f] [--repo ORG/REPO] [--json]",
-        "Push commits to the remote",
+        "open",
+        "[--site NAME] [--print|--json]",
+        "Open the project in a browser (or just print its URL)",
+        BLUE,
+    );
+
+    print_group("Teams & ownership", BLUE);
+    print_cmd(
+        "team",
+        "list|show|create|add|remove [--org ORG] [--json]",
+        "An org's teams, which ownership boundaries name",
         BLUE,
     );
     print_cmd(
-        "pull",
-        "[--continue|--abort] [--branch-only] [--json]",
-        "Fetch this branch, then merge in parent",
-        BLUE,
-    );
-    print_cmd("fetch", "[-r URL]", "Refresh the local copy of main", BLUE);
-    print_cmd(
-        "watch",
-        "[start|stop|status] [--foreground] [--json]",
-        "Keep this branch merged with main and pushed",
+        "access",
+        "[--repo ORG/REPO] [--json]",
+        "List a repo's ownership boundaries and their owner teams",
         BLUE,
     );
     print_cmd(
-        "doctor",
-        "--repo ORG/REPO [--verify metadata|existence|bytes]",
-        "Inspect bounded remote content integrity",
+        "owners",
+        "[PATH | --branch] [--json]",
+        "Who owns a path, or what the current branch touches",
         BLUE,
     );
-    print_cmd(
-        "blob info",
-        "HASH --repo ORG/REPO [--depth N [--branch NAME]]",
-        "Inspect bounded target-blob byte evidence (admin)",
-        BLUE,
-    );
+
+    print_group("CI, releases & sites", BLUE);
     print_cmd(
         "ci",
-        "runs|status|wait|logs|trigger|rerun|cancel|approve|publish [--json]",
+        "runs|status|wait|logs|trigger|rerun|cancel|approve|publish",
         "Inspect and re-run server CI (the merge gate)",
         BLUE,
     );
@@ -7346,8 +7376,30 @@ fn print_help() {
         "Release a run held by path permissions",
     );
     print_sub(
-        "publish -e CHANNEL [--workflow W] [--commit HASH] [--yes|--dry-run] [--wait[=MIN]]",
-        "Authorize a protected-environment release",
+        "publish -e CHANNEL [--workflow W] [--commit HASH] [--yes|--dry-run]",
+        "Authorize a protected-environment release (alias: deploy)",
+    );
+    print_cmd(
+        "release",
+        "list|view|create|edit|delete|upload|download|push",
+        "Tags and releases (alias `oak tag`)",
+        BLUE,
+    );
+    print_sub(
+        "create NAME [FILE...] [--title T] [--notes N] [--draft]",
+        "Tag main (or --commit HASH on main), attach assets",
+    );
+    print_sub("upload NAME FILE...", "Attach assets via the chunk store");
+    print_sub(
+        "download NAME [ASSET...] [-d DIR]",
+        "Fetch assets, verified by content hash",
+    );
+    print_sub("push", "Publish tags kept by `oak clone <git-url>`");
+    print_cmd(
+        "site",
+        "list|create|show|rename|set|rm|deploys|redeploy|rollback|check",
+        "Oak Pages sites served at https://NAME.oak.page/",
+        BLUE,
     );
 
     // Mount (built on macOS, Linux, and Windows). Always advertised — `oak
@@ -7359,7 +7411,7 @@ fn print_help() {
         ));
         print_cmd(
             "mount",
-            "ORG/REPO [DEST]",
+            "ORG/REPO [DEST] [-b BRANCH] [--path DIR]",
             "Mount a repo as a lazy virtual filesystem",
             MAGENTA,
         );
@@ -7375,17 +7427,37 @@ fn print_help() {
         );
     }
 
+    print_group("Repo storage & health", WHITE);
+    print_cmd(
+        "retention",
+        "[list|set|remove] [PATH] [--keep N] [--json]",
+        "Keep only the newest versions of files under a directory",
+        WHITE,
+    );
+    print_cmd(
+        "doctor",
+        "--repo ORG/REPO [--verify metadata|existence|bytes]",
+        "Inspect bounded remote content integrity",
+        WHITE,
+    );
+    print_cmd(
+        "blob info",
+        "HASH --repo ORG/REPO [--depth N [--branch NAME]]",
+        "Inspect bounded target-blob byte evidence (admin)",
+        WHITE,
+    );
+    print_cmd(
+        "maintenance",
+        "compact",
+        "Compact the local database and reclaim space",
+        WHITE,
+    );
+
     print_group("More", WHITE);
     print_cmd(
         "export",
         "DEST | --tree-only --at HASH DEST",
         "Replay history into git, or materialize one verified tree",
-        WHITE,
-    );
-    print_cmd(
-        "environment",
-        "[--json]",
-        "Env vars Oak reads and background network behaviour",
         WHITE,
     );
     print_cmd("archive", "[-o OUTPUT]", "Create a zip archive", WHITE);
@@ -7396,15 +7468,9 @@ fn print_help() {
         WHITE,
     );
     print_cmd(
-        "open",
-        "[--print|--json]",
-        "Open the repo in a browser (or just print its URL)",
-        WHITE,
-    );
-    print_cmd(
-        "feedback",
-        "[-m TEXT|--file FILE]",
-        "Send feedback or a feature request to the Oak team",
+        "environment",
+        "[--json]",
+        "Env vars Oak reads and background network behaviour",
         WHITE,
     );
     print_cmd(
@@ -7414,9 +7480,21 @@ fn print_help() {
         WHITE,
     );
     print_cmd(
+        "mcp",
+        "[--allow-write]",
+        "Run an MCP server over stdio so agents can use Oak",
+        WHITE,
+    );
+    print_cmd(
         "skill",
         "install [--global]",
         "Install the bundled agent skill (teaches coding agents Oak)",
+        WHITE,
+    );
+    print_cmd(
+        "feedback",
+        "[-m TEXT|--file FILE]",
+        "Send feedback or a feature request to the Oak team",
         WHITE,
     );
     print_cmd(
@@ -7455,23 +7533,33 @@ fn print_group(label: &str, color: output::colors::Color) {
     help_line(&format!("\n{color}{BOLD}{label}{RESET}"));
 }
 
+/// Width of the argument-hint column in command rows.
+const HELP_ARGS_WIDTH: usize = 22;
+
 /// Print one command row. `color` tints the command name so each group reads
 /// as a distinct block (see the palette in `print_help`); the argument hint
-/// stays dim and the description default.
+/// stays dim and the description default. A hint wider than its column gets
+/// the row to itself and the description drops to the next line, aligned
+/// with the other descriptions, so the description column never goes ragged.
 fn print_cmd(name: &str, args: &str, desc: &str, color: output::colors::Color) {
     use output::colors::*;
-    if args.is_empty() {
-        help_line(&format!("  {color}{name:<12}{RESET}{:<22} {desc}", ""));
-    } else {
-        help_line(&format!(
-            "  {color}{name:<12}{RESET}{DIM}{args:<22}{RESET} {desc}"
-        ));
-    }
+    print_help_row(&format!("  {color}{name:<12}{RESET}"), args, desc);
 }
 
 fn print_sub(args: &str, desc: &str) {
+    print_help_row(&format!("  {:<12}", ""), args, desc);
+}
+
+fn print_help_row(lead: &str, args: &str, desc: &str) {
     use output::colors::*;
-    help_line(&format!("  {:<12}{DIM}{args:<22}{RESET} {desc}", ""));
+    if args.chars().count() > HELP_ARGS_WIDTH {
+        help_line(&format!("{lead}{DIM}{args}{RESET}"));
+        help_line(&format!("  {:<12}{:<HELP_ARGS_WIDTH$} {desc}", "", ""));
+    } else {
+        help_line(&format!(
+            "{lead}{DIM}{args:<HELP_ARGS_WIDTH$}{RESET} {desc}"
+        ));
+    }
 }
 
 #[cfg(test)]

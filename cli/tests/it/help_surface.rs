@@ -136,3 +136,21 @@ fn merge_wait_followed_by_branch_name_is_a_usage_error_with_the_fix() {
         );
     }
 }
+
+#[test]
+fn oak_help_shows_the_same_overview_as_bare_oak() {
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(args)
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .output()
+            .expect("run oak");
+        assert!(output.status.success(), "{args:?} failed");
+        String::from_utf8(output.stdout).expect("utf-8 help")
+    };
+    let bare = run(&[]);
+    assert!(bare.contains("Getting started"), "{bare}");
+    assert_eq!(run(&["help"]), bare);
+    // `oak help <command>` still renders clap's per-command help.
+    assert!(run(&["help", "commit"]).contains("Usage: oak commit"));
+}

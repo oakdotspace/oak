@@ -4,176 +4,23 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 
 ## Contents
 
-- [Start a repo](#start-a-repo): init, clone, login/logout/whoami
-- [Snapshot changes](#snapshot-changes): status, info, diff, commit, restore, reset
-- [History](#history): log, hash
-- [Branches](#branches): start, branch, switch, desc, finish, close, split, merge, findings
-- [Sync](#sync): push, pull, fetch, watch, config
-- [Releases and tags](#releases-and-tags): release (alias tag) list, view, create, edit, delete, upload, download, push
+- [Create or get a repo](#create-or-get-a-repo): init, clone
+- [Working tree](#working-tree): status, diff, commit, restore, reset, change capture/export
+- [Branches & tasks](#branches--tasks): branch, start, switch, stacked branches, desc, finish, close, split
+- [Review & merge](#review--merge): merge, findings (approvals: [Teams](#approvals))
+- [History & inspection](#history--inspection): log, hash, info, agent state, file/tree/refs inspect
+- [Sparse checkouts](#sparse-checkouts): sparse, restricted content
+- [Sync with the server](#sync-with-the-server): push, pull, fetch, watch, config
+- [Account & repos](#account--repos): login/logout/whoami, repo visibility
 - [Teams and ownership boundaries](#teams-and-ownership-boundaries): access, owners, team, approve, partial checkouts, repo move/adopt
-- [Sparse checkouts](#sparse-checkouts)
+- [Releases and tags](#releases-and-tags): release (alias tag) list, view, create, edit, delete, upload, download, push
+- [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
-- [More](#more): export, archive, open, feedback, environment, completions, upgrade
-- [Pinned local file evidence](#pinned-local-file-evidence): file inspect, tree inspect, refs inspect
+- [Repo health](#repo-health): doctor, blob info
+- [More](#more): export, environment, archive, open, feedback, completions, upgrade
+- [MCP server](#mcp-server): oak mcp
 
-## Pinned local file evidence
-
-### oak file inspect --at HEAD|FULL_HASH --json PATH [--max-bytes N]
-
-Inspect one committed file in a native local SQLite checkout without changing
-refs, database contents, or the working tree. `PATH` is repository-relative
-(even from a subdirectory), slash-separated, and cannot contain `..`, dot,
-empty or control components. Tracked `.oak/workflows` files are supported;
-paths are looked up only in committed trees, never read from the filesystem.
-`--at` is required: `HEAD` resolves once
-inside a pinned read snapshot; an explicit revision must be 64 lowercase hex
-characters. Branch names, prefixes, Git backends and mounts are unsupported
-locally; remote repositories use `--remote` (below). No hydration or working-copy fallback occurs.
-
-The metadata-only JSON binds the local repository root, resolved commit, root
-tree, containing tree, path, blob hash, file mode and declared/verified logical
-size. `verified` means the V1 commit header binds the root, visited tree objects
-are canonical and hash-verified, and the decoded file bytes match their hash
-and declared size. It does **not** verify the unhashed V1 change list, ancestor
-closure, unrelated files, or remote durability. Symlink content means its
-recorded target bytes; no target is followed. Binary bytes are hashed normally.
-The canonical empty blob requires no stored payload.
-`evidence.proof_scope` repeats the local snapshot source and the `commit_files`,
-ancestor-closure, and remote-durability exclusions for machine consumers.
-
-`status` distinguishes `verified`, `path_missing` (proven against visited trees),
-`object_missing`, `corrupt`, `budget_exceeded`, `unsupported` and `unavailable`
-(e.g. database I/O). Only verified exits 0; reported non-verified evidence exits
-1. Usage/backend/open errors use the standard JSON error envelope/exit contract.
-No file content is emitted unless `--output` is given.
-
-Verified evidence also carries `content_sha256` (SHA-256 of the logical bytes)
-and a separate `storage` object describing the local stored representation
-(`representation`, `codec`: `none`/`zstd`/`unknown`, `stored_bytes`). Sizes and
-`blob` always describe decoded logical bytes, never codec bytes.
-
-`--output FILE` also writes the verified logical bytes to a NEW file (owner-only
-permissions). Bytes are staged in a private temp file beside it and published
-with a no-clobber rename only after hash verification; `..` is resolved
-lexically against the current directory, and an existing path or a path inside
-`.oak` is refused, and nothing is created when the
-file does not verify. The JSON `output` object reports `written` and `bytes`.
-
-### oak tree inspect --at HEAD|FULL_HASH --json [--max-files N] [--max-bytes B]
-
-List one pinned commit's complete path set from the local SQLite snapshot:
-per file `path`, `mode`, `blob`, logical `size`, `sha256` and `status`. Every
-tree is canonical-hash-verified and every listed file's bytes are verified
-against the blob hash. Budgets (default 100000 files / 1 GiB of logical bytes)
-stop the listing at an explicit point: `truncated: true` plus
-`truncation.limit` and `truncation.next_path`, and a larger-budget command in
-`recommended_next_commands`. `complete: true` (exit 0) only when every path was
-listed and verified; missing objects stay listed with their own status.
-
-### oak refs inspect [--json] [--max-branches N]
-
-Every local ref from ONE pinned SQLite read transaction: `current_branch`,
-`attached`, legacy `metadata.head`, every branch's own head, parent
-inheritance (`effective_head`, `inherited_from`) and the effective HEAD with
-its `source` (`current_branch_head`, `parent_inheritance`,
-`detached_legacy_head`, `absent`). `disagreements[]` flags e.g.
-`legacy_head_differs`, `head_commit_missing`, `parent_cycle`,
-`dangling_parent`, `current_branch_unknown`. Exit 0 only when `consistent`.
-Read-only; no network.
-
-### oak file inspect --remote --at BRANCH|FULL_HASH PATH [--json] [--max-bytes N]
-
-Read one committed file from the configured remote without a clone or checkout.
-A branch name is pinned once from the remote branch list; a full 64-hex hash is
-used as-is (abbreviations are rejected). Only that commit's metadata is fetched,
-then the file's bytes come from the permission-checked raw route and are
-admitted only when they hash to the pinned manifest entry (cached verified
-bytes are reused). Local refs never change. Without `--json` it prints the exact
-bytes; `--json` binds `commit`, `head_source`, `blob`, `mode`, `status`
-(`verified`, `path_missing`, `not_a_file`, `access_denied`, `not_found`,
-`budget_exceeded`, `hash_mismatch`, `invalid_path`, `unavailable`), UTF-8
-`content` (or `content_omitted_reason: "binary"`) and an `acquisition` receipt.
-Only verified exits 0.
-
-The logical blob budget defaults to 16 MiB and accepts 1 byte through 256 MiB;
-stored blob bytes are capped at that budget plus 1 MiB. Trees are capped at
-16 MiB each / 64 MiB total along the selected path, commit headers at 64 KiB,
-reference fields at 64 KiB, HEAD parent walks at 128 branches, paths at 4096
-bytes / 128 components, and zstd decoder windows at 8 MiB.
-Exhaustion is inconclusive, never proof of corruption. SQLite raw and zstd blob
-codecs are handled explicitly; unknown codecs/formats are not skipped. Existing
-legacy tree-entry rows are supported; a schema without codec/content columns is
-reported unsupported, never auto-migrated. SQLite may use WAL coordination
-sidecars while keeping its normal locking and read-snapshot semantics.
-
-## Immutable working-tree change capture
-
-### oak change capture --json [PATHS...]
-
-Capture the working tree's selected changes as immutable blobs and a derived
-tree in the native local SQLite repository without creating a commit, advancing
-HEAD or another ref, changing working-tree files, contacting the network, or
-using/updating the stat cache. With no paths the scope is full; path arguments
-use exact-or-descendant matching and are resolved lexically, so selecting a
-symlink selects the link rather than its target. On POSIX, literal backslashes
-in physical paths or path arguments are rejected before file bodies are stored,
-because Oak's canonical path format cannot round-trip those filename bytes.
-Windows path separators remain supported.
-
-Base paths outside the sparse cone are preserved. Restricted and declared
-known-loss base paths whose marked blobs are missing locally are also preserved,
-even when replacement paths are present in the working tree. Whole-tree capture
-reports these exclusions in JSON `warnings` and effective-scope counts, and in
-human warnings; present excluded bytes are explicitly reported as not captured.
-An explicit path scope containing a present unavailable base path fails with
-`capture_scope_excluded` before storing any selected bytes. Restriction remedies
-require access from an org admin; known-loss exclusions concern recorded missing
-content. Capture never grants access, clears either marker, or recovers content.
-
-The versioned receipt binds repository authority (stored origin, owner, name),
-the current branch's effective base commit/tree, requested scope, and a portable
-`CanonicalChangeSetV1` identity. That identity is BLAKE3 over domain-separated,
-length-framed fields: verified derived base/result trees and canonical ordered
-path before/after blob+mode states. It never hashes JSON, rendered hunks,
-timestamps, repository names, or commit/ref names.
-
-Receipt path and change samples are capped at 64 items. Their full counts,
-omitted counts, and completeness flags make truncation explicit; the identity
-still covers the complete canonical scope and change set. The receipt reports
-requested scope separately from the effective intersection with the sparse cone
-and unavailable-base exclusions. Stored origins are normalized and omit URL
-userinfo, query, and fragment data.
-
-Capture reads back and verifies every selected new blob row and each canonical
-node identity in the stored result-tree closure, including legacy tree rows.
-It does not hydrate or byte-verify unchanged
-inherited blobs, so the receipt says that inherited missing objects may remain.
-Selected regular-file bodies are currently read whole; backend scheduling
-limits aggregate in-flight work, but capture does not claim a strict per-file
-memory bound.
-
-Oak's workdir lock excludes cooperative Oak writers during capture. Ordinary
-filesystem writers do not honor that lock, so capture is explicitly non-atomic:
-per-file before/after metadata plus a second inventory detect observed races and
-return `worktree_capture_raced`, but success is not a claim that the filesystem
-provided an atomic point-in-time snapshot. Missing base commit/tree objects are
-reported as typed incomplete-local-data errors before working bytes are stored.
-Only the current v1 Oak object format is supported in this initial slice.
-
-### oak change export CAPTURE_ID --output FILE [--json]
-
-Export one durable local capture occurrence as a self-contained ZIP64 archive.
-The archive contains the complete canonical change descriptor plus deduplicated
-logical bytes for every referenced before/after blob. Export opens the SQLite
-repository read-only, never scans the current worktree, contacts no remote, and
-does not hydrate missing content. It creates a private temporary file in the
-output's existing parent and atomically publishes without replacing an existing
-file, symlink, or directory. Missing, restricted, known-lost, or corrupt local
-content fails before publication. Repositories predating durable capture tables
-must be opened with a compatible current Oak binary and recaptured; export does
-not migrate or backfill them.
-
-## Start a repo
+## Create or get a repo
 
 ### oak init [PATH]
 Initialize a repository in the current (or given) directory.
@@ -226,60 +73,7 @@ the repo opens an interactive picker — always pass it when unattended.
   null`, `result.detached: true`). `oak commit` refuses until `oak switch -c`.
 - `-r, --remote URL` — server URL
 
-### oak login / logout / whoami [-r URL]
-Authenticate against an Oak server; `whoami` prints the logged-in username.
-
-### oak repo visibility [public|private] [--repo ORG/REPO] [-r URL] [--json]
-With no argument, print whether the repo is public or private. `public` or
-`private` changes it; only owners and admins of the owning organization may.
-The repo defaults to the current checkout's. Setting the current value is a
-no-op (`"changed": false` in JSON). Exit `6` when the repo is not found, the
-caller isn't allowed, or the server is unreachable.
-
-### oak site SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
-Oak Pages: static sites served at `https://NAME.oak.page/` from a folder of a
-repo's `main` branch. Names are globally unique DNS labels (lowercase letters,
-digits, inner `-`, max 63, no `--` at characters 3-4); one repo can have many
-sites. The repo defaults to the current checkout's. `--json` prints the
-server's JSON unchanged.
-
-```bash
-oak site check docs                       # is the name free? (exit 1 when taken)
-oak site create docs --dir public --spa   # prints https://docs.oak.page/
-oak site list [--org ORG]                 # this repo's sites, or an organization's
-oak site show docs
-oak site set docs --dir site --no-spa
-oak site set docs --password-user ann --password-file pw.txt   # or --no-password
-oak site rename docs handbook
-oak site deploys docs
-oak site redeploy docs                    # exit 1 if the deploy fails
-oak site rollback docs [--to ID]
-oak site rm docs --yes
-oak open --site docs                      # open https://docs.oak.page/
-```
-
-Server errors exit `6` with the server's message; bad names exit `2`.
-
-### oak doctor --repo ORG/REPO [-r URL] --verify metadata [--json]
-Inspect remote commit/tree/blob/mapping integrity. `--verify metadata` is the
-cheap structural mode. Physical `existence`/`bytes` modes require login;
-`--verify bytes` additionally requires `--depth` and an explicit
-`--max-chunks` or `--max-bytes`. JSON may include non-fatal operator
-`advisories` for safely readable legacy trees above current write policy.
-JSON adds `outcome`: `verified` (exit 0), `failed` (exit 6), or `inconclusive`
-(exit 8 — the proof ran out of budget; narrow it with `--depth N`).
-
-### oak blob info HASH --repo ORG/REPO [-r URL] [--depth N [--branch NAME]] [--json]
-Platform-admin, target-only byte evidence. It is deliberately bounded at
-100,000 chunks / 256 MiB and reports truncation instead of adding an unbounded
-bypass; unrelated reachable blobs do not consume the target byte budget.
-Target history is bounded by the server's advertised profile (modern servers
-cover up to 100,000 reachable commits). If an older server's smaller history
-window is the only truncation, the command succeeds and prints the proven
-scope; pass `--depth N` (and optionally `--branch NAME`) to choose an explicit
-bounded primary-chain scope.
-
-## Snapshot changes
+## Working tree
 
 ### oak status
 - `--json` — machine-readable; `--compact` — bounded JSON with recall metadata
@@ -290,18 +84,6 @@ bounded primary-chain scope.
 Full JSON retains `changes` for compatibility and also separates
 `working_changes` (uncommitted, relative to current HEAD) from
 `branch_changes` (committed contribution, exact fork base to branch head).
-
-### oak info [--json]
-Repo/branch metadata (org/repo link, remote, current branch).
-
-### oak agent state [--json] [--compact] [--refresh] [--publication-after ID]
-One compact JSON document with current state and the next useful agent
-actions. `--refresh` also refreshes remote freshness fields and read-only
-observations for displayed interrupted branch-head publications. Continue a
-bounded publication page with `--publication-after ID`. After separately
-accepting an exact operation's unknown outcome, `oak agent publication forget
-ID --acknowledge-unknown --json` removes only that local record without network
-access; it refuses a record owned by a live process.
 
 ### oak diff [REVS] [PATHS]
 Up to two leading args naming a branch/commit (unique hash prefix ≥ 4 hex
@@ -377,17 +159,74 @@ Restore files to HEAD (or `--source` commit) state. `-f` skips confirmation.
 Discard uncommitted changes (whole tree, or one path). `-f` skips
 confirmation.
 
-## History
+### Immutable working-tree change capture
 
-### oak log [PATHS]
-- `-n N`, `--oneline`, `-v` (changed files), `--json`
-- `-S TERM` — commits changing occurrence count of a literal (git log -S)
-- `-G PATTERN` — commits whose changed lines match a regex (git log -G)
+#### oak change capture --json [PATHS...]
 
-### oak hash
-Print the current HEAD commit hash.
+Capture the working tree's selected changes as immutable blobs and a derived
+tree in the native local SQLite repository without creating a commit, advancing
+HEAD or another ref, changing working-tree files, contacting the network, or
+using/updating the stat cache. With no paths the scope is full; path arguments
+use exact-or-descendant matching and are resolved lexically, so selecting a
+symlink selects the link rather than its target. On POSIX, literal backslashes
+in physical paths or path arguments are rejected before file bodies are stored,
+because Oak's canonical path format cannot round-trip those filename bytes.
+Windows path separators remain supported.
 
-## Branches
+Base paths outside the sparse cone are preserved. Restricted and declared
+known-loss base paths whose marked blobs are missing locally are also preserved,
+even when replacement paths are present in the working tree. Whole-tree capture
+reports these exclusions in JSON `warnings` and effective-scope counts, and in
+human warnings; present excluded bytes are explicitly reported as not captured.
+An explicit path scope containing a present unavailable base path fails with
+`capture_scope_excluded` before storing any selected bytes. Restriction remedies
+require access from an org admin; known-loss exclusions concern recorded missing
+content. Capture never grants access, clears either marker, or recovers content.
+
+The versioned receipt binds repository authority (stored origin, owner, name),
+the current branch's effective base commit/tree, requested scope, and a portable
+`CanonicalChangeSetV1` identity. That identity is BLAKE3 over domain-separated,
+length-framed fields: verified derived base/result trees and canonical ordered
+path before/after blob+mode states. It never hashes JSON, rendered hunks,
+timestamps, repository names, or commit/ref names.
+
+Receipt path and change samples are capped at 64 items. Their full counts,
+omitted counts, and completeness flags make truncation explicit; the identity
+still covers the complete canonical scope and change set. The receipt reports
+requested scope separately from the effective intersection with the sparse cone
+and unavailable-base exclusions. Stored origins are normalized and omit URL
+userinfo, query, and fragment data.
+
+Capture reads back and verifies every selected new blob row and each canonical
+node identity in the stored result-tree closure, including legacy tree rows.
+It does not hydrate or byte-verify unchanged
+inherited blobs, so the receipt says that inherited missing objects may remain.
+Selected regular-file bodies are currently read whole; backend scheduling
+limits aggregate in-flight work, but capture does not claim a strict per-file
+memory bound.
+
+Oak's workdir lock excludes cooperative Oak writers during capture. Ordinary
+filesystem writers do not honor that lock, so capture is explicitly non-atomic:
+per-file before/after metadata plus a second inventory detect observed races and
+return `worktree_capture_raced`, but success is not a claim that the filesystem
+provided an atomic point-in-time snapshot. Missing base commit/tree objects are
+reported as typed incomplete-local-data errors before working bytes are stored.
+Only the current v1 Oak object format is supported in this initial slice.
+
+#### oak change export CAPTURE_ID --output FILE [--json]
+
+Export one durable local capture occurrence as a self-contained ZIP64 archive.
+The archive contains the complete canonical change descriptor plus deduplicated
+logical bytes for every referenced before/after blob. Export opens the SQLite
+repository read-only, never scans the current worktree, contacts no remote, and
+does not hydrate missing content. It creates a private temporary file in the
+output's existing parent and atomically publishes without replacing an existing
+file, symlink, or directory. Missing, restricted, known-lost, or corrupt local
+content fails before publication. Repositories predating durable capture tables
+must be opened with a compatible current Oak binary and recaptured; export does
+not migrate or backfill them.
+
+## Branches & tasks
 
 ### oak branch [list|show|diff|review|triage|rename|close] [--json]
 - bare / `list` — list branches; `--show-current` prints the current name
@@ -447,6 +286,21 @@ what to retry.
   clean tree, or `--clean`); `--parent main` is an ordinary branch
 - Bare `oak switch` is an interactive picker — avoid unattended
 
+### Recovering an interrupted switch
+
+A switch records durable recovery intent before changing files and updates
+branch references after materialization. If the process is killed, status and
+repository writes report the interrupted switch and name the exact
+`oak switch TARGET` command to resume it. Re-run that command; do not commit the
+partial working tree or delete `.oak/switch-journal.json`.
+
+Recovery checks affected paths against their original and intended contents
+before writing. If an affected path was edited after the interruption, recovery
+stops without changing files. Move that edited path outside the checkout to
+preserve it, then retry. Newly created files outside the recorded switch paths
+are preserved. A prior `--clean` request still authorizes deleting the original
+untracked files recorded by that switch; it does not authorize deleting new
+unrelated files created after the interruption.
 ### Stacked branches
 A stacked branch's parent is another open branch (`main <- a <- b`), so its
 work builds on unmerged work.
@@ -519,6 +373,11 @@ Picks before the first `split` rewrite the source branch in place. Split
 segments are parented on main, so each must stand alone on main — a dependent
 segment conflicts and **nothing is written**. Preview with `--dry-run`.
 
+## Review & merge
+
+Findings, ownership-boundary approvals ([Approvals](#approvals)) and CI gate
+the merge; see [ci-and-merging.md](ci-and-merging.md).
+
 ### oak merge [BRANCH]
 Squash-merge into `main`, server-side, CI-gated. A stacked branch is refused:
 land the bottom of its stack first (see [Stacked branches](#stacked-branches)),
@@ -542,7 +401,165 @@ oak findings reopen fd-12
 `--reason` is `intentional`, `wrong`, or `not_worth_it`. `security` and
 `approach` findings can only be resolved by a person on the branch page.
 
-## Sync
+## History & inspection
+
+### oak log [PATHS]
+- `-n N`, `--oneline`, `-v` (changed files), `--json`
+- `-S TERM` — commits changing occurrence count of a literal (git log -S)
+- `-G PATTERN` — commits whose changed lines match a regex (git log -G)
+
+### oak hash
+Print the current HEAD commit hash.
+
+### oak info [--json]
+Repo/branch metadata (org/repo link, remote, current branch).
+
+### oak agent state [--json] [--compact] [--refresh] [--publication-after ID]
+One compact JSON document with current state and the next useful agent
+actions. `--refresh` also refreshes remote freshness fields and read-only
+observations for displayed interrupted branch-head publications. Continue a
+bounded publication page with `--publication-after ID`. After separately
+accepting an exact operation's unknown outcome, `oak agent publication forget
+ID --acknowledge-unknown --json` removes only that local record without network
+access; it refuses a record owned by a live process.
+
+### Pinned local file evidence
+
+#### oak file inspect --at HEAD|FULL_HASH --json PATH [--max-bytes N]
+
+Inspect one committed file in a native local SQLite checkout without changing
+refs, database contents, or the working tree. `PATH` is repository-relative
+(even from a subdirectory), slash-separated, and cannot contain `..`, dot,
+empty or control components. Tracked `.oak/workflows` files are supported;
+paths are looked up only in committed trees, never read from the filesystem.
+`--at` is required: `HEAD` resolves once
+inside a pinned read snapshot; an explicit revision must be 64 lowercase hex
+characters. Branch names, prefixes, Git backends and mounts are unsupported
+locally; remote repositories use `--remote` (below). No hydration or working-copy fallback occurs.
+
+The metadata-only JSON binds the local repository root, resolved commit, root
+tree, containing tree, path, blob hash, file mode and declared/verified logical
+size. `verified` means the V1 commit header binds the root, visited tree objects
+are canonical and hash-verified, and the decoded file bytes match their hash
+and declared size. It does **not** verify the unhashed V1 change list, ancestor
+closure, unrelated files, or remote durability. Symlink content means its
+recorded target bytes; no target is followed. Binary bytes are hashed normally.
+The canonical empty blob requires no stored payload.
+`evidence.proof_scope` repeats the local snapshot source and the `commit_files`,
+ancestor-closure, and remote-durability exclusions for machine consumers.
+
+`status` distinguishes `verified`, `path_missing` (proven against visited trees),
+`object_missing`, `corrupt`, `budget_exceeded`, `unsupported` and `unavailable`
+(e.g. database I/O). Only verified exits 0; reported non-verified evidence exits
+1. Usage/backend/open errors use the standard JSON error envelope/exit contract.
+No file content is emitted unless `--output` is given.
+
+Verified evidence also carries `content_sha256` (SHA-256 of the logical bytes)
+and a separate `storage` object describing the local stored representation
+(`representation`, `codec`: `none`/`zstd`/`unknown`, `stored_bytes`). Sizes and
+`blob` always describe decoded logical bytes, never codec bytes.
+
+`--output FILE` also writes the verified logical bytes to a NEW file (owner-only
+permissions). Bytes are staged in a private temp file beside it and published
+with a no-clobber rename only after hash verification; `..` is resolved
+lexically against the current directory, and an existing path or a path inside
+`.oak` is refused, and nothing is created when the
+file does not verify. The JSON `output` object reports `written` and `bytes`.
+
+#### oak tree inspect --at HEAD|FULL_HASH --json [--max-files N] [--max-bytes B]
+
+List one pinned commit's complete path set from the local SQLite snapshot:
+per file `path`, `mode`, `blob`, logical `size`, `sha256` and `status`. Every
+tree is canonical-hash-verified and every listed file's bytes are verified
+against the blob hash. Budgets (default 100000 files / 1 GiB of logical bytes)
+stop the listing at an explicit point: `truncated: true` plus
+`truncation.limit` and `truncation.next_path`, and a larger-budget command in
+`recommended_next_commands`. `complete: true` (exit 0) only when every path was
+listed and verified; missing objects stay listed with their own status.
+
+#### oak refs inspect [--json] [--max-branches N]
+
+Every local ref from ONE pinned SQLite read transaction: `current_branch`,
+`attached`, legacy `metadata.head`, every branch's own head, parent
+inheritance (`effective_head`, `inherited_from`) and the effective HEAD with
+its `source` (`current_branch_head`, `parent_inheritance`,
+`detached_legacy_head`, `absent`). `disagreements[]` flags e.g.
+`legacy_head_differs`, `head_commit_missing`, `parent_cycle`,
+`dangling_parent`, `current_branch_unknown`. Exit 0 only when `consistent`.
+Read-only; no network.
+
+#### oak file inspect --remote --at BRANCH|FULL_HASH PATH [--json] [--max-bytes N]
+
+Read one committed file from the configured remote without a clone or checkout.
+A branch name is pinned once from the remote branch list; a full 64-hex hash is
+used as-is (abbreviations are rejected). Only that commit's metadata is fetched,
+then the file's bytes come from the permission-checked raw route and are
+admitted only when they hash to the pinned manifest entry (cached verified
+bytes are reused). Local refs never change. Without `--json` it prints the exact
+bytes; `--json` binds `commit`, `head_source`, `blob`, `mode`, `status`
+(`verified`, `path_missing`, `not_a_file`, `access_denied`, `not_found`,
+`budget_exceeded`, `hash_mismatch`, `invalid_path`, `unavailable`), UTF-8
+`content` (or `content_omitted_reason: "binary"`) and an `acquisition` receipt.
+Only verified exits 0.
+
+The logical blob budget defaults to 16 MiB and accepts 1 byte through 256 MiB;
+stored blob bytes are capped at that budget plus 1 MiB. Trees are capped at
+16 MiB each / 64 MiB total along the selected path, commit headers at 64 KiB,
+reference fields at 64 KiB, HEAD parent walks at 128 branches, paths at 4096
+bytes / 128 components, and zstd decoder windows at 8 MiB.
+Exhaustion is inconclusive, never proof of corruption. SQLite raw and zstd blob
+codecs are handled explicitly; unknown codecs/formats are not skipped. Existing
+legacy tree-entry rows are supported; a schema without codec/content columns is
+reported unsupported, never auto-migrated. SQLite may use WAL coordination
+sidecars while keeping its normal locking and read-snapshot semantics.
+
+## Sparse checkouts
+
+A Perforce-style partial checkout: the cone is your client view, and the
+server's ownership boundaries play the part of protections.
+
+```bash
+oak clone acme/monorepo --path services/billing,libs/shared  # download only these
+oak sparse add docs/api        # widen: downloads + writes docs/api, then re-syncs
+oak sparse set services/billing # narrow: removes the other paths from disk
+oak sparse remove docs/api     # drop one prefix from the cone
+oak sparse disable             # full checkout (downloads everything)
+oak sparse list --json         # {"sparse":true,"paths":[...]}
+```
+
+### oak sparse [list|show|set|add|remove|disable] [--json]
+Scope the working tree to path prefixes (the "cone"). Out-of-cone files stay
+in the repo and are carried forward verbatim by commits, but aren't
+downloaded or written. `set` replaces the cone, `add` extends it, `disable`
+returns to a full checkout; each re-syncs the working tree in place.
+
+- A cone change **refuses** (and changes nothing) while uncommitted or
+  untracked files sit in the old *or* new cone — the re-sync would overwrite
+  or delete them. Commit, `oak reset`, or move them first.
+- Content entering the cone is downloaded during the command. If it can't be
+  (offline, no remote), the command refuses and the cone stays as it was.
+- Work only inside the cone: `oak status`/`oak commit` ignore out-of-cone
+  files (both warn when such files exist on disk), and `oak commit <path>`
+  outside the cone is an error — `oak sparse add <path>` first.
+- `oak restore`/`oak reset` stay inside the cone. A merge/sync conflict on an
+  out-of-cone path stops with "widen the cone with `oak sparse add <path>`".
+
+### Restricted (server-withheld) content
+Files under a path you aren't granted on keep their names and hashes (so
+clone/pull verify) but their content is withheld. Clone, pull and switch
+skip them with `N file(s) are under restricted paths — content withheld by
+the server (ask an org admin for access)`; status and commit never treat
+them as deleted, and commits carry them forward unchanged. Restoring one, or
+a merge conflict on one, fails with the same access message. Changes you
+make under a restricted path warn at commit time — the server will likely
+refuse the push.
+
+Recovery is an access grant, not a repair: once an admin grants access,
+plain `oak pull` (even with nothing new upstream) downloads and writes the
+newly readable files. Never `oak pull --force` or `oak reset` to "fix"
+withheld files.
+
+## Sync with the server
 
 ### oak push
 - `-f` — force: overwrite diverged remote history
@@ -617,41 +634,17 @@ credential-shaped names (`.env`, `*.pem`, `id_rsa`), and clears them when the
 work is committed or watch stops. `oak watch status --json` reports `working`
 (`shared`, `waiting_for_push`, `unsupported`, `forbidden`, `refused`, `error`).
 
-## Releases and tags
+## Account & repos
 
-A tag and a release are one object: an immutable name on a commit on
-`main`, with optional title, notes, draft/prerelease, and assets. `oak tag`
-is an alias of `oak release`. `oak pull` / `oak clone` sync every published
-tag and its asset list into the local cache; asset **bytes are never
-downloaded** until `oak release download`. Assets are stored with the same
-content-defined chunking as files, so upload sends only chunks the server
-lacks. Needs a server advertising `release_protocol` with releases enabled
-for the repo.
+### oak login / logout / whoami [-r URL]
+Authenticate against an Oak server; `whoami` prints the logged-in username.
 
-```bash
-oak release create v1.2.0 dist/*.tar.gz --title "1.2.0" --notes-file NOTES.md --json
-oak tag create checkpoint                     # no title or files, on main's head
-oak release create v1.1.9 --commit 3fa2c1 --draft   # older main commit, draft
-oak release list [--limit N] [--offline] --json
-oak release view v1.2.0 [--offline] --json
-oak release edit v1.2.0 --publish | --finalize | --title T | --clear-notes
-oak release upload v1.2.0 extra.zip [--as NAME] --json
-oak release download v1.2.0 [ASSET...] -d out/ --json   # verified by content hash
-oak release remove-asset v1.2.0 extra.zip
-oak release push                      # publish tags kept by `oak clone <git-url>` (after `oak push`)
-oak release delete v1.2.0 --yes
-```
-
-- Tags never move: `create` of an existing name with a different commit
-  fails (`tag_exists`); delete it first to reuse the name. Recreating an
-  identical tag reports `"outcome": "unchanged"`.
-- `--commit` must be on `main`'s first-parent history (`not_on_main`,
-  exit 2). It defaults to `main`'s head; prefixes resolve locally.
-- Drafts are visible only to writers and are not synced by pull.
-  `--finalize` freezes the asset list.
-- `download` writes through a temp file and refuses to overwrite a
-  different existing file without `--force`; an identical file is reported
-  `already_present`.
+### oak repo visibility [public|private] [--repo ORG/REPO] [-r URL] [--json]
+With no argument, print whether the repo is public or private. `public` or
+`private` changes it; only owners and admins of the owning organization may.
+The repo defaults to the current checkout's. Setting the current value is a
+no-op (`"changed": false` in JSON). Exit `6` when the repo is not found, the
+caller isn't allowed, or the server is unreachable.
 
 ## Teams and ownership boundaries
 
@@ -782,51 +775,67 @@ oak grep --remote "fn verify" --json -- libs/auth  # server-side search of main;
 results are redacted by the server, not hash-verified (`verified: false`);
 `oak cat --remote` bytes are verified.
 
-## Sparse checkouts
+## Releases and tags
 
-A Perforce-style partial checkout: the cone is your client view, and the
-server's ownership boundaries play the part of protections.
+A tag and a release are one object: an immutable name on a commit on
+`main`, with optional title, notes, draft/prerelease, and assets. `oak tag`
+is an alias of `oak release`. `oak pull` / `oak clone` sync every published
+tag and its asset list into the local cache; asset **bytes are never
+downloaded** until `oak release download`. Assets are stored with the same
+content-defined chunking as files, so upload sends only chunks the server
+lacks. Needs a server advertising `release_protocol` with releases enabled
+for the repo.
 
 ```bash
-oak clone acme/monorepo --path services/billing,libs/shared  # download only these
-oak sparse add docs/api        # widen: downloads + writes docs/api, then re-syncs
-oak sparse set services/billing # narrow: removes the other paths from disk
-oak sparse remove docs/api     # drop one prefix from the cone
-oak sparse disable             # full checkout (downloads everything)
-oak sparse list --json         # {"sparse":true,"paths":[...]}
+oak release create v1.2.0 dist/*.tar.gz --title "1.2.0" --notes-file NOTES.md --json
+oak tag create checkpoint                     # no title or files, on main's head
+oak release create v1.1.9 --commit 3fa2c1 --draft   # older main commit, draft
+oak release list [--limit N] [--offline] --json
+oak release view v1.2.0 [--offline] --json
+oak release edit v1.2.0 --publish | --finalize | --title T | --clear-notes
+oak release upload v1.2.0 extra.zip [--as NAME] --json
+oak release download v1.2.0 [ASSET...] -d out/ --json   # verified by content hash
+oak release remove-asset v1.2.0 extra.zip
+oak release push                      # publish tags kept by `oak clone <git-url>` (after `oak push`)
+oak release delete v1.2.0 --yes
 ```
 
-### oak sparse [list|show|set|add|remove|disable] [--json]
-Scope the working tree to path prefixes (the "cone"). Out-of-cone files stay
-in the repo and are carried forward verbatim by commits, but aren't
-downloaded or written. `set` replaces the cone, `add` extends it, `disable`
-returns to a full checkout; each re-syncs the working tree in place.
+- Tags never move: `create` of an existing name with a different commit
+  fails (`tag_exists`); delete it first to reuse the name. Recreating an
+  identical tag reports `"outcome": "unchanged"`.
+- `--commit` must be on `main`'s first-parent history (`not_on_main`,
+  exit 2). It defaults to `main`'s head; prefixes resolve locally.
+- Drafts are visible only to writers and are not synced by pull.
+  `--finalize` freezes the asset list.
+- `download` writes through a temp file and refuses to overwrite a
+  different existing file without `--force`; an identical file is reported
+  `already_present`.
 
-- A cone change **refuses** (and changes nothing) while uncommitted or
-  untracked files sit in the old *or* new cone — the re-sync would overwrite
-  or delete them. Commit, `oak reset`, or move them first.
-- Content entering the cone is downloaded during the command. If it can't be
-  (offline, no remote), the command refuses and the cone stays as it was.
-- Work only inside the cone: `oak status`/`oak commit` ignore out-of-cone
-  files (both warn when such files exist on disk), and `oak commit <path>`
-  outside the cone is an error — `oak sparse add <path>` first.
-- `oak restore`/`oak reset` stay inside the cone. A merge/sync conflict on an
-  out-of-cone path stops with "widen the cone with `oak sparse add <path>`".
+## Sites
 
-### Restricted (server-withheld) content
-Files under a path you aren't granted on keep their names and hashes (so
-clone/pull verify) but their content is withheld. Clone, pull and switch
-skip them with `N file(s) are under restricted paths — content withheld by
-the server (ask an org admin for access)`; status and commit never treat
-them as deleted, and commits carry them forward unchanged. Restoring one, or
-a merge conflict on one, fails with the same access message. Changes you
-make under a restricted path warn at commit time — the server will likely
-refuse the push.
+### oak site SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
+Oak Pages: static sites served at `https://NAME.oak.page/` from a folder of a
+repo's `main` branch. Names are globally unique DNS labels (lowercase letters,
+digits, inner `-`, max 63, no `--` at characters 3-4); one repo can have many
+sites. The repo defaults to the current checkout's. `--json` prints the
+server's JSON unchanged.
 
-Recovery is an access grant, not a repair: once an admin grants access,
-plain `oak pull` (even with nothing new upstream) downloads and writes the
-newly readable files. Never `oak pull --force` or `oak reset` to "fix"
-withheld files.
+```bash
+oak site check docs                       # is the name free? (exit 1 when taken)
+oak site create docs --dir public --spa   # prints https://docs.oak.page/
+oak site list [--org ORG]                 # this repo's sites, or an organization's
+oak site show docs
+oak site set docs --dir site --no-spa
+oak site set docs --password-user ann --password-file pw.txt   # or --no-password
+oak site rename docs handbook
+oak site deploys docs
+oak site redeploy docs                    # exit 1 if the deploy fails
+oak site rollback docs [--to ID]
+oak site rm docs --yes
+oak open --site docs                      # open https://docs.oak.page/
+```
+
+Server errors exit `6` with the server's message; bad names exit `2`.
 
 ## Retention
 
@@ -857,6 +866,27 @@ records them with the known-lost content: clone and pull skip them and warn
 This is policy, not damage: don't `oak pull --force`, `oak doctor` or
 re-clone to "fix" it. Older Oak versions get an HTTP 409 asking them to
 upgrade (or to clone `--shallow`) when history they need has expired.
+
+## Repo health
+
+### oak doctor --repo ORG/REPO [-r URL] --verify metadata [--json]
+Inspect remote commit/tree/blob/mapping integrity. `--verify metadata` is the
+cheap structural mode. Physical `existence`/`bytes` modes require login;
+`--verify bytes` additionally requires `--depth` and an explicit
+`--max-chunks` or `--max-bytes`. JSON may include non-fatal operator
+`advisories` for safely readable legacy trees above current write policy.
+JSON adds `outcome`: `verified` (exit 0), `failed` (exit 6), or `inconclusive`
+(exit 8 — the proof ran out of budget; narrow it with `--depth N`).
+
+### oak blob info HASH --repo ORG/REPO [-r URL] [--depth N [--branch NAME]] [--json]
+Platform-admin, target-only byte evidence. It is deliberately bounded at
+100,000 chunks / 256 MiB and reports truncation instead of adding an unbounded
+bypass; unrelated reachable blobs do not consume the target byte budget.
+Target history is bounded by the server's advertised profile (modern servers
+cover up to 100,000 reachable commits). If an older server's smaller history
+window is the only truncation, the command succeeds and prints the proven
+scope; pass `--depth N` (and optionally `--branch NAME`) to choose an explicit
+bounded primary-chain scope.
 
 ## More
 
@@ -1031,18 +1061,3 @@ Merging and closing are not exposed. Use the CLI when you have a shell: the
 tools wrap the same `--json` commands.
 
 
-### Recovering an interrupted switch
-
-A switch records durable recovery intent before changing files and updates
-branch references after materialization. If the process is killed, status and
-repository writes report the interrupted switch and name the exact
-`oak switch TARGET` command to resume it. Re-run that command; do not commit the
-partial working tree or delete `.oak/switch-journal.json`.
-
-Recovery checks affected paths against their original and intended contents
-before writing. If an affected path was edited after the interruption, recovery
-stops without changing files. Move that edited path outside the checkout to
-preserve it, then retry. Newly created files outside the recorded switch paths
-are preserved. A prior `--clean` request still authorizes deleting the original
-untracked files recorded by that switch; it does not authorize deleting new
-unrelated files created after the interruption.
