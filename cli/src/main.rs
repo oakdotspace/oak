@@ -635,6 +635,14 @@ enum Commands {
         action: SiteCommands,
     },
 
+    /// Roots: separate timelines in this repo (your personal `~you`, team,
+    /// artifact and release-line roots). `oak root pull` puts your personal
+    /// root in `me/`, which the checkout ignores; `oak root push` saves it
+    Root {
+        #[command(subcommand)]
+        action: RootCommands,
+    },
+
     /// Manage a sparse (partial) checkout — Perforce-style.
     ///
     /// A sparse checkout scopes the working tree to a set of path prefixes
@@ -2961,6 +2969,177 @@ enum MountCommands {
     },
 }
 
+/// Flags shared by every `oak root` subcommand.
+#[derive(clap::Args, Clone, Default)]
+struct RootTargetArgs {
+    /// Repository as OWNER/NAME (default: this checkout's repo, or the one
+    /// the root directory you're in belongs to)
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: Option<String>,
+
+    /// Remote server URL
+    #[arg(short, long)]
+    remote: Option<String>,
+
+    /// Machine-readable output (list/show/create/archive print the server's
+    /// JSON unchanged)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum RootCommands {
+    /// List the roots you can see (* marks your personal root)
+    #[command(alias = "ls")]
+    List {
+        /// Include archived roots
+        #[arg(long)]
+        archived: bool,
+
+        #[command(flatten)]
+        target: RootTargetArgs,
+    },
+
+    /// Show one root: kind, owner, write mode, head and your access
+    Show {
+        /// Root name (`~name` or `name`)
+        root: String,
+
+        #[command(flatten)]
+        target: RootTargetArgs,
+    },
+
+    /// Create a root. With no arguments, makes (or returns) your personal root
+    Create {
+        /// Root name; required for team, artifact and line roots
+        name: Option<String>,
+
+        /// personal, team, artifact or line
+        #[arg(long, default_value = "personal")]
+        kind: String,
+
+        /// Owning team slug (team, artifact and line roots)
+        #[arg(long, value_name = "SLUG")]
+        owner_team: Option<String>,
+
+        /// direct or sync (default by kind); lines always use branch
+        #[arg(long, value_name = "MODE")]
+        write_mode: Option<String>,
+
+        /// For a line: the full main commit hash it starts from
+        #[arg(long, value_name = "HASH")]
+        base_commit: Option<String>,
+
+        #[command(flatten)]
+        target: RootTargetArgs,
+    },
+
+    /// Archive a root: its history stays readable, it takes no more pushes
+    Archive {
+        /// Root name (`~name` or `name`)
+        root: String,
+
+        /// Confirm archiving
+        #[arg(long, short = 'y')]
+        yes: bool,
+
+        #[command(flatten)]
+        target: RootTargetArgs,
+    },
+
+    /// Bring a root's files into a local directory (default: your personal
+    /// root into `me/` at the checkout root, other roots into `roots/NAME/`).
+    /// Files you changed locally are kept; a file changed on both sides
+    /// refuses the pull (exit 5) unless --force
+    Pull {
+        /// Root name (default: the root of the directory you're in, else your
+        /// personal root)
+        root: Option<String>,
+
+        /// Directory to hold the root
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+
+        /// On a file changed both here and on the root, take the root's copy
+        #[arg(long)]
+        force: bool,
+
+        #[command(flatten)]
+        target: RootTargetArgs,
+    },
+
+    /// Save a root directory as one commit on the root (only new file
+    /// content is sent). If the root moved since your last pull, exits 5:
+    /// pull, then push again
+    Push {
+        /// Root name (default: the root of the directory you're in, else your
+        /// personal root)
+        root: Option<String>,
+
+        /// Directory holding the root
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+
+        #[command(flatten)]
+        target: RootTargetArgs,
+    },
+}
+
+impl RootCommands {
+    fn target(&self) -> &RootTargetArgs {
+        match self {
+            RootCommands::List { target, .. }
+            | RootCommands::Show { target, .. }
+            | RootCommands::Create { target, .. }
+            | RootCommands::Archive { target, .. }
+            | RootCommands::Pull { target, .. }
+            | RootCommands::Push { target, .. } => target,
+        }
+    }
+
+    /// The shared flags, the action, and whether a destructive action was
+    /// confirmed.
+    fn into_action(self) -> (RootTargetArgs, commands::root::RootAction, bool) {
+        use commands::root::RootAction;
+        match self {
+            RootCommands::List { archived, target } => {
+                (target, RootAction::List { archived }, true)
+            }
+            RootCommands::Show { root, target } => (target, RootAction::Show { root }, true),
+            RootCommands::Create {
+                name,
+                kind,
+                owner_team,
+                write_mode,
+                base_commit,
+                target,
+            } => (
+                target,
+                RootAction::Create {
+                    kind,
+                    name,
+                    owner_team,
+                    write_mode,
+                    base_commit,
+                },
+                true,
+            ),
+            RootCommands::Archive { root, yes, target } => {
+                (target, RootAction::Archive { root }, yes)
+            }
+            RootCommands::Pull {
+                root,
+                dir,
+                force,
+                target,
+            } => (target, RootAction::Pull { root, dir, force }, true),
+            RootCommands::Push { root, dir, target } => {
+                (target, RootAction::Push { root, dir }, true)
+            }
+        }
+    }
+}
+
 /// Flags shared by every `oak site` subcommand.
 #[derive(clap::Args, Clone, Default)]
 struct SiteTargetArgs {
@@ -3387,6 +3566,7 @@ fn command_outputs_structured(command: &Commands) -> bool {
         } => *json,
         Commands::Release { action } => action.target().json,
         Commands::Site { action } => action.target().json,
+        Commands::Root { action } => action.target().json,
         Commands::Access { json, .. }
         | Commands::Retention { json, .. }
         | Commands::Owners { json, .. }
@@ -3512,6 +3692,7 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         } => true,
         Commands::Release { action } if action.target().json => true,
         Commands::Site { action } if action.target().json => true,
+        Commands::Root { action } if action.target().json => true,
         Commands::Access { json: true, .. }
         | Commands::Retention { json: true, .. }
         | Commands::Owners { json: true, .. }
@@ -5470,6 +5651,40 @@ fn main() {
             }
         })(),
 
+        Commands::Root { action } => (|| {
+            let (target, action, confirmed) = action.into_action();
+            if let commands::root::RootAction::Archive { root } = &action {
+                if !confirmed {
+                    let name = commands::root::display_name(root);
+                    if target.json || !output::can_prompt() {
+                        return Err(oak_core::OakError::InvalidArgument(format!(
+                            "archiving a root stops it taking pushes; re-run with --yes to archive {name}"
+                        )));
+                    }
+                    output::print_raw(&format!(
+                        "Archive {name}? Its history stays readable but it takes no more pushes. [y/N] "
+                    ));
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        output::info("Cancelled; nothing was archived.");
+                        return Ok(());
+                    }
+                }
+            }
+            let remote = remote_arg_or_env(target.remote.as_deref())?;
+            match rt.block_on(commands::root::run(
+                &cwd,
+                target.repo.as_deref(),
+                remote.as_deref(),
+                target.json,
+                action,
+            ))? {
+                0 => Ok(()),
+                code => output::exit_process(code),
+            }
+        })(),
+
         Commands::Sparse { action, json } => (|| {
             use commands::sparse::SparseAction;
             let action = match action {
@@ -7138,6 +7353,20 @@ fn print_help() {
         "[--site NAME] [--print|--json]",
         "Open the project in a browser (or just print its URL)",
         BLUE,
+    );
+    print_cmd(
+        "root",
+        "list|show|create|archive|pull|push [ROOT] [--json]",
+        "Separate timelines in this repo (your personal root, team roots)",
+        BLUE,
+    );
+    print_sub(
+        "pull [ROOT] [--dir PATH] [--force]",
+        "Bring a root's files into me/ (ignored by the checkout)",
+    );
+    print_sub(
+        "push [ROOT] [--dir PATH]",
+        "Save me/ as a commit on your root (exit 5: pull first)",
     );
 
     print_group("Teams & ownership", BLUE);

@@ -90,6 +90,7 @@ mod review_base_hydration;
 mod review_cold_content;
 mod review_evidence_ergonomics;
 mod review_missing_ancestry;
+mod roots;
 mod serve_workflows;
 mod server_review_api;
 mod shallow_parent_refresh;

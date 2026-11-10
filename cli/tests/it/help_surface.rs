@@ -22,6 +22,8 @@ fn handwritten_top_level_help_exposes_integrity_workflows() {
         "forget [DEST] [-f] | --orphaned",
         "publish -e CHANNEL",
         "file        inspect --at HEAD|HASH --json PATH",
+        "root        list|show|create|archive|pull|push",
+        "pull [ROOT] [--dir PATH] [--force]",
     ] {
         assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
     }

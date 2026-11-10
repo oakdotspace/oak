@@ -13,6 +13,27 @@ use crate::error::Result;
 /// it stays trackable so history that contains one still checks out.
 pub const TRACKED_OAK_FILES: &[&str] = &[".oak/attributes", ".oak/PERMISSIONS"];
 
+/// The state file `oak root pull` / `oak root push` keep at the top of a
+/// directory that holds a root (a separate timeline of the same repo). It is
+/// local bookkeeping and never tracked, in a root or in the checkout.
+pub const ROOT_STATE_FILE: &str = ".oakroot";
+
+/// Local, untracked list (inside `.oak/`) of the checkout directories that
+/// hold roots, one repo-relative path per line. Every listed directory is
+/// ignored by the checkout, so a root's files (`me/`) never land on `main`.
+pub const ROOT_DIRS_FILE: &str = "root-dirs";
+
+/// The repo-relative root directories listed in `<repo_root>/.oak/root-dirs`.
+pub fn root_dirs(repo_root: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(repo_root.join(".oak").join(ROOT_DIRS_FILE)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(|line| line.trim().trim_matches('/').to_string())
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect()
+}
+
 /// OS-generated metadata files and directories that should never be tracked.
 /// These appear on their own — a file manager browsing a directory drops a
 /// `.DS_Store`; a mounted volume gets `.fseventsd`/`.Spotlight-V100` written by
@@ -82,6 +103,13 @@ impl IgnorePatterns {
         // Fall back to .gitignore if no .oakignore exists
         if !oakignore_path.exists() && gitignore_path.exists() {
             builder.add(&gitignore_path);
+        }
+
+        // Directories that hold roots (`oak root pull`): never part of this
+        // checkout's tree. Anchored, and added last so no `!` pattern above
+        // can re-include them.
+        for dir in root_dirs(repo_root) {
+            builder.add_line(None, &format!("/{dir}/")).ok();
         }
 
         let gitignore = builder.build().ok();
@@ -182,7 +210,7 @@ impl IgnorePatterns {
         }
         if path
             .file_name()
-            .map(|f| f == ".oak-branch")
+            .map(|f| f == ".oak-branch" || f == ROOT_STATE_FILE)
             .unwrap_or(false)
         {
             return true;
@@ -207,6 +235,26 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn root_dirs_and_state_files_are_ignored() {
+        let temp = TempDir::new().unwrap();
+        fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        fs::write(temp.path().join(".oakignore"), "!me/\n").unwrap();
+        fs::write(
+            temp.path().join(".oak").join(ROOT_DIRS_FILE),
+            "me\nroots/ops/\n",
+        )
+        .unwrap();
+        let patterns = IgnorePatterns::new(temp.path()).unwrap();
+        assert!(patterns.is_ignored(Path::new("me"), true));
+        assert!(patterns.is_path_or_ancestors_ignored("me/notes.md"));
+        assert!(patterns.is_path_or_ancestors_ignored("roots/ops/a/b.txt"));
+        assert!(!patterns.is_path_or_ancestors_ignored("src/me/notes.md"));
+        assert!(!patterns.is_path_or_ancestors_ignored("roots/other.txt"));
+        assert!(patterns.is_ignored(Path::new("docs/.oakroot"), false));
+        assert!(patterns.is_ignored(Path::new(".oakroot"), false));
+    }
 
     #[test]
     fn test_ignores_oak_directory() {

@@ -14,6 +14,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Account & repos](#account--repos): login/logout/whoami, repo visibility
 - [Teams and ownership boundaries](#teams-and-ownership-boundaries): access, owners, team, approve, partial checkouts, repo move/adopt
 - [Releases and tags](#releases-and-tags): release (alias tag) list, view, create, edit, delete, upload, download, push
+- [Roots](#roots): root list, show, create, archive, pull, push (personal scratch in `me/`)
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
 - [Repo health](#repo-health): doctor, blob info
@@ -794,6 +795,44 @@ oak release delete v1.2.0 --yes
 - `download` writes through a temp file and refuses to overwrite a
   different existing file without `--force`; an identical file is reported
   `already_present`.
+
+## Roots
+
+A root is a separate timeline inside the same repo, with its own head and no
+branches, CI or queue: your personal root `~you` (only you can read it, not
+even org admins), team roots, artifact roots and release lines. It needs the
+server's repo-scoped `roots` flag. Root commits never show up on `main` or
+its branches.
+
+### oak root SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
+```bash
+oak root list [--archived] --json        # roots you can see; `personal` names yours
+oak root show ~ops --json                # kind, owner, write_mode, head, access
+oak root create                          # make (or get) your personal root
+oak root create ops --kind team --owner-team ops
+oak root archive ~ops --yes              # read-only from now on
+oak root pull [--json]                   # your root into me/ at the checkout root
+oak root pull ~ops [--dir PATH]          # another root (default roots/ops/)
+oak root push [--json]                   # me/ as one commit on your root
+```
+`list`/`show`/`create`/`archive` print the server's JSON unchanged with
+`--json`. Inside a root directory (it has a `.oakroot` file) `pull` and `push`
+need no arguments.
+
+- The checkout ignores every directory a root was pulled into (listed in
+  `.oak/root-dirs`), so `me/` is never committed to `main`.
+- `pull` is three-way per file: files you didn't touch take the root's
+  version, files only you changed are kept, and a file changed on both sides
+  refuses the whole pull (exit `5`, `error.code: "root_conflict"`,
+  `conflict_paths`) until you move your copy aside or pass `--force` to take
+  the root's.
+- `push` sends only blobs the root's head doesn't have (4 MiB per file,
+  64 MiB per push for now). If someone pushed since your last pull it exits
+  `5` with `error.code: "head_moved"`: run `oak root pull` (your edits are
+  kept), then push again. A directory never pulled can't push to a root that
+  already has commits (`pull_required`, exit `5`).
+- Server errors exit `6` with the server's message; a root you can't see is
+  a 404.
 
 ## Sites
 

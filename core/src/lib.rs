@@ -47,7 +47,10 @@ pub use error::{
 };
 pub use hash::{hash_bytes, hash_string, Hash, HashKind};
 pub use hash_format::HashFormat;
-pub use ignore::{is_system_metadata_path, IgnorePatterns, TRACKED_OAK_FILES};
+pub use ignore::{
+    is_system_metadata_path, root_dirs, IgnorePatterns, ROOT_DIRS_FILE, ROOT_STATE_FILE,
+    TRACKED_OAK_FILES,
+};
 pub use merge::{
     three_way_merge_manifests, three_way_merge_text, three_way_merge_trees, MergeConflict,
     MergeOutcome, TextMerge, TreeMergeOutcome,
