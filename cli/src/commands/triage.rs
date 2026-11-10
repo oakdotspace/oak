@@ -16,6 +16,7 @@ use crate::commands::branch::{
 };
 use crate::commands::review::{branch_triage_evidence, BranchComparison, MergePreviewJson};
 use crate::output;
+use crate::remote_head::RemoteHeadObservation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -410,6 +411,20 @@ fn recommended_action_detail(
                 "merge_would_destroy_target_side_state".to_string(),
             ],
         ),
+        // A local review that could not certify must not point back at
+        // itself: the step that adds evidence is the verifying dry run.
+        RecommendedAction::Review
+            if !input.remote
+                && input.remote_configured
+                && input.reason.starts_with("merge_safety_uncertified") =>
+        {
+            (
+                Kind::ReviewBranch,
+                format!("oak merge --dry-run {} --json", input.branch),
+                Some(input.reason.to_string()),
+                vec!["needs_target_head_verification".to_string()],
+            )
+        }
         RecommendedAction::Review => (
             Kind::ReviewBranch,
             input.next_detail_command.to_string(),
@@ -729,14 +744,20 @@ fn recommend_action(
     // Covers both an explicit uncertified verdict and a claimed prediction
     // whose merge_safety block is absent entirely (fb-105 hardening).
     // Close/Rebuild above stay reachable — neither merges anything.
-    if preview_uncertified(preview) {
+    //
+    // A conflict the prediction already found is a stronger, more useful
+    // statement than "not certified": it falls through to the conflict
+    // reasons below. Nothing there can recommend a merge either —
+    // `vcs_merge_safe` is never `Some(true)` for an uncertified preview.
+    if preview_uncertified(preview) && mergeability != Mergeability::Conflicts {
         let cause = preview_uncertified_cause(preview);
         return (
             RecommendedAction::Review,
             format!(
-                "merge_safety_uncertified: {cause} — the prediction could not be certified \
-                 against an authoritative target head; refresh (`oak fetch` or `oak branch \
-                 review --remote`) before merging"
+                "merge_safety_uncertified: {cause} — the prediction for '{branch}' could not be \
+                 certified against an authoritative target head; verify it against the remote \
+                 (`oak merge --dry-run {branch} --json` or `oak branch review {branch} \
+                 --remote`) before merging"
             ),
             "low",
             "merge_safety_four_tree",
@@ -872,6 +893,9 @@ pub fn branch_triage_json(
     let started = Instant::now();
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
+    // Triage is read-only: no request for main, no ref moves. Every row is
+    // assessed against main as on record, which never certifies.
+    let target = crate::remote_head::on_record(repo.as_ref())?;
     // One corrupt stored row must not abort the batch (fb-118): readable
     // rows are assessed normally, unreadable ones become error rows.
     let mut branches: Vec<(String, Option<String>)> = Vec::new();
@@ -919,6 +943,15 @@ pub fn branch_triage_json(
 
     let mut caveats =
         vec!["Batch triage analyzed local branch metadata without switching checkout.".to_string()];
+    if repo.get_metadata(MetadataKey::RemoteUrl)?.is_some() {
+        // Say what this command cannot do, with the command that can.
+        caveats.push(format!(
+            "Local triage makes no request for main, so a branch parented on main is never \
+             certified or `mergeable` here (it is reported `review` with the verifying \
+             `oak merge --dry-run BRANCH --json`). For merge-ready branches run: oak branch \
+             triage --remote --against {against} --only mergeable --json"
+        ));
+    }
     if !analysis_depth.wants_merge_preview() {
         caveats.push(
             "Summary analysis depth skips merge prediction; vcs_merge_safe stays null.".to_string(),
@@ -943,6 +976,7 @@ pub fn branch_triage_json(
         limit,
         &mut caveats,
         &ci,
+        &target,
     )?;
     if !error_rows.is_empty() {
         caveats.push(format!(
@@ -1102,6 +1136,7 @@ fn analyze_branch_rows(
     limit: Option<usize>,
     caveats: &mut Vec<String>,
     ci: &CiEvidence,
+    target: &RemoteHeadObservation,
 ) -> Result<Vec<BranchTriageRow>> {
     if against != DEFAULT_BRANCH && repo.get_branch_head(against)?.is_none() {
         caveats.push(format!(
@@ -1121,6 +1156,7 @@ fn analyze_branch_rows(
                 analysis_depth,
                 false,
                 ci,
+                target,
             ) {
                 Ok(row) => rows.push(row),
                 Err(error) => rows.push(failed_row(
@@ -1146,6 +1182,7 @@ fn analyze_branch_rows(
     Ok(apply_only_filter(rows, only))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_one_branch(
     repo: &dyn Repository,
     branch: &str,
@@ -1154,6 +1191,7 @@ fn analyze_one_branch(
     analysis_depth: AnalysisDepth,
     deferred: bool,
     ci: &CiEvidence,
+    target: &RemoteHeadObservation,
 ) -> Result<BranchTriageRow> {
     if deferred {
         return Ok(deferred_row(
@@ -1173,6 +1211,7 @@ fn analyze_one_branch(
         against,
         remote,
         analysis_depth.wants_merge_preview(),
+        target,
     )?;
     let head = comparison.branch_head.as_ref().map(ToString::to_string);
     apply_checks(&mut triage, ci.checks_for(branch, head.as_deref()));

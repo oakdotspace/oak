@@ -852,10 +852,13 @@ fn local_review_reports_prior_fetch_as_cached_with_observation_time() {
     fx.repo
         .set_metadata(MetadataKey::RemoteUrl, "https://example.test")
         .unwrap();
-    let now = chrono::Utc::now().timestamp().to_string();
-    fx.repo
-        .set_metadata(MetadataKey::MainLastCheckedAt, &now)
-        .unwrap();
+    let main_head = fx.repo.get_branch_head("main").unwrap();
+    oak_cli::remote_head::record_verified(&fx.repo, main_head.as_ref());
+    let now = oak_cli::remote_head::on_record(&fx.repo)
+        .unwrap()
+        .observed_at
+        .unwrap()
+        .to_string();
     let review = || {
         capture(|| {
             oak_cli::commands::review::branch_review_json(
@@ -889,9 +892,8 @@ fn local_review_reports_prior_fetch_as_cached_with_observation_time() {
     fx.repo
         .set_metadata(MetadataKey::MainLastFetchIntegrityError, "")
         .unwrap();
-    fx.repo
-        .set_metadata(MetadataKey::MainLastCheckedAt, "not-a-time")
-        .unwrap();
+    // A record of some other head says nothing about this main.
+    oak_cli::remote_head::record_verified(&fx.repo, Some(&oak_core::hash_bytes(b"other head")));
     assert_eq!(
         review()["recommended_action_detail"]["remote_freshness"],
         "unknown"

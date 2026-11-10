@@ -335,16 +335,29 @@ pub async fn checkout_agent_state(
             output::begin_capture();
             // Only main's head is reported here; merge-base callers link
             // the complete ancestry themselves.
-            let fetched = commands::sync::fetch_parent_from_server_with_remote(
+            let observed = crate::remote_head::observe(
                 repo.as_ref(),
-                oak_core::DEFAULT_BRANCH,
-                receipt_remote.as_deref(),
-                commands::sync::AncestryNeed::HeadOnly,
+                crate::remote_head::ObservePolicy::MustVerify,
+                crate::remote_head::ObserveOptions {
+                    remote_override: receipt_remote.as_deref(),
+                    quiet: false,
+                },
             )
             .await;
             let _captured = output::end_capture();
-            match fetched {
-                Ok(head) => remote_parent_head = head.map(|h| h.to_string()),
+            match observed {
+                Ok(seen) => match seen.source {
+                    crate::remote_head::RemoteHeadSource::VerifiedRemote => {
+                        remote_parent_head = seen.head.map(|h| h.to_string())
+                    }
+                    crate::remote_head::RemoteHeadSource::Unverified { error } => {
+                        refresh_errors.push(format!("remote_parent_head: {error}"))
+                    }
+                    crate::remote_head::RemoteHeadSource::Cached { .. }
+                    | crate::remote_head::RemoteHeadSource::LocalOnly => refresh_errors.push(
+                        "remote_parent_head: no remote configured to verify against".to_string(),
+                    ),
+                },
                 Err(err) => refresh_errors.push(format!("remote_parent_head: {err}")),
             }
         }
@@ -413,7 +426,11 @@ pub async fn checkout_agent_state(
     let remote_auth_configured = remote_url
         .as_deref()
         .is_some_and(|remote| finish_auth_configured(repo.as_ref(), remote));
-    let remote_parent_fetched_at = repo.get_metadata(MetadataKey::MainLastCheckedAt)?;
+    // When the local parent head was last verified against the remote (unix
+    // seconds) — absent when the record describes a different head.
+    let remote_parent_fetched_at = crate::remote_head::on_record(repo.as_ref())?
+        .observed_at
+        .map(|at| at.to_string());
     let needs_pull = remote_parent_head.is_some() && remote_parent_head != local_parent_head;
     let unpushed_commit_count = refreshed_unpushed_commit_count(
         repo.as_ref(),

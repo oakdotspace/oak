@@ -1450,6 +1450,13 @@ pub enum MetadataKey {
     ApiKeyOrigin,
     LastRenameId,
     MainLastCheckedAt,
+    /// The last verified observation of the remote `main` head:
+    /// `"<unix_secs> <head-hash>"` (an empty hash when the remote `main` had
+    /// no head). The head is stored WITH its own timestamp so a reader can
+    /// tell whether the timestamp still describes the local `main` it is
+    /// looking at; binaries that predate this key ignore it and keep using
+    /// `MainLastCheckedAt` alone.
+    MainLastObservedHead,
     /// Non-empty when the last attempted verified fetch of server-owned `main`
     /// failed integrity checks. Checkout-free review/diff must not silently use
     /// stale local `main` evidence while this is set.
@@ -1532,6 +1539,7 @@ impl MetadataKey {
             MetadataKey::ApiKeyOrigin => "api_key_origin",
             MetadataKey::LastRenameId => "last_rename_id",
             MetadataKey::MainLastCheckedAt => "main_last_checked_at",
+            MetadataKey::MainLastObservedHead => "main_last_observed_head",
             MetadataKey::MainLastFetchIntegrityError => "main_last_fetch_integrity_error",
             MetadataKey::MainHydratedHead => "main_hydrated_head",
             MetadataKey::HydratedTree => "hydrated_tree",
@@ -2123,6 +2131,10 @@ mod tests {
         assert_eq!(
             MetadataKey::MainLastCheckedAt.as_str(),
             "main_last_checked_at"
+        );
+        assert_eq!(
+            MetadataKey::MainLastObservedHead.as_str(),
+            "main_last_observed_head"
         );
         assert_eq!(
             MetadataKey::MainLastFetchIntegrityError.as_str(),

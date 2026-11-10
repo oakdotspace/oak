@@ -11,7 +11,8 @@ for the branch head is still running or after it failed.
 oak merge [BRANCH]        # merge (defaults to current branch) into its parent
 oak merge --wait          # if CI is still running, poll (~20s) up to 30 min, then merge
 oak merge --wait=90       # same, custom timeout in minutes
-oak merge --dry-run --json  # local merge prediction; no push/fetch/file changes
+oak merge --dry-run --json  # merge prediction certified against remote main; no push or file changes
+                            # (one head request; fetches main only if it moved; --offline: no request, exit 7)
 oak merge --json          # machine-readable server merge result
 oak merge --continue      # after resolving conflicts
 oak merge --abort         # abandon an in-progress merge
@@ -405,8 +406,9 @@ oak diff NAME [--json --hunks]  # full contribution diff, checkout-free
 oak branch triage [--against main] [--only BUCKET] [--json]
 ```
 
-`--merge-preview` adds local conflict prediction; `oak merge --dry-run
---json` gives the fullest local prediction for the current branch.
+`--merge-preview` adds local conflict prediction (no request, so never
+certified against `main`); `oak merge --dry-run --json` verifies `main`'s head
+against the remote and gives the certified prediction for the current branch.
 
 With `--remote`, `oak branch diff` and `oak branch review` ask the server's
 checkout-free review API for the file list, hunks and merge verdict, pinned
@@ -451,7 +453,32 @@ means the classification itself could not be completed
 failure, so retry). Never send a merge request with a missing or invented
 token.
 `verdict: "uncertified"` means no authoritative
-target head backed the check (stale local data, or a fetch that covered a
-different target); the dry-run then exits 7 and review fails closed
-(`vcs_merge_safe: false`, no merge recommendation) — run `oak fetch` (or
-review with `--remote`) and retry.
+target head backed the check (local `main` that this command did not verify
+against the remote — `--offline`, an unreachable remote, or a local review —
+or a fetch that covered a different target); the dry-run then exits 7 and
+review fails closed (`vcs_merge_safe: false`, no merge recommendation) — run
+`oak merge --dry-run --json` online (or review with `--remote`).
+`merge_safety.target_head_observed_at` says when the target head was last
+verified.
+
+`merge_would_succeed` is the plain answer in the dry-run (and
+`merge_preview`) payload: `false` when the prediction found conflicts
+(`conflict_files`) or invariant violations — `recommended_next_commands` then
+leads with the command that resolves it (`oak pull`) — `true` only when the
+prediction is clean and certified against a verified target head, and absent
+when no prediction ran or it is clean but uncertified. A conflicted dry-run
+still exits 0 (the prediction ran and is certified); read
+`merge_would_succeed`, not the exit code, to decide whether to merge.
+
+The head check has a short deadline (5 s; `OAK_PROBE_TIMEOUT_SECS`
+overrides): a stalled or unreachable remote yields the uncertified result
+(exit 7) instead of hanging. `oak branch review` and `oak branch triage`
+without `--remote` stay read-only: no request for `main`, no ref moved, never
+certified; their recommendation is `oak merge --dry-run BRANCH --json`. So
+local `oak branch triage --only mergeable` no longer lists branches parented
+on `main` — use `oak branch triage --remote --only mergeable --json` (the
+local output says so). A conflict the local prediction already found is
+still reported as such (`merge_conflicts` / `target_risk_unknown`), ahead of
+"uncertified". Every recommended merge command names its branch
+(`oak merge BRANCH`; `oak switch BRANCH` before `oak pull`), so running the
+advice for a branch you are not on never lands the current one.

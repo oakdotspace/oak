@@ -114,8 +114,8 @@ enum Commands {
     /// by server-side CI. A branch stacked on another feature branch can't
     /// land directly: merge the bottom of the stack first and the server
     /// restacks the rest onto main (`--into-parent` folds it into its parent
-    /// locally instead). Use `--dry-run --json` for a read-only local
-    /// prediction first.
+    /// locally instead). Use `--dry-run --json` for a read-only prediction,
+    /// certified against the remote main head, first.
     Merge {
         /// Continue a merge after resolving conflicts
         #[arg(long)]
@@ -125,9 +125,17 @@ enum Commands {
         #[arg(long)]
         abort: bool,
 
-        /// Preview the merge locally without pushing, fetching, or changing files
+        /// Preview the merge without pushing or changing files or branches.
+        /// Verifies main's head against the remote first (one request; main
+        /// is fetched only when it moved) so the verdict is certified
+        /// against the main this merge would land on.
         #[arg(long)]
         dry_run: bool,
+
+        /// With --dry-run: make no network request. The prediction then
+        /// uses local main as it is and is reported uncertified (exit 7).
+        #[arg(long, requires = "dry_run")]
+        offline: bool,
 
         /// Branch to merge (defaults to current branch)
         branch: Option<String>,
@@ -4330,6 +4338,7 @@ fn main() {
             r#continue,
             abort,
             dry_run,
+            offline,
             branch,
             into_parent,
             json,
@@ -4355,7 +4364,12 @@ fn main() {
                         "`oak merge --force` cannot be combined with --dry-run".to_string(),
                     ))
                 } else {
-                    commands::review::merge_preview_branch_json(&cwd, branch.as_deref())
+                    commands::review::merge_preview_branch_json(
+                        &cwd,
+                        branch.as_deref(),
+                        offline,
+                        &rt,
+                    )
                 }
             } else if wait.is_some() && (r#continue || abort) {
                 Err(oak_core::OakError::InvalidArgument(
@@ -4422,7 +4436,8 @@ fn main() {
                         None => match name {
                             Some(name) => commands::switch::create(&cwd, &name, policy),
                             None => commands::switch::fresh(&cwd, policy),
-                        },
+                        }
+                        .map(|_created| ()),
                     }
                 }
             } else if discard {

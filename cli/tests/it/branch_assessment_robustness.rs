@@ -64,18 +64,17 @@ fn fixture() -> (tempfile::TempDir, String) {
     assert!(oak(dir, &["switch", "-c", "other"]).status.success());
     std::fs::write(dir.join("other.txt"), "other\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
-    assert!(oak(dir, &["switch", "-c", "feature-clean"])
+    // `feature-clean` is stacked on a local branch: its merge target is that
+    // branch's local head, which a local review can certify without asking
+    // any remote (a main-parented branch never certifies locally, fb-629).
+    // That makes each gate below the only thing withholding the merge.
+    assert!(oak(dir, &["switch", "-c", "stack-base"]).status.success());
+    assert!(oak(dir, &["switch", "-c", "feature-clean", "--stack"])
         .status
         .success());
     std::fs::write(dir.join("tracked.txt"), "branch contribution\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     let repo = db(dir);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    repo.set_metadata(MetadataKey::MainLastCheckedAt, &now.to_string())
-        .unwrap();
     let head = repo
         .get_branch_head("feature-clean")
         .unwrap()

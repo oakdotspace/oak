@@ -125,7 +125,7 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "OAK_PROBE_TIMEOUT_SECS",
         category: "network",
         policy: ValuePolicy::Shown,
-        description: "Per-request bound (1..=300 s, default 20) for read-only diagnostics such as `oak auth status` and `oak repo list`.",
+        description: "Per-request bound (1..=300 s) for read-only diagnostics such as `oak auth status` and `oak repo list` (default 20), and for the main-head check made by `oak start`, `oak switch -c`, `oak merge --dry-run` and `oak agent state --refresh` (default 5). An invalid value is ignored: each keeps its own default.",
     },
     EnvVar {
         read_by: "oak",

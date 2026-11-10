@@ -226,12 +226,46 @@ pub const READ_ONLY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// The per-request bound for read-only diagnostics. `OAK_PROBE_TIMEOUT_SECS`
 /// (1..=300) overrides the default for slow links and tests.
 pub fn read_only_probe_timeout() -> std::time::Duration {
+    probe_timeout_override().unwrap_or(READ_ONLY_PROBE_TIMEOUT)
+}
+
+/// Total deadline for the one small request that verifies a remote head on
+/// the way to something else (branch creation, `oak merge --dry-run`,
+/// `oak agent state --refresh`). Short, because the caller is waiting to do
+/// local work and has a truthful fallback ("not verified").
+pub const HEAD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`HEAD_PROBE_TIMEOUT`], or a valid `OAK_PROBE_TIMEOUT_SECS` (1..=300). An
+/// invalid value is ignored: the documented default applies.
+pub fn head_probe_timeout() -> std::time::Duration {
+    probe_timeout_override().unwrap_or(HEAD_PROBE_TIMEOUT)
+}
+
+fn probe_timeout_override() -> Option<std::time::Duration> {
     std::env::var("OAK_PROBE_TIMEOUT_SECS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|secs| (1..=300).contains(secs))
         .map(std::time::Duration::from_secs)
-        .unwrap_or(READ_ONLY_PROBE_TIMEOUT)
+}
+
+/// An API client for requests that follow a head probe: connecting and each
+/// read are bounded, so a stalled or blackholed server fails the request
+/// instead of hanging the command, while a transfer that keeps delivering
+/// bytes is never cut off (there is no total deadline).
+pub fn stall_bounded_api_client() -> reqwest::Client {
+    ensure_crypto_provider();
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(head_probe_timeout())
+        .read_timeout(read_only_probe_timeout());
+    if let Some(view) = active_view() {
+        builder = builder.default_headers(view_headers(&view));
+    }
+    builder
+        .build()
+        .expect("building a reqwest client with timeouts cannot fail")
 }
 
 /// Coarse, secret-free description of a transport failure. reqwest's own

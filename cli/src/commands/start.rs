@@ -19,6 +19,9 @@ use oak_core::{MetadataKey, OakError, Repository, Result};
 use serde::Serialize;
 
 use crate::output;
+use crate::remote_head::RemoteHeadSource;
+
+use super::switch::BranchBase;
 
 /// Longest generated branch name (before any `-N` dedupe suffix).
 const MAX_SLUG_LEN: usize = 48;
@@ -53,6 +56,26 @@ pub struct StartJson {
     pub watch_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_url: Option<String>,
+    /// The branch whose head the new branch starts at: `main`, or — only
+    /// when `main` has no commits yet — the branch that was current.
+    pub base_branch: Option<String>,
+    /// The commit the new branch starts at; `null` only when it starts
+    /// empty (no commit anywhere to start from).
+    pub base_head: Option<String>,
+    /// How `base_head` is known: `"verified_remote"` (the remote was asked
+    /// during this start and this is its `main` head), `"unverified"` (the
+    /// remote check failed, see `base_head_error`; local `main` was used
+    /// and may be behind), `"cached"` (no check was possible, e.g. a
+    /// git-backed repo; verified earlier), or `"local_only"` (a local head
+    /// no remote ever vouched for: not linked, or seeded from the current
+    /// branch because `main` is empty).
+    pub base_head_source: &'static str,
+    /// When `base_head` was last verified against the remote (RFC 3339);
+    /// `null` when it never was.
+    pub base_head_observed_at: Option<String>,
+    /// Why `base_head` could not be verified, when it could not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_head_error: Option<String>,
     pub recommended_next_commands: Vec<String>,
 }
 
@@ -183,12 +206,38 @@ pub async fn run(
     // `oak switch -c` runs its own runtime for the main refresh, so it must
     // run off this one's worker threads.
     let policy = super::switch::WorktreePolicy::from_clean_flag(options.clean);
-    {
+    let created = {
         let (path, branch) = (path.to_path_buf(), branch.clone());
         tokio::task::spawn_blocking(move || super::switch::create(&path, &branch, policy))
             .await
-            .map_err(|e| OakError::Io(std::io::Error::other(e)))??;
-    }
+            .map_err(|e| OakError::Io(std::io::Error::other(e)))??
+    };
+    let main_observation = match &created.base {
+        BranchBase::Main(main) | BranchBase::CurrentBranch { main, .. } => main,
+    };
+    // Failing to verify main is reported even when main turned out not to
+    // be the base.
+    let base_head_error = match &main_observation.source {
+        RemoteHeadSource::Unverified { error } => Some(error.clone()),
+        RemoteHeadSource::VerifiedRemote
+        | RemoteHeadSource::Cached { .. }
+        | RemoteHeadSource::LocalOnly => None,
+    };
+    let (base_branch, base_head, base_head_source, base_head_observed_at) = match &created.base {
+        BranchBase::Main(main) => (
+            Some(main.branch.clone()),
+            main.head.as_ref().map(ToString::to_string),
+            main.source.as_str(),
+            main.observed_at_rfc3339(),
+        ),
+        BranchBase::CurrentBranch { branch, head, .. } => (
+            branch.clone(),
+            Some(head.to_string()),
+            RemoteHeadSource::LocalOnly.as_str(),
+            None,
+        ),
+    };
+    let base_description = main_observation.describe();
     let repo = ctx.open()?;
     repo.edit_branch_description(&branch, summary)?;
 
@@ -210,6 +259,11 @@ pub async fn run(
         watch_skipped_reason: None,
         watch_error: None,
         branch_url: None,
+        base_branch,
+        base_head,
+        base_head_source,
+        base_head_observed_at,
+        base_head_error,
         recommended_next_commands: Vec::new(),
     };
     if is_linked {
@@ -328,6 +382,22 @@ pub async fn run(
         return output::print_json(&receipt);
     }
     output::success(&format!("Started task on branch '{branch}': {summary}"));
+    match (&created.base, &receipt.base_head) {
+        (BranchBase::Main(main), Some(head)) if main.is_verified() => output::item(&format!(
+            "Based on main {} (verified against the remote)",
+            &head[..head.len().min(8)]
+        )),
+        (BranchBase::Main(_), Some(head)) => output::item(&format!(
+            "Based on local main {} — {base_description}",
+            &head[..head.len().min(8)]
+        )),
+        (BranchBase::CurrentBranch { branch, .. }, Some(head)) => output::item(&format!(
+            "Based on {} {} (main has no commits yet)",
+            branch.as_deref().unwrap_or("the current head"),
+            &head[..head.len().min(8)]
+        )),
+        (_, None) => {}
+    }
     if receipt.pushed {
         output::item(&format!(
             "Pushed{}",

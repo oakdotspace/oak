@@ -242,16 +242,27 @@ fn contribution_from_complete_initial_history_uses_empty_main() {
     );
 }
 
-/// Record that local `main` was verified against the remote just now, so
-/// merge-safety certification treats local target data as fresh (fb-105).
+/// Link the checkout to a stub remote whose `main` is the local `main`, so
+/// a review/triage/dry-run that verifies the target head finds it current
+/// and can certify (fb-105; verification itself is fb-629).
 fn mark_main_checked_now(dir: &Path) {
-    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    repo.set_metadata(MetadataKey::MainLastCheckedAt, &now.to_string())
-        .unwrap();
+    crate::main_head_stub::serve_local_main_as_remote(dir);
+}
+
+/// A local review/triage makes no request for main, so a main-parented
+/// branch is never certified by it: the action is `review` and the reason
+/// says certification was not possible (fb-629).
+fn assert_local_review_is_uncertified(review: &Value) {
+    assert_eq!(review["recommended_action"], "review", "{review}");
+    assert!(
+        review["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("merge_safety_uncertified"),
+        "{review}"
+    );
+    assert_eq!(review["vcs_merge_safe"], false);
+    assert_eq!(review["merge_allowed"], false);
 }
 
 fn seed_local_main_from_current_head(dir: &Path) -> oak_core::Hash {
@@ -4225,7 +4236,8 @@ fn branch_review_merge_preview_json_predicts_local_conflicts() {
     assert_eq!(review["merge_allowed"], false);
     assert_eq!(
         review["recommended_next_commands"],
-        serde_json::json!(["oak branch review feature-conflict --merge-preview --json"])
+        serde_json::json!(["oak merge --dry-run feature-conflict --json"]),
+        "a local review is never certified; it names the command that verifies"
     );
 }
 
@@ -4796,8 +4808,8 @@ fn merge_dry_run_json_carries_four_tree_merge_safety_verdict() {
     );
     assert_eq!(
         dry_run["recommended_next_commands"],
-        serde_json::json!(["oak fetch", "oak merge --dry-run --json"]),
-        "an uncertified prediction must steer through a fetch before merging"
+        serde_json::json!(["oak merge --dry-run feature-safety --json"]),
+        "an uncertified prediction must steer to a verifying dry-run, never to merge"
     );
 
     // The review surface exposes the same verdict inside merge_preview and
@@ -4850,10 +4862,13 @@ fn merge_dry_run_json_carries_four_tree_merge_safety_verdict() {
     let dry_run = json_stdout(&out);
     assert_eq!(dry_run["merge_safety"]["certified"], true);
     assert_eq!(dry_run["merge_safety"]["verdict"], "safe");
-    assert_eq!(dry_run["merge_safety"]["target_head_source"], "fresh_local");
+    assert_eq!(
+        dry_run["merge_safety"]["target_head_source"],
+        "live_remote_fetch"
+    );
     assert_eq!(
         dry_run["recommended_next_commands"],
-        serde_json::json!(["oak merge"])
+        serde_json::json!(["oak merge feature-safety"])
     );
 }
 
@@ -5147,12 +5162,15 @@ fn branch_review_triage_clean_contributor_recommends_validate_then_merge() {
     let temp = fixture_repo();
     let dir = temp.path();
     seed_local_main_from_current_head(dir);
-    assert!(oak(dir, &["switch", "-c", "feature-clean"])
+    // Stacked on a local branch: its merge target is that branch's local
+    // head, which a local review certifies without any remote. (A branch
+    // parented on main never certifies locally — see the test below.)
+    assert!(oak(dir, &["switch", "-c", "stack-base"]).status.success());
+    assert!(oak(dir, &["switch", "-c", "feature-clean", "--stack"])
         .status
         .success());
     std::fs::write(dir.join("tracked.txt"), "branch contribution\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
-    mark_main_checked_now(dir);
 
     let review = json_stdout(&oak(dir, &["branch", "review", "feature-clean", "--json"]));
 
@@ -5174,6 +5192,46 @@ fn branch_review_triage_clean_contributor_recommends_validate_then_merge() {
     assert_eq!(review["target_risk"], "none");
 }
 
+/// The same clean contribution parented on `main`: a local review makes no
+/// request, so it is uncertified and names the verifying dry run — which,
+/// run verbatim, certifies and recommends merging that branch by name.
+#[test]
+fn branch_review_of_a_main_parented_branch_is_uncertified_until_the_dry_run_verifies() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    seed_local_main_from_current_head(dir);
+    assert!(oak(dir, &["switch", "-c", "feature-clean"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "branch contribution\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+    mark_main_checked_now(dir);
+
+    let review = json_stdout(&oak(dir, &["branch", "review", "feature-clean", "--json"]));
+    assert_local_review_is_uncertified(&review);
+    assert!(
+        review["reason"].as_str().unwrap().contains("feature-clean"),
+        "{review}"
+    );
+    assert_eq!(review["contribution"], "contributes");
+    assert_eq!(review["mergeability"], "clean");
+    let command = review["recommended_action_detail"]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(command, "oak merge --dry-run feature-clean --json");
+    assert_eq!(review["recommended_action_detail"]["mutates"], false);
+
+    let args: Vec<&str> = command.split_whitespace().skip(1).collect();
+    let dry_run = json_stdout(&oak(dir, &args));
+    assert_eq!(dry_run["merge_safety"]["certified"], true);
+    assert_eq!(dry_run["merge_would_succeed"], true);
+    assert_eq!(
+        dry_run["recommended_next_commands"],
+        serde_json::json!(["oak merge feature-clean"])
+    );
+}
+
 #[test]
 fn branch_review_triage_marker_conflict_stays_review_when_target_risk_unknown() {
     let temp = fixture_repo();
@@ -5192,6 +5250,7 @@ fn branch_review_triage_marker_conflict_stays_review_when_target_risk_unknown() 
         &["branch", "review", "feature-conflict-triage", "--json"],
     ));
 
+    // The conflict is known locally and outranks "not certified".
     assert_eq!(review["recommended_action"], "review");
     assert_eq!(review["reason"], "target_risk_unknown");
     assert_eq!(review["close_allowed"], false);
@@ -5308,11 +5367,9 @@ fn branch_review_triage_marker_free_same_file_merge_keeps_target_risk_none() {
         &["branch", "review", "feature-marker-free", "--json"],
     ));
 
-    assert_eq!(review["recommended_action"], "validate_then_merge");
-    assert_eq!(review["reason"], "clean_contribution");
+    assert_local_review_is_uncertified(&review);
     assert_eq!(review["mergeability"], "clean");
     assert_eq!(review["target_risk"], "none");
-    assert_eq!(review["vcs_merge_safe"], true);
 }
 
 #[test]
@@ -5534,6 +5591,17 @@ fn seed_local_scale_triage_branches(dir: &Path, count: usize) -> String {
         .unwrap()
         .unwrap();
 
+    // The scale branches are stacked on a local branch at main's head: a
+    // local triage certifies against that local head (it never certifies a
+    // main target), so the rows exercise the full merge classification.
+    repo.store_branch(&Branch::new(
+        "scale-base".to_string(),
+        Some("scale base".to_string()),
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("scale-base", &main_head).unwrap();
+
     for index in 0..count {
         let branch = format!("scale-feature-{index:04}");
         let path = format!("scale/{index:04}.txt");
@@ -5568,7 +5636,7 @@ fn seed_local_scale_triage_branches(dir: &Path, count: usize) -> String {
         repo.store_branch(&Branch::new(
             branch.clone(),
             Some(format!("scale branch {index}")),
-            Some("main".to_string()),
+            Some("scale-base".to_string()),
         ))
         .unwrap();
         repo.store_commit(&commit).unwrap();

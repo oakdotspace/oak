@@ -960,15 +960,23 @@ fn merge_preview_from_server(
     } else {
         TargetRisk::None
     };
-    let recommended = if safety.invariant_violation_count > 0 || !safety.certified {
-        vec![format!(
-            "oak branch review {branch} --remote --merge-preview --json"
-        )]
-    } else if clean == Some(true) {
-        vec!["oak merge".to_string()]
-    } else {
-        vec!["oak pull".to_string(), "oak merge".to_string()]
-    };
+    let recommended = super::merge_next_commands(
+        branch,
+        false,
+        true,
+        if safety.invariant_violation_count > 0 {
+            super::MergeReadiness::Violation
+        } else if !safety.certified {
+            super::MergeReadiness::Uncertified {
+                repair_history: false,
+                conflicts: clean == Some(false),
+            }
+        } else if clean == Some(true) {
+            super::MergeReadiness::Clean
+        } else {
+            super::MergeReadiness::Conflicts
+        },
+    );
     let (changed_file_count, changed_files) = match net {
         Some((page, files)) => (Some(page.changed_file_count), files),
         None => (None, Vec::new()),
@@ -982,6 +990,13 @@ fn merge_preview_from_server(
         )])
     } else {
         Some(preview.invariant_violations.clone())
+    };
+    let merge_would_succeed = if !available {
+        None
+    } else if clean == Some(false) || safety.invariant_violation_count > 0 {
+        Some(false)
+    } else {
+        (clean == Some(true) && safety.certified).then_some(true)
     };
     let _ = preview.invariant_violations_truncated;
     MergePreviewJson {
@@ -1006,6 +1021,7 @@ fn merge_preview_from_server(
         changed_file_count,
         changed_files,
         invariant_violations,
+        merge_would_succeed,
         merge_safety: Some(MergeSafetyJson {
             assessment_kind: if initialization {
                 "target_initialization"
@@ -1036,6 +1052,9 @@ fn merge_preview_from_server(
             fork_base_commit: safety.fork_base_commit,
             branch_head: safety.branch_head,
             target_head: safety.target_head,
+            // The server classified at its own live head; this client made
+            // no observation of its own to report.
+            target_head_observed_at: None,
             invariant_violation_count: safety.invariant_violation_count,
             invariant_violations_sample: safety.invariant_violations_sample,
             overlap_count: safety.overlap_count,
@@ -1071,6 +1090,7 @@ fn unavailable_preview(branch: &str, against: &str, pins: &Pins, count: usize) -
         changed_files: Vec::new(),
         invariant_violations: None,
         merge_safety: None,
+        merge_would_succeed: None,
         merge_lineage_evidence: lineage(pins, against, count),
         caveats: vec!["merge prediction skipped for summary analysis depth".to_string()],
         recommended_next_commands: Vec::new(),

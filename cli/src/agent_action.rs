@@ -149,6 +149,11 @@ fn mutates(command: &str, kind: ActionKind) -> bool {
     if matches!(kind, ActionKind::Noop) {
         return false;
     }
+    // A dry run predicts; it never changes the branch or the working tree
+    // (it may refresh the local copy of main, as `oak fetch` does).
+    if command.starts_with("oak merge ") && has_flag(command, "--dry-run") {
+        return false;
+    }
     if command.starts_with("oak branch review ")
         || command.starts_with("oak branch diff ")
         || command.starts_with("oak branch triage ")
@@ -176,10 +181,16 @@ fn needs_network(
             || remote.remote_configured;
     }
     if command.starts_with("oak switch ") {
-        return false;
+        // Creating a branch verifies main's head against the remote; moving
+        // between existing local branches does not.
+        return (has_flag(command, "-c") || has_flag(command, "--create"))
+            && remote.remote_configured;
     }
     if command.starts_with("oak login ") {
         return true;
+    }
+    if command.starts_with("oak merge ") && has_flag(command, "--offline") {
+        return false;
     }
     matches!(
         kind,

@@ -114,9 +114,10 @@ Branches parent onto `main` unless stacked: `oak switch -c NAME --stack` (or
 bottom branch, and the server restacks the rest onto `main`. Commits carry no message — the **branch description**
 (`oak desc`) is the narrative and becomes the squash-merge message. Your work
 is isolated until you `oak push`, `oak commit --push`, or `oak merge`. `oak
-switch -c` uses recently refreshed local `main` immediately; otherwise it
-tries to refresh `main` and falls back to local `main` if the remote is
-unavailable. Run `oak --help` for the full command reference.
+start` and `oak switch -c` ask the remote for `main`'s head every time (one
+request; `main` is fetched only when it moved) and fall back to local `main`,
+saying so, if the remote is unavailable; `oak start --json` reports
+`base_head` and `base_head_source`. Run `oak --help` for the full command reference.
 
 > Claude Code reads `CLAUDE.md`, which is just a one-line `@AGENTS.md` import
 > pointing here — so this file is the single source of truth.

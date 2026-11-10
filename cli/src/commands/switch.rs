@@ -3,7 +3,6 @@ pub(crate) use journal::ensure_no_pending;
 
 use std::io::IsTerminal;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use dialoguer::{Confirm, Select};
 use oak_core::{BranchStatus, Hash, Manifest, MetadataKey, OakError, Result, Tree};
@@ -13,10 +12,11 @@ use crate::commands::commit::worktree_is_clean_without_storing_blobs;
 use crate::commands::merge_tree::{Removed, WorktreeDiff};
 use crate::materialize::{ApplyReport, MissingBlobs};
 use crate::output;
+use crate::remote_head::{
+    self, ObserveOptions, ObservePolicy, RemoteHeadObservation, RemoteHeadSource,
+};
 use crate::resolve::Backend;
 use crate::workdir_lock::WorkdirLock;
-
-const MAIN_REFRESH_CACHE_TTL_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreePolicy {
@@ -458,22 +458,53 @@ fn fetch_remote_branch(
     Ok(true)
 }
 
+/// What branch creation did: the branch, and the `main` it started from with
+/// how that head is known. The base fields of the `oak start --json` receipt
+/// are rendered from this.
+#[derive(Debug, Clone)]
+pub struct BranchCreated {
+    pub branch: String,
+    /// What the branch actually starts from.
+    pub base: BranchBase,
+}
+
+/// The commit a new branch starts at, and how that commit is known.
+#[derive(Debug, Clone)]
+pub enum BranchBase {
+    /// `main`, as observed for this creation. `head` is `None` only when
+    /// `main` has no commits and there was no current head to seed from
+    /// either: the branch starts empty.
+    Main(RemoteHeadObservation),
+    /// `main` has no commits yet (verified or not, per `main`), so the
+    /// branch was seeded at the current branch's local head instead. It
+    /// still parents onto `main`.
+    CurrentBranch {
+        branch: Option<String>,
+        head: Hash,
+        main: RemoteHeadObservation,
+    },
+}
+
 /// Create a branch and switch to it. This is the implementation behind
 /// `oak switch -c <name>`.
-pub fn create(path: &Path, name: &str, policy: WorktreePolicy) -> Result<()> {
+pub fn create(path: &Path, name: &str, policy: WorktreePolicy) -> Result<BranchCreated> {
     create_from_main(path, Some(name), policy)
 }
 
-/// Create a generated branch from latest available `main` and switch to it.
+/// Create a generated branch from latest `main` and switch to it.
 ///
-/// This is the agent-fast path behind `oak switch -c` with no name. If `main`
-/// was refreshed recently, use the local head immediately; otherwise try a
-/// best-effort remote refresh and fall back to local `main` when offline.
-pub fn fresh(path: &Path, policy: WorktreePolicy) -> Result<()> {
+/// Branch creation always verifies `main`'s head against the remote (one
+/// request; `main` is fetched only when it moved). When the remote can't be
+/// reached the branch starts from local `main` and says so.
+pub fn fresh(path: &Path, policy: WorktreePolicy) -> Result<BranchCreated> {
     create_from_main(path, None, policy)
 }
 
-fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> Result<()> {
+fn create_from_main(
+    path: &Path,
+    name: Option<&str>,
+    policy: WorktreePolicy,
+) -> Result<BranchCreated> {
     let ctx = crate::resolve::resolve(path)?;
     // Branch creation changes the current branch and HEAD even when carrying
     // the worktree without materializing files. Serialize the entire state
@@ -489,8 +520,9 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
         .map(|remote| !remote.trim().is_empty())
         .unwrap_or(false);
     let local_main_head = repo_probe.get_branch_head(oak_core::DEFAULT_BRANCH)?;
-    let current_branch_head = match repo_probe.get_current_branch_name()? {
-        Some(branch) => repo_probe.get_branch_head(&branch)?,
+    let current_branch_name = repo_probe.get_current_branch_name()?;
+    let current_branch_head = match current_branch_name.as_deref() {
+        Some(branch) => repo_probe.get_branch_head(branch)?,
         None => None,
     };
 
@@ -513,7 +545,8 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
         (false, WorktreeHolds::Unknown)
     };
     drop(repo_probe);
-    let main_head = latest_main_head(&ctx)?;
+    let base = observe_main_for_branch_creation(&ctx)?;
+    let main_head = base.head.clone();
 
     // `main` can legitimately have no commits: a local-only repo can never
     // merge into it (merge needs a remote), and a freshly created server
@@ -589,7 +622,17 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
         output::print_line(&format!("Created branch '{branch_name}'"));
     }
 
-    Ok(())
+    Ok(BranchCreated {
+        branch: branch_name,
+        base: match (seeded_from_current, seed_head) {
+            (true, Some(head)) => BranchBase::CurrentBranch {
+                branch: current_branch_name,
+                head,
+                main: base,
+            },
+            (true, None) | (false, _) => BranchBase::Main(base),
+        },
+    })
 }
 
 /// Which branch `oak switch -c --stack` / `--parent` stacks onto.
@@ -791,66 +834,52 @@ pub fn create_stacked(
     Ok(())
 }
 
-fn latest_main_head(ctx: &crate::resolve::RepoContext) -> Result<Option<Hash>> {
-    let repo = ctx.open()?;
-    let has_remote = repo
-        .get_metadata(MetadataKey::RemoteUrl)?
-        .map(|remote| !remote.trim().is_empty())
-        .unwrap_or(false);
-
-    if !has_remote {
-        return repo.get_branch_head(oak_core::DEFAULT_BRANCH);
-    }
-
-    if main_refresh_is_recent(repo.as_ref())? {
-        return repo.get_branch_head(oak_core::DEFAULT_BRANCH);
-    }
-    drop(repo);
-
-    match &ctx.backend {
+/// Observe `main` for branch creation: the remote is always asked for its
+/// head ([`ObservePolicy::MustVerify`]), so a branch "from latest main" never
+/// starts from a `main` the remote has already moved past. When the remote
+/// can't be reached the branch starts from local `main`, and the warning (and
+/// the receipt's `base_head_source`) says exactly that.
+fn observe_main_for_branch_creation(
+    ctx: &crate::resolve::RepoContext,
+) -> Result<RemoteHeadObservation> {
+    let observation = match &ctx.backend {
         Backend::Sqlite => {
-            let db_path = ctx.db_path()?;
-            let sqlite_repo = SqliteRepository::open(&db_path)?;
+            let sqlite_repo = SqliteRepository::open(&ctx.db_path()?)?;
             let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
             // Branch creation only needs main's head; the first merge-base
             // caller (sync/pull/push re-parent) links the full ancestry.
-            match rt.block_on(super::sync::fetch_parent_from_server(
+            rt.block_on(remote_head::observe(
                 &sqlite_repo,
-                oak_core::DEFAULT_BRANCH,
-                super::sync::AncestryNeed::HeadOnly,
-            )) {
-                Ok(head) => Ok(head),
-                Err(err) => {
-                    output::warning(&format!(
-                        "Could not refresh main from remote ({err}); using local main"
-                    ));
-                    sqlite_repo.get_branch_head(oak_core::DEFAULT_BRANCH)
-                }
-            }
+                ObservePolicy::MustVerify,
+                ObserveOptions::default(),
+            ))?
         }
         Backend::Git { .. } => {
-            output::warning("Remote refresh for git-backed repos is unsupported; using local main");
             let repo = ctx.open()?;
-            repo.get_branch_head(oak_core::DEFAULT_BRANCH)
+            let observation = remote_head::on_record(repo.as_ref())?;
+            if repo
+                .get_metadata(MetadataKey::RemoteUrl)?
+                .is_some_and(|remote| !remote.trim().is_empty())
+            {
+                output::warning(
+                    "Remote refresh for git-backed repos is unsupported; using local main",
+                );
+            }
+            observation
         }
+    };
+    if let RemoteHeadSource::Unverified { .. } = &observation.source {
+        output::warning(&format!(
+            "main {}; branching from local main{}",
+            observation.describe(),
+            observation
+                .head
+                .as_ref()
+                .map(|head| format!(" ({})", head.short()))
+                .unwrap_or_default()
+        ));
     }
-}
-
-fn main_refresh_is_recent(repo: &dyn Repository) -> Result<bool> {
-    let Some(raw) = repo.get_metadata(MetadataKey::MainLastCheckedAt)? else {
-        return Ok(false);
-    };
-    let Ok(checked_at) = raw.parse::<u64>() else {
-        return Ok(false);
-    };
-    Ok(unix_now_secs().saturating_sub(checked_at) <= MAIN_REFRESH_CACHE_TTL_SECS)
-}
-
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
+    Ok(observation)
 }
 
 /// The root tree of `head`'s snapshot; the empty tree for no head.

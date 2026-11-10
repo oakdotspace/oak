@@ -1890,7 +1890,7 @@ fn test_switch_create_without_name_falls_back_to_local_main_when_remote_unavaila
     let output = oak_cli::output::end_capture();
 
     assert!(
-        output.contains("using local main"),
+        output.contains("branching from local main"),
         "offline fallback should tell the user it used local main, got {output}"
     );
     let repo = open_repo(temp.path());
@@ -1906,7 +1906,7 @@ fn test_switch_create_without_name_falls_back_to_local_main_when_remote_unavaila
 }
 
 #[test]
-fn test_switch_create_without_name_skips_remote_when_main_recently_checked() {
+fn test_switch_create_without_name_verifies_remote_even_when_main_recently_checked() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
 
@@ -1917,29 +1917,35 @@ fn test_switch_create_without_name_skips_remote_when_main_recently_checked() {
         .unwrap();
     repo.set_metadata(MetadataKey::RepoOwner, "tester").unwrap();
     repo.set_metadata(MetadataKey::RepoName, "repo").unwrap();
-    let checked_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        .to_string();
-    repo.set_metadata(MetadataKey::MainLastCheckedAt, &checked_at)
-        .unwrap();
+    // A verified observation of exactly this main head, moments old — the
+    // state in which branch creation used to skip the remote (fb-627).
+    oak_cli::remote_head::record_verified(&repo, Some(&main_hash));
     drop(repo);
 
     oak_cli::output::begin_capture();
-    oak_cli::commands::switch::fresh(temp.path(), WorktreePolicy::Carry).unwrap();
+    let created = oak_cli::commands::switch::fresh(temp.path(), WorktreePolicy::Carry).unwrap();
     let output = oak_cli::output::end_capture();
 
     assert!(
-        !output.contains("Updating 'main'"),
-        "recent main should avoid the remote refresh, got {output}"
+        output.contains("Updating 'main'"),
+        "branch creation must ask the remote even when main was just verified, got {output}"
     );
     assert!(
-        !output.contains("warning:"),
-        "recent main should not emit an offline fallback warning, got {output}"
+        output.contains("branching from local main"),
+        "an unreachable remote is reported, not hidden by the cache, got {output}"
+    );
+    let oak_cli::commands::switch::BranchBase::Main(base) = &created.base else {
+        panic!("main has a head, so it is the base: {:?}", created.base);
+    };
+    assert_eq!(base.head.as_ref(), Some(&main_hash));
+    assert_eq!(base.source.as_str(), "unverified");
+    assert!(
+        base.observed_at.is_some(),
+        "the earlier verification time is still reported"
     );
     let repo = open_repo(temp.path());
     let current = repo.get_current_branch_name().unwrap().unwrap();
+    assert_eq!(created.branch, current);
     assert_eq!(
         repo.get_branch_head(&current).unwrap().as_ref(),
         Some(&main_hash)

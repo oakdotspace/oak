@@ -11,12 +11,13 @@
 //! 2. **BRANCH HEAD** — the manifest at the branch's effective head.
 //! 3. **CURRENT TARGET HEAD** — the manifest at the target's (parent's)
 //!    head. Only authoritative when it comes from a live remote fetch **of
-//!    that exact target at that exact head** or verified-fresh local data
-//!    (`MetadataKey::MainLastCheckedAt` within
-//!    [`TARGET_FRESHNESS_TTL_SECS`]). When only stale local target data is
-//!    available — or a live fetch covered a different target than the one
-//!    assessed — the assessment says so and refuses to certify. It never
-//!    silently classifies against a stale or unverified base.
+//!    that exact target at that exact head** in this invocation. Local
+//!    `main` on record from an earlier fetch — however recent
+//!    ([`crate::remote_head`]) — is cached evidence: the remote may have
+//!    moved since, so the assessment says so and refuses to certify
+//!    (fb-629). The same holds when a live fetch covered a different target
+//!    than the one assessed. It never silently classifies against a stale
+//!    or unverified base.
 //! 4. **PREDICTED RESULT** — the three-way merge output the preview
 //!    computed (clean entries plus content-merge-resolved entries).
 //!
@@ -29,15 +30,11 @@
 //! enforcement at squash-merge time is specified in `docs/merge-safety.md`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use oak_core::{FileMode, Hash, Manifest, MetadataKey, Repository, DEFAULT_BRANCH};
+use oak_core::{FileMode, Hash, Manifest, Repository, DEFAULT_BRANCH};
 use serde::Serialize;
 
-/// How recently local `main` must have been verified against the remote
-/// (`MetadataKey::MainLastCheckedAt`) for local target data to count as
-/// fresh. Matches the `oak switch -c` "recently refreshed" window.
-pub(crate) const TARGET_FRESHNESS_TTL_SECS: u64 = 60;
+use crate::remote_head::{self, RemoteHeadSource};
 
 /// Every list that repeats path names outside the canonical top-level
 /// `invariant_violations` field — the one place this local classification's
@@ -81,14 +78,16 @@ pub(crate) enum TargetHeadSource {
     /// The exact assessed target (name and head hash) was fetched from the
     /// remote in this invocation.
     LiveRemoteFetch,
-    /// Local target data verified against the remote within
-    /// [`TARGET_FRESHNESS_TTL_SECS`].
+    /// Local target data whose head was verified against the remote by an
+    /// *earlier* invocation, within
+    /// [`remote_head::REMOTE_HEAD_CACHE_TTL_SECS`]. Recent, but cached: the
+    /// remote may have moved since, so it does not certify.
     FreshLocal,
     /// The target is a local (non-`main`) branch whose local head is the
     /// only authority there is.
     LocalBranchHead,
-    /// Local-only target data with no recent remote verification. The
-    /// assessment must say so and refuse to certify.
+    /// Local-only target data with no recent remote verification of its
+    /// head. The assessment must say so and refuse to certify.
     StaleLocal,
     /// A live fetch happened, but it covered a different target (or a
     /// different head) than the one this assessment classified against —
@@ -107,17 +106,37 @@ impl TargetHeadSource {
         }
     }
 
+    /// Only a target head this invocation verified (or a local branch,
+    /// whose local head is the authority) certifies. A cached observation
+    /// never does, however recent.
     fn certifiable(self) -> bool {
-        !matches!(self, Self::StaleLocal | Self::LiveFetchMismatch)
+        match self {
+            Self::LiveRemoteFetch | Self::LocalBranchHead => true,
+            Self::FreshLocal | Self::StaleLocal | Self::LiveFetchMismatch => false,
+        }
+    }
+
+    /// Why this source does not certify, when it doesn't.
+    fn uncertified_cause(self) -> Option<&'static str> {
+        match self {
+            Self::LiveRemoteFetch | Self::LocalBranchHead => None,
+            Self::FreshLocal => Some("cached_local_target"),
+            Self::StaleLocal => Some("stale_local_target"),
+            Self::LiveFetchMismatch => Some("target_authority_mismatch"),
+        }
     }
 }
 
 /// How the caller obtained its target data, before it is bound to the
 /// specific target the assessment classifies against.
 pub(crate) enum TargetDataOrigin<'a> {
-    /// No remote round-trip happened; freshness is judged from local
-    /// metadata ([`local_target_head_source`]).
+    /// No remote round-trip happened; the target head is whatever is on
+    /// record ([`remote_head::on_record`]). Never certifies a `main` target.
     LocalOnly,
+    /// This invocation tried to verify the target head against the remote
+    /// and could not. Classified from what is on record, never certified,
+    /// and the reasons carry `error`.
+    VerificationFailed { error: &'a str },
     /// The caller fetched `target` (at `head`, when the remote had one)
     /// from the remote in this invocation. Authority transfers only to an
     /// assessment of exactly this `(target, head)` pair.
@@ -137,6 +156,12 @@ pub(crate) struct TargetAuthority {
     /// Human-readable description of a fetch/assessment mismatch, when one
     /// was detected.
     pub(crate) mismatch: Option<String>,
+    /// Unix seconds at which the assessed target head was last verified
+    /// against the remote; `None` when it never was (or the target is a
+    /// local branch).
+    pub(crate) observed_at: Option<u64>,
+    /// Why this invocation's attempt to verify the target head failed.
+    pub(crate) verification_error: Option<String>,
 }
 
 /// Bind a [`TargetDataOrigin`] to the target this assessment classifies
@@ -152,12 +177,15 @@ pub(crate) fn resolve_target_authority(
     assessed_head: &Hash,
 ) -> oak_core::Result<TargetAuthority> {
     match origin {
-        TargetDataOrigin::LocalOnly => Ok(TargetAuthority {
-            source: local_target_head_source(repo, assessed_target)?,
-            fetched_target: None,
-            fetched_target_head: None,
-            mismatch: None,
-        }),
+        TargetDataOrigin::LocalOnly => {
+            on_record_authority(repo, assessed_target, assessed_head, None)
+        }
+        TargetDataOrigin::VerificationFailed { error } => on_record_authority(
+            repo,
+            assessed_target,
+            assessed_head,
+            Some((*error).to_string()),
+        ),
         TargetDataOrigin::LiveFetched { target, head } => {
             let fetched_target = Some((*target).to_string());
             let fetched_target_head = head.map(ToString::to_string);
@@ -167,6 +195,9 @@ pub(crate) fn resolve_target_authority(
                     fetched_target,
                     fetched_target_head,
                     mismatch: None,
+                    // The fetch happened in this invocation.
+                    observed_at: Some(unix_now_secs()),
+                    verification_error: None,
                 })
             } else {
                 let fetched_head_short = head
@@ -181,40 +212,62 @@ pub(crate) fn resolve_target_authority(
                          assessment classified against '{assessed_target}' ({})",
                         assessed_head.short(),
                     )),
+                    observed_at: None,
+                    verification_error: None,
                 })
             }
         }
     }
 }
 
-/// Assess the freshness of local data for `target` without any network I/O.
+/// Authority of local data for `target` at `assessed_head`, with no network
+/// I/O.
 ///
-/// `main` is server-owned, so local `main` counts as fresh only when the
-/// last verified fetch (`MainLastCheckedAt`) is recent. Any other target is
-/// a local branch whose local head is authoritative by definition.
-pub(crate) fn local_target_head_source(
+/// `main` is server-owned: what is on record ([`remote_head::on_record`]) is
+/// at best a cached observation, labelled `fresh_local` inside the cache TTL
+/// and `stale_local` otherwise — neither certifies. A record for a different
+/// head than the one assessed is no record. Any other target is a local
+/// branch whose local head is authoritative by definition.
+fn on_record_authority(
     repo: &dyn Repository,
     target: &str,
-) -> oak_core::Result<TargetHeadSource> {
-    if target != DEFAULT_BRANCH {
-        return Ok(TargetHeadSource::LocalBranchHead);
-    }
-    let Some(raw) = repo.get_metadata(MetadataKey::MainLastCheckedAt)? else {
-        return Ok(TargetHeadSource::StaleLocal);
-    };
-    let Ok(checked_at) = raw.parse::<u64>() else {
-        return Ok(TargetHeadSource::StaleLocal);
-    };
-    if unix_now_secs().saturating_sub(checked_at) <= TARGET_FRESHNESS_TTL_SECS {
-        Ok(TargetHeadSource::FreshLocal)
+    assessed_head: &Hash,
+    verification_error: Option<String>,
+) -> oak_core::Result<TargetAuthority> {
+    let (source, observed_at) = if target != DEFAULT_BRANCH {
+        (TargetHeadSource::LocalBranchHead, None)
     } else {
-        Ok(TargetHeadSource::StaleLocal)
-    }
+        let recorded = remote_head::on_record(repo)?;
+        if recorded.head.as_ref() != Some(assessed_head) {
+            (TargetHeadSource::StaleLocal, None)
+        } else {
+            let source = match recorded.source {
+                RemoteHeadSource::Cached { .. } if recorded.is_recent_cache() => {
+                    TargetHeadSource::FreshLocal
+                }
+                RemoteHeadSource::Cached { .. }
+                | RemoteHeadSource::LocalOnly
+                | RemoteHeadSource::Unverified { .. }
+                // `on_record` performs no verification; were it ever to
+                // report one, it still would not be this invocation's.
+                | RemoteHeadSource::VerifiedRemote => TargetHeadSource::StaleLocal,
+            };
+            (source, recorded.observed_at)
+        }
+    };
+    Ok(TargetAuthority {
+        source,
+        fetched_target: None,
+        fetched_target_head: None,
+        mismatch: None,
+        observed_at,
+        verification_error,
+    })
 }
 
 fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default()
 }
@@ -246,8 +299,8 @@ pub(crate) struct MergeSafetyJson {
     /// "safe" | "do_not_merge" | "uncertified".
     pub(crate) verdict: &'static str,
     /// Why certification was not possible, when it wasn't:
-    /// "stale_local_target" | "fork_base_unavailable" |
-    /// "target_authority_mismatch".
+    /// "stale_local_target" | "cached_local_target" |
+    /// "fork_base_unavailable" | "target_authority_mismatch".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) uncertified_cause: Option<&'static str>,
     pub(crate) target_head_source: &'static str,
@@ -264,6 +317,11 @@ pub(crate) struct MergeSafetyJson {
     pub(crate) branch_head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) target_head: Option<String>,
+    /// When `target_head` was last verified against the remote (RFC 3339).
+    /// With `target_head_source: "live_remote_fetch"` that is this
+    /// invocation; absent when it never was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) target_head_observed_at: Option<String>,
     /// Total number of invariant violations. The full path list is in the
     /// payload's top-level `invariant_violations` field.
     pub(crate) invariant_violation_count: usize,
@@ -526,18 +584,44 @@ pub(crate) fn assess(input: MergeSafetyInput<'_>) -> MergeSafetyAssessment {
     } else if !classified {
         Some("fork_base_unavailable")
     } else {
-        Some("stale_local_target")
+        // Classified, no violations, not certified: the source is why.
+        Some(
+            input
+                .authority
+                .source
+                .uncertified_cause()
+                .unwrap_or("uncertified"),
+        )
     };
     if let Some(mismatch) = input.authority.mismatch.as_ref() {
         reasons.push(format!(
             "target authority mismatch: {mismatch}; refusing to certify (evidence: {evidence})"
         ));
     }
-    if uncertified_cause == Some("stale_local_target") {
+    if matches!(
+        uncertified_cause,
+        Some("stale_local_target" | "cached_local_target")
+    ) {
+        let how_known = match (
+            input.authority.verification_error.as_deref(),
+            input.authority.observed_at,
+        ) {
+            (Some(error), _) => {
+                format!("the target head could not be verified against the remote ({error})")
+            }
+            (None, Some(at)) => format!(
+                "the target head was last verified against the remote {}s ago, not by this command",
+                unix_now_secs().saturating_sub(at)
+            ),
+            (None, None) => {
+                "the target head is local-only and was never verified against the remote"
+                    .to_string()
+            }
+        };
         reasons.push(format!(
-            "target head is local-only and not verified fresh; refusing to certify the merge \
-             prediction against a possibly stale target — run `oak fetch` (or use `oak branch \
-             review --remote`) for an authoritative check (evidence: {evidence})"
+            "{how_known}; refusing to certify the merge prediction against a possibly stale \
+             target — `oak merge --dry-run --json` (or `oak branch review --remote \
+             --merge-preview`) verifies it against the remote (evidence: {evidence})"
         ));
     }
 
@@ -554,6 +638,7 @@ pub(crate) fn assess(input: MergeSafetyInput<'_>) -> MergeSafetyAssessment {
             fork_base_commit: input.fork_base_commit.map(ToString::to_string),
             branch_head: input.branch_head.map(ToString::to_string),
             target_head: input.target_head.map(ToString::to_string),
+            target_head_observed_at: input.authority.observed_at.and_then(remote_head::rfc3339),
             invariant_violation_count: invariant_violations.len(),
             invariant_violations_sample: sample(&invariant_violations),
             overlap_count: overlap_paths.len(),
@@ -593,6 +678,36 @@ mod tests {
             fetched_target: None,
             fetched_target_head: None,
             mismatch: None,
+            observed_at: None,
+            verification_error: None,
+        }
+    }
+
+    /// The certification table, over every source. Adding a source forces
+    /// a decision here and in the exhaustive matches it mirrors.
+    #[test]
+    fn only_a_target_head_verified_by_this_invocation_certifies() {
+        for (source, certifies) in [
+            (TargetHeadSource::LiveRemoteFetch, true),
+            (TargetHeadSource::LocalBranchHead, true),
+            (TargetHeadSource::FreshLocal, false),
+            (TargetHeadSource::StaleLocal, false),
+            (TargetHeadSource::LiveFetchMismatch, false),
+        ] {
+            assert_eq!(source.certifiable(), certifies, "{}", source.as_str());
+            assert_eq!(
+                source.uncertified_cause().is_none(),
+                certifies,
+                "{}",
+                source.as_str()
+            );
+            let base = manifest(vec![entry("a.txt", "a")]);
+            let assessment = assess_with(Some(&base), &base, &base, &base, &HashSet::new(), source);
+            assert_eq!(assessment.json.certified, certifies, "{}", source.as_str());
+            assert_eq!(
+                assessment.json.verdict,
+                if certifies { "safe" } else { "uncertified" }
+            );
         }
     }
 

@@ -173,8 +173,11 @@ These are interactive without flags and will hang or fail unattended:
   never replace themselves. This is Oak's only background network activity.
 - `OAK_NO_AUTO_UPDATE` — any value keeps the nightly channel to the upgrade
   hint instead of installing new builds in the background.
-- `OAK_PROBE_TIMEOUT_SECS` — per-request bound (1..=300, default 20) for
-  read-only diagnostics (`oak auth status`, `oak repo list`).
+- `OAK_PROBE_TIMEOUT_SECS` — per-request bound (1..=300) for read-only
+  diagnostics (`oak auth status`, `oak repo list`; default 20) and for the
+  main-head check in `oak start`, `oak switch -c`, `oak merge --dry-run`,
+  `oak agent state --refresh` (default 5). An invalid value is ignored and
+  each keeps its own default.
 - `OAK_UPLOAD_CONCURRENCY` / `OAK_DOWNLOAD_CONCURRENCY` — chunk transfer
   concurrency for push / clone and pull.
 - `OAK_ALLOW_PARTIAL_CLONE` — recovery only: skip blobs a broken server failed

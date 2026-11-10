@@ -670,6 +670,10 @@ impl Daemon {
         self.check_backoff.reset();
         self.state.last_check_at = Some(unix_now());
         self.state.last_main_head = main_head.as_ref().map(|h| h.to_string());
+        // The poll is a verified read of the remote main head: record it so
+        // every other command sees the same observation (and sees that local
+        // main is behind when the head moved).
+        crate::remote_head::record_seen(repo.as_ref(), main_head.as_ref());
 
         if let Ok(Some(status)) = &branch_remote.status {
             if status == "closed" || status == "merged" {

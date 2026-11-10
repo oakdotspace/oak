@@ -265,8 +265,12 @@ missing objects, budget exhaustion, and missing merge-content bytes remain
 explicit failures/unavailable evidence, never a clean merge certification.
 
 ### oak start "SUMMARY" [--name NAME] [--no-push] [--no-watch] [--clean] [--json]
-Begin a task in one step: create a branch from latest available main named
-after SUMMARY (slugified, `-2`/`-3` when taken locally or on the remote; or
+Begin a task in one step: create a branch from latest main (verified against
+the remote on every start; the receipt's `base_branch`, `base_head`,
+`base_head_source`, `base_head_observed_at` say what it started from —
+`base_head_source: "verified_remote"`, or `"unverified"` with
+`base_head_error` when the remote was unreachable and local main was used)
+named after SUMMARY (slugified, `-2`/`-3` when taken locally or on the remote; or
 `--name`), with `oak switch -c` semantics (dirty files carried; `--clean`
 discards them), set its description to SUMMARY, publish it, and start
 `oak watch`. Push is skipped by `--no-push` or `watch.auto_push = false` (and
@@ -288,8 +292,9 @@ publication request; they cannot silently ignore the expected-head fence.
 ### oak switch [NAME]
 - `NAME` — switch to a branch (fetched from remote when not local), or with
   `-d/--detach`, detach HEAD at a commit hash
-- `-c, --create [NAME]` — create off latest available main (generated name if
-  omitted); keeps dirty files; falls back to local main if remote unreachable
+- `-c, --create [NAME]` — create off latest main, verified against the remote
+  each time (generated name if omitted); keeps dirty files; falls back to
+  local main, with a warning, if the remote is unreachable
 - `--clean` — discard working-tree changes and start from fresh main
 - `-c NAME --stack` — stack the new branch on the current branch instead of
   main (starts at its head; dirty files carry over)

@@ -13,7 +13,7 @@ state is a **merge invariant violation** — a blocking verdict, not a caveat.
 |------|---------|----------------------|
 | **FORK BASE** | What the branch forked from | `merge_lineage_evidence.fork_point`: the first common ancestor of the branch head and the target head (`cli/src/commands/review.rs::branch_comparison` → `first_common_ancestor`), resolved independently of the base the merge machinery uses |
 | **BRANCH HEAD** | The branch's contribution | `resolve_effective_head(branch)` and its manifest |
-| **CURRENT TARGET HEAD** | Where the target is *now* | A live remote fetch (checkout-free `--remote` review) **bound to the exact `(target, head)` pair it fetched** — a fetch of a different `--against` branch or of a different head than the one assessed is an authority mismatch and does not certify — or local data verified fresh (`MetadataKey::MainLastCheckedAt` within 60 s). Anything else is *stale local* data: detection still runs, but it must say so and refuse to certify — it never silently classifies against a stale base |
+| **CURRENT TARGET HEAD** | Where the target is *now* | A live remote verification by the same invocation (`oak merge --dry-run`, which asks the remote for `main`'s head and fetches `main` only when it moved, or a checkout-free `--remote` review) **bound to the exact `(target, head)` pair it fetched** — a fetch of a different `--against` branch or of a different head than the one assessed is an authority mismatch and does not certify. Local `main` on record from an earlier fetch is *cached* evidence however recent (`cli/src/remote_head.rs`; `fresh_local` inside the 60 s cache window, `stale_local` outside it): detection still runs, but it must say so and refuse to certify — the remote may have moved since, and a timestamp cannot vouch for that (fb-629) |
 | **PREDICTED RESULT** | The three-way merge output | The three-way merge's clean entries (`merge_tree::merge_manifests`: `three_way_merge_trees(base, branch, target)`, falling back to `three_way_merge_manifests` when the trees aren't stored; the two agree path for path) + content-merge-resolved entries (`merge_preview_for_branch`) |
 
 ## Per-path classification
@@ -47,6 +47,25 @@ entry counts; a per-path `Manifest::get` would be quadratic).
 
 `oak merge --dry-run --json` and `oak branch review [--remote]
 --merge-preview --json` gain:
+
+`oak merge --dry-run` verifies `main`'s head against the remote before it
+classifies: one request, plus a fetch of `main` (objects and the local `main`
+ref — never the working tree or your branch) only when the head moved. With
+`--offline`, or when the remote cannot be reached, it predicts from local data
+and reports the result uncertified (exit 7). A local `branch review
+--merge-preview` (no `--remote`) makes no request and therefore never
+certifies a `main` target; neither does `branch triage`. Both stay
+read-only (no request for `main`, no ref moved) and recommend
+`oak merge --dry-run BRANCH --json`. The head request has a short total
+deadline (5 s, `OAK_PROBE_TIMEOUT_SECS` overrides) and the follow-up fetch of
+a moved `main` fails on a stalled connection instead of hanging; an HTTP
+failure at either step is "not verified" (exit 7), never an integrity
+failure.
+
+The payload also carries `merge_would_succeed`: `false` when conflicts or
+invariant violations are predicted, `true` only for a clean prediction
+certified against a verified target head, absent otherwise. Exit codes are
+unchanged (a certified but conflicted prediction still exits 0).
 
 Remote review pins source and target names, heads, and source-parent metadata
 from its single branch-list response. It may cache verified immutable objects,
@@ -84,12 +103,17 @@ warm reviews or claim a new bound on all cached graph/content processing.
   [Same field name, different guarantee](#same-field-name-different-guarantee);
 - a `merge_safety` block: `certified`, `verdict`
   (`"safe" | "do_not_merge" | "uncertified"`), `uncertified_cause`
-  (`"stale_local_target" | "fork_base_unavailable" |
-  "target_authority_mismatch"`), `target_head_source`
-  (`"live_remote_fetch" | "fresh_local" | "local_branch_head" |
-  "stale_local" | "live_fetch_mismatch"`), `assessed_target` plus the
-  fetched `(target, head)` binding when a live fetch happened, the three
-  head hashes as evidence, and bounded reporting: `invariant_violation_count`
+  (`"stale_local_target" | "cached_local_target" |
+  "fork_base_unavailable" | "target_authority_mismatch"`),
+  `target_head_source` (`"live_remote_fetch" | "fresh_local" |
+  "local_branch_head" | "stale_local" | "live_fetch_mismatch"`; only
+  `live_remote_fetch` and `local_branch_head` certify — `fresh_local` keeps
+  its meaning, "verified by an earlier command within the cache window",
+  and is reported with `certified: false`, cause `cached_local_target`),
+  `target_head_observed_at` (RFC 3339: when the assessed target head was
+  last verified against the remote; absent when never), `assessed_target`
+  plus the fetched `(target, head)` binding when a live fetch happened, the
+  three head hashes as evidence, and bounded reporting: `invariant_violation_count`
   / `invariant_violations_sample`, `overlap_count` / `overlap_paths_sample`,
   and `reasons` (each capped at 5 entries plus a count — the full path list
   appears exactly once, in the top-level `invariant_violations`).
@@ -130,8 +154,9 @@ Verdicts are enforced fail-closed:
   the JSON payload still prints first, and dry-run errors go to stderr so
   stdout stays a single JSON document). Review triage returns
   `vcs_merge_safe: false` with reason `merge_safety_uncertified: <cause>`,
-  never `validate_then_merge`, and recommendations steer through `oak fetch`
-  / `--remote` review — never to `oak merge`.
+  never `validate_then_merge`, and recommendations steer through `oak merge
+  --dry-run --json` / `--remote` review (both verify the target head) —
+  never to `oak merge`.
   **"Uncertified" includes "no prediction at all."** When no prediction
   could be produced from local data (`prediction_available: false` — no
   local parent head, incomplete ancestry, missing manifests or blobs; the

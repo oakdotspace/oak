@@ -1,7 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use oak_core::{
     Blob, Commit, FileChange, Hash, IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError,
@@ -1266,8 +1265,9 @@ async fn remote_head_contains_tip(
             return Ok(false);
         }
         fetched += 1;
-        let meta =
-            fetch_commit_metadata(&client, remote, owner, repo_name, &hash, api_key, true).await;
+        let meta = fetch_commit_metadata(&client, remote, owner, repo_name, &hash, api_key, true)
+            .await
+            .unwrap_or_default();
         let (Some(manifest_hash), Some(files), Some(author), Some(timestamp), Some(branch)) = (
             meta.manifest_hash,
             meta.files,
@@ -1450,6 +1450,40 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     quiet: bool,
     need: AncestryNeed,
 ) -> Result<Option<Hash>> {
+    fetch_parent_with_bounds(
+        repo,
+        parent_name,
+        remote_override,
+        quiet,
+        need,
+        FetchBounds::Unbounded,
+    )
+    .await
+}
+
+/// How long a parent fetch may wait on the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchBounds {
+    /// The transfer commands (`oak fetch`, `oak pull`, merge): no deadline,
+    /// so a slow link never cuts a long transfer off.
+    Unbounded,
+    /// A head verification made on the way to something else (branch
+    /// creation, `oak merge --dry-run`, `agent state --refresh`): the head
+    /// request has a short total deadline, and every later request fails
+    /// when the server stalls (connect and per-read idle deadlines) instead
+    /// of hanging the command. A transfer that keeps making progress is
+    /// never cut off.
+    HeadProbe,
+}
+
+pub(crate) async fn fetch_parent_with_bounds(
+    repo: &dyn Repository,
+    parent_name: &str,
+    remote_override: Option<&str>,
+    quiet: bool,
+    need: AncestryNeed,
+    bounds: FetchBounds,
+) -> Result<Option<Hash>> {
     // This path resolves `main`'s head through the repo info endpoint. A
     // stacked parent is a pushed branch and is refreshed through the branch
     // pull instead (`resolve_stacked_parent` in the sync); refuse rather than
@@ -1472,7 +1506,10 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     let (owner, repo_name) = super::read_repo_identity(repo)?;
     let api_key = super::credentials::effective_token_for_repository(&remote, repo);
 
-    let client = crate::http::api_client();
+    let client = match bounds {
+        FetchBounds::Unbounded => crate::http::api_client(),
+        FetchBounds::HeadProbe => crate::http::stall_bounded_api_client(),
+    };
 
     if quiet {
         output::vlog(&format!("Updating '{parent_name}' from {remote}…"));
@@ -1487,10 +1524,20 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     // structured `RemoteMoved` that `oak fetch` / `oak pull` know how to
     // follow.
     let info_url = format!("{remote}/api/{owner}/{repo_name}");
-    let resp = with_auth(client.get(&info_url), api_key.as_deref())
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
+    let head_request = with_auth(client.get(&info_url), api_key.as_deref());
+    let resp =
+        match bounds {
+            FetchBounds::Unbounded => head_request
+                .send()
+                .await
+                .map_err(|e| OakError::Http(e.to_string()))?,
+            FetchBounds::HeadProbe => {
+                let timeout = crate::http::head_probe_timeout();
+                head_request.timeout(timeout).send().await.map_err(|e| {
+                    OakError::Http(crate::http::transport_failure_reason(&e, timeout))
+                })?
+            }
+        };
     if !resp.status().is_success() {
         return Err(crate::http::server_error(resp).await);
     }
@@ -1503,7 +1550,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     // have only pushed feature branches — not an error. Report "no parent
     // head" so the caller can treat the sync as a no-op.
     let Some(head_str) = info.head else {
-        record_parent_checked(repo, parent_name);
+        record_parent_checked(repo, parent_name, None);
         return Ok(None);
     };
     let head_hash = Hash(head_str.clone());
@@ -1572,7 +1619,9 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
                 api_key.as_deref(),
                 true,
             )
-            .await;
+            .await
+            // Best effort: the local edges below still seed the repair.
+            .unwrap_or_default();
             let report = backfill_parent_ancestor_chain(
                 repo,
                 &client,
@@ -1592,7 +1641,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
         }
         reconcile_synthetic_main(repo, &head_hash)?;
         ensure_branch_row(repo, parent_name)?;
-        record_parent_checked(repo, parent_name);
+        record_parent_checked(repo, parent_name, Some(&head_hash));
         return Ok(Some(head_hash));
     }
 
@@ -1610,7 +1659,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
         api_key.as_deref(),
         false,
     )
-    .await;
+    .await?;
 
     // 3. Check the server shipped the head's canonical tree objects. Older
     //    servers that omit `/commits/info` trees cannot provide enough data
@@ -1750,7 +1799,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote_quiet(
     // 7. Branch row + head pointer.
     ensure_branch_row(repo, parent_name)?;
     repo.set_branch_head(parent_name, &head_hash)?;
-    record_parent_checked(repo, parent_name);
+    record_parent_checked(repo, parent_name, Some(&head_hash));
     record_hydrated_head(repo, &head_hash);
 
     Ok(Some(head_hash))
@@ -1948,7 +1997,8 @@ async fn backfill_parent_ancestor_chain(
             api_key,
             true,
         )
-        .await;
+        .await
+        .unwrap_or_default();
         // Without the server's manifest_hash we can't store a faithful row
         // (the commit's hash derives from it); stop this edge rather than
         // corrupting the chain with a placeholder.
@@ -2231,16 +2281,14 @@ pub(crate) fn reconcile_synthetic_main(
     Ok(repointed)
 }
 
-fn record_parent_checked(repo: &dyn Repository, parent_name: &str) {
+/// Record a verified read of the parent's remote head. Only `main` has a
+/// persisted observation; it goes through [`crate::remote_head`] so the head
+/// is stored with its timestamp.
+fn record_parent_checked(repo: &dyn Repository, parent_name: &str, head: Option<&Hash>) {
     if parent_name != oak_core::DEFAULT_BRANCH {
         return;
     }
-    let checked_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
-        .to_string();
-    let _ = repo.set_metadata(MetadataKey::MainLastCheckedAt, &checked_at);
+    crate::remote_head::record_verified(repo, head);
     let _ = repo.set_metadata(MetadataKey::MainLastFetchIntegrityError, "");
 }
 
@@ -2408,7 +2456,9 @@ pub(crate) async fn fetch_verified_commit(
     hash: &Hash,
     api_key: Option<&str>,
 ) -> Option<Commit> {
-    let meta = fetch_commit_metadata(client, remote, owner, repo_name, hash, api_key, true).await;
+    let meta = fetch_commit_metadata(client, remote, owner, repo_name, hash, api_key, true)
+        .await
+        .ok()?;
     let verified = Commit::rehydrate_verified(
         hash,
         meta.branch_name?,
@@ -2448,8 +2498,9 @@ pub(crate) fn store_verified_commit(repo: &dyn Repository, commit: &Commit) -> R
 /// needs them to synthesize a local row that matches the commit it claims
 /// to be. Returns `RemoteCommitMeta::default()` (all `None`) on any
 /// failure; the caller then stores nothing for that commit, never a
-/// placeholder row. Older servers without `/commits/info` just hit the
-/// error branch and degrade gracefully.
+/// placeholder row. Transport failures and non-success statuses are `Err`
+/// (an HTTP failure, never an integrity failure); best-effort callers
+/// degrade with `unwrap_or_default()`.
 async fn fetch_commit_metadata(
     client: &reqwest::Client,
     remote: &str,
@@ -2458,23 +2509,34 @@ async fn fetch_commit_metadata(
     head: &Hash,
     api_key: Option<&str>,
     metadata_only: bool,
-) -> RemoteCommitMeta {
+) -> Result<RemoteCommitMeta> {
     let url = format!("{remote}/api/{owner}/{repo_name}/commits/info");
     let body = CommitInfoReq {
         hashes: vec![head.0.as_str()],
         metadata_only,
     };
-    let resp = match with_auth(client.post(&url).json(&body), api_key)
+    // A transport failure or a non-success status is an HTTP failure, not
+    // "the server shipped a commit without trees": callers must be able to
+    // tell an unreachable or refusing server from bad data (fb-648).
+    let resp = with_auth(client.post(&url).json(&body), api_key)
         .send()
         .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return RemoteCommitMeta::default(),
-    };
-    let parsed: CommitInfoResp = match resp.json().await {
-        Ok(p) => p,
-        Err(_) => return RemoteCommitMeta::default(),
-    };
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        // A server that predates `/commits/info`.
+        return Err(OakError::Server(
+            "the remote does not serve commit metadata (/commits/info returned 404); update \
+             the server before syncing this parent branch"
+                .to_string(),
+        ));
+    }
+    if !resp.status().is_success() {
+        return Err(crate::http::server_error(resp).await);
+    }
+    let parsed: CommitInfoResp = resp
+        .json()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
     let trees: Vec<oak_core::Tree> = parsed
         .trees
         .iter()
@@ -2482,12 +2544,12 @@ async fn fetch_commit_metadata(
         .collect();
     let entry = match parsed.commits.into_iter().find(|c| c.hash == head.0) {
         Some(e) => e,
-        None => return RemoteCommitMeta::default(),
+        None => return Ok(RemoteCommitMeta::default()),
     };
     let files = entry
         .files
         .map(|files| files.into_iter().map(file_change_from_wire).collect());
-    RemoteCommitMeta {
+    Ok(RemoteCommitMeta {
         branch_name: entry.branch_name,
         parent_hash: entry.parent_hash.map(Hash),
         merge_parent_hash: entry.merge_parent_hash.map(Hash),
@@ -2501,7 +2563,7 @@ async fn fetch_commit_metadata(
             .map(|dt| dt.with_timezone(&chrono::Utc)),
         files,
         trees,
-    }
+    })
 }
 
 fn file_change_from_wire(file: oak_core::protocol::FileChangeData) -> FileChange {
@@ -3814,8 +3876,9 @@ mod canonical_main_tests {
             .iter()
             .all(|c| repo.get_commit(&c.hash).unwrap().is_none()));
         assert!(
-            repo.get_metadata(MetadataKey::MainLastCheckedAt)
+            crate::remote_head::on_record(&repo)
                 .unwrap()
+                .observed_at
                 .is_some(),
             "a verified head refresh is still recorded"
         );
