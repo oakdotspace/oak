@@ -2434,17 +2434,54 @@ struct SelectedBranchEvidence {
     status: String,
 }
 
-/// What a snapshot token pins: the proved root set plus the exact request
-/// scope, so pull can refuse a token used for a different selection.
+/// What a snapshot token pins: a fixed-size commitment to the proved root set
+/// plus the exact request scope, so pull can refuse a token used for a
+/// different selection.
+///
+/// The token never carries the root list itself. Pull only ever compares the
+/// pinned roots with the roots it captures from the repository at pull time
+/// (it never traverses from token data), so a digest gives the same guarantee
+/// while keeping the token O(1) in the number of branches: a full-clone root
+/// set is every distinct branch head ever published, and a list-form token
+/// outgrew the request URL after a few hundred branches (fb-621).
+///
+/// A list-form token from an older `oak serve` (it has `roots` and no
+/// `roots_digest`) is never admitted or migrated. Tokens are minted and
+/// consumed within one clone, so the only holder of one is a clone that
+/// straddled a server upgrade: a well-formed one gets the same 412 "rerun
+/// clone preflight" refusal as a moved root set (see
+/// [`decode_integrity_snapshot`]), which the client answers by proving the
+/// snapshot again. Anything else that does not parse is a 400.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct IntegritySnapshot {
-    roots: Vec<String>,
+    roots_digest: String,
+    root_count: u64,
     head: Option<String>,
     depth: Option<u32>,
     branch: Option<String>,
     paths: Option<String>,
     selected_branch: Option<SelectedBranchEvidence>,
     expected_head: Option<String>,
+}
+
+/// Domain separator for [`integrity_roots_digest`].
+const INTEGRITY_ROOTS_DIGEST_DOMAIN: &[u8] = b"oak-serve/integrity-snapshot-roots/v1\0";
+
+/// SHA-256 commitment to a captured root set. `roots` must be the sorted,
+/// deduplicated list [`capture_integrity_snapshot`] produces. The encoding is
+/// unambiguous: a domain prefix, the root count, then every root
+/// length-prefixed, so no two different root lists share an input.
+fn integrity_roots_digest(roots: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(INTEGRITY_ROOTS_DIGEST_DOMAIN);
+    hasher.update((roots.len() as u64).to_le_bytes());
+    for root in roots {
+        hasher.update((root.len() as u64).to_le_bytes());
+        hasher.update(root.as_bytes());
+    }
+    hex::encode(hasher.finalize())
 }
 
 fn encode_integrity_snapshot(snapshot: &IntegritySnapshot) -> String {
@@ -2454,7 +2491,7 @@ fn encode_integrity_snapshot(snapshot: &IntegritySnapshot) -> String {
 
 fn decode_integrity_snapshot(token: &str) -> std::result::Result<IntegritySnapshot, ServeError> {
     let invalid = || ServeError::bad_request("invalid integrity snapshot");
-    if !token.len().is_multiple_of(2) || token.len() > 64 * 1024 {
+    if !token.len().is_multiple_of(2) || token.len() > 64 * 1024 || !token.is_ascii() {
         return Err(invalid());
     }
     let bytes = (0..token.len())
@@ -2462,7 +2499,34 @@ fn decode_integrity_snapshot(token: &str) -> std::result::Result<IntegritySnapsh
         .map(|i| u8::from_str_radix(&token[i..i + 2], 16))
         .collect::<std::result::Result<Vec<u8>, _>>()
         .map_err(|_| invalid())?;
-    serde_json::from_slice(&bytes).map_err(|_| invalid())
+    serde_json::from_slice(&bytes).map_err(|_| {
+        // Exactly the previous token shape: stale, not malformed. Refuse it
+        // the way a changed root set is refused so the client re-proves.
+        if serde_json::from_slice::<ListFormIntegritySnapshot>(&bytes).is_ok() {
+            ServeError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "integrity snapshot was issued by an earlier server version; rerun clone preflight",
+            )
+        } else {
+            invalid()
+        }
+    })
+}
+
+/// The token shape `oak serve` issued before the root list became a digest.
+/// Recognized only to tell a stale token from a malformed one; its contents
+/// are never used.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct ListFormIntegritySnapshot {
+    roots: Vec<String>,
+    head: Option<String>,
+    depth: Option<u32>,
+    branch: Option<String>,
+    paths: Option<String>,
+    selected_branch: Option<SelectedBranchEvidence>,
+    expected_head: Option<String>,
 }
 
 struct SnapshotCapture {
@@ -2893,7 +2957,8 @@ async fn content_integrity(
         if bounded {
             report["proof_profile"] = "bounded_v1".into();
             let snapshot = IntegritySnapshot {
-                roots: capture.roots,
+                roots_digest: integrity_roots_digest(&capture.roots),
+                root_count: capture.roots.len() as u64,
                 head: capture.head.as_ref().map(Hash::to_string),
                 depth: query.depth,
                 branch: query.branch.clone(),
@@ -4458,7 +4523,8 @@ async fn pull(
                 scope.expected_head.as_deref(),
                 current.selected.as_ref(),
             )?;
-            if snapshot.roots != current.roots
+            if snapshot.root_count != current.roots.len() as u64
+                || snapshot.roots_digest != integrity_roots_digest(&current.roots)
                 || snapshot.head != current.head.as_ref().map(Hash::to_string)
                 || snapshot.selected_branch != current.selected
             {
@@ -10580,6 +10646,290 @@ mod tests {
         assert_eq!(broken["head_affected"], true);
         assert_eq!(broken["findings"][0]["code"], "missing_blob");
         assert_eq!(broken["findings"][0]["affected"][0]["path"], "lost.bin");
+    }
+
+    /// `count` extra open branches off `main`, each with its own head commit
+    /// (the tree is shared, so seeding stays cheap). Returns main's head.
+    fn seed_many_branches(root: &Path, count: usize) -> Hash {
+        let repo = open_for_write(root, "oak", "oak").unwrap();
+        let main = commit_tree(&repo, "main", None, &[("README.md", "many branches\n")]);
+        repo.set_head(&main).unwrap();
+        let manifest = repo.get_commit(&main).unwrap().unwrap().manifest_hash;
+        for index in 0..count {
+            let name = format!("topic-{index:04}");
+            open_feature(&repo, &name, "topic");
+            let commit = Commit::new(
+                name.clone(),
+                Some(main.clone()),
+                None,
+                manifest.clone(),
+                "tester".to_string(),
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            repo.store_commit(&commit).unwrap();
+            repo.set_branch_head(&name, &commit.hash).unwrap();
+        }
+        main
+    }
+
+    const BOUNDED_PREFLIGHT: &str = "verify=metadata&proof_profile=bounded_v1";
+
+    async fn snapshot_token(base: &str, extra: &str) -> String {
+        let (status, proof) = get_json(format!(
+            "{base}/api/oak/oak/integrity?{BOUNDED_PREFLIGHT}{extra}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{proof}");
+        assert_eq!(proof["healthy"], true, "{proof}");
+        proof["snapshot_token"].as_str().unwrap().to_string()
+    }
+
+    async fn pull_status(base: &str, query: &str) -> StatusCode {
+        test_client()
+            .get(format!("{base}/api/oak/oak/pull{query}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn decoded_snapshot(token: &str) -> serde_json::Value {
+        serde_json::from_slice(&hex::decode(token).unwrap()).unwrap()
+    }
+
+    fn encoded_snapshot(snapshot: &serde_json::Value) -> String {
+        hex::encode(serde_json::to_vec(snapshot).unwrap())
+    }
+
+    /// fb-621: the clone admission token used to list every branch head, so
+    /// it grew linearly and outgrew the request URL (and this server's own
+    /// 64 KiB decode cap at ~480 branches). It is now a fixed-size commitment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_token_size_is_independent_of_branch_count() {
+        let mut lengths = Vec::new();
+        for branches in [10usize, 1_500] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let root = temp.path().to_path_buf();
+            let main = seed_many_branches(&root, branches);
+            let base = spawn_server(root).await;
+            let token = snapshot_token(&base, "").await;
+            assert!(
+                token.len() < 1024,
+                "{branches} branches: token is {} bytes",
+                token.len()
+            );
+            let snapshot = decoded_snapshot(&token);
+            assert_eq!(snapshot["root_count"], branches + 1);
+            assert!(snapshot.get("roots").is_none(), "no root list in the token");
+            // The full-history pull is admitted with the compact token.
+            let pulled = pull_query(&base, &format!("?integrity_snapshot={token}")).await;
+            assert_eq!(pulled.head.as_deref(), Some(main.as_str()));
+            assert_eq!(pulled.branches.len(), branches + 1);
+            lengths.push(token.len());
+        }
+        // Only the decimal root count differs ("11" vs "1501"), hex-encoded.
+        assert!(lengths[1] - lengths[0] <= 8, "{lengths:?}");
+    }
+
+    /// The compact token keeps the list-form guarantee: pull serves only
+    /// while the repository's roots, head, scope and selected-branch evidence
+    /// equal what the preflight captured.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_snapshot_token_still_pins_roots_and_scope() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let (main, _side, feature) = seed_history(&root, 3, 2);
+        let base = spawn_server(root.clone()).await;
+        let repo = || open_existing(&root, "oak", "oak").unwrap();
+        let full = snapshot_token(&base, "").await;
+        let full_pull = format!("?integrity_snapshot={full}");
+        assert_eq!(pull_status(&base, &full_pull).await, StatusCode::OK);
+
+        // Scope: a full-history token never admits a different selection.
+        for mismatched in [
+            format!("?depth=1&integrity_snapshot={full}"),
+            format!("?paths=docs&integrity_snapshot={full}"),
+            format!("?branch_name=feature&integrity_snapshot={full}"),
+            format!("?selected_branch=feature&integrity_snapshot={full}"),
+        ] {
+            assert_eq!(
+                pull_status(&base, &mismatched).await,
+                StatusCode::PRECONDITION_FAILED,
+                "{mismatched}"
+            );
+        }
+
+        // Tampering: the digest and the count are both bound.
+        let snapshot = decoded_snapshot(&full);
+        assert_eq!(snapshot["root_count"], 3);
+        let digest = snapshot["roots_digest"].as_str().unwrap();
+        assert_eq!(digest.len(), 64);
+        let mut wrong_digest = snapshot.clone();
+        let flipped = if digest.ends_with('0') { '1' } else { '0' };
+        wrong_digest["roots_digest"] = format!("{}{flipped}", &digest[..63]).into();
+        let mut wrong_count = snapshot.clone();
+        wrong_count["root_count"] = 2.into();
+        for tampered in [&wrong_digest, &wrong_count] {
+            assert_eq!(
+                pull_status(
+                    &base,
+                    &format!("?integrity_snapshot={}", encoded_snapshot(tampered))
+                )
+                .await,
+                StatusCode::PRECONDITION_FAILED,
+                "{tampered}"
+            );
+        }
+        // A digest over a different (client-chosen) root list is not the
+        // repository's digest either.
+        let mut forged = snapshot.clone();
+        forged["roots_digest"] = integrity_roots_digest(&[main[0].to_string()]).into();
+        forged["root_count"] = 1.into();
+        assert_eq!(
+            pull_status(
+                &base,
+                &format!("?integrity_snapshot={}", encoded_snapshot(&forged))
+            )
+            .await,
+            StatusCode::PRECONDITION_FAILED
+        );
+
+        // A well-formed list-form token from an older server is stale: the
+        // same 412 as a moved root set, even when its roots are current, so
+        // the client re-runs its preflight. Mixed shapes, garbage, and
+        // non-ASCII input are invalid. None is admitted.
+        let legacy = serde_json::json!({
+            "roots": [main.last().unwrap().to_string()],
+            "head": main.last().unwrap().to_string(),
+            "depth": null, "branch": null, "paths": null,
+            "selected_branch": null, "expected_head": null,
+        });
+        let mut both = snapshot.clone();
+        both["roots"] = serde_json::json!([]);
+        let mut current_roots: Vec<String> = open_existing(&root, "oak", "oak")
+            .unwrap()
+            .list_branches()
+            .unwrap()
+            .iter()
+            .filter_map(|branch| repo().get_branch_head(&branch.name).unwrap())
+            .map(|head| head.to_string())
+            .collect();
+        current_roots.sort();
+        current_roots.dedup();
+        let mut legacy_current = legacy.clone();
+        legacy_current["roots"] = current_roots.into();
+        for stale in [&legacy, &legacy_current] {
+            let response = test_client()
+                .get(format!(
+                    "{base}/api/oak/oak/pull?integrity_snapshot={}",
+                    encoded_snapshot(stale)
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::PRECONDITION_FAILED,
+                "{stale}"
+            );
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("rerun clone preflight"),
+                "{stale}"
+            );
+        }
+        for invalid in [
+            encoded_snapshot(&both),
+            "zz".to_string(),
+            "a%C3%A9a".to_string(),
+        ] {
+            assert_eq!(
+                pull_status(&base, &format!("?integrity_snapshot={invalid}")).await,
+                StatusCode::BAD_REQUEST,
+                "{invalid}"
+            );
+        }
+
+        // Shallow: the root set is just the history head, so the token
+        // survives unrelated branch movement but not a moved head.
+        let shallow = snapshot_token(&base, "&depth=1").await;
+        assert_eq!(decoded_snapshot(&shallow)["root_count"], 1);
+        let shallow_pull = format!("?depth=1&integrity_snapshot={shallow}");
+        assert_eq!(pull_status(&base, &shallow_pull).await, StatusCode::OK);
+
+        // Selected branch with an exact head.
+        let feature_head = feature.last().unwrap().to_string();
+        let selection = format!("selected_branch=feature&expected_head={feature_head}");
+        let selected = snapshot_token(&base, &format!("&{selection}")).await;
+        let selected_pull = format!("?{selection}&integrity_snapshot={selected}");
+        assert_eq!(pull_status(&base, &selected_pull).await, StatusCode::OK);
+        assert_eq!(
+            pull_status(
+                &base,
+                &format!(
+                    "?selected_branch=feature&expected_head={}&integrity_snapshot={selected}",
+                    main[0]
+                )
+            )
+            .await,
+            StatusCode::PRECONDITION_FAILED,
+            "a token for one expected head never admits another"
+        );
+
+        // A branch added after the proof invalidates every full-history
+        // token, and leaves the shallow one valid.
+        seed_branch(&root, "late", "late");
+        repo().set_head(main.last().unwrap()).unwrap();
+        for stale in [&full_pull, &selected_pull] {
+            assert_eq!(
+                pull_status(&base, stale).await,
+                StatusCode::PRECONDITION_FAILED,
+                "{stale}"
+            );
+        }
+        assert_eq!(pull_status(&base, &shallow_pull).await, StatusCode::OK);
+
+        // A moved branch head (same branch count) invalidates a fresh token.
+        let fresh = snapshot_token(&base, "").await;
+        let fresh_pull = format!("?integrity_snapshot={fresh}");
+        assert_eq!(pull_status(&base, &fresh_pull).await, StatusCode::OK);
+        repo().set_branch_head("feature", &feature[0]).unwrap();
+        assert_eq!(
+            pull_status(&base, &fresh_pull).await,
+            StatusCode::PRECONDITION_FAILED
+        );
+
+        // And a moved history head invalidates the shallow token.
+        repo().set_branch_head("main", &main[1]).unwrap();
+        assert_eq!(
+            pull_status(&base, &shallow_pull).await,
+            StatusCode::PRECONDITION_FAILED
+        );
+    }
+
+    #[test]
+    fn integrity_roots_digest_is_unambiguous() {
+        let root = |fill: char| fill.to_string().repeat(64);
+        let (a, b) = (root('a'), root('b'));
+        let one = integrity_roots_digest(std::slice::from_ref(&a));
+        assert_eq!(one.len(), 64);
+        assert_eq!(one, integrity_roots_digest(std::slice::from_ref(&a)));
+        assert_ne!(one, integrity_roots_digest(&[]));
+        assert_ne!(one, integrity_roots_digest(std::slice::from_ref(&b)));
+        assert_ne!(
+            integrity_roots_digest(&[a.clone(), b.clone()]),
+            integrity_roots_digest(&[format!("{a}{b}")]),
+            "length prefixes keep concatenations apart"
+        );
+        assert_ne!(
+            integrity_roots_digest(&[a.clone(), b.clone()]),
+            integrity_roots_digest(&[b, a]),
+        );
     }
 }
 

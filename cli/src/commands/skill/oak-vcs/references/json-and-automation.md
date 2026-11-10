@@ -96,6 +96,14 @@ These are interactive without flags and will hang or fail unattended:
   evidence of missing content; JSON error code `integrity_inconclusive`, with
   exact `recommended_next_commands`). An integrity proof the server would not
   admit within the bounded wait is exit 6, code `integrity_admission_busy`.
+  A full clone whose server-issued admission token cannot fit the pull URL
+  (an older server with many branches) is exit 6, code
+  `clone_admission_token_too_large`; nothing is downloaded and the token is
+  never echoed. Its `recommended_next_commands` is the same invocation plus
+  `--shallow`, which is NOT an equivalent retry: it yields the newest commit
+  only, with no history. Run it only when a clone without history is
+  acceptable; a full clone needs the server upgraded. Never applied
+  automatically.
 - `oak status --porcelain` (alias `-s`) — stable compact changed-path rows.
 - `oak commit --json --quiet` — machine-readable checkpoint, silent no-op.
 - After a publish, `oak push`, `oak commit --push`, `oak finish` and their

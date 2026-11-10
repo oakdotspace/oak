@@ -214,6 +214,18 @@ pub enum OakError {
         recommended_next_commands: Vec<String>,
     },
 
+    /// The server's clone admission (integrity snapshot) token is too large to
+    /// send back in the pull request URL. Raised before the pull request is
+    /// sent; nothing was downloaded. The token itself is never echoed.
+    #[error("Clone admission token too large: {detail}")]
+    CloneAdmissionTokenTooLarge {
+        detail: String,
+        /// Exact, shell-quoted invocations that work from the caller's
+        /// working directory (the same clone with `--shallow`), or empty
+        /// when no narrower retry of this invocation exists.
+        recommended_next_commands: Vec<String>,
+    },
+
     /// The server refused to start an integrity proof because it was busy
     /// and the client's bounded wait for admission ran out. Nothing was
     /// downloaded or created.

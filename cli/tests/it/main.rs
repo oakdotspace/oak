@@ -32,6 +32,7 @@ mod ci_deploy;
 mod ci_observation;
 mod ci_wait_current;
 mod clean_guards;
+mod clone_admission_token;
 mod clone_receipt;
 mod clone_seed;
 mod close_many;

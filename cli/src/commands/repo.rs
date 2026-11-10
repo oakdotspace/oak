@@ -1008,9 +1008,74 @@ async fn request_clone_pull(
     req = req.query(&[("retention_protocol", oak_core::protocol::RETENTION_PROTOCOL)]);
     // Tag/release metadata only (never asset bytes); older servers ignore it.
     req = req.query(&[("tags", oak_core::protocol::RELEASE_PROTOCOL_V1)]);
-    req.send()
-        .await
-        .map_err(|error| OakError::Http(error.to_string()))
+    // The request URL carries the server-issued admission token, so it is
+    // never echoed: not when it is too large to send, and not in a transport
+    // error (the HTTP client would otherwise name the whole URL).
+    let http_error = |error: reqwest::Error| {
+        OakError::Http(format!(
+            "{} (GET {}/api/{}/{}/pull)",
+            error.without_url(),
+            crate::http::redact_url_userinfo(request.remote),
+            request.owner,
+            request.name
+        ))
+    };
+    let pull = req.build().map_err(http_error)?;
+    if let Some(snapshot) = request.snapshot_token {
+        let url_bytes = pull.url().as_str().len();
+        if url_bytes > MAX_REQUEST_URL_BYTES {
+            return Err(clone_admission_token_too_large(
+                &format!("{}/{}", request.owner, request.name),
+                snapshot.len(),
+                url_bytes,
+                request.shallow,
+            ));
+        }
+    }
+    client.execute(pull).await.map_err(http_error)
+}
+
+/// The longest request URL the HTTP client can send (the `http` crate's
+/// `Uri` limit). A longer one fails inside the client with an error that
+/// names the whole URL.
+const MAX_REQUEST_URL_BYTES: usize = u16::MAX as usize - 1;
+
+/// The typed refusal for a clone whose server-issued admission token cannot
+/// be sent back in the pull URL (fb-621: servers that encode every branch
+/// head into the token). Never echoes the token, and never downgrades the
+/// clone: the shallow form is only recommended, as the caller's own
+/// invocation plus `--shallow`.
+fn clone_admission_token_too_large(
+    repo: &str,
+    token_bytes: usize,
+    url_bytes: usize,
+    shallow: bool,
+) -> OakError {
+    let recommended_next_commands: Vec<String> = if shallow {
+        Vec::new()
+    } else {
+        crate::output::invoked_clone_shallow_retry()
+            .into_iter()
+            .collect()
+    };
+    // Agents run `recommended_next_commands` verbatim, so the message must
+    // say that the retry is a different, smaller result.
+    const SHALLOW_IS_NOT_FULL: &str = "it fetches only the newest commit with no earlier history, so it is NOT equivalent to the full clone that was requested, and it is never attempted automatically";
+    let next = match recommended_next_commands.first() {
+        Some(command) => format!(
+            " The only clone this server can currently admit is a shallow one: {SHALLOW_IS_NOT_FULL}. If a clone without history is acceptable: {command}"
+        ),
+        None if shallow => String::new(),
+        None => format!(
+            " The only clone this server can currently admit is a shallow one (`oak clone --shallow`): {SHALLOW_IS_NOT_FULL}."
+        ),
+    };
+    OakError::CloneAdmissionTokenTooLarge {
+        detail: format!(
+            "the server's clone admission token for '{repo}' is {token_bytes} bytes, which makes the pull request URL {url_bytes} bytes (limit {MAX_REQUEST_URL_BYTES}). The token grows with the repository's branch count on this server; a full clone needs a server that issues compact admission tokens (upgrade the server). Nothing was downloaded and no clone was created.{next}"
+        ),
+        recommended_next_commands,
+    }
 }
 
 fn resolve_clone_spec(

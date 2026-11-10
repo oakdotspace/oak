@@ -3966,6 +3966,7 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         OakError::IntegrityInconclusive { .. } => 8,
         OakError::Http(_)
         | OakError::IntegrityAdmissionBusy(_)
+        | OakError::CloneAdmissionTokenTooLarge { .. }
         | OakError::Server(_)
         | OakError::AuthRequired { .. }
         | OakError::PublicationUnconfirmed { .. }
@@ -6937,7 +6938,7 @@ fn main() {
             Some(command) => output::error(&format!(
                 "{e} (not found locally; it may exist only on the remote). Try: {command}"
             )),
-            None => output::error(&e.to_string()),
+            None => output::error(&output::bounded_error_message(&e)),
         }
         std::process::exit(code);
     }

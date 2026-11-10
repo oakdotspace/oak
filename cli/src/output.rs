@@ -906,6 +906,15 @@ impl JsonErrorEnvelope {
                 None,
                 None,
             ),
+            oak_core::OakError::CloneAdmissionTokenTooLarge {
+                recommended_next_commands,
+                ..
+            } => (
+                "clone_admission_token_too_large",
+                recommended_next_commands.clone(),
+                None,
+                None,
+            ),
             oak_core::OakError::IntegrityAdmissionBusy(_) => (
                 "integrity_admission_busy",
                 invoked_command().into_iter().collect(),
@@ -967,7 +976,7 @@ impl JsonErrorEnvelope {
             schema_version: crate::work_state::SCHEMA_VERSION,
             error: JsonErrorBody {
                 code: code.to_string(),
-                message: err.to_string(),
+                message: bounded_error_message(err),
                 conflict_paths: cwd
                     .map(crate::work_state::conflict_paths_for_path)
                     .unwrap_or_default(),
@@ -1002,6 +1011,75 @@ impl JsonErrorEnvelope {
         }
         envelope
     }
+}
+
+/// Upper bound on a rendered transport (`OakError::Http`) error message.
+pub const MAX_HTTP_ERROR_MESSAGE_BYTES: usize = 1024;
+
+/// An error's message as reported to the caller (the `--json` envelope and
+/// stderr). Transport errors are bounded: the HTTP client names the full
+/// request URL in its errors, and a URL can carry an arbitrarily large
+/// server-issued query value (fb-621 printed a 98 KB clone token this way).
+pub fn bounded_error_message(err: &oak_core::OakError) -> String {
+    let message = err.to_string();
+    if !matches!(err, oak_core::OakError::Http(_)) || message.len() <= MAX_HTTP_ERROR_MESSAGE_BYTES
+    {
+        return message;
+    }
+    let mut end = MAX_HTTP_ERROR_MESSAGE_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}… [{} more bytes omitted]",
+        &message[..end],
+        message.len() - end
+    )
+}
+
+/// The `--shallow` form of this process's own `oak clone …` invocation,
+/// shell-quoted: every argument the caller passed (repository, destination,
+/// flags) is kept verbatim and `--shallow` is added right after `clone`, so
+/// it runs from the caller's working directory and also precedes any `--`.
+/// `None` when this process is not a non-shallow `oak clone` (a library
+/// caller, another command acquiring a clone internally, or already shallow).
+pub(crate) fn invoked_clone_shallow_retry() -> Option<String> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    clone_shallow_retry_for(&arguments)
+}
+
+fn clone_shallow_retry_for(arguments: &[String]) -> Option<String> {
+    // `--verbose` is the only global flag and must precede the subcommand.
+    let clone_at = arguments
+        .iter()
+        .position(|argument| argument != "--verbose")?;
+    if arguments[clone_at] != "clone" {
+        return None;
+    }
+    // Flags are only recognized before a `--` separator.
+    let separator = arguments
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(arguments.len());
+    if arguments[clone_at..separator]
+        .iter()
+        .any(|argument| argument == "--shallow")
+    {
+        return None;
+    }
+    let mut command = String::from("oak");
+    for (index, argument) in arguments.iter().enumerate() {
+        // `--full` is a deprecated no-op that conflicts with `--shallow`.
+        if index > clone_at && index < separator && argument == "--full" {
+            continue;
+        }
+        command.push(' ');
+        command.push_str(&shell_quote(&redact_argument_userinfo(argument)));
+        if index == clone_at {
+            command.push_str(" --shallow");
+        }
+    }
+    Some(command)
 }
 
 /// The exact command line this process was invoked with, shell-quoted, for
@@ -2508,5 +2586,85 @@ mod tests {
             }
             other => panic!("expected Io error, got {other:?}"),
         }
+    }
+    #[test]
+    fn transport_error_messages_are_bounded() {
+        let url = format!(
+            "https://oak.example/api/o/r/pull?integrity_snapshot={}",
+            "é".repeat(50_000)
+        );
+        let error = oak_core::OakError::Http(format!("builder error for url ({url})"));
+        let message = bounded_error_message(&error);
+        assert!(
+            message.len() < MAX_HTTP_ERROR_MESSAGE_BYTES + 64,
+            "{}",
+            message.len()
+        );
+        assert!(message.starts_with("HTTP error: builder error for url (https://oak.example"));
+        assert!(message.ends_with("more bytes omitted]"), "{message}");
+        let envelope = JsonErrorEnvelope::from_error(&error);
+        assert_eq!(envelope.error.code, "remote_error");
+        assert_eq!(envelope.error.message, message);
+        // Short transport errors and other error kinds are untouched.
+        let short = oak_core::OakError::Http("connection refused".to_string());
+        assert_eq!(bounded_error_message(&short), short.to_string());
+        let server = oak_core::OakError::Server("x".repeat(5_000));
+        assert_eq!(bounded_error_message(&server), server.to_string());
+    }
+
+    #[test]
+    fn oversized_clone_token_error_is_typed_with_its_own_commands() {
+        let envelope =
+            JsonErrorEnvelope::from_error(&oak_core::OakError::CloneAdmissionTokenTooLarge {
+                detail: "the token is 98639 bytes".to_string(),
+                recommended_next_commands: vec!["oak clone --shallow o/r".to_string()],
+            });
+        assert_eq!(envelope.error.code, "clone_admission_token_too_large");
+        assert_eq!(
+            envelope.error.recommended_next_commands,
+            ["oak clone --shallow o/r"]
+        );
+        assert_eq!(
+            envelope.error.message,
+            "Clone admission token too large: the token is 98639 bytes"
+        );
+    }
+
+    #[test]
+    fn clone_shallow_retry_keeps_the_invocation_and_adds_only_shallow() {
+        let retry = |arguments: &[&str]| {
+            let arguments: Vec<String> = arguments.iter().map(|a| a.to_string()).collect();
+            clone_shallow_retry_for(&arguments)
+        };
+        assert_eq!(
+            retry(&["clone", "oak/repo", "my dir", "--json"]).as_deref(),
+            Some("oak clone --shallow oak/repo 'my dir' --json")
+        );
+        assert_eq!(
+            retry(&[
+                "--verbose",
+                "clone",
+                "--branch",
+                "topic",
+                "--expected-head",
+                "abc",
+                "-r",
+                "https://agent:s3cret@oak.example",
+                "oak/repo"
+            ])
+            .as_deref(),
+            Some(
+                "oak --verbose clone --shallow --branch topic --expected-head abc -r https://oak.example oak/repo"
+            )
+        );
+        // `--full` conflicts with `--shallow`; positionals after `--` stay put.
+        assert_eq!(
+            retry(&["clone", "--full", "oak/repo", "--", "--full"]).as_deref(),
+            Some("oak clone --shallow oak/repo -- --full")
+        );
+        // Already shallow, or not a clone at all: nothing to recommend.
+        assert_eq!(retry(&["clone", "oak/repo", "--shallow"]), None);
+        assert_eq!(retry(&["sparse", "add", "clone"]), None);
+        assert_eq!(retry(&[]), None);
     }
 }
