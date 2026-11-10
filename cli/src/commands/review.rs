@@ -1649,6 +1649,123 @@ mod tests {
         }
     }
 
+    /// `branch_lineage` (what fork-base callers — status --json, `oak diff
+    /// --branch`, `oak owners --branch`, the status fingerprint — resolve
+    /// through) probes each side's commit and root tree instead of flattening
+    /// it. This pins exactly which "incomplete locally" caveats survive that:
+    /// a missing commit or root tree is still reported, identically to
+    /// `branch_comparison`; a directory missing below the root is not, since
+    /// only a full flatten finds it. Merge prediction and `merge --dry-run`
+    /// keep using `branch_comparison`, so they still see the deep gap.
+    #[test]
+    fn branch_lineage_keeps_shallow_incomplete_caveats_and_drops_deep_ones() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let commit = |branch: &str, parent: Option<&Hash>, manifest: Hash| {
+            repo.put_commit(
+                branch.to_string(),
+                parent.cloned(),
+                None,
+                manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap()
+        };
+
+        let (base_entry, _) = manifest_entry(&repo, "base.txt", "base\n");
+        let (nested, _) = manifest_entry(&repo, "dir/sub/x.txt", "x\n");
+        let base_tree = repo
+            .put_manifest(vec![base_entry.clone(), nested.clone()])
+            .unwrap();
+        let base = commit("main", None, base_tree.clone());
+        let (other, _) = manifest_entry(&repo, "other.txt", "other\n");
+        let other_tree = repo.put_manifest(vec![base_entry.clone(), other]).unwrap();
+        let (feature_entry, _) = manifest_entry(&repo, "feature.txt", "feature\n");
+        let feature_tree = repo
+            .put_manifest(vec![base_entry.clone(), nested, feature_entry])
+            .unwrap();
+        let feature = commit("feature", Some(&base), feature_tree);
+
+        // Main moved on; of its new snapshot only the root tree is stored.
+        let (moved, _) = manifest_entry(&repo, "dir/sub/y.txt", "y\n");
+        let built = oak_core::build_tree(&[base_entry, moved]).unwrap();
+        let root = built
+            .trees
+            .iter()
+            .find(|tree| tree.hash == built.root_hash)
+            .unwrap();
+        repo.store_tree(root).unwrap();
+        let main_missing_subtree = commit("main", Some(&base), built.root_hash.clone());
+        let main_missing_root = commit("main", Some(&base), Hash("ab".repeat(32)));
+        let main_missing_commit = commit("main", Some(&base), other_tree);
+        let feature_missing_root = commit("feature", Some(&base), Hash("ef".repeat(32)));
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        let both = |main_head: &Hash, feature_head: &Hash| {
+            repo.set_branch_head("main", main_head).unwrap();
+            repo.set_branch_head("feature", feature_head).unwrap();
+            if main_head == &main_missing_commit {
+                // The head row outlives its commit, as after a partial fetch.
+                let raw = rusqlite::Connection::open(temp.path().join("oak.db")).unwrap();
+                raw.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                raw.execute("DELETE FROM commits WHERE hash = ?1", [main_head.as_str()])
+                    .unwrap();
+            }
+            (
+                branch_comparison(&repo, "feature", "main").unwrap(),
+                branch_lineage(&repo, "feature", "main").unwrap(),
+            )
+        };
+        const AGAINST: &str = "Comparison head for branch 'main' is incomplete locally";
+        const BRANCH: &str = "Branch 'feature' snapshot is incomplete locally";
+        let mentions =
+            |caveats: &[String], needle: &str| caveats.iter().any(|c| c.contains(needle));
+
+        // Intact: nothing to report either way.
+        let (full, lineage) = both(&base, &feature);
+        assert!(full.caveats.is_empty(), "{:?}", full.caveats);
+        assert!(lineage.caveats.is_empty(), "{:?}", lineage.caveats);
+        assert_eq!(lineage.fork_point, Some(base.clone()));
+
+        // A directory missing below the root: only the full flatten sees it.
+        let (full, lineage) = both(&main_missing_subtree, &feature);
+        assert!(mentions(&full.caveats, AGAINST), "{:?}", full.caveats);
+        assert!(!full.comparison_snapshot_available);
+        assert!(lineage.caveats.is_empty(), "{:?}", lineage.caveats);
+        assert!(lineage.comparison_snapshot_available);
+        assert_eq!(lineage.fork_point, full.fork_point);
+        assert_eq!(lineage.fork_point, Some(base.clone()));
+
+        // Missing root tree, on either side: reported identically.
+        let (full, lineage) = both(&main_missing_root, &feature);
+        assert!(mentions(&lineage.caveats, AGAINST), "{:?}", lineage.caveats);
+        assert_eq!(lineage.caveats, full.caveats);
+        assert!(!lineage.comparison_snapshot_available);
+        assert_eq!(lineage.fork_point, full.fork_point);
+
+        let (full, lineage) = both(&base, &feature_missing_root);
+        assert!(mentions(&lineage.caveats, BRANCH), "{:?}", lineage.caveats);
+        assert_eq!(lineage.caveats, full.caveats);
+        assert!(!lineage.branch_snapshot_available);
+
+        // Missing commit: reported identically (with the lineage caveat too).
+        let (full, lineage) = both(&main_missing_commit, &feature);
+        assert!(mentions(&lineage.caveats, AGAINST), "{:?}", lineage.caveats);
+        assert_eq!(lineage.caveats, full.caveats);
+        assert_eq!(lineage.fork_point, full.fork_point);
+        assert_eq!(lineage.fork_point, None);
+    }
+
     #[test]
     fn net_merge_diff_degrades_when_ancestry_is_incomplete() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -3019,8 +3136,12 @@ struct ConflictFileJson {
     conflict_type: &'static str,
 }
 
+/// `S` is what was loaded for each side's snapshot: the flattened
+/// [`Manifest`] for callers that diff or merge the two trees, or `()` for
+/// callers that only need lineage (heads, fork point, caveats) — see
+/// [`branch_lineage`].
 #[derive(Clone)]
-pub(crate) struct BranchComparison {
+pub(crate) struct BranchComparison<S = Manifest> {
     parent: Option<String>,
     branch_own_head: Option<Hash>,
     pub(crate) branch_head: Option<Hash>,
@@ -3032,9 +3153,9 @@ pub(crate) struct BranchComparison {
     /// Missing ancestry and disconnected existing histories are unavailable.
     empty_fork_available: bool,
     branch_commit_count: usize,
-    branch_manifest: Manifest,
+    branch_manifest: S,
     branch_snapshot_available: bool,
-    comparison_manifest: Manifest,
+    comparison_manifest: S,
     comparison_snapshot_available: bool,
     caveats: Vec<String>,
 }
@@ -4950,13 +5071,9 @@ fn worktree_diff_json_with_scope(
             Some(source.branch.clone()),
         )
     } else if ctx.checkout_context().is_none() {
-        let (changes, head, branch, blobs) =
-            crate::commands::commit::compute_changes_for_status_with_ephemeral(
-                repo.as_ref(),
-                &ctx.work_tree,
-            )?;
-        mount_blobs = Some(blobs);
-        (changes, head, branch)
+        let scan = crate::commands::commit::scan_status(repo.as_ref(), &ctx.work_tree)?;
+        mount_blobs = Some(scan.ephemeral_blobs);
+        (scan.changes, scan.head, scan.branch_name)
     } else {
         crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?
     };
@@ -6614,6 +6731,39 @@ pub(crate) fn branch_comparison(
     branch: &str,
     against: &str,
 ) -> Result<BranchComparison> {
+    branch_comparison_with(repo, branch, against, manifest_for_head, Manifest::empty)
+}
+
+/// [`branch_comparison`] without flattening either snapshot: the same heads,
+/// fork point and caveats, for callers that never read the two manifests.
+/// Each side's snapshot is probed by its root tree only, so a commit or root
+/// tree missing locally is still reported; a gap deeper in a tree is left
+/// to whoever actually reads that directory.
+pub(crate) fn branch_lineage(
+    repo: &dyn Repository,
+    branch: &str,
+    against: &str,
+) -> Result<BranchComparison<()>> {
+    let probe_root = |repo: &dyn Repository, head: Option<&Hash>| {
+        let root = root_for_head(repo, head)?;
+        if head.is_some() && !repo.has_tree(&root)? {
+            return Err(OakError::ManifestNotFound(root.to_string()));
+        }
+        Ok(())
+    };
+    branch_comparison_with(repo, branch, against, probe_root, || ())
+}
+
+/// The one branch-vs-against resolution behind [`branch_comparison`] and
+/// [`branch_lineage`]; `load_snapshot` decides how much of each side's tree is
+/// read, and `unavailable` stands in for a side that could not be.
+fn branch_comparison_with<S>(
+    repo: &dyn Repository,
+    branch: &str,
+    against: &str,
+    load_snapshot: impl Fn(&dyn Repository, Option<&Hash>) -> Result<S>,
+    unavailable: impl Fn() -> S,
+) -> Result<BranchComparison<S>> {
     if repo.get_branch(against)?.is_none() && !is_rowless_branch_name(repo, against)? {
         return Err(OakError::BranchNotFound(against.to_string()));
     }
@@ -6648,7 +6798,7 @@ pub(crate) fn branch_comparison(
             caveats.push("Local main may be absent because Oak treats main as server-owned; this command does not fetch it.".to_string());
         }
     }
-    let (branch_manifest, branch_snapshot_available) = match manifest_for_head(
+    let (branch_manifest, branch_snapshot_available) = match load_snapshot(
         repo,
         branch_head.as_ref(),
     ) {
@@ -6657,7 +6807,7 @@ pub(crate) fn branch_comparison(
             caveats.push(format!(
                 "Branch '{branch}' snapshot is incomplete locally; read-only merge prediction may be unavailable."
             ));
-            (Manifest::empty(), false)
+            (unavailable(), false)
         }
         Err(err) => return Err(err),
     };
@@ -6683,7 +6833,7 @@ pub(crate) fn branch_comparison(
     if against == DEFAULT_BRANCH && against_head.is_none() {
         caveats.push("Local main may be absent because Oak treats main as server-owned; this command does not fetch it.".to_string());
     }
-    let (comparison_manifest, comparison_snapshot_available) = match manifest_for_head(
+    let (comparison_manifest, comparison_snapshot_available) = match load_snapshot(
         repo,
         comparison_head.as_ref(),
     ) {
@@ -6692,7 +6842,7 @@ pub(crate) fn branch_comparison(
             caveats.push(format!(
                     "Comparison head for branch '{against}' is incomplete locally; read-only merge prediction may be unavailable."
                 ));
-            (Manifest::empty(), false)
+            (unavailable(), false)
         }
         Err(err) => return Err(err),
     };
@@ -6887,7 +7037,7 @@ pub(crate) fn branch_fork_base_root(
     branch: &str,
     against: &str,
 ) -> Result<(Option<Hash>, Hash, Vec<String>)> {
-    let comparison = branch_comparison(repo, branch, against)?;
+    let comparison = branch_lineage(repo, branch, against)?;
     match comparison.fork_point.as_ref() {
         Some(fork) => {
             // A branch that never merged `against` in forks exactly at its
