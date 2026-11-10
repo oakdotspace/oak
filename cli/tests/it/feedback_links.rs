@@ -841,7 +841,7 @@ async fn link_defaults_repo_and_branch_to_the_current_checkout() {
 
     let out = oak(work.path(), home.path(), &["feedback", "link", "fb-165"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(stdout(&out), "↟ fb-165 linked to oak/oak@tester-fb.");
+    assert_eq!(stdout(&out), "fb-165 linked to oak/oak@tester-fb.");
 }
 
 #[tokio::test]
@@ -866,10 +866,7 @@ async fn link_by_raw_id_skips_the_lookup() {
         &["feedback", "link", ITEM_ID, "--branch", "other"],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(
-        stdout(&out),
-        format!("↟ {ITEM_ID} linked to oak/oak@other.")
-    );
+    assert_eq!(stdout(&out), format!("{ITEM_ID} linked to oak/oak@other."));
 }
 
 #[tokio::test]
@@ -911,7 +908,7 @@ async fn link_with_commit_only_files_a_commit_link() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "↟ fb-165 linked to acme/widgets commit ec1d378a00."
+        "fb-165 linked to acme/widgets commit ec1d378a00."
     );
 }
 
@@ -956,7 +953,7 @@ async fn link_with_branch_and_commit_records_both() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "↟ fb-165 linked to oak/oak@tester-fb (ec1d378a00)."
+        "fb-165 linked to oak/oak@tester-fb (ec1d378a00)."
     );
 }
 
@@ -995,7 +992,7 @@ async fn explicit_repo_flag_overrides_the_checkout() {
         ],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(stdout(&out), "↟ fb-165 linked to acme/widgets@release.");
+    assert_eq!(stdout(&out), "fb-165 linked to acme/widgets@release.");
 }
 
 /// The lookup asks for `?status=all`, so an item the server marks as spam is
@@ -1097,7 +1094,7 @@ async fn link_json_is_self_describing_and_its_undo_command_is_runnable() {
         "the undo command must work verbatim: {}",
         stderr(&replay)
     );
-    assert_eq!(stdout(&replay), "↟ fb-165 unlinked from link lnk-1.");
+    assert_eq!(stdout(&replay), "fb-165 unlinked from link lnk-1.");
 }
 
 #[tokio::test]
@@ -1239,10 +1236,7 @@ async fn bare_feedback_still_submits_unchanged() {
         ],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(
-        stdout(&out),
-        "↟ feedback sent — filed as fb-900. Thank you!"
-    );
+    assert_eq!(stdout(&out), "Feedback sent — filed as fb-900. Thank you!");
 }
 
 #[tokio::test]
@@ -1323,7 +1317,7 @@ async fn unlink_by_link_id_deletes_exactly_that_row() {
         &["feedback", "unlink", "fb-165", "--link-id", "lnk-2"],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(stdout(&out), "↟ fb-165 unlinked from link lnk-2.");
+    assert_eq!(stdout(&out), "fb-165 unlinked from link lnk-2.");
 }
 
 #[tokio::test]
@@ -1349,7 +1343,7 @@ async fn unlink_by_commit_reaches_a_commit_only_link() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "↟ fb-165 unlinked from oak/oak commit ec1d378a00."
+        "fb-165 unlinked from oak/oak commit ec1d378a00."
     );
 }
 
@@ -1398,7 +1392,7 @@ async fn unlink_by_branch_resolves_the_link_id() {
 
     let out = oak(work.path(), home.path(), &["feedback", "unlink", "fb-165"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(stdout(&out), "↟ fb-165 unlinked from oak/oak@tester-fb.");
+    assert_eq!(stdout(&out), "fb-165 unlinked from oak/oak@tester-fb.");
 }
 
 /// Ambiguity is a dead end only if the error is a dead end. It must name the

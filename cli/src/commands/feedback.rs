@@ -193,12 +193,12 @@ pub async fn run(work_path: &Path, opts: FeedbackOptions) -> Result<()> {
     } else {
         match (&parsed.r#ref, &parsed.id) {
             (Some(r), _) => {
-                output::print_line(&format!("↟ feedback sent — filed as {r}. Thank you!"))
+                output::print_line(&format!("Feedback sent — filed as {r}. Thank you!"))
             }
             (None, Some(id)) => {
-                output::print_line(&format!("↟ feedback sent — thank you! (id: {id})"))
+                output::print_line(&format!("Feedback sent — thank you! (id: {id})"))
             }
-            (None, None) => output::print_line("↟ feedback sent — thank you!"),
+            (None, None) => output::print_line("Feedback sent — thank you!"),
         }
     }
     Ok(())
@@ -706,7 +706,7 @@ pub async fn try_link(work_path: &Path, opts: FeedbackLinkOptions) -> LinkResult
         .map_err(failed)?;
     } else {
         output::print_line(&format!(
-            "↟ {} linked to {}.",
+            "{} linked to {}.",
             item.label,
             link_target(
                 &repo_owner,
@@ -773,7 +773,7 @@ pub async fn try_unlink(work_path: &Path, opts: FeedbackUnlinkOptions) -> LinkRe
         })
         .map_err(failed)?;
     } else {
-        output::print_line(&format!("↟ {} unlinked from {target}.", item.label));
+        output::print_line(&format!("{} unlinked from {target}.", item.label));
     }
     Ok(())
 }
