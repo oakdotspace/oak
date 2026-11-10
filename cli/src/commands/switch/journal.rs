@@ -586,7 +586,9 @@ mod tests {
         let holds = switch::WorktreeHolds::after_clean_guard(repo.as_ref()).unwrap();
         let plan = switch::WorkingDirMove::plan(repo.as_ref(), &holds, &root).unwrap();
         Journal::begin(&ctx, repo.as_ref(), &plan, "target", Some(head), None).unwrap();
-        plan.apply(&lock, dir.path(), repo.as_ref()).unwrap();
+        plan.apply(&lock, dir.path(), repo.as_ref())
+            .unwrap()
+            .finish();
         drop(lock);
         switch::run(dir.path(), Some("target"), false).unwrap();
         assert_eq!(fs::read(dir.path().join("A")).unwrap(), b"target");

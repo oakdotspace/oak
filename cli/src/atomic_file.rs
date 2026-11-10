@@ -30,8 +30,29 @@ pub fn write_atomic_private(path: &Path, contents: impl AsRef<[u8]>) -> Result<(
 /// macOS `sync_all` is `F_FULLFSYNC` (a drive-cache flush), and two of them per
 /// file made a 200-file clone take ~2 s.
 pub fn write_worktree_file(path: &Path, contents: &[u8], perm: u32) -> Result<()> {
-    let tmp_path = temp_sibling(path)?;
+    write_then_rename(&temp_sibling(path)?, path, contents, perm)
+}
 
+/// [`write_worktree_file`] for a recorded materialization: the bytes are
+/// written where `staging` says (a directory under `.oak/`) before the
+/// rename, so a process killed mid-file leaves nothing in the working tree.
+/// Where that rename is not possible, a sibling that `staging` names after
+/// the update is used instead.
+pub(crate) fn write_worktree_file_staged(
+    staging: &crate::worktree_update::Staging,
+    path: &Path,
+    contents: &[u8],
+    perm: u32,
+) -> Result<()> {
+    if let Some(staged) = staging.staged() {
+        if write_then_rename(&staged, path, contents, perm).is_ok() {
+            return Ok(());
+        }
+    }
+    write_then_rename(&staging.sibling(path)?, path, contents, perm)
+}
+
+fn write_then_rename(tmp_path: &Path, path: &Path, contents: &[u8], perm: u32) -> Result<()> {
     let write_result = (|| -> Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -40,7 +61,7 @@ pub fn write_worktree_file(path: &Path, contents: &[u8], perm: u32) -> Result<()
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(perm);
         }
-        let mut file = options.open(&tmp_path)?;
+        let mut file = options.open(tmp_path)?;
         // fchmod: the create mode is filtered by the umask; the tracked mode
         // must land exactly.
         #[cfg(unix)]
@@ -52,12 +73,13 @@ pub fn write_worktree_file(path: &Path, contents: &[u8], perm: u32) -> Result<()
         let _ = perm;
         file.write_all(contents)?;
         drop(file);
-        fs::rename(&tmp_path, path)?;
+        crate::worktree_update::CrashPoint::from_env().reached("write:staged");
+        fs::rename(tmp_path, path)?;
         Ok(())
     })();
 
     if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(tmp_path);
     }
     write_result
 }

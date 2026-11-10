@@ -40,10 +40,11 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
                         output::blank();
                     }
                 }
-                Err(OakError::RepoLocked) => {
+                Err(OakError::RepoLocked | OakError::InterruptedWorktreeUpdate { .. }) => {
                     // `oak status` should remain inspectable while another Oak
-                    // process owns the workdir. Skip the repair for this run and
-                    // print the current state below.
+                    // process owns the workdir, or after one was killed
+                    // mid-update. Skip the repair for this run and print the
+                    // current state below.
                 }
                 Err(e) => return Err(e),
             }
@@ -54,6 +55,13 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
         crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
 
     print_status(repo.as_ref(), &changes, head, branch_name)?;
+
+    if let Some(interrupted) = crate::worktree_update::pending(&ctx.oak_dir) {
+        // The change list above mixes the user's edits with whatever the
+        // interrupted update had written; say so before anyone commits it.
+        output::blank();
+        output::warning(&interrupted.message);
+    }
 
     // Last line on purpose: tracked files whose deletions above exist only
     // because ignore rules now cover them are easy to miss inside a big
@@ -196,6 +204,9 @@ fn print_status_json(
         let changes_omitted = change_count.saturating_sub(output::COMPACT_CHANGE_LIMIT);
         let changes_truncated = changes_omitted > 0;
         let mut recommended_next_commands = Vec::new();
+        if progress.json.kind.as_deref() == Some("interrupted_update") {
+            recommended_next_commands.extend(progress.json.next_commands.iter().cloned());
+        }
         if changes_truncated {
             recommended_next_commands.push("oak status --json".to_string());
             recommended_next_commands.push("oak status --porcelain".to_string());
@@ -396,7 +407,7 @@ fn print_info(
         "Description: {}",
         branch_description_summary(branch.as_ref().and_then(|b| b.description.as_ref()))
     ));
-    if progress.merge_in_progress || progress.sync_in_progress {
+    if progress.merge_in_progress || progress.sync_in_progress || progress.json.in_progress {
         output::print_line(&format!(
             "Progress: {}",
             progress

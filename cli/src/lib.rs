@@ -14,3 +14,4 @@ pub mod publication_state;
 pub mod resolve;
 pub mod work_state;
 pub mod workdir_lock;
+pub mod worktree_update;

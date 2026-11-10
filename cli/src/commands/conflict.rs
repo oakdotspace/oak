@@ -355,7 +355,12 @@ fn checkout_snapshot(path: &Path) -> Result<ConflictSnapshot> {
     let mut next_commands = Vec::new();
     let mut recorded_conflict_paths = false;
 
-    if merge_head_path.exists() {
+    if let Some(interrupted) = crate::worktree_update::pending(&ctx.oak_dir) {
+        // Not a conflict, but the same question — "is an operation half
+        // done here?" — and until it is recovered nothing else can proceed.
+        kind = Some("interrupted_update".to_string());
+        next_commands = interrupted.next_commands;
+    } else if merge_head_path.exists() {
         let merge_head = read_merge_head(&merge_head_path)?;
         state.merge_head = Some(merge_head);
         kind = Some("merge".to_string());

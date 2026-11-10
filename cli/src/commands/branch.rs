@@ -111,9 +111,11 @@ pub fn new_branch(
     }
 
     if let (Some(hash), Some(move_plan), Some(lock)) = (&seed_hash, &seed_move, &lock) {
-        move_plan.apply(lock, root, repo.as_ref())?;
+        let worktree_update = move_plan.apply(lock, root, repo.as_ref())?;
         repo.set_branch_head(name, hash)?;
         repo.set_head(hash)?;
+        repo.set_current_branch(name)?;
+        worktree_update.finish();
     }
 
     repo.set_current_branch(name)?;

@@ -404,6 +404,12 @@ pub(crate) const TEST_ONLY: &[&str] = &[
     // Round counts for the lock-reaping stress tests.
     "OAK_TEST_CREDSTALE_ROUNDS",
     "OAK_TEST_REAP_ROUNDS",
+    // Kills the process at a named point of a working-tree update
+    // (`worktree_update::CrashPoint`), for the interrupted-update tests.
+    "OAK_TEST_CRASH_AT",
+    // Debug builds only: forces the sibling-temp fallback of a working-tree
+    // write (`worktree_update::Staging`).
+    "OAK_TEST_NO_STAGING",
 ];
 
 #[derive(Serialize)]

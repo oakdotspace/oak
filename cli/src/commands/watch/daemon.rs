@@ -723,6 +723,36 @@ impl Daemon {
         // uncommitted edits. Hooks are skipped: this is an automatic
         // checkpoint, not the agent's commit, and a failing lint hook must
         // not wedge syncing.
+        //
+        // A pull killed mid-update (this daemon's or the agent's) left a
+        // torn tree. Recover it here only when that leaves nothing for a
+        // person to decide; otherwise keep the record, never checkpoint
+        // over it, and say what to run.
+        let work_tree = self.work_tree.clone();
+        let recovery = tokio::task::spawn_blocking(move || {
+            crate::worktree_update::recover_unattended(&work_tree)
+        })
+        .await
+        .unwrap_or_else(|e| Err(OakError::Io(std::io::Error::other(e))));
+        match recovery {
+            Ok(Some(recovered)) => log(&recovered.message()),
+            Ok(None) => {}
+            Err(OakError::RepoLocked) => {
+                self.defer_check(LOCK_RETRY);
+                return None;
+            }
+            Err(error) => {
+                let wait = self.check_backoff.fail();
+                let message = error.to_string();
+                // Once, not on every retry.
+                if self.state.last_error.as_deref() != Some(message.as_str()) {
+                    self.notice("interrupted_update", message.clone());
+                }
+                self.state.last_error = Some(message);
+                self.defer_check(wait);
+                return None;
+            }
+        }
         let work_tree = self.work_tree.clone();
         let commit = tokio::task::spawn_blocking(move || {
             crate::commands::commit::run_with_options(

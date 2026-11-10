@@ -36,7 +36,32 @@ impl WorkdirLock {
     }
 
     pub(crate) fn acquire_for_switch(oak_dir: &Path) -> Result<Self> {
-        Self::acquire_waiting_for_watch(oak_dir, WATCH_HOLDER_WAIT, true)
+        let lock = Self::acquire_waiting_for_watch(oak_dir, WATCH_HOLDER_WAIT, true)?;
+        // Recovers its own journal, not another operation's interrupted
+        // update: switching would carry that torn tree to another branch.
+        crate::worktree_update::ensure_none(oak_dir)?;
+        Ok(lock)
+    }
+
+    /// Acquire for recovering an interrupted working-tree update: the one
+    /// acquisition its record does not refuse. An interrupted switch still
+    /// does; its journal has its own recovery.
+    pub(crate) fn acquire_for_update_recovery(oak_dir: &Path) -> Result<Self> {
+        let lock = Self::acquire_waiting_for_watch(oak_dir, WATCH_HOLDER_WAIT, true)?;
+        crate::commands::switch::ensure_no_pending(oak_dir)?;
+        Ok(lock)
+    }
+
+    /// Acquire for a command that reads and writes repository data but
+    /// leaves the working tree alone (`oak fetch`): an interrupted update of
+    /// the tree is no reason to refuse it.
+    pub(crate) fn acquire_leaving_worktree(oak_dir: &Path) -> Result<Self> {
+        Self::acquire_for_update_recovery(oak_dir)
+    }
+
+    /// The Oak state directory this lock guards.
+    pub(crate) fn oak_dir(&self) -> &Path {
+        self.lock_path.parent().unwrap_or(Path::new("."))
     }
 
     fn acquire_waiting_for_watch(
@@ -67,6 +92,9 @@ impl WorkdirLock {
                     let lock = WorkdirLock { lock_path };
                     if !recovery {
                         crate::commands::switch::ensure_no_pending(oak_dir)?;
+                        // Nothing may read or rewrite a tree an interrupted
+                        // update left half-written until it is recovered.
+                        crate::worktree_update::ensure_none(oak_dir)?;
                     }
                     return Ok(lock);
                 }
@@ -349,6 +377,16 @@ fn stale_lock_snapshot(lock_path: &Path) -> Result<Option<LockSnapshot>> {
             .then_some(snapshot));
     };
     Ok(matches!(process_liveness(pid), ProcessLiveness::Dead).then_some(snapshot))
+}
+
+/// The live process holding the working-directory lock in `oak_dir`, if any.
+pub(crate) fn live_holder(oak_dir: &Path) -> Option<u32> {
+    let pid = fs::read_to_string(oak_dir.join("wdlock"))
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    (!matches!(process_liveness(pid), ProcessLiveness::Dead)).then_some(pid)
 }
 
 /// Remove `lock_path` if it is still exactly the file `snapshot` judged

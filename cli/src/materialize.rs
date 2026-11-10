@@ -91,13 +91,57 @@ pub struct ApplyReport {
 ///
 /// The `&WorkdirLock` witness is deliberately unused: requiring it makes
 /// unlocked working-tree mutation a compile error rather than a race.
+///
+/// The update is recorded in `.oak/WORKTREE_UPDATE` for as long as it runs
+/// (see [`crate::worktree_update`]), so a process killed part-way leaves a
+/// tree that every later command recognizes as interrupted.
+///
+/// Called directly, the record is [`Recovery::Clear`]: recovery only clears
+/// it. That is right for exactly one kind of caller — one writing toward the
+/// snapshot the refs named before it started and still name (`oak reset`,
+/// `oak restore`, hydration, an abort whose conflict state is removed only
+/// afterwards) — because a partial result there is honestly uncommitted
+/// state. A caller whose refs move, before or after the tree, must open its
+/// own record first ([`crate::worktree_update::begin`], or
+/// `WorktreeDiff::apply`) and keep it until the refs and the tree agree;
+/// this call then nests inside it.
+///
+/// [`Recovery::Clear`]: crate::worktree_update::Recovery::Clear
 pub fn apply_manifest(
-    _lock: &WorkdirLock,
+    lock: &WorkdirLock,
     root: &Path,
     repo: &dyn Repository,
     target: &Manifest,
     opts: ApplyOpts<'_>,
 ) -> Result<ApplyReport> {
+    let update = crate::worktree_update::begin(
+        lock,
+        repo,
+        root,
+        crate::worktree_update::Recovery::Clear,
+        None,
+    )?;
+    let result = apply_manifest_unrecorded(lock, root, repo, target, opts);
+    // A failed apply already reported its error and leaves the tree as it
+    // always has; only a killed process leaves the record behind.
+    update.finish();
+    result
+}
+
+/// [`apply_manifest`] without opening a record: for the recovery that replays
+/// one.
+pub(crate) fn apply_manifest_unrecorded(
+    lock: &WorkdirLock,
+    root: &Path,
+    repo: &dyn Repository,
+    target: &Manifest,
+    opts: ApplyOpts<'_>,
+) -> Result<ApplyReport> {
+    let crash = crate::worktree_update::CrashPoint::from_env();
+    let mut written = 0usize;
+    // Files are written here, inside `.oak/`, and renamed into place, so a
+    // process killed mid-file leaves no temp file in the working tree.
+    let staging = crate::worktree_update::Staging::for_update(lock);
     let activity = output::activity("Writing working tree...");
     let ignore = IgnorePatterns::new(root)?;
     // A sparse checkout scopes every materialization to the active cone: paths
@@ -142,6 +186,7 @@ pub fn apply_manifest(
         opts.missing_blobs,
         &replaceable_paths,
     )?;
+    crash.reached("materialize:before");
     for path in blockers {
         fs::remove_file(root.join(path))?;
     }
@@ -221,11 +266,14 @@ pub fn apply_manifest(
         }
         materialize_path_for_apply(
             root,
+            &staging,
             &file_path,
             entry.mode,
             &blob.content,
             &replaceable_paths,
         )?;
+        written += 1;
+        crash.wrote(written);
         if entry.mode != FileMode::Symlink {
             if let Some(u) = crate::commands::commit::stat_cache_upsert(
                 &entry.path,
@@ -313,6 +361,7 @@ pub fn apply_manifest(
         repo.update_stat_cache(&cache_upserts, &report.deleted)?;
     }
 
+    crash.reached("materialize:after");
     Ok(report)
 }
 
@@ -429,7 +478,7 @@ pub(crate) fn create_parent_dirs(root: &Path, rel_path: &str) -> Result<()> {
 }
 
 pub(crate) fn materialize_path(file_path: &Path, mode: FileMode, content: &[u8]) -> Result<()> {
-    materialize_path_inner(file_path, mode, content, None)
+    materialize_path_inner(file_path, mode, content, None, None)
 }
 
 /// Preserve only a proved, stable regular file. A miss (including any I/O
@@ -508,12 +557,19 @@ fn matching_regular_file(
 
 fn materialize_path_for_apply(
     root: &Path,
+    staging: &crate::worktree_update::Staging,
     file_path: &Path,
     mode: FileMode,
     content: &[u8],
     replaceable_paths: &ReplaceablePaths<'_>,
 ) -> Result<()> {
-    materialize_path_inner(file_path, mode, content, Some((root, replaceable_paths)))
+    materialize_path_inner(
+        file_path,
+        mode,
+        content,
+        Some((root, replaceable_paths)),
+        Some(staging),
+    )
 }
 
 fn materialize_path_inner(
@@ -521,6 +577,7 @@ fn materialize_path_inner(
     mode: FileMode,
     content: &[u8],
     replaceable_dir_context: Option<(&Path, &ReplaceablePaths<'_>)>,
+    staging: Option<&crate::worktree_update::Staging>,
 ) -> Result<()> {
     match fs::symlink_metadata(file_path) {
         Ok(md) if md.file_type().is_dir() => {
@@ -555,16 +612,28 @@ fn materialize_path_inner(
         {
             use std::os::unix::ffi::OsStrExt;
             let target = std::ffi::OsStr::from_bytes(content);
-            let tmp_path = crate::atomic_file::temp_sibling(file_path)?;
-            let write_result = (|| -> Result<()> {
-                std::os::unix::fs::symlink(target, &tmp_path)?;
-                fs::rename(&tmp_path, file_path)?;
-                Ok(())
-            })();
-            if write_result.is_err() {
-                let _ = fs::remove_file(&tmp_path);
+            let link_then_rename = |tmp_path: &Path| -> Result<()> {
+                let result = (|| -> Result<()> {
+                    std::os::unix::fs::symlink(target, tmp_path)?;
+                    fs::rename(tmp_path, file_path)?;
+                    Ok(())
+                })();
+                if result.is_err() {
+                    let _ = fs::remove_file(tmp_path);
+                }
+                result
+            };
+            // Staged under `.oak/` like a regular file, with the same
+            // fallback to a temp sibling.
+            let staged = staging
+                .and_then(|staging| staging.staged())
+                .is_some_and(|tmp| link_then_rename(&tmp).is_ok());
+            if !staged {
+                link_then_rename(&match staging {
+                    Some(staging) => staging.sibling(file_path)?,
+                    None => crate::atomic_file::temp_sibling(file_path)?,
+                })?;
             }
-            write_result?;
         }
         #[cfg(not(unix))]
         {
@@ -578,7 +647,12 @@ fn materialize_path_inner(
             FileMode::Executable => 0o755,
             _ => 0o644,
         };
-        crate::atomic_file::write_worktree_file(file_path, content, perm)?;
+        match staging {
+            Some(staging) => {
+                crate::atomic_file::write_worktree_file_staged(staging, file_path, content, perm)?
+            }
+            None => crate::atomic_file::write_worktree_file(file_path, content, perm)?,
+        }
     }
     Ok(())
 }
@@ -1062,6 +1136,12 @@ fn same_directory(_a: &Path, _b: &Path) -> bool {
     false
 }
 
+/// Whether two paths name one filesystem entry (two spellings of a file or
+/// of a directory), as opposed to two entries.
+pub(crate) fn same_entry(a: &Path, b: &Path) -> bool {
+    same_file_entry(a, b) || same_directory(a, b)
+}
+
 /// Remove empty directories (except ignored ones like .oak)
 fn clean_empty_dirs(path: &Path, ignore: &IgnorePatterns) -> Result<()> {
     fn clean_recursive(dir: &Path, root: &Path, ignore: &IgnorePatterns) -> Result<bool> {
@@ -1103,7 +1183,7 @@ fn clean_empty_dirs(path: &Path, ignore: &IgnorePatterns) -> Result<()> {
 /// Prove every component is an actual directory without following symlinks.
 /// A missing/non-directory component means this lexical descendant is gone
 /// from the worktree, even if following a replacement link could find it.
-fn real_directory_chain(root: &Path, relative: &Path) -> Result<bool> {
+pub(crate) fn real_directory_chain(root: &Path, relative: &Path) -> Result<bool> {
     let mut directory = root.to_path_buf();
     for component in relative.components() {
         directory.push(component);

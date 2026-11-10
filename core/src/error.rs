@@ -235,6 +235,15 @@ pub enum OakError {
     #[error("A merge is already in progress. Use 'oak merge --continue' or 'oak merge --abort'.")]
     MergeInProgress,
 
+    /// A working-tree update (pull, sync, reset, ...) was killed part-way and
+    /// its record is still in `.oak/WORKTREE_UPDATE`. `next_commands` are the
+    /// exact recovery invocations.
+    #[error("{message}")]
+    InterruptedWorktreeUpdate {
+        message: String,
+        next_commands: Vec<String>,
+    },
+
     #[error("No merge in progress.")]
     NoMergeInProgress,
 

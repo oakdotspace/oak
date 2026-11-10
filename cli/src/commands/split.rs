@@ -439,9 +439,15 @@ fn apply_plan(
         }
 
         let tip = parent.expect("segment had >=1 pick, so a tip exists");
-        repo.set_branch_head(&target, &tip)?;
-        if idx == 0 && seg.branch.is_none() {
+        let rewrites_checkout = idx == 0 && seg.branch.is_none();
+        if rewrites_checkout {
             source_tip = Some(tip.clone());
+        }
+        // The checked-out branch moves only after its tree did (below), so
+        // a process killed while the tree is rewritten leaves refs that
+        // still name the snapshot recovery rolls the tree back to.
+        if !(rewrites_checkout && source_move.is_some()) {
+            repo.set_branch_head(&target, &tip)?;
         }
         results.push((target, tip));
     }
@@ -449,8 +455,10 @@ fn apply_plan(
     // If we rewrote the branch the working tree is on, move the tree to the new
     // tip so it isn't left pointing at orphaned history.
     if let (Some(tip), Some(move_plan)) = (&source_tip, &source_move) {
-        move_plan.apply(lock, root, repo)?;
+        let worktree_update = move_plan.apply(lock, root, repo)?;
+        repo.set_branch_head(&results[0].0, tip)?;
         repo.set_head(tip)?;
+        worktree_update.finish();
     }
 
     Ok(results)

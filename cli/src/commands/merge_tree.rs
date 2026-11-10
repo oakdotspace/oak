@@ -26,6 +26,7 @@ use oak_core::{
 
 use crate::materialize::{apply_manifest, ApplyOpts, ApplyReport, DeleteScope, MissingBlobs};
 use crate::workdir_lock::WorkdirLock;
+use crate::worktree_update::{Recovery, WorktreeUpdate};
 
 /// A snapshot as trees: its root, plus the tree objects under it that aren't
 /// stored yet.
@@ -269,7 +270,12 @@ pub(crate) struct WorktreeDiff {
     target: Manifest,
     /// Tracked files the new snapshot dropped.
     dropped: Manifest,
+    /// The old snapshot's entries at the paths `target` overwrites: what an
+    /// interrupted apply puts back.
+    replaced: Vec<ManifestEntry>,
     removed: Removed,
+    /// How an interrupted apply is recovered.
+    recovery: Recovery,
 }
 
 impl WorktreeDiff {
@@ -313,11 +319,9 @@ impl WorktreeDiff {
             oak_core::diff_tree_entries(Some(old_root), Some(new_root), fetch)?
         };
         let written: HashSet<&str> = new_side.iter().map(|e| e.path.as_str()).collect();
-        let dropped: Vec<ManifestEntry> = old_side
-            .iter()
-            .filter(|e| !written.contains(e.path.as_str()))
-            .cloned()
-            .collect();
+        let (replaced, dropped): (Vec<ManifestEntry>, Vec<ManifestEntry>) = old_side
+            .into_iter()
+            .partition(|e| written.contains(e.path.as_str()));
         Ok(WorktreeDiff {
             target: Manifest {
                 hash: new_root.clone(),
@@ -327,7 +331,9 @@ impl WorktreeDiff {
                 hash: old_root.clone(),
                 entries: dropped,
             },
+            replaced,
             removed,
+            recovery: Recovery::Rollback,
         })
     }
 
@@ -336,6 +342,13 @@ impl WorktreeDiff {
     /// For a working tree not known to hold the old snapshot: O(files).
     pub(crate) fn rewrite_everything(mut self, entries: Vec<ManifestEntry>) -> Self {
         self.target.entries = entries;
+        self
+    }
+
+    /// The refs already name the new snapshot when this is applied, so an
+    /// interrupted apply is finished rather than rolled back.
+    pub(crate) fn after_refs(mut self) -> Self {
+        self.recovery = Recovery::Complete;
         self
     }
 
@@ -360,14 +373,19 @@ impl WorktreeDiff {
 
     /// Write the planned files (and, for [`Removed::Delete`], remove the
     /// dropped ones). Blobs are checked again before the first write.
+    ///
+    /// The returned [`WorktreeUpdate`] is the record of this update: finish
+    /// it once the refs (or conflict state) that go with the new tree are
+    /// stored, so a process killed anywhere before that leaves a tree `oak
+    /// pull` can put back.
     pub(crate) fn apply(
         &self,
         lock: &WorkdirLock,
         work_tree: &Path,
         repo: &dyn Repository,
-    ) -> Result<()> {
+    ) -> Result<WorktreeUpdate> {
         self.apply_with(lock, work_tree, repo, MissingBlobs::Error, None)
-            .map(|_| ())
+            .map(|(_, update)| update)
     }
 
     /// [`Self::apply`] with an explicit missing-blob policy: with
@@ -381,10 +399,28 @@ impl WorktreeDiff {
         repo: &dyn Repository,
         missing_blobs: MissingBlobs,
         remove_missing_paths: Option<&HashSet<String>>,
-    ) -> Result<ApplyReport> {
+    ) -> Result<(ApplyReport, WorktreeUpdate)> {
         if self.target.entries.is_empty() && self.dropped.entries.is_empty() {
-            return Ok(ApplyReport::default());
+            return Ok((ApplyReport::default(), WorktreeUpdate::none()));
         }
+        let update = crate::worktree_update::begin(
+            lock,
+            repo,
+            work_tree,
+            self.recovery,
+            Some(crate::worktree_update::Plan {
+                target: &self.target,
+                dropped: match self.removed {
+                    Removed::Delete => &self.dropped.entries,
+                    Removed::Keep => &[],
+                },
+                replaced: &self.replaced,
+                sparse_paths_before: None,
+                capture_unknown: true,
+                refs_after: None,
+                replaced_is_disk: false,
+            }),
+        )?;
         let opts = match self.removed {
             Removed::Delete => ApplyOpts {
                 delete: DeleteScope::TrackedRemoved { old: &self.dropped },
@@ -401,8 +437,69 @@ impl WorktreeDiff {
                 ..ApplyOpts::default()
             },
         };
-        apply_manifest(lock, work_tree, repo, &self.target, opts)
+        match apply_manifest(lock, work_tree, repo, &self.target, opts) {
+            Ok(report) => Ok((report, update)),
+            Err(error) => {
+                // Refused part-way (an untracked obstruction, say): put back
+                // what was written rather than leave two snapshots mixed.
+                update.abandon(lock, work_tree, repo);
+                Err(error)
+            }
+        }
     }
+}
+
+/// Record a whole-tree reset to `new_root` whose refs move first: call this
+/// before they move (to `refs_after`), then move them, reset the tree, and
+/// finish the record. Recovery then finishes the reset if the refs had moved
+/// and puts the tree back if they had not. `old_root` is the snapshot the
+/// (clean) tree holds; the record lists the paths that differ from it. When
+/// that snapshot is not known or not stored, every file of `new_root` is
+/// recorded without its previous content.
+pub(crate) fn begin_reset_after_refs(
+    lock: &WorkdirLock,
+    work_tree: &Path,
+    repo: &dyn Repository,
+    old_root: Option<&Hash>,
+    new_root: &Hash,
+    refs_after: crate::worktree_update::Refs,
+) -> Result<WorktreeUpdate> {
+    let empty = Tree::empty_hash();
+    let mut fetch = |hash: &Hash| {
+        if hash == &empty {
+            return Ok(Tree::empty());
+        }
+        repo.get_tree(hash)?
+            .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
+    };
+    let diff = old_root
+        .and_then(|old| WorktreeDiff::between(old, new_root, Removed::Delete, &mut fetch).ok());
+    let whole;
+    let (target, dropped, replaced): (&Manifest, &[ManifestEntry], &[ManifestEntry]) = match &diff {
+        Some(diff) => (&diff.target, &diff.dropped.entries, &diff.replaced),
+        None => {
+            whole = Manifest {
+                hash: new_root.clone(),
+                entries: oak_core::flatten_tree(new_root, &mut fetch)?,
+            };
+            (&whole, &[], &[])
+        }
+    };
+    crate::worktree_update::begin(
+        lock,
+        repo,
+        work_tree,
+        Recovery::Complete,
+        Some(crate::worktree_update::Plan {
+            target,
+            dropped,
+            replaced,
+            sparse_paths_before: None,
+            capture_unknown: diff.is_some(),
+            refs_after: Some(refs_after),
+            replaced_is_disk: false,
+        }),
+    )
 }
 
 /// [`WorktreeDiff::plan`] and apply in one step, for callers with no refs to
@@ -418,7 +515,7 @@ pub(crate) fn apply_tree_diff(
     removed: Removed,
     left: &str,
     right: &str,
-) -> Result<()> {
+) -> Result<WorktreeUpdate> {
     WorktreeDiff::plan(repo, created, old_root, new_root, removed, left, right)?
         .apply(lock, work_tree, repo)
 }

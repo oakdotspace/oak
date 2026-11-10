@@ -88,6 +88,9 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     }
 
     let ctx = crate::resolve::resolve(path)?;
+    // Before the description is staged: finishing would commit a tree an
+    // interrupted update left half-written.
+    crate::worktree_update::refuse_if_pending(&ctx.oak_dir)?;
     if ctx.oak_dir.join("MERGE_HEAD").exists() {
         return Err(finish_preflight_error(
             "merge_in_progress",

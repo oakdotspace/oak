@@ -248,7 +248,7 @@ fn switch_working_dir(
     // alone is already on disk, unchanged.
     ensure_manifest_blobs_available(ctx, move_plan.files(), target)?;
     let journal = journal::Journal::begin(ctx, repo, &move_plan, target_name, target_head, None)?;
-    move_plan.apply(lock, root, repo)?;
+    move_plan.apply(lock, root, repo)?.finish();
     Ok(journal)
 }
 
@@ -558,7 +558,7 @@ fn create_from_main(path: &Path, name: Option<&str>, policy: WorktreePolicy) -> 
             seed_head.clone(),
             Some(branch.clone()),
         )?;
-        plan.apply(&lock, &root, repo.as_ref())?;
+        plan.apply(&lock, &root, repo.as_ref())?.finish();
         Some(journal)
     } else {
         None
@@ -758,7 +758,7 @@ pub fn create_stacked(
             Some(seed_head.clone()),
             Some(branch.clone()),
         )?);
-        plan.apply(&lock, &root, repo.as_ref())?;
+        plan.apply(&lock, &root, repo.as_ref())?.finish();
     } else if policy == WorktreePolicy::Discard {
         let seed_root = root_for_head(repo.as_ref(), Some(&seed_head))?;
         let plan = WorkingDirMove::plan(repo.as_ref(), &WorktreeHolds::Unknown, &seed_root)?;
@@ -770,7 +770,7 @@ pub fn create_stacked(
             Some(seed_head.clone()),
             Some(branch.clone()),
         )?);
-        plan.apply(&lock, &root, repo.as_ref())?;
+        plan.apply(&lock, &root, repo.as_ref())?.finish();
     }
 
     if let Some(journal) = journal {
@@ -1124,25 +1124,82 @@ impl WorkingDirMove {
         require_working_dir_blobs(repo, self.files())
     }
 
+    /// Returns the update's record (see [`WorktreeDiff::apply`]): finish it
+    /// after the refs move. Inert inside a switch, whose journal covers it.
     pub(crate) fn apply(
         &self,
         lock: &WorkdirLock,
         root: &Path,
         repo: &dyn Repository,
-    ) -> Result<()> {
+    ) -> Result<crate::worktree_update::WorktreeUpdate> {
         match &self.plan {
-            MovePlan::Full(manifest) => update_working_dir(lock, root, repo, manifest),
+            MovePlan::Full(manifest) => {
+                let update = record_whole_tree_move(lock, root, repo, manifest)?;
+                match update_working_dir(lock, root, repo, manifest) {
+                    Ok(()) => Ok(update),
+                    Err(error) => {
+                        update.abandon(lock, root, repo);
+                        Err(error)
+                    }
+                }
+            }
             MovePlan::Diff(diff) => {
                 // Skipping withheld files turns off the materializer's own
                 // up-front blob check, so check here: a missing blob must not
                 // leave the move half-applied.
                 self.require_blobs(repo)?;
+                let mut update = crate::worktree_update::WorktreeUpdate::none();
                 apply_skipping_withheld(repo, diff.target(), |missing_blobs, known_lost| {
-                    diff.apply_with(lock, root, repo, missing_blobs, Some(known_lost))
-                })
+                    let (report, recorded) =
+                        diff.apply_with(lock, root, repo, missing_blobs, Some(known_lost))?;
+                    update = recorded;
+                    Ok(report)
+                })?;
+                Ok(update)
             }
         }
     }
+}
+
+/// Record a whole-tree rewrite that runs before its refs move, when nothing
+/// says what the tree holds: capture what is on disk (storing content not
+/// yet stored, as the switch journal does), so a rewrite that is killed can
+/// be rolled back to exactly that. O(files), like the rewrite itself.
+fn record_whole_tree_move(
+    lock: &WorkdirLock,
+    root: &Path,
+    repo: &dyn Repository,
+    target: &Manifest,
+) -> Result<crate::worktree_update::WorktreeUpdate> {
+    if crate::worktree_update::covered(lock) {
+        return Ok(crate::worktree_update::WorktreeUpdate::none());
+    }
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    );
+    let in_cone = |path: &str| cone.as_ref().is_none_or(|c| c.covers(path));
+    let ignore = oak_core::IgnorePatterns::new(root)?;
+    let on_disk = super::commit::scan_working_dir_for_capture(root, repo, &ignore, &in_cone)?;
+    let written: std::collections::HashSet<&str> =
+        target.entries.iter().map(|e| e.path.as_str()).collect();
+    let (replaced, dropped): (Vec<_>, Vec<_>) = on_disk
+        .into_iter()
+        .partition(|entry| written.contains(entry.path.as_str()));
+    crate::worktree_update::begin(
+        lock,
+        repo,
+        root,
+        crate::worktree_update::Recovery::Rollback,
+        Some(crate::worktree_update::Plan {
+            target,
+            dropped: &dropped,
+            replaced: &replaced,
+            sparse_paths_before: None,
+            capture_unknown: true,
+            refs_after: None,
+            replaced_is_disk: true,
+        }),
+    )
 }
 
 /// Fail where [`update_working_dir`] would stop on a missing blob, without

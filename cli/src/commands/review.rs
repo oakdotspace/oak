@@ -5084,7 +5084,15 @@ fn worktree_diff_json_with_scope(
         }
         recommended.push(format!("{stub} --print{path_suffix}"));
         if !whole_branch {
-            recommended.push("oak commit".to_string());
+            // Never while an update is interrupted: the dirty tree is partly
+            // its unfinished work, and commit is refused until recovery.
+            let interrupted = crate::resolve::resolve(&ctx.work_tree)
+                .ok()
+                .and_then(|checkout| crate::worktree_update::pending(&checkout.oak_dir));
+            match interrupted {
+                Some(interrupted) => recommended.extend(interrupted.next_commands),
+                None => recommended.push("oak commit".to_string()),
+            }
         }
     } else {
         recommended.push("oak status --json".to_string());

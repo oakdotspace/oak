@@ -52,6 +52,7 @@ mod hooks;
 mod integration;
 mod integrity_clone;
 mod integrity_evidence;
+mod interrupted_update;
 mod local_inspection;
 mod materialize;
 mod mcp;

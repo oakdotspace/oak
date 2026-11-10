@@ -11,9 +11,81 @@ oak conflict status [--json]   # summarizes any in-progress conflicted operation
 oak agent state --json --compact  # broader: full state + recommended next commands
 ```
 
-Exit code 5 from any command means conflicts; 4 means a dirty working tree
-blocked the operation (commit or reset, then retry); 3 means the repo is
+Exit code 5 from any command means conflicts; 4 means the working tree
+blocked the operation — it is dirty (commit or reset, then retry), or an
+interrupted update must be recovered first (below); 3 means the repo is
 locked by another oak process.
+
+## An oak command was killed mid-update
+
+If a command that rewrites the working tree (`oak pull`, `oak watch`'s pull,
+`oak merge`, `oak reset`, `oak restore`, `oak sparse`, ...) is killed while it
+writes files — a harness timeout, `kill -9` — the tree holds part of two
+snapshots. Oak records that in `.oak/WORKTREE_UPDATE`, and until it is
+recovered:
+
+- `oak status --json`, `oak agent state --json` and `oak conflict status
+  --json` report `progress_state.kind: "interrupted_update"` with
+  `interrupted_operation`, a `detail` sentence, and the recovery in
+  `next_commands`;
+- every command that records or rewrites the tree (`oak commit`, `oak commit
+  --push`, `oak finish`, `oak reset`, `oak restore`, `oak switch`, `oak
+  merge`, ...) exits 4 with `error.code: "interrupted_worktree_update"`.
+  `oak fetch` and read-only commands still run.
+
+```bash
+oak pull --abort --json   # recover and stop (offline unless content must be fetched)
+oak pull                  # after an interrupted pull only: recover, then pull again
+```
+
+`oak pull --abort` is always listed first because it never overwrites
+anything of yours. What it does depends on where the branch pointed when the
+command died, and `detail` says which:
+
+- **rolled back** (pull, parent sync, sparse change): files the update had
+  written get their committed content back, files it had added are removed,
+  files it had removed return.
+- **completed** (`oak merge`'s move to the fresh branch): the branch already
+  points at the new snapshot, so the remaining files are written.
+- **cleared** (`oak reset`, `oak restore`): nothing is replayed; rerun the
+  command to finish it.
+
+What is and is not preserved:
+
+- A path whose content is neither what the update replaced nor what it wrote
+  — your edit made after the kill, a file you created — is **left exactly as
+  it is** and listed under `recovered.preserved` in the receipt. Check those
+  paths yourself.
+- Untracked files, edits and deletions at paths the update does not touch are
+  never touched.
+- An uncommitted edit or untracked file at a path the update **had already
+  overwritten** before it died (`oak pull` itself overwrites such files) is
+  put back as it was: the update stores what it is about to overwrite.
+- `oak pull` (the second command) pulls again after recovering, so it
+  rewrites the incoming paths, including any you edited after the kill.
+
+The receipt (`oak pull --abort --json`): `recovered.action` (`rolled_back` /
+`completed` / `cleared`), `written`, `removed`, `preserved` (`path`,
+`reason`), `superseded`, plus `progress_state` and
+`recommended_next_commands` for the state afterwards.
+
+If recovery cannot proceed it exits 4, changes nothing and keeps the record:
+
+- content it must write is not stored locally and could not be fetched — run
+  it again with network access;
+- the record is unreadable — Oak cannot tell what was written. Keep the
+  record, inspect with `oak diff --json`, and only when the tree holds what
+  you want delete `.oak/WORKTREE_UPDATE` by hand (the tree then counts as
+  ordinary uncommitted changes). This is the only case where deleting the
+  record is right;
+- the record was written by a newer oak — `oak upgrade`, then recover.
+
+`oak watch` recovers an interrupted update by itself only when nothing would
+be left for you to decide; otherwise it stops syncing, never checkpoints the
+tree, and reports the command to run.
+
+An interrupted `oak switch` is separate (its commands also exit 4): rerun the
+same `oak switch` it names.
 
 ## Resolving conflicts
 

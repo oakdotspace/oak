@@ -189,6 +189,46 @@ fn apply_cone(
     // out of scope and never touches them — so delete them here, before storing
     // the new cone. Only manifest (tracked) paths are removed; the dirty guard
     // above proved each one still holds HEAD's content.
+    //
+    // From here until the new cone is fully on disk the tree is between two
+    // cones, and a file that is in the stored cone but not on disk reads as
+    // deleted. Record the change so a killed process can be rolled back to
+    // the old cone and its files.
+    let entering_files = oak_core::Manifest {
+        hash: manifest.hash.clone(),
+        entries: manifest
+            .entries
+            .iter()
+            .filter(|e| entering(&e.path))
+            .cloned()
+            .collect(),
+    };
+    let leaving_files: Vec<oak_core::ManifestEntry> = manifest
+        .entries
+        .iter()
+        .filter(|e| in_current(&e.path) && !in_next(&e.path))
+        .cloned()
+        .collect();
+    let update = crate::worktree_update::begin(
+        &lock,
+        repo,
+        root,
+        crate::worktree_update::Recovery::Rollback,
+        Some(crate::worktree_update::Plan {
+            target: &entering_files,
+            dropped: &leaving_files,
+            replaced: &[],
+            sparse_paths_before: Some(
+                current
+                    .as_ref()
+                    .map(|c| c.to_metadata())
+                    .unwrap_or_default(),
+            ),
+            capture_unknown: true,
+            refs_after: None,
+            replaced_is_disk: false,
+        }),
+    )?;
     let mut removed: Vec<String> = Vec::new();
     for entry in &manifest.entries {
         if in_next(&entry.path) {
@@ -221,7 +261,15 @@ fn apply_cone(
             missing_blobs: MissingBlobs::Skip,
             ..ApplyOpts::default()
         },
-    )?;
+    );
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            update.abandon(&lock, root, repo);
+            return Err(error);
+        }
+    };
+    update.finish();
 
     report_change(current, &next);
     if !removed.is_empty() {

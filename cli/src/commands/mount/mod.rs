@@ -1951,6 +1951,7 @@ pub(crate) fn mount_progress_state(state_dir: &Path) -> Result<output::ProgressS
             "oak pull --continue".to_string(),
             "oak pull --abort".to_string(),
         ],
+        ..output::ProgressStateJson::default()
     })
 }
 

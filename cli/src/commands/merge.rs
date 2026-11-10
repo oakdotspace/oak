@@ -309,7 +309,7 @@ async fn run_once(
         // Record the merge result, then write the files it changed. The
         // merge's deletions land at `--continue`.
         merge.merged.store(repo.as_ref())?;
-        merge_tree::apply_tree_diff(
+        let worktree_update = merge_tree::apply_tree_diff(
             &lock,
             root,
             repo.as_ref(),
@@ -342,6 +342,8 @@ async fn run_once(
             &merge_msg_path,
             format!("Merge branch '{branch_name}' into '{parent_name}'"),
         )?;
+        // MERGE_HEAD now explains the conflicted tree.
+        worktree_update.finish();
 
         output::warning(&format!(
             "Merge conflict: {total_conflicts} file(s) need manual resolution"
@@ -1814,7 +1816,9 @@ fn complete_merge(
     if let Some(worktree) = worktree {
         // Update before removing or closing the source branch. If the worktree
         // update fails, the checkout still points at the branch being resolved.
-        worktree.apply(lock, root, repo)?;
+        // The merge commit is already the parent's head, so an interrupted
+        // update is finished, not rolled back.
+        worktree.after_refs().apply(lock, root, repo)?.finish();
     }
 
     repo.set_current_branch(parent_name)?;
@@ -3089,6 +3093,34 @@ fn switch_to_fresh_main_branch_with_output(
     } else {
         repo.get_branch_head(branch_name)?
     };
+    // The reset below runs after the refs move to main's new head, so it is
+    // recorded before they move: a process killed anywhere from here on
+    // leaves a tree that recovery finishes (or, if the refs never moved,
+    // leaves alone) instead of one that reads as edits reverting main.
+    let reset_to = match &new_main_head {
+        Some(head) => match repo.get_commit(head)? {
+            Some(commit) => repo.get_manifest(&commit.manifest_hash)?,
+            None => None,
+        },
+        None => None,
+    };
+    let worktree_update = match (&reset_to, &new_main_head) {
+        (Some(manifest), Some(head)) => {
+            let held_root = match repo.get_branch_head(branch_name)? {
+                Some(old) => repo.get_commit(&old)?.map(|commit| commit.manifest_hash),
+                None => None,
+            };
+            merge_tree::begin_reset_after_refs(
+                lock,
+                root,
+                repo,
+                held_root.as_ref(),
+                &manifest.hash,
+                crate::worktree_update::Refs::on_branch(&new_branch_name, head),
+            )?
+        }
+        _ => crate::worktree_update::WorktreeUpdate::none(),
+    };
     if let Some(ref head) = seed_head {
         repo.set_branch_head(&new_branch_name, head)?;
         // Move HEAD onto the new branch's tip too. `set_current_branch`
@@ -3106,13 +3138,12 @@ fn switch_to_fresh_main_branch_with_output(
     // deletes anything outside it, so we must skip it on the fallback
     // path — otherwise we'd blow away the user's working tree based on
     // an unknown manifest.
-    if let Some(ref head) = new_main_head {
-        if let Some(commit) = repo.get_commit(head)? {
-            if let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? {
-                crate::commands::reset::reset_to_manifest(lock, root, repo, &manifest)?;
-            }
-        }
+    if let Some(manifest) = &reset_to {
+        // A failure here leaves the record: the refs have moved, so the
+        // tree must be finished before anything records it.
+        crate::commands::reset::reset_to_manifest(lock, root, repo, manifest)?;
     }
+    worktree_update.finish();
 
     // The branch's work landed on main — drop the local row entirely (the
     // server keeps the authoritative closed record; local commits stay,
@@ -3426,6 +3457,9 @@ pub(crate) fn apply_remote_merge_reconcile(
         return Ok(None);
     }
 
+    let held_root = repo
+        .get_commit(&plan.branch_head)?
+        .map(|commit| commit.manifest_hash);
     let branch_name = plan.branch_name;
     let seed_head = if behind_main {
         plan.branch_head
@@ -3435,6 +3469,18 @@ pub(crate) fn apply_remote_merge_reconcile(
 
     let new_branch_name = next_open_personal_branch_name(repo)?;
     let new_br = oak_core::Branch::new(new_branch_name.clone(), None, Some("main".to_string()));
+    // Recorded before the refs move; see `switch_to_fresh_main_branch`.
+    let worktree_update = match &main_manifest {
+        Some(main_manifest) => merge_tree::begin_reset_after_refs(
+            lock,
+            root,
+            repo,
+            held_root.as_ref(),
+            &main_manifest.hash,
+            crate::worktree_update::Refs::on_branch(&new_branch_name, &seed_head),
+        )?,
+        None => crate::worktree_update::WorktreeUpdate::none(),
+    };
     repo.reconcile_remote_merge_branch_state(&branch_name, &new_br, &seed_head)?;
     // The merged branch's work is on main now — drop the closed tombstone
     // the reconcile transaction left behind (best-effort; backends without
@@ -3444,6 +3490,7 @@ pub(crate) fn apply_remote_merge_reconcile(
     if let Some(main_manifest) = main_manifest {
         crate::commands::reset::reset_to_manifest(lock, root, repo, &main_manifest)?;
     }
+    worktree_update.finish();
 
     Ok(Some(RemoteMergeReconcile {
         closed_branch: branch_name,

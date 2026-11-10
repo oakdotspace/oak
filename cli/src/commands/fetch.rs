@@ -61,7 +61,11 @@ pub async fn run(path: &Path, remote_url: Option<&str>) -> Result<()> {
 async fn run_once(path: &Path, remote_url: Option<&str>) -> Result<()> {
     let activity = output::activity("Preparing fetch...");
     let ctx = crate::resolve::resolve(path)?;
-    let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
+    // Fetching touches only stored history, so it runs even while an
+    // interrupted working-tree update is waiting to be recovered; the one
+    // step below that rewrites the tree is skipped then.
+    let lock = crate::workdir_lock::WorkdirLock::acquire_leaving_worktree(&ctx.oak_dir)?;
+    let worktree_interrupted = crate::worktree_update::recorded(&ctx.oak_dir);
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open(&db_path)?;
 
@@ -92,7 +96,7 @@ async fn run_once(path: &Path, remote_url: Option<&str>) -> Result<()> {
         (_, None) => output::info("Remote has no commits on main yet"),
     }
 
-    let plan = if after.is_some() {
+    let plan = if after.is_some() && !worktree_interrupted {
         super::merge::plan_remote_merge_reconcile(
             &repo,
             super::merge::RemoteMergeReconcileScope::CurrentBranch,

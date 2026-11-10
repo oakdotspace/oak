@@ -333,7 +333,7 @@ fn reseed_empty_branch_from_parent(
     // it moves to the parent by the tree diff: only the files the parent
     // changed since the seed are written or removed.
     let empty = oak_core::Tree::empty_hash();
-    merge_tree::apply_tree_diff(
+    let worktree_update = merge_tree::apply_tree_diff(
         lock,
         root,
         repo,
@@ -346,6 +346,7 @@ fn reseed_empty_branch_from_parent(
     )?;
     repo.set_branch_head(branch_name, parent_head)?;
     repo.set_head(parent_head)?;
+    worktree_update.finish();
     output::success(&format!(
         "Updated empty branch '{branch_name}' to parent '{parent_name}' at {}",
         parent_head.short()
@@ -456,13 +457,14 @@ fn complete_sync(
     // Publish refs only after the working tree accepted the planned update.
     // In particular, an untracked obstruction must not advance HEAD and make
     // a later pull claim that a failed materialization is already applied.
-    match (worktree, diff) {
+    let worktree_update = match (worktree, diff) {
         (_, Some(diff)) => diff.apply(lock, root, repo)?,
         (SyncWorktree::Reset(manifest), _) => {
-            crate::commands::reset::reset_to_manifest(lock, root, repo, manifest)?
+            crate::commands::reset::reset_to_manifest(lock, root, repo, manifest)?;
+            crate::worktree_update::WorktreeUpdate::none()
         }
-        _ => {}
-    }
+        _ => crate::worktree_update::WorktreeUpdate::none(),
+    };
 
     let author = super::commit::get_author();
 
@@ -483,6 +485,8 @@ fn complete_sync(
         chrono::Utc::now(),
         file_changes,
     )?;
+    // The sync commit is the branch head: the tree on disk is committed.
+    worktree_update.finish();
 
     output::success(&format!(
         "Synced branch '{branch_name}' from '{parent_name}'"
@@ -564,7 +568,7 @@ pub(crate) fn write_sync_conflict_state(
         .collect();
         diff.keep_dropped(&modified);
     }
-    diff.apply(lock, root, repo)?;
+    let worktree_update = diff.apply(lock, root, repo)?;
 
     let state = SyncState {
         merged_manifest_hash: merged.root.0.clone(),
@@ -591,6 +595,8 @@ pub(crate) fn write_sync_conflict_state(
         &sync_msg_path,
         format!("Sync branch '{branch_name}' from '{parent_name}'"),
     )?;
+    // SYNC_HEAD now explains the conflicted tree.
+    worktree_update.finish();
 
     let total_conflicts = conflict_paths.len() + binary_conflict_paths.len();
     output::warning(&format!(
@@ -1319,9 +1325,10 @@ pub(crate) fn complete_reparent(
     // first) left a half-written tree under a head that already claims the
     // re-parent, and a re-pull reported "up to date" over it.
     let reset_worktree = worktree_clean && lock.is_some();
+    let mut worktree_update = crate::worktree_update::WorktreeUpdate::none();
     if reset_worktree {
         if let Some(lock) = lock {
-            merge_tree::apply_tree_diff(
+            worktree_update = merge_tree::apply_tree_diff(
                 lock,
                 root,
                 repo,
@@ -1346,6 +1353,7 @@ pub(crate) fn complete_reparent(
         chrono::Utc::now(),
         file_changes,
     )?;
+    worktree_update.finish();
 
     Ok(ReparentResult {
         commit: commit_hash,

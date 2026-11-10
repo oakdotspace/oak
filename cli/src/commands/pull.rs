@@ -1605,6 +1605,97 @@ fn hex(hash: Option<&Hash>) -> Option<String> {
     hash.map(ToString::to_string)
 }
 
+/// Recover the checkout from an interrupted working-tree update, if one is
+/// recorded. Content the recovery must write that is not stored locally is
+/// fetched first when the repo has a remote; if it cannot be, the recovery
+/// refuses and keeps the record.
+async fn recover_interrupted(path: &Path) -> Result<Option<crate::worktree_update::Recovered>> {
+    let needed = crate::worktree_update::blobs_needed(path);
+    if !needed.is_empty() {
+        let repo = crate::resolve::resolve(path)
+            .and_then(|ctx| ctx.db_path())
+            .and_then(|db| SqliteRepository::open(&db));
+        if let Ok(repo) = repo {
+            if let Ok(Some(source)) = super::hydrate::FetchSource::linked(&repo) {
+                let _ = super::hydrate::fetch_blobs(&repo, &source, &needed).await;
+            }
+        }
+    }
+    crate::worktree_update::recover_at(path)
+}
+
+/// What `oak pull --abort` did.
+struct Aborted {
+    recovered: Option<crate::worktree_update::Recovered>,
+    sync_aborted: bool,
+}
+
+/// `oak pull --abort`: recover an interrupted working-tree update if one is
+/// recorded — and stop there, since a paused sync is a separate decision —
+/// otherwise abort the paused sync.
+async fn abort_interrupted_or_sync(path: &Path) -> Result<Aborted> {
+    if let Some(recovered) = recover_interrupted(path).await? {
+        output::success(&recovered.message());
+        return Ok(Aborted {
+            recovered: Some(recovered),
+            sync_aborted: false,
+        });
+    }
+    super::sync::sync_abort(path)?;
+    Ok(Aborted {
+        recovered: None,
+        sync_aborted: true,
+    })
+}
+
+/// The receipt of `oak pull --abort --json`.
+#[derive(serde::Serialize)]
+struct PullAbortJson {
+    schema_version: u32,
+    kind: &'static str,
+    /// The interrupted update that was recovered: what was written back,
+    /// removed, and left untouched. Absent when none was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovered: Option<crate::worktree_update::Recovered>,
+    /// A paused parent sync was aborted.
+    sync_aborted: bool,
+    /// The checkout's state afterwards.
+    progress_state: output::ProgressStateJson,
+    recommended_next_commands: Vec<String>,
+}
+
+/// `oak pull --abort --json`: one receipt on stdout.
+pub async fn run_abort_json(path: &Path) -> Result<()> {
+    if super::git_remote::git_backend(path).is_some() {
+        return Err(OakError::InvalidArgument(
+            "git-backed repo: cancel a conflicted pull with `git merge --abort`".to_string(),
+        ));
+    }
+    output::route_narration_to_stderr();
+    let aborted = abort_interrupted_or_sync(path).await?;
+    let ctx = crate::resolve::resolve(path)?;
+    let progress_state = crate::work_state::checkout_progress_state(&ctx).json;
+    let mut recommended_next_commands = progress_state.next_commands.clone();
+    if recommended_next_commands.is_empty() {
+        recommended_next_commands.push("oak status --json".to_string());
+        if aborted
+            .recovered
+            .as_ref()
+            .is_some_and(|r| matches!(r.operation.as_str(), "pull" | "watch"))
+        {
+            recommended_next_commands.push("oak pull".to_string());
+        }
+    }
+    output::print_json(&PullAbortJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        kind: "pull_abort",
+        recovered: aborted.recovered,
+        sync_aborted: aborted.sync_aborted,
+        progress_state,
+        recommended_next_commands,
+    })
+}
+
 async fn run_once(
     path: &Path,
     remote_url: &str,
@@ -1619,6 +1710,15 @@ async fn run_once(
             "--continue and --abort cannot be combined",
         )));
     }
+    if abort {
+        abort_interrupted_or_sync(path).await?;
+        return Ok(None);
+    }
+    // A working-tree update that was killed part-way is recovered before
+    // anything else looks at the tree.
+    if let Some(recovered) = recover_interrupted(path).await? {
+        output::success(&recovered.message());
+    }
     if continue_after_conflict {
         let branch = observe_pull_state(path)?.branch;
         super::sync::sync_continue(path)?;
@@ -1626,11 +1726,6 @@ async fn run_once(
         clear_parent_sync_deferred(path, &[branch.as_deref()])?;
         return Ok(None);
     }
-    if abort {
-        super::sync::sync_abort(path)?;
-        return Ok(None);
-    }
-
     let branch_open_at_pull_start = current_open_branch_name(path)?;
     let before = observe_pull_state(path)?;
 
@@ -2831,6 +2926,7 @@ pub(crate) async fn pull_async_with_stats(
     // `oak switch` likewise moves the tree itself, by diff from the snapshot
     // it holds; applying here (with no local head to diff from) would write
     // every file of the fetched head first.
+    let mut worktree_update = crate::worktree_update::WorktreeUpdate::none();
     if worktree_mode == PullWorktreeMode::Apply {
         if let Some(ref head) = new_head {
             let rewrite = if force {
@@ -2838,7 +2934,7 @@ pub(crate) async fn pull_async_with_stats(
             } else {
                 PullRewrite::Changed
             };
-            update_working_dir(
+            worktree_update = update_working_dir(
                 lock,
                 work_tree,
                 repo,
@@ -2865,6 +2961,8 @@ pub(crate) async fn pull_async_with_stats(
         observed_generation,
         worktree_mode,
     )?;
+    // The refs now name the tree on disk: the update is no longer in flight.
+    worktree_update.finish();
     acquisition.branch_description = published.branch_description;
     if emit_human_output && published.renames_applied > 0 {
         output::info(&format!(
@@ -3000,7 +3098,7 @@ async fn reparent_after_divergence(
             let old_tip = repo.get_branch_head(branch)?;
             // Tree first, refs last (same crash-safety order as a normal pull).
             // The clean probe above proved the tree holds the old tip.
-            update_working_dir(
+            let worktree_update = update_working_dir(
                 lock,
                 work_tree,
                 repo,
@@ -3013,6 +3111,7 @@ async fn reparent_after_divergence(
             repo.set_branch_head(branch, &seed)?;
             repo.set_head(&seed)?;
             txn.commit()?;
+            worktree_update.finish();
             output::success(&format!(
                 "Fast-forwarded '{branch}' to {} (it already contains your commits)",
                 seed.short()
@@ -3225,7 +3324,7 @@ pub(crate) fn update_working_dir(
     head: &Hash,
     declared_known_lost: &std::collections::HashSet<String>,
     rewrite: PullRewrite,
-) -> Result<()> {
+) -> Result<crate::worktree_update::WorktreeUpdate> {
     let commit = repo
         .get_commit(head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
@@ -3326,7 +3425,7 @@ pub(crate) fn update_working_dir(
         }
     }
 
-    let report = plan.apply_with(
+    let (report, update) = plan.apply_with(
         lock,
         path,
         repo,
@@ -3381,7 +3480,7 @@ pub(crate) fn update_working_dir(
         }
     }
 
-    Ok(())
+    Ok(update)
 }
 
 #[cfg(test)]

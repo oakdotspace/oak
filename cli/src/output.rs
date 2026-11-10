@@ -688,6 +688,12 @@ impl JsonErrorEnvelope {
                 None,
                 None,
             ),
+            oak_core::OakError::InterruptedWorktreeUpdate { next_commands, .. } => (
+                "interrupted_worktree_update",
+                next_commands.clone(),
+                None,
+                None,
+            ),
             oak_core::OakError::MergeInProgress => (
                 "merge_in_progress",
                 vec![
@@ -1316,8 +1322,16 @@ pub struct InfoJson {
 #[derive(Debug, Default, Serialize, Clone)]
 pub struct ProgressStateJson {
     pub in_progress: bool,
+    /// `merge`, `sync`, or `interrupted_update` (a working-tree update that
+    /// was killed part-way; `next_commands` recover it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// For `interrupted_update`: the `oak` subcommand that was interrupted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted_operation: Option<String>,
+    /// For `interrupted_update`: what happened and how to recover.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflict_paths: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

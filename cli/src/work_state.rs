@@ -742,7 +742,15 @@ pub fn checkout_progress_state(ctx: &crate::resolve::RepoContext) -> CheckoutPro
     let sync_in_progress =
         ctx.oak_dir.join("SYNC_HEAD").exists() || ctx.work_tree.join(".oak/SYNC_HEAD").exists();
     let mut json = output::ProgressStateJson::default();
-    if merge_in_progress {
+    if let Some(interrupted) = crate::worktree_update::pending(&ctx.oak_dir) {
+        // Checked first: until it is recovered, every other next step
+        // (commit, continue, abort) is refused.
+        json.in_progress = true;
+        json.kind = Some("interrupted_update".to_string());
+        json.interrupted_operation = Some(interrupted.operation.clone());
+        json.detail = Some(interrupted.message);
+        json.next_commands = interrupted.next_commands;
+    } else if merge_in_progress {
         json.in_progress = true;
         json.kind = Some("merge".to_string());
         json.next_commands = vec![
@@ -983,6 +991,9 @@ fn blocking_reason(
     remote_configured: bool,
     remote_auth_configured: bool,
 ) -> Option<String> {
+    if progress_state.kind.as_deref() == Some("interrupted_update") {
+        return Some("interrupted_update".to_string());
+    }
     if progress_state.in_progress {
         return Some(
             progress_state

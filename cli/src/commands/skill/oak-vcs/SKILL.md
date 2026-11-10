@@ -160,6 +160,11 @@ happened as extra context after tool calls and prompts:
   you do; auto-push resumes after.
 - **"could not push ..."** — run `oak push` to see the error.
 
+If a command exits 4 with `error.code: "interrupted_worktree_update"` (an
+`oak pull` or other tree update was killed part-way), run `oak pull --abort
+--json` and read its receipt — never commit around it or delete the record.
+See `references/conflicts-and-recovery.md`.
+
 Watch acts on the checkout while you work. When main moves, your uncommitted
 edits become a commit (hooks skipped) that is then pushed, so keep secrets and
 scratch files out of the tree or in `.oakignore`, and expect files to change

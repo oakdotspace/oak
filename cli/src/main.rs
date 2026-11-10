@@ -27,7 +27,8 @@ Exit codes:
   1 generic error
   2 usage error
   3 repository locked (retryable)
-  4 dirty working tree blocked the operation
+  4 the working tree blocked the operation: uncommitted changes, or an
+    interrupted update to recover first (`oak status --json` names how)
   5 merge/sync conflicts or in-progress conflict state
   6 network, server, or auth failure
   7 merge prediction uncertified (not certified safe — no authoritative target
@@ -498,6 +499,12 @@ enum Commands {
     /// Bring the local clone fully up to date: fetch new commits on the
     /// current branch from the remote, then merge in any changes from the
     /// parent branch.
+    ///
+    /// Also the recovery for a working-tree update that was killed part-way
+    /// (`oak status --json` reports `progress_state.kind:
+    /// "interrupted_update"`, and commit/finish/reset exit 4 with
+    /// `interrupted_worktree_update` until it is recovered): `oak pull
+    /// --abort` recovers and stops; `oak pull` recovers and then pulls.
     Pull {
         /// Remote server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
         #[arg(short, long)]
@@ -511,7 +518,9 @@ enum Commands {
         #[arg(long)]
         r#continue: bool,
 
-        /// Abort a parent-sync in progress
+        /// Abort a parent-sync in progress, or recover from an interrupted
+        /// working-tree update without pulling (with --json: one receipt of
+        /// what was written back, removed, and left untouched)
         #[arg(long)]
         abort: bool,
 
@@ -520,7 +529,7 @@ enum Commands {
         /// commits_fetched, description outcome, convergence, and unknowns.
         /// Exit codes are unchanged (a parent-sync conflict still exits 5
         /// after printing the receipt).
-        #[arg(long, conflicts_with_all = ["continue", "abort"])]
+        #[arg(long, conflicts_with = "continue")]
         json: bool,
 
         /// Refresh only the current branch head and metadata from the
@@ -3934,7 +3943,8 @@ fn commit_positional_looks_like_message(cwd: &std::path::Path, paths: &[PathBuf]
 
 /// Stable Oak CLI exit-code contract:
 /// 0 success; 1 generic error; 2 usage error; 3 repository locked/retryable;
-/// 4 dirty working tree blocked the operation; 5 merge/sync conflicts or an
+/// 4 the working tree blocked the operation: it is dirty, or an interrupted
+/// update of it must be recovered first; 5 merge/sync conflicts or an
 /// in-progress conflict state; 6 network/server/auth failure; 7 merge
 /// prediction uncertified — NOT certified safe, whether because no
 /// authoritative target head backed the classification or because no
@@ -3949,6 +3959,7 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         OakError::RepoLocked => 3,
         OakError::DirtyWorkingTree(_)
         | OakError::UncommittedChanges
+        | OakError::InterruptedWorktreeUpdate { .. }
         | OakError::PathOutsideView { .. } => 4,
         OakError::ConflictDetected
         | OakError::LocalCommitsNotInRemoteHistory
@@ -5320,6 +5331,8 @@ fn main() {
                 } else {
                     rt.block_on(commands::mount::pull::run(&dest, force, r#continue, abort))
                 }
+            } else if json && abort {
+                rt.block_on(commands::pull::run_abort_json(&cwd))
             } else if json {
                 rt.block_on(commands::pull::run_json(&cwd, remote.as_deref(), options))
             } else {
