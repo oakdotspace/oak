@@ -166,8 +166,448 @@ fn push_branch(h: &Harness, dir: &Path, branch: &str, files: &[(&str, &str)]) {
     h.ok(dir, &["push", "--json"]);
 }
 
+/// Initialization proof and inherited publication must work as one lifecycle,
+/// including a later parent advance without inventing branch-owned commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_main_review_and_inherited_branch_lifecycle_stay_consistent() {
+    let h = Harness::start().await;
+    let author = h.publish_seed_repo(&[("README.md", "first publication\n")]);
+    h.ok(&author, &["desc", "First main publication"]);
+    let first = current_branch(&h, &author);
+    let review = h.json(
+        &author,
+        &[
+            "branch",
+            "review",
+            &first,
+            "--remote",
+            "--merge-preview",
+            "--json",
+        ],
+    );
+    let safety = &review["merge_preview"]["merge_safety"];
+    assert_eq!(
+        safety["assessment_kind"], "target_initialization",
+        "{review}"
+    );
+    assert_eq!(safety["certified"], true, "{review}");
+    assert_eq!(review["merge_allowed"], true, "{review}");
+    assert_eq!(review["checks"]["gate_passed"], true);
+    assert_eq!(review["checks"]["state"], "no_runs");
+    assert_eq!(review["checks"]["known_passed"], false);
+    let landed = h.json(&author, &["merge", "--json"]);
+    assert_eq!(landed["merged"], true, "{landed}");
+    let head = landed["commit_hash"].as_str().unwrap();
+    let started = h.json(
+        &author,
+        &[
+            "start",
+            "Follow main without own commits",
+            "--name",
+            "inherited-task",
+            "--no-watch",
+            "--json",
+        ],
+    );
+    assert_eq!(started["metadata_synced"], true, "{started}");
+    assert_eq!(started["pushed"], true, "{started}");
+    assert_eq!(started["pushed_head"], head, "{started}");
+    for (name, shallow) in [("first-full-peer", false), ("first-shallow-peer", true)] {
+        let mut args = vec!["--branch", "inherited-task", "--expected-head", head];
+        if shallow {
+            args.push("--shallow");
+        }
+        let peer = h.clone(name, &args);
+        assert_eq!(read(&peer, "README.md"), "first publication\n");
+        assert_eq!(h.json(&peer, &["status", "--json"])["head"], head);
+    }
+
+    let writer = h.clone("parent-writer", &[]);
+    write(&writer, "later.txt", "later parent publication\n");
+    h.ok(&writer, &["desc", "Advance parent"]);
+    h.ok(&writer, &["commit"]);
+    h.ok(&writer, &["push", "--json"]);
+    let advanced = h.json(&writer, &["merge", "--json"]);
+    assert_eq!(advanced["merged"], true, "{advanced}");
+    let next = advanced["commit_hash"].as_str().unwrap();
+    assert_ne!(next, head);
+    h.ok(&author, &["pull", "--json"]);
+    assert_eq!(h.json(&author, &["status", "--json"])["head"], next);
+    h.ok(&author, &["push", "--json"]);
+    let peer = h.clone(
+        "advanced-peer",
+        &[
+            "--branch",
+            "inherited-task",
+            "--expected-head",
+            next,
+            "--shallow",
+        ],
+    );
+    let status = h.json(&peer, &["status", "--json"]);
+    assert_eq!(status["head"], next);
+    assert_eq!(status["changes"], serde_json::json!([]));
+    assert_eq!(read(&peer, "README.md"), "first publication\n");
+    assert_eq!(read(&peer, "later.txt"), "later parent publication\n");
+}
+
+/// Starting a task publishes its inherited head, not just a description row.
+/// A second agent must be able to clone that exact head before any new commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_publishes_inherited_head_for_exact_peer_clone() {
+    let h = Harness::start().await;
+    seeded_main(&h);
+    let agent = h.clone("agent", &["--detached", "--shallow"]);
+    let before = h.json(&agent, &["status", "--json", "--compact"]);
+    let head = before["head"].as_str().unwrap();
+    let started = h.json(
+        &agent,
+        &[
+            "start",
+            "Share the unchanged starting point",
+            "--name",
+            "new-task",
+            "--no-watch",
+            "--json",
+        ],
+    );
+    assert_eq!(started["pushed"], true, "{started}");
+    assert_eq!(started["metadata_synced"], true);
+    assert_eq!(started["pushed_head"], head);
+    let branch = h.api("/api/acme/demo/branches/new-task").await;
+    assert_eq!(
+        branch["head"], head,
+        "start receipt: {started}; branch: {branch}"
+    );
+    let after = h.json(&agent, &["status", "--json", "--compact"]);
+    assert_eq!(
+        after["head"], before["head"],
+        "start must not synthesize a commit"
+    );
+    let peer = h.clone(
+        "peer",
+        &["--branch", "new-task", "--expected-head", head, "--shallow"],
+    );
+    assert_eq!(read(&peer, "README.md"), "hello\n");
+    assert_eq!(
+        h.json(&peer, &["status", "--json", "--compact"])["head"],
+        head
+    );
+}
+
 /// The everyday loop: clone by the URL `oak serve` prints, branch, push,
 /// merge onto `main`, and pull the result into another checkout.
+/// Seeding is a compare-and-set publication, including retries and collisions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn initial_head_publication_is_idempotent_and_never_rewinds() {
+    let h = Harness::start().await;
+    let seed = seeded_main(&h);
+    let head = h.api("/api/acme/demo/branches/main").await["head"].clone();
+    let client = reqwest::Client::new();
+    let endpoint = format!("{}/api/acme/demo/branches", h.remote);
+    let request = serde_json::json!({"name":"seeded", "description":"shared base", "parent_branch":"main", "initial_head":head});
+    let first = client.post(&endpoint).json(&request).send().await.unwrap();
+    assert!(
+        first.status().is_success(),
+        "{}",
+        first.text().await.unwrap()
+    );
+    let first: Value = first.json().await.unwrap();
+    let replay: Value = client
+        .post(&endpoint)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first, replay);
+    let agent = h.clone("seeded-peer", &["--branch", "seeded", "--shallow"]);
+    assert_eq!(read(&agent, "README.md"), "hello\n");
+    // Advance parent; an exact replay is harmless and still valid.
+    write(&seed, "parent-progress.txt", "later main\n");
+    h.ok(&seed, &["commit"]);
+    h.ok(&seed, &["push", "--json"]);
+    h.ok(&seed, &["merge", "--json"]);
+    assert_ne!(h.api("/api/acme/demo/branches/main").await["head"], head);
+    assert!(client
+        .post(&endpoint)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    let mut stale = request.clone();
+    stale["name"] = "stale-parent".into();
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .json(&stale)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        client
+            .get(format!("{endpoint}/stale-parent"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let next_parent = h.api("/api/acme/demo/branches/main").await["head"].clone();
+    let mut advance = request.clone();
+    advance["initial_head"] = next_parent.clone();
+    // An absent expected head remains seed-only, including mixed-version clients.
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .json(&advance)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    advance["expected_head"] = head.clone();
+    let mut absent = advance.clone();
+    absent["name"] = "absent-cas".into();
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .json(&absent)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        client
+            .get(format!("{endpoint}/absent-cas"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let mut malformed = advance.clone();
+    malformed["expected_head"] = "invalid".into();
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .json(&malformed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let published: Value = client
+        .post(&endpoint)
+        .json(&advance)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(published["head"], next_parent);
+    let replay: Value = client
+        .post(&endpoint)
+        .json(&advance)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(published, replay);
+    h.ok(&agent, &["pull", "--json"]);
+    // Advancing the target makes the original request stale. Never reset it.
+    write(&agent, "task.txt", "real work\n");
+    h.ok(&agent, &["commit"]);
+    h.ok(&agent, &["push", "--json"]);
+    let advanced = h.api("/api/acme/demo/branches/seeded").await;
+    assert_ne!(advanced["head"], head);
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(h.api("/api/acme/demo/branches/seeded").await, advanced);
+    let mut root = request.clone();
+    root["name"] = "main".into();
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .json(&root)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_push_publishes_unchanged_child_and_no_push_preserves_local_work() {
+    let h = Harness::start().await;
+    seeded_main(&h);
+    let agent = h.clone("agent", &["--detached", "--shallow"]);
+    let head = h.json(&agent, &["info", "--json"])["head"].clone();
+    write(&agent, "README.md", "uncommitted local work\n");
+    let start = h.json(
+        &agent,
+        &[
+            "start",
+            "Keep dirty work",
+            "--name",
+            "manual-task",
+            "--no-push",
+            "--no-watch",
+            "--json",
+        ],
+    );
+    assert_eq!(start["pushed"], false);
+    assert_eq!(start["metadata_synced"], false);
+    assert_eq!(start["push_skipped_reason"], "--no-push");
+    assert!(start.get("pushed_head").is_none());
+    assert_eq!(read(&agent, "README.md"), "uncommitted local work\n");
+    let push = h.json(&agent, &["push", "--json"]);
+    assert_eq!(push["published"], true, "{push}");
+    assert_eq!(
+        h.api("/api/acme/demo/branches/manual-task").await["head"],
+        head
+    );
+    assert_eq!(h.json(&agent, &["info", "--json"])["head"], head);
+    assert_eq!(read(&agent, "README.md"), "uncommitted local work\n");
+    let peer = h.clone("peer", &["--branch", "manual-task", "--shallow"]);
+    assert_eq!(read(&peer, "README.md"), "hello\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_legacy_and_lost_seed_reply_never_claim_published() {
+    use axum::{
+        body::{to_bytes, Body},
+        extract::Request,
+        response::Response,
+        Router,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    for lost_reply in [false, true] {
+        let mut h = Harness::start().await;
+        seeded_main(&h);
+        let upstream = h.remote.clone();
+        let seeds = Arc::new(AtomicUsize::new(0));
+        let count = seeds.clone();
+        let app = Router::new().fallback(move |request: Request| {
+            let upstream = upstream.clone();
+            let count = count.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                if !lost_reply && path == "/api/capabilities" {
+                    return Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap();
+                }
+                let (parts, body) = request.into_parts();
+                let seed =
+                    parts.method == reqwest::Method::POST && path == "/api/acme/demo/branches";
+                let body = to_bytes(body, 1024 * 1024).await.unwrap();
+                let response = reqwest::Client::new()
+                    .request(parts.method, format!("{upstream}{}", parts.uri))
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.bytes().await.unwrap();
+                if seed {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    assert!(status.is_success());
+                    // The publication applied, but its acknowledgement was lost upstream.
+                    return Response::builder().status(503).body(Body::empty()).unwrap();
+                }
+                Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        h.remote = format!("http://{}", listener.local_addr().unwrap());
+        let proxy = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let agent = h.clone("agent", &["--detached", "--shallow"]);
+        let before = h.json(&agent, &["info", "--json"])["head"].clone();
+        let receipt = h.json(
+            &agent,
+            &[
+                "start",
+                "Compatibility task",
+                "--name",
+                "compat-task",
+                "--no-watch",
+                "--json",
+            ],
+        );
+        assert_eq!(receipt["metadata_synced"], true, "{receipt}");
+        assert_eq!(receipt["pushed"], false, "{receipt}");
+        assert!(receipt.get("pushed_head").is_none());
+        assert!(receipt["push_error"].is_string());
+        assert_eq!(h.json(&agent, &["info", "--json"])["head"], before);
+        assert_eq!(read(&agent, "README.md"), "hello\n");
+        let branch = h.api("/api/acme/demo/branches/compat-task").await;
+        if lost_reply {
+            assert_eq!(branch["head"], before);
+            assert_eq!(seeds.load(Ordering::SeqCst), 1);
+            assert!(receipt["recommended_next_commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|command| !command.as_str().unwrap().starts_with("oak push")));
+            let peer = h.clone("peer", &["--branch", "compat-task", "--shallow"]);
+            assert_eq!(read(&peer, "README.md"), "hello\n");
+        } else {
+            assert!(branch["head"].is_null());
+            assert_eq!(seeds.load(Ordering::SeqCst), 0);
+            let out = h.oak(
+                &h.root,
+                &[
+                    "clone",
+                    &format!("{}/acme/demo", h.remote),
+                    "peer",
+                    "--branch",
+                    "compat-task",
+                    "--shallow",
+                    "--json",
+                ],
+            );
+            assert!(!out.status.success());
+        }
+        proxy.abort();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clone_by_url_push_merge_and_pull() {
     let h = Harness::start().await;

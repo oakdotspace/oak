@@ -311,6 +311,7 @@ struct DiffPage {
 
 #[derive(Debug, Deserialize)]
 struct ServerMergeSafety {
+    assessment_kind: Option<String>,
     certified: bool,
     verdict: String,
     uncertified_cause: Option<String>,
@@ -339,6 +340,8 @@ struct ServerMergeSafety {
 
 #[derive(Debug, Deserialize)]
 struct Preview {
+    #[serde(default)]
+    heads_current: bool,
     pins: Pins,
     prediction: String,
     reason: Option<String>,
@@ -461,6 +464,8 @@ impl DiffQuery<'_> {
                     q.push_str(&format!("&branch_head={}", pins.branch_head));
                     if let Some(t) = pins.target_head.as_deref() {
                         q.push_str(&format!("&target_head={t}"));
+                    } else {
+                        q.push_str("&target_head_absent=1");
                     }
                 }
             }
@@ -491,6 +496,14 @@ async fn fetch_listing(
         };
         let page: DiffPage = serde_json::from_value(page)
             .map_err(|e| OakError::Server(format!("unexpected review diff response: {e}")))?;
+        let expected = first.as_ref().map(|p| &p.pins).or(query.pins);
+        if expected.is_some_and(|p| {
+            p.branch_head != page.pins.branch_head || p.target_head != page.pins.target_head
+        }) {
+            return Err(OakError::Server(
+                "review listing heads changed between pages; retry review".into(),
+            ));
+        }
         rows.extend(page.files.iter().cloned());
         cursor = page.next_cursor.clone();
         let flags = (page.byte_budget_exhausted, page.time_budget_exhausted);
@@ -883,7 +896,31 @@ fn merge_preview_from_server(
     net: Option<(&DiffPage, Vec<FileSummaryJson>)>,
     branch_commit_count: usize,
 ) -> MergePreviewJson {
-    let safety = preview.merge_safety;
+    let mut safety = preview.merge_safety;
+    let bound = safety.assessed_target == against
+        && safety.branch_head.as_deref() == Some(preview.pins.branch_head.as_str())
+        && safety.target_head == preview.pins.target_head;
+    let initialization = safety.assessment_kind.as_deref() == Some("target_initialization")
+        && preview.heads_current
+        && safety.target_head_source == "server_live"
+        && against == oak_core::DEFAULT_BRANCH
+        && safety.assessed_target == against
+        && safety.branch_head.as_deref() == Some(preview.pins.branch_head.as_str())
+        && safety.target_head.is_none()
+        && preview.pins.target_head.is_none()
+        && safety.fork_base_commit.is_none()
+        && preview.pins.diff_base.is_none();
+    // A null head is not proof. Older or inconsistent responses stay conservative.
+    if preview.pins.target_head.is_none() && !initialization {
+        safety.certified = false;
+        safety.verdict = "uncertified".into();
+        safety.uncertified_cause = Some("target_initialization_unproven".into());
+    }
+    if !bound {
+        safety.certified = false;
+        safety.verdict = "uncertified".into();
+        safety.uncertified_cause = Some("assessment_pins_mismatch".into());
+    }
     let available = preview.prediction == "available";
     let violations_hidden = safety.invariant_violation_count > preview.invariant_violations.len();
     let mut caveats = vec![
@@ -911,6 +948,9 @@ fn merge_preview_from_server(
             "This server has no merge acknowledgement key configured; overrides are unavailable."
                 .to_string(),
         );
+    }
+    if initialization {
+        caveats[0] = "Server verified initialization of an existing open headless target at the pinned source head; no fork commit exists. The merge must still pass live publication gates.".into();
     }
     let clean = if available { preview.clean } else { None };
     let target_risk = if !available {
@@ -967,6 +1007,11 @@ fn merge_preview_from_server(
         changed_files,
         invariant_violations,
         merge_safety: Some(MergeSafetyJson {
+            assessment_kind: if initialization {
+                "target_initialization"
+            } else {
+                "four_tree"
+            },
             certified: safety.certified,
             verdict: static_value(&safety.verdict, &["safe", "do_not_merge", "uncertified"]),
             uncertified_cause: safety.uncertified_cause.as_deref().map(|c| {
@@ -976,6 +1021,8 @@ fn merge_preview_from_server(
                         "stale_pinned_target",
                         "fork_base_unavailable",
                         "classification_incomplete",
+                        "target_initialization_unproven",
+                        "assessment_pins_mismatch",
                     ],
                 )
             }),
@@ -1071,7 +1118,7 @@ async fn server_branch_review(
         pins.target_head
             .as_deref()
             .map(|t| format!("&target_head={t}"))
-            .unwrap_or_default(),
+            .unwrap_or_else(|| "&target_head_absent=1".into()),
     );
     let (net, preview) = tokio::join!(fetch_listing(target, branch, &net_query), async {
         if merge_preview {
@@ -1093,6 +1140,15 @@ async fn server_branch_review(
         None => None,
     };
 
+    // Every component must describe the same immutable pair, including an absent target.
+    let same_heads = |other: &Pins| {
+        other.branch_head == pins.branch_head && other.target_head == pins.target_head
+    };
+    if !same_heads(&net_page.pins) || preview.as_ref().is_some_and(|p| !same_heads(&p.pins)) {
+        return Err(OakError::Server(
+            "review heads changed between responses; retry review".into(),
+        ));
+    }
     let tree_files: Vec<FileSummaryJson> = tree_rows
         .iter()
         .map(|r| summary_from_row(r, true))
@@ -1141,7 +1197,11 @@ async fn server_branch_review(
             against_manifest: &empty,
             missing_blob_paths: &missing_blob_paths,
             local_snapshot_missing: false,
-            against_head_missing: pins.target_head.is_none(),
+            against_head_missing: pins.target_head.is_none()
+                && !preview_json
+                    .merge_safety
+                    .as_ref()
+                    .is_some_and(|s| s.certified && s.assessment_kind == "target_initialization"),
             merge_preview: &preview_json,
         },
         contribution,

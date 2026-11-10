@@ -681,6 +681,8 @@ impl RemoteIdentity {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RemoteBranchData {
+    #[serde(default)]
+    pub initialization_target: bool,
     pub name: String,
     #[serde(default)]
     pub head: Option<String>,
@@ -1823,6 +1825,7 @@ mod tests {
 
         let mut branches = vec![
             RemoteBranchData {
+                initialization_target: false,
                 name: "main".to_string(),
                 head: None,
                 description: Some("fresh main".to_string()),
@@ -1832,6 +1835,7 @@ mod tests {
                 close_reason: None,
             },
             RemoteBranchData {
+                initialization_target: false,
                 name: "remote-feature".to_string(),
                 head: None,
                 description: Some("fresh remote description".to_string()),

@@ -272,8 +272,18 @@ discards them), set its description to SUMMARY, publish it, and start
 `oak watch`. Push is skipped by `--no-push` or `watch.auto_push = false` (and
 when the checkout is not linked yet); watch by `--no-watch` or
 `watch.enabled = false`. A push or watch failure keeps the branch; the receipt
-(`pushed`, `push_error`, `watch_running`, `watch_error`, `branch_url`) names
-what to retry.
+(`metadata_synced`, `pushed`, `pushed_head`, `push_error`, `watch_running`,
+`watch_error`, `branch_url`) separates metadata visibility from exact head
+publication. `pushed: true` includes the verified remote head. An unchanged
+branch needs server capability `branch_seed_protocol=parent_head_cas_v1`; an older
+server can sync metadata while `pushed` remains false. An unconfirmed reply
+names read-only reconciliation commands: inspect before retrying. Ordinary
+`oak push` can publish the inherited head without a synthetic checkpoint.
+After an empty task follows its parent, the same protocol uses an explicit
+`expected_head` CAS and a bounded published-ancestry proof to fast-forward its
+remote head. It refuses branch-owned work and never rewinds an advanced target.
+Initial-only `parent_head_v1` and unknown versions are refused before a head
+publication request; they cannot silently ignore the expected-head fence.
 
 ### oak switch [NAME]
 - `NAME` — switch to a branch (fetched from remote when not local), or with
@@ -963,6 +973,9 @@ use its `recommended_next_commands` or pass `--cursor` for the next page.
 to that state. Limits are 1–100. `show fb-165 --json` reads one report directly.
 Both commands accept `--remote` and `--json` before or after the subcommand;
 the child remote wins. Credentials follow the same isolation as link/unlink.
+With `--json`, failures emit one standard `schema_version: 1` error envelope
+on stdout; human failures use stderr. Exit codes remain 1 for remote errors
+and 2 for usage errors.
 
 Responses identify `platform_admin` scope and `live_keyset` consistency:
 new insertions do not shift page offsets, but status edits may change
@@ -995,8 +1008,13 @@ lifecycle statuses are unchanged (`nonterminal`/`all` are list filters only).
 `--remote` and `--json` work before or after the subcommand, child values win.
 
 The command requires schema1 and numeric `feedback_transition_v1: 1` from
-the server capability endpoint. Unsupported/disabled/unauthorized/malformed
-capabilities cause no mutation. Resolution uses bounded redacted detail,
+the server capability endpoint. An omitted field (the server's disabled
+response) or numeric zero means unavailable, not malformed. Unknown schema or
+protocol versions are unsupported; invalid JSON or wrong field types are invalid.
+Unsupported/disabled/unauthorized/malformed capabilities cause no mutation.
+Use the authorized feedback web interface while unavailable, or ask the server
+operator about rollout; the CLI does not activate this feature.
+Resolution uses bounded redacted detail,
 never the legacy private export. Credentials remain scoped to that remote;
 redirects are not followed. Reads and mutation responses have 30-second
 request deadlines; capability/receipt bodies are capped at1MiB, detail at4MiB.
@@ -1006,6 +1024,16 @@ a newer revision. Success JSON contains `confirmed`, `changed`, feedback ID/ref,
 status, previous/new revision, schema and protocol—not notes or reporter fields.
 A no-op confirms unchanged state without inventing a new revision. Receipts
 must match the requested ticket, token and edits before success is printed.
+
+With `--json`, failures produce the standard `schema_version: 1` error envelope
+with `error.code`, `message`, and read-only `recommended_next_commands`.
+`error.feedback_transition` adds `transition_sent` and `outcome`: `not_sent`
+before any mutation attempt, `rejected` after a definite rejection, or
+`unconfirmed` when a sent request may have committed. `transition_sent: true`
+means dispatch was attempted, not proof of delivery. Omitted/zero capability
+uses code `feedback_transition_unavailable`; endpoint absence/access denial,
+unsupported versions, and invalid responses have distinct capability codes.
+Do not infer a safe replay from a nonzero exit code.
 
 412 `revision_conflict` requires refresh and reconciliation. A transport error,
 5xx, interrupted/oversized/malformed success or inconsistent receipt is
@@ -1060,7 +1088,11 @@ deployed admin feedback-links API. This command does not activate rollout
 flags or prove that production has deployed that API.
 
 Exit codes follow feedback's narrow contract: 0 success, 1 server/network or
-ambiguity, 2 usage. Server failures remain on stderr (no success JSON).
+ambiguity, 2 usage. With `--json`, failures emit one standard error envelope
+on stdout; human failures use stderr. Link/unlink errors do not claim whether
+a remote mutation committed; remote failures set `retryable: false` and do
+not prescribe an automatic retry. The
+anonymous-capable feedback submission command retains its separate reporting.
 
 ### oak completions SHELL / oak upgrade [-f] [--channel stable|nightly | --canary]
 Shell completions; self-upgrade. `oak upgrade` follows the saved update

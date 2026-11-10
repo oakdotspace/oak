@@ -73,6 +73,7 @@ fn local_pin(repo: &dyn Repository, name: &str) -> Result<RemoteAnalysisBranch> 
         .get_branch(name)?
         .ok_or_else(|| OakError::BranchNotFound(name.into()))?;
     Ok(RemoteAnalysisBranch {
+        initialization_target: false,
         name: name.into(),
         head: repo.get_branch_head(name)?,
         parent: branch.parent_branch,
@@ -152,6 +153,7 @@ async fn remote_pins(
                     return Err(incomplete("duplicate remote branch identity"));
                 }
                 Ok(RemoteAnalysisBranch {
+                    initialization_target: false,
                     name: name.clone(),
                     head: branch
                         .head

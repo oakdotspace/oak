@@ -518,3 +518,37 @@ narrow their own view to obtain an acknowledgement covering a smaller set).
 
 Rollout: detection (this changeset) first, observe `invariant_violations`
 in the wild; then server-side rejection; acknowledgement flow last.
+
+## Initial main publication
+
+A repository can have an existing open `main` branch with no head. That state
+has no fork commit and is distinct from missing ancestry, an inaccessible
+branch, or a headless child inheriting another branch's history.
+
+Review reports `merge_safety.assessment_kind: "target_initialization"` only for
+an authoritative open, parentless, headless `main`, a matching source parent,
+and a complete published source snapshot. Hosted review also requires the
+source's empty fork and current source/target pins. Other assessments retain
+`"four_tree"`; a null head or absent fork alone cannot certify initialization.
+A missing manifest is an error, never an empty tree.
+
+Checkout-free follow-up requests send `target_head_absent=1` when the first
+response observed no target head. A server that supports this pin rejects a
+subsequently initialized target. Clients also compare response heads across
+pages and endpoints, including when an older server ignores the new parameter.
+Older servers without initialization evidence remain conservative.
+
+The local SQLite server exposes its actual headless main row with an explicit
+`initialization_target` marker. Remote fallback review verifies the source bytes
+and rereads both branch records after preparation. Ordinary local-only absence
+is insufficient. These observations are point-in-time evidence, not enduring
+merge authorization: publication still uses the server's current source and
+its target concurrency checks.
+
+`checks.gate_passed` carries a validated exact-publication gate decision when
+available. It is separate from `checks.known_passed`: `no_runs` can satisfy the
+server's gate while `known_passed` remains false. Running, failed, malformed,
+unavailable, or mismatched-head responses do not allow a merge. Legacy run
+listings do not acquire this new authority. SQLite `oak serve` has no CI engine;
+its authenticated, exact-current-head `/ci/checks` response reports `no_runs`,
+never a fabricated successful test run.

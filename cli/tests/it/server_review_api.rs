@@ -352,3 +352,118 @@ async fn coded_not_found_is_branch_not_found() {
         "{err}"
     );
 }
+
+/// Null target is meaningful only with explicit, bound initialization proof.
+#[tokio::test]
+async fn first_main_initialization_proof_controls_merge_recommendation() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    for (assessment, ci_state, gate_passed, allowed) in [
+        (Some("target_initialization"), "no_runs", true, true),
+        (Some("target_initialization"), "no_runs", false, false),
+        (Some("target_initialization"), "running", true, false),
+        (Some("target_initialization"), "failure", true, false),
+        (Some("target_initialization"), "running", false, false),
+        (Some("target_initialization"), "failure", false, false),
+        (None, "no_runs", true, false),
+        (Some("four_tree"), "no_runs", true, false),
+    ] {
+        let server = MockServer::start().await;
+        let mut null_pins = pins();
+        null_pins["target_head"] = Value::Null;
+        null_pins["diff_base"] = Value::Null;
+        for mode in ["tree", "net-merge"] {
+            let mut page = diff_page(mode, json!([row("README.md", "text", None)]));
+            page["pins"] = null_pins.clone();
+            mount_listing(&server, mode, page).await;
+        }
+        Mock::given(path("/api/oak/oak/branches/feature/merge-preview"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "pins": null_pins, "heads_current": true,
+                "prediction":"available", "clean":true, "conflict_file_count":0, "conflict_files":[],
+                "merge_safety": {
+                    "certified":true, "verdict":"safe", "assessment_kind":assessment,
+                    "target_head_source":"server_live", "assessed_target":"main",
+                    "branch_head":BH, "target_head":null, "fork_base_commit":null,
+                    "invariant_violation_count":0, "classifier_version":1
+                }
+            })))
+            .mount(&server).await;
+        Mock::given(path("/api/oak/oak/ci/checks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "schema_version":1,"branch":"feature","commit":BH,
+                "publication_bound":true,"state":ci_state,"gate_passed":gate_passed
+            })))
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let repo = format!("{}/oak/oak", server.uri());
+        let value = capture(server_review::branch_review_json(
+            temp.path(),
+            Some(&repo),
+            "feature",
+            true,
+            "main",
+            None,
+            0,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            value["merge_allowed"], allowed,
+            "{assessment:?}/{ci_state}: {value}"
+        );
+        if allowed {
+            assert_eq!(
+                value["merge_preview"]["merge_safety"]["assessment_kind"],
+                "target_initialization"
+            );
+        }
+        for request in server.received_requests().await.unwrap() {
+            if request.url.path().ends_with("merge-preview")
+                || (request.url.path().ends_with("diff")
+                    && request
+                        .url
+                        .query_pairs()
+                        .any(|(k, v)| k == "mode" && v == "net-merge"))
+            {
+                assert!(request
+                    .url
+                    .query_pairs()
+                    .any(|(k, v)| k == "target_head_absent" && v == "1"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_rejects_a_null_target_that_changes_between_server_responses() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = MockServer::start().await;
+    let mut initial = diff_page("tree", json!([row("README.md", "text", None)]));
+    initial["pins"]["target_head"] = Value::Null;
+    initial["pins"]["diff_base"] = Value::Null;
+    mount_listing(&server, "tree", initial).await;
+    // An older server may ignore the additive absent-head pin. Never combine
+    // its later initialized target with the first empty-target observation.
+    mount_listing(&server, "net-merge", diff_page("net-merge", json!([]))).await;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = format!("{}/oak/oak", server.uri());
+    let error = capture(server_review::branch_review_json(
+        temp.path(),
+        Some(&repo),
+        "feature",
+        false,
+        "main",
+        None,
+        0,
+    ))
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("heads changed"), "{error}");
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.method == "GET"));
+}

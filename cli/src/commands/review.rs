@@ -307,6 +307,7 @@ mod tests {
             // preview, and a claimed prediction without a block now fails
             // closed as uncertified.
             merge_safety: Some(crate::commands::merge_safety::MergeSafetyJson {
+                assessment_kind: "four_tree",
                 certified: true,
                 verdict: "safe",
                 uncertified_cause: None,
@@ -1253,6 +1254,7 @@ mod tests {
             changed_files: Vec::new(),
             invariant_violations: Some(vec![path.to_string()]),
             merge_safety: Some(merge_safety::MergeSafetyJson {
+                assessment_kind: "four_tree",
                 certified: false,
                 verdict: "do_not_merge",
                 uncertified_cause: None,
@@ -2630,11 +2632,13 @@ mod tests {
         let comparison = remote_branch_comparison(
             &repo,
             &RemoteAnalysisBranch {
+                initialization_target: false,
                 name: "feature".to_string(),
                 head: Some(remote_source.clone()),
                 parent: Some("main".to_string()),
             },
             &RemoteAnalysisBranch {
+                initialization_target: false,
                 name: "main".to_string(),
                 head: Some(remote_target.clone()),
                 parent: None,
@@ -2705,11 +2709,13 @@ mod tests {
         let comparison = remote_branch_comparison(
             &repo,
             &RemoteAnalysisBranch {
+                initialization_target: false,
                 name: "feature".to_string(),
                 head: Some(head.clone()),
                 parent: Some("main".to_string()),
             },
             &RemoteAnalysisBranch {
+                initialization_target: false,
                 name: "main".to_string(),
                 head: Some(head),
                 parent: None,
@@ -3613,6 +3619,34 @@ pub async fn remote_branch_review_json(
         &mut preparation.budget,
     )
     .await?;
+    if preparation.target.is_initialization_target() {
+        let current = crate::commands::branch::fetch_remote_branches(&workspace.remote).await?;
+        preparation.budget.record_branch_list_request();
+        let expected_source = preparation.source.head.as_ref().map(ToString::to_string);
+        let same_source = current
+            .iter()
+            .find(|b| b.name == preparation.source.name)
+            .is_some_and(|b| {
+                b.status == "open"
+                    && b.head == expected_source
+                    && b.parent_branch == preparation.source.parent
+            });
+        let same_target = current
+            .iter()
+            .find(|b| b.name == preparation.target.name)
+            .is_some_and(|b| {
+                b.status == "open"
+                    && b.head.is_none()
+                    && b.parent_branch.is_none()
+                    && b.initialization_target
+            });
+        if !same_source || !same_target {
+            return Err(OakError::Server(
+                "initialization source or target changed during content preparation; retry review"
+                    .into(),
+            ));
+        }
+    }
     let tree_evidence =
         if content.is_some() || remote_content::snapshot_content_verified(repo, &comparison)? {
             tree_diff_evidence(repo, &comparison, branch, against)?
@@ -3749,9 +3783,19 @@ struct RemoteReviewPreparation {
 /// local refs or replace local branch metadata.
 #[derive(Clone)]
 pub(crate) struct RemoteAnalysisBranch {
+    pub(crate) initialization_target: bool,
     pub(crate) name: String,
     pub(crate) head: Option<Hash>,
     pub(crate) parent: Option<String>,
+}
+
+impl RemoteAnalysisBranch {
+    pub(super) fn is_initialization_target(&self) -> bool {
+        self.initialization_target
+            && self.name == DEFAULT_BRANCH
+            && self.parent.is_none()
+            && self.head.is_none()
+    }
 }
 
 async fn prepare_remote_branch_review(
@@ -3769,6 +3813,7 @@ async fn prepare_remote_branch_review(
         .find(|candidate| candidate.name == branch)
         .ok_or_else(|| OakError::BranchNotFound(branch.to_string()))?;
     let source = RemoteAnalysisBranch {
+        initialization_target: false,
         name: source_data.name.clone(),
         head: source_data
             .head
@@ -3782,6 +3827,10 @@ async fn prepare_remote_branch_review(
         .find(|candidate| candidate.name == against)
         .ok_or_else(|| OakError::BranchNotFound(against.to_string()))?;
     let target = RemoteAnalysisBranch {
+        initialization_target: target_data.initialization_target
+            && source_data.status == "open"
+            && target_data.status == "open"
+            && target_data.head.is_none(),
         name: target_data.name.clone(),
         head: target_data
             .head
@@ -5256,6 +5305,41 @@ fn merge_preview_for_remote_branch_with_content(
             ],
         ));
     }
+    if target.is_initialization_target()
+        && comparison.branch_snapshot_available
+        && comparison.comparison_snapshot_available
+        && remote_content::snapshot_content_verified(repo, &comparison)?
+    {
+        let files =
+            tree_diff_evidence(repo, &comparison, &source.name, &target.name)?.changed_files;
+        let mut preview = unavailable_merge_preview(
+            &source.name,
+            source.parent.clone(),
+            source.head.clone(),
+            None,
+            &comparison,
+            "target initialization",
+            Vec::new(),
+        );
+        preview.prediction_available = true;
+        preview.prediction_method = "verified_target_initialization";
+        preview.clean = Some(true);
+        preview.target_risk = TargetRisk::None;
+        preview.changed_file_count = Some(files.len());
+        preview.changed_files = files;
+        preview.invariant_violations = Some(Vec::new());
+        preview.merge_safety = Some(merge_safety::MergeSafetyJson {
+            assessment_kind: "target_initialization", certified: true, verdict: "safe", uncertified_cause: None,
+            target_head_source: "live_remote_fetch", assessed_target: target.name.clone(),
+            fetched_target: Some(target.name.clone()), fetched_target_head: None,
+            fork_base_commit: None, branch_head: source.head.as_ref().map(ToString::to_string), target_head: None,
+            invariant_violation_count: 0, invariant_violations_sample: Vec::new(), overlap_count: 0,
+            overlap_paths_sample: Vec::new(), reasons: vec!["The remote explicitly identified an open headless initialization target; the source snapshot and bytes were verified. No fork commit exists.".into()], server: None,
+        });
+        preview.caveats = vec!["Point-in-time initialization preview from a live target-state receipt. Publication still checks the current source and target under the server writer lock.".into()];
+        preview.recommended_next_commands = vec!["oak merge".into()];
+        return Ok(preview);
+    }
     merge_preview_from_evidence(
         repo,
         &source.name,
@@ -6681,10 +6765,12 @@ pub(crate) fn remote_branch_comparison(
             }
             Err(err) => return Err(err),
         };
+    let initialization = against.is_initialization_target()
+        && branch.parent.as_deref() == Some(against.name.as_str());
     let (comparison_manifest, comparison_snapshot_available) =
         match manifest_for_head(repo, against_head.as_ref()) {
             Ok(manifest) if against_head.is_some() => (manifest, true),
-            Ok(_) => (Manifest::empty(), false),
+            Ok(_) => (Manifest::empty(), initialization),
             Err(err) if is_local_merge_data_unavailable(&err) => {
                 caveats.push(format!(
                     "Remote against branch '{}' snapshot is incomplete in the immutable cache.",
@@ -6725,7 +6811,7 @@ pub(crate) fn remote_branch_comparison(
         comparison_head: against.head.clone(),
         comparison_source: "remote_branch_list_head".to_string(),
         fork_point,
-        empty_fork_available: false,
+        empty_fork_available: initialization,
         branch_commit_count,
         branch_manifest,
         branch_snapshot_available,
@@ -7783,7 +7869,11 @@ fn branch_triage_json(
             missing_blob_paths: &missing_blob_paths,
             local_snapshot_missing: !comparison.branch_snapshot_available
                 || !comparison.comparison_snapshot_available,
-            against_head_missing: comparison.against_head.is_none(),
+            against_head_missing: comparison.against_head.is_none()
+                && !merge_preview
+                    .merge_safety
+                    .as_ref()
+                    .is_some_and(|s| s.certified && s.assessment_kind == "target_initialization"),
             merge_preview,
         },
     )

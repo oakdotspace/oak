@@ -238,8 +238,10 @@ fn unix_now_secs() -> u64 {
 /// guarantee". Never carry the local guarantee over to a server response.
 #[derive(Debug, Serialize)]
 pub(crate) struct MergeSafetyJson {
-    /// True only when the four-tree classification ran against an
-    /// authoritative target head and found no invariant violations.
+    /// A real fork classification or explicit authoritative empty-target initialization.
+    pub(crate) assessment_kind: &'static str,
+    /// True only when an authoritative four-tree classification or explicit
+    /// root-target initialization found no invariant violations.
     pub(crate) certified: bool,
     /// "safe" | "do_not_merge" | "uncertified".
     pub(crate) verdict: &'static str,
@@ -541,6 +543,7 @@ pub(crate) fn assess(input: MergeSafetyInput<'_>) -> MergeSafetyAssessment {
 
     MergeSafetyAssessment {
         json: MergeSafetyJson {
+            assessment_kind: "four_tree",
             certified,
             verdict,
             uncertified_cause,

@@ -67,6 +67,9 @@ pub enum TargetRisk {
 pub struct ChecksJson {
     pub required: bool,
     pub known_passed: bool,
+    /// Acceptance by the exact current-publication gate; no-runs is not a test pass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_passed: Option<bool>,
     /// `ci_run:<id>@<head>` when a run at the exact head decided the state,
     /// `ci_runs_listing` when the listing was read but held no run for the
     /// head, `server_exact_publication_gate` for an authoritative receipt,
@@ -98,6 +101,7 @@ impl ChecksJson {
         Self {
             required: true,
             known_passed: false,
+            gate_passed: None,
             source: None,
             state: CHECKS_NOT_QUERIED,
             head: None,
@@ -1412,6 +1416,7 @@ fn remote_analysis_branch(
         .find(|branch| branch.name == name)
         .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
     Ok(crate::commands::review::RemoteAnalysisBranch {
+        initialization_target: false,
         name: branch.name.clone(),
         head: branch
             .head
@@ -1551,6 +1556,7 @@ impl CiEvidence {
                 binding: Some("current_publication_for_exact_commit_on_branch"),
                 head: Some(head.to_string()),
                 known_passed: receipt.state == "success",
+                gate_passed: Some(receipt.gate_passed),
                 state: match receipt.state.as_str() {
                     "success" => "success",
                     "running" => "running",
@@ -1762,7 +1768,7 @@ fn merge_allowed_from(
 ) -> bool {
     action == RecommendedAction::ValidateThenMerge
         && vcs_merge_safe == Some(true)
-        && checks.known_passed
+        && checks.gate_passed.unwrap_or(checks.known_passed)
 }
 
 /// Classify an assessment failure into a stable code and a bounded message.
@@ -1980,6 +1986,7 @@ mod tests {
     fn merge_allowed_requires_every_gate_not_ci_alone() {
         let passed = ChecksJson {
             known_passed: true,
+            gate_passed: None,
             state: "success",
             ..ChecksJson::not_queried("")
         };

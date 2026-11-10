@@ -4510,6 +4510,17 @@ pub async fn run(
     Ok(())
 }
 
+/// Publication evidence for multi-step commands such as `start`. A successful
+/// call alone is not proof that a branch has a remotely readable head.
+pub(crate) async fn run_for_start(path: &Path) -> Result<Option<String>> {
+    let remote = resolve_push_remote(path, None)?;
+    Ok(
+        run_resolved_with_outcome(path, &remote.url, remote.persist, false, None)
+            .await?
+            .current_branch_pushed_head,
+    )
+}
+
 /// `oak push`: [`run`], then say whether the branch just published conflicts
 /// with its parent. Background pushers keep plain [`run`]: nobody is there to
 /// act on the answer, and the check spends review quota.
@@ -5385,6 +5396,122 @@ pub async fn push_branch_metadata(
     Ok(())
 }
 
+/// Set a new branch's head to its already-published parent snapshot. This is
+/// separate from object ingestion: commit identity includes its original branch.
+#[allow(clippy::too_many_arguments)]
+async fn publish_inherited_branch_head(
+    repo: &dyn Repository,
+    client: &reqwest::Client,
+    remote: &str,
+    endpoint: &str,
+    name: &str,
+    target: &Hash,
+    expected_head: Option<&Hash>,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let description_generation = repo.description_publication_generation()?;
+    let branch = repo
+        .get_branch(name)?
+        .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
+    let parent = branch.parent_branch.as_deref().ok_or_else(|| {
+        OakError::InvalidArgument(
+            "publishing an inherited head requires a parent branch; no head publication was sent"
+                .to_string(),
+        )
+    })?;
+    let response = with_auth(client.get(format!("{remote}/api/capabilities")), api_key)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|error| OakError::Http(error.without_url().to_string()))?;
+    if !response.status().is_success() {
+        return Err(OakError::InvalidArgument(format!(
+            "initial branch-head publication capability is unavailable (HTTP {}); no head publication was sent. Metadata may already be synchronized; inspect the branch before retrying",
+            response.status(),
+        )));
+    }
+    let bytes = crate::http::bounded_publication_body(response)
+        .await
+        .map_err(|_| {
+            OakError::InvalidArgument(
+                "invalid branch-head capability response; no head publication was sent".to_string(),
+            )
+        })?;
+    let capability: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+        OakError::InvalidArgument(
+            "invalid branch-head capability response; no head publication was sent".to_string(),
+        )
+    })?;
+    if !capability.is_object() || capability["branch_seed_protocol"] != "parent_head_cas_v1" {
+        return Err(OakError::InvalidArgument(
+            "server does not advertise branch_seed_protocol=parent_head_cas_v1; the inherited branch head is not published. Metadata may already be synchronized. Retry `oak push --json` after server support is available, or publish an actual work checkpoint".to_string(),
+        ));
+    }
+    let body = serde_json::to_vec(&serde_json::json!({
+        "name": name, "description": branch.description, "parent_branch": parent,
+        "initial_head": target.as_str(), "expected_head": expected_head.map(Hash::as_str),
+    }))?;
+    let (reconciliation, note) = publication_reconciliation_context(repo, remote, Some(name))?;
+    let request = with_auth(
+        client
+            .post(format!("{remote}/api/{endpoint}/branches"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json"),
+        api_key,
+    );
+    let response = crate::http::send_publication_request(
+        request,
+        body,
+        "initial branch-head publication",
+        &reconciliation,
+    )
+    .await
+    .map_err(|error| annotate_publication_error(error, note))?;
+    let status = response.status();
+    if !status.is_success() {
+        if crate::http::publication_status_is_unconfirmed(status) {
+            return Err(crate::http::publication_unconfirmed(
+                "initial branch-head publication",
+                format!("server returned HTTP {status}"),
+                reconciliation,
+            ));
+        }
+        return Err(OakError::InvalidArgument(format!(
+            "initial branch-head publication was refused (HTTP {status}); inspect the branch and synchronize its parent before retrying. A moved/closed target is never overwritten; an absent or inaccessible endpoint is not proof of server support",
+        )));
+    }
+    let bytes = crate::http::bounded_publication_body(response)
+        .await
+        .map_err(|reason| {
+            crate::http::publication_unconfirmed(
+                "initial branch-head publication",
+                reason.to_string(),
+                reconciliation.clone(),
+            )
+        })?;
+    let receipt: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+        crate::http::publication_unconfirmed(
+            "initial branch-head publication",
+            "invalid success receipt",
+            reconciliation.clone(),
+        )
+    })?;
+    if receipt["name"] != name
+        || receipt["head"] != target.as_str()
+        || receipt["parent_branch"] != parent
+        || receipt["status"] != "open"
+        || receipt.get("description") != Some(&serde_json::to_value(&branch.description)?)
+    {
+        return Err(crate::http::publication_unconfirmed("initial branch-head publication", "success receipt did not match the exact requested open branch, parent, head and description", reconciliation));
+    }
+    acknowledge_published_description(
+        repo,
+        name,
+        branch.description.as_deref(),
+        description_generation,
+    );
+    Ok(())
+}
+
 /// Batch size for the bootstrap loop that pushes imported git history.
 /// Each batch is one round-trip and one round of in-memory blob/tree
 /// collection — so the value trades request count vs. peak memory. 500
@@ -5801,6 +5928,41 @@ async fn push_async_with_endpoint_outcome(
         }
     }
 
+    // An empty task follows its parent without inventing a branch-owned
+    // checkpoint. Publish that inherited transition through an explicit CAS,
+    // before the outgoing-commit planner (there are no own commits to send).
+    if preplanned_batch.is_none() && !force && !repo_needs_creation {
+        if let Some(name) = branch_name.filter(|name| *name != oak_core::DEFAULT_BRANCH) {
+            if repo.get_commits_for_branch(name)?.is_empty() {
+                if let (Some(branch), Some(target)) =
+                    (repo.get_branch(name)?, repo.get_branch_head(name)?)
+                {
+                    if let Some(parent) = branch.parent_branch.as_deref() {
+                        if repo.get_branch_head(parent)?.as_ref() == Some(&target)
+                            && remote_head.as_ref() != Some(&target)
+                        {
+                            publish_inherited_branch_head(
+                                repo,
+                                &client,
+                                remote,
+                                endpoint_path,
+                                name,
+                                &target,
+                                remote_head.as_ref(),
+                                api_key,
+                            )
+                            .await?;
+                            return Ok(EndpointPushOutcome {
+                                published: true,
+                                current_branch_pushed_head: Some(target),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Check for divergent history. The server's branch head not being in
     // local history is most often NOT real divergence: the branch's
     // server-side seed moved because `main` advanced under it (no real
@@ -6018,6 +6180,32 @@ async fn push_async_with_endpoint_outcome(
             .as_ref()
             .is_none_or(|(_, _, _, _, target, _)| target.is_none())
     {
+        if let Some(name) = branch_name {
+            if let Some(target) = repo.get_branch_head(name)? {
+                if remote_head.as_ref() != Some(&target) {
+                    if remote_head.is_some() || !repo.get_commits_for_branch(name)?.is_empty() {
+                        return Err(OakError::InvalidArgument(
+                            "the branch has a different published head; inspect and pull before publishing".to_string(),
+                        ));
+                    }
+                    publish_inherited_branch_head(
+                        repo,
+                        &client,
+                        remote,
+                        endpoint_path,
+                        name,
+                        &target,
+                        None,
+                        api_key,
+                    )
+                    .await?;
+                    return Ok(EndpointPushOutcome {
+                        published: true,
+                        current_branch_pushed_head: Some(target),
+                    });
+                }
+            }
+        }
         // Preserve empty-repo auto-creation, but keep even that persistent
         // mutation behind the same (trivially empty) admission boundary.
         admit_outgoing_wire_objects(&[], &[])?;
@@ -7377,6 +7565,156 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = SqliteRepository::open(&dir.path().join("oak.db")).unwrap();
         (dir, repo)
+    }
+
+    #[tokio::test]
+    async fn inherited_head_requires_exact_capability_and_exact_open_receipt() {
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let (_dir, repo) = temp_repo();
+        repo.store_branch(&Branch::new(
+            "task".into(),
+            Some("work".into()),
+            Some("main".into()),
+        ))
+        .unwrap();
+        let head = hash_bytes(b"published parent");
+        let valid = serde_json::json!({"name":"task","head":head.as_str(),"description":"work","parent_branch":"main","status":"open"});
+        for capability in [
+            serde_json::json!({}),
+            serde_json::json!({"branch_seed_protocol":"parent_head_v1"}),
+            serde_json::json!({"branch_seed_protocol":"future_v2"}),
+            serde_json::json!({"branch_seed_protocol":true}),
+            serde_json::json!([]),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path("/api/capabilities"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(capability))
+                .mount(&server)
+                .await;
+            let result = super::publish_inherited_branch_head(
+                &repo,
+                &crate::http::api_client(),
+                &server.uri(),
+                "acme/demo",
+                "task",
+                &head,
+                None,
+                None,
+            )
+            .await;
+            assert!(matches!(result, Err(OakError::InvalidArgument(_))));
+            assert!(server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.method == "GET"));
+            assert_eq!(repo.get_branch_head("task").unwrap(), None);
+        }
+        for key in ["name", "head", "description", "parent_branch", "status"] {
+            let server = MockServer::start().await;
+            Mock::given(path("/api/capabilities"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"branch_seed_protocol":"parent_head_cas_v1"}),
+                ))
+                .mount(&server)
+                .await;
+            let mut receipt = valid.clone();
+            receipt[key] = "wrong".into();
+            Mock::given(method("POST"))
+                .and(path("/api/acme/demo/branches"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = super::publish_inherited_branch_head(
+                &repo,
+                &crate::http::api_client(),
+                &server.uri(),
+                "acme/demo",
+                "task",
+                &head,
+                None,
+                None,
+            )
+            .await;
+            match result {
+                Err(OakError::PublicationUnconfirmed {
+                    reconciliation_commands,
+                    ..
+                }) => {
+                    assert!(!reconciliation_commands.is_empty());
+                    assert!(reconciliation_commands
+                        .iter()
+                        .all(|s| !s.starts_with("oak push")));
+                }
+                other => panic!("expected unconfirmed: {other:?}"),
+            }
+            assert_eq!(repo.get_branch_head("task").unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn inherited_head_lost_success_is_unconfirmed_and_not_retried() {
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let (_dir, repo) = temp_repo();
+        repo.store_branch(&Branch::new(
+            "task".into(),
+            Some("work".into()),
+            Some("main".into()),
+        ))
+        .unwrap();
+        let head = hash_bytes(b"published parent");
+        for response in [
+            ResponseTemplate::new(503),
+            ResponseTemplate::new(200).set_body_string("truncated{"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path("/api/capabilities"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"branch_seed_protocol":"parent_head_cas_v1"}),
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/acme/demo/branches"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = super::publish_inherited_branch_head(
+                &repo,
+                &crate::http::api_client(),
+                &server.uri(),
+                "acme/demo",
+                "task",
+                &head,
+                None,
+                None,
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(OakError::PublicationUnconfirmed { .. })
+            ));
+            assert_eq!(repo.get_branch_head("task").unwrap(), None);
+            assert_eq!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.method == "POST")
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]

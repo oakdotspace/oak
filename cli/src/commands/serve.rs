@@ -1263,7 +1263,15 @@ fn open_for_write(
         std::fs::create_dir_all(parent)
             .map_err(|e| ServeError::internal(format!("create repo dir: {e}")))?;
     }
-    pooled_open(&path, true)
+    let repo = pooled_open(&path, true)?;
+    // Local merge has always bootstrapped this canonical root. Materialize
+    // its metadata on the mutation path so read-only review can prove it.
+    // SQLite store_branch is INSERT OR IGNORE: a concurrent existing row,
+    // including a closed row or edited description, is never overwritten.
+    if repo.get_branch(oak_core::DEFAULT_BRANCH)?.is_none() {
+        repo.store_branch(&Branch::new(oak_core::DEFAULT_BRANCH.into(), None, None))?;
+    }
+    Ok(repo)
 }
 
 // ---------------------------------------------------------------------------
@@ -1355,6 +1363,7 @@ fn parse_ts(s: &str) -> std::result::Result<chrono::DateTime<chrono::Utc>, Serve
 async fn capabilities() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "push_protocol": "staged_v1",
+        "branch_seed_protocol": "parent_head_cas_v1",
         "staged_session_protocol": "opaque_v1",
         "staged_budget_protocol": oak_core::protocol::STAGED_WINDOW_BUDGET_PROTOCOL,
         "staged_capabilities_ready": true,
@@ -2086,9 +2095,152 @@ async fn get_branch(
     .await
 }
 
+/// CI-less local serve still proves whether this exact publication passes its
+/// (empty) CI gate. This is not a test pass and never describes a historical head.
+#[derive(Deserialize)]
+struct ExactChecksQuery {
+    branch: String,
+    commit: String,
+}
+async fn exact_checks(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+    Query(query): Query<ExactChecksQuery>,
+) -> std::result::Result<Response, ServeError> {
+    let root = state.root.clone();
+    blocking(move || {
+        let repo = open_existing(&root, &owner, &name)?;
+        let commit = Hash::from_hex(&query.commit).map_err(|_| ServeError::bad_request("invalid commit pin"))?;
+        let row = repo.get_branch(&query.branch)?.ok_or_else(|| ServeError::not_found("branch not found"))?;
+        if row.status != BranchStatus::Open || repo.get_branch_head(&query.branch)?.as_ref() != Some(&commit) || repo.get_commit(&commit)?.is_none() {
+            return Err(ServeError::bad_request("branch publication no longer matches the requested open head"));
+        }
+        Ok(Json(serde_json::json!({"schema_version":1,"branch":query.branch,"commit":query.commit,
+            "publication_bound":true,"state":"no_runs","gate_passed":true,"reason":"local_server_has_no_ci"})))
+    }).await.map(|body| {
+        let mut response = body.into_response();
+        response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        response
+    })
+}
+
+#[derive(Deserialize)]
+struct CreateBranchRequest {
+    name: String,
+    description: Option<String>,
+    parent_branch: Option<String>,
+    initial_head: Option<String>,
+    expected_head: Option<String>,
+}
+
+/// Publish an unchanged parent's head without inventing a branch-owned commit.
+/// The writer gate and transaction fence parent validation and target creation.
+async fn create_branch(
+    State(state): State<ServeState>,
+    AxPath((owner, name)): AxPath<(String, String)>,
+    Json(request): Json<CreateBranchRequest>,
+) -> std::result::Result<Json<serde_json::Value>, ServeError> {
+    let root = state.root.clone();
+    let writer = state.writer(&owner, &name);
+    blocking(move || {
+        let _writer = lock_writer(&writer);
+        super::branch::validate_branch_name(&request.name)
+            .map_err(|error| ServeError::bad_request(error.to_string()))?;
+        let repo = open_existing(&root, &owner, &name)?;
+        let expected_head = request.expected_head.as_deref().map(|value| {
+            if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err(ServeError::bad_request("expected_head must be canonical lowercase 64-hex"));
+            }
+            Hash::from_hex(value).map_err(|error| ServeError::bad_request(error.to_string()))
+        }).transpose()?;
+        if expected_head.is_some() && request.initial_head.is_none() {
+            return Err(ServeError::bad_request("expected_head requires initial_head"));
+        }
+        let mut branch = Branch::new(
+            request.name.clone(), request.description.clone(), request.parent_branch.clone(),
+        );
+        let head = match request.initial_head.as_deref() {
+            None => {
+                validate_pushed_parent(&*repo, &request.name, request.parent_branch.as_deref())?;
+                match repo.get_branch(&branch.name)? {
+                    Some(existing) if existing.status == BranchStatus::Open
+                        && existing.description == branch.description
+                        && existing.parent_branch == branch.parent_branch => branch = existing,
+                    Some(_) => return Err(ServeError::conflict("target branch already exists with different metadata or is closed", vec![])),
+                    None => repo.store_branch(&branch)?,
+                }
+                repo.get_branch_head(&branch.name)?
+            }
+            Some(initial_head) => {
+                let head = Hash::from_hex(initial_head)
+                    .map_err(|error| ServeError::bad_request(error.to_string()))?;
+                if head.as_str() != initial_head || initial_head.len() != 64
+                    || !initial_head.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(ServeError::bad_request("initial_head must be canonical lowercase 64-hex"));
+                }
+                let parent = branch.parent_branch.as_deref().filter(|parent| *parent != branch.name)
+                    .ok_or_else(|| ServeError::bad_request("initial head publication requires a distinct parent branch"))?;
+                if branch.name == oak_core::DEFAULT_BRANCH {
+                    return Err(ServeError::bad_request("initial head publication cannot target main; use the ordinary merge gate"));
+                }
+                let published = published_object_closure(&repo)?;
+                if !published.commits.contains(head.as_str()) || repo.get_commit(&head)?.is_none() {
+                    return Err(ServeError::bad_request("initial head must already be published in this repository"));
+                }
+                let txn = super::BulkTxn::begin(&repo)?;
+                let existing = repo.get_branch(&branch.name)?;
+                let current = repo.get_branch_head(&branch.name)?;
+                if let Some(existing) = existing {
+                    if existing.status != BranchStatus::Open
+                        || existing.parent_branch != branch.parent_branch
+                        || existing.description != branch.description
+                    {
+                        return Err(ServeError::conflict("target branch metadata changed or branch is closed", vec![]));
+                    }
+                    branch.created_at = existing.created_at;
+                }
+                if current.as_ref() != Some(&head) {
+                    if current != expected_head {
+                        return Err(ServeError::conflict("target branch already has a different published head; inspect it before retrying", vec![]));
+                    }
+                    let parent_row = repo.get_branch(parent)?;
+                    if parent_row.is_none_or(|row| row.status != BranchStatus::Open)
+                        || repo.get_branch_head(parent)?.as_ref() != Some(&head)
+                    {
+                        return Err(ServeError::conflict("parent branch is not open at initial_head; refresh and synchronize the parent before publishing", vec![]));
+                    }
+                    validate_pushed_parent(&*repo, &request.name, request.parent_branch.as_deref())?;
+                    let owned = repo.get_commits_for_branch(&branch.name)?.into_iter()
+                        .any(|commit| published.commits.contains(commit.hash.as_str()));
+                    if owned {
+                        return Err(ServeError::conflict("target has branch-owned published work; inherited publication refused", vec![]));
+                    }
+                    if let Some(old) = expected_head.as_ref() {
+                        if !published.commits.contains(old.as_str())
+                            || !super::sync::local_history_contains(&*repo, &head, old)?
+                        {
+                            return Err(ServeError::conflict("target has branch-owned work or is not a published ancestor of the current parent; inherited fast-forward refused", vec![]));
+                        }
+                    }
+                    repo.store_branch(&branch)?;
+                    repo.set_branch_head(&branch.name, &head)?;
+                }
+                txn.commit()?;
+                Some(head)
+            }
+        };
+        Ok(Json(serde_json::json!({
+            "name": branch.name, "description": branch.description,
+            "parent_branch": branch.parent_branch, "status": branch.status.to_string(),
+            "created_at": branch.created_at.to_rfc3339(), "head": head.map(|h| h.to_string()),
+        })))
+    }).await
+}
+
 /// `GET /api/{owner}/{name}/branches` — every branch row with its head, the
 /// listing `oak branch list --remote`, `oak close --remote`, and remote review
-/// read. `main` is listed only once it has a head.
+/// read. A real headless main remains visible for initialization review.
 async fn list_branches(
     State(state): State<ServeState>,
     AxPath((owner, name)): AxPath<(String, String)>,
@@ -2099,12 +2251,10 @@ async fn list_branches(
         let mut rows = Vec::new();
         for branch in repo.list_branches()? {
             let head = repo.get_branch_head(&branch.name)?;
-            if branch.name == oak_core::DEFAULT_BRANCH && head.is_none() {
-                continue;
-            }
             let pull = branch_to_pull(&branch);
             rows.push(serde_json::json!({
                 "name": pull.name,
+                "initialization_target": head.is_none() && branch.status == BranchStatus::Open && branch.name == oak_core::DEFAULT_BRANCH && branch.parent_branch.is_none(),
                 "head": head.map(|h| h.to_string()),
                 "description": pull.description,
                 "parent_branch": pull.parent_branch,
@@ -5856,7 +6006,13 @@ fn build_router(state: ServeState) -> Router {
             "/api/{owner}/{name}/commits/info",
             post(commit_info).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
-        .route("/api/{owner}/{name}/branches", get(list_branches))
+        .route("/api/{owner}/{name}/ci/checks", get(exact_checks))
+        .route(
+            "/api/{owner}/{name}/branches",
+            get(list_branches)
+                .post(create_branch)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/{owner}/{name}/branches/{branch}", get(get_branch))
         .route(
             "/api/{owner}/{name}/branches/{branch}/merge",
@@ -8277,7 +8433,12 @@ mod tests {
             .await
             .unwrap();
         assert!(response.success);
-        assert!(repo.get_branch("main").unwrap().is_none());
+        // Repository initialization exposes canonical main metadata, but staging
+        // must not publish any head or staged object before finalization.
+        assert_eq!(
+            repo.get_branch("main").unwrap().unwrap().status,
+            BranchStatus::Open
+        );
         assert!(repo.get_branch_head("main").unwrap().is_none());
 
         let staged = Commit::with_timestamp(
@@ -8328,7 +8489,12 @@ mod tests {
             .await
             .unwrap();
         assert!(response.success);
-        assert!(repo.get_branch("main").unwrap().is_none());
+        // Repository initialization exposes canonical main metadata, but staging
+        // must not publish any head or staged object before finalization.
+        assert_eq!(
+            repo.get_branch("main").unwrap().unwrap().status,
+            BranchStatus::Open
+        );
         assert!(repo.get_branch_head("main").unwrap().is_none());
 
         let hidden_commits: CommitInfoResponse = test_client()
@@ -9756,6 +9922,111 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn initialization_marker_and_ci_gate_bind_real_open_publications() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let head;
+        {
+            let repo = open_for_write(&root, "oak", "oak").unwrap();
+            open_feature(&repo, "work", "work");
+            open_feature(&repo, "headless-child", "inherits main, not empty");
+            head = commit_tree(&repo, "work", None, &[("a.txt", "a\n")]);
+        }
+        let protected = spawn_server_with_token(root.clone(), Some("fixture-token")).await;
+        assert_eq!(
+            get_json(format!(
+                "{protected}/api/oak/oak/ci/checks?branch=work&commit={head}"
+            ))
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let base = spawn_server(root.clone()).await;
+        let (_, listing) = get_json(format!("{base}/api/oak/oak/branches")).await;
+        let rows = listing["branches"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().find(|b| b["name"] == "main").unwrap()["initialization_target"],
+            true
+        );
+        assert_eq!(
+            rows.iter().find(|b| b["name"] == "headless-child").unwrap()["initialization_target"],
+            false
+        );
+        let (status, check) = get_json(format!(
+            "{base}/api/oak/oak/ci/checks?branch=work&commit={head}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(check["state"], "no_runs");
+        assert_eq!(check["gate_passed"], true);
+        for branch in ["missing", "main", "headless-child"] {
+            assert_ne!(
+                get_json(format!(
+                    "{base}/api/oak/oak/ci/checks?branch={branch}&commit={head}"
+                ))
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+        let stale = "ab".repeat(32);
+        assert_ne!(
+            get_json(format!(
+                "{base}/api/oak/oak/ci/checks?branch=work&commit={stale}"
+            ))
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(merge(&base, "work").await.0, StatusCode::OK);
+        assert_ne!(
+            get_json(format!(
+                "{base}/api/oak/oak/ci/checks?branch=work&commit={head}"
+            ))
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, listing) = get_json(format!("{base}/api/oak/oak/branches")).await;
+        assert_eq!(
+            listing["branches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["name"] == "main")
+                .unwrap()["initialization_target"],
+            false
+        );
+    }
+
+    #[test]
+    fn writable_repo_initializes_missing_main_without_overwriting_existing_state() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = repo_db_path(temp.path(), "oak", "oak").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        drop(SqliteRepository::open(&path).unwrap());
+        let read = open_existing(temp.path(), "oak", "oak").unwrap();
+        assert!(read.get_branch("main").unwrap().is_none());
+        drop(read);
+        let repo = open_for_write(temp.path(), "oak", "oak").unwrap();
+        let main = repo.get_branch("main").unwrap().unwrap();
+        assert_eq!(main.status, BranchStatus::Open);
+        assert!(main.parent_branch.is_none());
+        assert!(repo.get_branch_head("main").unwrap().is_none());
+        let head = commit_tree(&repo, "main", None, &[("keep", "preserve\n")]);
+        repo.update_branch_status("main", BranchStatus::Closed)
+            .unwrap();
+        let before = repo.get_branch("main").unwrap().unwrap();
+        drop(repo);
+        let reopened = open_for_write(temp.path(), "oak", "oak").unwrap();
+        let after = reopened.get_branch("main").unwrap().unwrap();
+        assert_eq!(after.status, BranchStatus::Closed);
+        assert_eq!(after.created_at, before.created_at);
+        assert_eq!(after.parent_branch, before.parent_branch);
+        assert_eq!(reopened.get_branch_head("main").unwrap(), Some(head));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn merge_refuses_unknown_closed_and_empty_branches() {
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().to_path_buf();
@@ -9887,8 +10158,12 @@ mod tests {
 
         let (status, branches) = get_json(format!("{base}/api/oak/oak/branches")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(branches["branches"][0]["name"], "topic");
-        assert_eq!(branches["branches"][0]["status"], "open");
+        let rows = branches["branches"].as_array().unwrap();
+        let topic = rows.iter().find(|row| row["name"] == "topic").unwrap();
+        assert_eq!(topic["status"], "open");
+        let main = rows.iter().find(|row| row["name"] == "main").unwrap();
+        assert_eq!(main["initialization_target"], true);
+        assert!(main["head"].is_null());
         assert_eq!(
             get_json(format!("{base}/api/oak/nope/branches")).await.0,
             StatusCode::NOT_FOUND
@@ -10020,7 +10295,11 @@ mod tests {
         );
         let (status, branches) = get_json(format!("{base}/api/zed/oak/branches")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(branches["branches"][0]["name"], "topic");
+        assert!(branches["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "topic"));
         assert!(!root.join("oak").exists());
         open_for_write(&root, "acme", "oak").unwrap();
         let collide = client

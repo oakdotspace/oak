@@ -454,7 +454,7 @@ pub(crate) struct ExactChecksReceipt {
     commit: String,
     publication_bound: bool,
     pub state: String,
-    gate_passed: bool,
+    pub(crate) gate_passed: bool,
 }
 
 impl CiClient {

@@ -282,7 +282,11 @@ Details: [references/commands.md](references/commands.md#teams-and-ownership-bou
   `oak feedback transition ITEM --expected-revision TOKEN ...`. The latter
   requires server capability activation, never falls back to unconditional
   writes, and never retries conflicts or UNCONFIRMED outcomes automatically.
+  An omitted capability means unavailable, not malformed; JSON errors identify
+  whether a transition was attempted and whether its outcome is unconfirmed.
   Refresh and reconcile first; details are in the command reference.
+  Feedback list/show/link/unlink also return standard JSON error envelopes
+  with `--json`; their established numeric exit codes remain unchanged.
 - Start each task with `oak start "<summary>"` and end it with `oak finish`.
   If `oak watch` reports a CONFLICT, resolving it is your next action.
 - A conflicted or half-finished operation (merge, pull) is never a dead end:

@@ -111,23 +111,27 @@ pub(super) async fn prepare(
 ) -> Result<Option<VerifiedContent>> {
     if source.parent.as_deref() != Some(target.name.as_str())
         || source.head.is_none()
-        || target.head.is_none()
+        || (target.head.is_none() && !target.is_initialization_target())
         || !comparison.branch_snapshot_available
         || !comparison.comparison_snapshot_available
     {
         return Ok(None);
     }
-    let base_head = match crate::commands::merge::resolve_merge_base_identity_from_heads(
-        repo,
-        &source.name,
-        source.head.as_ref(),
-        source.parent.as_deref(),
-        &target.name,
-        target.head.as_ref(),
-    )? {
-        crate::commands::merge::MergeBaseIdentity::Commit(hash) => Some(hash),
-        crate::commands::merge::MergeBaseIdentity::DeclaredRoot => None,
-        crate::commands::merge::MergeBaseIdentity::Unavailable(_) => return Ok(None),
+    let base_head = if target.is_initialization_target() {
+        None
+    } else {
+        match crate::commands::merge::resolve_merge_base_identity_from_heads(
+            repo,
+            &source.name,
+            source.head.as_ref(),
+            source.parent.as_deref(),
+            &target.name,
+            target.head.as_ref(),
+        )? {
+            crate::commands::merge::MergeBaseIdentity::Commit(hash) => Some(hash),
+            crate::commands::merge::MergeBaseIdentity::DeclaredRoot => None,
+            crate::commands::merge::MergeBaseIdentity::Unavailable(_) => return Ok(None),
+        }
     };
     let base = match manifest_for_head(repo, base_head.as_ref()) {
         Ok(base) => base,
@@ -689,11 +693,13 @@ mod tests {
             .unwrap();
             repo.store_commit(&feature).unwrap();
             let source = RemoteAnalysisBranch {
+                initialization_target: false,
                 name: "feature".into(),
                 head: Some(feature.hash),
                 parent: Some("main".into()),
             };
             let target = RemoteAnalysisBranch {
+                initialization_target: false,
                 name: "main".into(),
                 head: Some(main.hash),
                 parent: None,

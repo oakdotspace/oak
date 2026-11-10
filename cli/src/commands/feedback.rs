@@ -12,7 +12,8 @@
 //!
 //! Exit codes (per the feature-request design, intentionally narrower than
 //! the repo-wide contract): 0 success · 1 server/network error · 2 usage
-//! error. Errors go to stderr so `--json` keeps stdout parseable.
+//! error. Human errors go to stderr. List/show/link/unlink/transition JSON
+//! errors use the standard error envelope; bare submission has its own reporter.
 //!
 //! ## Link subcommands
 //!
@@ -643,24 +644,41 @@ fn scalar_str(value: &serde_json::Value) -> Option<String> {
 /// branch (or commit) that addresses it.
 ///
 /// Thin wrapper over [`try_link`]: the outcome is reported the way this
-/// command documents it (message on stderr so `--json` stdout stays
-/// parseable; exit 1 for server/network, 2 for usage).
+/// command documents it (human stderr or a JSON envelope; exit 1 for
+/// server/network, 2 for usage).
 pub async fn link(work_path: &Path, opts: FeedbackLinkOptions) -> Result<()> {
-    report(try_link(work_path, opts).await)
+    let json = opts.json;
+    report(try_link(work_path, opts).await, json, true)
 }
 
 /// `oak feedback unlink <fb-N>` — drop a link. See [`try_unlink`].
 pub async fn unlink(work_path: &Path, opts: FeedbackUnlinkOptions) -> Result<()> {
-    report(try_unlink(work_path, opts).await)
+    let json = opts.json;
+    report(try_unlink(work_path, opts).await, json, true)
 }
 
-/// Turn a link/unlink outcome into the process's fate. Usage errors go back
-/// through `main`'s generic handler, which already maps `InvalidArgument` to
-/// exit 2; everything else prints and exits 1 directly, because the
-/// repo-wide table would map a server error to 6 and this command promises 1.
-fn report(outcome: LinkResult<()>) -> Result<()> {
+/// Report a shared feedback outcome without bypassing the JSON contract.
+/// Human usage errors go back through `main`'s generic handler. JSON errors
+/// use its envelope while preserving feedback's usage exit 2 and remote exit 1;
+/// the repo-wide table would map a server error to 6.
+fn report(outcome: LinkResult<()>, json: bool, mutating: bool) -> Result<()> {
     match outcome {
         Ok(()) => Ok(()),
+        Err(error) if json => {
+            let cause = match &error {
+                FeedbackLinkError::Usage(message) => OakError::InvalidArgument(message.clone()),
+                FeedbackLinkError::Failed(message) => OakError::Server(message.clone()),
+            };
+            let mut envelope = output::JsonErrorEnvelope::from_error(&cause);
+            // Feedback can run outside a checkout; generic repo status advice
+            // is unrelated. A failed mutation response cannot authorize replay.
+            envelope.error.recommended_next_commands.clear();
+            if mutating && matches!(error, FeedbackLinkError::Failed(_)) {
+                envelope.error.retryable = Some(false);
+            }
+            output::print_json_error_envelope(&envelope)?;
+            output::exit_process(error.exit_code())
+        }
         Err(FeedbackLinkError::Usage(msg)) => Err(OakError::InvalidArgument(msg)),
         Err(FeedbackLinkError::Failed(msg)) => {
             output::error(&msg);

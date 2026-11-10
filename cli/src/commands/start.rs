@@ -37,6 +37,9 @@ pub struct StartJson {
     pub branch: String,
     pub description: String,
     pub pushed: bool,
+    pub metadata_synced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push_skipped_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,6 +192,7 @@ pub async fn run(
     let repo = ctx.open()?;
     repo.edit_branch_description(&branch, summary)?;
 
+    let intended_head = repo.get_branch_head(&branch)?.map(|head| head.to_string());
     let settings = super::config::resolve_for_path(path);
     let is_linked = linked(repo.as_ref());
     let mut receipt = StartJson {
@@ -197,6 +201,8 @@ pub async fn run(
         branch: branch.clone(),
         description: summary.to_string(),
         pushed: false,
+        metadata_synced: false,
+        pushed_head: None,
         push_skipped_reason: None,
         push_error: None,
         watch_running: false,
@@ -230,23 +236,53 @@ pub async fn run(
     } else if !is_linked {
         receipt.push_skipped_reason = Some("not_linked".to_string());
     } else {
-        // A fresh branch usually has no commits of its own, and a
-        // commit-less push publishes nothing ("Already up to date"), so the
-        // branch row itself — with its description — is published through
-        // the same metadata sync `oak desc` uses.
-        match super::push::run(path, None, false, None).await {
-            Err(error) => receipt.push_error = Some(error.to_string()),
-            Ok(()) => match super::branch::edit_current_branch_json(path, summary, None).await {
-                Ok(desc) if desc.remote_synced == serde_json::Value::Bool(true) => {
-                    receipt.pushed = true
-                }
-                Ok(desc) => {
+        // Metadata visibility and content publication are separate outcomes.
+        // A headless row is not a cloneable branch.
+        match super::branch::edit_current_branch_json(path, summary, None).await {
+            Ok(desc) => {
+                receipt.metadata_synced = desc.remote_synced == serde_json::Value::Bool(true);
+                if receipt.metadata_synced {
+                    match super::push::run_for_start(path).await {
+                        Ok(Some(head)) if intended_head.as_ref() == Some(&head) => {
+                            receipt.pushed = true;
+                            receipt.pushed_head = Some(head);
+                        }
+                        Ok(None) if intended_head.is_none() => {
+                            receipt.push_skipped_reason = Some("no_local_head".to_string());
+                        }
+                        Ok(_) => {
+                            receipt.push_error = Some("The remote did not confirm the intended branch head; inspect the remote branch before publishing again.".to_string());
+                            receipt.recommended_next_commands.push(format!(
+                                "oak branch show --remote --json -- {}",
+                                output::shell_quote(&branch)
+                            ));
+                        }
+                        Err(error) => {
+                            if let OakError::PublicationUnconfirmed {
+                                reconciliation_commands,
+                                ..
+                            } = &error
+                            {
+                                receipt
+                                    .recommended_next_commands
+                                    .extend(reconciliation_commands.clone());
+                            }
+                            receipt.push_error = Some(error.to_string());
+                        }
+                    }
+                } else {
                     receipt.push_error = Some(desc.remote_error.unwrap_or_else(|| {
-                        format!("branch not published (remote state: {})", desc.remote_state)
-                    }))
+                        format!(
+                            "branch metadata not confirmed (remote state: {})",
+                            desc.remote_state
+                        )
+                    }));
+                    receipt
+                        .recommended_next_commands
+                        .extend(desc.recommended_next_commands);
                 }
-                Err(error) => receipt.push_error = Some(error.to_string()),
-            },
+            }
+            Err(error) => receipt.push_error = Some(error.to_string()),
         }
     }
 
@@ -269,7 +305,7 @@ pub async fn run(
         }
     }
 
-    if receipt.push_error.is_some() {
+    if receipt.push_error.is_some() && receipt.recommended_next_commands.is_empty() {
         receipt
             .recommended_next_commands
             .push("oak push --json".to_string());
@@ -301,7 +337,7 @@ pub async fn run(
                 .map_or(String::new(), |url| format!(": {url}"))
         ));
     } else if let Some(error) = &receipt.push_error {
-        output::warning(&format!("push failed: {error} (retry with `oak push`)"));
+        output::warning(&format!("push not confirmed: {error}"));
     } else if let Some(reason) = &receipt.push_skipped_reason {
         output::item(&format!("Not pushed ({reason})"));
     }

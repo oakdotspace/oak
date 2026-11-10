@@ -46,6 +46,135 @@ fn inventory_page() -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn shared_feedback_json_errors_are_envelopes_without_extra_requests() {
+    for verb in ["list", "show"] {
+        for status in [503, 401, 200] {
+            let server = MockServer::start().await;
+            let (work, home) = scene(&server);
+            let path = if verb == "list" {
+                "/api/feedback/inventory"
+            } else {
+                "/api/feedback/fb-165"
+            };
+            Mock::given(method("GET"))
+                .and(path_matcher(path))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_string("PRIVATE-ERROR admin-token-for-this-server"),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut args = vec!["feedback", verb];
+            if verb == "show" {
+                args.push("fb-165");
+            }
+            args.push("--json");
+            let out = oak(work.path(), home.path(), &args);
+            assert_eq!(code(&out), 1, "{verb}/{status}: {}", stderr(&out));
+            let error: serde_json::Value =
+                serde_json::from_str(&stdout(&out)).unwrap_or_else(|_| {
+                    panic!(
+                        "{verb}/{status} must emit one JSON error; stdout={:?}, stderr={:?}",
+                        stdout(&out),
+                        stderr(&out)
+                    )
+                });
+            assert_eq!(error["schema_version"], 1);
+            assert!(error["error"]["code"].is_string());
+            assert!(error["error"]["message"].is_string());
+            assert!(error["error"].get("retryable").is_none());
+            assert!(error["error"].get("feedback_transition").is_none());
+            assert!(stderr(&out).is_empty());
+            assert!(!stdout(&out).contains("PRIVATE-ERROR"));
+            assert!(!stdout(&out).contains("admin-token-for-this-server"));
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_feedback_mutation_errors_do_not_invent_a_sent_or_retry_outcome() {
+    for (verb, status) in [("link", 503), ("unlink", 503), ("link", 200)] {
+        let server = MockServer::start().await;
+        let (work, home) = scene(&server);
+        let (http_method, path) = if verb == "link" {
+            ("POST", format!("/api/feedback/{ITEM_ID}/links"))
+        } else {
+            mount_links(&server, vec![link_json("lnk-1", Some("tester-fb"), None)]).await;
+            ("DELETE", format!("/api/feedback/{ITEM_ID}/links/lnk-1"))
+        };
+        Mock::given(method(http_method))
+            .and(path_matcher(path))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_string("upstream failed; admin-token-for-this-server"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut args = vec!["feedback", verb, ITEM_ID, "--json"];
+        if verb == "unlink" {
+            args.extend(["--link-id", "lnk-1"]);
+        }
+        let out = oak(work.path(), home.path(), &args);
+        assert_eq!(code(&out), 1);
+        let error: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(error["schema_version"], 1);
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(if status == 503 {
+                "503"
+            } else {
+                "could not parse"
+            }));
+        assert!(error["error"].get("feedback_transition").is_none());
+        assert!(error["error"].get("transition_sent").is_none());
+        assert_eq!(error["error"]["retryable"], false);
+        assert_eq!(
+            error["error"]["recommended_next_commands"],
+            serde_json::json!([])
+        );
+        assert!(stderr(&out).is_empty());
+        assert!(!stdout(&out).contains("admin-token-for-this-server"));
+        assert!(!stdout(&out).contains("not sent"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.iter().filter(|r| r.method == http_method).count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn shared_feedback_human_errors_and_json_usage_keep_numeric_exits() {
+    let server = MockServer::start().await;
+    let (work, home) = scene(&server);
+    Mock::given(method("GET"))
+        .and(path_matcher("/api/feedback/fb-165"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let human = oak(work.path(), home.path(), &["feedback", "show", "fb-165"]);
+    assert_eq!(code(&human), 1);
+    assert!(stdout(&human).is_empty());
+    assert!(stderr(&human).contains("HTTP 503"));
+    let usage = oak(
+        work.path(),
+        home.path(),
+        &["feedback", "show", "invalid-item", "--json"],
+    );
+    assert_eq!(code(&usage), 2);
+    let error: serde_json::Value = serde_json::from_str(&stdout(&usage)).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_argument");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn transition_preserves_supplied_revision_and_prints_only_confirmed_receipt() {
     let server = MockServer::start().await;
     let (work, home) = scene(&server);
@@ -53,7 +182,7 @@ async fn transition_preserves_supplied_revision_and_prints_only_confirmed_receip
         .and(path_matcher("/api/feedback/capabilities"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"schema_version":1,"feedback_transition_v1":1})),
+                .set_body_json(serde_json::json!({"schema_version":1,"feedback_transition_v1":1,"future_capability":true})),
         )
         .expect(1)
         .mount(&server)
@@ -125,6 +254,186 @@ fn transition_receipt(changed: bool) -> serde_json::Value {
     let mut item = inventory_item();
     item["revision"] = serde_json::json!(revision);
     serde_json::json!({"schema_version":1,"protocol":"feedback_transition_v1","changed":changed,"previous_revision":"user-token","revision":revision,"item":item,"admin_notes":null})
+}
+
+#[tokio::test]
+async fn transition_capability_refusals_are_typed_and_never_send_a_mutation() {
+    for (body, expected_code) in [
+        (
+            serde_json::json!({"schema_version":1}),
+            "feedback_transition_unavailable",
+        ),
+        (
+            serde_json::json!({"schema_version":1,"feedback_transition_v1":0}),
+            "feedback_transition_unavailable",
+        ),
+        (
+            serde_json::json!({"schema_version":2,"feedback_transition_v1":1}),
+            "feedback_capability_unsupported",
+        ),
+        (
+            serde_json::json!({"schema_version":1,"feedback_transition_v1":2}),
+            "feedback_capability_unsupported",
+        ),
+        (
+            serde_json::json!({"schema_version":1,"feedback_transition_v1":"1"}),
+            "feedback_capability_invalid",
+        ),
+        (
+            serde_json::json!({"schema_version":1,"feedback_transition_v1":null}),
+            "feedback_capability_invalid",
+        ),
+        (
+            serde_json::json!({"feedback_transition_v1":1}),
+            "feedback_capability_invalid",
+        ),
+        (serde_json::json!([1, 1]), "feedback_capability_invalid"),
+    ] {
+        let server = MockServer::start().await;
+        let (work, home) = scene(&server);
+        Mock::given(method("GET"))
+            .and(path_matcher("/api/feedback/capabilities"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let out = oak(
+            work.path(),
+            home.path(),
+            &[
+                "feedback",
+                "transition",
+                "fb-165",
+                "--expected-revision",
+                "user-token",
+                "--status",
+                "planned",
+                "--notes",
+                "PRIVATE-NOTE",
+                "--json",
+            ],
+        );
+        assert_eq!(code(&out), 1, "{}", stderr(&out));
+        let receipt: serde_json::Value = serde_json::from_str(&stdout(&out))
+            .unwrap_or_else(|_| panic!("missing JSON error for {body}: {}", stderr(&out)));
+        assert_eq!(receipt["schema_version"], 1);
+        assert_eq!(receipt["error"]["code"], expected_code);
+        assert_eq!(
+            receipt["error"]["feedback_transition"]["transition_sent"],
+            false
+        );
+        assert_eq!(
+            receipt["error"]["feedback_transition"]["outcome"],
+            "not_sent"
+        );
+        assert!(!stdout(&out).contains("PRIVATE"));
+        assert!(!stderr(&out).contains("PRIVATE"));
+        if expected_code == "feedback_transition_unavailable" {
+            assert!(receipt["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not advertised"));
+            assert!(!receipt["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("invalid"));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn transition_capability_transport_failures_are_distinct_from_disabled() {
+    for (status, body, expected_code) in [
+        (404, "PRIVATE".into(), "feedback_capability_unavailable"),
+        (405, "PRIVATE".into(), "feedback_capability_unavailable"),
+        (401, "PRIVATE".into(), "feedback_capability_unauthorized"),
+        (403, "PRIVATE".into(), "feedback_capability_unauthorized"),
+        (302, "PRIVATE".into(), "feedback_capability_redirect"),
+        (503, "PRIVATE".into(), "feedback_capability_request_failed"),
+        (
+            200,
+            "<html>PRIVATE</html>".into(),
+            "feedback_capability_invalid",
+        ),
+        (
+            200,
+            "x".repeat(1024 * 1024 + 1),
+            "feedback_capability_invalid",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let (work, home) = scene(&server);
+        Mock::given(method("GET"))
+            .and(path_matcher("/api/feedback/capabilities"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_string(body)
+                    .insert_header("Location", format!("{}/PRIVATE-REDIRECT", server.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let out = oak(
+            work.path(),
+            home.path(),
+            &[
+                "feedback",
+                "transition",
+                "fb-165",
+                "--expected-revision",
+                "user-token",
+                "--status",
+                "planned",
+                "--json",
+            ],
+        );
+        assert_eq!(code(&out), 1);
+        let error: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(error["error"]["code"], expected_code);
+        assert_eq!(
+            error["error"]["feedback_transition"]["transition_sent"],
+            false
+        );
+        assert_eq!(error["error"]["feedback_transition"]["outcome"], "not_sent");
+        assert!(!stdout(&out).contains("PRIVATE"));
+        assert!(!stderr(&out).contains("PRIVATE"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn transition_disabled_human_guidance_does_not_call_valid_omission_malformed() {
+    let server = MockServer::start().await;
+    let (work, home) = scene(&server);
+    Mock::given(method("GET"))
+        .and(path_matcher("/api/feedback/capabilities"))
+        // This is the exact server response while global transitions are off.
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"schema_version":1})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let out = oak(
+        work.path(),
+        home.path(),
+        &[
+            "feedback",
+            "transition",
+            "fb-165",
+            "--expected-revision",
+            "user-token",
+            "--status",
+            "planned",
+        ],
+    );
+    assert_eq!(code(&out), 1);
+    assert!(stdout(&out).is_empty());
+    assert!(stderr(&out).contains("not advertised"));
+    assert!(stderr(&out).contains("server operator"));
+    assert!(!stderr(&out).contains("invalid"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -283,11 +592,24 @@ async fn transition_mismatched_or_ambiguous_receipts_are_unconfirmed_without_ret
             ],
         );
         assert_eq!(code(&out), 1, "fault={fault}: {}", stderr(&out));
-        assert!(
-            stderr(&out).contains("UNCONFIRMED"),
-            "fault={fault}: {}",
-            stderr(&out)
+        let error: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(error["error"]["code"], "feedback_transition_unconfirmed");
+        assert_eq!(
+            error["error"]["feedback_transition"]["transition_sent"],
+            true
         );
+        assert_eq!(
+            error["error"]["feedback_transition"]["outcome"],
+            "unconfirmed"
+        );
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("UNCONFIRMED"));
+        assert!(error["error"]["recommended_next_commands"][0]
+            .as_str()
+            .unwrap()
+            .contains("feedback show"));
         assert!(!stderr(&out).contains("PRIVATE"));
         assert!(!stdout(&out).contains("PRIVATE"));
         assert_eq!(
@@ -342,8 +664,17 @@ async fn competing_transitions_keep_the_original_token_and_do_not_retry_conflict
     codes.sort();
     assert_eq!(codes, vec![0, 1]);
     let failed = outputs.iter().find(|output| code(output) == 1).unwrap();
-    assert!(stderr(failed).contains("revision_conflict"));
-    assert!(stderr(failed).contains("reconcile"));
+    let error: serde_json::Value = serde_json::from_str(&stdout(failed)).unwrap();
+    assert_eq!(error["error"]["code"], "revision_conflict");
+    assert_eq!(
+        error["error"]["feedback_transition"]["transition_sent"],
+        true
+    );
+    assert_eq!(error["error"]["feedback_transition"]["outcome"], "rejected");
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("reconcile"));
     assert!(!stderr(failed).contains("PRIVATE"));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
@@ -577,8 +908,9 @@ async fn inventory_method_rejection_is_specific_without_disclosing_server_data()
                 .await;
             let out = oak(work.path(), home.path(), &args);
             assert_eq!(code(&out), 1);
-            assert!(out.stdout.is_empty(), "JSON error stdout must stay empty");
-            let error = stderr(&out);
+            let envelope: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+            let error = envelope["error"]["message"].as_str().unwrap();
+            assert!(stderr(&out).is_empty());
             assert!(error.contains("feedback GET request rejected (HTTP 405 Method Not Allowed)"));
             assert!(error.contains("does not establish whether credentials are valid"));
             assert!(error.contains("No legacy fallback was attempted"));
@@ -615,15 +947,17 @@ async fn inventory_failure_diagnostics_never_echo_response_or_fall_back() {
             .await;
         let out = oak(work.path(), home.path(), &["feedback", "list", "--json"]);
         assert_eq!(code(&out), 1, "{}", stderr(&out));
-        assert!(stdout(&out).is_empty());
-        assert!(!stderr(&out).contains("PRIVATE"));
+        let envelope: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        let error = envelope["error"]["message"].as_str().unwrap();
+        assert!(stderr(&out).is_empty());
+        assert!(!error.contains("PRIVATE"));
         if status == 404 {
-            assert!(stderr(&out).contains("unsupported or unauthorized"));
-            assert!(!stderr(&out).contains("GET request rejected"));
+            assert!(error.contains("unsupported or unauthorized"));
+            assert!(!error.contains("GET request rejected"));
         }
         if status == 500 {
-            assert!(stderr(&out).contains("feedback inventory request failed: HTTP 500"));
-            assert!(!stderr(&out).contains("GET request rejected"));
+            assert!(error.contains("feedback inventory request failed: HTTP 500"));
+            assert!(!error.contains("GET request rejected"));
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
@@ -1798,9 +2132,11 @@ async fn older_status_all_rejection_is_explicit_and_never_mutates() {
             &["feedback", verb, "fb-165", "--json"],
         );
         assert_eq!(code(&out), 1);
-        assert!(stderr(&out).contains("status=all"));
-        assert!(stderr(&out).contains("updated feedback API"));
-        assert!(stdout(&out).is_empty());
+        let envelope: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        let error = envelope["error"]["message"].as_str().unwrap();
+        assert!(error.contains("status=all"));
+        assert!(error.contains("updated feedback API"));
+        assert!(stderr(&out).is_empty());
     }
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
@@ -1920,7 +2256,11 @@ async fn redirect_never_forwards_credentials_or_prints_sensitive_location() {
         &["feedback", "link", "fb-165", "--json"],
     );
     assert_eq!(code(&out), 1);
-    assert!(stderr(&out).contains("do not follow redirects"));
+    let envelope: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(envelope["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("do not follow redirects"));
     assert!(!format!("{}{}", stdout(&out), stderr(&out)).contains("QA_REDIRECT_SECRET"));
     assert!(hostile.received_requests().await.unwrap().is_empty());
 }
@@ -2019,7 +2359,11 @@ async fn malformed_success_json_diagnostics_never_disclose_body_values() {
                 "response value leaked (nested={nested})"
             );
             assert!(!diagnostic.contains("\\u0051"));
-            assert!(stderr(&out).contains("could not parse the server's response"));
+            let envelope: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+            assert!(envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not parse the server's response"));
         }
     }
 }
