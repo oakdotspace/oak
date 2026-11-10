@@ -2,8 +2,8 @@
 
 Oak's answer to `git worktree`: isolated, concurrent checkouts without a full
 clone behind each one. A **mount** presents a remote repo as a lazy virtual
-filesystem — file content hydrates on first access, so mounting is
-near-instant and cheap on disk even for huge or binary-heavy repos. Writes
+filesystem. File content is fetched on first access, so mounting is quick
+and uses little disk even for huge or binary-heavy repos. Writes
 land on a **virtual branch** that exists only locally until pushed.
 
 Platform notes: macOS uses Apple FSKit (macOS 26+, signed "Oak Mount" app

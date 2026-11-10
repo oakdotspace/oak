@@ -43,7 +43,7 @@ Partial clones:
 
 #[derive(Parser)]
 #[command(name = "oak")]
-#[command(about = "Oak — Branch freely")]
+#[command(about = "Oak: version control built for you and your agents")]
 #[command(version = commands::update_channel::version_line())]
 #[command(styles = help_styles())]
 #[command(after_help = EXIT_CODE_HELP)]

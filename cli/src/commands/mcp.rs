@@ -36,7 +36,7 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const INSTRUCTIONS: &str = "Oak is version control for agents. Each branch is one task, and its \
+const INSTRUCTIONS: &str = "Oak is a version control system. Each branch is one task, and its \
 description is the narrative of the work: commits carry no message. Start with oak_agent_state, \
 or oak_branch_triage to sort a fleet of branches.";
 

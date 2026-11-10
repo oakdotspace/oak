@@ -2,7 +2,7 @@
 name: oak-vcs
 description: >-
   Work with repositories version-controlled by Oak (the `oak` CLI from
-  oak.space) — a git replacement built for coding agents. Use this skill for
+  oak.space), which those repos use instead of git. Use this skill for
   ANY version-control operation (status, diff, commit, branch, push, pull,
   merge, clone, log, worktree-style parallel tasks) in a repo tracked by Oak,
   and before starting any task in one (`oak start`).
@@ -15,7 +15,7 @@ description: >-
 
 # Oak VCS
 
-Oak is version control at the speed of agents. It replaces git in repos it
+Oak is a version control system. It replaces git in repos it
 tracks. The mental model is close to git but simpler, and several habits from
 git actively don't apply — read the differences below before running anything.
 
@@ -55,8 +55,9 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
 6. **No stash.** `oak switch -c` keeps your dirty files and carries them onto
    the new branch; add `--clean` to discard them and start from fresh main.
 7. **Worktree-style parallelism uses mounts, not clones.** `oak mount`
-   presents a repo as a lazy virtual filesystem on its own virtual branch —
-   near-instant to create even for huge repos. Details:
+   presents a repo as a lazy virtual filesystem on its own virtual branch.
+   Nothing is downloaded up front, so creating one is quick even for a huge
+   repo. Details:
    [references/mounts.md](references/mounts.md).
 8. **Clone proof is bounded and structural.** Clone negotiates a metadata-only
    preflight even when credentials are present, then hash-verifies transferred

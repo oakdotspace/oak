@@ -2,9 +2,9 @@
 
 Guidance for AI coding agents working in this repository.
 
-Oak is **version control at the speed of agents**. This repo *is* its
-open-source core: the reusable VCS library plus the `oak` CLI agents drive.
-So you're an agent working on the agent-native VCS itself.
+Oak is version control built for people and their agents. This repo is its
+open-source core: the reusable VCS library plus the `oak` CLI. Agents are
+among the CLI's main users, so you're working on a tool you also use.
 
 ## This repo uses Oak, not Git
 
@@ -151,8 +151,8 @@ on. The rules:
 An `oak mount` fills the same role a git worktree does for parallel agent
 work — an isolated, concurrent checkout on its own virtual branch — **without
 a full clone behind it.** Each mount is a lazy, content-defined view: file
-content hydrates on demand instead of being copied up front, so starting a
-task is near-instant and cheap on disk, even for large or binary-heavy repos.
+content is fetched on demand instead of being copied up front, so starting a
+task is quick and uses little disk, even for large or binary-heavy repos.
 One task = one mount = one virtual branch.
 
 ### Worktree hook integration

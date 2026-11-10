@@ -1,17 +1,13 @@
 # Oak
 
-This repository is the open-source heart of [Oak](https://oak.space):
-**version control at the speed of agents**. It's developed as a Cargo
-workspace: a reusable VCS library plus the `oak` command-line client that
-agents drive.
+This repository is the open-source part of [Oak](https://oak.space), version
+control built for you and your agents. It's a Cargo workspace: a reusable VCS
+library and the `oak` command-line client.
 
-Bring your own agent (Claude Code, Codex, Cursor, …); Oak is the foundation
-it reads, writes, branches, and collaborates through. The substrate is shaped
-around how agents actually work — branch-per-session as the unit of work,
-branch descriptions in place of per-commit messages, and content-addressed
-lazy mounts that get an agent editing any repo in seconds. Because it's
-content-addressed and hydrates on demand, it's also far faster than git for
-agent workloads — but the speed is a consequence of the design, not the pitch.
+Oak doesn't run agents. Bring your own (Claude Code, Codex, Cursor, …) and it
+works through the `oak` CLI. A branch is one unit of work, usually one agent
+session. The branch description takes the place of per-commit messages, and
+content-addressed lazy mounts let you start on a repo without cloning it.
 
 | Crate | Path | crates.io | What it is |
 |-------|------|-----------|------------|

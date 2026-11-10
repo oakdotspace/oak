@@ -1,7 +1,6 @@
 # oak-core
 
-Core version-control primitives for [Oak](https://oak.space) — version
-control at the speed of agents.
+Core version-control primitives for [Oak](https://oak.space).
 
 `oak-core` is the shared foundation used by both the Oak CLI and the Oak
 server. It is deliberately free of any storage, network, or server
