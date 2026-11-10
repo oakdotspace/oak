@@ -814,8 +814,12 @@ fn collect_source(repo: &dyn Repository, work_tree: &Path, branch: bool) -> Resu
     if branch {
         return branch_source(repo, work_tree);
     }
-    let (changes, head, _branch, worktree_blobs) =
-        super::commit::compute_changes_for_status_with_ephemeral(repo, work_tree)?;
+    let super::commit::StatusScan {
+        changes,
+        head,
+        ephemeral_blobs: worktree_blobs,
+        ..
+    } = super::commit::scan_status(repo, work_tree)?;
     // Before filtering, so a path-scoped diff still surfaces a mass drop of
     // tracked-but-now-ignored files elsewhere in the tree.
     super::commit::warn_tracked_now_ignored(
@@ -1172,7 +1176,7 @@ fn no_differences_message(filters: &[String]) -> &'static str {
 /// Where a diff reads from: a checkout's repository and work tree, or —
 /// inside a mount — the mount cache with the mount point as the work tree.
 /// A mount's working state is its overlay (see
-/// `commit::compute_changes_for_status_with_ephemeral`), so every diff form
+/// `commit::scan_status`), so every diff form
 /// works the same in both without walking the lazy mount tree.
 pub(crate) struct DiffWorkspace {
     pub work_tree: std::path::PathBuf,
@@ -1505,8 +1509,12 @@ pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange
     // `oak commit` will record (honors the active sparse cone, the
     // parent-branch head walk, and counts by blob hash rather than by whether a
     // textual diff happens to render).
-    let (changes, head, _branch, worktree_blobs) =
-        super::commit::compute_changes_for_status_with_ephemeral(repo, work_tree)?;
+    let super::commit::StatusScan {
+        changes,
+        head,
+        ephemeral_blobs: worktree_blobs,
+        ..
+    } = super::commit::scan_status(repo, work_tree)?;
 
     // HEAD's entries for the changed paths, for looking up each change's
     // pre-image blob. (The change set already restricts which paths we render.)

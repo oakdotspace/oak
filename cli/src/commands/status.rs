@@ -51,10 +51,16 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
         }
     }
 
-    let (changes, head, branch_name) =
-        crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
+    let scan = crate::commands::commit::scan_status(repo.as_ref(), &ctx.work_tree)?;
+    let changes = scan.changes;
 
-    print_status(repo.as_ref(), &changes, head, branch_name)?;
+    print_status(
+        repo.as_ref(),
+        &changes,
+        scan.head,
+        scan.branch_name,
+        &scan.head_manifest,
+    )?;
 
     if let Some(interrupted) = crate::worktree_update::pending(&ctx.oak_dir) {
         // The change list above mixes the user's edits with whatever the
@@ -92,10 +98,24 @@ pub fn run_json(path: &Path, compact: bool, fingerprint: bool) -> Result<()> {
     };
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
-    let (changes, head, branch_name) =
-        crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
+    status_json(repo.as_ref(), &ctx, compact)
+}
 
-    print_status_json(repo.as_ref(), &ctx, changes, head, branch_name, compact)
+/// The whole of `oak status --json` against an open repository. Budget: one
+/// working-tree scan and one flatten of HEAD's tree ([`scan_status`] does
+/// both); everything else in the document is refs, metadata and tree-to-tree
+/// diffs that read only the directories the branch changed. The
+/// `status_json_loads_the_head_manifest_once` test holds the tree side of
+/// that budget, counting both flattens and individual tree reads.
+///
+/// [`scan_status`]: crate::commands::commit::scan_status
+fn status_json(
+    repo: &dyn Repository,
+    ctx: &crate::resolve::RepoContext,
+    compact: bool,
+) -> Result<()> {
+    let scan = crate::commands::commit::scan_status(repo, &ctx.work_tree)?;
+    print_status_json(repo, ctx, scan, compact)
 }
 
 /// Show status as stable compact rows on stdout, independent of TTY/color state.
@@ -151,35 +171,29 @@ pub async fn run_agent_state_json(
     }
 }
 
-/// Tracked paths in the head manifest whose content the server withheld under
-/// path-based permissions (never materialized locally). Tolerant lookups: any
-/// gap in head/commit/manifest resolution reads as "none".
-fn restricted_paths(repo: &dyn Repository, head: Option<&oak_core::Hash>) -> Vec<String> {
-    let Some(head) = head else {
-        return Vec::new();
-    };
-    let Ok(Some(commit)) = repo.get_commit(head) else {
-        return Vec::new();
-    };
-    let Ok(Some(manifest)) = repo.get_manifest(&commit.manifest_hash) else {
-        return Vec::new();
-    };
-    crate::commands::restricted::restricted_paths_in_manifest(repo, &manifest)
-}
-
 fn print_status_json(
     repo: &dyn Repository,
     ctx: &crate::resolve::RepoContext,
-    changes: Vec<oak_core::FileChange>,
-    head: Option<oak_core::Hash>,
-    branch_name: Option<String>,
+    scan: crate::commands::commit::StatusScan,
     compact: bool,
 ) -> Result<()> {
+    let crate::commands::commit::StatusScan {
+        changes,
+        head,
+        branch_name,
+        head_manifest,
+        ..
+    } = scan;
     let branch = match branch_name.as_deref() {
         Some(name) => repo.get_branch(name)?,
         None => None,
     };
-    let restricted = restricted_paths(repo, head.as_ref());
+    // Tracked paths whose content the server withheld under path-based
+    // permissions (never materialized locally), read off the manifest the
+    // scan already loaded.
+    let restricted =
+        crate::commands::restricted::restricted_paths_in_manifest(repo, &head_manifest);
+    drop(head_manifest);
     let unmerged_commit_count = match branch_name.as_deref() {
         Some(name) => crate::commands::commit::unmerged_commit_count(repo, name)?,
         None => 0,
@@ -472,6 +486,7 @@ fn print_status(
     changes: &[oak_core::FileChange],
     head: Option<oak_core::Hash>,
     branch_name: Option<String>,
+    head_manifest: &oak_core::Manifest,
 ) -> Result<()> {
     let detached_note = || {
         format!(
@@ -625,7 +640,7 @@ fn print_status(
     // Files the server withheld under path-based permissions: present in the
     // branch but never materialized here. Not deletions — kept out of the
     // change list above so a commit can't sweep them off the branch.
-    let restricted = restricted_paths(repo, head.as_ref());
+    let restricted = crate::commands::restricted::restricted_paths_in_manifest(repo, head_manifest);
     if !restricted.is_empty() {
         output::blank();
         output::header(&format!("Restricted ({})", restricted.len()));
@@ -746,6 +761,186 @@ mod tests {
         run(&root, false).expect("status should stay lock-free unless reconciliation can apply");
 
         fs::remove_file(oak_dir.join("wdlock")).unwrap();
+    }
+
+    const PAD_DIRS: usize = 16;
+    /// Directories in the fixture's HEAD tree: the root, `a`, `b`, `c`,
+    /// `scripts`, `pad` and its children — the tree reads one flatten costs.
+    const HEAD_TREES: u64 = 6 + PAD_DIRS as u64;
+
+    /// A checkout on `feature` (one commit ahead of `main`, which it has
+    /// merged in once) with a dirty working tree and a non-empty restricted
+    /// set: every status section that could want HEAD's tree has a reason to.
+    fn checkout_ahead_of_main() -> (tempfile::TempDir, oak_core::SqliteRepository) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&root.join(".oak/oak.db")).unwrap();
+
+        let file = |path: &str, content: &str| {
+            let bytes = content.as_bytes().to_vec();
+            let hash = oak_core::hash_bytes(&bytes);
+            repo.store_blob(&oak_core::Blob {
+                hash: hash.clone(),
+                size: bytes.len() as u64,
+                content: bytes,
+            })
+            .unwrap();
+            let on_disk = root.join(path);
+            fs::create_dir_all(on_disk.parent().unwrap()).unwrap();
+            fs::write(on_disk, content).unwrap();
+            oak_core::ManifestEntry {
+                path: path.to_string(),
+                blob_hash: hash,
+                mode: oak_core::FileMode::Regular,
+            }
+        };
+        let commit = |branch: &str, parent: Option<&oak_core::Hash>, merge, entries| {
+            let manifest = repo.put_manifest(entries).unwrap();
+            repo.put_commit(
+                branch.to_string(),
+                parent.cloned(),
+                merge,
+                manifest,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap()
+        };
+
+        // Enough untouched directories that flattening HEAD costs far more
+        // tree reads than diffing the few directories the branch changed.
+        let mut base = vec![file("a/one.txt", "one\n"), file("b/two.txt", "two\n")];
+        for i in 0..PAD_DIRS {
+            base.push(file(&format!("pad/{i:02}/keep.txt"), &format!("{i}\n")));
+        }
+        let fork = commit("main", None, None, base.clone());
+        let mut main_tree = base.clone();
+        main_tree.push(file("b/main-only.txt", "main\n"));
+        let main_head = commit("main", Some(&fork), None, main_tree.clone());
+
+        // Withheld by the server: tracked, recorded as restricted, never on disk.
+        let secret = oak_core::ManifestEntry {
+            path: "scripts/secret.sh".to_string(),
+            blob_hash: oak_core::Hash("5e".repeat(32)),
+            mode: oak_core::FileMode::Regular,
+        };
+        repo.set_metadata(MetadataKey::RestrictedBlobs, secret.blob_hash.as_str())
+            .unwrap();
+        let mut feature_tree = main_tree;
+        feature_tree.push(file("c/three.txt", "three\n"));
+        feature_tree.push(secret);
+        let first = commit("feature", Some(&fork), None, base);
+        let feature_head = commit(
+            "feature",
+            Some(&first),
+            Some(main_head.clone()),
+            feature_tree,
+        );
+
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
+            .unwrap();
+        repo.set_branch_head("main", &main_head).unwrap();
+        repo.store_branch(&oak_core::Branch::new(
+            "feature".to_string(),
+            None,
+            Some("main".to_string()),
+        ))
+        .unwrap();
+        repo.set_branch_head("feature", &feature_head).unwrap();
+        repo.set_current_branch("feature").unwrap();
+
+        fs::write(root.join("a/one.txt"), "edited\n").unwrap();
+        fs::write(root.join("untracked.txt"), "new\n").unwrap();
+        (temp, repo)
+    }
+
+    /// The tree-load budget of the status-shaped read paths, counted on the
+    /// repository handle rather than timed: flattening a snapshot reads every
+    /// directory, so on a large repo each extra flatten costs about as much
+    /// as the whole status (fb-634).
+    ///
+    /// Two counters, because a flatten can be spelled two ways. `flattens`
+    /// counts `walk_tree`/`get_manifest`. `tree_reads` counts every tree
+    /// object fetched, so a flatten driven through a private `get_tree`
+    /// closure is caught too: one flatten of HEAD is `HEAD_TREES` reads, and
+    /// the budget leaves room for the handful of directories a tree-to-tree
+    /// diff touches but not for a second flatten.
+    #[test]
+    fn status_json_loads_the_head_manifest_once() {
+        let (temp, repo) = checkout_ahead_of_main();
+        let ctx = crate::resolve::resolve(temp.path()).unwrap();
+        let cost = |run: &dyn Fn()| {
+            let before = (repo.tree_flatten_count(), repo.tree_read_count());
+            run();
+            (
+                repo.tree_flatten_count() - before.0,
+                repo.tree_read_count() - before.1,
+            )
+        };
+        let assert_one_flatten = |what: &str, (flattens, tree_reads): (u64, u64)| {
+            assert_eq!(flattens, 1, "{what}: must flatten exactly one tree");
+            assert!(
+                (HEAD_TREES - 2..2 * (HEAD_TREES - 2)).contains(&tree_reads),
+                "{what}: {tree_reads} tree reads is not one flatten of a \
+                 ~{HEAD_TREES}-directory tree plus a tree-to-tree diff"
+            );
+        };
+
+        assert_one_flatten(
+            "oak status --json",
+            cost(&|| status_json(&repo, &ctx, false).unwrap()),
+        );
+        assert_one_flatten(
+            "oak status --json --compact",
+            cost(&|| status_json(&repo, &ctx, true).unwrap()),
+        );
+        assert_one_flatten(
+            "oak status",
+            cost(&|| {
+                let scan = crate::commands::commit::scan_status(&repo, temp.path()).unwrap();
+                print_status(
+                    &repo,
+                    &scan.changes,
+                    scan.head,
+                    scan.branch_name,
+                    &scan.head_manifest,
+                )
+                .unwrap();
+            }),
+        );
+        // Fork-point resolution reads commits and probes root trees; it never
+        // flattens a snapshot or reads a tree object.
+        assert_eq!(
+            cost(&|| {
+                let (fork, _, _) =
+                    crate::commands::review::branch_fork_base_root(&repo, "feature", "main")
+                        .unwrap();
+                assert!(fork.is_some());
+            }),
+            (0, 0),
+            "resolving the fork point must not read either branch's tree"
+        );
+        // `oak owners --branch`: the scan's flatten only.
+        assert_one_flatten(
+            "oak owners --branch",
+            cost(&|| {
+                let paths =
+                    crate::commands::access::branch_changed_paths(&repo, temp.path()).unwrap();
+                assert!(paths.contains(&"c/three.txt".to_string()), "{paths:?}");
+            }),
+        );
+        // `oak diff --branch`: the fork base is the only snapshot it diffs.
+        assert_one_flatten(
+            "oak diff --branch",
+            cost(&|| {
+                let source =
+                    crate::commands::diff::branch_worktree_source(&repo, temp.path()).unwrap();
+                assert!(source.fork.is_some());
+            }),
+        );
     }
 
     #[test]
