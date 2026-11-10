@@ -1843,8 +1843,9 @@ pub fn compute_changes(
     repo: &dyn Repository,
     work_tree: &Path,
 ) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
-    let scan = compute_changes_inner(repo, work_tree, true)?;
-    Ok((scan.changes, scan.head, scan.branch_name))
+    let (changes, head, branch_name, _ephemeral_blobs) =
+        compute_changes_inner(repo, work_tree, true)?;
+    Ok((changes, head, branch_name))
 }
 
 /// Compute the same working-tree change set without persisting dirty blobs.
@@ -1855,8 +1856,9 @@ pub(crate) fn compute_changes_for_status(
     repo: &dyn Repository,
     work_tree: &Path,
 ) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
-    let scan = scan_status(repo, work_tree)?;
-    Ok((scan.changes, scan.head, scan.branch_name))
+    let (changes, head, branch_name, _ephemeral_blobs) =
+        compute_changes_for_status_with_ephemeral(repo, work_tree)?;
+    Ok((changes, head, branch_name))
 }
 
 /// Check cleanliness using the read-only status scan. This is for callers that
@@ -2132,33 +2134,28 @@ pub(crate) fn worktree_has_no_unignored_files_without_storing_blobs(
     )
 }
 
-/// Everything one status pass reads: the working-tree change set plus the
-/// HEAD manifest it was diffed against. Status-shaped commands that need
-/// anything else from HEAD's tree (restricted paths, say) take it from
-/// `head_manifest` instead of loading the manifest again — on a large repo
-/// each load is a full tree walk.
-pub(crate) struct StatusScan {
-    pub changes: Vec<FileChange>,
-    pub head: Option<Hash>,
-    pub branch_name: Option<String>,
-    /// Bytes of dirty files the scan hashed in memory but did not persist,
-    /// keyed by blob hash.
-    pub ephemeral_blobs: HashMap<Hash, Vec<u8>>,
-    pub head_manifest: Manifest,
-}
+/// Status changes plus the ephemeral blob cache built while scanning the
+/// working tree: `(changes, head, branch description, hash→bytes for blobs that
+/// were hashed in-memory but not persisted)`.
+type StatusChangesWithBlobs = (
+    Vec<FileChange>,
+    Option<Hash>,
+    Option<String>,
+    HashMap<Hash, Vec<u8>>,
+);
 
-/// The read-only status pass (dirty blobs are hashed, never persisted): one
-/// working-tree scan and one HEAD-manifest load.
-pub(crate) fn scan_status(repo: &dyn Repository, work_tree: &Path) -> Result<StatusScan> {
+pub(crate) fn compute_changes_for_status_with_ephemeral(
+    repo: &dyn Repository,
+    work_tree: &Path,
+) -> Result<StatusChangesWithBlobs> {
     if let Some(overlay) = mount_overlay_for(work_tree)? {
         let changes = overlay.head_manifest.diff(&overlay.result);
-        return Ok(StatusScan {
+        return Ok((
             changes,
-            head: Some(overlay.head),
-            branch_name: Some(overlay.branch),
-            ephemeral_blobs: overlay.blobs,
-            head_manifest: overlay.head_manifest,
-        });
+            Some(overlay.head),
+            Some(overlay.branch),
+            overlay.blobs,
+        ));
     }
     compute_changes_inner(repo, work_tree, false)
 }
@@ -2188,7 +2185,7 @@ fn compute_changes_inner(
     repo: &dyn Repository,
     work_tree: &Path,
     store_misses: bool,
-) -> Result<StatusScan> {
+) -> Result<StatusChangesWithBlobs> {
     // Determine the current head: prefer DB branch, fall back to legacy head.
     // For a branch with no commits of its own, walk parent_branch so status
     // diffs against the parent's manifest rather than an empty one.
@@ -2220,15 +2217,9 @@ fn compute_changes_inner(
             scan_working_dir_inner(work_tree, work_tree, repo, &ignore, policy, None, None)
         },
     );
-    let head_manifest = old_manifest?;
-    let (changes, ephemeral_blobs) = changes_vs_manifest(repo, scan?, &head_manifest)?;
-    Ok(StatusScan {
-        changes,
-        head,
-        branch_name,
-        ephemeral_blobs,
-        head_manifest,
-    })
+    let old_manifest = old_manifest?;
+    let (changes, ephemeral_blobs) = changes_vs_manifest(repo, scan?, &old_manifest)?;
+    Ok((changes, head, branch_name, ephemeral_blobs))
 }
 
 /// Change set plus the ephemeral blob cache built while scanning the working

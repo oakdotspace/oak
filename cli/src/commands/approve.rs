@@ -157,7 +157,7 @@ fn refusal(target: &Target, status: reqwest::StatusCode, body: &[u8]) -> OakErro
         && matches!(message.as_deref(), None | Some("Not found"))
     {
         return OakError::Server(format!(
-            "No approvals for {}/{}: teams aren't on for this repository, or it isn't visible \
+            "No approvals for {}/{}: path rules aren't on for this repository, or it isn't visible \
              to you (HTTP 404)",
             target.owner, target.repo
         ));

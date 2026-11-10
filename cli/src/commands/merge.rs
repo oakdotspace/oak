@@ -4099,13 +4099,13 @@ mod tests {
     #[test]
     fn approvals_412_never_waits_for_ci() {
         let typed = br#"{"error":"remote text","code":"approvals_required","retryable":false,
-            "missing_approvals":[{"path":"apps/web","owner_team":"web","approvers":["@team/web"]},
+            "missing_approvals":[{"path":"apps/web","owner_team":"web","approvers":["@group/web"]},
                                  {"path":"lab","owner_team":"lab","approvers":[]}],
             "hidden_missing_approvals":2}"#;
         let refused = super::super::approve::merge_refusal("feature", typed).unwrap();
         let message = refused.to_string();
         assert!(!message.contains("--force"), "{message}");
-        assert!(message.contains("apps/web/ (@team/web)"), "{message}");
+        assert!(message.contains("apps/web/ (@group/web)"), "{message}");
         assert!(message.contains("only an org admin"), "{message}");
         assert!(
             message.contains("2 boundary(ies) you can't see"),

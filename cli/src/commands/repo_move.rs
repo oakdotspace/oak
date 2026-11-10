@@ -71,7 +71,7 @@ fn parse_into(into: &str) -> Result<(String, String)> {
     Ok((repo.to_string(), path))
 }
 
-/// `oak repo move ORG/REPO --into DEST:PATH --owner-team TEAM`.
+/// `oak repo move ORG/REPO --into DEST:PATH --owner-group GROUP`.
 pub async fn move_repo(
     remote: String,
     source: &str,
@@ -86,10 +86,13 @@ pub async fn move_repo(
         .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
         .ok_or_else(|| OakError::InvalidArgument(format!("expected ORG/REPO, got {source:?}")))?;
     let (dest, path) = parse_into(into)?;
-    let owner_team = owner_team.trim().trim_start_matches("@team/");
+    let owner_team = owner_team
+        .trim()
+        .trim_start_matches("@group/")
+        .trim_start_matches("@team/");
     if owner_team.is_empty() {
         return Err(OakError::InvalidArgument(
-            "--owner-team needs a team slug".to_string(),
+            "--owner-group needs a group name".to_string(),
         ));
     }
     let remote = remote.trim_end_matches('/').to_string();
@@ -115,7 +118,7 @@ pub async fn move_repo(
             | reqwest::StatusCode::CONFLICT
             | reqwest::StatusCode::FORBIDDEN => OakError::InvalidArgument(message(&body, status)),
             reqwest::StatusCode::NOT_FOUND => OakError::InvalidArgument(format!(
-                "{dest} can't take a moved repo: {} (teams may not be on for it)",
+                "{dest} can't take a moved repo: {} (path rules may not be on for it)",
                 message(&body, status)
             )),
             _ => OakError::Server(message(&body, status)),
@@ -180,7 +183,7 @@ fn print_plan(plan: &Value, json_output: bool) -> Result<()> {
     }
     let text = |key: &str| plan.get(key).and_then(Value::as_str).unwrap_or_default();
     output::print_line(&format!(
-        "{} moves to {}, owned by @team/{}",
+        "{} moves to {}, owned by @group/{}",
         text("source"),
         text("path"),
         text("owner_team")

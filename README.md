@@ -211,8 +211,8 @@ Two ways to avoid pulling a whole monorepo:
   is listed but its content is withheld, and commits carry the out-of-cone
   paths forward untouched (narrowing never deletes them). The same
   withhold-content mechanism powers server-side **path permissions** —
-  directory-level access set on the server as ownership boundaries owned by
-  teams (see `oak access`, `oak owners` and `oak team`).
+  directory-level access set on the server as path rules owned by
+  groups (see `oak access`, `oak owners` and `oak group`).
   `OAK_ALLOW_PARTIAL_CLONE=1` is a separate recovery flag that skips, rather
   than errors on, blobs a broken server failed to ship.
 

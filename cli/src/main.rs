@@ -739,12 +739,32 @@ enum Commands {
         json: bool,
     },
 
-    /// An org's teams: lists of people that ownership boundaries name
-    /// (`@team/web`). A member of a sub-team counts as a member of every team
-    /// above it; a team's maintainers run it and every team below it.
-    Team {
+    /// The groups you're in, across your orgs (or in --org). The one this
+    /// checkout works as (`oak group switch`) is marked with `*`.
+    Groups {
+        /// Only this org's groups (default: all of yours).
+        #[arg(long, value_name = "ORG")]
+        org: Option<String>,
+
+        /// Remote server URL (defaults to OAK_REMOTE, then oak.space).
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// An org's groups: who can reach which repos, and who path rules name
+    /// (`@group/web`). Give a group Read or Write on a repo and everyone in
+    /// it gets that. A member of a sub-group counts as a member of every
+    /// group above it; a group's maintainers run it and every group below
+    /// it. Every org has the built-in `public` (anyone) and `members`
+    /// (everyone in the org). `oak team` is the old name.
+    #[command(alias = "team")]
+    Group {
         #[command(subcommand)]
-        action: TeamCommands,
+        action: GroupCommands,
 
         /// The org (default: this checkout's).
         #[arg(long, global = true, value_name = "ORG")]
@@ -2139,7 +2159,7 @@ enum RepoCommands {
 
     /// Move a repo, with its history, into a directory of another repo. The
     /// source is archived and records where it went; the directory gets an
-    /// ownership boundary owned by --owner-team. Org owners and admins only;
+    /// path rule owned by --owner-group. Org owners and admins only;
     /// with the default force policy the start has to come from the web.
     Move {
         /// The repo to move, as ORG/REPO.
@@ -2150,8 +2170,9 @@ enum RepoCommands {
         #[arg(long, value_name = "ORG/REPO:PATH")]
         into: String,
 
-        /// The team that owns the directory afterwards.
-        #[arg(long, value_name = "TEAM")]
+        /// The group that owns the directory afterwards (`--owner-team`
+        /// still works).
+        #[arg(long = "owner-group", alias = "owner-team", value_name = "GROUP")]
         owner_team: String,
 
         /// Show what it would do. Changes nothing.
@@ -3022,15 +3043,16 @@ enum RootCommands {
 
     /// Create a root. With no arguments, makes (or returns) your personal root
     Create {
-        /// Root name; required for team, artifact and line roots
+        /// Root name; required for group, artifact and line roots
         name: Option<String>,
 
-        /// personal, team, artifact or line
+        /// personal, group, artifact or line
         #[arg(long, default_value = "personal")]
         kind: String,
 
-        /// Owning team slug (team, artifact and line roots)
-        #[arg(long, value_name = "SLUG")]
+        /// Owning group (group, artifact and line roots; `--owner-team`
+        /// still works)
+        #[arg(long = "owner-group", alias = "owner-team", value_name = "GROUP")]
         owner_team: Option<String>,
 
         /// direct or sync (default by kind); lines always use branch
@@ -3455,42 +3477,84 @@ enum SparseCommands {
 }
 
 #[derive(Subcommand)]
-enum TeamCommands {
-    /// Every team in the org, as a tree.
+enum GroupCommands {
+    /// Every group in the org, as a tree, with how many people and repos.
     List,
-    /// One team: its parent, maintainers and members.
+    /// One group: its parent, maintainers, members and repos.
     Show {
-        /// Team slug (e.g. `web`).
+        /// Group name (e.g. `web`).
         slug: String,
     },
-    /// Create a team. A top-level team needs an org owner or admin; a
-    /// sub-team needs a maintainer of the team above it.
+    /// Create a group. A top-level group needs an org owner or admin; a
+    /// sub-group needs a maintainer of the group above it.
     Create {
-        /// Team slug (e.g. `web`).
+        /// Group name (e.g. `web`).
         slug: String,
-        /// Make it a sub-team of this team.
-        #[arg(long, value_name = "TEAM")]
+        /// Make it a sub-group of this group.
+        #[arg(long, value_name = "GROUP")]
         parent: Option<String>,
-        /// What the team is for.
+        /// What the group is for.
         #[arg(long)]
         description: Option<String>,
     },
-    /// Add someone to a team (or change whether they maintain it).
+    /// Add someone in the org to a group (or change whether they maintain it).
+    /// `oak group add members USER` adds them to the org itself.
     Add {
-        /// Team slug.
+        /// Group name.
         slug: String,
         /// Username.
         username: String,
-        /// Make them a maintainer: they run this team and its sub-teams.
+        /// Make them a maintainer: they run this group and its sub-groups.
         #[arg(long)]
         maintainer: bool,
     },
-    /// Remove someone from a team.
+    /// Remove someone from a group. `oak group remove members USER` takes them
+    /// out of the org (and every group); anyone may remove themselves.
     Remove {
-        /// Team slug.
+        /// Group name.
         slug: String,
         /// Username.
         username: String,
+    },
+    /// Put someone in a group, adding them to the org first if they aren't
+    /// in it yet (that part takes an org owner or admin).
+    Invite {
+        /// Group name.
+        slug: String,
+        /// Username.
+        username: String,
+        /// Make them a maintainer.
+        #[arg(long)]
+        maintainer: bool,
+    },
+    /// Give a group Read or Write on a repo (org owners and admins).
+    /// `oak group grant public REPO` makes the repo public.
+    Grant {
+        /// Group name.
+        slug: String,
+        /// The repo, as REPO or ORG/REPO.
+        repo: String,
+        /// read or write.
+        #[arg(long, default_value = "read", value_name = "read|write")]
+        role: String,
+    },
+    /// Take a group's access to a repo away. `oak group revoke public REPO`
+    /// makes the repo private.
+    Revoke {
+        /// Group name.
+        slug: String,
+        /// The repo, as REPO or ORG/REPO.
+        repo: String,
+    },
+    /// Make this checkout work as a group: you see and change exactly what
+    /// the group can, until `--clear`. With no name, says which it is.
+    /// Uses a 30-day key whose grant is the group, for this checkout only.
+    Switch {
+        /// Group name. `-` is the same as --clear.
+        slug: Option<String>,
+        /// Go back to your own access.
+        #[arg(long, conflicts_with = "slug")]
+        clear: bool,
     },
 }
 
@@ -3581,7 +3645,8 @@ fn command_outputs_structured(command: &Commands) -> bool {
         Commands::Access { json, .. }
         | Commands::Retention { json, .. }
         | Commands::Owners { json, .. }
-        | Commands::Team { json, .. }
+        | Commands::Group { json, .. }
+        | Commands::Groups { json, .. }
         | Commands::Approve { json, .. } => *json,
         Commands::Ls { json, .. } | Commands::Cat { json, .. } | Commands::Grep { json, .. } => {
             *json
@@ -3707,7 +3772,8 @@ fn command_outputs_json_error_envelope(command: &Commands) -> bool {
         Commands::Access { json: true, .. }
         | Commands::Retention { json: true, .. }
         | Commands::Owners { json: true, .. }
-        | Commands::Team { json: true, .. }
+        | Commands::Group { json: true, .. }
+        | Commands::Groups { json: true, .. }
         | Commands::Approve { json: true, .. }
         | Commands::Ls { json: true, .. }
         | Commands::Cat { json: true, .. }
@@ -5798,13 +5864,29 @@ fn main() {
             ))
         })(),
 
-        Commands::Team {
+        Commands::Groups { org, remote, json } => (|| {
+            let remote = match remote.as_deref() {
+                Some(_) => remote_arg_or_env_or_default(remote.as_deref())?,
+                None => commands::access::RepoTarget::resolve(&cwd, None, None)
+                    .map(|t| t.remote)
+                    .or_else(|_| remote_arg_or_env_or_default(None))?,
+            };
+            rt.block_on(commands::group::mine(remote, org.as_deref(), &cwd, json))
+        })(),
+
+        Commands::Group {
+            action: GroupCommands::Switch { slug, clear },
+            json,
+            ..
+        } => rt.block_on(commands::group::switch(&cwd, slug, clear, json)),
+
+        Commands::Group {
             action,
             org,
             remote,
             json,
         } => (|| {
-            use commands::team::TeamAction;
+            use commands::group::GroupAction;
             let (org, remote) = match org {
                 Some(org) => (org, remote_arg_or_env_or_default(remote.as_deref())?),
                 None => {
@@ -5823,29 +5905,43 @@ fn main() {
                 }
             };
             let action = match action {
-                TeamCommands::List => TeamAction::List,
-                TeamCommands::Show { slug } => TeamAction::Show { slug },
-                TeamCommands::Create {
+                GroupCommands::List => GroupAction::List,
+                GroupCommands::Show { slug } => GroupAction::Show { slug },
+                GroupCommands::Create {
                     slug,
                     parent,
                     description,
-                } => TeamAction::Create {
+                } => GroupAction::Create {
                     slug,
                     parent,
                     description,
                 },
-                TeamCommands::Add {
+                GroupCommands::Add {
                     slug,
                     username,
                     maintainer,
-                } => TeamAction::Add {
+                } => GroupAction::Add {
                     slug,
                     username,
                     maintainer,
                 },
-                TeamCommands::Remove { slug, username } => TeamAction::Remove { slug, username },
+                GroupCommands::Remove { slug, username } => GroupAction::Remove { slug, username },
+                GroupCommands::Invite {
+                    slug,
+                    username,
+                    maintainer,
+                } => GroupAction::Invite {
+                    slug,
+                    username,
+                    maintainer,
+                },
+                GroupCommands::Grant { slug, repo, role } => {
+                    GroupAction::Grant { slug, repo, role }
+                }
+                GroupCommands::Revoke { slug, repo } => GroupAction::Revoke { slug, repo },
+                GroupCommands::Switch { .. } => unreachable!("handled above"),
             };
-            rt.block_on(commands::team::run(remote, &org, action, json))
+            rt.block_on(commands::group::run(remote, &org, action, json))
         })(),
 
         Commands::Ls {
@@ -7358,7 +7454,7 @@ fn print_help() {
         "Show or change whether a repo is public",
     );
     print_sub(
-        "move ORG/REPO --into ORG/REPO:PATH --owner-team T",
+        "move ORG/REPO --into ORG/REPO:PATH --owner-group G",
         "Move a repo, with history, into another repo's directory",
     );
     print_sub(
@@ -7374,7 +7470,7 @@ fn print_help() {
     print_cmd(
         "root",
         "list|show|create|archive|pull|push [ROOT] [--json]",
-        "Separate timelines in this repo (your personal root, team roots)",
+        "Separate timelines in this repo (your personal root, group roots)",
         BLUE,
     );
     print_sub(
@@ -7386,17 +7482,31 @@ fn print_help() {
         "Save me/ as a commit on your root (exit 5: pull first)",
     );
 
-    print_group("Teams & ownership", BLUE);
+    print_group("Groups & access", BLUE);
     print_cmd(
-        "team",
-        "list|show|create|add|remove [--org ORG] [--json]",
-        "An org's teams, which ownership boundaries name",
+        "groups",
+        "[--org ORG] [--json]",
+        "The groups you're in (* marks the one this checkout works as)",
         BLUE,
+    );
+    print_cmd(
+        "group",
+        "list|show|create|add|remove|invite [--org ORG] [--json]",
+        "An org's groups: who's in them (`members` is the org itself)",
+        BLUE,
+    );
+    print_sub(
+        "grant|revoke GROUP REPO [--role read|write]",
+        "Give a group access to a repo (public = make it public)",
+    );
+    print_sub(
+        "switch [GROUP] [--clear]",
+        "Make this checkout work as a group, seeing what it can",
     );
     print_cmd(
         "access",
         "[--repo ORG/REPO] [--json]",
-        "List a repo's ownership boundaries and their owner teams",
+        "List a repo's path rules and the groups that own them",
         BLUE,
     );
     print_cmd(

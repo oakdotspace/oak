@@ -7,12 +7,12 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Create or get a repo](#create-or-get-a-repo): init, clone
 - [Working tree](#working-tree): status, diff, commit, restore, reset, change capture/export
 - [Branches & tasks](#branches--tasks): branch, start, switch, stacked branches, desc, finish, close, split
-- [Review & merge](#review--merge): merge (approvals: [Teams](#approvals))
+- [Review & merge](#review--merge): merge (approvals: [Groups](#approvals))
 - [History & inspection](#history--inspection): log, hash, info, agent state, file/tree/refs inspect
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch, watch, config
 - [Account & repos](#account--repos): login/logout/whoami, repo visibility
-- [Teams and ownership boundaries](#teams-and-ownership-boundaries): access, owners, team, approve, partial checkouts, repo move/adopt
+- [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, approve, partial checkouts, repo move/adopt
 - [Releases and tags](#releases-and-tags): release (alias tag) list, view, create, edit, delete, upload, download, push
 - [Roots](#roots): root list, show, create, archive, pull, push (personal scratch in `me/`)
 - [Sites](#sites): Oak Pages
@@ -641,10 +641,44 @@ The repo defaults to the current checkout's. Setting the current value is a
 no-op (`"changed": false` in JSON). Exit `6` when the repo is not found, the
 caller isn't allowed, or the server is unreachable.
 
-## Teams and ownership boundaries
+## Groups and path rules
 
-A repo's access rules live on the server as **ownership boundaries**: a
-directory, the team that owns it, an approval setting (`required`,
+**Groups** decide who can reach a repo. An org gives a group `read` or
+`write` on a repo, and everyone in the group gets that, along with the agent
+keys made for it. Every org has two built-in groups: `public` (anyone,
+signed in or not; giving it read is what makes a repo public) and `members`
+(everyone in the org: adding someone to it is how they join the org, and
+removing them takes them out). Org owners and admins can always read and
+write everything, and run `members`. Groups nest: a member of a sub-group counts as a member of every
+group above it, and a group's maintainers run it and every group below it.
+
+```bash
+oak groups [--org ORG] --json             # the groups you're in (* = this checkout works as it)
+oak group list --json                     # the org's groups (--org ORG outside a checkout)
+oak group show web --json                 # members, maintainers, repos, parent chain (`ancestors`)
+oak group create design --parent eng      # a sub-group (a maintainer of eng may)
+oak group add web alice [--maintainer]    # someone already in the org
+oak group add members alice               # add someone to the org itself (owners/admins)
+oak group remove members alice            # take them out of the org and every group
+oak group invite web alice                # adds them to the org first (org owners/admins)
+oak group remove web alice
+oak group grant web mono --role write     # org owners/admins; `grant public REPO` makes it public
+oak group revoke web mono                 # `revoke public REPO` makes it private
+oak group switch web                      # this checkout works as @group/web (see below)
+oak group switch --clear                  # back to your own access
+```
+
+`oak group switch NAME` makes a 30-day key whose grant is that group and
+uses it for this checkout only (the old key is kept in `.oak/` and put back
+by `--clear`). You then see and change exactly what the group can; merging
+and approving still take your own credentials. It refuses in a checkout of
+the whole repo when the group can't read all of it: switch in a
+`--path` clone instead. `oak team` is the old name of `oak group` and
+still works; JSON from `oak group` is `schema_version` 2 (`group`/`groups`
+keys).
+
+A repo's **path rules** live on the server as ownership boundaries: a
+directory, the group that owns it, an approval setting (`required`,
 `advisory` or `off`), whether owners may approve their own branch, and who
 may read and write it (`readers`/`writers`; `null` means everyone who can
 read the repo, or the directory). A path belongs to the deepest boundary
@@ -656,23 +690,19 @@ credentials, and a boundary over a directory you can't read isn't listed:
 oak access --json                         # every boundary you can see (--repo OWNER/NAME: no checkout)
 oak owners apps/web/src/app.ts --json     # the deepest boundary covering a path
 oak owners --branch --json                # what the current branch touches, with approval state
-oak team list --json                      # the org's teams (--org ORG outside a checkout)
-oak team show web --json                  # members, maintainers, parent chain (`ancestors`)
-oak team create design --parent eng       # a sub-team (a maintainer of eng may)
-oak team add web alice [--maintainer]     # or change whether someone maintains it
-oak team remove web alice
 ```
 
-Teams nest: a member of a sub-team counts as a member of every team above
-it, and a team's maintainers run it and every team below it. Boundaries are
-edited on the repo's Access settings page or over the API, never in a
-commit.
+Path rules are shown and edited on the folders in the repo's file list on
+the web (a badge on each folder that has one), or over the API, never in a
+commit. Principals are `@group/name`, `@name` for one person, `*` for every
+repo reader and `@public` for anyone; `@team/name` still reads as
+`@group/name`.
 
 ### Impact: what a branch touches
 
 `oak owners --branch --json` is read-only. From the branch's changes
 (committed since the fork point, plus uncommitted work) it reports
-`touched_boundaries` (`path`, `owner_team`, `approval`, `approvers`,
+`touched_boundaries` (`path`, `owner_team` (the owner group), `approval`, `approvers`,
 `changed_files`, `approved`), `approvals_enforced`, `missing_approvals`
 (boundary paths) and `hidden_missing_approvals` (ones you can't see, never
 named). The same `impact` block rides on `oak finish --json`,
@@ -682,13 +712,13 @@ without boundaries.
 ### Approvals
 
 Where a touched boundary's approval is `required`, a merge needs an approval
-from its owner team, from someone who didn't work on the branch (unless the
+from its owner group, from someone who didn't work on the branch (unless the
 boundary allows `self_approve`). `advisory` boundaries show an approval is
 wanted but don't block; `off` ones say nothing. Pushing keeps an approval as
 long as the branch's changes inside that boundary are unchanged.
 
 `oak merge` is refused with exit 1 and code `approvals_required`, carrying
-`missing_approvals` (`path`, `owner_team`, `approvers`). `--wait` doesn't
+`missing_approvals` (`path`, `owner_team` (the owner group), `approvers`). `--wait` doesn't
 wait: nothing but an approval clears it. `oak queue add` refuses the same
 way. Who may force past it is a repo setting (Settings → Access): by default
 an org admin, on the branch page only, so `oak merge --force` doesn't. It can
@@ -744,9 +774,9 @@ signal.
 
 ### Moving a repo into another
 
-`oak repo move acme/web --into acme/mono:apps/web --owner-team web` asks the
+`oak repo move acme/web --into acme/mono:apps/web --owner-group web` asks the
 server to replay `acme/web`'s history into that directory, archive the
-source and give the directory a boundary owned by the team (org owners and
+source and give the directory a path rule owned by the group (org owners and
 admins; with the default force policy the start has to come from the web, and
 `--dry-run` shows the plan). An old checkout of the moved repo can carry its
 work over with `oak repo adopt`: it clones the new location beside it,
@@ -810,7 +840,7 @@ oak release delete v1.2.0 --yes
 
 A root is a separate timeline inside the same repo, with its own head and no
 branches, CI or queue: your personal root `~you` (only you can read it, not
-even org admins), team roots, artifact roots and release lines. It needs the
+even org admins), group roots, artifact roots and release lines. It needs the
 server's repo-scoped `roots` flag. Root commits never show up on `main` or
 its branches.
 
@@ -819,7 +849,7 @@ its branches.
 oak root list [--archived] --json        # roots you can see; `personal` names yours
 oak root show ~ops --json                # kind, owner, write_mode, head, access
 oak root create                          # make (or get) your personal root
-oak root create ops --kind team --owner-team ops
+oak root create ops --kind group --owner-group ops
 oak root archive ~ops --yes              # read-only from now on
 oak root pull [--json]                   # your root into me/ at the checkout root
 oak root pull ~ops [--dir PATH]          # another root (default roots/ops/)

@@ -310,8 +310,8 @@ pub enum OakError {
         op: &'static str,
     },
 
-    #[error("Team '{0}' not found in this organization")]
-    TeamNotFound(String),
+    #[error("Group '{0}' not found in this organization")]
+    GroupNotFound(String),
 
     #[error("{0}")]
     InvalidArgument(String),

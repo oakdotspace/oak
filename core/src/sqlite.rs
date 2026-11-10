@@ -4,7 +4,6 @@ pub mod refs_inspect;
 pub mod tree_inspect;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::hash::hash_bytes;
@@ -256,15 +255,6 @@ const MIGRATION_0011_SERVE_MAPPING_PROOFS: &str =
 /// SQLite-backed repository for local storage
 pub struct SqliteRepository {
     conn: Mutex<Connection>,
-    /// Whole-tree flattens served through this handle
-    /// ([`Repository::walk_tree`], and [`Repository::get_manifest`], which
-    /// goes through it). Each one reads every directory of a tree, so
-    /// commands with a "loads HEAD once" budget assert on it in tests.
-    tree_flattens: AtomicU64,
-    /// Individual tree objects read through this handle
-    /// ([`Repository::get_tree`]) — what any flatten, however it is spelled,
-    /// is made of.
-    tree_reads: AtomicU64,
 }
 
 /// One row per migration. Mirrors the structure on the postgres side. New
@@ -1034,8 +1024,6 @@ impl SqliteRepository {
         }
         Ok(Self {
             conn: Mutex::new(conn),
-            tree_flattens: AtomicU64::new(0),
-            tree_reads: AtomicU64::new(0),
         })
     }
 
@@ -1055,8 +1043,6 @@ impl SqliteRepository {
 
             Ok(SqliteRepository {
                 conn: Mutex::new(conn),
-                tree_flattens: AtomicU64::new(0),
-                tree_reads: AtomicU64::new(0),
             })
         })()
         .map_err(|error| diagnose_open_storage_error(db_path, error))
@@ -1083,8 +1069,6 @@ impl SqliteRepository {
             run_migrations(&conn)?;
             Ok(SqliteRepository {
                 conn: Mutex::new(conn),
-                tree_flattens: AtomicU64::new(0),
-                tree_reads: AtomicU64::new(0),
             })
         })()
         .map_err(|error| diagnose_open_storage_error(db_path, error))
@@ -2694,8 +2678,6 @@ impl SqliteRepository {
         run_migrations(&conn)?;
         Ok(SqliteRepository {
             conn: Mutex::new(conn),
-            tree_flattens: AtomicU64::new(0),
-            tree_reads: AtomicU64::new(0),
         })
     }
 
@@ -3498,17 +3480,7 @@ impl Repository for SqliteRepository {
         Ok(())
     }
 
-    fn walk_tree(&self, root: &Hash) -> Result<Vec<ManifestEntry>> {
-        self.tree_flattens.fetch_add(1, Ordering::Relaxed);
-        let mut fetch = |h: &Hash| -> Result<Tree> {
-            self.get_tree(h)?
-                .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
-        };
-        crate::flatten_tree(root, &mut fetch)
-    }
-
     fn get_tree(&self, hash: &Hash) -> Result<Option<Tree>> {
-        self.tree_reads.fetch_add(1, Ordering::Relaxed);
         if hash == &Tree::empty_hash() {
             return Ok(Some(Tree::empty()));
         }
@@ -4690,24 +4662,6 @@ impl Repository for SqliteRepository {
 // --- Tags as releases (migration 0017) ---
 
 impl SqliteRepository {
-    /// How many whole trees have been flattened through this handle by
-    /// [`Repository::walk_tree`] or [`Repository::get_manifest`]. Test
-    /// instrumentation for load budgets (e.g. `oak status --json` flattens
-    /// HEAD exactly once).
-    #[doc(hidden)]
-    pub fn tree_flatten_count(&self) -> u64 {
-        self.tree_flattens.load(Ordering::Relaxed)
-    }
-
-    /// How many tree objects [`Repository::get_tree`] has been asked for
-    /// through this handle. A flatten that bypasses `walk_tree` (a caller
-    /// driving `flatten_tree` with its own fetch closure) still shows up
-    /// here, one read per directory.
-    #[doc(hidden)]
-    pub fn tree_read_count(&self) -> u64 {
-        self.tree_reads.load(Ordering::Relaxed)
-    }
-
     /// Replace every server-synced tag with `snapshot` in one transaction:
     /// rows missing from the snapshot were deleted on the server. Local-only
     /// tags (`synced = 0`) are kept unless the snapshot names them.

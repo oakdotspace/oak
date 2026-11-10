@@ -66,7 +66,7 @@ async fn approve_sends_the_boundary_and_reports_what_is_left() {
                 {"id": 2, "path": "libs/ui", "owner_team": "design", "approval": "required", "approved": false},
             ],
             "missing_approvals": [
-                {"path": "libs/ui", "owner_team": "design", "approvers": ["@team/design"]},
+                {"path": "libs/ui", "owner_team": "design", "approvers": ["@group/design"]},
             ],
         })))
         .mount(&server)
@@ -85,7 +85,7 @@ async fn approve_sends_the_boundary_and_reports_what_is_left() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("✓ apps/web/"), "{text}");
     assert!(
-        text.contains("still needs libs/ui/ (@team/design)"),
+        text.contains("still needs libs/ui/ (@group/design)"),
         "{text}"
     );
 }

@@ -60,16 +60,19 @@ oak release list|view NAME [--offline] --json # tags/releases; pull syncs metada
 oak release download v1.2.0 [ASSET...] -d DIR --json # fetch assets on demand, verified by content hash
 oak auth status --json             # credential source (never the secret), identity, admin reachability
 oak mcp [--allow-write]             # MCP server over stdio: read-only tools; the flag adds commit, desc, push. Never merges or closes
-oak access --json                   # ownership boundaries (server-side): dir, owner team, approval, readers/writers
+oak access --json                   # path rules (server-side): dir, owner group, approval, readers/writers
 oak retention set build/out --keep 3 # keep only the newest 3 versions of files there (list|set|remove, --json)
 oak owners PATH --json              # the deepest boundary covering a path
 oak owners --branch --json          # boundaries the branch touches + approval state (also on finish/merge --json)
-oak team list|show|create|add|remove --json # the org's teams (nested: sub-team members count for the parent)
+oak groups --json                   # the groups you're in (* = the one this checkout works as)
+oak group list|show|create|add|remove|invite --json # the org's groups (nested: sub-group members count for the parent)
+oak group grant web mono --role write # give a group access to a repo (`grant public REPO` makes it public)
+oak group switch web | --clear      # make this checkout work as a group, or go back to your own access
 oak clone acme/mono --path apps/web --path libs/ui # only those directories (a view where the server has boundaries)
 oak ls|cat|grep --remote ... --json # peek at paths outside your checkout (read-only, permission-filtered)
 oak mount acme/mono --path apps/web --path libs/ui ./task # one partial mount holding both directories
 oak sparse show|add|remove [PATH] --json # show or widen/narrow a partial checkout (a view refuses with local work)
-oak repo move acme/web --into acme/mono:apps/web --owner-team web # move a repo, with history, into a directory
+oak repo move acme/web --into acme/mono:apps/web --owner-group web # move a repo, with history, into a directory
 oak switch                         # pick a branch interactively
 oak switch my-feature              # switch to an existing branch (fetched from the remote when not local)
 oak merge                          # merge the current branch into main (CI-gated server-side)

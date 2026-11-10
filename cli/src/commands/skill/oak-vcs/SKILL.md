@@ -249,12 +249,15 @@ keep working on the branch. A preflight refusal changes nothing and restarts it.
 **Do not `oak merge` your own branch unless the user explicitly asked you to
 land it.** Pushing makes work reviewable; merging changes main.
 
-## Teams, ownership boundaries and partial checkouts
+## Groups, path rules and partial checkouts
 
-A repo can have **ownership boundaries**, set on the server, not in the
-tree: a directory, the team that owns it (`@team/web`), whether a change
-there needs that team's approval (`required`, `advisory` or `off`), and who
-may read and write it. You see everything you can read; directories you
+Who can reach a repo is set by **groups**: an org gives a group Read or
+Write on a repo, and everyone in it (and the agent keys made for it) gets
+that. `oak groups` lists the groups you're in. A repo can also have **path
+rules** (ownership boundaries), set on the server, not in the tree: a
+directory, the group that owns it (`@group/web`), whether a change there
+needs that group's approval (`required`, `advisory` or `off`), and who may
+read and write it. You see everything you can read; directories you
 can't read are simply absent. Recipe:
 
 1. `oak access --json` lists the boundaries; `oak owners PATH --json` names
@@ -266,11 +269,11 @@ can't read are simply absent. Recipe:
 3. If you hit `path_outside_view`, run its `recommended_next_commands`
    (`oak sparse add DIR`). Don't work around it by recreating files.
 4. Before finishing, run `oak owners --branch --json` and name the owner
-   teams whose approval is needed in the branch description and your final
+   groups whose approval is needed in the branch description and your final
    report.
 5. Finish as usual. Never try to approve your own branch.
 
-Details: [references/commands.md](references/commands.md#teams-and-ownership-boundaries).
+Details: [references/commands.md](references/commands.md#groups-and-path-rules).
 
 ## Rules for agents
 

@@ -1,14 +1,14 @@
 //! `oak access` and `oak owners`: a repo's ownership boundaries.
 //!
 //! Boundaries live on the server (`/api/:owner/:name/boundaries`): a directory,
-//! the team that owns it, whether a change there needs that team's approval
+//! the group that owns it, whether a change there needs that group's approval
 //! (`required`, `advisory` or `off`), and who may read and write it. Nothing
 //! about them is in the repo, so these commands always ask the server, with
 //! the caller's own credentials: a boundary over a directory the caller can't
 //! read isn't listed.
 //!
 //! `oak owners --branch` is the impact block: the boundaries the current
-//! branch touches, with their owner team, approval setting and state. The same
+//! branch touches, with their owner group, approval setting and state. The same
 //! block rides on `oak finish --json`, `oak merge --json` and mount finish.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,6 +131,17 @@ impl RepoTarget {
         })
     }
 
+    /// `owner/repo` on `remote`, asking with `token` instead of the stored
+    /// credentials (`oak group switch` checks a group's key with it).
+    pub fn for_spec_with_token(remote: &str, owner: &str, repo: &str, token: &str) -> Self {
+        Self {
+            remote: remote.trim_end_matches('/').to_string(),
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            token: Some(token.to_string()),
+        }
+    }
+
     pub fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
     }
@@ -174,7 +185,7 @@ fn server_error(target: &RepoTarget, status: reqwest::StatusCode, body: &[u8]) -
     }
     if status == reqwest::StatusCode::NOT_FOUND {
         return OakError::Server(format!(
-            "{} has no ownership boundaries you can see: teams aren't on for it, or it isn't \
+            "{} has no ownership boundaries you can see: path rules aren't on for it, or it isn't \
              visible to you (HTTP 404)",
             target.slug()
         ));
@@ -187,7 +198,7 @@ fn server_error(target: &RepoTarget, status: reqwest::StatusCode, body: &[u8]) -
 }
 
 /// Every boundary the caller can see. `Ok(None)` when the server has none to
-/// offer (teams off for the repo, or an older server).
+/// offer (path rules off for the repo, or an older server).
 pub async fn fetch_boundaries(
     target: &RepoTarget,
     timeout: Duration,
@@ -215,8 +226,29 @@ pub async fn fetch_boundaries(
     Ok(Some(list.boundaries))
 }
 
+/// How many directories the caller can't read (`hidden_directories` on
+/// `GET …/boundaries`). `None` when the repo has no path rules to offer.
+pub async fn hidden_directories(target: &RepoTarget) -> Result<Option<u64>> {
+    let response = target
+        .get(target.url("boundaries"), REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| OakError::Http(format!("reading boundaries: {e}")))?;
+    let status = response.status();
+    let body = bounded_body(response).await?;
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(server_error(target, status, &body));
+    }
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| OakError::Server("invalid boundaries response".to_string()))?;
+    Ok(Some(value["hidden_directories"].as_u64().unwrap_or(0)))
+}
+
 /// Does the server serve partial (view) checkouts of this repo? It does
-/// whenever it has boundaries for it: both come with teams.
+/// whenever it has boundaries for it: both come with path rules.
 pub async fn serves_views(target: &RepoTarget) -> bool {
     matches!(
         fetch_boundaries(target, crate::http::read_only_probe_timeout()).await,
@@ -293,7 +325,7 @@ pub async fn access(target: RepoTarget, json: bool) -> Result<()> {
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
     for b in &sorted {
         output::print_line(&format!(
-            "{:<32} @team/{}  approval: {}{}",
+            "{:<32} @group/{}  approval: {}{}",
             display_path(&b.path),
             b.owner_team,
             b.approval,
@@ -339,7 +371,7 @@ pub async fn owners(target: RepoTarget, path: &str, json: bool) -> Result<()> {
     }
     match boundary {
         Some(b) => output::print_line(&format!(
-            "{} is in {}, owned by @team/{} (approval: {})",
+            "{} is in {}, owned by @group/{} (approval: {})",
             display_path(&path).trim_end_matches('/'),
             display_path(&b.path),
             b.owner_team,
@@ -588,7 +620,7 @@ pub async fn branch_impact(cwd: &Path, json: bool) -> Result<()> {
             (_, None) => String::new(),
         };
         output::print_line(&format!(
-            "touches {:<28} {} file(s)  @team/{} ({}){state}",
+            "touches {:<28} {} file(s)  @group/{} ({}){state}",
             display_path(&t.path),
             t.changed_files,
             t.owner_team,
@@ -620,7 +652,7 @@ mod tests {
             self_approve: false,
             readers: None,
             writers: None,
-            approvers: vec![format!("@team/{team}")],
+            approvers: vec![format!("@group/{team}")],
             can_edit: false,
         }
     }

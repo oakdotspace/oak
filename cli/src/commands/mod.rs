@@ -424,6 +424,7 @@ pub mod init;
 pub mod integrity;
 // Shared key bindings for the full-screen viewers (`oak log`, `oak diff`).
 pub mod approve;
+pub mod group;
 pub mod keys;
 pub mod known_loss;
 pub mod log;
@@ -463,7 +464,6 @@ pub mod start;
 pub mod status;
 pub mod switch;
 pub mod sync;
-pub mod team;
 pub mod tree;
 pub mod triage;
 pub mod update_channel;

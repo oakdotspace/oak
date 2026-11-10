@@ -16,7 +16,7 @@ fn boundary(id: i64, dir: &str, team: &str, approval: &str) -> serde_json::Value
         "self_approve": false,
         "readers": null,
         "writers": null,
-        "approvers": [format!("@team/{team}")],
+        "approvers": [format!("@group/{team}")],
         "can_edit": false,
     })
 }
@@ -163,7 +163,7 @@ async fn access_lists_the_boundaries_and_owners_picks_the_deepest() {
     .await;
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("@team/admin"), "{text}");
+    assert!(text.contains("@group/admin"), "{text}");
 
     // A repo without teams: a clear error, not an empty list.
     let out = oak(args(&[
@@ -178,11 +178,13 @@ async fn access_lists_the_boundaries_and_owners_picks_the_deepest() {
     assert!(!out.status.success());
     let err =
         String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("teams aren't on"), "{err}");
+    assert!(err.contains("path rules aren't on"), "{err}");
 }
 
+/// `oak team` is `oak group`'s old name, and against a server from before
+/// groups (only `/teams`) every subcommand falls back to the old routes.
 #[tokio::test]
-async fn team_commands_read_and_change_the_org_teams() {
+async fn group_commands_work_against_a_server_from_before_groups() {
     let server = server().await;
     let uri = server.uri();
 
@@ -191,30 +193,33 @@ async fn team_commands_read_and_change_the_org_teams() {
     ]))
     .await;
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(json_of(&out)["teams"].as_array().unwrap().len(), 3);
+    let body = json_of(&out);
+    assert_eq!(body["schema_version"], 2);
+    assert_eq!(body["groups"].as_array().unwrap().len(), 3);
 
-    let out = oak(args(&["team", "list", "--org", "acme", "--remote", &uri])).await;
+    let out = oak(args(&["group", "list", "--org", "acme", "--remote", &uri])).await;
     let text = String::from_utf8_lossy(&out.stdout);
-    let eng = text.find("@team/eng").unwrap();
-    let web = text.find("  @team/web").unwrap();
-    let frontend = text.find("    @team/frontend").unwrap();
+    let eng = text.find("@group/eng").unwrap();
+    let web = text.find("  @group/web").unwrap();
+    let frontend = text.find("    @group/frontend").unwrap();
     assert!(eng < web && web < frontend, "a tree: {text}");
 
     let out = oak(args(&[
-        "team", "show", "frontend", "--org", "acme", "--remote", &uri, "--json",
+        "group", "show", "frontend", "--org", "acme", "--remote", &uri, "--json",
     ]))
     .await;
     assert!(out.status.success(), "{out:?}");
     let body = json_of(&out);
-    assert_eq!(body["team"]["slug"], "frontend");
+    assert_eq!(body["group"]["slug"], "frontend");
+    assert_eq!(body["group"]["kind"], "custom");
     assert_eq!(body["ancestors"], serde_json::json!(["web", "eng"]));
 
     let out = oak(args(&[
-        "team", "create", "design", "--parent", "eng", "--org", "acme", "--remote", &uri, "--json",
+        "group", "create", "design", "--parent", "eng", "--org", "acme", "--remote", &uri, "--json",
     ]))
     .await;
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(json_of(&out)["team"]["parent"], "eng");
+    assert_eq!(json_of(&out)["group"]["parent"], "eng");
 
     let out = oak(args(&[
         "team",
@@ -231,17 +236,100 @@ async fn team_commands_read_and_change_the_org_teams() {
     .await;
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
-        json_of(&out)["team"]["maintainers"],
+        json_of(&out)["group"]["maintainers"],
         serde_json::json!(["bob", "dave"])
     );
 
     let out = oak(args(&[
-        "team", "remove", "web", "zed", "--org", "acme", "--remote", &uri,
+        "group", "remove", "web", "zed", "--org", "acme", "--remote", &uri,
     ]))
     .await;
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("isn't a member"), "{err}");
+}
+
+#[tokio::test]
+async fn group_grant_invite_and_my_groups() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/orgs/acme/groups/web/repos/mono"))
+        .and(body_partial_json(serde_json::json!({"role": "writer"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "repo": "mono", "is_public": false,
+            "grants": [{"group": "web", "kind": "custom", "role": "writer"}],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/orgs/acme/groups/web/invite"))
+        .and(body_partial_json(serde_json::json!({"username": "erin"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "group": {"slug": "web", "kind": "custom", "members": ["erin"]},
+            "username": "erin", "joined_org": true,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/user/groups"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "username": "erin",
+            "groups": [
+                {"org": "acme", "slug": "members", "kind": "members", "description": "", "maintainer": false},
+                {"org": "acme", "slug": "web", "kind": "custom", "description": "", "maintainer": true},
+                {"org": "other", "slug": "ops", "kind": "custom", "description": "", "maintainer": false},
+            ],
+        })))
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+
+    let out = oak(args(&[
+        "group",
+        "grant",
+        "web",
+        "acme/mono",
+        "--role",
+        "write",
+        "--org",
+        "acme",
+        "--remote",
+        &uri,
+        "--json",
+    ]))
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(json_of(&out)["grants"][0]["role"], "writer");
+    let out = oak(args(&[
+        "group",
+        "grant",
+        "web",
+        "other/mono",
+        "--org",
+        "acme",
+        "--remote",
+        &uri,
+    ]))
+    .await;
+    assert!(!out.status.success(), "a repo of another org");
+
+    let out = oak(args(&[
+        "group", "invite", "web", "erin", "--org", "acme", "--remote", &uri,
+    ]))
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("joined acme")
+            || String::from_utf8_lossy(&out.stdout).contains("joined acme")
+    );
+
+    let out = oak(args(&["groups", "--remote", &uri, "--json"])).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(json_of(&out)["groups"].as_array().unwrap().len(), 3);
+    let out = oak(args(&["groups", "--org", "acme", "--remote", &uri])).await;
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("@group/web  (maintainer)"), "{text}");
+    assert!(!text.contains("@group/ops"), "{text}");
 }
 
 /// `oak mount ORG/REPO --path DIR`: a view of those directories on a server

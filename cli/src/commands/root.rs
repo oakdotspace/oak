@@ -1,5 +1,5 @@
 //! `oak root`: roots, the separate timelines inside one repo (personal
-//! scratch space, team roots, artifact roots and release lines).
+//! scratch space, group roots, artifact roots and release lines).
 //!
 //! - `list | show | create | archive` wrap `/api/{owner}/{repo}/roots`.
 //!   `--json` prints the server's document unchanged.
@@ -133,7 +133,7 @@ impl OwnerWire {
     fn label(&self) -> String {
         match self.kind.as_str() {
             "user" => format!("@{}", self.username.as_deref().unwrap_or("?")),
-            _ => format!("@team/{}", self.slug.as_deref().unwrap_or("?")),
+            _ => format!("@group/{}", self.slug.as_deref().unwrap_or("?")),
         }
     }
 }
