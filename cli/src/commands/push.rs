@@ -771,7 +771,7 @@ struct PlannedObjects {
     server_has_blobs: std::collections::HashSet<Hash>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct PlannedBlob {
     hash: Hash,
     size: u64,
@@ -1001,6 +1001,11 @@ fn select_staged_protocol(totals: PushOperationTotals) -> Result<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PushTransport {
     LegacyOrdinary,
+    /// The server's staged workers are not ready, but it advertises
+    /// `headless_preload_v1` and only the remote-missing blob totals exceed
+    /// one ordinary request: preload those blobs in bounded headless
+    /// requests, then publish through the unchanged ordinary path.
+    OrdinaryBlobPreload,
     PhaseOneOrdinaryBootstrap,
     StagedReady,
     StagedWindowReady,
@@ -1025,6 +1030,71 @@ struct NegotiatedServerPushCapability {
 struct FirstPublicationState {
     repo_needs_creation: bool,
     phase_one_ordinary_allowed: bool,
+    /// Why this operation may never be a blob preload followed by one
+    /// publication, whatever the server offers. Part of the decision so
+    /// push and `push --plan` cannot disagree.
+    blob_preload_excluded: Option<&'static str>,
+}
+
+/// `main` is bootstrapped only into a repository without one, as one
+/// self-contained first publication: never as a preload-then-publish. Push
+/// and `push --plan` both feed this into the shared transport decision.
+const MAIN_BOOTSTRAP_PRELOAD_EXCLUSION: &str =
+    "the first publication of `main` is not self-contained";
+
+/// The selected transport plus what it was selected from, so the caller can
+/// execute a blob preload or report exactly why publication is impossible.
+struct PushTransportDecision {
+    transport: PushTransport,
+    /// Operation totals counting only blobs the server reported missing.
+    totals: PushOperationTotals,
+    /// `None` when the push fits one ordinary request and no probe was sent.
+    capability: Option<ServerPushCapability>,
+    /// Bounded headless requests for [`PushTransport::OrdinaryBlobPreload`].
+    preload_batches: Vec<Vec<PlannedBlob>>,
+    /// Why a blob preload was not selected although the server offers it.
+    preload_refusal: Option<String>,
+}
+
+impl PushTransportDecision {
+    fn ordinary(totals: PushOperationTotals) -> Self {
+        Self {
+            transport: PushTransport::LegacyOrdinary,
+            totals,
+            capability: None,
+            preload_batches: Vec::new(),
+            preload_refusal: None,
+        }
+    }
+
+    /// Stable label for `oak push --plan --json`.
+    fn label(&self) -> &'static str {
+        match self.transport {
+            PushTransport::LegacyOrdinary => "ordinary",
+            PushTransport::OrdinaryBlobPreload => "ordinary_blob_preload",
+            PushTransport::PhaseOneOrdinaryBootstrap => "phase_one_bootstrap",
+            PushTransport::StagedReady => "staged_v1",
+            PushTransport::StagedWindowReady => "staged_window_v1",
+            PushTransport::StagedRequiredUnavailable => "unavailable",
+        }
+    }
+
+    fn unavailable_error(&self) -> OakError {
+        staged_required_unavailable_error(
+            self.totals,
+            self.capability,
+            self.preload_refusal.as_deref(),
+        )
+    }
+}
+
+/// The totals that remain once every remote-missing blob has been preloaded:
+/// what the final ordinary publication request itself must fit.
+fn totals_without_blobs(mut totals: PushOperationTotals) -> PushOperationTotals {
+    totals.blobs = 0;
+    totals.chunk_refs = 0;
+    totals.declared_blob_bytes = 0;
+    totals
 }
 
 async fn select_push_transport(
@@ -1033,9 +1103,10 @@ async fn select_push_transport(
     api_key: Option<&str>,
     totals: PushOperationTotals,
     allow_phase_one_ordinary_bootstrap: bool,
-) -> Result<PushTransport> {
+    allow_ordinary_blob_preload: bool,
+) -> Result<(PushTransport, Option<ServerPushCapability>)> {
     if !staged_protocol_required(totals) {
-        return Ok(PushTransport::LegacyOrdinary);
+        return Ok((PushTransport::LegacyOrdinary, None));
     }
     // Refuse even the expanded cumulative budget before any staging. Only
     // an explicit complete capability set may lift the legacy operation caps.
@@ -1048,18 +1119,29 @@ async fn select_push_transport(
     if !capability.window_budget {
         validate_push_operation_caps(totals)?;
     }
-    match capability.transport {
+    let transport = match capability.transport {
         ServerPushCapability::StagedReady if capability.window_budget => {
-            Ok(PushTransport::StagedWindowReady)
+            PushTransport::StagedWindowReady
         }
-        ServerPushCapability::StagedReady => Ok(PushTransport::StagedReady),
+        ServerPushCapability::StagedReady => PushTransport::StagedReady,
         ServerPushCapability::PhaseOneOrdinaryBootstrap if allow_phase_one_ordinary_bootstrap => {
-            Ok(PushTransport::PhaseOneOrdinaryBootstrap)
+            PushTransport::PhaseOneOrdinaryBootstrap
+        }
+        // Blobs are immutable, content-addressed and referenced by no head
+        // until a commit names them, so uploading them ahead of the single
+        // ordinary publication changes nothing a reader can observe. Commit
+        // count is different: it bounds the publication request itself.
+        ServerPushCapability::PhaseOneOrdinaryBootstrap
+            if allow_ordinary_blob_preload
+                && !staged_protocol_required(totals_without_blobs(totals)) =>
+        {
+            PushTransport::OrdinaryBlobPreload
         }
         ServerPushCapability::Legacy | ServerPushCapability::PhaseOneOrdinaryBootstrap => {
-            Ok(PushTransport::StagedRequiredUnavailable)
+            PushTransport::StagedRequiredUnavailable
         }
-    }
+    };
+    Ok((transport, Some(capability.transport)))
 }
 
 async fn select_push_transport_for_plan(
@@ -1070,9 +1152,9 @@ async fn select_push_transport_for_plan(
     totals: PushOperationTotals,
     objects: &PlannedObjects,
     first_publication: FirstPublicationState,
-) -> Result<PushTransport> {
+) -> Result<PushTransportDecision> {
     if !staged_protocol_required(totals) {
-        return Ok(PushTransport::LegacyOrdinary);
+        return Ok(PushTransportDecision::ordinary(totals));
     }
     let missing = if first_publication.repo_needs_creation {
         objects.blobs.iter().map(|blob| blob.hash.clone()).collect()
@@ -1086,21 +1168,183 @@ async fn select_push_transport_for_plan(
         remote_missing_staged_blobs(client, remote, endpoint_path, api_key, &unproven, false)
             .await?
     };
-    select_push_transport(
+    select_push_transport_for_missing(
         client,
         remote,
         api_key,
-        totals_for_remote_missing_blobs(totals, objects, &missing),
-        first_publication.phase_one_ordinary_allowed,
+        totals,
+        objects,
+        &missing,
+        first_publication,
     )
     .await
 }
 
-fn staged_required_unavailable_error() -> OakError {
-    OakError::InvalidArgument(
-        "this push exceeds the safe ordinary publication envelope and requires staged_v1, but the server has not advertised the complete staged capability set; retry after the server rollout is ready or split the history/content into smaller pushes; no remote state was mutated"
-            .to_string(),
+/// [`select_push_transport_for_plan`] for a caller that already asked the
+/// server which outgoing blobs it is missing.
+async fn select_push_transport_for_missing(
+    client: &reqwest::Client,
+    remote: &str,
+    api_key: Option<&str>,
+    totals: PushOperationTotals,
+    objects: &PlannedObjects,
+    missing: &std::collections::HashSet<Hash>,
+    first_publication: FirstPublicationState,
+) -> Result<PushTransportDecision> {
+    let totals = totals_for_remote_missing_blobs(totals, objects, missing);
+    // A preload sends blobs to a repository that already exists; creating
+    // one stays behind the first-publication paths.
+    let (mut transport, capability) = select_push_transport(
+        client,
+        remote,
+        api_key,
+        totals,
+        first_publication.phase_one_ordinary_allowed,
+        !first_publication.repo_needs_creation && first_publication.blob_preload_excluded.is_none(),
     )
+    .await?;
+    let mut preload_batches = Vec::new();
+    let mut preload_refusal = first_publication
+        .blob_preload_excluded
+        .filter(|_| {
+            transport == PushTransport::StagedRequiredUnavailable
+                && capability == Some(ServerPushCapability::PhaseOneOrdinaryBootstrap)
+                && !staged_protocol_required(totals_without_blobs(totals))
+        })
+        .map(str::to_string);
+    if transport == PushTransport::OrdinaryBlobPreload {
+        let blobs: Vec<PlannedBlob> = objects
+            .blobs
+            .iter()
+            .filter(|blob| missing.contains(&blob.hash))
+            .cloned()
+            .collect();
+        match split_ordinary_preload_batches(blobs) {
+            Ok(batches) => preload_batches = batches,
+            Err(reason) => {
+                transport = PushTransport::StagedRequiredUnavailable;
+                preload_refusal = Some(reason);
+            }
+        }
+    }
+    Ok(PushTransportDecision {
+        transport,
+        totals,
+        capability,
+        preload_batches,
+        preload_refusal,
+    })
+}
+
+/// Split remote-missing blobs into headless preload requests that each stay
+/// inside the ordinary publication envelope: at most 128 blobs, 64 MiB of
+/// declared content and 10,000 chunk references. A single blob larger than
+/// 64 MiB travels alone; its bytes go through the chunk endpoints and the
+/// request carries only its chunk references, exactly as an ordinary push of
+/// one large file does.
+fn split_ordinary_preload_batches(
+    blobs: Vec<PlannedBlob>,
+) -> std::result::Result<Vec<Vec<PlannedBlob>>, String> {
+    let max_blobs = oak_core::protocol::MAPPING_PROOF_MAX_BLOBS;
+    let max_chunk_refs = oak_core::protocol::MAPPING_PROOF_PAGE_CHUNK_REFS;
+    let mut batches = Vec::new();
+    let mut current: Vec<PlannedBlob> = Vec::new();
+    let mut current_bytes = 0u64;
+    let mut current_chunk_refs = 0usize;
+    for blob in blobs {
+        if blob.chunk_refs > max_chunk_refs {
+            return Err(format!(
+                "blob {} alone carries {} chunk references > {max_chunk_refs}",
+                blob.hash, blob.chunk_refs
+            ));
+        }
+        if !current.is_empty()
+            && (current.len() == max_blobs
+                || current_bytes.saturating_add(blob.size) > STAGED_CLIENT_BLOB_BATCH_BYTES
+                || current_chunk_refs.saturating_add(blob.chunk_refs) > max_chunk_refs)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+            current_chunk_refs = 0;
+        }
+        current_bytes = current_bytes.saturating_add(blob.size);
+        current_chunk_refs = current_chunk_refs.saturating_add(blob.chunk_refs);
+        current.push(blob);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    Ok(batches)
+}
+
+/// Each measured total that exceeds the ordinary publication envelope, as
+/// `"<measured> > <limit>"`.
+fn ordinary_envelope_excess(totals: PushOperationTotals) -> Vec<String> {
+    let mut excess = Vec::new();
+    if totals.commits > oak_core::protocol::STAGED_ENVELOPE_MAX_COMMITS {
+        excess.push(format!(
+            "{} outgoing commits > {}",
+            totals.commits,
+            oak_core::protocol::STAGED_ENVELOPE_MAX_COMMITS
+        ));
+    }
+    if totals.blobs > oak_core::protocol::MAPPING_PROOF_MAX_BLOBS {
+        excess.push(format!(
+            "{} new blobs > {}",
+            totals.blobs,
+            oak_core::protocol::MAPPING_PROOF_MAX_BLOBS
+        ));
+    }
+    if totals.declared_blob_bytes > STAGED_CLIENT_BLOB_BATCH_BYTES {
+        excess.push(format!(
+            "{} new blob bytes > {} (64 MiB)",
+            totals.declared_blob_bytes, STAGED_CLIENT_BLOB_BATCH_BYTES
+        ));
+    }
+    if totals.chunk_refs > oak_core::protocol::MAPPING_PROOF_PAGE_CHUNK_REFS {
+        excess.push(format!(
+            "{} new chunk references > {}",
+            totals.chunk_refs,
+            oak_core::protocol::MAPPING_PROOF_PAGE_CHUNK_REFS
+        ));
+    }
+    excess
+}
+
+/// The deterministic refusal for a push that needs `staged_v1` on a server
+/// that has not activated it and offers no bridge for this operation. It is a
+/// server-capability outcome (exit 6, `push_capability_unavailable`), never a
+/// usage error, and it is returned before the first mutating request.
+fn staged_required_unavailable_error(
+    totals: PushOperationTotals,
+    capability: Option<ServerPushCapability>,
+    preload_refusal: Option<&str>,
+) -> OakError {
+    let excess = ordinary_envelope_excess(totals);
+    let measured = if excess.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", excess.join("; "))
+    };
+    let blob_only = !staged_protocol_required(totals_without_blobs(totals));
+    let bridge = match (capability, preload_refusal) {
+        (_, Some(reason)) => format!(
+            ", and its headless blob preload (ordinary_bootstrap_protocol=headless_preload_v1) cannot carry this content: {reason}"
+        ),
+        (Some(ServerPushCapability::PhaseOneOrdinaryBootstrap), None) if blob_only => {
+            ", and its headless blob preload (ordinary_bootstrap_protocol=headless_preload_v1) needs a remote repository that already exists".to_string()
+        }
+        (Some(ServerPushCapability::PhaseOneOrdinaryBootstrap), None) => {
+            ", and its headless blob preload (ordinary_bootstrap_protocol=headless_preload_v1) lifts only the new-blob count and byte limits".to_string()
+        }
+        _ => ", and it does not advertise ordinary_bootstrap_protocol=headless_preload_v1, so new blobs cannot be preloaded ahead of one ordinary publication".to_string(),
+    };
+    OakError::PushCapabilityUnavailable {
+        message: format!(
+            "this push exceeds the safe ordinary publication envelope{measured} and requires staged_v1, but the server has not advertised the complete staged capability set{bridge}; the commits stay safe locally and publish unchanged once the server activates staged_v1; no remote state was mutated"
+        ),
+        recommended_next_commands: vec!["oak push --plan --json".to_string()],
+    }
 }
 
 fn outgoing_operation_is_self_contained(commits: &[oak_core::Commit]) -> bool {
@@ -3241,6 +3485,240 @@ async fn publish_phase_one_ordinary_bootstrap(
     Ok(())
 }
 
+/// Upload prepared chunks in bounded pages, re-reading and re-verifying
+/// stored chunks only when their page is processed.
+async fn upload_prepared_chunk_pages(
+    client: &reqwest::Client,
+    repo: &SqliteRepository,
+    remote: &str,
+    endpoint_path: &str,
+    api_key: Option<&str>,
+    all_chunk_data: Vec<PreparedChunk>,
+    chunk_retry_state: &Arc<ChunkBusyRetryState>,
+) -> Result<()> {
+    const CHUNK_CHECK_PAGE: usize = 32;
+    let mut pending_chunks = all_chunk_data.into_iter();
+    loop {
+        let mut unique_chunks: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::new();
+        while unique_chunks.len() < CHUNK_CHECK_PAGE {
+            let Some(source) = pending_chunks.next() else {
+                break;
+            };
+            let (chunk_ref, data) = match source {
+                PreparedChunk::Buffered(chunk_ref, data) => (chunk_ref, data),
+                PreparedChunk::Stored(chunk_ref) => {
+                    let hash = Hash::from_hex(&chunk_ref.hash)?;
+                    let data = repo.get_chunk(&hash)?.ok_or_else(|| {
+                        OakError::InvalidArgument(format!(
+                            "push admission phase lost staged chunk {hash}; no branch state was mutated"
+                        ))
+                    })?;
+                    if data.len() != chunk_ref.size as usize || hash_bytes(&data) != hash {
+                        return Err(OakError::InvalidArgument(format!(
+                            "push admission phase rejected staged chunk {hash}; no branch state was mutated"
+                        )));
+                    }
+                    (chunk_ref, data)
+                }
+            };
+            unique_chunks.entry(chunk_ref.hash).or_insert(data);
+        }
+        if unique_chunks.is_empty() {
+            break;
+        }
+
+        upload_chunk_page(
+            client,
+            remote,
+            endpoint_path,
+            api_key,
+            unique_chunks,
+            chunk_retry_state,
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// A deterministic server refusal of one preload request; the caller adds
+/// what was and was not changed.
+fn preload_refused(detail: String) -> OakError {
+    OakError::PushCapabilityUnavailable {
+        message: detail,
+        recommended_next_commands: Vec::new(),
+    }
+}
+
+/// Upload remote-missing blobs to an existing repository ahead of one
+/// ordinary publication (`ordinary_bootstrap_protocol: headless_preload_v1`).
+///
+/// Every request is an ordinary `/push` with no commits, no trees and no
+/// branch metadata, so the server stores verified content-addressed blobs
+/// and nothing else: no branch row, description, head, publication event or
+/// webhook. The requests are idempotent, and a retried push asks the server
+/// which blobs it already holds before planning, so an interrupted preload
+/// resumes with only the blobs still missing.
+async fn preload_blobs_headless(
+    client: &reqwest::Client,
+    repo: &SqliteRepository,
+    remote: &str,
+    endpoint_path: &str,
+    api_key: Option<&str>,
+    mut repo_head: Option<Hash>,
+    batches: Vec<Vec<PlannedBlob>>,
+) -> Result<()> {
+    const PRELOAD_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+    const PRELOAD_HEAD_RETRIES: usize = 3;
+    let total_requests = batches.len();
+    let total_blobs: usize = batches.iter().map(Vec::len).sum();
+    push_info(&format!(
+        "Preloading {total_blobs} new blob(s) in {total_requests} request(s) before publication..."
+    ));
+    let request_path = format!("{remote}/api/{endpoint_path}/push");
+    let mut stored_blobs = 0usize;
+    for (index, batch) in batches.into_iter().enumerate() {
+        let ordinal = index + 1;
+        let batch_blobs = batch.len();
+        let outcome: Result<()> = async {
+            let declared_bytes = batch
+                .iter()
+                .fold(0u64, |total, blob| total.saturating_add(blob.size));
+            let mut objects = materialize_planned_blob_batch(repo, batch)?;
+            spill_inline_blobs_to_chunks(repo, &mut objects.blobs, &mut objects.chunks)?;
+            upload_prepared_chunk_pages(
+                client,
+                repo,
+                remote,
+                endpoint_path,
+                api_key,
+                std::mem::take(&mut objects.chunks),
+                &ChunkBusyRetryState::for_upload(declared_bytes),
+            )
+            .await?;
+            let mut blobs = objects.blobs;
+            for attempt in 0..=PRELOAD_HEAD_RETRIES {
+                let request = PushRequest {
+                    // Without branch metadata the server compares this with
+                    // the repository head; it is a guard, not a head move.
+                    expected_head: repo_head.as_ref().map(ToString::to_string),
+                    expected_branch_head: None,
+                    force: false,
+                    branch: None,
+                    commits: Vec::new(),
+                    blobs,
+                    trees: Vec::new(),
+                };
+                let body = serde_json::to_vec(&request).map_err(|_| {
+                    OakError::InvalidArgument("could not encode the blob preload request".to_string())
+                })?;
+                blobs = request.blobs;
+                output::vlog(&format!(
+                    "push: POST {request_path} (headless blob preload {ordinal}/{total_requests}: 0 commit(s), {batch_blobs} blob(s), 0 tree(s))"
+                ));
+                let response = crate::http::send_idempotent_with_retry_until(
+                    with_auth(
+                        client
+                            .post(&request_path)
+                            .header("x-oak-user", super::commit::get_author())
+                            .header(reqwest::header::CONTENT_TYPE, "application/json")
+                            .body(body),
+                        api_key,
+                    ),
+                    "blob preload",
+                    tokio::time::Instant::now() + PRELOAD_REQUEST_TIMEOUT,
+                )
+                .await?;
+                let status = response.status();
+                if status.is_redirection() {
+                    return Err(crate::http::server_error(response).await);
+                }
+                if status.as_u16() == 401 {
+                    return Err(OakError::AuthRequired {
+                        remote: remote.to_string(),
+                        status: 401,
+                    });
+                }
+                if matches!(status.as_u16(), 409 | 423 | 425) {
+                    // The server's "changed during push; retry" family:
+                    // transient, never a statement about capabilities.
+                    if attempt < PRELOAD_HEAD_RETRIES {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            250 * (attempt as u64 + 1),
+                        ))
+                        .await;
+                        continue;
+                    }
+                    return Err(OakError::Server(format!(
+                        "the server kept answering HTTP {status} (a transient conflict it asks clients to retry)"
+                    )));
+                }
+                if status.is_client_error()
+                    && !crate::http::retryable_idempotent_status(status)
+                {
+                    // A deterministic refusal of the preload itself (for
+                    // example a caller the server lets push only its own
+                    // branch): not a credential problem, and resending the
+                    // same request cannot succeed.
+                    return Err(preload_refused(format!("HTTP {status}")));
+                }
+                if !status.is_success() {
+                    return Err(OakError::Server(format!(
+                        "the server returned HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
+                    )));
+                }
+                let ack: PushResponse = response.json().await.map_err(|_| {
+                    OakError::Server("the server's reply was not a push receipt".to_string())
+                })?;
+                if ack.success {
+                    return Ok(());
+                }
+                // The repository head moved since it was read. Nothing was
+                // stored; resend against the head the server reported.
+                if attempt == PRELOAD_HEAD_RETRIES {
+                    break;
+                }
+                repo_head = match ack.new_head {
+                    Some(head) => Some(Hash::from_hex(&head)?),
+                    None => None,
+                };
+            }
+            // `main` genuinely moved under every attempt: transient.
+            Err(OakError::Server(
+                "the repository head kept moving during preload".to_string(),
+            ))
+        }
+        .await;
+        match outcome {
+            Ok(()) => stored_blobs += batch_blobs,
+            Err(
+                error @ (OakError::AuthRequired { .. }
+                | OakError::RemoteMoved { .. }
+                | OakError::RepoLocked),
+            ) => return Err(error),
+            Err(OakError::PushCapabilityUnavailable { message, .. }) => {
+                return Err(OakError::PushCapabilityUnavailable {
+                    message: format!(
+                        "the server refused blob preload for this repository (request {ordinal}/{total_requests}: {message}), and this push exceeds the ordinary publication envelope, so it requires staged_v1, which the server has not activated; no branch state was changed; {stored_blobs} of {total_blobs} new blob(s) were uploaded and remain unreferenced content-addressed objects; the commits stay safe locally and publish unchanged once the server accepts the preload or activates staged_v1"
+                    ),
+                    recommended_next_commands: vec!["oak status --json".to_string()],
+                });
+            }
+            Err(error) => {
+                let detail = match error {
+                    OakError::Server(detail) | OakError::Http(detail) => detail,
+                    other => other.to_string(),
+                };
+                return Err(OakError::Server(format!(
+                    "blob preload request {ordinal}/{total_requests} failed: {detail}. No branch head was moved and nothing was published; {stored_blobs} of {total_blobs} new blob(s) are stored on the server as unreferenced content-addressed objects and will not be re-sent. Retry `oak push`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Trees and blobs the server already holds because they are reachable from
 /// a head it reported for this push (the branch head and the repository's
 /// `main` head). A server head is published, and a published commit's whole
@@ -4787,9 +5265,31 @@ pub struct PushPlanJson {
     /// Outgoing blobs absent from the local store.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_local_blobs: Vec<String>,
+    /// How push would publish this exact plan against the server's current
+    /// capabilities: `ordinary` (one request), `ordinary_blob_preload`
+    /// (new blobs uploaded in `preload_requests` headless requests, then one
+    /// ordinary publication), `phase_one_bootstrap`, `staged_v1`,
+    /// `staged_window_v1`, or `unavailable` (see `publication_blocked`).
+    /// Absent when it could not be determined (see `incomplete`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<&'static str>,
+    /// Headless blob-only requests push would send before the publication.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preload_requests: Option<usize>,
+    /// Present when push would refuse this plan before mutating anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication_blocked: Option<PushPlanBlockedJson>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub incomplete: Vec<PushPlanIncompleteJson>,
     pub recommended_next_commands: Vec<String>,
+}
+
+/// Why `oak push` would refuse the planned operation, with the same stable
+/// code and message its error envelope carries.
+#[derive(Debug, serde::Serialize)]
+pub struct PushPlanBlockedJson {
+    pub code: &'static str,
+    pub message: String,
 }
 
 /// `oak push --plan --json`: run push's own boundary resolution and outgoing
@@ -4880,13 +5380,18 @@ pub(crate) async fn plan_json_for_repo(
         blobs_missing_on_server: Vec::new(),
         blob_fields_semantics: "server_presence_not_upload_set",
         missing_local_blobs: Vec::new(),
+        transport: None,
+        preload_requests: None,
+        publication_blocked: None,
         incomplete: Vec::new(),
         recommended_next_commands: vec!["oak push --json".to_string()],
     };
 
     // Push paths this read-only plan does not model are reported, not
     // guessed: each would plan differently (or mutate) before sending.
-    if boundaries.repo_head.is_none() && push_needs_main_bootstrap(repo, &branch)? {
+    let bootstraps_main =
+        boundaries.repo_head.is_none() && push_needs_main_bootstrap(repo, &branch)?;
+    if bootstraps_main {
         plan.incomplete.push(PushPlanIncompleteJson {
             reason: "bootstrap_main",
             detail: "the server repository has no main; push first bootstraps main from local history as a separate operation".to_string(),
@@ -4909,6 +5414,7 @@ pub(crate) async fn plan_json_for_repo(
         }
     }
 
+    let no_server_heads = boundaries.repo_head.is_none() && boundaries.remote_head.is_none();
     let commits = plan_ordinary_branch_commits(
         repo,
         &client,
@@ -4953,12 +5459,15 @@ pub(crate) async fn plan_json_for_repo(
     missing_local.sort();
     plan.missing_local_blobs = missing_local;
 
+    let mut remote_missing: Option<std::collections::HashSet<Hash>> = None;
     if objects.blobs.is_empty() {
         plan.blobs_server_has = Some(0);
         plan.blobs_missing_on_server_count = Some(0);
+        remote_missing = Some(std::collections::HashSet::new());
     } else if observed.repo_needs_creation {
         plan.blobs_server_has = Some(0);
         plan.blobs_missing_on_server_count = Some(objects.blobs.len());
+        remote_missing = Some(objects.blobs.iter().map(|blob| blob.hash.clone()).collect());
     } else {
         match remote_missing_staged_blobs(
             &client,
@@ -4977,9 +5486,64 @@ pub(crate) async fn plan_json_for_repo(
                 plan.blobs_missing_on_server_count = Some(missing.len());
                 hashes.truncate(PUSH_PLAN_LIST_LIMIT);
                 plan.blobs_missing_on_server = hashes;
+                remote_missing = Some(missing);
             }
             Err(error) => plan.incomplete.push(PushPlanIncompleteJson {
                 reason: "blob_presence_unknown",
+                detail: error.to_string(),
+            }),
+        }
+    }
+    // The transport push would select for exactly these totals, from the
+    // same read-only capability probe. A plan that push would refuse must
+    // say so instead of recommending the push.
+    if let (Some(missing), false) = (remote_missing.as_ref(), commits.is_empty()) {
+        let branch_row = repo
+            .get_branch(&branch)?
+            .ok_or_else(|| OakError::BranchNotFound(branch.clone()))?;
+        let totals = push_operation_totals(&refs, &objects, &[branch_to_push_data(&branch_row)]);
+        let selected = if staged_protocol_required(totals) {
+            select_push_transport_for_missing(
+                &client,
+                remote_url,
+                api_key,
+                totals,
+                &objects,
+                missing,
+                FirstPublicationState {
+                    repo_needs_creation: observed.repo_needs_creation,
+                    phase_one_ordinary_allowed: no_server_heads
+                        && outgoing_operation_is_self_contained(&commits),
+                    // The same exclusion push applies. A plan that needs a
+                    // `main` bootstrap has already returned `bootstrap_main`
+                    // above, so it can never be labelled a preload.
+                    blob_preload_excluded: bootstraps_main
+                        .then_some(MAIN_BOOTSTRAP_PRELOAD_EXCLUSION),
+                },
+            )
+            .await
+        } else {
+            Ok(PushTransportDecision::ordinary(totals))
+        };
+        match selected {
+            Ok(decision) => {
+                plan.transport = Some(decision.label());
+                match decision.transport {
+                    PushTransport::OrdinaryBlobPreload => {
+                        plan.preload_requests = Some(decision.preload_batches.len());
+                    }
+                    PushTransport::StagedRequiredUnavailable => {
+                        plan.publication_blocked = Some(PushPlanBlockedJson {
+                            code: "push_capability_unavailable",
+                            message: decision.unavailable_error().to_string(),
+                        });
+                        plan.recommended_next_commands = Vec::new();
+                    }
+                    _ => {}
+                }
+            }
+            Err(error) => plan.incomplete.push(PushPlanIncompleteJson {
+                reason: "transport_unknown",
                 detail: error.to_string(),
             }),
         }
@@ -5821,7 +6385,7 @@ async fn push_async_with_endpoint_outcome(
                     let phase_one_bootstrap = repo_head.is_none()
                         && expected_head.is_none()
                         && outgoing_operation_is_self_contained(&main_commits);
-                    let transport = select_push_transport_for_plan(
+                    let decision = select_push_transport_for_plan(
                         &client,
                         remote,
                         endpoint_path,
@@ -5835,11 +6399,19 @@ async fn push_async_with_endpoint_outcome(
                         FirstPublicationState {
                             repo_needs_creation,
                             phase_one_ordinary_allowed: phase_one_bootstrap,
+                            // `main` is bootstrapped only into a repository
+                            // without one: never as a preload-then-publish.
+                            blob_preload_excluded: Some(MAIN_BOOTSTRAP_PRELOAD_EXCLUSION),
                         },
                     )
                     .await?;
-                    if transport == PushTransport::StagedRequiredUnavailable {
-                        return Err(staged_required_unavailable_error());
+                    let transport = decision.transport;
+                    if matches!(
+                        transport,
+                        PushTransport::StagedRequiredUnavailable
+                            | PushTransport::OrdinaryBlobPreload
+                    ) {
+                        return Err(decision.unavailable_error());
                     }
                     if transport == PushTransport::PhaseOneOrdinaryBootstrap {
                         publish_phase_one_ordinary_bootstrap(
@@ -6059,6 +6631,7 @@ async fn push_async_with_endpoint_outcome(
         .into_iter()
         .flatten()
         .collect();
+    let mut blob_preload_performed = false;
     let server_known = if branch_name.is_some() && !commits.is_empty() {
         server_known_objects(
             repo,
@@ -6079,7 +6652,7 @@ async fn push_async_with_endpoint_outcome(
             let phase_one_bootstrap = repo_head.is_none()
                 && remote_head.is_none()
                 && outgoing_operation_is_self_contained(&commits);
-            let transport = select_push_transport_for_plan(
+            let decision = select_push_transport_for_plan(
                 &client,
                 remote,
                 endpoint_path,
@@ -6089,11 +6662,30 @@ async fn push_async_with_endpoint_outcome(
                 FirstPublicationState {
                     repo_needs_creation,
                     phase_one_ordinary_allowed: phase_one_bootstrap,
+                    blob_preload_excluded: None,
                 },
             )
             .await?;
+            let transport = decision.transport;
             if transport == PushTransport::StagedRequiredUnavailable {
-                return Err(staged_required_unavailable_error());
+                return Err(decision.unavailable_error());
+            }
+            if transport == PushTransport::OrdinaryBlobPreload {
+                // Only immutable blobs leave this machine here. The commits,
+                // trees, branch row and head still travel in the one ordinary
+                // publication below, with its unchanged admission, CAS and
+                // receipt handling.
+                preload_blobs_headless(
+                    &client,
+                    repo,
+                    remote,
+                    endpoint_path,
+                    api_key,
+                    repo_head.clone(),
+                    decision.preload_batches,
+                )
+                .await?;
+                blob_preload_performed = true;
             }
             if transport == PushTransport::PhaseOneOrdinaryBootstrap {
                 let target = commits.last().map(|commit| commit.hash.clone());
@@ -6543,14 +7135,20 @@ async fn push_async_with_endpoint_outcome(
     // the server knowing what's missing.
     const BLOB_CHECK_MIN_BYTES: u64 = 64 * 1024;
     let inline_payload: u64 = blobs.iter().map(|b| b.content.len() as u64).sum();
-    let skip_blob_check =
-        !blobs.is_empty() && all_chunk_data.is_empty() && inline_payload < BLOB_CHECK_MIN_BYTES;
+    let skip_blob_check = !blob_preload_performed
+        && !blobs.is_empty()
+        // The envelope counts remote-missing blobs; never widen the request
+        // past it by resending blobs the server already holds.
+        && blobs.len() <= oak_core::protocol::MAPPING_PROOF_MAX_BLOBS
+        && all_chunk_data.is_empty()
+        && inline_payload < BLOB_CHECK_MIN_BYTES;
     if skip_blob_check {
         output::vlog(&format!(
             "push: skipping blobs/check ({} blob(s), {inline_payload} inline bytes < {BLOB_CHECK_MIN_BYTES})",
             blobs.len()
         ));
     }
+    let mut blob_presence_confirmed = false;
     if !(blobs.is_empty()
         || skip_blob_check
         || staged && (repo_needs_creation || had_preplanned_payload))
@@ -6628,6 +7226,7 @@ async fn push_async_with_endpoint_outcome(
             }
         }
         if checked_every_page {
+            blob_presence_confirmed = true;
             let before = blobs.len();
             // Always re-send the empty blob, even when the server claims
             // to have it. A server can hold a metadata-only row for it —
@@ -6644,6 +7243,35 @@ async fn push_async_with_endpoint_outcome(
                 t_check.elapsed().as_secs_f64()
             ));
         }
+    }
+
+    if blob_preload_performed {
+        // The publication request must be the ordinary one: it may carry
+        // only what fits its envelope. Anything else means the server did
+        // not confirm the blobs this push just preloaded.
+        let remaining_bytes = blobs
+            .iter()
+            .fold(0u64, |total, blob| total.saturating_add(blob.size));
+        if !blobs.is_empty()
+            && (!blob_presence_confirmed
+                || blobs.len() > oak_core::protocol::MAPPING_PROOF_MAX_BLOBS
+                || remaining_bytes > STAGED_CLIENT_BLOB_BATCH_BYTES)
+        {
+            return Err(OakError::Server(format!(
+                "the server did not confirm the blobs this push preloaded ({} still reported missing); no branch head was moved and nothing was published. Preloaded blobs are content-addressed and are not re-sent; retry `oak push`",
+                blobs.len()
+            )));
+        }
+        // Chunks of blobs the server now holds were uploaded by the preload.
+        let kept: std::collections::HashSet<&str> = blobs
+            .iter()
+            .flat_map(|blob| blob.chunks.iter().map(|chunk| chunk.hash.as_str()))
+            .collect();
+        all_chunk_data.retain(|source| match source {
+            PreparedChunk::Buffered(chunk, _) | PreparedChunk::Stored(chunk) => {
+                kept.contains(chunk.hash.as_str())
+            }
+        });
     }
 
     spill_inline_blobs_to_chunks(repo, &mut blobs, &mut all_chunk_data)?;
@@ -6711,7 +7339,6 @@ async fn push_async_with_endpoint_outcome(
     // retains at most one page of chunk bytes while checking/uploading.
     // FastCDC chunks top out at 8 MiB. A 32-object page therefore also stays
     // within the hosted 256 MiB aggregate confirmation cap.
-    const CHUNK_CHECK_PAGE: usize = 32;
     let chunk_declared_bytes = blobs
         .iter()
         .filter(|blob| !blob.chunks.is_empty())
@@ -6726,47 +7353,16 @@ async fn push_async_with_endpoint_outcome(
         chunk_overall_deadline,
         CHUNK_BUSY_RETRY_BUDGET,
     ));
-    let mut pending_chunks = all_chunk_data.into_iter();
-    loop {
-        let mut unique_chunks: std::collections::HashMap<String, Vec<u8>> =
-            std::collections::HashMap::new();
-        while unique_chunks.len() < CHUNK_CHECK_PAGE {
-            let Some(source) = pending_chunks.next() else {
-                break;
-            };
-            let (chunk_ref, data) = match source {
-                PreparedChunk::Buffered(chunk_ref, data) => (chunk_ref, data),
-                PreparedChunk::Stored(chunk_ref) => {
-                    let hash = Hash::from_hex(&chunk_ref.hash)?;
-                    let data = repo.get_chunk(&hash)?.ok_or_else(|| {
-                        OakError::InvalidArgument(format!(
-                            "push admission phase lost staged chunk {hash}; no branch state was mutated"
-                        ))
-                    })?;
-                    if data.len() != chunk_ref.size as usize || hash_bytes(&data) != hash {
-                        return Err(OakError::InvalidArgument(format!(
-                            "push admission phase rejected staged chunk {hash}; no branch state was mutated"
-                        )));
-                    }
-                    (chunk_ref, data)
-                }
-            };
-            unique_chunks.entry(chunk_ref.hash).or_insert(data);
-        }
-        if unique_chunks.is_empty() {
-            break;
-        }
-
-        upload_chunk_page(
-            &client,
-            remote,
-            endpoint_path,
-            api_key,
-            unique_chunks,
-            &chunk_retry_state,
-        )
-        .await?;
-    }
+    upload_prepared_chunk_pages(
+        &client,
+        repo,
+        remote,
+        endpoint_path,
+        api_key,
+        all_chunk_data,
+        &chunk_retry_state,
+    )
+    .await?;
 
     if let Some((uploaded, deadline)) = uploaded_mapping_proof {
         let proof_token = match finalize_mapping_set(
@@ -9091,6 +9687,162 @@ mod tests {
         }
     }
 
+    fn planned_blob(index: u32, size: u64, chunk_refs: usize) -> super::PlannedBlob {
+        super::PlannedBlob {
+            hash: oak_core::hash_bytes(&index.to_be_bytes()),
+            size,
+            chunk_refs,
+        }
+    }
+
+    #[test]
+    fn ordinary_preload_batches_stay_inside_the_ordinary_envelope() {
+        let sizes = |batches: &[Vec<super::PlannedBlob>]| -> Vec<usize> {
+            batches.iter().map(Vec::len).collect()
+        };
+        let small: Vec<_> = (0..1000).map(|index| planned_blob(index, 50, 0)).collect();
+        let batches = super::split_ordinary_preload_batches(small).unwrap();
+        assert_eq!(sizes(&batches), [128, 128, 128, 128, 128, 128, 128, 104]);
+
+        // 60 MiB + 60 MiB + 60 MiB: never two in one 64 MiB request.
+        let sixty = 60 * 1024 * 1024;
+        let batches = super::split_ordinary_preload_batches(
+            (0..3).map(|index| planned_blob(index, sixty, 12)).collect(),
+        )
+        .unwrap();
+        assert_eq!(sizes(&batches), [1, 1, 1]);
+
+        // One blob above 64 MiB travels alone; its neighbours do not join it.
+        let batches = super::split_ordinary_preload_batches(vec![
+            planned_blob(0, 10, 0),
+            planned_blob(1, 200 * 1024 * 1024, 40),
+            planned_blob(2, 10, 0),
+        ])
+        .unwrap();
+        assert_eq!(sizes(&batches), [1, 1, 1]);
+        assert_eq!(batches[1][0].size, 200 * 1024 * 1024);
+
+        // Chunk references are bounded per request, and one blob that alone
+        // exceeds a request's chunk-reference page is not preloadable.
+        let batches = super::split_ordinary_preload_batches(vec![
+            planned_blob(0, 1, 6_000),
+            planned_blob(1, 1, 6_000),
+        ])
+        .unwrap();
+        assert_eq!(sizes(&batches), [1, 1]);
+        let refusal =
+            super::split_ordinary_preload_batches(vec![planned_blob(0, 1, 10_001)]).unwrap_err();
+        assert!(
+            refusal.contains("10001 chunk references > 10000"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn capability_refusal_names_each_measured_total_and_its_limit() {
+        let refusal = |totals, capability| match super::staged_required_unavailable_error(
+            totals, capability, None,
+        ) {
+            OakError::PushCapabilityUnavailable {
+                message,
+                recommended_next_commands,
+            } => {
+                assert_eq!(recommended_next_commands, ["oak push --plan --json"]);
+                assert!(message.contains("requires staged_v1"), "{message}");
+                assert!(
+                    message.ends_with("no remote state was mutated"),
+                    "{message}"
+                );
+                message
+            }
+            other => panic!("{other:?}"),
+        };
+        let message = refusal(
+            PushOperationTotals {
+                commits: 501,
+                blobs: 129,
+                chunk_refs: 10_001,
+                declared_blob_bytes: 64 * 1024 * 1024 + 1,
+                ..Default::default()
+            },
+            Some(super::ServerPushCapability::PhaseOneOrdinaryBootstrap),
+        );
+        for needle in [
+            "501 outgoing commits > 500",
+            "129 new blobs > 128",
+            "67108865 new blob bytes > 67108864 (64 MiB)",
+            "10001 new chunk references > 10000",
+            "lifts only the new-blob count and byte limits",
+        ] {
+            assert!(message.contains(needle), "missing {needle:?}: {message}");
+        }
+        let message = refusal(
+            PushOperationTotals {
+                blobs: 129,
+                ..Default::default()
+            },
+            Some(super::ServerPushCapability::Legacy),
+        );
+        assert!(
+            message.contains("does not advertise ordinary_bootstrap_protocol=headless_preload_v1")
+        );
+    }
+
+    #[tokio::test]
+    async fn blob_preload_is_selected_only_without_staged_and_only_for_blob_totals() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let headless = serde_json::json!({"push_protocol":"legacy","staged_capabilities_ready":false,"staged_session_protocol":"opaque_v1","staged_abort_protocol":"v1","known_loss_protocol":oak_core::protocol::KNOWN_LOSS_PROTOCOL,"ordinary_bootstrap_protocol":"headless_preload_v1"});
+        let staged = serde_json::json!({"push_protocol":"staged_v1","staged_capabilities_ready":true,"staged_session_protocol":"opaque_v1","mapping_proof_protocol":"async_v1","staged_abort_protocol":"v1","ordinary_bootstrap_protocol":"headless_preload_v1"});
+        let legacy =
+            serde_json::json!({"push_protocol":"legacy","staged_capabilities_ready":false});
+        let blobs = PushOperationTotals {
+            blobs: 129,
+            ..Default::default()
+        };
+        let bytes = PushOperationTotals {
+            blobs: 1,
+            declared_blob_bytes: 100 * 1024 * 1024,
+            ..Default::default()
+        };
+        let commits = PushOperationTotals {
+            commits: 501,
+            blobs: 129,
+            ..Default::default()
+        };
+        use super::PushTransport::*;
+        for (capabilities, totals, first_publication, existing_repo, expected) in [
+            (&headless, blobs, false, true, OrdinaryBlobPreload),
+            (&headless, bytes, false, true, OrdinaryBlobPreload),
+            (&headless, commits, false, true, StagedRequiredUnavailable),
+            (&headless, blobs, false, false, StagedRequiredUnavailable),
+            // The first-publication bridge keeps its precedence.
+            (&headless, blobs, true, true, PhaseOneOrdinaryBootstrap),
+            // staged_v1 stays preferred whenever the server has it.
+            (&staged, blobs, false, true, StagedReady),
+            (&staged, bytes, true, true, StagedReady),
+            (&legacy, blobs, false, true, StagedRequiredUnavailable),
+            (&legacy, bytes, true, true, StagedRequiredUnavailable),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path("/api/capabilities"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(capabilities.clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (transport, _) = super::select_push_transport(
+                &crate::http::api_client(),
+                &server.uri(),
+                None,
+                totals,
+                first_publication,
+                existing_repo,
+            )
+            .await
+            .unwrap();
+            assert_eq!(transport, expected, "{capabilities} {totals:?}");
+        }
+    }
+
     #[tokio::test]
     async fn extended_admission_requires_exact_complete_window_capability() {
         use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
@@ -9112,10 +9864,11 @@ mod tests {
                 None,
                 totals,
                 false,
+                false,
             )
             .await;
             if allowed {
-                assert_eq!(result.unwrap(), super::PushTransport::StagedWindowReady);
+                assert_eq!(result.unwrap().0, super::PushTransport::StagedWindowReady);
             } else {
                 assert!(result.is_err());
             }

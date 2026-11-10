@@ -79,10 +79,46 @@ While staged capabilities are closed, the fixed server's exact phase-one
 narrow onboarding bridge: a self-contained first publication into an empty
 repository may preload immutable blobs and trees in
 bounded headless ordinary requests, then publish its complete commit graph and
-only head in one ordinary request. An unknown legacy server, a non-empty
-repository, or a graph with external parents still stops before mutation. This
+only head in one ordinary request. For this first-publication bridge, an
+unknown legacy server, a non-empty repository, or a graph with external
+parents still stops before mutation. This
 keeps 500+ commit imports and large initial snapshots available at minute zero
-without exposing intermediate history. Routine large working trees with small
+without exposing intermediate history.
+
+The same capability carries one narrower bridge for a repository that already
+exists: when the only totals above the ordinary envelope are the
+remote-missing blob count (128) or their declared bytes (64 MiB), the client
+uploads those blobs first and then publishes through the unchanged ordinary
+path. Each preload is an ordinary `/push` with no commits, no trees and no
+branch metadata, guarded by the repository head: the server stores verified
+content-addressed blobs and touches no branch row, description, head or
+publication event. A request holds at most 128 blobs, 64 MiB and 10,000 chunk
+references; one blob above 64 MiB travels alone as chunk references after its
+chunks went through the chunk endpoints. Trees and commits are never
+preloaded, so the single publication request still carries the whole commit
+graph and its one head CAS, and a commit count above 500 still requires
+staged-v1. An interrupted preload leaves only unreferenced blobs; the retry
+asks which blobs the server holds and sends the rest. When staged-v1 is ready
+it is always selected instead.
+
+The client treats this request shape as part of `headless_preload_v1`, and the
+server must keep accepting it on non-empty repositories for callers with write
+access. A server that deterministically refuses a preload request (a 4xx
+status such as 403 for an external contributor, who may push only a branch of
+their own and so cannot send a branchless request) gets no retry advice and no
+login prompt: the push stops with `push_capability_unavailable`, saying that
+no branch state was changed and that the blobs already uploaded are
+unreferenced. Transient answers are not that: 409, 423 and 425 (the server's
+"changed during push; retry" family), 408/429, 5xx, and a repository head that
+moves under every attempt are resent within the preload and, when they
+persist, reported as an ordinary retryable server error, which `oak watch`
+retries with its normal backoff. 401 stays `auth_required`.
+
+A push that needs staged-v1 on a server offering neither stops before mutation
+with `push_capability_unavailable` (exit 6), naming each measured total and its
+limit. `oak push --plan --json` reports the selected `transport` and the same
+refusal under `publication_blocked`, and `oak watch` parks that head
+(`push_blocked`) instead of resending it. Routine large working trees with small
 publication deltas remain ordinary; staged planning and upload selection use
 metadata presence. Locally missing ordinary content follows the server's
 explicit `content_receipt_enforcement_required` capability. Once staged-v1 is

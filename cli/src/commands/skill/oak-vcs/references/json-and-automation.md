@@ -38,7 +38,9 @@ Oak's `--json` output is a stable surface agents may build durable habits on.
 ## oak agent state
 
 Checkouts report the `oak watch` daemon under `watch`: `running`,
-`conflict_paths`, `last_push_error`, `stop_reason`, `unseen_notices`. A branch
+`conflict_paths`, `last_push_error`, `push_blocked` (the error code auto-push
+is parked on, e.g. `push_capability_unavailable`), `stop_reason`,
+`unseen_notices`. A branch
 with no work and no description recommends `oak start "<summary>"`
 (`recommended_action.kind: start`). `oak watch status --json` has the detail.
 
@@ -112,6 +114,15 @@ These are interactive without flags and will hang or fail unattended:
   `conflict_files` and `recommended_next_commands`) or `unknown` (with
   `reason`). Human output warns on stderr. The check is advisory: conflicts
   do not change the exit code, because the push itself succeeded.
+- `oak push --json` on a commit with more than 128 new files or 64 MiB of new
+  content, against a server that has not activated `staged_v1`, first uploads
+  the new blobs in bounded requests (no branch or head changes) and then
+  publishes once. When the server offers neither, it exits 6 with
+  `error.code: push_capability_unavailable` before mutating anything; the
+  message names each measured total and its limit, and
+  `oak push --plan --json` reports the same under `publication_blocked` with
+  `transport: "unavailable"`. The commits stay local and publish unchanged
+  later; nothing needs to be discarded.
 - `oak push --json` — machine-readable publication receipt; the next offline
   `oak agent state --json` uses its repository-bound local pushed-head receipt.
   `--refresh` remains authoritative and durably replaces contradicted receipt

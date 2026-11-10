@@ -97,7 +97,8 @@ oak desc --append "follow-up"      # append after a blank line; refuses (exit 5)
 oak open --print                  # print the branch/repo web URL (no browser); --json adds identity
 oak push                          # publish the branch to the server
 oak push --json                   # publish with exact branch/head receipt; merge_check reports conflicts with main
-oak push --plan --json            # read-only preview of what push would send (no mutation)
+oak push --plan --json            # read-only preview of what push would send (no mutation); `transport` says how,
+                                  # `publication_blocked` says push would refuse (exit 6 push_capability_unavailable)
 oak merge --wait                  # squash-merge into main once CI passes
 ```
 
@@ -166,8 +167,11 @@ between your tool calls.
 
 Only Claude Code gets these messages automatically. Without the hooks (other
 agents, or a clone with none installed) check `oak watch status --json`
-between steps: `conflict`, `sync_in_progress` and `last_push_error` carry the
-same news. `oak clone` does not install hooks; `oak skill install --global`
+between steps: `conflict`, `sync_in_progress`, `last_push_error` and
+`push_blocked` carry the same news. `push_blocked` means the server cannot take
+this head yet (a capability it has not activated): watch stops resending it and
+tries again after your next commit or, with no new commit, every 30 minutes
+(`next_retry_at`), so keep committing and do not discard work. `oak clone` does not install hooks; `oak skill install --global`
 covers every checkout on the machine. `oak agent state --json` carries the same
 under `watch`.
 

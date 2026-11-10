@@ -256,6 +256,20 @@ pub struct PendingConflict {
     pub at: u64,
 }
 
+/// Auto-push is parked on a deterministic server-capability refusal: the
+/// same push fails the same way until the branch head or the server's
+/// capabilities change, so the daemon does not keep resending it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushBlocked {
+    /// The push error's stable JSON code (`push_capability_unavailable`).
+    pub code: String,
+    /// The local branch head the refusal applies to.
+    pub head: String,
+    pub since: u64,
+    /// When the daemon next re-asks the server for this same head.
+    pub next_retry_at: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WatchState {
     pub schema_version: u32,
@@ -290,6 +304,8 @@ pub struct WatchState {
     pub last_push_at: Option<u64>,
     #[serde(default)]
     pub last_push_error: Option<String>,
+    #[serde(default)]
+    pub push_blocked: Option<PushBlocked>,
     /// How sharing uncommitted work went: `shared`, `unsupported` (404: the
     /// server lacks it or its flag is off), `forbidden`, `refused`,
     /// `waiting_for_push`, or `error`. `None` while the setting is off.

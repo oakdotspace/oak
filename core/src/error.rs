@@ -340,6 +340,19 @@ pub enum OakError {
         recommended_next_commands: Vec<String>,
     },
 
+    /// Publication is impossible with the protocols the server advertises
+    /// (for example the push needs `staged_v1` and the server has not
+    /// activated it). A deterministic server-capability refusal, not a usage
+    /// error: retrying unchanged cannot succeed until the server's
+    /// capabilities or the outgoing history change. `message` names the
+    /// measured totals and the limits they exceed and says whether remote
+    /// state was mutated.
+    #[error("{message}")]
+    PushCapabilityUnavailable {
+        message: String,
+        recommended_next_commands: Vec<String>,
+    },
+
     /// A partial checkout (a view) holds work outside its directories: the
     /// server would refuse the push, so it's caught before the commit.
     #[error("{} path(s) outside this checkout's directories (first: {}); add them (`oak sparse add DIR`), or remove them", paths.len(), paths.first().map(String::as_str).unwrap_or_default())]

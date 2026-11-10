@@ -228,6 +228,23 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
                     None,
                     commands,
                 )
+            } else if let OakError::PushCapabilityUnavailable {
+                recommended_next_commands,
+                ..
+            } = &e
+            {
+                let mut commands = recommended_next_commands.clone();
+                commands.push("oak status --json".to_string());
+                finish_phase_failed_owned(
+                    "push",
+                    &completed_phases,
+                    &["push", "metadata_sync"],
+                    format!(
+                        "finish cannot publish {unpushed} commit(s) on '{branch_name}' yet: {e}"
+                    ),
+                    None,
+                    commands,
+                )
             } else {
                 finish_phase_failed(
                     "push",

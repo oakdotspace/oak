@@ -953,6 +953,15 @@ impl JsonErrorEnvelope {
                 None,
                 None,
             ),
+            oak_core::OakError::PushCapabilityUnavailable {
+                recommended_next_commands,
+                ..
+            } => (
+                "push_capability_unavailable",
+                recommended_next_commands.clone(),
+                None,
+                None,
+            ),
             oak_core::OakError::DescriptionStale {
                 refresh_commands, ..
             } => ("description_stale", refresh_commands.clone(), None, None),
@@ -1372,6 +1381,10 @@ pub struct AgentWatchJson {
     pub conflict_paths: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_push_error: Option<String>,
+    /// The stable error code auto-push is parked on (a deterministic
+    /// server-capability refusal); `last_push_error` carries the message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_blocked: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     pub unseen_notices: usize,

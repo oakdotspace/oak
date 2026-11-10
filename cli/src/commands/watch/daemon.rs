@@ -63,6 +63,18 @@ pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 6
 /// Retry delay when the workdir lock or an operation blocks us.
 const LOCK_RETRY: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// How long a push the server deterministically refused for lack of a
+/// capability is left alone while the branch head does not change.
+const BLOCKED_PUSH_RECHECK: Duration = Duration::from_secs(30 * 60);
+
+fn blocked_push_recheck() -> Duration {
+    std::env::var("OAK_WATCH_BLOCKED_PUSH_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(BLOCKED_PUSH_RECHECK)
+}
 /// How long an unsupported endpoint is left alone before trying again.
 const UNSUPPORTED_RETRY: Duration = Duration::from_secs(600);
 const PREFS_REFRESH: Duration = Duration::from_secs(600);
@@ -233,6 +245,8 @@ pub(crate) async fn run(work_tree: &Path, oak_dir: &Path) -> Result<()> {
         reset_branch_state(&mut state);
     }
     state.branch = Some(branch.clone());
+    // A new daemon may be a newer CLI: ask the server once more.
+    state.push_blocked = None;
 
     let client = crate::http::api_client();
     let (stream_tx, stream_rx) = mpsc::unbounded_channel();
@@ -312,6 +326,7 @@ pub(crate) async fn run(work_tree: &Path, oak_dir: &Path) -> Result<()> {
 fn reset_branch_state(state: &mut WatchState) {
     state.last_pushed_head = None;
     state.last_push_error = None;
+    state.push_blocked = None;
     state.working = None;
     state.working_files = None;
     state.working_skipped = None;
@@ -892,6 +907,19 @@ impl Daemon {
         if receipt.as_deref() == Some(head.as_str())
             || self.state.last_pushed_head.as_deref() == Some(head.as_str())
         {
+            // Published some other way (a manual `oak push`): nothing is
+            // blocked any more.
+            if self.state.push_blocked.take().is_some() {
+                self.state.last_push_error = None;
+            }
+            return;
+        }
+        if self
+            .state
+            .push_blocked
+            .as_ref()
+            .is_some_and(|blocked| blocked.head == head && unix_now() < blocked.next_retry_at)
+        {
             return;
         }
         if self.workdir_locked() {
@@ -904,8 +932,41 @@ impl Daemon {
                 self.state.last_pushed_head = Some(head);
                 self.state.last_push_at = Some(unix_now());
                 self.state.last_push_error = None;
+                self.state.push_blocked = None;
             }
             Err(OakError::RepoLocked) => {}
+            Err(error @ OakError::PushCapabilityUnavailable { .. }) => {
+                // Deterministic: resending the same head cannot succeed
+                // until the server's capabilities change. Park it instead
+                // of backing off and retrying forever.
+                let message = error.to_string();
+                let recheck = blocked_push_recheck();
+                let now = unix_now();
+                let since = self
+                    .state
+                    .push_blocked
+                    .as_ref()
+                    .filter(|blocked| blocked.head == head)
+                    .map_or(now, |blocked| blocked.since);
+                log(&format!(
+                    "push blocked ({message}); not retrying {} before a new commit or the {recheck:?} recheck",
+                    short(&head)
+                ));
+                if since == now {
+                    self.notice(
+                        "push_blocked",
+                        format!("oak watch cannot publish branch '{}' yet: {message}. It will try again after the next commit, and otherwise re-ask the server every {} minute(s); run `oak push --plan --json` for the measured totals.", self.branch, recheck.as_secs().div_ceil(60)),
+                    );
+                }
+                self.push_backoff.reset();
+                self.state.push_blocked = Some(super::state::PushBlocked {
+                    code: "push_capability_unavailable".to_string(),
+                    head,
+                    since,
+                    next_retry_at: now.saturating_add(recheck.as_secs()),
+                });
+                self.state.last_push_error = Some(message);
+            }
             Err(error) => {
                 let message = error.to_string();
                 let wait = self.push_backoff.fail();
@@ -917,6 +978,7 @@ impl Daemon {
                         format!("oak watch could not push branch '{}': {message}. It will keep retrying; run `oak push` to see the full error.", self.branch),
                     );
                 }
+                self.state.push_blocked = None;
                 self.state.last_push_error = Some(message);
             }
         }

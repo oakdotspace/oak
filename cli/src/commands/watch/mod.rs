@@ -94,6 +94,11 @@ pub struct WatchStatusJson {
     pub last_push_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_push_error: Option<String>,
+    /// Present while auto-push is parked on a deterministic server-capability
+    /// refusal for `head`. Watch retries when the branch head changes, and
+    /// otherwise not before `next_retry_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_blocked: Option<state::PushBlocked>,
     /// `shared`, `unsupported`, `forbidden`, `refused`, `waiting_for_push`, or
     /// `error`. Absent while `watch.share_working` is off.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,6 +162,7 @@ fn status_report(target: &WatchTarget) -> WatchStatusJson {
         last_pushed_head: state.last_pushed_head.clone(),
         last_push_at: state.last_push_at,
         last_push_error: state.last_push_error.clone(),
+        push_blocked: state.push_blocked.clone(),
         working: state.working.clone().filter(|_| running),
         working_files: state.working_files.filter(|_| running),
         working_skipped: state.working_skipped.filter(|_| running),
@@ -216,6 +222,14 @@ pub fn status(path: &Path, json: bool) -> Result<()> {
     }
     if let Some(error) = &report.last_push_error {
         output::item(&format!("last push error: {error}"));
+    }
+    if let Some(blocked) = &report.push_blocked {
+        output::item(&format!(
+            "auto-push is blocked ({}) for head {}; it retries after a new commit, or in about {} minute(s)",
+            blocked.code,
+            &blocked.head[..blocked.head.len().min(12)],
+            blocked.next_retry_at.saturating_sub(unix_now()).div_ceil(60)
+        ));
     }
     if let Some(working) = &report.working {
         output::item(&format!(
@@ -541,6 +555,7 @@ pub(crate) fn agent_summary(oak_dir: &Path) -> crate::output::AgentWatchJson {
             .filter(|_| oak_dir.join("SYNC_HEAD").exists())
             .map(|conflict| conflict.paths),
         last_push_error: state.last_push_error,
+        push_blocked: state.push_blocked.map(|blocked| blocked.code),
         stop_reason: state.stop_reason.filter(|_| !running),
         unseen_notices,
     }

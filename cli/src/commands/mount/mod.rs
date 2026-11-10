@@ -2647,6 +2647,18 @@ pub async fn commit_with_options(
                         None,
                         commands,
                     )
+                } else if let OakError::PushCapabilityUnavailable {
+                    recommended_next_commands,
+                    ..
+                } = &err
+                {
+                    let mut commands = recommended_next_commands.clone();
+                    commands.push("oak status --json".to_string());
+                    (
+                        format!("commit saved locally, but it cannot be published yet: {err}"),
+                        None,
+                        commands,
+                    )
                 } else {
                     (
                         format!(
@@ -3325,6 +3337,25 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
                     &["push", "mount_end"],
                     format!(
                         "mount finish could not confirm whether {unpushed} commit(s) on '{}' were published: {e}",
+                        cfg.virtual_branch
+                    ),
+                    None,
+                    commands,
+                ));
+            }
+            if let OakError::PushCapabilityUnavailable {
+                recommended_next_commands,
+                ..
+            } = &e
+            {
+                let mut commands = recommended_next_commands.clone();
+                commands.push("oak mount status --json --compact".to_string());
+                return Err(mount_finish_phase_failed_owned(
+                    "push",
+                    &completed_phases,
+                    &["push", "mount_end"],
+                    format!(
+                        "mount finish cannot publish {unpushed} commit(s) on '{}' yet: {e}",
                         cfg.virtual_branch
                     ),
                     None,

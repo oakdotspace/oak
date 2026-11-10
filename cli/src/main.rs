@@ -488,7 +488,9 @@ enum Commands {
         /// head and the observed server heads. The blob fields report server
         /// presence, not the upload set: push may still send present blobs
         /// inline (small operations) or re-upload blobs lacking verified
-        /// receipts. Sends no mutating request. Requires --json.
+        /// receipts. `transport` names how push would publish the plan and
+        /// `publication_blocked` is set when push would refuse it. Sends no
+        /// mutating request. Requires --json.
         #[arg(long, requires = "json")]
         plan: bool,
     },
@@ -3970,6 +3972,7 @@ fn exit_code(err: &oak_core::OakError) -> i32 {
         | OakError::Server(_)
         | OakError::AuthRequired { .. }
         | OakError::PublicationUnconfirmed { .. }
+        | OakError::PushCapabilityUnavailable { .. }
         | OakError::R2(_)
         | OakError::RemoteRepoNotFound(_)
         | OakError::RemoteRepoAlreadyExists(_)

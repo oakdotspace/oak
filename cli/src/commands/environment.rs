@@ -346,6 +346,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_WATCH_BLOCKED_PUSH_SECS",
+        category: "agent_sync",
+        policy: ValuePolicy::Shown,
+        description: "Seconds before oak watch re-asks the server about a push it refused for a missing capability while the branch head is unchanged (default 1800).",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_WATCH_IDLE_SECS",
         category: "agent_sync",
         policy: ValuePolicy::Shown,

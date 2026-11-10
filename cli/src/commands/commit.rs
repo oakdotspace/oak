@@ -1383,6 +1383,20 @@ fn finalize_commit_outcome(
                             None,
                             commands,
                         )
+                    } else if let OakError::PushCapabilityUnavailable {
+                        recommended_next_commands,
+                        ..
+                    } = &err
+                    {
+                        // Deterministic: the same push fails the same way
+                        // until the server's capabilities change.
+                        let mut commands = recommended_next_commands.clone();
+                        commands.push("oak status --json".to_string());
+                        (
+                            format!("commit saved locally, but it cannot be published yet: {err}"),
+                            None,
+                            commands,
+                        )
                     } else {
                         (
                             format!(
