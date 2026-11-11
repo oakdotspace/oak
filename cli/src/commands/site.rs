@@ -124,6 +124,26 @@ pub enum SiteAction {
     Check {
         name: String,
     },
+    DomainList {
+        name: String,
+    },
+    DomainAdd {
+        name: String,
+        domain: String,
+    },
+    DomainVerify {
+        name: String,
+        domain: String,
+    },
+    DomainPrimary {
+        name: String,
+        domain: String,
+        primary: bool,
+    },
+    DomainRm {
+        name: String,
+        domain: String,
+    },
 }
 
 impl SiteAction {
@@ -139,7 +159,23 @@ impl SiteAction {
             | SiteAction::Deploys { name }
             | SiteAction::Redeploy { name }
             | SiteAction::Rollback { name, .. }
-            | SiteAction::Check { name } => vec![name],
+            | SiteAction::Check { name }
+            | SiteAction::DomainList { name }
+            | SiteAction::DomainAdd { name, .. }
+            | SiteAction::DomainVerify { name, .. }
+            | SiteAction::DomainPrimary { name, .. }
+            | SiteAction::DomainRm { name, .. } => vec![name],
+        }
+    }
+
+    /// The custom domain this action names, if any.
+    fn domain(&self) -> Option<&str> {
+        match self {
+            SiteAction::DomainAdd { domain, .. }
+            | SiteAction::DomainVerify { domain, .. }
+            | SiteAction::DomainPrimary { domain, .. }
+            | SiteAction::DomainRm { domain, .. } => Some(domain),
+            _ => None,
         }
     }
 
@@ -212,6 +248,29 @@ pub fn read_password_file(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// Normalize a custom domain the way the server stores it (lowercase, no
+/// trailing dot) and catch obvious mistakes before a request. The server
+/// has the full rules.
+pub fn normalize_domain(input: &str) -> Result<String> {
+    let d = input.trim().trim_end_matches('.').to_ascii_lowercase();
+    let invalid = |why: &str| {
+        Err(OakError::InvalidArgument(format!(
+            "invalid domain '{}': {why}",
+            input.trim()
+        )))
+    };
+    if d.contains("://") || d.contains('/') {
+        return invalid("give just the domain, without https:// or a path");
+    }
+    if d.is_empty() || !d.contains('.') {
+        return invalid("give a full domain, like www.example.com");
+    }
+    if d.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return invalid("domains can't contain spaces");
+    }
+    Ok(d)
+}
+
 // ---------------------------------------------------------------------------
 // Wire types (lenient: unknown fields are ignored, missing ones default).
 
@@ -242,6 +301,44 @@ struct DeploymentWire {
     origin: String,
     created_by: Option<String>,
     created_at: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DnsRecordWire {
+    #[serde(rename = "type")]
+    rtype: String,
+    name: String,
+    value: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DnsStatusWire {
+    pointed: Option<bool>,
+    records: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DomainWire {
+    domain: String,
+    url: String,
+    status: String,
+    primary: bool,
+    verification: DnsRecordWire,
+    routing: DnsRecordWire,
+    certificate: Option<String>,
+    error: Option<String>,
+    failing_since: Option<String>,
+    dns: Option<DnsStatusWire>,
+    edge_error: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DomainListWire {
+    domains: Vec<DomainWire>,
 }
 
 #[derive(Deserialize, Default)]
@@ -351,6 +448,7 @@ pub async fn run(
     for name in action.names() {
         validate_site_name(name)?;
     }
+    let domain = action.domain().map(normalize_domain).transpose()?;
     if let SiteAction::List { org: Some(org) } = &action {
         validate_org_slug(org)?;
     }
@@ -506,8 +604,157 @@ pub async fn run(
             }
             return Ok(if check.available { 0 } else { 1 });
         }
+        SiteAction::DomainList { name } => {
+            let value = api
+                .send(Method::GET, &format!("{repo_path}/{name}/domains"), None)
+                .await?;
+            emit(&value)?;
+            if !json {
+                let list: DomainListWire = decode(&value)?;
+                if list.domains.is_empty() {
+                    output::info(&format!(
+                        "{name} has no custom domains. Add one with `oak site domain add {name} DOMAIN`."
+                    ));
+                }
+                for d in &list.domains {
+                    print_domain(d);
+                }
+            }
+        }
+        SiteAction::DomainAdd { name, .. } => {
+            let domain = domain.unwrap_or_default();
+            let body = serde_json::json!({ "domain": domain });
+            let value = api
+                .send(
+                    Method::POST,
+                    &format!("{repo_path}/{name}/domains"),
+                    Some(&body),
+                )
+                .await?;
+            emit(&value)?;
+            if !json {
+                let d: DomainWire = decode(&value)?;
+                if d.status == "verified" {
+                    output::success(&format!("{} already serves {name}", d.domain));
+                } else {
+                    output::success(&format!("Added {} to {name}", d.domain));
+                    output::print_line("Create these DNS records, then run:");
+                    output::print_line(&format!("  oak site domain verify {name} {}", d.domain));
+                }
+                print_domain(&d);
+            }
+        }
+        SiteAction::DomainVerify { name, .. } => {
+            let domain = domain.unwrap_or_default();
+            let value = match api
+                .send(
+                    Method::POST,
+                    &format!("{repo_path}/{name}/domains/{domain}/verify"),
+                    None,
+                )
+                .await
+            {
+                Ok(v) => v,
+                // The record isn't there yet: say what was found, exit 1.
+                Err(OakError::Server(msg)) if !json => {
+                    output::error(&msg);
+                    return Ok(1);
+                }
+                Err(e) => return Err(e),
+            };
+            emit(&value)?;
+            if !json {
+                let d: DomainWire = decode(&value)?;
+                output::success(&format!("{} is verified and serves {name}", d.domain));
+                print_domain(&d);
+            }
+        }
+        SiteAction::DomainPrimary { name, primary, .. } => {
+            let domain = domain.unwrap_or_default();
+            let body = serde_json::json!({ "primary": primary });
+            let value = api
+                .send(
+                    Method::PATCH,
+                    &format!("{repo_path}/{name}/domains/{domain}"),
+                    Some(&body),
+                )
+                .await?;
+            emit(&value)?;
+            if !json {
+                if primary {
+                    output::success(&format!(
+                        "{name}'s other addresses now redirect to https://{domain}/"
+                    ));
+                } else {
+                    output::success(&format!("{domain} is no longer {name}'s primary domain"));
+                }
+            }
+        }
+        SiteAction::DomainRm { name, .. } => {
+            let domain = domain.unwrap_or_default();
+            api.send(
+                Method::DELETE,
+                &format!("{repo_path}/{name}/domains/{domain}"),
+                None,
+            )
+            .await?;
+            if json {
+                output::print_json(&serde_json::json!({
+                    "name": name,
+                    "domain": domain,
+                    "removed": true,
+                }))?;
+            } else {
+                output::success(&format!("Removed {domain} from {name}"));
+            }
+        }
     }
     Ok(0)
+}
+
+fn print_domain(d: &DomainWire) {
+    let mut state = d.status.clone();
+    if d.primary {
+        state.push_str(", primary");
+    }
+    if let Some(cert) = &d.certificate {
+        if cert != "active" {
+            state.push_str(&format!(", certificate {}", cert.replace('_', " ")));
+        }
+    }
+    output::print_line(&format!("{}  {}  [{state}]", d.domain, d.url));
+    if d.status != "verified" || d.failing_since.is_some() {
+        output::print_line(&format!(
+            "  {:<5} {}  {}",
+            d.verification.rtype, d.verification.name, d.verification.value
+        ));
+    }
+    let pointed = d.dns.as_ref().and_then(|s| s.pointed);
+    if d.status != "verified" || pointed == Some(false) {
+        output::print_line(&format!(
+            "  {:<5} {}  {}   (apex domains: ALIAS/ANAME or flattened CNAME)",
+            d.routing.rtype, d.routing.name, d.routing.value
+        ));
+    }
+    if let Some(dns) = &d.dns {
+        match dns.pointed {
+            Some(true) => output::print_line("  DNS points at Oak."),
+            Some(false) if dns.records.is_empty() => {
+                output::print_line("  DNS: no records found for this domain yet.")
+            }
+            Some(false) => output::print_line(&format!(
+                "  DNS points elsewhere: {}",
+                dns.records.join(", ")
+            )),
+            None => {}
+        }
+    }
+    if let Some(e) = &d.error {
+        output::print_line(&format!("  {e}"));
+    }
+    if let Some(e) = &d.edge_error {
+        output::print_line(&format!("  certificate request failed, retrying: {e}"));
+    }
 }
 
 /// POST a redeploy/rollback. A deploy the server ran but that failed comes
@@ -695,6 +942,33 @@ mod tests {
         assert_eq!(read_password_file(&path).unwrap(), "s3cret");
         std::fs::write(&path, "\n").unwrap();
         assert!(read_password_file(&path).is_err());
+    }
+
+    #[test]
+    fn domains_are_normalized_before_any_request() {
+        assert_eq!(
+            normalize_domain(" WWW.Example.com. ").unwrap(),
+            "www.example.com"
+        );
+        for bad in [
+            "",
+            "example",
+            "https://example.com",
+            "example.com/x",
+            "a b.com",
+        ] {
+            assert!(
+                matches!(normalize_domain(bad), Err(OakError::InvalidArgument(_))),
+                "{bad:?}"
+            );
+        }
+        let add = SiteAction::DomainAdd {
+            name: "docs".into(),
+            domain: "x.com".into(),
+        };
+        assert_eq!(add.names(), vec!["docs"]);
+        assert_eq!(add.domain(), Some("x.com"));
+        assert!(add.needs_repo());
     }
 
     #[test]

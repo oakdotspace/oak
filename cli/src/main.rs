@@ -3336,6 +3336,81 @@ enum SiteCommands {
         #[command(flatten)]
         target: SiteTargetArgs,
     },
+
+    /// Serve a site on your own domains (add, verify, primary, rm, list)
+    #[command(subcommand)]
+    Domain(SiteDomainCommands),
+}
+
+#[derive(Subcommand)]
+enum SiteDomainCommands {
+    /// List a site's custom domains and the DNS records each one needs
+    List {
+        /// The site
+        site: String,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Add a domain to a site and print the DNS records to create
+    Add {
+        /// The site
+        site: String,
+
+        /// A domain you own, like www.example.com
+        domain: String,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Check a domain's TXT record and start serving the site there (exit 1
+    /// if the record isn't found yet)
+    Verify {
+        /// The site
+        site: String,
+
+        /// The domain to verify
+        domain: String,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Make a verified domain the site's main address: its other addresses
+    /// redirect there
+    Primary {
+        /// The site
+        site: String,
+
+        /// The domain
+        domain: String,
+
+        /// Stop redirecting to this domain
+        #[arg(long)]
+        off: bool,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
+
+    /// Remove a domain from a site
+    #[command(alias = "remove")]
+    Rm {
+        /// The site
+        site: String,
+
+        /// The domain to remove
+        domain: String,
+
+        /// Confirm the removal
+        #[arg(long, short = 'y')]
+        yes: bool,
+
+        #[command(flatten)]
+        target: SiteTargetArgs,
+    },
 }
 
 impl SiteCommands {
@@ -3351,6 +3426,13 @@ impl SiteCommands {
             | SiteCommands::Redeploy { target, .. }
             | SiteCommands::Rollback { target, .. }
             | SiteCommands::Check { target, .. } => target,
+            SiteCommands::Domain(d) => match d {
+                SiteDomainCommands::List { target, .. }
+                | SiteDomainCommands::Add { target, .. }
+                | SiteDomainCommands::Verify { target, .. }
+                | SiteDomainCommands::Primary { target, .. }
+                | SiteDomainCommands::Rm { target, .. } => target,
+            },
         }
     }
 
@@ -3416,6 +3498,43 @@ impl SiteCommands {
                 (target, SiteAction::Rollback { name, to })
             }
             SiteCommands::Check { name, target } => (target, SiteAction::Check { name }),
+            SiteCommands::Domain(d) => match d {
+                SiteDomainCommands::List { site, target } => {
+                    (target, SiteAction::DomainList { name: site })
+                }
+                SiteDomainCommands::Add {
+                    site,
+                    domain,
+                    target,
+                } => (target, SiteAction::DomainAdd { name: site, domain }),
+                SiteDomainCommands::Verify {
+                    site,
+                    domain,
+                    target,
+                } => (target, SiteAction::DomainVerify { name: site, domain }),
+                SiteDomainCommands::Primary {
+                    site,
+                    domain,
+                    off,
+                    target,
+                } => (
+                    target,
+                    SiteAction::DomainPrimary {
+                        name: site,
+                        domain,
+                        primary: !off,
+                    },
+                ),
+                SiteDomainCommands::Rm {
+                    site,
+                    domain,
+                    yes,
+                    target,
+                } => {
+                    confirmed = yes;
+                    (target, SiteAction::DomainRm { name: site, domain })
+                }
+            },
         };
         Ok((target, action, confirmed))
     }
@@ -5718,6 +5837,24 @@ fn main() {
 
         Commands::Site { action } => (|| {
             let (target, action, confirmed) = action.into_action()?;
+            if let commands::site::SiteAction::DomainRm { name, domain } = &action {
+                if !confirmed {
+                    if target.json || !output::can_prompt() {
+                        return Err(oak_core::OakError::InvalidArgument(format!(
+                            "removing a domain stops it serving the site; re-run with --yes to remove {domain} from '{name}'"
+                        )));
+                    }
+                    output::print_raw(&format!(
+                        "Remove {domain} from {name}? It stops serving the site, and adding it back needs a new TXT record. [y/N] "
+                    ));
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        output::info("Cancelled; nothing was removed.");
+                        return Ok(());
+                    }
+                }
+            }
             if let commands::site::SiteAction::Rm { name } = &action {
                 if !confirmed {
                     if target.json || !output::can_prompt() {

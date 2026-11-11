@@ -903,6 +903,22 @@ oak site rm docs --yes
 oak open --site docs                      # open https://docs.oak.page/
 ```
 
+Custom domains: a site can also answer on domains the org owns. `add` prints
+two DNS records: a TXT record at `_oak-pages.DOMAIN` that proves ownership
+(keep it; the server re-checks daily and drops a domain whose record has been
+gone a week) and a CNAME to `domains.oak.page` (ALIAS/flattened CNAME for an
+apex). `verify` exits `1` until the TXT record is visible. Making a domain
+primary redirects the site's other addresses to it. Org owner/admin only; up
+to 5 per site.
+
+```bash
+oak site domain add docs docs.example.com      # prints the TXT + CNAME records
+oak site domain verify docs docs.example.com   # exit 1 while the TXT record is missing
+oak site domain list docs [--json]             # state, records, live DNS
+oak site domain primary docs docs.example.com  # --off to stop redirecting
+oak site domain rm docs docs.example.com --yes
+```
+
 Server errors exit `6` with the server's message; bad names exit `2`.
 
 ## Retention

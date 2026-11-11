@@ -55,6 +55,7 @@ oak repo list --json               # repositories visible to you on the remote (
 oak repo visibility [public|private] # show or change whether this repo is public (--repo ORG/REPO for another)
 oak root pull|push [--json]        # your personal root (a separate timeline) in me/, ignored by the checkout (list|show|create|archive)
 oak site create NAME --dir public  # Oak Pages: serve a folder of main at https://NAME.oak.page/ (list|show|set|rename|rm|deploys|redeploy|rollback|check)
+oak site domain add NAME example.com # serve the site on your own domain too (verify|primary|rm|list)
 oak release create v1.2.0 dist/* --title T --notes-file F --json # tag main + attach assets (`oak tag` is an alias)
 oak release list|view NAME [--offline] --json # tags/releases; pull syncs metadata, never asset bytes
 oak release download v1.2.0 [ASSET...] -d DIR --json # fetch assets on demand, verified by content hash
