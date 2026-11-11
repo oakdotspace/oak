@@ -42,6 +42,7 @@ fn oak_with_mounts_root(dir: &Path, args: &[&str], mounts_root: &Path) -> Output
         .env("OAK_NO_UPDATE_CHECK", "1")
         .env("OAK_AUTHOR", "tester")
         .env("OAK_MOUNTS_ROOT", mounts_root)
+        .env("OAK_NO_MOUNT_TRAY", "1")
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")
         .stdin(std::process::Stdio::null())

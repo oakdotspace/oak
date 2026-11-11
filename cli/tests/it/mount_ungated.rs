@@ -15,6 +15,7 @@ const OAK: &str = env!("CARGO_BIN_EXE_oak");
 fn mount_command_runs_without_opt_in_env() {
     let out = Command::new(OAK)
         .args(["mount", "list"])
+        .env("OAK_NO_MOUNT_TRAY", "1")
         .output()
         .expect("run oak mount list");
 
@@ -42,6 +43,7 @@ fn bare_mount_prints_help_without_mounting() {
     let out = Command::new(OAK)
         .args(["mount", "--remote", "http://127.0.0.1:9"])
         .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_NO_MOUNT_TRAY", "1")
         .output()
         .expect("run bare oak mount");
 
@@ -81,6 +83,7 @@ fn mount_bare_repo_resolves_like_clone() {
         .args(["mount", "somerepo", "--remote", "http://127.0.0.1:9"])
         .env_remove("OAK_AUTHOR")
         .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_NO_MOUNT_TRAY", "1")
         .output()
         .expect("run oak mount <repo>");
 

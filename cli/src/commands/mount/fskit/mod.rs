@@ -863,7 +863,14 @@ pub async fn upgrade_mounter(release: &str, build: &str) -> Result<()> {
 /// exit: `open` would otherwise find the dying instance and start nothing.
 #[cfg(target_os = "macos")]
 fn stop_mounter_app(dir: &Path) -> bool {
-    let exe = dir.join(APP_BUNDLE).join("Contents/MacOS/Oak Mount");
+    stop_process_running_from(&dir.join(APP_BUNDLE).join("Contents/MacOS/Oak Mount"))
+}
+
+/// Stop every process whose command line starts with `exe`, returning whether
+/// there was one, and wait for it to exit. Anchored and regex-escaped, so only
+/// a copy running from exactly that path matches.
+#[cfg(target_os = "macos")]
+fn stop_process_running_from(exe: &Path) -> bool {
     let pattern = format!("^{}", regex::escape(&exe.to_string_lossy()));
     let signaled = |tool: &str| {
         Command::new(tool)
@@ -1171,22 +1178,32 @@ mod tests {
         assert!(status.success());
     }
 
+    /// Never run this out of an `.app` directory: macOS shows the logged-in
+    /// user a "damaged app" alert for an executed fake bundle.
     #[test]
-    fn stopping_the_app_ends_only_a_running_copy_in_that_dir() {
+    fn stopping_ends_only_a_copy_running_from_that_path() {
         let root = tempfile::tempdir().unwrap();
         // A `+` is a regex operator, so this also proves the path is escaped.
-        let dir = root.path().join("Apps+1");
-        let macos = dir.join(APP_BUNDLE).join("Contents/MacOS");
-        std::fs::create_dir_all(&macos).unwrap();
-        let exe = macos.join("Oak Mount");
+        let dir = root.path().join("Apps+1").join("Oak Mount.bundle-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Oak Mount");
         std::fs::copy("/bin/sleep", &exe).unwrap();
+        // Same name in a sibling dir: must survive.
+        let other_dir = root.path().join("Apps+2");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let other_exe = other_dir.join("Oak Mount");
+        std::fs::copy("/bin/sleep", &other_exe).unwrap();
 
-        assert!(!stop_mounter_app(&dir));
+        assert!(!stop_process_running_from(&exe));
 
+        let mut other = Command::new(&other_exe).arg("30").spawn().unwrap();
         let mut app = Command::new(&exe).arg("30").spawn().unwrap();
-        assert!(stop_mounter_app(&dir));
+        assert!(stop_process_running_from(&exe));
         assert!(!app.wait().unwrap().success());
-        assert!(!stop_mounter_app(&dir));
+        assert!(!stop_process_running_from(&exe));
+        assert!(other.try_wait().unwrap().is_none(), "sibling was stopped");
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]

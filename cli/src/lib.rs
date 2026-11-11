@@ -8,6 +8,8 @@ pub mod commands;
 pub mod file_permissions;
 pub mod http;
 pub mod materialize;
+#[cfg(test)]
+mod no_ui_in_tests;
 pub mod output;
 pub mod pathutil;
 pub mod publication_state;
