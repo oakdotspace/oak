@@ -36,13 +36,13 @@ const LAUNCHER_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "cli/src/commands/login.rs",
         "open::that",
         1,
-        "oak login's browser handoff; tests set OAK_BROWSER",
+        "browser handoff for `login`; tests set OAK_BROWSER",
     ),
     (
         "cli/src/commands/open.rs",
         "open::that",
         1,
-        "oak open; tests pass --print or --json",
+        "the `open` command; tests pass --print or --json",
     ),
 ];
 

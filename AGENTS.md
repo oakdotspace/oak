@@ -43,6 +43,8 @@ oak start "task summary"           # start every task here: branch from main, de
 oak watch status --json            # live-sync daemon: merges main in, pushes commits, reports conflicts via hooks
 oak config set watch.enabled false # turn watch off here (--global: ~/.oak/config.json; env OAK_WATCH=0)
 oak config set watch.share_working true # show uncommitted text files on the branch page (off by default)
+oak init --json                    # create a repository here without prompting; receipt: path, branch
+oak fetch --json                   # refresh local main only; receipt: head_before, head_after, updated
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files)
 oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files)
 oak switch -c --clean              # create a clean generated branch, discarding dirty files
@@ -76,6 +78,9 @@ oak sparse show|add|remove [PATH] --json # show or widen/narrow a partial checko
 oak repo move acme/web --into acme/mono:apps/web --owner-group web # move a repo, with history, into a directory
 oak switch                         # pick a branch interactively
 oak switch my-feature              # switch to an existing branch (fetched from the remote when not local)
+oak switch my-feature --json       # same, one receipt: branch, head, previous_branch, previous_head
+oak reset --force --json           # discard uncommitted changes (restore PATH --force --json for some); receipt lists what was reverted/deleted
+oak whoami --json                  # {remote, username} for the stored credential
 oak merge                          # merge the current branch into main (CI-gated server-side)
 oak merge --wait                   # wait for CI on the branch head to conclude, then merge (up to 30 min; --wait N for N minutes)
 oak queue add [--wait] --json      # repos with a merge queue: queue instead of merging; lands when the combined tree passes
@@ -135,6 +140,16 @@ on. The rules:
 - **Absent means default.** Optional fields are omitted when they carry
   their default value (e.g. a missing `category` means `"source"`, a
   missing `binary_or_large` means `false`).
+- **Failures are one document.** A failing `--json` invocation — a usage
+  error included, on any command — leaves exactly one JSON document on
+  stdout: `{"schema_version":1,"error":{"code",...}}`. `error.code` is one
+  of a closed, append-only set (never `error`/`generic`/`unknown`); usage
+  errors are `invalid_argument`, exit 2. A document that is the evidence
+  for a failing outcome (`oak merge --dry-run --json` exit 5/7, `oak pull
+  --json` exit 5 or a failed parent sync) carries the same `error` object as
+  a trailing field instead. `error.retryable` appears only where the answer
+  is certain; absent means not known. Commands that answer through the exit
+  code (`oak diff --exit-code`, `oak ci wait`, ...) have no `error`.
 - **Every payload is self-describing.** `recommended_next_commands`
   contains exact invocations for the natural next step — prefer running
   one of those over guessing flags. Paged payloads carry a

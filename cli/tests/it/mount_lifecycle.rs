@@ -1245,7 +1245,7 @@ async fn mount_finish_json_unconfirmed_metadata_sync_preserves_description() {
         json["error"]["finish"]["manual_recovery_commands"],
         json!([
             format!("oak branch show {} --remote --json", cfg.virtual_branch),
-            "oak mount status --json --compact"
+            "oak mount list --json"
         ])
     );
     assert!(!json.to_string().contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));

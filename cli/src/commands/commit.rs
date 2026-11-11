@@ -1011,7 +1011,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // branch to advance; name the exact way forward instead of a bare
     // "branch not found".
     let branch_name = repo.get_current_branch_name()?.ok_or_else(|| {
-        OakError::InvalidArgument(format!(
+        OakError::DetachedHeadCommit(format!(
             "{DETACHED_HEAD_COMMIT_REFUSAL} Create a branch first: oak switch -c <name> (it starts from the latest main and keeps your uncommitted edits)"
         ))
     })?;
@@ -1491,25 +1491,25 @@ fn preflight_push_after_commit(work_tree: &Path, repo: &dyn Repository) -> Resul
     }
     let remote = push::resolve_push_remote(work_tree, None)?;
     if remote.source == push::PushRemoteSource::Default {
-        return Err(OakError::Config(format!(
+        return Err(OakError::RepoNotLinked(format!(
             "This repository is not linked to an Oak remote repo. Run `{}` once to link it before using `oak commit --push`.",
             push::PUSH_REPO_PLACEHOLDER_COMMAND
         )));
     }
     let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
-        OakError::Config(format!(
+        OakError::RepoNotLinked(format!(
             "This repository is not linked to an Oak remote repo. Run `{}` once to link it before using `oak commit --push`.",
             push::PUSH_REPO_PLACEHOLDER_COMMAND
         ))
     })?;
     let _repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
-        OakError::Config(format!(
+        OakError::RepoNotLinked(format!(
             "Repository metadata is missing the remote repo name. Re-clone with `oak clone <org>/<repo>` or re-link with `{}` before using `oak commit --push`.",
             push::PUSH_REPO_PLACEHOLDER_COMMAND
         ))
     })?;
     if owner.trim().is_empty() {
-        return Err(OakError::Config(format!(
+        return Err(OakError::RepoNotLinked(format!(
             "Repository metadata has an empty remote owner. Re-link with `{}` before using `oak commit --push`.",
             push::PUSH_REPO_PLACEHOLDER_COMMAND
         )));

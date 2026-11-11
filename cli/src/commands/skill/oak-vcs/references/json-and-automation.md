@@ -35,6 +35,115 @@ Oak's `--json` output is a stable surface agents may build durable habits on.
   without a contribution claim. A complete initial local history against
   unborn main can legitimately use an empty baseline.
 
+## Failures under --json
+
+`--json` is a property of the invocation. Whatever goes wrong — including a
+usage error the argument parser rejects before the command runs, and
+including commands that have no `--json` flag of their own — a failing
+`--json` invocation leaves **exactly one JSON document on stdout** and exits
+non-zero. (The error is not repeated on stderr; progress and warnings may
+still appear there.)
+
+```json
+{"schema_version":1,"error":{"code":"branch_not_found","message":"Branch not found: nope","conflict_paths":[],"recommended_next_commands":["oak branch list --json"]}}
+```
+
+- `error.code` is one of a closed, append-only set of specific codes — never
+  `error`, `generic` or `unknown`. Key on it, not on `message`.
+  `remote_error` is the one coarse code: a remote/transport failure that has
+  not been classified further.
+- Usage errors (unknown flag, missing argument, conflicting flags,
+  `--json=true`) are `invalid_argument`, exit 2, `retryable: false`;
+  `message` is the parser's explanation.
+- `error.retryable` is present only where the answer follows from what the
+  failure is: `true` for `repo_locked`, `integrity_admission_busy`,
+  `worktree_capture_raced` and `description_stale` with state
+  `remote_unverified`; `false` for parser-rejected usage errors, approval
+  refusals, the other `description_stale` states and a failed `oak feedback
+  link|unlink`. Absent means not known — in particular an `invalid_argument`
+  raised by a command (not the parser) says nothing about retrying.
+- `error.recommended_next_commands` are exact invocations that parse; ones
+  that need a checkout are only offered inside one.
+- **A document that reports a failing outcome carries the failure in it.**
+  When the command's own document is the evidence for the failure, the same
+  `error` object is its trailing top-level field and no second document is
+  printed:
+  - `oak merge --dry-run --json` exit 7 (`merge_prediction_uncertified`) or
+    5 (`merge_invariant_violation`): the full preview plus `error`. The
+    preview's `recommended_next_commands` and
+    `error.recommended_next_commands` are the same list.
+  - `oak pull --json` (checkout or mount) exit 5 (`conflict_detected`, with
+    the receipt's `conflict_paths`) or any other parent-sync failure: the
+    receipt plus `error`. This is new: these receipts used to have no
+    `error` key. A parser that branches on the presence of `error` now gets
+    a complete error body there (code, message, `conflict_paths`), next to
+    the receipt's own fields.
+  In both cases the document has one advice list: `error.
+  recommended_next_commands` repeats the document's top-level list.
+- So for the commands above and every envelope, a non-zero exit has
+  `error.code`. Three kinds of document are deliberately different:
+  - commands that answer through the exit code (`oak diff --exit-code`,
+    `--check`, `--verify-fingerprint`, `oak ci status|wait|publish`,
+    `oak file|refs|tree inspect`, `oak branch train`, `oak close --remote`
+    with several branches): the document has no `error`; the code is the
+    answer;
+  - `oak doctor --json` exit 6/8: the report's `outcome` is the answer;
+  - a git-backed checkout's `oak pull --json` conflict receipt.
+- `oak feedback` keeps its own exit codes (usage 2, failed request 1).
+  `oak feedback transition` failures add `error.feedback_transition`.
+
+Codes that replaced the old catch-all `error` (exit codes unchanged):
+`branch_not_found`, `branch_already_exists`, `branch_closed`,
+`branch_is_server_only` (`oak switch main`), `commit_not_found`,
+`blob_not_found`, `manifest_not_found`, `group_not_found`, `no_commits`,
+`no_edits`, `repo_already_exists`, `invalid_hash`, `merge_failed`,
+`no_merge_in_progress`, `no_sync_in_progress` (`oak pull --continue|--abort`
+with nothing paused), `merge_invariant_violation` (5),
+`merge_prediction_uncertified` (7), `local_commits_not_in_remote_history`
+(5), `remote_commits_not_in_local_history` (5), `remote_moved`,
+`restricted_content`, `io_error`, `database_error`, `serialization_error`,
+`git_error`. `remote_repo_not_found` and `remote_repo_already_exists`
+(exit 6) were previously reported as `remote_error`. `oak whoami` with no
+stored credential is `auth_required` (exit 6) with the `oak login` command.
+
+Approval refusals (`oak approve`, `oak merge`) keep the server's reason as
+the code: `approvals_required`, `review_key_required`, `branch_moved`,
+`branch_closed`, `self_approval`, `not_an_owner`, `nothing_to_approve`,
+`boundary_not_touched`, `boundary_outside_view`, `service_account`, `view`,
+`not_found`, `internal`. A reason from a newer server that this client does
+not know is `approval_refused` with the raw value in `error.server_code`:
+when `error.server_code` is present, key on it rather than on `error.code`.
+`oak root pull|push` refusals are `root_conflict`, `pull_required`,
+`head_moved` (exit 5).
+
+Small receipts (`schema_version`, `kind`, the operation's own result,
+`recommended_next_commands`; progress goes to stderr):
+
+| command | `kind` | fields |
+|---|---|---|
+| `oak init [PATH] --json` | `init` | `path`, `branch`, `imported_commit_count` (never prompts) |
+| `oak switch NAME --json` / `oak switch -c [NAME] --json` | `switch` | `branch`, `head`, `previous_branch`, `previous_head` (read back after the switch) |
+| `oak fetch --json` | `fetch` | `branch` (`main`), `head_before`, `head_after`, `updated`, `checkout_branch` (read back after the fetch) |
+| `oak pull --continue --json` | `pull_continue` | `branch` (whose paused sync was completed), `parent`, `head` (that branch's head after the sync commit), `checkout_branch` |
+| `oak reset [PATH] --force --json` | `reset` | `changed`, `reverted`, `deleted` (paths actually written back / removed; up to 200 each), `reverted_count`, `deleted_count`, `paths_truncated` |
+| `oak restore [PATHS] --force --json` | `restore` | same as `reset` |
+| `oak split --plan FILE --json` | `split` | `branch`, `dry_run`, `written`, `branches` (`name`, `head`) |
+| `oak whoami --json` | `whoami` | `remote`, `username` |
+| `oak sparse set\|add\|remove\|disable --json` | `sparse` | `sparse`, `paths` (the stored scope, as `oak sparse list --json`) |
+
+`oak status --reconcile --json` reconciles, then prints the ordinary status
+document. `oak reset`/`oak restore` cannot prompt under `--json` and refuse
+without `--force`; a reset or restore with nothing to do reports
+`changed: false` and empty lists. `oak switch --json` needs a name or `-c`.
+
+Human-readable text that changed with this contract (exit codes did not):
+`oak close` with no branch name outside a repository now reports
+"Repository not found…" instead of "No branch name provided and no current
+branch set"; an unreadable current directory is reported as "IO error: …";
+`oak feedback` with no message on a non-terminal prints `error: No message
+provided…`; `oak whoami` with no credential prints "Not logged in to …"
+without the "Server error:" prefix.
+
 ## oak agent state
 
 Checkouts report the `oak watch` daemon under `watch`: `running`,
@@ -61,10 +170,10 @@ These are interactive without flags and will hang or fail unattended:
 | command | non-interactive form |
 |---|---|
 | `oak diff` (browser UI) | `oak diff --print` / `--stat` / `--name-only` / `--json` |
-| `oak switch` (picker) | `oak switch NAME` / `oak switch -c [NAME]` |
+| `oak switch` (picker) | `oak switch NAME` / `oak switch -c [NAME]` (`--json` for a receipt) |
 | `oak clone` (picker) | `oak clone ORG/REPO` (`--json` for one acquisition receipt) |
 | `oak split` (editor) | `oak split --plan FILE` (or `-` for stdin) |
-| `oak reset` / `oak restore` (confirm) | add `-f` |
+| `oak reset` / `oak restore` (confirm) | add `-f` (`-f --json` for a receipt) |
 | `oak ci publish` (confirm) | add `--yes` (or `--dry-run` to only preview) |
 | first `oak push` of a new repo (org picker) | `oak push --repo ORG/REPO` |
 
@@ -93,7 +202,8 @@ These are interactive without flags and will hang or fail unattended:
   Check `binding`: `other_branch_same_commit` means the runs came from another
   branch at the same commit. Not publication-aware; not landing authority.
 - Global exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree;
-  5 conflicts; 6 network/server/auth; 7 merge prediction uncertified;
+  5 conflicts; 6 network/server/auth; 7 merge prediction uncertified
+  (`merge_prediction_uncertified`, embedded in the dry-run document);
   8 integrity proof inconclusive (a remote proof ran out of budget — not
   evidence of missing content; JSON error code `integrity_inconclusive`, with
   exact `recommended_next_commands`). An integrity proof the server would not

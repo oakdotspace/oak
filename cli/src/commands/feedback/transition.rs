@@ -33,7 +33,7 @@ struct FailureContext {
     transition_sent: bool,
     outcome: &'static str,
     #[serde(skip)]
-    code: &'static str,
+    code: oak_core::ErrorCode,
     #[serde(skip)]
     next_commands: Vec<String>,
 }
@@ -84,34 +84,29 @@ pub async fn run(work: &Path, options: Options) -> oak_core::Result<()> {
     let mut context = FailureContext {
         transition_sent: false,
         outcome: "not_sent",
-        code: "feedback_transition_preflight_failed",
+        code: oak_core::ErrorCode::FeedbackTransitionPreflightFailed,
         next_commands: Vec::new(),
     };
-    match try_run(work, options, &mut context).await {
-        Ok(()) => Ok(()),
-        Err(error) if json => {
-            // Feedback keeps its established exit codes, but must not bypass
-            // the common JSON envelope by exiting through the stderr reporter.
-            let cause = match &error {
-                super::FeedbackLinkError::Usage(message) => {
-                    oak_core::OakError::InvalidArgument(message.clone())
-                }
-                super::FeedbackLinkError::Failed(message) => {
-                    oak_core::OakError::Server(message.clone())
-                }
-            };
-            let mut envelope = output::JsonErrorEnvelope::from_error(&cause);
-            if matches!(error, super::FeedbackLinkError::Failed(_)) {
-                envelope.error.code = context.code.into();
-            }
-            envelope.error.recommended_next_commands = context.next_commands.clone();
-            let mut envelope = serde_json::to_value(envelope)?;
-            envelope["error"]["feedback_transition"] = serde_json::to_value(context)?;
-            output::print_json(&envelope)?;
-            output::exit_process(error.exit_code())
+    // One error, reported by `main`'s epilogue in either mode. The contract
+    // mapping decides exit (usage 2, failed 1) and renders the envelope; the
+    // code is the typed one this run reached, and `feedback_transition`
+    // says what was sent.
+    try_run(work, options, &mut context).await.map_err(|error| {
+        let usage = matches!(error, super::FeedbackLinkError::Usage(_));
+        let transition = json.then(|| serde_json::to_value(&context).ok()).flatten();
+        oak_core::OakError::FeedbackFailed {
+            message: error.to_string(),
+            usage,
+            code: if usage {
+                oak_core::ErrorCode::InvalidArgument
+            } else {
+                context.code
+            },
+            retryable: None,
+            next_commands: context.next_commands.clone(),
+            transition,
         }
-        Err(error) => super::report(Err(error), false, true),
-    }
+    })
 }
 
 async fn try_run(work: &Path, options: Options, context: &mut FailureContext) -> LinkResult<()> {
@@ -148,7 +143,7 @@ async fn try_run(work: &Path, options: Options, context: &mut FailureContext) ->
         &api.remote,
     );
     context.next_commands.push(refresh.clone());
-    context.code = "feedback_capability_request_failed";
+    context.code = oak_core::ErrorCode::FeedbackCapabilityRequestFailed;
     let capability = api
         .send(
             api.get(format!("{}/api/feedback/capabilities", api.remote))
@@ -158,14 +153,14 @@ async fn try_run(work: &Path, options: Options, context: &mut FailureContext) ->
     if capability.status() != reqwest::StatusCode::OK {
         let status = capability.status().as_u16();
         context.code = match status {
-            401 | 403 => "feedback_capability_unauthorized",
-            404 | 405 => "feedback_capability_unavailable",
-            300..=399 => "feedback_capability_redirect",
-            _ => "feedback_capability_request_failed",
+            401 | 403 => oak_core::ErrorCode::FeedbackCapabilityUnauthorized,
+            404 | 405 => oak_core::ErrorCode::FeedbackCapabilityUnavailable,
+            300..=399 => oak_core::ErrorCode::FeedbackCapabilityRedirect,
+            _ => oak_core::ErrorCode::FeedbackCapabilityRequestFailed,
         };
         return Err(failed(format!("feedback capability discovery returned HTTP {status}; the endpoint may be unavailable or access denied. No transition was sent. Check platform-admin login and server support with the operator; redirects and legacy mutation fallback are not supported.")));
     }
-    context.code = "feedback_capability_invalid";
+    context.code = oak_core::ErrorCode::FeedbackCapabilityInvalid;
     let capability: serde_json::Value = bounded_json(capability)
         .await
         .map_err(|_| failed("invalid feedback capability response; no transition was sent"))?;
@@ -177,16 +172,16 @@ async fn try_run(work: &Path, options: Options, context: &mut FailureContext) ->
     let capability: Capability = serde_json::from_value(capability)
         .map_err(|_| failed("invalid feedback capability response; no transition was sent"))?;
     if capability.schema_version == 1 && capability.feedback_transition_v1 == 0 {
-        context.code = "feedback_transition_unavailable";
+        context.code = oak_core::ErrorCode::FeedbackTransitionUnavailable;
         return Err(failed("feedback_transition_v1 is not advertised by this server; no transition was sent. The capability may be disabled or not yet supported. Use the existing authorized feedback web interface, or ask the server operator about rollout. This command does not activate the feature or fall back to legacy writes."));
     }
     if capability.schema_version != 1 || capability.feedback_transition_v1 != 1 {
-        context.code = "feedback_capability_unsupported";
+        context.code = oak_core::ErrorCode::FeedbackCapabilityUnsupported;
         return Err(failed(
             "unsupported feedback capability version; no transition was sent. Check client/server compatibility with the server operator",
         ));
     }
-    context.code = "feedback_transition_preflight_failed";
+    context.code = oak_core::ErrorCode::FeedbackTransitionPreflightFailed;
     let observed = inventory::resolve_item(&api, &options.item).await?;
     let mut body =
         serde_json::json!({"protocol":PROTOCOL,"expected_revision":options.expected_revision});
@@ -220,17 +215,17 @@ async fn try_run(work: &Path, options: Options, context: &mut FailureContext) ->
     // Any ambiguous failure from here on must never claim no mutation was sent.
     context.transition_sent = true;
     context.outcome = "unconfirmed";
-    context.code = "feedback_transition_unconfirmed";
+    context.code = oak_core::ErrorCode::FeedbackTransitionUnconfirmed;
     let response = request.send().await.map_err(|_| unconfirmed(&refresh))?;
     let status = response.status();
     if status == reqwest::StatusCode::PRECONDITION_FAILED {
         context.outcome = "rejected";
-        context.code = "revision_conflict";
+        context.code = oak_core::ErrorCode::RevisionConflict;
         return Err(failed(format!("revision_conflict: the ticket changed. Refresh with `{refresh}` and reconcile before issuing a new transition; the supplied revision was not replaced or retried.")));
     }
     if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT {
         context.outcome = "rejected";
-        context.code = "feedback_transition_rejected";
+        context.code = oak_core::ErrorCode::FeedbackTransitionRejected;
         return Err(failed(format!("feedback transition rejected: HTTP {}; review permissions, activation and arguments before retrying",status.as_u16())));
     }
     if status != reqwest::StatusCode::OK {
@@ -275,7 +270,7 @@ async fn try_run(work: &Path, options: Options, context: &mut FailureContext) ->
         revision: receipt.revision,
     };
     context.outcome = "confirmed";
-    context.code = "feedback_transition_output_failed";
+    context.code = oak_core::ErrorCode::FeedbackTransitionOutputFailed;
     if options.json {
         output::print_json(&receipt).map_err(failed)?;
     } else {

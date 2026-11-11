@@ -152,37 +152,32 @@ pub async fn run(work_path: &Path, opts: FeedbackOptions) -> Result<()> {
 
     let resp = match req.send().await {
         Ok(resp) => resp,
-        Err(e) => {
-            output::error(&format!("could not reach {remote}: {e}"));
-            std::process::exit(1);
-        }
+        Err(e) => return fail_send(format!("could not reach {remote}: {e}")),
     };
 
     let status = resp.status();
     if status.as_u16() == 429 {
-        output::error("You're sending feedback too fast — try again in an hour.");
-        std::process::exit(1);
+        return fail_send("You're sending feedback too fast — try again in an hour.".to_string());
     }
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
         let msg = serde_json::from_str::<ApiError>(&text)
             .map(|e| e.error)
             .unwrap_or(text);
-        if msg.trim().is_empty() {
-            output::error(&format!("server rejected the feedback: HTTP {status}"));
+        return fail_send(if msg.trim().is_empty() {
+            format!("server rejected the feedback: HTTP {status}")
         } else {
-            output::error(&format!("server rejected the feedback: {status}: {msg}"));
-        }
-        std::process::exit(1);
+            format!("server rejected the feedback: {status}: {msg}")
+        });
     }
 
     let parsed: FeedbackResponse = match resp.json().await {
         Ok(parsed) => parsed,
         Err(_) => {
-            output::error(
-                "could not parse server response: invalid JSON or unexpected response shape",
-            );
-            std::process::exit(1);
+            return fail_send(
+                "could not parse server response: invalid JSON or unexpected response shape"
+                    .to_string(),
+            )
         }
     };
 
@@ -269,8 +264,9 @@ fn acquire_message(
     }
 
     if !std::io::stdin().is_terminal() {
-        eprintln!("No message provided. Use -m <text> or --file <path>.");
-        std::process::exit(2);
+        return Err(OakError::InvalidArgument(
+            "No message provided. Use -m <text> or --file <path>.".to_string(),
+        ));
     }
 
     edit_message_interactively(name, email)
@@ -647,44 +643,38 @@ fn scalar_str(value: &serde_json::Value) -> Option<String> {
 /// command documents it (human stderr or a JSON envelope; exit 1 for
 /// server/network, 2 for usage).
 pub async fn link(work_path: &Path, opts: FeedbackLinkOptions) -> Result<()> {
-    let json = opts.json;
-    report(try_link(work_path, opts).await, json, true)
+    report(try_link(work_path, opts).await, true)
 }
 
 /// `oak feedback unlink <fb-N>` — drop a link. See [`try_unlink`].
 pub async fn unlink(work_path: &Path, opts: FeedbackUnlinkOptions) -> Result<()> {
-    let json = opts.json;
-    report(try_unlink(work_path, opts).await, json, true)
+    report(try_unlink(work_path, opts).await, true)
 }
 
-/// Report a shared feedback outcome without bypassing the JSON contract.
-/// Human usage errors go back through `main`'s generic handler. JSON errors
-/// use its envelope while preserving feedback's usage exit 2 and remote exit 1;
-/// the repo-wide table would map a server error to 6.
-fn report(outcome: LinkResult<()>, json: bool, mutating: bool) -> Result<()> {
-    match outcome {
-        Ok(()) => Ok(()),
-        Err(error) if json => {
-            let cause = match &error {
-                FeedbackLinkError::Usage(message) => OakError::InvalidArgument(message.clone()),
-                FeedbackLinkError::Failed(message) => OakError::Server(message.clone()),
-            };
-            let mut envelope = output::JsonErrorEnvelope::from_error(&cause);
-            // Feedback can run outside a checkout; generic repo status advice
-            // is unrelated. A failed mutation response cannot authorize replay.
-            envelope.error.recommended_next_commands.clear();
-            if mutating && matches!(error, FeedbackLinkError::Failed(_)) {
-                envelope.error.retryable = Some(false);
-            }
-            output::print_json_error_envelope(&envelope)?;
-            output::exit_process(error.exit_code())
-        }
-        Err(FeedbackLinkError::Usage(msg)) => Err(OakError::InvalidArgument(msg)),
-        Err(FeedbackLinkError::Failed(msg)) => {
-            output::error(&msg);
-            output::exit_process(1)
-        }
-    }
+/// Turn a shared feedback outcome into the error `main`'s one epilogue
+/// reports (stderr text, or the JSON envelope). Feedback's own exit codes —
+/// usage 2, failed request 1 rather than the remote class — and its advice
+/// are decided by the contract mapping for `OakError::FeedbackFailed`, not
+/// here. `replay_is_unsafe`: the request was a mutation whose failed
+/// response cannot authorize sending it again.
+fn report(outcome: LinkResult<()>, replay_is_unsafe: bool) -> Result<()> {
+    outcome.map_err(|error| match error {
+        FeedbackLinkError::Usage(message) => OakError::InvalidArgument(message),
+        FeedbackLinkError::Failed(message) => OakError::FeedbackFailed {
+            message,
+            usage: false,
+            code: oak_core::ErrorCode::RemoteError,
+            retryable: replay_is_unsafe.then_some(false),
+            next_commands: Vec::new(),
+            transition: None,
+        },
+    })
+}
+
+/// A failed `oak feedback` submission (could not reach the server, rate
+/// limited, rejected). Whether sending again can work is not known here.
+fn fail_send(message: String) -> Result<()> {
+    report(Err(FeedbackLinkError::Failed(message)), false)
 }
 
 /// The whole of `oak feedback link`, as a value-returning function so every

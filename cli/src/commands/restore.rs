@@ -12,12 +12,52 @@ use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
 /// Restore working directory files to their HEAD state (or a specified source)
+/// What a reset/restore actually did to the working tree: the tracked paths
+/// it wrote back to their committed content and the untracked paths it
+/// deleted. Both empty when there was nothing to do (or the user declined).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DiscardOutcome {
+    pub reverted: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
+impl DiscardOutcome {
+    /// From the plan the materializer just applied successfully. Planned
+    /// tracked entries are display rows (`  revert:  PATH`); the path follows
+    /// the label.
+    pub(crate) fn from_plan(tracked_rows: &[String], deleted: &[String]) -> Self {
+        Self {
+            reverted: tracked_rows
+                .iter()
+                .map(|row| {
+                    let row = row.trim_start();
+                    row.split_once(": ")
+                        .map(|(_, path)| path.trim_start())
+                        .unwrap_or(row)
+                        .to_string()
+                })
+                .collect(),
+            deleted: deleted.to_vec(),
+        }
+    }
+}
+
 pub fn run(
     cwd: &Path,
     paths: &[std::path::PathBuf],
     source: Option<&str>,
     force: bool,
 ) -> Result<()> {
+    run_reporting(cwd, paths, source, force).map(|_| ())
+}
+
+/// [`run`], returning what was actually discarded (for the `--json` receipt).
+pub fn run_reporting(
+    cwd: &Path,
+    paths: &[std::path::PathBuf],
+    source: Option<&str>,
+    force: bool,
+) -> Result<DiscardOutcome> {
     // Literal HEAD has all the default-source semantics, including current
     // branch selection, unborn repositories, output, and ignored-path warnings.
     let source = source.filter(|src| *src != "HEAD");
@@ -47,7 +87,7 @@ pub fn run(
             Some(h) => h,
             None => {
                 output::info("No commits yet, nothing to restore from");
-                return Ok(());
+                return Ok(DiscardOutcome::default());
             }
         };
 
@@ -196,7 +236,7 @@ pub fn run(
         } else {
             output::info("Specified paths are already at source state, nothing to restore");
         }
-        return Ok(());
+        return Ok(DiscardOutcome::default());
     }
 
     // Both streams, not just stdin: the confirmation below prints the question
@@ -238,7 +278,7 @@ pub fn run(
         let input = input.trim().to_lowercase();
         if input != "y" && input != "yes" {
             output::info("Restore cancelled");
-            return Ok(());
+            return Ok(DiscardOutcome::default());
         }
     }
 
@@ -292,7 +332,10 @@ pub fn run(
         super::commit::explain_now_ignored_unclearable(&still_ignored, "restore");
     }
 
-    Ok(())
+    Ok(DiscardOutcome::from_plan(
+        &files_to_restore,
+        &files_to_delete,
+    ))
 }
 
 fn find_new_files(

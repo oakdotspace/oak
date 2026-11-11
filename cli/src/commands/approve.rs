@@ -128,7 +128,8 @@ pub fn merge_refusal(branch: &str, body: &[u8]) -> Option<OakError> {
         _ => "",
     };
     Some(OakError::ApprovalRefused {
-        code: "approvals_required".to_string(),
+        code: oak_core::ErrorCode::ApprovalsRequired,
+        server_code: None,
         message: format!(
             "Merge refused: branch '{branch}' needs approval from the owners of: {needs}. \
              Waiting won't clear this: ask an owner who didn't work on the branch to approve \
@@ -168,22 +169,38 @@ fn refusal(target: &Target, status: reqwest::StatusCode, body: &[u8]) -> OakErro
         &target.branch,
     );
     // The capability check answers before the handler, with no `code`.
-    let (code, hint, next) = match code {
+    // The server's reason is parsed into the closed code set here, where it
+    // is received. Every reason the server's table emits keeps its exact
+    // string; one this client does not know is `approval_refused`, with the
+    // raw value kept as `server_code`.
+    use oak_core::ErrorCode;
+    let (code, server_code, hint, next) = match code {
         Some("review_key_required") | None if status == reqwest::StatusCode::FORBIDDEN => (
-            "review_key_required".to_string(),
+            ErrorCode::ReviewKeyRequired,
+            None,
             format!("\nBranch page: {branch_page}"),
             vec![format!("oak open --print")],
         ),
         Some("branch_moved") => (
-            "branch_moved".to_string(),
+            ErrorCode::BranchMoved,
+            None,
             " — `oak pull`, review the new head and approve again".to_string(),
             vec!["oak pull".to_string()],
         ),
-        Some(other) => (other.to_string(), String::new(), Vec::new()),
-        None => ("approval_refused".to_string(), String::new(), Vec::new()),
+        Some(other) => match ErrorCode::from_approval_reason(other) {
+            Some(code) => (code, None, String::new(), Vec::new()),
+            None => (
+                ErrorCode::ApprovalRefused,
+                Some(other.to_string()),
+                String::new(),
+                Vec::new(),
+            ),
+        },
+        None => (ErrorCode::ApprovalRefused, None, String::new(), Vec::new()),
     };
     OakError::ApprovalRefused {
         code,
+        server_code,
         message: format!(
             "{}{hint}",
             message.unwrap_or_else(|| format!("Approval refused (HTTP {status})"))

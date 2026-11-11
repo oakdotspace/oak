@@ -1161,21 +1161,26 @@ async fn probe_remote_description(
     })
 }
 
-fn description_stale(branch: &str, state: &str, message: String) -> OakError {
+fn description_stale(
+    branch: &str,
+    state: oak_core::DescriptionStaleState,
+    message: String,
+) -> OakError {
     let quoted = crate::output::shell_quote(branch);
+    use oak_core::DescriptionStaleState as State;
     let refresh_commands = match state {
-        "remote_changed" => vec![
+        State::RemoteChanged => vec![
             "oak pull --branch-only --json".to_string(),
             format!("oak branch show --remote --json -- {quoted}"),
         ],
-        _ => vec![
+        State::PendingLocalEdit | State::RemoteUnverified | State::LocalChanged => vec![
             format!("oak branch show --remote --json -- {quoted}"),
             "oak status --json".to_string(),
         ],
     };
     OakError::DescriptionStale {
         branch: branch.to_string(),
-        state: state.to_string(),
+        state,
         message,
         refresh_commands,
     }
@@ -1230,7 +1235,7 @@ async fn append_current_branch_with_outcome(
                 .map_err(|error| {
                     description_stale(
                         &name,
-                        "remote_unverified",
+                        oak_core::DescriptionStaleState::RemoteUnverified,
                         format!(
                             "Refusing to append to the description of branch '{name}': the remote description could not be read ({error}), so the local copy cannot be verified as current. Nothing was changed."
                         ),
@@ -1246,7 +1251,7 @@ async fn append_current_branch_with_outcome(
                 RemoteDescriptionProbe::Found(_) if pending => {
                     return Err(description_stale(
                         &name,
-                        "pending_local_edit",
+                        oak_core::DescriptionStaleState::PendingLocalEdit,
                         format!(
                             "Refusing to append to the description of branch '{name}': the local description has unpublished edits that differ from the remote one, so appending would overwrite the remote text. Inspect both (`oak branch show --remote --json -- {}`), then publish the full text you want with `oak desc --file <file>`. Nothing was changed.",
                             crate::output::shell_quote(&name)
@@ -1256,7 +1261,7 @@ async fn append_current_branch_with_outcome(
                 RemoteDescriptionProbe::Found(_) => {
                     return Err(description_stale(
                         &name,
-                        "remote_changed",
+                        oak_core::DescriptionStaleState::RemoteChanged,
                         format!(
                             "Refusing to append to the description of branch '{name}': the remote description changed since this checkout last synced it. Refresh with `oak pull --branch-only`, review it, then re-run the append. Nothing was changed."
                         ),
@@ -1275,7 +1280,7 @@ async fn append_current_branch_with_outcome(
     if current != local {
         return Err(description_stale(
             &name,
-            "local_changed",
+            oak_core::DescriptionStaleState::LocalChanged,
             format!(
                 "Refusing to append to the description of branch '{name}': it changed locally while the remote copy was being checked. Re-run the append. Nothing was changed."
             ),

@@ -621,7 +621,12 @@ async fn pull_json_divergence_conflict_prints_receipt_and_exits_5() {
     let mut docs = serde_json::Deserializer::from_str(&stdout).into_iter::<serde_json::Value>();
     let json = docs.next().expect("one receipt").expect("valid JSON");
     assert!(docs.next().is_none(), "exactly one document: {stdout}");
-    assert!(json.get("error").is_none(), "receipt, not envelope: {json}");
+    // The receipt carries the failure as its trailing `error` object.
+    assert_eq!(json["error"]["code"], "conflict_detected", "{json}");
+    assert_eq!(
+        json["error"]["recommended_next_commands"],
+        json["recommended_next_commands"]
+    );
     assert_eq!(json["branch"], "tester");
     assert_eq!(json["head_before"], old_tip.as_str());
     assert_eq!(json["convergence"], "conflict");

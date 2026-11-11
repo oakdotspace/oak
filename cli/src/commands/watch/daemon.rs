@@ -350,7 +350,7 @@ pub(crate) fn load_remote_for(repo: &dyn Repository) -> Result<(String, String, 
     let url = crate::commands::push::env_remote_override().or(url);
     match (url, owner, name) {
         (Some(url), Some(owner), Some(name)) => Ok((url, owner, name)),
-        _ => Err(OakError::Config(format!(
+        _ => Err(OakError::RepoNotLinked(format!(
             "this checkout is not linked to an Oak remote yet, so there is nothing to watch. Publish it first with `{}`.",
             crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND
         ))),

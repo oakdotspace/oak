@@ -3222,11 +3222,11 @@ pub async fn finish_json(path: &Path, description: &str) -> Result<MountFinishJs
 async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson> {
     if description.trim().is_empty() {
         return Err(mount_finish_preflight_error(
-            "invalid_description",
+            oak_core::FinishBlocker::InvalidDescription,
             "oak mount finish requires a non-empty --desc or --desc-file",
             mount_finish_preflight_pending_phases(),
             Some("oak mount finish <path> --desc-file <file> --json".to_string()),
-            &["oak mount status --json --compact"],
+            &[crate::contract::MOUNT_LIST_JSON],
         ));
     }
     let dest = mount_dest_for(path)?.ok_or_else(|| {
@@ -3239,7 +3239,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
 
     if load_sync_state(&state_dir)?.is_some() {
         return Err(mount_finish_preflight_error(
-            "sync_in_progress",
+            oak_core::FinishBlocker::SyncInProgress,
             "mount has a pull in progress; run `oak pull --continue` after resolving conflicts, \
              or `oak pull --abort`, before `oak mount finish`.",
             mount_finish_preflight_pending_phases(),
@@ -3331,7 +3331,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
             } = &e
             {
                 let mut commands = reconciliation_commands.clone();
-                commands.push("oak mount status --json --compact".to_string());
+                commands.push(crate::contract::MOUNT_LIST_JSON.to_string());
                 return Err(mount_finish_phase_failed_owned(
                     "push",
                     &completed_phases,
@@ -3350,7 +3350,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
             } = &e
             {
                 let mut commands = recommended_next_commands.clone();
-                commands.push("oak mount status --json --compact".to_string());
+                commands.push(crate::contract::MOUNT_LIST_JSON.to_string());
                 return Err(mount_finish_phase_failed_owned(
                     "push",
                     &completed_phases,
@@ -3406,7 +3406,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
                 } = &e
                 {
                     let mut commands = reconciliation_commands.clone();
-                    commands.push("oak mount status --json --compact".to_string());
+                    commands.push(crate::contract::MOUNT_LIST_JSON.to_string());
                     mount_finish_phase_failed_owned(
                         "metadata_sync",
                         &completed_phases,
@@ -3486,7 +3486,7 @@ async fn finish_inner(path: &Path, description: &str) -> Result<MountFinishJson>
                 dest.display()
             ),
             Some("oak mount end".to_string()),
-            &["oak mount status --json --compact"],
+            &[crate::contract::MOUNT_LIST_JSON],
         )
     })?;
     Ok(result)
@@ -3634,25 +3634,25 @@ fn mount_finish_missing_remote_repo_error(
     pending_phases: &[&str],
 ) -> OakError {
     mount_finish_preflight_error(
-        "remote_repo_missing",
+        oak_core::FinishBlocker::RemoteRepoMissing,
         format!(
             "oak mount finish reached {endpoint} at {remote}, but the remote repo does not exist and this finish has no push phase to create it."
         ),
         pending_phases,
         Some("oak push".to_string()),
-        &["oak mount status --json --compact"],
+        &[crate::contract::MOUNT_LIST_JSON],
     )
 }
 
 fn mount_finish_auth_missing_error(remote: &str, pending_phases: &[&str]) -> OakError {
     mount_finish_preflight_error(
-        "auth_missing",
+        oak_core::FinishBlocker::AuthMissing,
         format!(
             "oak mount finish requires credentials for {remote} before it can finalize. Run `oak login -r {remote}` and retry."
         ),
         pending_phases,
         Some(format!("oak login -r {remote}")),
-        &["oak mount status --json --compact"],
+        &[crate::contract::MOUNT_LIST_JSON],
     )
 }
 
@@ -3664,23 +3664,23 @@ fn mount_finish_remote_preflight_error(
 ) -> OakError {
     if is_remote_auth_error(&error) {
         mount_finish_preflight_error(
-            "auth_failed",
+            oak_core::FinishBlocker::AuthFailed,
             format!(
                 "oak mount finish could not authenticate to remote repo {endpoint} at {remote} before mutating local mount state: {error}. Run `oak login -r {remote}` and retry."
             ),
             pending_phases,
             Some(format!("oak login -r {remote}")),
-            &["oak mount status --json --compact"],
+            &[crate::contract::MOUNT_LIST_JSON],
         )
     } else {
         mount_finish_preflight_error(
-            "remote_unreachable",
+            oak_core::FinishBlocker::RemoteUnreachable,
             format!(
                 "oak mount finish could not reach remote repo {endpoint} at {remote} before mutating local mount state: {error}",
             ),
             pending_phases,
             Some("oak mount finish <path> --desc-file <file> --json".to_string()),
-            &["oak mount status --json --compact", "oak push"],
+            &[crate::contract::MOUNT_LIST_JSON, "oak push"],
         )
     }
 }
@@ -3700,14 +3700,14 @@ fn mount_finish_preflight_pending_phases() -> &'static [&'static str] {
 }
 
 fn mount_finish_preflight_error(
-    blocker: impl Into<String>,
+    blocker: oak_core::FinishBlocker,
     message: impl Into<String>,
     pending_phases: &[&str],
     retry_command: Option<String>,
     manual_recovery_commands: &[&str],
 ) -> OakError {
     OakError::FinishPreflight(Box::new(oak_core::FinishPreflightError {
-        blocker: blocker.into(),
+        blocker,
         message: message.into(),
         pending_phases: pending_phases
             .iter()

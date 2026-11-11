@@ -200,11 +200,11 @@ mod tests {
         let err = run(temp.path(), None).unwrap_err();
         assert!(matches!(
             resolve_target(temp.path()).unwrap_err(),
-            OakError::Config(_)
+            OakError::RepoNotLinked(_)
         ));
         let msg = err.to_string();
         assert!(
-            matches!(err, OakError::Config(_)),
+            matches!(err, OakError::RepoNotLinked(_)),
             "expected local configuration error, got: {msg}"
         );
         assert!(msg.contains("not linked to an Oak remote"), "error: {msg}");

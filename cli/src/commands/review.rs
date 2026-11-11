@@ -5453,6 +5453,15 @@ fn worktree_diff_json_with_scope(
     Ok(dirty)
 }
 
+/// Whether a recommendation list contains an actual merge (`oak merge ...`),
+/// as opposed to the dry run.
+fn recommends_merge(commands: &[String]) -> bool {
+    commands.iter().any(|command| {
+        (command == "oak merge" || command.starts_with("oak merge "))
+            && !command.contains("--dry-run")
+    })
+}
+
 /// `oak merge --dry-run --json`: predict the merge and certify the prediction.
 ///
 /// Certification needs the target head this merge would actually land on, so
@@ -5494,7 +5503,31 @@ pub fn merge_preview_branch_json(
         | (true, crate::resolve::Backend::Git { .. }, _)
         | (false, _, _) => remote_head::on_record(repo.as_ref())?,
     };
-    let preview = merge_preview_for_branch(repo.as_ref(), &branch_name, &target)?;
+    let mut preview = merge_preview_for_branch(repo.as_ref(), &branch_name, &target)?;
+    // `oak merge` is recommended only when the evidence in hand says it
+    // would be accepted. The assessment cannot see the working tree; the
+    // dry-run can: `oak merge` of the checked-out branch refuses a dirty
+    // tree (exit 4), so checkpoint first and re-run the dry run.
+    if recommends_merge(&preview.recommended_next_commands)
+        && repo.get_current_branch_name()?.as_deref() == Some(branch_name.as_str())
+    {
+        let (changes, _, _) =
+            crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
+        if !changes.is_empty() {
+            preview.recommended_next_commands = vec![
+                "oak commit --json".to_string(),
+                format!(
+                    "oak merge --dry-run {} --json",
+                    output::shell_quote(&branch_name)
+                ),
+            ];
+            preview.merge_would_succeed = Some(false);
+            preview.caveats.push(format!(
+                "The working tree has {} uncommitted change(s): `oak merge` refuses a dirty tree, and they are not part of this prediction.",
+                changes.len()
+            ));
+        }
+    }
     let violations = preview.invariant_violations.clone().unwrap_or_default();
     // Fail closed: a claimed prediction with no merge_safety block at all
     // must not exit 0 as if it were certified safe (fb-105 hardening).
@@ -5515,61 +5548,78 @@ pub fn merge_preview_branch_json(
             None => Some("merge_safety_block_missing"),
         }
     };
-    output::print_json(&preview)?;
-    // From here on the payload IS this run's JSON document — *provided it
-    // actually reached stdout*: the verdict errors below must not be
-    // followed by an error envelope on stdout. Failures ABOVE this line (not
-    // a repository, unresolvable branch) never reach it, so they still get
-    // the envelope; and `mark_json_payload_emitted` itself no-ops when the
-    // write was lost, so a payload that never landed still gets one too.
-    output::mark_json_payload_emitted();
-    if !violations.is_empty() {
-        // Explicit blocking verdict: the JSON above carries the canonical
-        // path list (invariant_violations) and the tree evidence
+    // A failing verdict is reported IN the document: the same `error` body
+    // the envelope would carry (code, message, next commands) is embedded
+    // next to the evidence, so a non-zero exit always has `error.code` and
+    // stdout still holds exactly one JSON document. Failures ABOVE this line
+    // (not a repository, unresolvable branch) get the plain envelope.
+    let verdict_error = if !violations.is_empty() {
+        // Explicit blocking verdict: the JSON carries the canonical path
+        // list (invariant_violations) and the tree evidence
         // (merge_safety.reasons); the non-zero exit makes the dry-run itself
         // fail loudly instead of reporting "clean".
-        return Err(OakError::MergeInvariantViolation(format!(
-            "the predicted merge result destroys target-side state the branch never touched \
-             ({}). Do not merge; rebuild the change on the current target instead \
-             (full path list in invariant_violations in the --json output).",
-            crate::commands::merge_safety::bounded_path_list(&violations)
-        )));
+        Some(OakError::MergeInvariantViolation {
+            detail: format!(
+                "the predicted merge result destroys target-side state the branch never touched \
+                 ({}). Do not merge; rebuild the change on the current target instead \
+                 (full path list in invariant_violations in the --json output).",
+                crate::commands::merge_safety::bounded_path_list(&violations)
+            ),
+            next_commands: preview.recommended_next_commands.clone(),
+        })
+    } else {
+        uncertified_cause.map(|cause| {
+            // Distinct non-zero exit (7) so automation can tell "certified
+            // safe" (0) from "unable to certify" without parsing JSON.
+            let detail = if cause == "prediction_unavailable" {
+                "no merge prediction could be produced from local data, so the four-tree \
+                 merge-safety classification never ran (see caveats in the --json output)"
+            } else {
+                "details in merge_safety.reasons in the --json output"
+            };
+            let next = match (&target.source, offline) {
+                (RemoteHeadSource::Unverified { error }, _) => format!(
+                    "The target head could not be verified against the remote ({error}); retry \
+                     `oak merge --dry-run {branch_name} --json` once that is resolved"
+                ),
+                (RemoteHeadSource::Cached { .. } | RemoteHeadSource::LocalOnly, true) => format!(
+                    "--offline skips the remote check that certification needs; re-run `oak merge \
+                     --dry-run {branch_name} --json` without --offline"
+                ),
+                (
+                    RemoteHeadSource::Cached { .. }
+                    | RemoteHeadSource::LocalOnly
+                    | RemoteHeadSource::VerifiedRemote,
+                    _,
+                ) => format!(
+                    "Run `oak fetch` and retry `oak merge --dry-run {branch_name} --json` (or `oak \
+                     branch review {branch_name} --remote --merge-preview --json`)"
+                ),
+            };
+            OakError::MergePredictionUncertified {
+                detail: format!(
+                    "the merge prediction for '{branch_name}' could not be certified against an \
+                     authoritative target head ({cause}). {next}; {detail}."
+                ),
+                // One list: the document's own, derived from the evidence.
+                next_commands: preview.recommended_next_commands.clone(),
+            }
+        })
+    };
+    match verdict_error {
+        Some(error) => {
+            output::print_json_with_error(&preview, &error, Some(path))?;
+            Err(error)
+        }
+        None => {
+            output::print_json(&preview)?;
+            // The payload IS this run's JSON document — provided it actually
+            // reached stdout (`mark_json_payload_emitted` no-ops when the
+            // write was lost, so a lost payload still gets an envelope).
+            output::mark_json_payload_emitted();
+            Ok(())
+        }
     }
-    if let Some(cause) = uncertified_cause {
-        // Distinct non-zero exit (7) so automation can tell "certified
-        // safe" (0) from "unable to certify" without parsing JSON.
-        let detail = if cause == "prediction_unavailable" {
-            "no merge prediction could be produced from local data, so the four-tree \
-             merge-safety classification never ran (see caveats in the --json output)"
-        } else {
-            "details in merge_safety.reasons in the --json output"
-        };
-        let next = match (&target.source, offline) {
-            (RemoteHeadSource::Unverified { error }, _) => format!(
-                "The target head could not be verified against the remote ({error}); retry \
-                 `oak merge --dry-run {branch_name} --json` once that is resolved"
-            ),
-            (RemoteHeadSource::Cached { .. } | RemoteHeadSource::LocalOnly, true) => format!(
-                "--offline skips the remote check that certification needs; re-run `oak merge \
-                 --dry-run {branch_name} --json` without --offline"
-            ),
-            (
-                RemoteHeadSource::Cached { .. }
-                | RemoteHeadSource::LocalOnly
-                | RemoteHeadSource::VerifiedRemote,
-                _,
-            ) => format!(
-                "Run `oak fetch` and retry `oak merge --dry-run {branch_name} --json` (or `oak \
-                 branch review {branch_name} --remote --merge-preview --json`)"
-            ),
-        };
-        return Err(OakError::MergePredictionUncertified(format!(
-            "the merge prediction for '{branch_name}' could not be certified against an \
-             authoritative target head \
-             ({cause}). {next}; {detail}."
-        )));
-    }
-    Ok(())
 }
 
 /// Merge preview for `branch` from local data, with the caller's observation
@@ -5968,6 +6018,11 @@ fn merge_preview_from_evidence(
             },
             conflicts: !clean,
         }
+    } else if clean && changed_files.is_empty() {
+        // Certified and clean, but the branch contributes nothing to the
+        // target: a merge has nothing to land and is refused. Never
+        // recommend it.
+        MergeReadiness::NothingToMerge
     } else if clean {
         MergeReadiness::Clean
     } else {
@@ -5990,12 +6045,18 @@ fn merge_preview_from_evidence(
         conflict_files: conflicts,
         changed_file_count: Some(changed_files.len()),
         changed_files,
-        merge_would_succeed: merge_would_succeed(
-            true,
-            Some(clean),
-            Some(&assessment.invariant_violations),
-            Some(&assessment.json),
-        ),
+        // Nothing to land is refused by the merge itself, so the plain
+        // answer is no even though the prediction is clean and certified.
+        merge_would_succeed: if readiness == MergeReadiness::NothingToMerge {
+            Some(false)
+        } else {
+            merge_would_succeed(
+                true,
+                Some(clean),
+                Some(&assessment.invariant_violations),
+                Some(&assessment.json),
+            )
+        },
         invariant_violations: Some(assessment.invariant_violations),
         merge_safety: Some(assessment.json),
         merge_lineage_evidence: lineage_json_with_count(&comparison, branch_commit_count),
@@ -6158,6 +6219,9 @@ pub(crate) enum MergeReadiness {
         repair_history: bool,
         conflicts: bool,
     },
+    /// Certified, but the branch changes nothing on the target: there is
+    /// nothing to land, and a merge would be refused.
+    NothingToMerge,
     /// Clean and certified.
     Clean,
     /// Certified, with predicted conflicts.
@@ -6208,6 +6272,7 @@ pub(crate) fn merge_next_commands(
             commands.push(format!("oak merge --dry-run {branch} --json"));
             commands
         }
+        MergeReadiness::NothingToMerge => vec!["oak status --json".to_string()],
         MergeReadiness::Clean => vec![format!("oak merge {branch}")],
         MergeReadiness::Conflicts => {
             let mut commands = Vec::new();

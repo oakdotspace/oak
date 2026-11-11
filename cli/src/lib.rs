@@ -5,6 +5,7 @@
 pub mod agent_action;
 pub mod atomic_file;
 pub mod commands;
+pub mod contract;
 pub mod file_permissions;
 pub mod http;
 pub mod materialize;

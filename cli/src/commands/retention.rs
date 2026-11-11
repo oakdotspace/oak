@@ -71,7 +71,13 @@ pub struct ListJson {
     pub rules: Vec<Rule>,
     pub status: Status,
     pub can_edit: bool,
+    /// Exact invocations only; the way to add a rule needs a directory and
+    /// a count, so it is given as `set_command_template` instead.
     pub recommended_next_commands: Vec<String>,
+    /// How to add a rule (`DIR` and `N` are placeholders). Present when the
+    /// caller can edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_command_template: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -176,17 +182,19 @@ pub async fn list(target: RepoTarget, json: bool) -> Result<()> {
     let wire = fetch(&target).await?;
     let slug = target.slug();
     if json {
-        let mut next = Vec::new();
-        if wire.can_edit {
-            next.push(format!("oak retention set DIR --keep N --repo {slug}"));
-        }
+        // A template, not a runnable command (DIR and N are placeholders),
+        // so it is not offered as a recommended command.
+        let set_command_template = wire
+            .can_edit
+            .then(|| format!("oak retention set DIR --keep N --repo {slug}"));
         return output::print_json(&ListJson {
             schema_version: SCHEMA_VERSION,
             repo: slug,
             rules: wire.rules,
             status: wire.status,
             can_edit: wire.can_edit,
-            recommended_next_commands: next,
+            recommended_next_commands: Vec::new(),
+            set_command_template,
         });
     }
     if wire.rules.is_empty() {

@@ -432,6 +432,24 @@ pub fn exit_process(code: i32) -> ! {
     std::process::exit(code);
 }
 
+/// The exit status a *successful* command asked to end with, when its answer
+/// is carried by the exit code (`oak diff --exit-code` → 1 when differences
+/// exist, `oak ci wait` → 3 while running). `0` means none was requested.
+static EXIT_STATUS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Ask `main`'s epilogue to end the process with `code` once the command
+/// returns `Ok`. Commands call this instead of [`exit_process`] so that every
+/// invocation — success, data code, or failure — leaves through the one
+/// epilogue. A command that returns `Err` exits with its error's own code.
+pub fn set_exit_status(code: i32) {
+    EXIT_STATUS.store(code, Ordering::Relaxed);
+}
+
+/// The exit status requested via [`set_exit_status`] (`0` when none).
+pub fn exit_status() -> i32 {
+    EXIT_STATUS.load(Ordering::Relaxed)
+}
+
 /// Whether an interactive prompt can actually reach the user — the gate every
 /// confirmation must consult before asking a question.
 ///
@@ -484,7 +502,7 @@ fn emit_line(s: &str) {
 /// Internal: like [`emit_line`], but for the command's data document. Never
 /// rerouted by [`route_narration_to_stderr`], so a JSON command's one
 /// document still lands on stdout.
-fn emit_data_line(s: &str) {
+fn emit_data_line(s: &str) -> bool {
     let captured = CAPTURE_BUFFER.with(|buf| {
         let mut buf = buf.borrow_mut();
         if let Some(ref mut lines) = *buf {
@@ -497,6 +515,7 @@ fn emit_data_line(s: &str) {
     if !captured {
         write_stdout(s, true);
     }
+    !captured
 }
 
 /// Process-wide: send human narration (success/item/print_line/header lines
@@ -561,8 +580,89 @@ pub fn print_json<T: Serialize>(value: &T) -> oak_core::Result<()> {
             doc.push('}');
         }
     }
-    emit_data_line(&doc);
+    #[cfg(debug_assertions)]
+    assert_emitted_commands_parse(&doc);
+    if emit_data_line(&doc) {
+        // Structural, not hand-marked: once a JSON document has landed on
+        // stdout it IS this run's document, so the failure epilogue never
+        // appends a second one. (A captured document — MCP — or one whose
+        // write was lost does not count.)
+        mark_json_payload_emitted();
+    }
     Ok(())
+}
+
+/// Checks every recommended command of an emitted JSON document against the
+/// real command-line definition. `main` installs the checker (clap lives in
+/// the binary crate); see [`install_command_validator`].
+type CommandValidator = fn(&str) -> std::result::Result<(), String>;
+static COMMAND_VALIDATOR: OnceLock<CommandValidator> = OnceLock::new();
+
+/// Install the checker that decides whether a rendered `oak ...` command
+/// line parses. In debug builds (which is what the test suites run) every
+/// JSON document that passes through [`print_json`] has each command it
+/// recommends — any string under a key ending in `_command`/`_commands` —
+/// checked, and one that does not parse panics. The whole integration suite
+/// is thereby a sweep for unrunnable advice, however the command string was
+/// assembled. Release builds skip the check.
+pub fn install_command_validator(validator: CommandValidator) {
+    let _ = COMMAND_VALIDATOR.set(validator);
+}
+
+/// The `oak ...` command lines a JSON document recommends: every string (or
+/// string in an array) under a key ending in `_command` or `_commands`, and
+/// the `command` of a `recommended_action_detail` object — the single action
+/// an agent is told to run. (A bare `command` key elsewhere is not advice:
+/// a CI step's `command` is the user's own.)
+pub fn recommended_commands_in(document: &serde_json::Value) -> Vec<String> {
+    fn walk(value: &serde_json::Value, under_command_key: bool, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) if under_command_key => {
+                if text.starts_with("oak ") {
+                    found.push(text.clone());
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, under_command_key, found);
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for (key, field) in fields {
+                    let is_command_key = key.ends_with("_command") || key.ends_with("_commands");
+                    walk(field, is_command_key, found);
+                    if key == "recommended_action_detail" {
+                        if let Some(command) = field.get("command") {
+                            walk(command, true, found);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(document, false, &mut found);
+    found
+}
+
+#[cfg(debug_assertions)]
+fn assert_emitted_commands_parse(doc: &str) {
+    let Some(validator) = COMMAND_VALIDATOR.get() else {
+        return;
+    };
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(doc) else {
+        return;
+    };
+    for command in recommended_commands_in(&document) {
+        if let Err(reason) = validator(&command) {
+            panic!(
+                "contract violation: this JSON document recommends a command that does not \
+                 parse.\n  command: {command}\n  reason: {reason}\nBuild recommendations with \
+                 oak_cli::contract::NextCommand."
+            );
+        }
+    }
 }
 
 thread_local! {
@@ -590,6 +690,37 @@ impl Drop for JsonAppendix {
     }
 }
 
+/// Print `value` as this run's one JSON document with the failure it reports
+/// embedded as a trailing top-level `error` object — the same body the error
+/// envelope carries (`code`, `message`, `recommended_next_commands`, ...).
+///
+/// For commands whose document is the evidence for a failing verdict (`oak
+/// merge --dry-run --json` exiting 5 or 7): the caller still returns `err`,
+/// and because the document is marked as emitted the epilogue adds no second
+/// one. A consumer therefore finds `error.code` on every non-zero exit,
+/// whichever shape the document has.
+pub fn print_json_with_error<T: Serialize>(
+    value: &T,
+    err: &oak_core::OakError,
+    cwd: Option<&std::path::Path>,
+) -> oak_core::Result<()> {
+    let mut envelope = JsonErrorEnvelope::from_error_with_path(err, cwd);
+    // One advice list per document: a document that already says what to do
+    // next (its advice is derived from the state it reports) is the
+    // authority, and the embedded error repeats exactly that list.
+    if let Some(serde_json::Value::Array(commands)) = serde_json::to_value(value)?
+        .get("recommended_next_commands")
+        .cloned()
+    {
+        envelope.error.recommended_next_commands = commands
+            .iter()
+            .filter_map(|command| command.as_str().map(str::to_string))
+            .collect();
+    }
+    let _error_field = JsonAppendix::install("error", &envelope.error)?;
+    print_json(value)
+}
+
 pub fn print_json_error_envelope(value: &JsonErrorEnvelope) -> oak_core::Result<()> {
     // An error document never carries a success-path appendix.
     JSON_APPENDIX.with(|slot| slot.borrow_mut().take());
@@ -611,7 +742,8 @@ pub struct OutsideViewJson {
 
 #[derive(Debug, Serialize)]
 pub struct JsonErrorBody {
-    pub code: String,
+    /// One of the closed [`oak_core::ErrorCode`] set; never a generic value.
+    pub code: oak_core::ErrorCode,
     pub message: String,
     pub conflict_paths: Vec<String>,
     pub recommended_next_commands: Vec<String>,
@@ -637,6 +769,14 @@ pub struct JsonErrorBody {
     /// `approvals_required` only: others, which you can't read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden_missing_approvals: Option<usize>,
+    /// The refusal reason exactly as the server sent it, when it is not one
+    /// of the codes this client knows (`code` is then `approval_refused`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_code: Option<String>,
+    /// `oak feedback transition` only: whether the transition was sent and
+    /// its outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feedback_transition: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -669,362 +809,120 @@ impl JsonErrorEnvelope {
         Self::from_error_with_path(err, None)
     }
 
+    /// The envelope for `err`. Code, retryability and next commands come
+    /// from the one contract mapping ([`crate::contract::classify_in`]);
+    /// this only projects the variant's own detail blocks next to them.
     pub fn from_error_with_path(err: &oak_core::OakError, cwd: Option<&std::path::Path>) -> Self {
-        let (code, recommended_next_commands, finish, commit): (
-            &str,
-            Vec<String>,
-            Option<FinishErrorJson>,
-            Option<CommitErrorJson>,
-        ) = match err {
-            oak_core::OakError::RepoNotFound => (
-                "repo_not_found",
-                vec!["oak init".to_string(), "oak clone <repo>".to_string()],
-                None,
-                None,
-            ),
-            oak_core::OakError::RepoLocked => (
-                "repo_locked",
-                vec!["oak status --json".to_string()],
-                None,
-                None,
-            ),
-            oak_core::OakError::InterruptedWorktreeUpdate { next_commands, .. } => (
-                "interrupted_worktree_update",
-                next_commands.clone(),
-                None,
-                None,
-            ),
-            oak_core::OakError::MergeInProgress => (
-                "merge_in_progress",
-                vec![
-                    "oak merge --continue".to_string(),
-                    "oak merge --abort".to_string(),
-                ],
-                None,
-                None,
-            ),
-            oak_core::OakError::MergeConflict(_) | oak_core::OakError::ConflictDetected => (
-                "conflict_detected",
-                vec![
-                    "oak conflict status --json".to_string(),
-                    "oak conflict show --json".to_string(),
-                    "oak pull --continue".to_string(),
-                    "oak pull --abort".to_string(),
-                ],
-                None,
-                None,
-            ),
-            oak_core::OakError::IncompleteAncestry { .. } => (
-                "incomplete_ancestry",
-                vec![
-                    "oak fetch".to_string(),
-                    "oak pull --force".to_string(),
-                    "oak status --json".to_string(),
-                ],
-                None,
-                None,
-            ),
-            oak_core::OakError::IncompleteManifestData { .. } => (
-                "incomplete_manifest_data",
-                vec![
-                    "oak fetch".to_string(),
-                    "oak pull --force".to_string(),
-                    "oak status --json".to_string(),
-                ],
-                None,
-                None,
-            ),
-            oak_core::OakError::IncompleteCommitData { .. } => (
-                "incomplete_commit_data",
-                vec![
-                    "oak fetch".to_string(),
-                    "oak pull --force".to_string(),
-                    "oak status --json".to_string(),
-                ],
-                None,
-                None,
-            ),
-            oak_core::OakError::IncompleteBlobData { .. } => (
-                "incomplete_blob_data",
-                vec![
-                    "oak fetch".to_string(),
-                    "oak pull --force".to_string(),
-                    "oak status --json".to_string(),
-                ],
-                None,
-                None,
-            ),
-            oak_core::OakError::NoVerifiedCommonAncestor { .. } => (
-                "no_verified_common_ancestor",
-                vec![
-                    "oak fetch".to_string(),
-                    "oak pull --force".to_string(),
-                    "oak status --json".to_string(),
-                ],
-                None,
-                None,
-            ),
-            oak_core::OakError::UncommittedChanges | oak_core::OakError::DirtyWorkingTree(_) => (
-                "dirty_worktree",
-                vec!["oak status --json".to_string()],
-                None,
-                None,
-            ),
-            oak_core::OakError::WorktreeCaptureRaced { .. } => (
-                "worktree_capture_raced",
-                vec!["oak change capture --json".to_string()],
-                None,
-                None,
-            ),
-            oak_core::OakError::UnsupportedChangeCaptureFormat(_) => {
-                ("unsupported", Vec::new(), None, None)
-            }
-            oak_core::OakError::CapturedBlobIntegrity { .. } => {
-                ("captured_blob_integrity", Vec::new(), None, None)
-            }
-            oak_core::OakError::CapturedTreeIntegrity { .. } => {
-                ("captured_tree_integrity", Vec::new(), None, None)
-            }
-            oak_core::OakError::ChangeCaptureNotFound { .. } => (
-                "change_capture_not_found",
-                vec!["oak change capture --json".to_string()],
-                None,
-                None,
-            ),
-            oak_core::OakError::ChangeCaptureIntegrity { .. } => {
-                ("change_capture_integrity", Vec::new(), None, None)
-            }
-            oak_core::OakError::ChangeCaptureScopeExcluded { .. } => {
-                ("capture_scope_excluded", Vec::new(), None, None)
-            }
-            oak_core::OakError::InvalidArgument(message)
-                if message.starts_with(crate::commands::commit::DETACHED_HEAD_COMMIT_REFUSAL) =>
-            {
-                (
-                    "invalid_argument",
-                    vec!["oak switch -c <name>".to_string()],
-                    None,
-                    None,
-                )
-            }
-            oak_core::OakError::DiskFull { .. } => ("disk_full", Vec::new(), None, None),
-            oak_core::OakError::Io(error) if error.kind() == std::io::ErrorKind::StorageFull => {
-                ("disk_full", Vec::new(), None, None)
-            }
-            oak_core::OakError::InvalidArgument(_) | oak_core::OakError::InvalidPath(_) => {
-                ("invalid_argument", Vec::new(), None, None)
-            }
-            oak_core::OakError::Config(message) => (
-                "configuration_error",
-                config_recommended_commands(message),
-                None,
-                None,
-            ),
-            oak_core::OakError::RemoteNotConfigured => (
-                "configuration_error",
-                vec![
-                    crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string(),
-                    "oak info --json".to_string(),
-                ],
-                None,
-                None,
-            ),
+        Self::from_error_in(err, &crate::contract::AdviceContext::for_process(cwd), cwd)
+    }
+
+    /// The envelope for `err` classified in an already-built `context`.
+    /// `cwd` only locates the checkout whose paused-conflict paths are
+    /// reported as `conflict_paths`.
+    pub fn from_error_in(
+        err: &oak_core::OakError,
+        context: &crate::contract::AdviceContext,
+        cwd: Option<&std::path::Path>,
+    ) -> Self {
+        let contract = crate::contract::classify_in(err, context);
+        let mut body = JsonErrorBody {
+            code: contract.code,
+            message: bounded_error_message(err),
+            conflict_paths: cwd
+                .map(crate::work_state::conflict_paths_for_path)
+                .unwrap_or_default(),
+            recommended_next_commands: contract.rendered_next_commands(),
+            finish: None,
+            commit: None,
+            state: None,
+            branch: None,
+            retryable: contract.retryable,
+            outside_view: None,
+            missing_approvals: Vec::new(),
+            hidden_missing_approvals: None,
+            server_code: None,
+            feedback_transition: None,
+        };
+        // Detail blocks: each is a projection of one variant's own fields.
+        // They add to the envelope; they never decide code/exit/advice.
+        match err {
             oak_core::OakError::FinishPreflight(details) => {
-                let commands = finish_recommended_commands(
-                    details.retry_command.as_deref(),
-                    &details.manual_recovery_commands,
-                );
-                let pending_phases = if details.pending_phases.is_empty() {
-                    vec![
-                        "description".to_string(),
-                        "commit".to_string(),
-                        "push".to_string(),
-                        "metadata_sync".to_string(),
-                    ]
-                } else {
-                    details.pending_phases.clone()
-                };
-                (
-                    "finish_preflight_failed",
-                    commands,
-                    Some(FinishErrorJson {
-                        phase: "preflight".to_string(),
-                        completed_phases: Vec::new(),
-                        pending_phases,
-                        retry_command: details.retry_command.clone(),
-                        manual_recovery_commands: details.manual_recovery_commands.clone(),
-                        blocker: Some(details.blocker.clone()),
-                    }),
-                    None,
-                )
+                body.finish = Some(FinishErrorJson {
+                    phase: "preflight".to_string(),
+                    completed_phases: Vec::new(),
+                    pending_phases: if details.pending_phases.is_empty() {
+                        vec![
+                            "description".to_string(),
+                            "commit".to_string(),
+                            "push".to_string(),
+                            "metadata_sync".to_string(),
+                        ]
+                    } else {
+                        details.pending_phases.clone()
+                    },
+                    retry_command: details.retry_command.clone(),
+                    manual_recovery_commands: details.manual_recovery_commands.clone(),
+                    blocker: Some(details.blocker.to_string()),
+                });
             }
             oak_core::OakError::FinishPhaseFailed(details) => {
-                let commands = finish_recommended_commands(
-                    details.retry_command.as_deref(),
-                    &details.manual_recovery_commands,
-                );
-                (
-                    "finish_phase_failed",
-                    commands,
-                    Some(FinishErrorJson {
-                        phase: details.phase.clone(),
-                        completed_phases: details.completed_phases.clone(),
-                        pending_phases: details.pending_phases.clone(),
-                        retry_command: details.retry_command.clone(),
-                        manual_recovery_commands: details.manual_recovery_commands.clone(),
-                        blocker: None,
-                    }),
-                    None,
-                )
+                body.finish = Some(FinishErrorJson {
+                    phase: details.phase.clone(),
+                    completed_phases: details.completed_phases.clone(),
+                    pending_phases: details.pending_phases.clone(),
+                    retry_command: details.retry_command.clone(),
+                    manual_recovery_commands: details.manual_recovery_commands.clone(),
+                    blocker: None,
+                });
             }
             oak_core::OakError::CommitPhaseFailed(details) => {
-                let mut commands = details.manual_recovery_commands.clone();
-                if let Some(retry) = &details.retry_command {
-                    if !commands.iter().any(|cmd| cmd == retry) {
-                        commands.insert(0, retry.clone());
-                    }
-                }
-                (
-                    "commit_phase_failed",
-                    commands,
-                    None,
-                    Some(CommitErrorJson {
-                        phase: details.phase.clone(),
-                        committed: details.committed,
-                        pushed: details.pushed,
-                        published: details.published,
-                        remote_contacted: details.remote_contacted,
-                        branch: details.branch.clone(),
-                        head_before: details.head_before.clone(),
-                        head_after: details.head_after.clone(),
-                        unpushed_commit_count: details.unpushed_commit_count,
-                        retry_command: details.retry_command.clone(),
-                        manual_recovery_commands: details.manual_recovery_commands.clone(),
-                    }),
-                )
+                body.commit = Some(CommitErrorJson {
+                    phase: details.phase.clone(),
+                    committed: details.committed,
+                    pushed: details.pushed,
+                    published: details.published,
+                    remote_contacted: details.remote_contacted,
+                    branch: details.branch.clone(),
+                    head_before: details.head_before.clone(),
+                    head_after: details.head_after.clone(),
+                    unpushed_commit_count: details.unpushed_commit_count,
+                    retry_command: details.retry_command.clone(),
+                    manual_recovery_commands: details.manual_recovery_commands.clone(),
+                });
             }
-            oak_core::OakError::IntegrityInconclusive {
-                recommended_next_commands,
-                ..
-            } => (
-                "integrity_inconclusive",
-                recommended_next_commands.clone(),
-                None,
-                None,
-            ),
-            oak_core::OakError::CloneAdmissionTokenTooLarge {
-                recommended_next_commands,
-                ..
-            } => (
-                "clone_admission_token_too_large",
-                recommended_next_commands.clone(),
-                None,
-                None,
-            ),
-            oak_core::OakError::IntegrityAdmissionBusy(_) => (
-                "integrity_admission_busy",
-                invoked_command().into_iter().collect(),
-                None,
-                None,
-            ),
-            oak_core::OakError::Http(_)
-            | oak_core::OakError::Server(_)
-            | oak_core::OakError::R2(_)
-            | oak_core::OakError::RemoteRepoNotFound(_)
-            | oak_core::OakError::RemoteRepoAlreadyExists(_) => (
-                "remote_error",
-                vec!["oak status --json".to_string()],
-                None,
-                None,
-            ),
-            oak_core::OakError::AuthRequired { remote, status } => (
-                if *status == 403 {
-                    "auth_denied"
-                } else {
-                    "auth_required"
-                },
-                vec![
-                    format!("oak login --remote={}", shell_quote(remote)),
-                    format!("oak whoami --remote={}", shell_quote(remote)),
-                ],
-                None,
-                None,
-            ),
-            oak_core::OakError::PublicationUnconfirmed {
-                reconciliation_commands,
-                ..
-            } => (
-                "publication_unconfirmed",
-                reconciliation_commands.clone(),
-                None,
-                None,
-            ),
-            oak_core::OakError::PushCapabilityUnavailable {
-                recommended_next_commands,
-                ..
-            } => (
-                "push_capability_unavailable",
-                recommended_next_commands.clone(),
-                None,
-                None,
-            ),
-            oak_core::OakError::DescriptionStale {
-                refresh_commands, ..
-            } => ("description_stale", refresh_commands.clone(), None, None),
             oak_core::OakError::ApprovalRefused {
-                code,
-                recommended_next_commands,
+                server_code,
+                missing,
+                hidden,
                 ..
-            } => (code.as_str(), recommended_next_commands.clone(), None, None),
-            oak_core::OakError::PathOutsideView {
-                recommended_next_commands,
-                ..
-            } => (
-                "path_outside_view",
-                recommended_next_commands.clone(),
-                None,
-                None,
-            ),
-            _ => ("error", Vec::new(), None, None),
-        };
-        let mut envelope = JsonErrorEnvelope {
+            } => {
+                body.missing_approvals = missing.clone();
+                body.hidden_missing_approvals = (*hidden > 0).then_some(*hidden);
+                body.server_code = server_code.clone();
+            }
+            oak_core::OakError::FeedbackFailed { transition, .. } => {
+                body.feedback_transition = transition.clone();
+            }
+            oak_core::OakError::RootRefused { paths, .. } => {
+                body.conflict_paths = paths.clone();
+            }
+            oak_core::OakError::PathOutsideView { paths, .. } => {
+                body.outside_view = Some(OutsideViewJson {
+                    paths: paths.clone(),
+                });
+            }
+            oak_core::OakError::DescriptionStale { branch, state, .. } => {
+                body.state = Some(state.to_string());
+                body.branch = Some(branch.clone());
+            }
+            // Not a contract decision: most variants simply have no detail
+            // block, and a new variant gets none until one is added here.
+            _ => {}
+        }
+        JsonErrorEnvelope {
             schema_version: crate::work_state::SCHEMA_VERSION,
-            error: JsonErrorBody {
-                code: code.to_string(),
-                message: bounded_error_message(err),
-                conflict_paths: cwd
-                    .map(crate::work_state::conflict_paths_for_path)
-                    .unwrap_or_default(),
-                recommended_next_commands,
-                finish,
-                commit,
-                state: None,
-                branch: None,
-                retryable: None,
-                outside_view: None,
-                missing_approvals: Vec::new(),
-                hidden_missing_approvals: None,
-            },
-        };
-        if let oak_core::OakError::ApprovalRefused {
-            missing, hidden, ..
-        } = err
-        {
-            envelope.error.missing_approvals = missing.clone();
-            envelope.error.hidden_missing_approvals = (*hidden > 0).then_some(*hidden);
-            envelope.error.retryable = Some(false);
+            error: body,
         }
-        if let oak_core::OakError::PathOutsideView { paths, .. } = err {
-            envelope.error.outside_view = Some(OutsideViewJson {
-                paths: paths.clone(),
-            });
-        }
-        if let oak_core::OakError::DescriptionStale { branch, state, .. } = err {
-            envelope.error.state = Some(state.clone());
-            envelope.error.branch = Some(branch.clone());
-            envelope.error.retryable = Some(state == "remote_unverified");
-        }
-        envelope
     }
 }
 
@@ -1099,7 +997,7 @@ fn clone_shallow_retry_for(arguments: &[String]) -> Option<String> {
 
 /// The exact command line this process was invoked with, shell-quoted, for
 /// errors whose natural next step is "retry the same command later".
-fn invoked_command() -> Option<String> {
+pub(crate) fn invoked_command() -> Option<String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.is_empty() {
         return None;
@@ -1124,50 +1022,6 @@ fn redact_argument_userinfo(argument: &str) -> String {
         return crate::http::redact_url_userinfo(argument);
     }
     argument.to_string()
-}
-
-fn finish_recommended_commands(
-    retry_command: Option<&str>,
-    manual_recovery_commands: &[String],
-) -> Vec<String> {
-    let mut commands = Vec::new();
-    if let Some(command) = retry_command {
-        commands.push(command.to_string());
-    }
-    for command in manual_recovery_commands {
-        if !commands.iter().any(|existing| existing == command) {
-            commands.push(command.clone());
-        }
-    }
-    if commands.is_empty() {
-        commands.push("oak agent state --json".to_string());
-    }
-    commands
-}
-
-fn config_recommended_commands(message: &str) -> Vec<String> {
-    let mut commands = Vec::new();
-    if message.contains(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND) {
-        push_unique_command(
-            &mut commands,
-            crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND,
-        );
-    }
-    if let Some(login_command) = backticked_command_starting_with(message, "oak login") {
-        push_unique_command(&mut commands, &login_command);
-    }
-    push_unique_command(&mut commands, "oak info --json");
-    commands
-}
-
-fn backticked_command_starting_with(message: &str, prefix: &str) -> Option<String> {
-    message
-        .split('`')
-        .skip(1)
-        .step_by(2)
-        .map(str::trim)
-        .find(|command| command.starts_with(prefix))
-        .map(str::to_string)
 }
 
 #[derive(Debug, Serialize)]
@@ -2491,27 +2345,21 @@ mod tests {
             vec!["oak info --json".to_string()]
         );
 
-        let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::Config(
+        let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::RepoNotLinked(
             format!(
                 "This repository is not linked to an Oak remote repo. Run `{}` once to link it before using `oak commit --push`.",
                 crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND
             ),
         ));
+        assert_eq!(envelope.error.code, "configuration_error");
+        assert!(envelope
+            .error
+            .message
+            .starts_with("Configuration error: This repository is not linked"));
         assert_eq!(
             envelope.error.recommended_next_commands,
             vec![
                 crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string(),
-                "oak info --json".to_string()
-            ]
-        );
-
-        let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::Config(
-            "No Oak credentials found for https://example.test. Run `oak login -r https://example.test` before using `oak commit --push`.".to_string(),
-        ));
-        assert_eq!(
-            envelope.error.recommended_next_commands,
-            vec![
-                "oak login -r https://example.test".to_string(),
                 "oak info --json".to_string()
             ]
         );

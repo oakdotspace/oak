@@ -3,6 +3,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use super::restore::DiscardOutcome;
 use oak_core::Repository;
 use oak_core::{IgnorePatterns, OakError, Result};
 
@@ -12,6 +13,15 @@ use crate::workdir_lock::WorkdirLock;
 
 /// Reset working directory (or a specific path) to HEAD
 pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
+    run_reporting(cwd, target_path, force).map(|_| ())
+}
+
+/// [`run`], returning what was actually discarded (for the `--json` receipt).
+pub fn run_reporting(
+    cwd: &Path,
+    target_path: Option<&Path>,
+    force: bool,
+) -> Result<DiscardOutcome> {
     let ctx = crate::resolve::resolve(cwd)?;
     let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = ctx.work_tree.clone();
@@ -30,7 +40,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
         Some(h) => h,
         None => {
             output::info("No commits yet, nothing to reset to");
-            return Ok(());
+            return Ok(DiscardOutcome::default());
         }
     };
 
@@ -212,7 +222,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
         } else {
             output::info("Working directory is clean, nothing to reset");
         }
-        return Ok(());
+        return Ok(DiscardOutcome::default());
     }
 
     // Both streams, not just stdin: the confirmation below prints the question
@@ -254,7 +264,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
         let input = input.trim().to_lowercase();
         if input != "y" && input != "yes" {
             output::info("Reset cancelled");
-            return Ok(());
+            return Ok(DiscardOutcome::default());
         }
     }
 
@@ -297,7 +307,7 @@ pub fn run(cwd: &Path, target_path: Option<&Path>, force: bool) -> Result<()> {
         super::commit::explain_now_ignored_unclearable(&still_ignored, "reset");
     }
 
-    Ok(())
+    Ok(DiscardOutcome::from_plan(&files_to_reset, &files_to_delete))
 }
 
 /// Reset working directory to fully match a specific manifest: write every

@@ -7951,7 +7951,7 @@ async fn setup_remote_identity(
     // re-run with, so scripted / agent pushes get an actionable error instead
     // of a stuck prompt.
     if !is_interactive() {
-        return Err(OakError::Config(format!(
+        return Err(OakError::RepoNotLinked(format!(
             "This repository isn't linked to a remote, and there's no terminal for the \
              interactive org picker. Re-run with `oak push --repo <org>/<repo>` (or set \
              OAK_REPO=<org>/<repo>), where <org> is an existing organization slug on \

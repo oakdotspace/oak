@@ -111,25 +111,32 @@ pub fn run(cwd: &Path, action: SparseAction) -> Result<()> {
 }
 
 fn list(current: &Option<SparseCone>, json: bool) -> Result<()> {
+    if json {
+        // The data document: printed through `print_json` so it stays on
+        // stdout even when narration is routed to stderr (`--json` on a
+        // subcommand that changes the cone).
+        #[derive(serde::Serialize)]
+        struct Scope<'a> {
+            sparse: bool,
+            paths: &'a [String],
+            schema_version: u32,
+            kind: &'static str,
+        }
+        return output::print_json(&Scope {
+            sparse: current.is_some(),
+            paths: current.as_ref().map(|cone| cone.prefixes()).unwrap_or(&[]),
+            schema_version: crate::work_state::SCHEMA_VERSION,
+            kind: "sparse",
+        });
+    }
     match current {
         Some(cone) => {
-            if json {
-                let arr = serde_json::to_string(cone.prefixes())?;
-                output::print_line(&format!("{{\"sparse\":true,\"paths\":{arr}}}"));
-            } else {
-                output::info("Sparse checkout — scoped to:");
-                for p in cone.prefixes() {
-                    output::print_line(&format!("  {p}"));
-                }
+            output::info("Sparse checkout — scoped to:");
+            for p in cone.prefixes() {
+                output::print_line(&format!("  {p}"));
             }
         }
-        None => {
-            if json {
-                output::print_line("{\"sparse\":false,\"paths\":[]}");
-            } else {
-                output::info("Full checkout (no sparse cone set).");
-            }
-        }
+        None => output::info("Full checkout (no sparse cone set)."),
     }
     Ok(())
 }

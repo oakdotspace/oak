@@ -70,6 +70,11 @@ enum Commands {
         /// or any git server (`oak push` / `oak pull` go through `git`).
         #[arg(long)]
         git: bool,
+
+        /// Emit one JSON receipt on stdout (never prompts): the repository
+        /// path, the branch it starts on, and commits imported from git.
+        #[arg(long, conflicts_with = "git")]
+        json: bool,
     },
 
     /// Create a local checkpoint within the current branch.
@@ -214,6 +219,12 @@ enum Commands {
         /// from the configured remote when it is not available locally.
         #[arg(long, requires = "name", conflicts_with_all = ["create", "detach"])]
         remote: bool,
+
+        /// Emit one JSON receipt on stdout (progress on stderr): the branch
+        /// and head now checked out, and the ones before. Needs NAME or -c
+        /// (the interactive picker cannot run under --json).
+        #[arg(long)]
+        json: bool,
     },
 
     /// Close a branch, defaulting to the current branch
@@ -370,6 +381,11 @@ enum Commands {
         /// Skip confirmation prompt
         #[arg(short, long)]
         force: bool,
+
+        /// Emit one JSON receipt on stdout (the discard list goes to
+        /// stderr). Cannot prompt, so it requires --force.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Browse changes between the working directory, branches, or commits.
@@ -399,7 +415,7 @@ enum Commands {
         short: bool,
 
         /// Apply pending remote-merge branch reconciliation before printing
-        #[arg(long, conflicts_with_all = ["json", "porcelain", "short"])]
+        #[arg(long, conflicts_with_all = ["porcelain", "short"])]
         reconcile: bool,
 
         /// Add a `fingerprint` object to the --json document — the same
@@ -536,8 +552,9 @@ enum Commands {
         /// head_before/after, parent, parent_head_before/after,
         /// commits_fetched, description outcome, convergence, and unknowns.
         /// Exit codes are unchanged (a parent-sync conflict still exits 5
-        /// after printing the receipt).
-        #[arg(long, conflicts_with = "continue")]
+        /// after printing the receipt). With --continue: a small receipt
+        /// (branch and head after the sync completed).
+        #[arg(long)]
         json: bool,
 
         /// Refresh only the current branch head and metadata from the
@@ -554,6 +571,11 @@ enum Commands {
         /// Remote server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
         #[arg(short, long)]
         remote: Option<String>,
+
+        /// Emit one JSON receipt on stdout (progress on stderr): local
+        /// `main` head before and after, and whether it moved.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Reset working directory to HEAD (discard uncommitted changes)
@@ -564,6 +586,11 @@ enum Commands {
         /// Skip confirmation prompt
         #[arg(short, long)]
         force: bool,
+
+        /// Emit one JSON receipt on stdout (the discard list goes to
+        /// stderr). Cannot prompt, so it requires --force.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Clone a repository from the server. With no repository argument,
@@ -1028,6 +1055,10 @@ enum Commands {
         /// Remote server URL
         #[arg(short, long)]
         remote: Option<String>,
+
+        /// Emit machine-readable JSON (`remote`, `username`).
+        #[arg(long)]
+        json: bool,
     },
 
     /// List repositories on an Oak server (read-only)
@@ -1174,6 +1205,10 @@ enum Commands {
         /// Print the resulting branch/commit structure without writing anything.
         #[arg(long)]
         dry_run: bool,
+        /// With --plan: emit one JSON receipt on stdout (the branches the
+        /// plan wrote and their heads; `written: false` for --dry-run).
+        #[arg(long, requires = "plan")]
+        json: bool,
     },
 
     /// Mount remote repositories as virtual filesystems, in the background.
@@ -1945,16 +1980,6 @@ enum QueueCommands {
         #[arg(long)]
         json: bool,
     },
-}
-
-impl QueueCommands {
-    fn json(&self) -> bool {
-        match self {
-            QueueCommands::Add { json, .. }
-            | QueueCommands::Status { json, .. }
-            | QueueCommands::Remove { json, .. } => *json,
-        }
-    }
 }
 
 #[derive(Subcommand)]
@@ -3127,17 +3152,6 @@ enum RootCommands {
 }
 
 impl RootCommands {
-    fn target(&self) -> &RootTargetArgs {
-        match self {
-            RootCommands::List { target, .. }
-            | RootCommands::Show { target, .. }
-            | RootCommands::Create { target, .. }
-            | RootCommands::Archive { target, .. }
-            | RootCommands::Pull { target, .. }
-            | RootCommands::Push { target, .. } => target,
-        }
-    }
-
     /// The shared flags, the action, and whether a destructive action was
     /// confirmed.
     fn into_action(self) -> (RootTargetArgs, commands::root::RootAction, bool) {
@@ -3414,6 +3428,7 @@ enum SiteDomainCommands {
 }
 
 impl SiteCommands {
+    #[cfg(test)]
     fn target(&self) -> &SiteTargetArgs {
         match self {
             SiteCommands::List { target, .. }
@@ -3577,6 +3592,10 @@ enum SparseCommands {
         /// Path prefixes to scope the checkout to (e.g. `src docs/api`).
         #[arg(value_name = "PREFIX", required = true)]
         paths: Vec<String>,
+
+        /// Emit the resulting checkout scope as JSON (progress on stderr).
+        #[arg(long)]
+        json: bool,
     },
 
     /// Add path prefixes to the existing cone, then re-sync the working tree,
@@ -3586,6 +3605,10 @@ enum SparseCommands {
         /// Path prefixes to include (e.g. `libs/shared`).
         #[arg(value_name = "PREFIX", required = true)]
         paths: Vec<String>,
+
+        /// Emit the resulting checkout scope as JSON (progress on stderr).
+        #[arg(long)]
+        json: bool,
     },
 
     /// Remove path prefixes from the cone, then re-sync the working tree,
@@ -3595,12 +3618,20 @@ enum SparseCommands {
         /// Path prefixes to drop (e.g. `libs/shared`).
         #[arg(value_name = "PREFIX", required = true)]
         paths: Vec<String>,
+
+        /// Emit the resulting checkout scope as JSON (progress on stderr).
+        #[arg(long)]
+        json: bool,
     },
 
     /// Drop the cone and return to a full checkout, downloading every file
     /// that was outside it. Refuses (changing nothing) while uncommitted or
     /// untracked files sit anywhere in the working tree.
-    Disable,
+    Disable {
+        /// Emit the resulting checkout scope as JSON (progress on stderr).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3726,275 +3757,232 @@ fn init_logging(always_enable: bool) {
     }
 }
 
-fn command_outputs_structured(command: &Commands) -> bool {
-    match command {
-        Commands::Queue(args) => args.action.json(),
-        Commands::Change { action } => match action {
-            ChangeCommands::Capture { json, .. } | ChangeCommands::Export { json, .. } => *json,
-        },
-        Commands::File {
-            action: FileCommands::Inspect { json, .. },
-        } => *json,
-        Commands::Refs {
-            action: RefsCommands::Inspect { json, .. },
+/// Whether this invocation asked for JSON: `--json` was given at any level
+/// of the command path. Read from the parsed arguments, so it is decided
+/// once, by clap, for every command — a command gains the JSON error
+/// envelope by declaring a `--json` flag and nothing else. (The contract
+/// tests assert every `--json` flag is a boolean with the argument id
+/// `json`, which is what this reads.)
+fn invocation_requests_json(matches: &clap::ArgMatches) -> bool {
+    let mut level = Some(matches);
+    while let Some(current) = level {
+        if matches!(current.try_get_one::<bool>("json"), Ok(Some(true))) {
+            return true;
         }
-        | Commands::Tree {
-            action: TreeCommands::Inspect { json, .. },
-        }
-        | Commands::Environment { json }
-        | Commands::Export { json, .. } => *json,
+        level = current.subcommand().map(|(_, sub)| sub);
+    }
+    false
+}
+
+/// The same question when the arguments did not parse (so there are no
+/// matches to read): a literal `--json` before any `--` separator. A usage
+/// error under `--json` must still produce one JSON document on stdout.
+fn argv_requests_json(args: &[String]) -> bool {
+    args.iter()
+        .skip(1)
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| match arg.strip_prefix("--json") {
+            Some("") => true,
+            // `--json=true` is not accepted by the flag, but it plainly
+            // asks for JSON: the usage error it causes must be a document.
+            Some(value) => value.starts_with('=') && value != "=false",
+            None => false,
+        })
+}
+
+/// Commands whose stdout is machine-readable rows or a hook protocol without
+/// `--json` (`oak status --porcelain`, `oak watch hook`). Like JSON mode they
+/// must stay free of progress animation and the daily version notice; unlike
+/// JSON mode their failures are reported as text on stderr.
+fn command_emits_machine_rows(command: &Commands) -> bool {
+    matches!(
+        command,
         Commands::Status {
-            json,
-            compact,
-            porcelain,
-            short,
-            reconcile: _,
-            fingerprint: _,
-        } => *json || *compact || *porcelain || *short,
-        Commands::Log(LogArgs { json, .. })
-        | Commands::Info { json }
-        | Commands::Diff(DiffArgs { json, .. }) => *json,
-        Commands::Close { json, .. } => *json,
-        Commands::Desc { json, .. } | Commands::Open { json, .. } => *json,
-        Commands::Repo {
-            action:
-                RepoCommands::List { json, .. }
-                | RepoCommands::Visibility { json, .. }
-                | RepoCommands::Move { json, .. }
-                | RepoCommands::Adopt { json, .. },
-        }
-        | Commands::Auth {
-            action: AuthCommands::Status { json, .. },
-        } => *json,
-        Commands::Release { action } => action.target().json,
-        Commands::Site { action } => action.target().json,
-        Commands::Root { action } => action.target().json,
-        Commands::Access { json, .. }
-        | Commands::Retention { json, .. }
-        | Commands::Owners { json, .. }
-        | Commands::Group { json, .. }
-        | Commands::Groups { json, .. }
-        | Commands::Approve { json, .. } => *json,
-        Commands::Ls { json, .. } | Commands::Cat { json, .. } | Commands::Grep { json, .. } => {
-            *json
-        }
-        Commands::Merge { json, .. } => *json,
-        Commands::Commit { json, .. } | Commands::Finish { json, .. } => *json,
-        Commands::Start(StartArgs { json, .. }) => *json,
-        Commands::Watch { json, action, .. } => {
-            *json
-                || matches!(
-                    action,
-                    Some(
-                        WatchCommands::Start { json: true, .. }
-                            | WatchCommands::Stop { json: true }
-                            | WatchCommands::Status { json: true }
-                            | WatchCommands::Hook { .. }
-                    )
-                )
-        }
-        Commands::Config { action } => matches!(
-            action,
-            ConfigCommands::Get { json: true, .. }
-                | ConfigCommands::Set { json: true, .. }
-                | ConfigCommands::Unset { json: true, .. }
-                | ConfigCommands::List { json: true, .. }
-        ),
-        Commands::Push { json, .. } => *json,
-        Commands::Pull { json, .. } => *json,
-        Commands::Clone(CloneArgs { json, .. }) => *json,
-        Commands::Feedback { json, action, .. } => {
-            *json
-                || matches!(
-                    action,
-                    Some(
-                        FeedbackCommands::Link { json: true, .. }
-                            | FeedbackCommands::Unlink { json: true, .. }
-                            | FeedbackCommands::List { json: true, .. }
-                            | FeedbackCommands::Show { json: true, .. }
-                            | FeedbackCommands::Transition { json: true, .. }
-                    )
-                )
-        }
-        Commands::Doctor { json, .. }
-        | Commands::Blob {
-            action: BlobCommands::Info { json, .. },
-        } => *json,
-        Commands::Ci { action } => matches!(
-            action,
-            CiCommands::Trigger { json: true, .. }
-                | CiCommands::Runs { json: true, .. }
-                | CiCommands::Status { json: true, .. }
-                | CiCommands::Wait { json: true, .. }
-                | CiCommands::Logs { json: true, .. }
-                | CiCommands::Rerun { json: true, .. }
-                | CiCommands::Cancel { json: true, .. }
-                | CiCommands::Approve { json: true, .. }
-                | CiCommands::Deploy { json: true, .. }
-        ),
-        Commands::Agent {
-            action: AgentCommands::State { json, .. },
-        } => *json,
-        Commands::Conflict { action } => matches!(
-            action,
-            ConflictCommands::Status { json: true }
-                | ConflictCommands::Show { json: true }
-                | ConflictCommands::Take { json: true, .. }
-        ),
-        Commands::Branch { json, action, .. } => {
-            *json
-                || matches!(
-                    action,
-                    Some(
-                        BranchCommands::List { json: true, .. }
-                            | BranchCommands::Show { json: true, .. }
-                            | BranchCommands::Diff { json: true, .. }
-                            | BranchCommands::Review { json: true, .. }
-                            | BranchCommands::Triage { json: true, .. }
-                            | BranchCommands::Train { json: true, .. }
-                    )
-                )
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        Commands::Mount {
-            action:
-                Some(MountCommands::List { json: true } | MountCommands::Finish { json: true, .. }),
+            porcelain: true,
             ..
-        } => true,
-        _ => false,
+        } | Commands::Status { short: true, .. }
+            | Commands::Watch {
+                action: Some(WatchCommands::Hook { .. }),
+                ..
+            }
+    )
+}
+
+/// The single failure epilogue: every failing invocation leaves through
+/// here, whether the arguments never parsed or the command ran and failed.
+///
+/// In JSON mode it writes exactly one JSON error document to stdout and
+/// nothing about the error to stderr — unless a JSON document already
+/// landed on stdout (`output::print_json` records that; a document that
+/// reports a failing verdict embeds this error, see
+/// `output::print_json_with_error`), in which case stdout is left alone and
+/// the error goes to stderr. Otherwise the error goes to stderr. The exit
+/// code, the code, and the advice all come from the one contract mapping
+/// (`oak_cli::contract::classify_in`), given the context gathered here.
+fn exit_with_error(
+    e: &oak_core::OakError,
+    json_mode: bool,
+    cwd: Option<&std::path::Path>,
+    remote_retry: Option<oak_cli::contract::RemoteRetry>,
+) -> ! {
+    // The `--remote` form of a branch command is only worth offering where
+    // there is a remote to ask.
+    let remote_retry = remote_retry.filter(|_| cwd.is_some_and(checkout_has_configured_remote));
+    let context =
+        oak_cli::contract::AdviceContext::for_process(cwd).with_remote_retry(remote_retry);
+    let contract = oak_cli::contract::classify_in(e, &context);
+    let code = contract.exit.code();
+    // fb-83: when the mapping led with the `--remote` form (the branch asked
+    // for is missing locally), say so in the message as well.
+    let remote_form = context
+        .remote_retry
+        .as_ref()
+        .filter(|retry| contract.next.first() == Some(&retry.command))
+        .map(|retry| retry.command.render());
+    if json_mode && !output::json_payload_emitted() {
+        let mut envelope = output::JsonErrorEnvelope::from_error_in(e, &context, cwd);
+        if let Some(command) = &remote_form {
+            envelope.error.message.push_str(&format!(
+                " (not found locally; it may exist only on the remote: `{command}`)"
+            ));
+        }
+        if let Err(print_err) = output::print_json_error_envelope(&envelope) {
+            output::error(&print_err.to_string());
+        }
+        // The envelope IS the error report, and it goes to *stdout*. If
+        // stdout was genuinely unwritable the caller received nothing at
+        // all, so leave through the checked exit: it reports the loss on
+        // stderr (where a JSON consumer can still see it) and keeps the
+        // error's own nonzero code. A vanished pipe reader records nothing
+        // and is unaffected.
+        output::exit_process(code);
+    }
+    // The non-JSON error report itself is stderr-only, so it cannot be lost
+    // here. What makes skipping the stdout-health check safe is the exit
+    // code, not an absence of earlier stdout writes: the contract's exit
+    // table has no 0, so this path cannot claim success and an unreported
+    // stdout loss can never be mistaken for a clean run. (Plenty of commands
+    // do write stdout before failing into this branch — `oak reset` prints
+    // the whole discard list, then can fail materializing it. The report the
+    // user is entitled to is the error, and that is on stderr.) Re-reporting
+    // a recorded stdout error here would also print it twice whenever `e`
+    // *is* that error, arriving from the epilogue chain.
+    match &remote_form {
+        Some(command) => output::error(&format!(
+            "{e} (not found locally; it may exist only on the remote). Try: {command}"
+        )),
+        None => output::error(&output::bounded_error_message(e)),
+    }
+    std::process::exit(code);
+}
+
+/// A clap usage error, through the same epilogue as every other failure.
+/// JSON mode: one `invalid_argument` document on stdout, exit 2. Otherwise
+/// clap's own rendering on stderr, exit 2.
+fn exit_with_usage_error(err: clap::Error, json_mode: bool) -> ! {
+    if !json_mode {
+        let _ = err.print();
+        std::process::exit(oak_core::ExitCode::Usage.code());
+    }
+    let rendered = err.render().to_string();
+    let message = rendered.trim();
+    let message = message.strip_prefix("error: ").unwrap_or(message);
+    exit_with_error(
+        &oak_core::OakError::Usage(message.to_string()),
+        true,
+        None,
+        None,
+    )
+}
+
+/// Whether `line` is an `oak ...` command line the real argument parser
+/// accepts. Installed as the debug-build check on every recommended command
+/// a JSON document carries (`output::install_command_validator`), and used
+/// by the contract tests.
+fn recommended_command_parses(line: &str) -> Result<(), String> {
+    let words = oak_cli::contract::split_command_line(line)
+        .ok_or_else(|| format!("`{line}` is not a well-formed command line"))?;
+    if words.first().map(String::as_str) != Some("oak") {
+        return Err(format!("`{line}` does not start with `oak`"));
+    }
+    match Cli::try_parse_from(&words) {
+        Ok(_) => Ok(()),
+        // `oak <command> --help` is a valid invocation that clap reports as
+        // an "error" carrying the help text.
+        Err(err) if err.kind() == clap::error::ErrorKind::DisplayHelp => Ok(()),
+        Err(err) => Err(format!("`{line}` does not parse: {}", err.render())),
     }
 }
 
-fn command_outputs_json_error_envelope(command: &Commands) -> bool {
-    match command {
-        Commands::Queue(args) => args.action.json(),
-        Commands::Change { action } => matches!(
-            action,
-            ChangeCommands::Capture { json: true, .. } | ChangeCommands::Export { json: true, .. }
-        ),
-        Commands::File {
-            action: FileCommands::Inspect { json: true, .. },
-        }
-        | Commands::Refs {
-            action: RefsCommands::Inspect { json: true, .. },
-        }
-        | Commands::Tree {
-            action: TreeCommands::Inspect { json: true, .. },
-        }
-        | Commands::Environment { json: true }
-        | Commands::Export { json: true, .. } => true,
-        Commands::Repo {
-            action:
-                RepoCommands::List { json: true, .. }
-                | RepoCommands::Visibility { json: true, .. }
-                | RepoCommands::Move { json: true, .. }
-                | RepoCommands::Adopt { json: true, .. },
-        }
-        | Commands::Auth {
-            action: AuthCommands::Status { json: true, .. },
-        } => true,
-        Commands::Release { action } if action.target().json => true,
-        Commands::Site { action } if action.target().json => true,
-        Commands::Root { action } if action.target().json => true,
-        Commands::Access { json: true, .. }
-        | Commands::Retention { json: true, .. }
-        | Commands::Owners { json: true, .. }
-        | Commands::Group { json: true, .. }
-        | Commands::Groups { json: true, .. }
-        | Commands::Approve { json: true, .. }
-        | Commands::Ls { json: true, .. }
-        | Commands::Cat { json: true, .. }
-        | Commands::Grep { json: true, .. } => true,
-        Commands::Status { json: true, .. }
-        | Commands::Log(LogArgs { json: true, .. })
-        | Commands::Info { json: true }
-        | Commands::Diff(DiffArgs { json: true, .. })
-        | Commands::Close { json: true, .. }
-        | Commands::Desc { json: true, .. }
-        | Commands::Open { json: true, .. }
-        | Commands::Commit { json: true, .. }
-        | Commands::Finish { json: true, .. }
-        | Commands::Start(StartArgs { json: true, .. })
-        | Commands::Watch {
-            json: true,
-            action: None,
-            ..
-        }
-        | Commands::Watch {
-            action:
-                Some(
-                    WatchCommands::Start { json: true, .. }
-                    | WatchCommands::Stop { json: true }
-                    | WatchCommands::Status { json: true },
-                ),
-            ..
-        }
-        | Commands::Config {
-            action:
-                ConfigCommands::Get { json: true, .. }
-                | ConfigCommands::Set { json: true, .. }
-                | ConfigCommands::Unset { json: true, .. }
-                | ConfigCommands::List { json: true, .. },
-        }
-        | Commands::Push { json: true, .. }
-        | Commands::Pull { json: true, .. }
-        | Commands::Clone(CloneArgs { json: true, .. })
-        | Commands::Doctor { json: true, .. }
-        | Commands::Blob {
-            action: BlobCommands::Info { json: true, .. },
-        } => true,
-        // Dry-run included: a dry-run that fails BEFORE printing anything
-        // (not a repository, an unresolvable branch, a rejected flag combo)
-        // must still emit an error envelope, or `--json` silently produces
-        // zero bytes on stdout. Suppression for the post-payload verdict
-        // errors is handled at the error site by
-        // `output::json_payload_emitted()`, which is only true once the
-        // dry-run has actually written its JSON document — a payload write
-        // that failed leaves it false, so the envelope still happens.
-        Commands::Merge { json: true, .. } => true,
-        Commands::Ci { action } => matches!(
-            action,
-            CiCommands::Trigger { json: true, .. }
-                | CiCommands::Runs { json: true, .. }
-                | CiCommands::Status { json: true, .. }
-                | CiCommands::Wait { json: true, .. }
-                | CiCommands::Logs { json: true, .. }
-                | CiCommands::Rerun { json: true, .. }
-                | CiCommands::Cancel { json: true, .. }
-                | CiCommands::Approve { json: true, .. }
-                | CiCommands::Deploy { json: true, .. }
-        ),
-        Commands::Agent {
-            action: AgentCommands::State { json: true, .. },
-        } => true,
-        Commands::Conflict {
-            action:
-                ConflictCommands::Status { json: true }
-                | ConflictCommands::Show { json: true }
-                | ConflictCommands::Take { json: true, .. },
-        } => true,
-        Commands::Branch { json, action, .. } => {
-            *json
-                || matches!(
-                    action,
-                    Some(
-                        BranchCommands::List { json: true, .. }
-                            | BranchCommands::Show { json: true, .. }
-                            | BranchCommands::Diff { json: true, .. }
-                            | BranchCommands::Review { json: true, .. }
-                            | BranchCommands::Triage { json: true, .. }
-                            | BranchCommands::Train { json: true, .. }
-                    )
-                )
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        Commands::Mount {
-            action:
-                Some(MountCommands::List { json: true } | MountCommands::Finish { json: true, .. }),
-            ..
-        } => true,
-        _ => false,
+/// A small JSON receipt for a command whose human output is narration: the
+/// command ran with its narration routed to stderr, succeeded, and this is
+/// its one document. `facts` are values observed after it finished.
+fn print_receipt(kind: &str, facts: serde_json::Value) -> oak_core::Result<()> {
+    let mut receipt = serde_json::Map::new();
+    receipt.insert("schema_version".to_string(), serde_json::json!(1));
+    receipt.insert("kind".to_string(), serde_json::json!(kind));
+    if let serde_json::Value::Object(facts) = facts {
+        receipt.extend(facts);
     }
+    output::print_json(&serde_json::Value::Object(receipt))
+}
+
+/// How many paths a reset/restore receipt lists before it truncates.
+const DISCARD_RECEIPT_PATH_LIMIT: usize = 200;
+
+/// The receipt body of `oak reset|restore --json`: what the command itself
+/// reverted and deleted (nothing, when there was nothing to do), not the
+/// arguments it was given.
+fn discard_receipt(outcome: &commands::restore::DiscardOutcome) -> serde_json::Value {
+    let bounded = |paths: &[String]| -> Vec<String> {
+        paths
+            .iter()
+            .take(DISCARD_RECEIPT_PATH_LIMIT)
+            .cloned()
+            .collect()
+    };
+    serde_json::json!({
+        "changed": !(outcome.reverted.is_empty() && outcome.deleted.is_empty()),
+        "reverted_count": outcome.reverted.len(),
+        "deleted_count": outcome.deleted.len(),
+        "reverted": bounded(&outcome.reverted),
+        "deleted": bounded(&outcome.deleted),
+        "paths_truncated": outcome.reverted.len() > DISCARD_RECEIPT_PATH_LIMIT
+            || outcome.deleted.len() > DISCARD_RECEIPT_PATH_LIMIT,
+        "recommended_next_commands": [
+            oak_cli::contract::NextCommand::StatusJsonCompact.render()
+        ],
+    })
+}
+
+/// The checkout's current branch name and head, read back from the
+/// repository (read-only). `None` fields mean "not known", never a guess.
+fn observed_branch_and_head(cwd: &std::path::Path) -> (Option<String>, Option<String>) {
+    use oak_core::Repository;
+    let Some(repo) = open_repo_read_only(cwd) else {
+        return (None, None);
+    };
+    let branch = repo.get_current_branch_name().ok().flatten();
+    // The checked-out branch's own head, as `oak status` reports it. The
+    // repository-wide head record is only the answer for a detached
+    // checkout: it can name another branch's commit (a parent sync
+    // completed for a branch that is no longer checked out).
+    let head = match &branch {
+        Some(name) => repo.get_branch_head(name).ok().flatten(),
+        None => repo.get_head().ok().flatten(),
+    }
+    .map(|hash| hash.to_string());
+    (branch, head)
+}
+
+/// The local head of `branch`, read back from the repository (read-only).
+fn observed_branch_head(cwd: &std::path::Path, branch: &str) -> Option<String> {
+    use oak_core::Repository;
+    open_repo_read_only(cwd)?
+        .get_branch_head(branch)
+        .ok()
+        .flatten()
+        .map(|hash| hash.to_string())
 }
 
 /// Whether a literal `--` appeared on the command line, and how many
@@ -4053,8 +4041,9 @@ fn current_branch_has_description(cwd: &std::path::Path) -> bool {
 
 /// For a local (non-`--remote`) `oak branch show|diff|review NAME`, the exact
 /// `--remote` invocation to recommend if NAME turns out not to exist locally
-/// (fb-83). Returns `(NAME, command)`.
-fn branch_remote_retry_command(command: &Commands) -> Option<(String, String)> {
+/// (fb-83), as a typed command.
+fn branch_remote_retry_command(command: &Commands) -> Option<oak_cli::contract::RemoteRetry> {
+    use oak_cli::contract::{NextCommand, RemoteRetry};
     let Commands::Branch {
         action: Some(action),
         ..
@@ -4062,15 +4051,12 @@ fn branch_remote_retry_command(command: &Commands) -> Option<(String, String)> {
     else {
         return None;
     };
-    match action {
+    let (branch, command) = match action {
         BranchCommands::Show {
             name,
             remote: false,
             ..
-        } => Some((
-            name.clone(),
-            format!("oak branch show {name} --remote --json"),
-        )),
+        } => (name, NextCommand::BranchShowRemote { name: name.clone() }),
         BranchCommands::Diff {
             name,
             against,
@@ -4078,36 +4064,36 @@ fn branch_remote_retry_command(command: &Commands) -> Option<(String, String)> {
             paths,
             remote: false,
             ..
-        } => {
-            let mut cmd = format!("oak branch diff {name} --remote --json");
-            if against != "main" {
-                cmd.push_str(&format!(" --against {against}"));
-            }
-            if diff_mode != "tree" {
-                cmd.push_str(&format!(" --diff-mode {diff_mode}"));
-            }
-            if !paths.is_empty() {
-                cmd.push_str(" --");
-                for path in paths {
-                    cmd.push_str(&format!(" {}", path.display()));
-                }
-            }
-            Some((name.clone(), cmd))
-        }
+        } => (
+            name,
+            NextCommand::BranchDiffRemote {
+                name: name.clone(),
+                against: (against != "main").then(|| against.clone()),
+                diff_mode: (diff_mode != "tree").then(|| diff_mode.clone()),
+                paths: paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect(),
+            },
+        ),
         BranchCommands::Review {
             name,
             merge_preview,
             remote: false,
             ..
-        } => {
-            let mut cmd = format!("oak branch review {name} --remote --json");
-            if *merge_preview {
-                cmd.push_str(" --merge-preview");
-            }
-            Some((name.clone(), cmd))
-        }
-        _ => None,
-    }
+        } => (
+            name,
+            NextCommand::BranchReviewRemote {
+                name: name.clone(),
+                merge_preview: *merge_preview,
+            },
+        ),
+        _ => return None,
+    };
+    Some(RemoteRetry {
+        branch: branch.clone(),
+        command,
+    })
 }
 
 /// Whether this checkout has a remote to retry against: `OAK_REMOTE` or a
@@ -4132,68 +4118,6 @@ fn commit_positional_looks_like_message(cwd: &std::path::Path, paths: &[PathBuf]
     }
     let arg = paths[0].as_os_str().to_string_lossy();
     !cwd.join(&paths[0]).exists() && arg.chars().any(char::is_whitespace)
-}
-
-/// Stable Oak CLI exit-code contract:
-/// 0 success; 1 generic error; 2 usage error; 3 repository locked/retryable;
-/// 4 the working tree blocked the operation: it is dirty, or an interrupted
-/// update of it must be recovered first; 5 merge/sync conflicts or an
-/// in-progress conflict state; 6 network/server/auth failure; 7 merge
-/// prediction uncertified — NOT certified safe, whether because no
-/// authoritative target head backed the classification or because no
-/// prediction ran at all (fetch and retry); 8 integrity proof inconclusive —
-/// a remote proof exhausted its budget, which is neither health nor loss.
-/// Only 0 means "certified safe".
-fn exit_code(err: &oak_core::OakError) -> i32 {
-    use oak_core::OakError;
-
-    match err {
-        OakError::InvalidArgument(_) | OakError::InvalidPath(_) => 2,
-        OakError::RepoLocked => 3,
-        OakError::DirtyWorkingTree(_)
-        | OakError::UncommittedChanges
-        | OakError::InterruptedWorktreeUpdate { .. }
-        | OakError::PathOutsideView { .. } => 4,
-        OakError::ConflictDetected
-        | OakError::LocalCommitsNotInRemoteHistory
-        | OakError::RemoteCommitsNotInLocalHistory
-        | OakError::IncompleteAncestry { .. }
-        | OakError::IncompleteManifestData { .. }
-        | OakError::IncompleteCommitData { .. }
-        | OakError::IncompleteBlobData { .. }
-        | OakError::NoVerifiedCommonAncestor { .. }
-        | OakError::MergeConflict(_)
-        | OakError::MergeInvariantViolation(_)
-        | OakError::MergeInProgress => 5,
-        // The remote could not be read: a transport-class failure (retry).
-        OakError::DescriptionStale { state, .. } if state == "remote_unverified" => 6,
-        OakError::DescriptionStale { .. } => 5,
-        OakError::MergePredictionUncertified(_) => 7,
-        OakError::IntegrityInconclusive { .. } => 8,
-        OakError::Http(_)
-        | OakError::IntegrityAdmissionBusy(_)
-        | OakError::CloneAdmissionTokenTooLarge { .. }
-        | OakError::Server(_)
-        | OakError::AuthRequired { .. }
-        | OakError::PublicationUnconfirmed { .. }
-        | OakError::PushCapabilityUnavailable { .. }
-        | OakError::R2(_)
-        | OakError::RemoteRepoNotFound(_)
-        | OakError::RemoteRepoAlreadyExists(_)
-        | OakError::FinishPhaseFailed(_)
-        | OakError::CommitPhaseFailed(_) => 6,
-        OakError::FinishPreflight(details) if details.blocker == "invalid_description" => 2,
-        OakError::FinishPreflight(details)
-            if matches!(
-                details.blocker.as_str(),
-                "auth_missing" | "auth_failed" | "remote_unreachable" | "remote_repo_missing"
-            ) =>
-        {
-            6
-        }
-        OakError::FinishPreflight(_) => 1,
-        _ => 1,
-    }
 }
 
 /// The exact command that re-sends the same description, or `None` when it
@@ -4298,9 +4222,12 @@ fn main() {
     // write failure would be silently dropped. Render through the funnel and
     // exit through the checked path instead; the ANSI-vs-plain choice comes
     // from the repository's one color policy (see `output::clap_message_text`).
-    // Usage errors keep clap's stderr rendering and exit code 2.
-    let mut cli = match Cli::try_parse() {
-        Ok(cli) => cli,
+    // Usage errors keep clap's stderr rendering and exit code 2 (or, under
+    // `--json`, become one `invalid_argument` document on stdout).
+    // Usage errors leave through the failure epilogue like any other error.
+    use clap::{CommandFactory, FromArgMatches};
+    let matches = match Cli::command().try_get_matches() {
+        Ok(matches) => matches,
         Err(err) => match err.kind() {
             clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
                 output::print_raw(&output::clap_message_text(
@@ -4309,8 +4236,17 @@ fn main() {
                 ));
                 output::exit_process(0);
             }
-            _ => err.exit(),
+            _ => exit_with_usage_error(err, argv_requests_json(&args)),
         },
+    };
+    // Debug builds (what the test suites run) check every recommended
+    // command of every JSON document against this parser.
+    output::install_command_validator(recommended_command_parses);
+    // JSON mode is a property of the invocation, decided here, once.
+    let json_mode = invocation_requests_json(&matches);
+    let mut cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => exit_with_usage_error(err.format(&mut Cli::command()), json_mode),
     };
     cli.command = cli.command.resolve_aliases();
 
@@ -4343,8 +4279,12 @@ fn main() {
             } else {
                 format!("cannot read the current directory: {e}")
             };
-            output::error(&detail);
-            std::process::exit(1);
+            exit_with_error(
+                &oak_core::OakError::Io(std::io::Error::new(e.kind(), detail)),
+                json_mode,
+                None,
+                None,
+            );
         }
     };
 
@@ -4369,10 +4309,10 @@ fn main() {
                 ..
             }
     );
-    let skip_version_notice = skip_version_notice || command_outputs_structured(&cli.command);
-    let json_error_envelope = command_outputs_json_error_envelope(&cli.command);
+    let structured_output = json_mode || command_emits_machine_rows(&cli.command);
+    let skip_version_notice = skip_version_notice || structured_output;
     let branch_remote_retry = branch_remote_retry_command(&cli.command);
-    output::configure_activity(command_outputs_structured(&cli.command));
+    output::configure_activity(structured_output);
     // The `WorktreeCreate` hook must emit nothing on stdout but the worktree
     // path, and `WorktreeRemove` runs at session teardown — a stray "new
     // version available" line would corrupt the hook output, so suppress the
@@ -4401,12 +4341,29 @@ fn main() {
     }
 
     let result = match cli.command {
-        Commands::Init { path, git } => {
+        Commands::Init { path, git, json } => {
             let target = path
                 .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
                 .unwrap_or_else(|| cwd.clone());
             if git {
                 commands::git_remote::init(&target)
+            } else if json {
+                // Never interactive under --json: no prompts, narration on
+                // stderr, one receipt of what was created.
+                output::route_narration_to_stderr();
+                commands::init::run_reporting(&target, false).and_then(|outcome| {
+                    print_receipt(
+                        "init",
+                        serde_json::json!({
+                            "path": commands::absolute_path_string(&target),
+                            "branch": outcome.branch,
+                            "imported_commit_count": outcome.imported_commits,
+                            "recommended_next_commands": [
+                                oak_cli::contract::NextCommand::StatusJsonCompact.render()
+                            ],
+                        }),
+                    )
+                })
             } else {
                 commands::init::run(&target, std::io::IsTerminal::is_terminal(&std::io::stdin()))
             }
@@ -4527,7 +4484,18 @@ fn main() {
             // fb-116: `--remote` is an explicit spelling of the default
             // resolution (local branch, else fetched from the remote).
             remote: _,
+            json,
         } => {
+            let before = json.then(|| {
+                output::route_narration_to_stderr();
+                observed_branch_and_head(&cwd)
+            });
+            let switched = if json && name.is_none() && !create {
+                Err(oak_core::OakError::InvalidArgument(
+                    "`oak switch --json` needs a branch name (or -c): the interactive picker cannot run under --json"
+                        .to_string(),
+                ))
+            } else
             // A mount is pinned to its virtual branch for its whole life —
             // there is no working tree to re-materialize, so `oak switch`
             // can't work here. Without this check the resolver walks past the
@@ -4566,6 +4534,24 @@ fn main() {
             } else {
                 let policy = commands::switch::WorktreePolicy::from_clean_flag(clean);
                 commands::switch::run_with_policy(&cwd, name.as_deref(), detach, policy)
+            };
+            match (switched, before) {
+                (Ok(()), Some((previous_branch, previous_head))) => {
+                    let (branch, head) = observed_branch_and_head(&cwd);
+                    print_receipt(
+                        "switch",
+                        serde_json::json!({
+                            "branch": branch,
+                            "head": head,
+                            "previous_branch": previous_branch,
+                            "previous_head": previous_head,
+                            "recommended_next_commands": [
+                                oak_cli::contract::NextCommand::StatusJsonCompact.render()
+                            ],
+                        }),
+                    )
+                }
+                (outcome, _) => outcome,
             }
         }
         Commands::Close {
@@ -4602,7 +4588,10 @@ fn main() {
                             &targets,
                             close_reason,
                         )) {
-                            Ok(code) => output::exit_process(code),
+                            Ok(code) => {
+                                output::set_exit_status(code);
+                                Ok(())
+                            }
                             Err(e) => Err(e),
                         }
                     }
@@ -4615,20 +4604,30 @@ fn main() {
             json,
             reason,
         } => {
-            let name = names.into_iter().next().unwrap_or_else(|| {
-                if let Ok(ctx) = oak_cli::resolve::resolve(&cwd) {
-                    if let Ok(repo) = ctx.open() {
-                        if let Ok(Some(n)) = repo.get_current_branch_name() {
-                            return n;
-                        }
-                    }
-                }
-                eprintln!("No branch name provided and no current branch set");
-                std::process::exit(1);
-            });
-            let close_reason = match reason {
-                None => Ok(None),
-                Some(value) => oak_core::CloseReason::parse(&value).map(Some),
+            // No name: the current branch of the checkout here. Not being in
+            // a repository at all is its own failure (`repo_not_found`).
+            let resolved: oak_core::Result<String> = match names.into_iter().next() {
+                Some(name) => Ok(name),
+                None => oak_cli::resolve::resolve(&cwd)
+                    .and_then(|ctx| ctx.open())
+                    .and_then(|repo| repo.get_current_branch_name())
+                    .and_then(|current| {
+                        current.ok_or_else(|| {
+                            oak_core::OakError::BranchNotFound(
+                                "no branch name provided and no current branch set".to_string(),
+                            )
+                        })
+                    }),
+            };
+            let (name, close_reason) = match resolved {
+                Err(error) => (String::new(), Err(error)),
+                Ok(name) => (
+                    name,
+                    match reason {
+                        None => Ok(None),
+                        Some(value) => oak_core::CloseReason::parse(&value).map(Some),
+                    },
+                ),
             };
             match close_reason {
                 Err(e) => Err(e),
@@ -4940,7 +4939,7 @@ fn main() {
                         ))
                         .map(|complete| {
                             if !complete {
-                                output::exit_process(6);
+                                output::set_exit_status(6);
                             }
                         }),
                     Some(BranchCommands::Rename { old_name, new_name }) => {
@@ -5182,7 +5181,27 @@ fn main() {
             paths,
             source,
             force,
-        } => commands::restore::run(&cwd, &paths, source.as_deref(), force),
+            json,
+        } => {
+            if json && !force {
+                Err(oak_core::OakError::InvalidArgument(
+                    "`oak restore --json` cannot prompt for confirmation; pass --force".to_string(),
+                ))
+            } else {
+                if json {
+                    output::route_narration_to_stderr();
+                }
+                commands::restore::run_reporting(&cwd, &paths, source.as_deref(), force).and_then(
+                    |outcome| {
+                        if json {
+                            print_receipt("restore", discard_receipt(&outcome))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            }
+        }
 
         Commands::Diff(DiffArgs {
             paths,
@@ -5233,7 +5252,10 @@ fn main() {
                         json,
                         options,
                     )) {
-                        Ok(true) if exit_code => output::exit_process(1),
+                        Ok(true) if exit_code => {
+                            output::set_exit_status(1);
+                            Ok(())
+                        }
                         Ok(_) => Ok(()),
                         Err(e) => Err(e),
                     }
@@ -5309,7 +5331,10 @@ fn main() {
                     exit_code || request.check || request.verify_fingerprint.is_some();
                 match commands::diff::dispatch(&cwd, request) {
                     // Checked exit: report any recorded stdout loss first.
-                    Ok(true) if checked_exit => output::exit_process(1),
+                    Ok(true) if checked_exit => {
+                        output::set_exit_status(1);
+                        Ok(())
+                    }
                     Ok(_) => Ok(()),
                     Err(e) => Err(e),
                 }
@@ -5338,6 +5363,13 @@ fn main() {
                         commands::mount::status(&dest)
                     }
                 })
+            } else if json && reconcile {
+                // Reconcile first (its narration goes to stderr), then print
+                // the one status document, which reflects the result.
+                output::route_narration_to_stderr();
+                oak_cli::resolve::resolve(&cwd)
+                    .and_then(|_| commands::status::run(&cwd, true))
+                    .and_then(|()| commands::status::run_json(&cwd, compact, fingerprint))
             } else if json {
                 commands::status::run_json(&cwd, compact, fingerprint)
             } else if porcelain || short {
@@ -5533,6 +5565,8 @@ fn main() {
                 }
             } else if json && abort {
                 rt.block_on(commands::pull::run_abort_json(&cwd))
+            } else if json && r#continue {
+                rt.block_on(commands::pull::run_continue_json(&cwd))
             } else if json {
                 rt.block_on(commands::pull::run_json(&cwd, remote.as_deref(), options))
             } else {
@@ -5546,9 +5580,54 @@ fn main() {
             }
         }
 
-        Commands::Fetch { remote } => rt.block_on(commands::fetch::run(&cwd, remote.as_deref())),
+        Commands::Fetch { remote, json } => {
+            let before = json.then(|| {
+                output::route_narration_to_stderr();
+                observed_branch_head(&cwd, "main")
+            });
+            match (
+                rt.block_on(commands::fetch::run(&cwd, remote.as_deref())),
+                before,
+            ) {
+                (Ok(()), Some(head_before)) => {
+                    let head_after = observed_branch_head(&cwd, "main");
+                    let (checkout_branch, _) = observed_branch_and_head(&cwd);
+                    print_receipt(
+                        "fetch",
+                        serde_json::json!({
+                            "branch": "main",
+                            "updated": head_before != head_after,
+                            "head_before": head_before,
+                            "head_after": head_after,
+                            "checkout_branch": checkout_branch,
+                            "recommended_next_commands": [
+                                oak_cli::contract::NextCommand::StatusJsonCompact.render()
+                            ],
+                        }),
+                    )
+                }
+                (outcome, _) => outcome,
+            }
+        }
 
-        Commands::Reset { path, force } => commands::reset::run(&cwd, path.as_deref(), force),
+        Commands::Reset { path, force, json } => {
+            if json && !force {
+                Err(oak_core::OakError::InvalidArgument(
+                    "`oak reset --json` cannot prompt for confirmation; pass --force".to_string(),
+                ))
+            } else {
+                if json {
+                    output::route_narration_to_stderr();
+                }
+                commands::reset::run_reporting(&cwd, path.as_deref(), force).and_then(|outcome| {
+                    if json {
+                        print_receipt("reset", discard_receipt(&outcome))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
 
         Commands::Clone(CloneArgs {
             remote,
@@ -5788,7 +5867,10 @@ fn main() {
             commands::file::inspect(&cwd, &at, &path, max_bytes, output_file.as_deref(), json)
         } {
             Ok(true) => Ok(()),
-            Ok(false) => output::exit_process(1),
+            Ok(false) => {
+                output::set_exit_status(1);
+                Ok(())
+            }
             Err(error) => Err(error),
         },
 
@@ -5796,7 +5878,10 @@ fn main() {
             action: RefsCommands::Inspect { max_branches, json },
         } => match commands::refs::inspect(&cwd, max_branches, json) {
             Ok(true) => Ok(()),
-            Ok(false) => output::exit_process(1),
+            Ok(false) => {
+                output::set_exit_status(1);
+                Ok(())
+            }
             Err(error) => Err(error),
         },
 
@@ -5818,7 +5903,10 @@ fn main() {
             json,
         ) {
             Ok(true) => Ok(()),
-            Ok(false) => output::exit_process(1),
+            Ok(false) => {
+                output::set_exit_status(1);
+                Ok(())
+            }
             Err(error) => Err(error),
         },
 
@@ -5882,7 +5970,10 @@ fn main() {
                 action,
             ))? {
                 0 => Ok(()),
-                code => output::exit_process(code),
+                code => {
+                    output::set_exit_status(code);
+                    Ok(())
+                }
             }
         })(),
 
@@ -5916,7 +6007,10 @@ fn main() {
                 action,
             ))? {
                 0 => Ok(()),
-                code => output::exit_process(code),
+                code => {
+                    output::set_exit_status(code);
+                    Ok(())
+                }
             }
         })(),
 
@@ -5927,11 +6021,14 @@ fn main() {
                 Some(SparseCommands::List { json: sub }) => {
                     SparseAction::List { json: json || sub }
                 }
-                Some(SparseCommands::Set { paths }) => SparseAction::Set { paths },
-                Some(SparseCommands::Add { paths }) => SparseAction::Add { paths },
-                Some(SparseCommands::Remove { paths }) => SparseAction::Remove { paths },
-                Some(SparseCommands::Disable) => SparseAction::Disable,
+                Some(SparseCommands::Set { paths, .. }) => SparseAction::Set { paths },
+                Some(SparseCommands::Add { paths, .. }) => SparseAction::Add { paths },
+                Some(SparseCommands::Remove { paths, .. }) => SparseAction::Remove { paths },
+                Some(SparseCommands::Disable { .. }) => SparseAction::Disable,
             };
+            // `--json` on the subcommand or on `oak sparse` itself; decided
+            // once for the invocation.
+            let json = json_mode;
             // A view is this server's sparse checkout: act on it.
             if commands::view::is_view_checkout(&cwd) {
                 use commands::view::ViewAction;
@@ -5968,6 +6065,14 @@ fn main() {
                     }
                 };
                 return commands::view::run(&cwd, &rt, action, json);
+            }
+            if json && !matches!(action, SparseAction::List { .. }) {
+                // A change to the cone: narrate on stderr, then report the
+                // cone as stored — the same document `oak sparse list --json`
+                // prints.
+                output::route_narration_to_stderr();
+                commands::sparse::run(&cwd, action)?;
+                return commands::sparse::run(&cwd, SparseAction::List { json: true });
             }
             commands::sparse::run(&cwd, action)
         })(),
@@ -6124,7 +6229,10 @@ fn main() {
             ))
         }) {
             Ok(true) => Ok(()),
-            Ok(false) => output::exit_process(1),
+            Ok(false) => {
+                output::set_exit_status(1);
+                Ok(())
+            }
             Err(error) => Err(error),
         },
 
@@ -6150,7 +6258,10 @@ fn main() {
             ))
         }) {
             Ok(true) => Ok(()),
-            Ok(false) => output::exit_process(1),
+            Ok(false) => {
+                output::set_exit_status(1);
+                Ok(())
+            }
             Err(error) => Err(error),
         },
 
@@ -6249,7 +6360,10 @@ fn main() {
                 // can branch without parsing output.
                 Ok(0) => Ok(()),
                 // Checked exit: report any recorded stdout loss first.
-                Ok(code) => output::exit_process(code),
+                Ok(code) => {
+                    output::set_exit_status(code);
+                    Ok(())
+                }
                 Err(e) => Err(e),
             },
             CiCommands::Wait {
@@ -6297,7 +6411,10 @@ fn main() {
                 };
                 match result {
                     Ok(0) => Ok(()),
-                    Ok(code) => output::exit_process(code),
+                    Ok(code) => {
+                        output::set_exit_status(code);
+                        Ok(())
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -6327,7 +6444,10 @@ fn main() {
                 ..
             } => match rt.block_on(commands::ci::cancel_superseded(&cwd, yes, json)) {
                 Ok(0) => Ok(()),
-                Ok(code) => output::exit_process(code),
+                Ok(code) => {
+                    output::set_exit_status(code);
+                    Ok(())
+                }
                 Err(e) => Err(e),
             },
             CiCommands::Cancel {
@@ -6380,7 +6500,10 @@ fn main() {
                 // The outcome is carried by the exit code (see `oak ci
                 // deploy --help`), so scripts can branch without parsing.
                 Ok(0) => Ok(()),
-                Ok(code) => output::exit_process(code),
+                Ok(code) => {
+                    output::set_exit_status(code);
+                    Ok(())
+                }
                 Err(e) => Err(e),
             },
         },
@@ -6436,9 +6559,9 @@ fn main() {
 
         Commands::Mcp { allow_write } => commands::mcp::run(allow_write),
 
-        Commands::Whoami { remote } => (|| {
+        Commands::Whoami { remote, json } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-            commands::whoami::run(&remote)
+            commands::whoami::run(&remote, json)
         })(),
 
         Commands::Repo {
@@ -6914,7 +7037,34 @@ fn main() {
             from,
             plan,
             dry_run,
-        } => commands::split::run(&cwd, from.as_deref(), plan.as_deref(), dry_run),
+            json,
+        } => {
+            if json {
+                output::route_narration_to_stderr();
+            }
+            commands::split::run_reporting(&cwd, from.as_deref(), plan.as_deref(), dry_run)
+                .and_then(|outcome| {
+                    if !json {
+                        return Ok(());
+                    }
+                    print_receipt(
+                        "split",
+                        serde_json::json!({
+                            "branch": outcome.branch,
+                            "dry_run": dry_run,
+                            "written": outcome.written,
+                            "branches": outcome
+                                .branches
+                                .iter()
+                                .map(|(name, head)| serde_json::json!({"name": name, "head": head}))
+                                .collect::<Vec<_>>(),
+                            "recommended_next_commands": [
+                                oak_cli::contract::NextCommand::StatusJsonCompact.render()
+                            ],
+                        }),
+                    )
+                })
+        }
 
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         Commands::Mount {
@@ -7013,18 +7163,20 @@ fn main() {
                 #[cfg(target_os = "macos")]
                 Some(MountCommands::FskitBroker) => commands::mount::fskit::broker::run(),
                 #[cfg(not(target_os = "macos"))]
-                Some(MountCommands::FskitBroker) => {
-                    eprintln!("__fskit-broker is only available on macOS");
-                    std::process::exit(1);
-                }
+                Some(MountCommands::FskitBroker) => Err(oak_core::OakError::Unsupported {
+                    backend: "non-macOS",
+                    op: "__fskit-broker",
+                }),
                 #[cfg(target_os = "macos")]
                 Some(MountCommands::FskitBrokerPing { text }) => {
                     commands::mount::fskit::broker::ping(&text).map_err(oak_core::OakError::Server)
                 }
                 #[cfg(not(target_os = "macos"))]
                 Some(MountCommands::FskitBrokerPing { .. }) => {
-                    eprintln!("__fskit-broker-ping is only available on macOS");
-                    std::process::exit(1);
+                    Err(oak_core::OakError::Unsupported {
+                        backend: "non-macOS",
+                        op: "__fskit-broker-ping",
+                    })
                 }
                 None => {
                     // No subcommand: the spec names a single repo to mount.
@@ -7140,6 +7292,14 @@ fn main() {
         },
     };
 
+    // A command that succeeded but answers through its exit code (`oak diff
+    // --exit-code`, `oak ci wait`) asked for that code with
+    // `output::set_exit_status`. Leave through the checked exit: a recorded
+    // stdout loss is reported, and the nonzero code keeps its meaning.
+    if result.is_ok() && output::exit_status() != 0 {
+        output::exit_process(output::exit_status());
+    }
+
     // A non-BrokenPipe stdout write failure (EIO, disk full behind a
     // redirect) means output was lost even if the operation succeeded;
     // surface it through the normal error path. A vanished pipe reader is
@@ -7147,64 +7307,7 @@ fn main() {
     let result = result.and_then(|()| output::stdout_write_result());
 
     if let Err(e) = result {
-        let code = exit_code(&e);
-        // fb-83: a branch missing locally may exist only on the remote.
-        // Recommend the exact `--remote` form instead of a bare not-found.
-        let remote_retry = match (&e, branch_remote_retry) {
-            (oak_core::OakError::BranchNotFound(missing), Some((name, command)))
-                if *missing == name && checkout_has_configured_remote(&cwd) =>
-            {
-                Some(command)
-            }
-            _ => None,
-        };
-        // A command that already wrote its full JSON payload (the merge
-        // dry-run's verdict document) must not follow it with a second JSON
-        // document; its error goes to stderr and the exit code carries the
-        // signal. Everything that failed BEFORE emitting a payload still
-        // gets an envelope, so a `--json` command never exits with an empty
-        // stdout. "Emitted" means the write landed: a payload whose write
-        // was lost leaves the marker clear and takes the envelope branch.
-        if json_error_envelope && !output::json_payload_emitted() {
-            let mut envelope = output::JsonErrorEnvelope::from_error_with_path(&e, Some(&cwd));
-            if let Some(command) = &remote_retry {
-                envelope.error.message.push_str(&format!(
-                    " (not found locally; it may exist only on the remote: `{command}`)"
-                ));
-                envelope
-                    .error
-                    .recommended_next_commands
-                    .insert(0, command.clone());
-            }
-            if let Err(print_err) = output::print_json_error_envelope(&envelope) {
-                output::error(&print_err.to_string());
-            }
-            // The envelope IS the error report, and it goes to *stdout*. If
-            // stdout was genuinely unwritable the caller received nothing at
-            // all, so leave through the checked exit: it reports the loss on
-            // stderr (where a JSON consumer can still see it) and keeps the
-            // error's own nonzero code. A vanished pipe reader records
-            // nothing and is unaffected.
-            output::exit_process(code);
-        }
-        // The non-JSON error report itself is stderr-only, so it cannot be
-        // lost here. What makes skipping the stdout-health check safe is the
-        // exit code, not an absence of earlier stdout writes: `exit_code`
-        // never returns 0, so this path cannot claim success and an unreported
-        // stdout loss can never be mistaken for a clean run. (Plenty of
-        // commands do write stdout before failing into this branch — `oak
-        // reset` prints the whole discard list, then can fail materializing
-        // it. The report the user is entitled to is the error, and that is on
-        // stderr.) Re-reporting a recorded stdout error here would also print
-        // it twice whenever `e` *is* that error, arriving from the epilogue
-        // chain above.
-        match &remote_retry {
-            Some(command) => output::error(&format!(
-                "{e} (not found locally; it may exist only on the remote). Try: {command}"
-            )),
-            None => output::error(&output::bounded_error_message(&e)),
-        }
-        std::process::exit(code);
+        exit_with_error(&e, json_mode, Some(&cwd), branch_remote_retry);
     }
 
     // On the success path, opportunistically check (at most once a day) whether
@@ -7840,6 +7943,9 @@ fn print_help() {
     help_line(
         "Exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree; 5 conflicts; 6 network/server/auth; 7 merge prediction uncertified; 8 integrity proof inconclusive.",
     );
+    help_line(
+        "With --json, any failure (a usage error included) is one JSON document on stdout: {\"schema_version\":1,\"error\":{\"code\",\"message\",\"recommended_next_commands\",...}}.",
+    );
     help_line("");
     help_line(&format!(
         "{WHITE}{BOLD}Docs{RESET}      {GREEN}{UNDERLINE}https://oak.space/docs{RESET}"
@@ -7887,8 +7993,29 @@ fn print_help_row(lead: &str, args: &str, desc: &str) {
 }
 
 #[cfg(test)]
+mod contract_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn merge_invariant_violation(detail: String) -> oak_core::OakError {
+        oak_core::OakError::MergeInvariantViolation {
+            detail,
+            next_commands: Vec::new(),
+        }
+    }
+
+    fn merge_prediction_uncertified(detail: String) -> oak_core::OakError {
+        oak_core::OakError::MergePredictionUncertified {
+            detail,
+            next_commands: Vec::new(),
+        }
+    }
+
+    fn exit_code_of(err: &oak_core::OakError) -> i32 {
+        oak_cli::contract::classify(err).exit.code()
+    }
     use clap::Parser;
 
     #[test]
@@ -8137,7 +8264,7 @@ mod tests {
         // fb-105: a dry-run that predicts destroyed target-side state must
         // exit non-zero (merge-blocking family).
         assert_eq!(
-            exit_code(&oak_core::OakError::MergeInvariantViolation(
+            exit_code_of(&merge_invariant_violation(
                 "the predicted merge result destroys target-side state".to_string(),
             )),
             5
@@ -8149,7 +8276,7 @@ mod tests {
         // fb-105: automation must be able to tell "certified safe" (0) from
         // "unable to certify" without parsing JSON; 7 is reserved for it.
         assert_eq!(
-            exit_code(&oak_core::OakError::MergePredictionUncertified(
+            exit_code_of(&merge_prediction_uncertified(
                 "no authoritative target head".to_string(),
             )),
             7
@@ -8160,7 +8287,7 @@ mod tests {
     fn inconclusive_integrity_proof_uses_its_own_exit_code() {
         // An exhausted proof is neither success nor a server/content failure.
         assert_eq!(
-            exit_code(&oak_core::OakError::IntegrityInconclusive {
+            exit_code_of(&oak_core::OakError::IntegrityInconclusive {
                 detail: "wall budget".to_string(),
                 recommended_next_commands: Vec::new(),
             }),
@@ -8168,7 +8295,7 @@ mod tests {
         );
         // A refused admission is a transient server-side condition.
         assert_eq!(
-            exit_code(&oak_core::OakError::IntegrityAdmissionBusy(
+            exit_code_of(&oak_core::OakError::IntegrityAdmissionBusy(
                 "busy".to_string(),
             )),
             6
@@ -8178,14 +8305,14 @@ mod tests {
     #[test]
     fn merge_base_unavailable_errors_use_conflict_exit_code() {
         assert_eq!(
-            exit_code(&oak_core::OakError::NoVerifiedCommonAncestor {
+            exit_code_of(&oak_core::OakError::NoVerifiedCommonAncestor {
                 left: "topic".to_string(),
                 right: "main".to_string(),
             }),
             5
         );
         assert_eq!(
-            exit_code(&oak_core::OakError::IncompleteManifestData {
+            exit_code_of(&oak_core::OakError::IncompleteManifestData {
                 left: "topic".to_string(),
                 right: "main".to_string(),
                 missing: "abc123".to_string(),
@@ -8193,7 +8320,7 @@ mod tests {
             5
         );
         assert_eq!(
-            exit_code(&oak_core::OakError::IncompleteCommitData {
+            exit_code_of(&oak_core::OakError::IncompleteCommitData {
                 context: "effective HEAD for branch 'topic'".to_string(),
                 missing: "def456".to_string(),
             }),

@@ -28,7 +28,21 @@ pub(crate) fn oak_dir_holds_repository(oak_dir: &Path) -> bool {
 /// than this function probing the TTY itself — so in-process callers like
 /// tests can force a non-interactive init even when stdin happens to be a
 /// terminal. The real CLI passes `std::io::stdin().is_terminal()`.
+/// What `oak init` created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitOutcome {
+    /// The branch the new repository starts on.
+    pub branch: String,
+    /// Commits imported from an existing git repository (0 when none).
+    pub imported_commits: usize,
+}
+
 pub fn run(path: &Path, interactive: bool) -> Result<()> {
+    run_reporting(path, interactive).map(|_| ())
+}
+
+/// [`run`], returning what was created (for the `--json` receipt).
+pub fn run_reporting(path: &Path, interactive: bool) -> Result<InitOutcome> {
     let oak_dir = path.join(".oak");
 
     // `$HOME/.oak` is Oak's global state directory (credentials, mounts),
@@ -231,7 +245,10 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(InitOutcome {
+        branch: branch_name,
+        imported_commits: imported,
+    })
 }
 
 fn oak_agents_md_contents(branch_name: &str) -> String {

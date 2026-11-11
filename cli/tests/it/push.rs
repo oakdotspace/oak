@@ -4177,7 +4177,7 @@ async fn push_unlinked_noninteractive_is_local_configuration_error() {
 
     let msg = err.to_string();
     assert!(
-        matches!(err, OakError::Config(_)),
+        matches!(err, OakError::RepoNotLinked(_)),
         "expected local configuration error, got: {msg}"
     );
     assert!(

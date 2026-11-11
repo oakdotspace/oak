@@ -326,7 +326,7 @@ pub fn export(
         ));
     }
     if !materialized {
-        crate::output::exit_process(1);
+        crate::output::set_exit_status(1);
     }
     Ok(())
 }

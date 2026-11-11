@@ -80,7 +80,7 @@ struct FinishRemotePreflight {
 async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     if description.trim().is_empty() {
         return Err(finish_preflight_error(
-            "invalid_description",
+            oak_core::FinishBlocker::InvalidDescription,
             "oak finish requires a non-empty --desc or --desc-file",
             Some("oak finish --desc-file <file> --json".to_string()),
             &["oak status --json"],
@@ -93,7 +93,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     crate::worktree_update::refuse_if_pending(&ctx.oak_dir)?;
     if ctx.oak_dir.join("MERGE_HEAD").exists() {
         return Err(finish_preflight_error(
-            "merge_in_progress",
+            oak_core::FinishBlocker::MergeInProgress,
             "A merge is already in progress. Resolve or abort it before `oak finish`.",
             None,
             &["oak merge --continue", "oak merge --abort"],
@@ -101,7 +101,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     }
     if ctx.oak_dir.join("SYNC_HEAD").exists() || ctx.work_tree.join(".oak/SYNC_HEAD").exists() {
         return Err(finish_preflight_error(
-            "sync_in_progress",
+            oak_core::FinishBlocker::SyncInProgress,
             "sync is in progress; run `oak pull --continue` after resolving conflicts, \
              or `oak pull --abort`, before `oak finish`",
             None,
@@ -115,7 +115,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
         .filter(|name| !name.is_empty())
         .ok_or_else(|| {
             finish_preflight_error(
-                "no_current_branch",
+                oak_core::FinishBlocker::NoCurrentBranch,
                 "oak finish requires a current branch",
                 Some("oak status --json".to_string()),
                 &[],
@@ -123,7 +123,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
         })?;
     let branch = repo.get_branch(&branch_name)?.ok_or_else(|| {
         finish_preflight_error(
-            "branch_not_found",
+            oak_core::FinishBlocker::BranchNotFound,
             format!("Branch not found: {branch_name}"),
             Some("oak status --json".to_string()),
             &[],
@@ -131,7 +131,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     })?;
     if branch.status == BranchStatus::Closed {
         return Err(finish_preflight_error(
-            "branch_closed",
+            oak_core::FinishBlocker::BranchClosed,
             format!("Branch '{branch_name}' is closed"),
             Some("oak status --json".to_string()),
             &[],
@@ -403,7 +403,7 @@ fn require_finish_remote_preconditions(
     let remote = crate::commands::push::resolve_push_remote(path, None)?;
     if remote.source == crate::commands::push::PushRemoteSource::Default {
         return Err(finish_preflight_error(
-            "remote_not_configured",
+            oak_core::FinishBlocker::RemoteNotConfigured,
             "oak finish requires a linked remote before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout, or run `oak push` if it is already configured.",
             Some(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()),
             &["oak info --json"],
@@ -412,7 +412,7 @@ fn require_finish_remote_preconditions(
     let remote_url = remote.url.trim_end_matches('/').to_string();
     let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
         finish_preflight_error(
-            "remote_identity_missing",
+            oak_core::FinishBlocker::RemoteIdentityMissing,
             "oak finish requires a linked remote owner before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout.",
             Some(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()),
             &["oak info --json"],
@@ -420,7 +420,7 @@ fn require_finish_remote_preconditions(
     })?;
     let repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
         finish_preflight_error(
-            "remote_identity_missing",
+            oak_core::FinishBlocker::RemoteIdentityMissing,
             "oak finish requires a linked remote repository name before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout.",
             Some(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()),
             &["oak info --json"],
@@ -439,7 +439,7 @@ fn require_finish_remote_preconditions(
 
 fn finish_auth_missing_error(remote: &str) -> OakError {
     finish_preflight_error(
-        "auth_missing",
+        oak_core::FinishBlocker::AuthMissing,
         format!(
             "oak finish requires credentials for {remote} before it can finalize. Run `oak login -r {remote}` and retry."
         ),
@@ -494,7 +494,7 @@ fn remote_host_is_loopback(remote: &str) -> bool {
 
 fn finish_missing_remote_repo_error(remote: &str, endpoint: &str) -> OakError {
     finish_preflight_error(
-        "remote_repo_missing",
+        oak_core::FinishBlocker::RemoteRepoMissing,
         format!(
             "oak finish reached {endpoint} at {remote}, but the remote repo does not exist and this finish has no push phase to create it."
         ),
@@ -585,7 +585,7 @@ async fn preflight_finish_remote_status(
 fn finish_remote_preflight_error(remote: &str, endpoint: &str, error: OakError) -> OakError {
     if is_remote_auth_error(&error) {
         finish_preflight_error(
-            "auth_failed",
+            oak_core::FinishBlocker::AuthFailed,
             format!(
                 "oak finish could not authenticate to remote repo {endpoint} at {remote} before mutating local state: {error}. Run `oak login -r {remote}` and retry."
             ),
@@ -594,7 +594,7 @@ fn finish_remote_preflight_error(remote: &str, endpoint: &str, error: OakError) 
         )
     } else {
         finish_preflight_error(
-            "remote_unreachable",
+            oak_core::FinishBlocker::RemoteUnreachable,
             format!(
                 "oak finish could not reach remote repo {endpoint} at {remote} before mutating local state: {error}",
             ),
@@ -645,13 +645,13 @@ fn finish_auth_token(repo: &dyn Repository, remote: &str) -> Option<String> {
 }
 
 fn finish_preflight_error(
-    blocker: impl Into<String>,
+    blocker: oak_core::FinishBlocker,
     message: impl Into<String>,
     retry_command: Option<String>,
     manual_recovery_commands: &[&str],
 ) -> OakError {
     OakError::FinishPreflight(Box::new(oak_core::FinishPreflightError {
-        blocker: blocker.into(),
+        blocker,
         message: message.into(),
         pending_phases: vec![
             "description".to_string(),

@@ -37,6 +37,7 @@ mod clone_receipt;
 mod clone_seed;
 mod close_many;
 mod close_many_adversarial;
+mod contract_surface;
 mod credential_origin_scope;
 mod desc_sync;
 mod description_ack_fence;

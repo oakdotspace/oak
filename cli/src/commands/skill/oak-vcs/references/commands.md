@@ -23,8 +23,10 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 
 ## Create or get a repo
 
-### oak init [PATH]
-Initialize a repository in the current (or given) directory.
+### oak init [PATH] [--json]
+Initialize a repository in the current (or given) directory. `--json` never
+prompts and prints one receipt (`kind: init`, `path`, `branch`,
+`imported_commit_count`).
 
 ### oak clone [ORG/REPO] [DEST]
 Clone from the server. Bare `repo` defaults to your personal org. Omitting
@@ -153,12 +155,16 @@ filenames. Working-tree scans reject those paths with `InvalidPath` (exit 2)
 before committing; rename the file or directory first. Windows directory
 separators still normalize to `/`. Ignored paths are not scanned.
 
-### oak restore [PATHS] [-s COMMIT] [-f]
+### oak restore [PATHS] [-s COMMIT] [-f] [--json]
 Restore files to HEAD (or `--source` commit) state. `-f` skips confirmation.
+`-f --json` prints one receipt (`kind: restore`: `changed`, the paths
+actually `reverted` and `deleted`); `--json` without `-f` is a usage error,
+since it cannot prompt.
 
-### oak reset [PATH] [-f]
+### oak reset [PATH] [-f] [--json]
 Discard uncommitted changes (whole tree, or one path). `-f` skips
-confirmation.
+confirmation. `-f --json` prints one receipt (`kind: reset`: `changed`, the
+paths actually `reverted` and `deleted`).
 
 ### Immutable working-tree change capture
 
@@ -296,6 +302,8 @@ publication request; they cannot silently ignore the expected-head fence.
   each time (generated name if omitted); keeps dirty files; falls back to
   local main, with a warning, if the remote is unreachable
 - `--clean` — discard working-tree changes and start from fresh main
+- `--json` — one receipt (`kind: switch`, `branch`, `head`,
+  `previous_branch`, `previous_head`); needs NAME or `-c`
 - `-c NAME --stack` — stack the new branch on the current branch instead of
   main (starts at its head; dirty files carry over)
 - `-c NAME --parent BRANCH` — stack on another open local branch (needs a
@@ -374,9 +382,11 @@ Close a branch (also available as `oak branch close`).
   refusals/rejections/lost races, 6 when any outcome or fence re-check is
   unconfirmed.
 
-### oak split [--from BRANCH] [--plan FILE|-] [--dry-run]
+### oak split [--from BRANCH] [--plan FILE|-] [--dry-run] [--json]
 Reorder/drop/split a branch's commits (git rebase -i + histedit split).
-Interactive editor by default; `--plan` drives it headless. Plan directives,
+Interactive editor by default; `--plan` drives it headless, and `--plan …
+--json` prints one receipt (`kind: split`, `written`, `branches` with each
+`name` and new `head`). Plan directives,
 one per line (`#` comments); every commit appears exactly once:
 
 ```
@@ -585,8 +595,10 @@ restacked onto that parent's parent, and that is what gets merged in.
 - `-f` — discard local commits not on remote; sync to remote HEAD
 - `--continue` / `--abort` — resume/abandon a conflicted parent-sync
 
-### oak fetch
+### oak fetch [--json]
 Refresh local `main` only; never touches the working tree or merges.
+`--json` prints one receipt (`kind: fetch`, `head_before`, `head_after`,
+`updated`); progress goes to stderr.
 
 ### oak watch [start|stop|status] [--foreground] [--json]
 A per-checkout background daemon (state and log in `.oak/watch/`) that keeps

@@ -143,7 +143,6 @@ pub async fn list(
 ) -> Result<()> {
     report(
         try_list(work, status, limit, cursor, remote, json).await,
-        json,
         false,
     )
 }
@@ -237,7 +236,7 @@ async fn try_list(
 }
 
 pub async fn show(work: &Path, item: String, remote: Option<String>, json: bool) -> Result<()> {
-    report(try_show(work, item, remote, json).await, json, false)
+    report(try_show(work, item, remote, json).await, false)
 }
 
 async fn try_show(work: &Path, item: String, remote: Option<String>, json: bool) -> LinkResult<()> {

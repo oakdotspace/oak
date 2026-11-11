@@ -388,7 +388,20 @@ async fn pull_json_parent_conflict_prints_receipt_then_exits_5() {
         stderr(&output)
     );
     let json = one_json_document(&output);
-    assert!(json.get("error").is_none(), "receipt, not envelope: {json}");
+    // The receipt carries the failure as its trailing `error` object, so
+    // the non-zero exit has an `error.code`; it is still the receipt.
+    assert_eq!(json["error"]["code"], "conflict_detected", "{json}");
+    assert_eq!(json["error"]["conflict_paths"], json["conflict_paths"]);
+    // One advice list: the receipt's own, repeated in the error.
+    assert_eq!(
+        json["error"]["recommended_next_commands"],
+        json["recommended_next_commands"]
+    );
+    assert!(!json["recommended_next_commands"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(json["schema_version"], 1);
     assert_eq!(json["branch"], b_branch.as_str());
     assert_eq!(json["convergence"], "conflict");
     assert_eq!(json["parent_sync"], "conflict");
@@ -777,15 +790,20 @@ fn desc_append_without_remote_appends_locally() {
 }
 
 #[test]
-fn pull_json_and_branch_only_reject_continue_and_abort() {
+fn pull_branch_only_rejects_abort_and_json_continue_reports_one_document() {
     let temp = tempfile::tempdir().unwrap();
-    for args in [
-        ["pull", "--json", "--continue"],
-        ["pull", "--branch-only", "--abort"],
-    ] {
-        let output = oak(temp.path(), temp.path(), &args);
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-    }
+    let output = oak(
+        temp.path(),
+        temp.path(),
+        &["pull", "--branch-only", "--abort"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    // `--json --continue` is accepted now; outside a repository it fails
+    // with the standard envelope instead of a usage error.
+    let output = oak(temp.path(), temp.path(), &["pull", "--json", "--continue"]);
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "repo_not_found");
 }
 
 /// Commits the server holds on `branch` after `since` (exclusive), in the

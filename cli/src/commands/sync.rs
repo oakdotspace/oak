@@ -614,9 +614,20 @@ pub(crate) fn write_sync_conflict_state(
     Ok(())
 }
 
+/// What a completed `oak pull --continue` did: the branch the paused sync
+/// belonged to (not necessarily the one checked out now), the parent it was
+/// synced from, and that branch's head after the sync commit — read back
+/// under the same working-directory lock that wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncContinued {
+    pub branch: String,
+    pub parent: String,
+    pub head: Option<String>,
+}
+
 /// Continue a sync after conflicts have been resolved.
 /// Called by `oak pull --continue`.
-pub fn sync_continue(path: &Path) -> Result<()> {
+pub fn sync_continue(path: &Path) -> Result<SyncContinued> {
     let ctx = crate::resolve::resolve(path)?;
     let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = &ctx.work_tree;
@@ -627,7 +638,7 @@ pub fn sync_continue(path: &Path) -> Result<()> {
     let sync_msg_path = root.join(".oak/SYNC_MSG");
 
     if !sync_head_path.exists() {
-        return Err(OakError::MergeFailed("No sync in progress.".to_string()));
+        return Err(OakError::NoSyncInProgress);
     }
 
     // Read sync state. Line 3 (`parent_head`) is optional — older SYNC_HEAD
@@ -757,12 +768,20 @@ pub fn sync_continue(path: &Path) -> Result<()> {
         },
     )?;
 
+    let head = repo
+        .get_branch_head(&branch_name)?
+        .map(|hash| hash.to_string());
+
     // Clean up sync state files
     fs::remove_file(&sync_head_path).ok();
     fs::remove_file(&sync_msg_path).ok();
     fs::remove_file(&sync_state_path).ok();
 
-    Ok(())
+    Ok(SyncContinued {
+        branch: branch_name,
+        parent: parent_name,
+        head,
+    })
 }
 
 fn load_sync_state(path: &Path) -> Result<Option<SyncState>> {
@@ -952,7 +971,7 @@ pub fn sync_abort(path: &Path) -> Result<()> {
     let sync_msg_path = root.join(".oak/SYNC_MSG");
 
     if !sync_head_path.exists() {
-        return Err(OakError::MergeFailed("No sync in progress.".to_string()));
+        return Err(OakError::NoSyncInProgress);
     }
 
     let sync_state_path = root.join(".oak/SYNC_STATE");

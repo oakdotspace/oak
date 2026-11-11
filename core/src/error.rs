@@ -2,7 +2,7 @@ use thiserror::Error;
 
 #[derive(Debug)]
 pub struct FinishPreflightError {
-    pub blocker: String,
+    pub blocker: FinishBlocker,
     pub message: String,
     pub pending_phases: Vec<String>,
     pub retry_command: Option<String>,
@@ -197,11 +197,20 @@ pub enum OakError {
     #[error("Merge conflict: {0} file(s) modified on both branches since fork")]
     MergeConflict(usize),
 
-    #[error("Merge invariant violation: {0}")]
-    MergeInvariantViolation(String),
+    /// `next_commands`: the exact next steps the assessment that raised this
+    /// derived from its evidence (never `oak merge`).
+    #[error("Merge invariant violation: {detail}")]
+    MergeInvariantViolation {
+        detail: String,
+        next_commands: Vec<String>,
+    },
 
-    #[error("Merge prediction uncertified: {0}")]
-    MergePredictionUncertified(String),
+    /// `next_commands`: as on [`OakError::MergeInvariantViolation`].
+    #[error("Merge prediction uncertified: {detail}")]
+    MergePredictionUncertified {
+        detail: String,
+        next_commands: Vec<String>,
+    },
 
     /// A remote content-integrity proof ran out of budget before it could
     /// conclude. This is neither proof of health nor evidence of missing
@@ -246,6 +255,49 @@ pub enum OakError {
 
     #[error("No merge in progress.")]
     NoMergeInProgress,
+
+    /// `oak pull --continue` / `--abort` with no paused parent sync.
+    #[error("Merge failed: No sync in progress.")]
+    NoSyncInProgress,
+
+    /// The named branch is the trunk, which exists only on the server and is
+    /// never checked out locally.
+    #[error("IO error: {0}")]
+    TrunkIsServerOnly(String),
+
+    /// No stored credential for `remote`. Nothing was sent.
+    #[error("Not logged in to {remote}. Run `oak login` first.")]
+    NotLoggedIn { remote: String },
+
+    /// The checkout is not linked to a remote repository yet; linking it
+    /// (`oak push --repo ORG/REPO`) is the fix.
+    #[error("Configuration error: {0}")]
+    RepoNotLinked(String),
+
+    /// An `oak feedback` request failed. Feedback keeps its own exit code
+    /// (1) for remote failures; `code` is the closed machine code, and
+    /// `retryable` is set only where the caller knows the answer.
+    #[error("{message}")]
+    FeedbackFailed {
+        message: String,
+        /// The request was malformed and nothing was sent (exit 2).
+        usage: bool,
+        code: ErrorCode,
+        retryable: Option<bool>,
+        next_commands: Vec<String>,
+        /// `oak feedback transition` only: what was sent and its outcome.
+        transition: Option<serde_json::Value>,
+    },
+
+    /// `oak root pull|push` refused before changing anything.
+    #[error("{message}")]
+    RootRefused {
+        reason: RootRefusal,
+        message: String,
+        /// The paths in conflict (`root_conflict`), else empty.
+        paths: Vec<String>,
+        next_commands: Vec<String>,
+    },
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -316,6 +368,19 @@ pub enum OakError {
     #[error("{0}")]
     InvalidArgument(String),
 
+    /// The command line itself was rejected by the argument parser (unknown
+    /// flag, missing value, conflicting flags). Unlike [`InvalidArgument`],
+    /// which is also raised for conditions that can change, this can never
+    /// succeed unchanged.
+    ///
+    /// [`InvalidArgument`]: OakError::InvalidArgument
+    #[error("{0}")]
+    Usage(String),
+
+    /// `oak commit` on a detached HEAD: there is no branch to record onto.
+    #[error("{0}")]
+    DetachedHeadCommit(String),
+
     /// The server withheld content because a path-based permission rule
     /// denies this user (an access boundary on the server). Not a data gap —
     /// the fix is an access grant, not a re-pull. The message names what was
@@ -332,7 +397,7 @@ pub enum OakError {
     #[error("{message}")]
     DescriptionStale {
         branch: String,
-        state: String,
+        state: DescriptionStaleState,
         message: String,
         refresh_commands: Vec<String>,
     },
@@ -341,7 +406,11 @@ pub enum OakError {
     /// never clears it.
     #[error("{message}")]
     ApprovalRefused {
-        code: String,
+        /// The closed code for the refusal reason.
+        code: ErrorCode,
+        /// The reason exactly as the server sent it, when this client does
+        /// not know it (`code` is then [`ErrorCode::ApprovalRefused`]).
+        server_code: Option<String>,
         message: String,
         missing: Vec<MissingApproval>,
         /// Other boundaries missing an approval, which the caller can't read.
@@ -383,3 +452,531 @@ pub struct MissingApproval {
 }
 
 pub type Result<T> = std::result::Result<T, OakError>;
+
+// ---------------------------------------------------------------------------
+// Machine contract vocabulary
+// ---------------------------------------------------------------------------
+
+/// Generates a closed, field-less enum together with its complete `ALL` list
+/// and its stable wire string, from one table. Adding an entry here is the
+/// only way to add a value, so `ALL` can never fall out of sync.
+#[macro_export]
+macro_rules! closed_vocabulary {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident { $( $(#[$vmeta:meta])* $variant:ident => $wire:literal, )+ }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        $vis enum $name { $( $(#[$vmeta])* $variant, )+ }
+
+        impl $name {
+            /// Every value, in declaration order.
+            pub const ALL: &'static [$name] = &[ $( $name::$variant, )+ ];
+
+            /// The stable machine string.
+            pub const fn as_str(self) -> &'static str {
+                match self { $( $name::$variant => $wire, )+ }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl ::serde::Serialize for $name {
+            fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl PartialEq<str> for $name {
+            fn eq(&self, other: &str) -> bool { self.as_str() == other }
+        }
+
+        impl PartialEq<&str> for $name {
+            fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+        }
+    };
+}
+
+closed_vocabulary! {
+    /// The closed set of `error.code` values a `--json` failure can carry.
+    ///
+    /// Codes are append-only: a string, once shipped, is never renamed or
+    /// reused for a different condition. There is deliberately no generic
+    /// member (`error`, `unknown`): a new failure needs a new code here, and
+    /// the CLI's one exhaustive `OakError` mapping (`oak_cli::contract`)
+    /// will not compile until it names one.
+    ///
+    /// `RemoteError` is the only deliberately coarse member: a failure
+    /// reported by, or while talking to, the remote that has not been
+    /// classified further. Classified remote conditions (connection refused,
+    /// rate limited, not found, ...) get their own entries.
+    pub enum ErrorCode {
+        // Usage and configuration.
+        InvalidArgument => "invalid_argument",
+        InvalidHash => "invalid_hash",
+        ConfigurationError => "configuration_error",
+        Unsupported => "unsupported",
+        // Local repository state.
+        RepoNotFound => "repo_not_found",
+        RepoAlreadyExists => "repo_already_exists",
+        RepoLocked => "repo_locked",
+        NoCommits => "no_commits",
+        NoEdits => "no_edits",
+        BranchNotFound => "branch_not_found",
+        BranchAlreadyExists => "branch_already_exists",
+        BranchClosed => "branch_closed",
+        BranchIsServerOnly => "branch_is_server_only",
+        CommitNotFound => "commit_not_found",
+        BlobNotFound => "blob_not_found",
+        ManifestNotFound => "manifest_not_found",
+        GroupNotFound => "group_not_found",
+        RestrictedContent => "restricted_content",
+        // Local machine.
+        DiskFull => "disk_full",
+        IoError => "io_error",
+        DatabaseError => "database_error",
+        SerializationError => "serialization_error",
+        GitError => "git_error",
+        // Working tree.
+        DirtyWorktree => "dirty_worktree",
+        InterruptedWorktreeUpdate => "interrupted_worktree_update",
+        PathOutsideView => "path_outside_view",
+        // Change capture.
+        WorktreeCaptureRaced => "worktree_capture_raced",
+        CapturedBlobIntegrity => "captured_blob_integrity",
+        CapturedTreeIntegrity => "captured_tree_integrity",
+        ChangeCaptureNotFound => "change_capture_not_found",
+        ChangeCaptureIntegrity => "change_capture_integrity",
+        CaptureScopeExcluded => "capture_scope_excluded",
+        // History, merges and conflicts.
+        ConflictDetected => "conflict_detected",
+        MergeInProgress => "merge_in_progress",
+        NoMergeInProgress => "no_merge_in_progress",
+        NoSyncInProgress => "no_sync_in_progress",
+        MergeFailed => "merge_failed",
+        MergeInvariantViolation => "merge_invariant_violation",
+        MergePredictionUncertified => "merge_prediction_uncertified",
+        LocalCommitsNotInRemoteHistory => "local_commits_not_in_remote_history",
+        RemoteCommitsNotInLocalHistory => "remote_commits_not_in_local_history",
+        IncompleteAncestry => "incomplete_ancestry",
+        IncompleteManifestData => "incomplete_manifest_data",
+        IncompleteCommitData => "incomplete_commit_data",
+        IncompleteBlobData => "incomplete_blob_data",
+        NoVerifiedCommonAncestor => "no_verified_common_ancestor",
+        // Remote access.
+        RemoteError => "remote_error",
+        RemoteMoved => "remote_moved",
+        RemoteRepoNotFound => "remote_repo_not_found",
+        RemoteRepoAlreadyExists => "remote_repo_already_exists",
+        AuthRequired => "auth_required",
+        AuthDenied => "auth_denied",
+        PublicationUnconfirmed => "publication_unconfirmed",
+        PushCapabilityUnavailable => "push_capability_unavailable",
+        IntegrityInconclusive => "integrity_inconclusive",
+        IntegrityAdmissionBusy => "integrity_admission_busy",
+        CloneAdmissionTokenTooLarge => "clone_admission_token_too_large",
+        // Multi-phase commands.
+        FinishPreflightFailed => "finish_preflight_failed",
+        FinishPhaseFailed => "finish_phase_failed",
+        CommitPhaseFailed => "commit_phase_failed",
+        DescriptionStale => "description_stale",
+        // Approvals.
+        ApprovalsRequired => "approvals_required",
+        ApprovalRefused => "approval_refused",
+        ReviewKeyRequired => "review_key_required",
+        BranchMoved => "branch_moved",
+        SelfApproval => "self_approval",
+        NotAnOwner => "not_an_owner",
+        NothingToApprove => "nothing_to_approve",
+        BoundaryNotTouched => "boundary_not_touched",
+        BoundaryOutsideView => "boundary_outside_view",
+        ServiceAccount => "service_account",
+        ApprovalInternal => "internal",
+        ApprovalNotFound => "not_found",
+        View => "view",
+        // `oak root pull|push`.
+        RootConflict => "root_conflict",
+        PullRequired => "pull_required",
+        HeadMoved => "head_moved",
+        // `oak feedback transition` (keeps its own exit codes).
+        FeedbackTransitionPreflightFailed => "feedback_transition_preflight_failed",
+        FeedbackTransitionUnavailable => "feedback_transition_unavailable",
+        FeedbackTransitionUnconfirmed => "feedback_transition_unconfirmed",
+        FeedbackTransitionRejected => "feedback_transition_rejected",
+        FeedbackTransitionOutputFailed => "feedback_transition_output_failed",
+        FeedbackCapabilityRequestFailed => "feedback_capability_request_failed",
+        FeedbackCapabilityUnauthorized => "feedback_capability_unauthorized",
+        FeedbackCapabilityUnavailable => "feedback_capability_unavailable",
+        FeedbackCapabilityRedirect => "feedback_capability_redirect",
+        FeedbackCapabilityInvalid => "feedback_capability_invalid",
+        FeedbackCapabilityUnsupported => "feedback_capability_unsupported",
+        RevisionConflict => "revision_conflict",
+    }
+}
+
+closed_vocabulary! {
+    /// Why `oak finish` refused before mutating anything
+    /// (`error.finish.blocker`).
+    pub enum FinishBlocker {
+        InvalidDescription => "invalid_description",
+        MergeInProgress => "merge_in_progress",
+        SyncInProgress => "sync_in_progress",
+        NoCurrentBranch => "no_current_branch",
+        BranchNotFound => "branch_not_found",
+        BranchClosed => "branch_closed",
+        RemoteNotConfigured => "remote_not_configured",
+        RemoteIdentityMissing => "remote_identity_missing",
+        AuthMissing => "auth_missing",
+        AuthFailed => "auth_failed",
+        RemoteRepoMissing => "remote_repo_missing",
+        RemoteUnreachable => "remote_unreachable",
+    }
+}
+
+closed_vocabulary! {
+    /// Why `oak desc --append` refused (`error.state`).
+    pub enum DescriptionStaleState {
+        PendingLocalEdit => "pending_local_edit",
+        RemoteChanged => "remote_changed",
+        RemoteUnverified => "remote_unverified",
+        LocalChanged => "local_changed",
+    }
+}
+
+closed_vocabulary! {
+    /// Why `oak root pull|push` refused; the wire string is the error code.
+    pub enum RootRefusal {
+        Conflict => "root_conflict",
+        PullRequired => "pull_required",
+        HeadMoved => "head_moved",
+    }
+}
+
+impl ErrorCode {
+    /// The code for an approval refusal reason sent by the server
+    /// (`oak-web` `api/approvals.rs`) or raised by this client. Every reason
+    /// the server emits keeps its exact string; a reason from a newer server
+    /// is `None` and is reported as `approval_refused` plus `server_code`.
+    pub fn from_approval_reason(reason: &str) -> Option<ErrorCode> {
+        Self::APPROVAL_REASONS
+            .iter()
+            .copied()
+            .find(|code| code.as_str() == reason)
+    }
+
+    /// Every approval refusal reason this client knows.
+    pub const APPROVAL_REASONS: &'static [ErrorCode] = &[
+        // Raised by the client.
+        ErrorCode::ApprovalsRequired,
+        ErrorCode::ApprovalRefused,
+        // The server's table.
+        ErrorCode::BoundaryNotTouched,
+        ErrorCode::BoundaryOutsideView,
+        ErrorCode::BranchClosed,
+        ErrorCode::BranchMoved,
+        ErrorCode::ApprovalInternal,
+        ErrorCode::NotAnOwner,
+        ErrorCode::ApprovalNotFound,
+        ErrorCode::NothingToApprove,
+        ErrorCode::ReviewKeyRequired,
+        ErrorCode::SelfApproval,
+        ErrorCode::ServiceAccount,
+        ErrorCode::View,
+    ];
+}
+
+/// The CLI exit-code table (`oak --help`). Closed: a failure exits with one
+/// of these and nothing else; `0` is success and is not a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExitCode {
+    /// 1 — a failure with no more specific class.
+    Failure,
+    /// 2 — the invocation itself is wrong.
+    Usage,
+    /// 3 — the repository is locked by another process (retry).
+    Locked,
+    /// 4 — the working tree blocked the operation.
+    WorktreeBlocked,
+    /// 5 — a merge/sync conflict or an in-progress conflict state.
+    Conflict,
+    /// 6 — network, server, or authentication failure.
+    Remote,
+    /// 7 — merge prediction uncertified.
+    MergeUncertified,
+    /// 8 — integrity proof inconclusive.
+    IntegrityInconclusive,
+}
+
+impl ExitCode {
+    pub const ALL: &'static [ExitCode] = &[
+        ExitCode::Failure,
+        ExitCode::Usage,
+        ExitCode::Locked,
+        ExitCode::WorktreeBlocked,
+        ExitCode::Conflict,
+        ExitCode::Remote,
+        ExitCode::MergeUncertified,
+        ExitCode::IntegrityInconclusive,
+    ];
+
+    pub const fn code(self) -> i32 {
+        match self {
+            ExitCode::Failure => 1,
+            ExitCode::Usage => 2,
+            ExitCode::Locked => 3,
+            ExitCode::WorktreeBlocked => 4,
+            ExitCode::Conflict => 5,
+            ExitCode::Remote => 6,
+            ExitCode::MergeUncertified => 7,
+            ExitCode::IntegrityInconclusive => 8,
+        }
+    }
+}
+
+closed_vocabulary! {
+    /// One member per [`OakError`] variant, so tests can enumerate the
+    /// variants and prove a property holds for every one of them.
+    /// [`OakError::kind`] is an exhaustive match, so adding an `OakError`
+    /// variant without adding its kind here does not compile.
+    pub enum OakErrorKind {
+        DiskFull => "DiskFull",
+        RepoNotFound => "RepoNotFound",
+        RepoAlreadyExists => "RepoAlreadyExists",
+        NoCommits => "NoCommits",
+        InvalidHash => "InvalidHash",
+        InvalidPath => "InvalidPath",
+        BlobNotFound => "BlobNotFound",
+        CommitNotFound => "CommitNotFound",
+        BranchNotFound => "BranchNotFound",
+        BranchAlreadyExists => "BranchAlreadyExists",
+        BranchClosed => "BranchClosed",
+        NoEdits => "NoEdits",
+        ManifestNotFound => "ManifestNotFound",
+        UncommittedChanges => "UncommittedChanges",
+        WorktreeCaptureRaced => "WorktreeCaptureRaced",
+        UnsupportedChangeCaptureFormat => "UnsupportedChangeCaptureFormat",
+        ChangeCaptureScopeExcluded => "ChangeCaptureScopeExcluded",
+        CapturedBlobIntegrity => "CapturedBlobIntegrity",
+        CapturedTreeIntegrity => "CapturedTreeIntegrity",
+        ChangeCaptureNotFound => "ChangeCaptureNotFound",
+        ChangeCaptureIntegrity => "ChangeCaptureIntegrity",
+        DirtyWorkingTree => "DirtyWorkingTree",
+        ConflictDetected => "ConflictDetected",
+        LocalCommitsNotInRemoteHistory => "LocalCommitsNotInRemoteHistory",
+        RemoteCommitsNotInLocalHistory => "RemoteCommitsNotInLocalHistory",
+        RemoteNotConfigured => "RemoteNotConfigured",
+        RemoteMoved => "RemoteMoved",
+        RemoteRepoNotFound => "RemoteRepoNotFound",
+        RemoteRepoAlreadyExists => "RemoteRepoAlreadyExists",
+        MergeFailed => "MergeFailed",
+        IncompleteAncestry => "IncompleteAncestry",
+        IncompleteManifestData => "IncompleteManifestData",
+        IncompleteCommitData => "IncompleteCommitData",
+        IncompleteBlobData => "IncompleteBlobData",
+        NoVerifiedCommonAncestor => "NoVerifiedCommonAncestor",
+        MergeConflict => "MergeConflict",
+        MergeInvariantViolation => "MergeInvariantViolation",
+        MergePredictionUncertified => "MergePredictionUncertified",
+        IntegrityInconclusive => "IntegrityInconclusive",
+        CloneAdmissionTokenTooLarge => "CloneAdmissionTokenTooLarge",
+        IntegrityAdmissionBusy => "IntegrityAdmissionBusy",
+        MergeInProgress => "MergeInProgress",
+        InterruptedWorktreeUpdate => "InterruptedWorktreeUpdate",
+        NoMergeInProgress => "NoMergeInProgress",
+        Io => "Io",
+        Database => "Database",
+        Serialization => "Serialization",
+        Http => "Http",
+        Server => "Server",
+        PublicationUnconfirmed => "PublicationUnconfirmed",
+        AuthRequired => "AuthRequired",
+        R2 => "R2",
+        Git => "Git",
+        Config => "Config",
+        FinishPreflight => "FinishPreflight",
+        FinishPhaseFailed => "FinishPhaseFailed",
+        CommitPhaseFailed => "CommitPhaseFailed",
+        RepoLocked => "RepoLocked",
+        Unsupported => "Unsupported",
+        GroupNotFound => "GroupNotFound",
+        InvalidArgument => "InvalidArgument",
+        Usage => "Usage",
+        DetachedHeadCommit => "DetachedHeadCommit",
+        NoSyncInProgress => "NoSyncInProgress",
+        TrunkIsServerOnly => "TrunkIsServerOnly",
+        NotLoggedIn => "NotLoggedIn",
+        RepoNotLinked => "RepoNotLinked",
+        FeedbackFailed => "FeedbackFailed",
+        RootRefused => "RootRefused",
+        RestrictedContent => "RestrictedContent",
+        DescriptionStale => "DescriptionStale",
+        ApprovalRefused => "ApprovalRefused",
+        PushCapabilityUnavailable => "PushCapabilityUnavailable",
+        PathOutsideView => "PathOutsideView",
+    }
+}
+
+impl OakError {
+    /// Which variant this is. Exhaustive on purpose (no wildcard arm).
+    pub fn kind(&self) -> OakErrorKind {
+        match self {
+            OakError::DiskFull { .. } => OakErrorKind::DiskFull,
+            OakError::RepoNotFound => OakErrorKind::RepoNotFound,
+            OakError::RepoAlreadyExists => OakErrorKind::RepoAlreadyExists,
+            OakError::NoCommits => OakErrorKind::NoCommits,
+            OakError::InvalidHash(_) => OakErrorKind::InvalidHash,
+            OakError::InvalidPath(_) => OakErrorKind::InvalidPath,
+            OakError::BlobNotFound(_) => OakErrorKind::BlobNotFound,
+            OakError::CommitNotFound(_) => OakErrorKind::CommitNotFound,
+            OakError::BranchNotFound(_) => OakErrorKind::BranchNotFound,
+            OakError::BranchAlreadyExists(_) => OakErrorKind::BranchAlreadyExists,
+            OakError::BranchClosed(_) => OakErrorKind::BranchClosed,
+            OakError::NoEdits => OakErrorKind::NoEdits,
+            OakError::ManifestNotFound(_) => OakErrorKind::ManifestNotFound,
+            OakError::UncommittedChanges => OakErrorKind::UncommittedChanges,
+            OakError::WorktreeCaptureRaced { .. } => OakErrorKind::WorktreeCaptureRaced,
+            OakError::UnsupportedChangeCaptureFormat(_) => {
+                OakErrorKind::UnsupportedChangeCaptureFormat
+            }
+            OakError::ChangeCaptureScopeExcluded { .. } => OakErrorKind::ChangeCaptureScopeExcluded,
+            OakError::CapturedBlobIntegrity { .. } => OakErrorKind::CapturedBlobIntegrity,
+            OakError::CapturedTreeIntegrity { .. } => OakErrorKind::CapturedTreeIntegrity,
+            OakError::ChangeCaptureNotFound { .. } => OakErrorKind::ChangeCaptureNotFound,
+            OakError::ChangeCaptureIntegrity { .. } => OakErrorKind::ChangeCaptureIntegrity,
+            OakError::DirtyWorkingTree(_) => OakErrorKind::DirtyWorkingTree,
+            OakError::ConflictDetected => OakErrorKind::ConflictDetected,
+            OakError::LocalCommitsNotInRemoteHistory => {
+                OakErrorKind::LocalCommitsNotInRemoteHistory
+            }
+            OakError::RemoteCommitsNotInLocalHistory => {
+                OakErrorKind::RemoteCommitsNotInLocalHistory
+            }
+            OakError::RemoteNotConfigured => OakErrorKind::RemoteNotConfigured,
+            OakError::RemoteMoved { .. } => OakErrorKind::RemoteMoved,
+            OakError::RemoteRepoNotFound(_) => OakErrorKind::RemoteRepoNotFound,
+            OakError::RemoteRepoAlreadyExists(_) => OakErrorKind::RemoteRepoAlreadyExists,
+            OakError::MergeFailed(_) => OakErrorKind::MergeFailed,
+            OakError::IncompleteAncestry { .. } => OakErrorKind::IncompleteAncestry,
+            OakError::IncompleteManifestData { .. } => OakErrorKind::IncompleteManifestData,
+            OakError::IncompleteCommitData { .. } => OakErrorKind::IncompleteCommitData,
+            OakError::IncompleteBlobData { .. } => OakErrorKind::IncompleteBlobData,
+            OakError::NoVerifiedCommonAncestor { .. } => OakErrorKind::NoVerifiedCommonAncestor,
+            OakError::MergeConflict(_) => OakErrorKind::MergeConflict,
+            OakError::MergeInvariantViolation { .. } => OakErrorKind::MergeInvariantViolation,
+            OakError::MergePredictionUncertified { .. } => OakErrorKind::MergePredictionUncertified,
+            OakError::IntegrityInconclusive { .. } => OakErrorKind::IntegrityInconclusive,
+            OakError::CloneAdmissionTokenTooLarge { .. } => {
+                OakErrorKind::CloneAdmissionTokenTooLarge
+            }
+            OakError::IntegrityAdmissionBusy(_) => OakErrorKind::IntegrityAdmissionBusy,
+            OakError::MergeInProgress => OakErrorKind::MergeInProgress,
+            OakError::InterruptedWorktreeUpdate { .. } => OakErrorKind::InterruptedWorktreeUpdate,
+            OakError::NoMergeInProgress => OakErrorKind::NoMergeInProgress,
+            OakError::Io(_) => OakErrorKind::Io,
+            OakError::Database(_) => OakErrorKind::Database,
+            OakError::Serialization(_) => OakErrorKind::Serialization,
+            OakError::Http(_) => OakErrorKind::Http,
+            OakError::Server(_) => OakErrorKind::Server,
+            OakError::PublicationUnconfirmed { .. } => OakErrorKind::PublicationUnconfirmed,
+            OakError::AuthRequired { .. } => OakErrorKind::AuthRequired,
+            OakError::R2(_) => OakErrorKind::R2,
+            OakError::Git(_) => OakErrorKind::Git,
+            OakError::Config(_) => OakErrorKind::Config,
+            OakError::FinishPreflight(_) => OakErrorKind::FinishPreflight,
+            OakError::FinishPhaseFailed(_) => OakErrorKind::FinishPhaseFailed,
+            OakError::CommitPhaseFailed(_) => OakErrorKind::CommitPhaseFailed,
+            OakError::RepoLocked => OakErrorKind::RepoLocked,
+            OakError::Unsupported { .. } => OakErrorKind::Unsupported,
+            OakError::GroupNotFound(_) => OakErrorKind::GroupNotFound,
+            OakError::InvalidArgument(_) => OakErrorKind::InvalidArgument,
+            OakError::Usage(_) => OakErrorKind::Usage,
+            OakError::DetachedHeadCommit(_) => OakErrorKind::DetachedHeadCommit,
+            OakError::NoSyncInProgress => OakErrorKind::NoSyncInProgress,
+            OakError::TrunkIsServerOnly(_) => OakErrorKind::TrunkIsServerOnly,
+            OakError::NotLoggedIn { .. } => OakErrorKind::NotLoggedIn,
+            OakError::RepoNotLinked(_) => OakErrorKind::RepoNotLinked,
+            OakError::FeedbackFailed { .. } => OakErrorKind::FeedbackFailed,
+            OakError::RootRefused { .. } => OakErrorKind::RootRefused,
+            OakError::RestrictedContent(_) => OakErrorKind::RestrictedContent,
+            OakError::DescriptionStale { .. } => OakErrorKind::DescriptionStale,
+            OakError::ApprovalRefused { .. } => OakErrorKind::ApprovalRefused,
+            OakError::PushCapabilityUnavailable { .. } => OakErrorKind::PushCapabilityUnavailable,
+            OakError::PathOutsideView { .. } => OakErrorKind::PathOutsideView,
+        }
+    }
+}
+
+#[cfg(test)]
+mod contract_vocabulary_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn error_codes_are_unique_specific_snake_case() {
+        let mut seen = HashSet::new();
+        for code in ErrorCode::ALL {
+            let wire = code.as_str();
+            assert!(seen.insert(wire), "duplicate error code {wire}");
+            assert!(
+                !matches!(wire, "error" | "generic" | "unknown" | "failure" | "failed"),
+                "{wire} is a generic code; every failure needs a specific one"
+            );
+            assert!(
+                wire.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{wire} is not snake_case"
+            );
+        }
+    }
+
+    /// The server's approval refusal codes (oakspace
+    /// `crates/oak-web/src/server/api/approvals.rs`, every `err(_, CODE, _)`
+    /// and `code:`), pinned: each must pass through with its exact string.
+    #[test]
+    fn every_server_approval_reason_keeps_its_exact_code() {
+        const SERVER_TABLE: &[&str] = &[
+            "boundary_not_touched",
+            "boundary_outside_view",
+            "branch_closed",
+            "branch_moved",
+            "internal",
+            "not_an_owner",
+            "not_found",
+            "nothing_to_approve",
+            "review_key_required",
+            "self_approval",
+            "service_account",
+            "view",
+        ];
+        for reason in SERVER_TABLE {
+            assert_eq!(
+                ErrorCode::from_approval_reason(reason).map(ErrorCode::as_str),
+                Some(*reason)
+            );
+        }
+        assert_eq!(
+            ErrorCode::from_approval_reason("approvals_required"),
+            Some(ErrorCode::ApprovalsRequired)
+        );
+        assert_eq!(
+            ErrorCode::from_approval_reason("a_newer_servers_reason"),
+            None
+        );
+    }
+
+    #[test]
+    fn exit_codes_are_the_documented_table() {
+        let codes: Vec<i32> = ExitCode::ALL.iter().map(|code| code.code()).collect();
+        assert_eq!(codes, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn every_kind_is_listed_once() {
+        let unique: HashSet<_> = OakErrorKind::ALL.iter().collect();
+        assert_eq!(unique.len(), OakErrorKind::ALL.len());
+    }
+}

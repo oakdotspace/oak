@@ -150,12 +150,7 @@ pub async fn run_receipt(dest: &Path, branch_only: bool, json: bool) -> Result<(
     let (parent_sync_error, parent_sync_error_code) = match (&parent_sync, &deferred_error) {
         (ParentSyncState::Failed, Some(error)) => (
             Some(error.to_string()),
-            Some(
-                output::JsonErrorEnvelope::from_error(error)
-                    .error
-                    .code
-                    .clone(),
-            ),
+            Some(crate::contract::classify(error).code.to_string()),
         ),
         _ => (None, None),
     };
@@ -245,13 +240,14 @@ pub async fn run_receipt(dest: &Path, branch_only: bool, json: bool) -> Result<(
         unknowns,
         recommended_next_commands,
     };
-    output::print_json(&receipt)?;
     match deferred_error {
         Some(error) => {
-            output::mark_json_payload_emitted();
+            // The receipt carries the failure as a trailing `error` object,
+            // like `oak pull --json` in a checkout.
+            output::print_json_with_error(&receipt, &error, None)?;
             Err(error)
         }
-        None => Ok(()),
+        None => output::print_json(&receipt),
     }
 }
 

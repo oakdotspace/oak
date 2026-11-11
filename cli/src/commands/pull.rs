@@ -1197,15 +1197,17 @@ pub async fn run_json(path: &Path, remote_url: Option<&str>, options: PullOption
     if pull.deferred_error.is_some() {
         receipt.conflict_paths = crate::work_state::conflict_paths_for_path(path);
     }
-    output::print_json(&receipt)?;
     match pull.deferred_error {
         Some(error) => {
-            // The receipt IS this run's JSON document; the error goes to
-            // stderr and the exit code carries it (no second document).
-            output::mark_json_payload_emitted();
+            // The receipt IS this run's JSON document. It carries the
+            // failure as a trailing `error` object (the same body the
+            // envelope would have), so a non-zero exit always has
+            // `error.code`; the error also goes to stderr and the exit code
+            // carries it. No second document.
+            output::print_json_with_error(&receipt, &error, Some(path))?;
             Err(error)
         }
-        None => Ok(()),
+        None => output::print_json(&receipt),
     }
 }
 
@@ -1648,6 +1650,59 @@ async fn abort_interrupted_or_sync(path: &Path) -> Result<Aborted> {
     })
 }
 
+/// Complete the paused parent sync (`oak pull --continue`) and report what
+/// it committed and where.
+fn continue_paused_sync(path: &Path) -> Result<super::sync::SyncContinued> {
+    let branch = observe_pull_state(path)?.branch;
+    let continued = super::sync::sync_continue(path)?;
+    // This branch's paused parent sync is now complete.
+    clear_parent_sync_deferred(path, &[branch.as_deref()])?;
+    Ok(continued)
+}
+
+/// The receipt of `oak pull --continue --json`: the sync's own result.
+#[derive(serde::Serialize)]
+struct PullContinueJson {
+    schema_version: u32,
+    kind: &'static str,
+    /// The branch whose paused sync was completed.
+    branch: String,
+    /// The parent it was synced from.
+    parent: String,
+    /// That branch's head after the sync commit.
+    head: Option<String>,
+    /// The branch checked out now; differs from `branch` when the checkout
+    /// was switched while the sync was paused.
+    checkout_branch: Option<String>,
+    recommended_next_commands: Vec<String>,
+}
+
+/// `oak pull --continue --json`: complete the paused parent sync and print
+/// one receipt of what the sync committed. Narration goes to stderr.
+pub async fn run_continue_json(path: &Path) -> Result<()> {
+    if super::git_remote::git_backend(path).is_some() {
+        return Err(OakError::InvalidArgument(
+            "git-backed repo: finish a conflicted pull with `git commit --no-edit`".to_string(),
+        ));
+    }
+    output::route_narration_to_stderr();
+    // A working-tree update that was killed part-way is recovered first,
+    // exactly as the human command does.
+    if let Some(recovered) = recover_interrupted(path).await? {
+        output::success(&recovered.message());
+    }
+    let continued = continue_paused_sync(path)?;
+    output::print_json(&PullContinueJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        kind: "pull_continue",
+        branch: continued.branch,
+        parent: continued.parent,
+        head: continued.head,
+        checkout_branch: observe_pull_state(path)?.branch,
+        recommended_next_commands: vec![crate::contract::NextCommand::StatusJsonCompact.render()],
+    })
+}
+
 /// The receipt of `oak pull --abort --json`.
 #[derive(serde::Serialize)]
 struct PullAbortJson {
@@ -1720,10 +1775,7 @@ async fn run_once(
         output::success(&recovered.message());
     }
     if continue_after_conflict {
-        let branch = observe_pull_state(path)?.branch;
-        super::sync::sync_continue(path)?;
-        // This branch's paused parent sync is now complete.
-        clear_parent_sync_deferred(path, &[branch.as_deref()])?;
+        continue_paused_sync(path)?;
         return Ok(None);
     }
     let branch_open_at_pull_start = current_open_branch_name(path)?;
@@ -1844,12 +1896,7 @@ async fn run_once(
             }
             Err(error) => {
                 parent_sync_error = Some(error.to_string());
-                parent_sync_error_code = Some(
-                    output::JsonErrorEnvelope::from_error(&error)
-                        .error
-                        .code
-                        .clone(),
-                );
+                parent_sync_error_code = Some(crate::contract::classify(&error).code.to_string());
                 deferred_error = Some(error);
                 ParentSyncState::Failed
             }

@@ -98,9 +98,9 @@ pub fn run_with_policy(
     // branch that `oak pull` keeps current and the git host merges into.
     let git_backed = matches!(ctx.backend, crate::resolve::Backend::Git { .. });
     if !detach && name == "main" && !git_backed {
-        return Err(OakError::Io(std::io::Error::other(
-            "`main` only exists on the server — work on a personal/feature branch and let the server squash-merge your branch description onto main",
-        )));
+        return Err(OakError::TrunkIsServerOnly(
+            "`main` only exists on the server — work on a personal/feature branch and let the server squash-merge your branch description onto main".to_string(),
+        ));
     }
 
     if detach {

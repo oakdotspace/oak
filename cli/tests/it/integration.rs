@@ -34,7 +34,7 @@ fn run_sync(path: &Path, continue_sync: bool, abort_sync: bool) -> oak_core::Res
         .build()
         .unwrap();
     if continue_sync {
-        oak_cli::commands::sync::sync_continue(path)
+        oak_cli::commands::sync::sync_continue(path).map(|_| ())
     } else if abort_sync {
         oak_cli::commands::sync::sync_abort(path)
     } else {

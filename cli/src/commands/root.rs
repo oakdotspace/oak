@@ -739,39 +739,37 @@ async fn locate(
 // ---------------------------------------------------------------------------
 // Refusals with their own exit codes
 
-/// Print a refusal (as the standard JSON error envelope with `--json`) and
-/// return its exit code.
+/// A refusal that changed nothing. With `--json` it is returned as the error
+/// for `main`'s epilogue to render (the standard envelope; code and exit
+/// from the contract mapping). In text mode it is printed here, with its
+/// paths and next commands, and the mapping's exit code is returned.
 fn refuse(
     json_out: bool,
-    exit: i32,
-    code: &str,
+    reason: oak_core::RootRefusal,
     message: &str,
     paths: &[String],
     next: &[String],
 ) -> Result<i32> {
+    let refusal = OakError::RootRefused {
+        reason,
+        message: message.to_string(),
+        paths: paths.to_vec(),
+        next_commands: next.to_vec(),
+    };
     if json_out {
-        output::print_json(&json!({
-            "schema_version": 1,
-            "error": {
-                "code": code,
-                "message": message,
-                "conflict_paths": paths,
-                "recommended_next_commands": next,
-            }
-        }))?;
-    } else {
-        output::error(message);
-        for p in paths.iter().take(50) {
-            output::print_line(&format!("  {p}"));
-        }
-        if paths.len() > 50 {
-            output::print_line(&format!("  … and {} more", paths.len() - 50));
-        }
-        for cmd in next {
-            output::info(&format!("next: {cmd}"));
-        }
+        return Err(refusal);
     }
-    Ok(exit)
+    output::error(message);
+    for p in paths.iter().take(50) {
+        output::print_line(&format!("  {p}"));
+    }
+    if paths.len() > 50 {
+        output::print_line(&format!("  … and {} more", paths.len() - 50));
+    }
+    for cmd in next {
+        output::info(&format!("next: {cmd}"));
+    }
+    Ok(crate::contract::classify(&refusal).exit.code())
 }
 
 /// The command that repeats `verb` on this directory.
@@ -1039,8 +1037,7 @@ async fn pull(cwd: &Path, loc: Located, force: bool, json_out: bool) -> Result<i
     if !plan.conflicts.is_empty() && !force {
         return refuse(
             json_out,
-            5,
-            "root_conflict",
+            oak_core::RootRefusal::Conflict,
             &format!(
                 "{} file(s) changed both here and on {}; nothing was changed. \
                  Move your copies aside, or take the root's with --force",
@@ -1179,8 +1176,7 @@ async fn push(cwd: &Path, loc: Located, json_out: bool) -> Result<i32> {
         if head.is_some() {
             return refuse(
                 json_out,
-                5,
-                "pull_required",
+                oak_core::RootRefusal::PullRequired,
                 &format!(
                     "{} already has commits; pull it into {} first, then push",
                     loc.root,
@@ -1325,8 +1321,7 @@ async fn push(cwd: &Path, loc: Located, json_out: bool) -> Result<i32> {
         Err(Failure::Refused(r)) if r.code == "head_moved" => {
             return refuse(
                 json_out,
-                5,
-                "head_moved",
+                oak_core::RootRefusal::HeadMoved,
                 &format!(
                     "{} moved since you last pulled; pull (your changes are kept), then push again",
                     loc.root

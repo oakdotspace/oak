@@ -1146,7 +1146,7 @@ fn conflict_take_json_error_uses_structured_envelope() {
     assert!(!out.status.success());
     let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be JSON");
     assert_eq!(json["schema_version"], 1);
-    assert_eq!(json["error"]["code"], "error");
+    assert_eq!(json["error"]["code"], "merge_failed");
     assert!(
         json["error"]["message"]
             .as_str()
@@ -3399,7 +3399,7 @@ fn branch_show_json_reports_missing_branch() {
     assert!(!out.status.success());
     let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
     assert_eq!(json["schema_version"], 1);
-    assert_eq!(json["error"]["code"], "error");
+    assert_eq!(json["error"]["code"], "branch_not_found");
     assert!(json["error"]["message"]
         .as_str()
         .unwrap()
@@ -4251,7 +4251,7 @@ fn actual_merge_json_errors_use_json_envelope() {
     assert!(!out.status.success());
     let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be JSON");
     assert_eq!(json["schema_version"], 1);
-    assert_eq!(json["error"]["code"], "error");
+    assert_eq!(json["error"]["code"], "branch_not_found");
     assert!(json["error"]["message"]
         .as_str()
         .unwrap()
@@ -4773,6 +4773,7 @@ fn merge_dry_run_json_carries_four_tree_merge_safety_verdict() {
     );
     let dry_run: Value =
         serde_json::from_str(&stdout(&out)).expect("dry-run still prints its JSON before exiting");
+    assert_eq!(dry_run["error"]["code"], "merge_prediction_uncertified");
     assert_eq!(dry_run["clean"], true);
     assert_eq!(dry_run["invariant_violations"], serde_json::json!([]));
     let safety = &dry_run["merge_safety"];
@@ -4907,10 +4908,34 @@ fn merge_dry_run_json_exits_uncertified_when_no_prediction_ran_at_all() {
         .expect("dry-run prints its JSON payload before exiting non-zero");
     assert_eq!(dry_run["prediction_available"], false);
     assert_eq!(dry_run["clean"], Value::Null);
+    // The failing verdict is reported IN that one document: the same
+    // `error` body an envelope would carry, so a non-zero exit always has
+    // an `error.code` and next commands that parse.
+    assert_eq!(dry_run["error"]["code"], "merge_prediction_uncertified");
+    assert!(dry_run["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("prediction_unavailable"));
+    // One list: the document's advice and the error's are the same.
+    assert_eq!(
+        dry_run["error"]["recommended_next_commands"],
+        dry_run["recommended_next_commands"]
+    );
+    assert_eq!(dry_run["recommended_next_commands"][0], "oak fetch");
     assert!(
-        dry_run.get("error").is_none(),
-        "the verdict payload must not be followed by an error envelope: {}",
-        stdout(&out)
+        !dry_run["recommended_next_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command == &format!("oak merge {branch}")),
+        "an uncertified prediction never recommends the merge itself"
+    );
+    assert!(
+        stderr(&out).contains(&format!(
+            "oak branch review {branch} --remote --merge-preview --json"
+        )),
+        "the remote-review hint must be a complete command: {}",
+        stderr(&out)
     );
     assert!(
         dry_run["merge_safety"].is_null(),

@@ -502,7 +502,26 @@ fn print_plan_summary(source_branch: &str, history: &BranchHistory, plan: &Plan)
 // ---------------------------------------------------------------------------
 
 /// `oak split` — see module docs.
+/// What `oak split` did: the branch it edited, whether anything was written,
+/// and each branch the plan wrote with its new head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitOutcome {
+    pub branch: String,
+    pub written: bool,
+    pub branches: Vec<(String, String)>,
+}
+
 pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bool) -> Result<()> {
+    run_reporting(path, from, plan_path, dry_run).map(|_| ())
+}
+
+/// [`run`], returning what was written (for the `--json` receipt).
+pub fn run_reporting(
+    path: &Path,
+    from: Option<&str>,
+    plan_path: Option<&str>,
+    dry_run: bool,
+) -> Result<SplitOutcome> {
     let ctx = crate::resolve::resolve(path)?;
     let root = ctx.work_tree.clone();
     let repo = ctx.open()?;
@@ -563,7 +582,11 @@ pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bo
                 Some(text) => text,
                 None => {
                     output::info("Split cancelled — nothing changed.");
-                    return Ok(());
+                    return Ok(SplitOutcome {
+                        branch,
+                        written: false,
+                        branches: Vec::new(),
+                    });
                 }
             }
         }
@@ -574,7 +597,11 @@ pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bo
     if dry_run {
         print_plan_summary(&branch, &history, &plan);
         output::info("(dry run — nothing written)");
-        return Ok(());
+        return Ok(SplitOutcome {
+            branch,
+            written: false,
+            branches: Vec::new(),
+        });
     }
 
     let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
@@ -611,7 +638,14 @@ pub fn run(path: &Path, from: Option<&str>, plan_path: Option<&str>, dry_run: bo
     output::info(
         "Review with `oak log`. The source branch was rewritten — push it with `oak push --force`.",
     );
-    Ok(())
+    Ok(SplitOutcome {
+        branch,
+        written: true,
+        branches: results
+            .iter()
+            .map(|(name, tip)| (name.clone(), tip.to_string()))
+            .collect(),
+    })
 }
 
 // ---------------------------------------------------------------------------
